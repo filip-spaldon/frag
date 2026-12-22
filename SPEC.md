@@ -671,7 +671,7 @@ frag session share <id> --workspace W [--redact] [--dry-run]
 frag server init [--dir D] [--external-pg]
                                        # generate docker-compose.yml and 0600 .env for frag-server
 frag mcp                               # MCP server for the agents (stdio): history, memory, briefs
-frag doctor [--protected]              # versions, unknown records, protected-path checksums
+frag doctor [--protected]              # versions, unknown records, own allow rules, protected-path checksums
 ```
 
 ## 16. Shared layer
@@ -719,7 +719,7 @@ efforts come live from the agent; a failed fetch shows `unavailable` with its re
 the whole crew to `config.toml` and keeps comments and other tables; an invalid crew is not written.
 A role that changed in `config.toml` while its form was open is not overwritten; every other change
 is made to the file as it is then. A crew that does not load shows why, and `enter` opens
-`config.toml`.
+`config.toml`. Below the crews stand the user's own allow rules of Codex and Agy, which no mode stops (§16.5).
 
 ### 16.2 Setup (`frag setup`)
 
@@ -984,8 +984,33 @@ the parent role. Claude reports deltas of cumulative `modelUsage`. Codex adds th
 thread and its child threads. Agy reports its ACP turn usage once. Read and test roles default to lean
 startup: no plugins, no hooks of the user and no MCP servers but `frag` and `frag-crew`, for this
 process only. Rules, permissions and environment stay the user's. Agy ACP has no measured way to disable
-foreign servers, so Agy roles keep their native servers. Drivers currently use Ask-style native
-settings and are ready for runner integration.
+foreign servers, so Agy roles keep their native servers.
+
+**Modes in the agents.** frag's policy (below) decides every request, and the agents are set so that they ask:
+
+| Mode | Claude `--permission-mode` | Codex sandbox / `approvalPolicy` | Agy `mode` |
+|---|---|---|---|
+| `ask`, `edits` | `manual` | `workspace-write` / `untrusted` | `default` |
+| `auto` | `auto` | `workspace-write` / `untrusted` | `default` |
+| `plan`, and access `read` in every mode | `manual`, no edit tools | `read-only` / `untrusted` | `default` |
+| `bypass` | `bypassPermissions` | `danger-full-access` / `never` | `default`, frag allows all |
+
+- Codex sends its requests to frag (`approvalsReviewer: "user"`) and has no network outside `bypass`. A `tests`
+  role stays `untrusted` in `bypass`, because it may still write only tests. Under `never` Codex would refuse MCP
+  tools in silence, so frag approves them in the thread's settings.
+- Claude asks through an SDK hook inside the connection before every tool, also of a subagent, and above the user's
+  allow rules. The answer is `allow`, `deny` with the reason, or `ask`: then Claude sends a permission request
+  that can wait for the user, and both are one request to the runner. A hook frag cannot read, or without a decision
+  after 3 s (Claude gives up after 4), gets `ask`. If the call changed in between, it is a new request.
+- A command frag cannot judge in `auto` (`Verdict::Agent`): Codex runs it in its sandbox, and one with a reason
+  wants to leave the sandbox and is a card; Claude's own check decides, and what it gives back is a card; in Agy it
+  is a card.
+- A new mode counts for frag's policy from the next request. A running Codex turn keeps its sandbox and the new one
+  comes with the next turn (`Applied::NextTurn`). A Claude role that started in `plan` has no edit tools and has to
+  start again (`Applied::Restart`). Agy needs nothing.
+- **The user's own allow rules** in Codex (`rules/*.rules`) and Agy (`permissions.allow`) work before anyone asks
+  frag, in Codex also outside the sandbox. frag cannot change that: Settings → Crew and `frag doctor` list them,
+  without those of `frag setup`, and warn about rules that let through a sensitive command or cannot be read.
 
 The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs one item at a time:
 

@@ -1,11 +1,14 @@
 use super::*;
 use crate::adapters::claude::{role_command, role_files};
 use crate::crew::def::{Access, RunRule};
+use crate::crew::policy::decide_request;
 
 const NATIVE: &str = "00000000-0000-4000-8000-000000000001";
 const BG: &str = include_str!("../../../../tests/fixtures/crew/task23-claude-background.jsonl");
 const SUBAGENT: &str = include_str!("../../../../tests/fixtures/crew/task23-claude-subagent.jsonl");
 const REQUESTS: &str = include_str!("../../../../tests/fixtures/crew/task23-claude-requests.jsonl");
+/// The recorded form of the hook's input, one call per line.
+const HOOKS: &str = include_str!("../../../../tests/fixtures/crew/task24-claude-hooks.jsonl");
 
 fn def() -> RoleDef {
     RoleDef { agent: AgentKind::Claude, model: String::new(), effort: String::new(),
@@ -27,6 +30,46 @@ fn parser() -> ClaudeDriver {
 
 fn frames(src: &str) -> impl Iterator<Item = Value> + '_ {
     src.lines().map(|line| serde_json::from_str(line).unwrap())
+}
+
+/// A driver whose process repeats what it is sent.
+fn echo() -> ClaudeDriver {
+    ClaudeDriver { child: JsonChild::spawn(&mut Command::new("cat")).unwrap(), ..parser() }
+}
+
+fn sent(driver: &mut ClaudeDriver) -> Value {
+    match driver.child.read_until(Instant::now() + CONTROL_TIMEOUT) {
+        Some(Item::Json(frame)) => frame["response"].clone(),
+        _ => panic!("nothing was sent"),
+    }
+}
+
+/// The hook's answer to the request `id`; "" when Claude decides.
+fn hook_answer(driver: &mut ClaudeDriver, id: &str) -> String {
+    let reply = sent(driver);
+    assert_eq!((&reply["request_id"], &reply["subtype"]), (&json!(id), &json!("success")));
+    let output = &reply["response"]["hookSpecificOutput"];
+    assert!(output.is_null() || output["hookEventName"] == "PreToolUse");
+    output["permissionDecision"].as_str().unwrap_or_default().into()
+}
+
+fn requested(driver: &mut ClaudeDriver) -> Vec<(RequestId, OwnedRequest)> {
+    std::mem::take(&mut driver.events).into_iter().filter_map(|event|
+        if let DriverEvent::Request { id, request } = event { Some((id, request)) } else { None }).collect()
+}
+
+/// Answers the only open request as the runner does.
+fn decide(driver: &mut ClaudeDriver, mode: Mode) -> Decided {
+    let (id, request) = requested(driver).pop().expect("a request");
+    let verdict = decide_request(mode, Access::Write, true, &request.as_request(Path::new("/project")));
+    driver.decide(&id, verdict.into()).unwrap()
+}
+
+/// The permission request that follows an "ask" of the hook, or Claude's own check.
+fn permission_request(id: &str, hook: &Value) -> Value {
+    let input = &hook["request"]["input"];
+    json!({"type":"control_request","request_id":id,"request":{"subtype":"can_use_tool","tool_name":input["tool_name"],
+        "input":input["tool_input"],"tool_use_id":input["tool_use_id"]}})
 }
 
 #[test]
@@ -53,9 +96,13 @@ fn an_unknown_request_is_never_accepted() {
 #[test]
 fn requests_preserve_command_folder_files_and_mcp_identity() {
     let mut driver = parser();
-    for frame in frames(REQUESTS) { driver.frame(&frame).unwrap(); }
+    for (at, frame) in frames(REQUESTS).enumerate() {
+        driver.frame(&frame).unwrap();
+        if at == 0 { driver.decide(&"id-1".into(), Decision::Ask).unwrap(); }
+    }
     let requests: Vec<_> = driver.events.iter().filter_map(|event|
         if let DriverEvent::Request { request, .. } = event { Some(request) } else { None }).collect();
+    // The hook and the permission request that follows it are one.
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0].kind, OwnedKind::Command("git tag cb-ask".into()));
     // The hook names the folder. A request without a hook gets the role's.
@@ -199,18 +246,20 @@ const STUB: &str = r#"
     IFS= read -r line; success
     while IFS= read -r line; do
         printf '%s\n' "$line" >> writes
+        case $line in *'"type":"control_request"'*) success; esac
         case $line in *'"subtype":"interrupt"'*)
-            success
             printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true}'
         esac
     done
 "#;
 
-fn launch_stub(home: &Path, resume: Option<&'static str>) -> ClaudeDriver {
+fn launch_stub(home: &Path, resume: Option<&'static str>) -> ClaudeDriver { launch_role(home, &role(&def(), resume)) }
+
+fn launch_role(home: &Path, role: &RoleStart<'_>) -> ClaudeDriver {
     let mut command = Command::new("sh");
     command.current_dir(home).args(["-c", STUB, "stub"]);
     let servers = RoleServers { program: "/tool/frag".into() };
-    ClaudeDriver::launch(command, &role(&def(), resume), servers, &Paths::with_home(home)).unwrap()
+    ClaudeDriver::launch(command, role, servers, &Paths::with_home(home)).unwrap()
 }
 
 #[test]
@@ -251,13 +300,159 @@ fn an_interrupt_answers_open_requests() {
 }
 
 #[test]
-fn malformed_sdk_callback_is_reported_as_unknown() {
-    let mut driver = parser();
-    driver.frame(&json!({"type":"control_request","request_id":"broken",
-        "request":{"subtype":"hook_callback","input":null}})).unwrap();
-    assert!(matches!(driver.poll().unwrap(), Some(DriverEvent::Request { id, request })
-        if id == "broken" && request.kind == OwnedKind::Unknown));
-    assert!(matches!(driver.poll().unwrap(), Some(DriverEvent::ProtocolError(_))));
+fn hook_decides_before_every_tool() {
+    let mut driver = echo();
+    let mut answers = Vec::new();
+    for frame in frames(HOOKS) {
+        driver.frame(&frame).unwrap();
+        let decided = decide(&mut driver, Mode::Auto);
+        let answer = hook_answer(&mut driver, strings(&frame["request_id"]));
+        assert_eq!(decided == Decided::Card, answer == "ask");
+        answers.push((strings(&frame["request"]["input"]["tool_name"]).to_owned(), answer));
+    }
+    // "ask" stands above the user's allow rules, so `Bash(git:*)` does not let the push through (spike S2).
+    let expected = [("Bash", "ask"), ("Edit", "allow"), ("WebFetch", "ask"), ("mcp__notes__write_thing", "ask"),
+        ("Bash", "ask"), ("ToolSearch", "allow")];
+    assert_eq!(answers, expected.map(|(tool, answer)| (tool.to_owned(), answer.to_owned())));
+
+    // The card of the push is answered in the request that follows, and is not a second one.
+    let push = frames(HOOKS).next().unwrap();
+    driver.frame(&permission_request("permission-1", &push)).unwrap();
+    assert!(requested(&mut driver).is_empty());
+    driver.decide(&"hook-1".into(), Decision::Deny { reason: "not today".into() }).unwrap();
+    let reply = sent(&mut driver);
+    assert_eq!((&reply["request_id"], &reply["response"]), (&json!("permission-1"), &json!({"behavior":"deny","message":"not today"})));
+    assert!(matches!(driver.events.pop_back(), Some(DriverEvent::Refused { what, .. }) if what.starts_with("git push")));
+}
+
+#[test]
+fn a_refusal_goes_out_in_the_hook_with_its_reason() {
+    let mut driver = echo();
+    driver.frame(&frames(HOOKS).nth(1).unwrap()).unwrap();
+    assert_eq!(decide(&mut driver, Mode::Plan), Decided::Answered);
+    let output = sent(&mut driver)["response"]["hookSpecificOutput"].clone();
+    assert_eq!((&output["permissionDecision"], &output["permissionDecisionReason"]), (&json!("deny"), &json!("crew is in plan mode")));
+}
+
+#[test]
+fn hook_error_asks() {
+    let mut driver = echo();
+    let hook = |id: &str, name: Value, input: Value| {
+        let mut frame = frames(HOOKS).next().unwrap();
+        frame["request_id"] = json!(id);
+        frame["request"]["input"]["tool_use_id"] = json!(format!("call-{id}"));
+        frame["request"]["input"]["tool_name"] = name;
+        frame["request"]["input"]["tool_input"] = input;
+        frame
+    };
+    for (id, name, input) in [("new", json!("FutureTool"), json!({"path":"/project"})), ("text", json!("Bash"), json!("rm -rf /")),
+        ("null", json!("Edit"), Value::Null), ("nameless", Value::Null, json!({"command":"ls"}))]
+    {
+        driver.frame(&hook(id, name, input)).unwrap();
+        assert_eq!(decide(&mut driver, Mode::Auto), Decided::Card, "{id}");
+        assert_eq!(hook_answer(&mut driver, id), "ask", "{id}");
+    }
+
+    // Nothing ties these to a call. Claude asks again with a request of its own.
+    let mut nameless = hook("no-call", json!("Bash"), json!({"command":"ls"}));
+    nameless["request"]["input"]["tool_use_id"] = Value::Null;
+    nameless["request"]["tool_use_id"] = Value::Null;
+    let broken = json!({"type":"control_request","request_id":"broken","request":{"subtype":"hook_callback","input":null}});
+    for frame in [nameless, broken] {
+        driver.frame(&frame).unwrap();
+        assert_eq!(hook_answer(&mut driver, strings(&frame["request_id"])), "ask");
+        assert!(requested(&mut driver).is_empty());
+    }
+
+    // The policy came to no decision in time: the hook asks, and the decision goes to the request that follows.
+    let late = hook("late", json!("Bash"), json!({"command":"cargo test"}));
+    let wait = |driver: &mut ClaudeDriver| {
+        driver.frame(&late).unwrap();
+        assert_eq!(requested(driver).len(), 1);
+        driver.late_hooks().unwrap();
+        let Reply::Hook { until, .. } = &mut driver.pending.get_mut("late").unwrap().reply else { panic!("answered early") };
+        *until = Instant::now();
+    };
+    let mut silent = parser();
+    wait(&mut silent);
+    assert!(silent.poll().unwrap().is_none());
+    assert!(matches!(silent.pending["late"].reply, Reply::Following));
+    wait(&mut driver);
+    driver.late_hooks().unwrap();
+    assert_eq!(hook_answer(&mut driver, "late"), "ask");
+    assert_eq!(driver.decide(&"late".into(), Decision::Allow).unwrap(), Decided::Answered);
+    assert!(driver.decide(&"late".into(), Decision::Allow).is_err());
+    driver.frame(&permission_request("permission", &late)).unwrap();
+    assert_eq!(sent(&mut driver)["response"], json!({"behavior":"allow","updatedInput":{"command":"cargo test"}}));
+    assert!(!driver.pending.contains_key("late") && requested(&mut driver).is_empty());
+}
+
+#[test]
+fn claude_checks_what_frag_cannot_judge() {
+    let mut driver = echo();
+    let mut hook = frames(HOOKS).next().unwrap();
+    hook["request"]["input"]["tool_input"] = json!({"command":"./tool --fix"});
+    driver.frame(&hook).unwrap();
+    assert_eq!(decide(&mut driver, Mode::Auto), Decided::Answered);
+    assert_eq!(hook_answer(&mut driver, "hook-1"), "");
+    // Claude's check did not let it through either: now only the user can.
+    driver.frame(&permission_request("permission", &hook)).unwrap();
+    assert_eq!(decide(&mut driver, Mode::Auto), Decided::Card);
+    driver.decide(&"permission".into(), Decision::Allow).unwrap();
+    assert_eq!(sent(&mut driver)["response"]["behavior"], "allow");
+
+    // Only the auto mode has such a check.
+    hook["request_id"] = json!("hook-2");
+    hook["request"]["input"]["tool_use_id"] = json!("call-2");
+    hook["request"]["input"]["permission_mode"] = json!("bypassPermissions");
+    driver.frame(&hook).unwrap();
+    assert_eq!(decide(&mut driver, Mode::Auto), Decided::Card);
+    assert_eq!(hook_answer(&mut driver, "hook-2"), "ask");
+}
+
+#[test]
+fn a_card_belongs_to_one_call_as_the_user_saw_it() {
+    let mut driver = echo();
+    let hook = frames(HOOKS).next().unwrap();
+    driver.frame(&hook).unwrap();
+    assert_eq!(decide(&mut driver, Mode::Ask), Decided::Card);
+    assert_eq!(hook_answer(&mut driver, "hook-1"), "ask");
+    // Another hook changed the command: a new card.
+    let mut changed = permission_request("changed", &hook);
+    changed["request"]["input"]["command"] = json!("git push --force");
+    driver.frame(&changed).unwrap();
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::PermissionCancelled { id }) if id == "hook-1"));
+    let (id, request) = requested(&mut driver).pop().unwrap();
+    assert_eq!((id.as_str(), request.kind), ("changed", OwnedKind::Command("git push --force".into())));
+    // The call ended without an answer, for example by a deny rule of the user.
+    driver.frame(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call-1","is_error":true,"content":"no"}]}})).unwrap();
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::PermissionCancelled { id } if id == "changed")));
+    assert!(driver.pending.is_empty());
+}
+
+#[test]
+fn mode_change_applies_to_the_running_role() {
+    let def = RoleDef { access: Access::Write, ..def() };
+    let read = RoleDef { access: Access::Read, ..def.clone() };
+    use Applied::{Now, Restart};
+    for (def, start, changes, controls) in [
+        // In Bypass frag's hook allows everything, so Claude needs no other mode.
+        (&def, Mode::Ask, &[(Mode::Edits, Now), (Mode::Auto, Now), (Mode::Bypass, Now), (Mode::Plan, Now)][..], &["auto", "default"][..]),
+        (&def, Mode::Bypass, &[(Mode::Ask, Now), (Mode::Auto, Now)], &["default", "auto"]),
+        // Edit tools that are missing cannot come back.
+        (&def, Mode::Plan, &[(Mode::Plan, Now), (Mode::Auto, Restart), (Mode::Plan, Now)], &[]),
+        (&read, Mode::Ask, &[(Mode::Bypass, Now), (Mode::Plan, Now), (Mode::Auto, Now)], &[]),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut driver = launch_role(home.path(), &RoleStart { mode: start, ..role(def, None) });
+        for &(mode, applied) in changes { assert_eq!(driver.set_mode(mode).unwrap(), applied, "{start:?} to {mode:?}"); }
+        let writes = std::fs::read_to_string(home.path().join("writes")).unwrap_or_default();
+        let modes: Vec<_> = frames(&writes).map(|frame| {
+            assert_eq!(frame["request"]["subtype"], "set_permission_mode");
+            strings(&frame["request"]["mode"]).to_owned()
+        }).collect();
+        assert_eq!(modes, controls, "{start:?}");
+    }
 }
 
 #[test]
@@ -289,6 +484,7 @@ fn stdio_roundtrip_sends_sdk_ask_and_denial_reason() {
         match driver.poll().unwrap() {
             Some(DriverEvent::Request { id, request }) => {
                 assert_eq!(request.kind, OwnedKind::Command("git tag cb-ask".into()));
+                assert_eq!(driver.decide(&id, Decision::Ask).unwrap(), Decided::Card);
                 driver.decide(&id, Decision::Deny { reason: "needs review".into() }).unwrap();
             }
             Some(DriverEvent::Refused { what, reason }) => {

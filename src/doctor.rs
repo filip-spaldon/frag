@@ -130,6 +130,16 @@ fn protected(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// The user's allow rules that an agent applies before it asks frag, per agent. True: a rule among them
+/// publishes or deletes.
+pub fn own_rules(paths: &Paths) -> Vec<(AgentKind, bool, String)> {
+    AgentKind::ALL.into_iter().flat_map(|agent| {
+        let (risky, other): (Vec<_>, Vec<_>) = adapters::own_allow_rules(agent, paths).iter()
+            .map(|rule| crate::cli::plain(rule).to_string()).partition(|rule| crate::crew::policy::rule_allows_sensitive(rule));
+        [(agent, true, risky), (agent, false, other)]
+    }).filter(|(.., rules)| !rules.is_empty()).map(|(agent, risky, rules)| (agent, risky, rules.join(", "))).collect()
+}
+
 fn version(bin: &str) -> String {
     match crate::query_child::QueryChild::output(Command::new(bin).arg("--version"), &[], Instant::now() + Duration::from_secs(10)) {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
@@ -228,6 +238,12 @@ pub fn run(protected_only: bool) -> Result<()> {
         println!("{line}");
     }
 
+    let rules = own_rules(&ctx.paths);
+    if !rules.is_empty() { println!("own allow rules (a crew role runs these without asking frag):"); }
+    for (agent, risky, rules) in rules {
+        println!("  {}{agent}: {rules}", if risky { "warning: publishes or deletes unasked, " } else { "" });
+    }
+
     println!("memory:");
     if let Err(e) = crate::memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg) {
         println!("  sync warning: {e:#}");
@@ -308,6 +324,21 @@ mod tests {
         let lines = memory_folder(&paths);
         assert!(lines[0].ends_with(".agents/memory: ok (git)"), "{lines:?}");
         assert!(lines[1].contains("frag memory merge"), "{lines:?}");
+    }
+
+    #[test]
+    fn own_allow_rules_are_reported_with_a_warning() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        assert!(own_rules(&paths).is_empty());
+        fs::create_dir_all(d.path().join(".codex/rules")).unwrap();
+        fs::write(d.path().join(".codex/rules/default.rules"), "prefix_rule(pattern=[\"git\", [\"tag\", \"push\"]])").unwrap();
+        assert_eq!(own_rules(&paths), [(AgentKind::Codex, true, "command(git push)".into()), (AgentKind::Codex, false, "command(git tag)".into())]);
+        let entries = crate::settings::entries(&paths, &crate::config::Config::default(), crate::settings::Tab::Crew);
+        let [.., risky, other] = &entries[..] else { panic!("no rows") };
+        assert_eq!((risky.name.as_str(), risky.detail.as_str()), ("Codex rules", "publish or delete unasked: command(git push)"));
+        assert!(risky.note.is_some() && other.note.is_none());
+        assert_eq!(other.detail, "run unasked: command(git tag)");
     }
 
     #[test]

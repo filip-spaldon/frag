@@ -28,10 +28,140 @@ pub(crate) fn role_command(command: &mut Command, role: &RoleStart<'_>) -> Resul
     Ok(())
 }
 
-pub(crate) fn role_mode(_mode: Mode, access: Access) -> Value {
-    let sandbox = if access == Access::Read { "read-only" } else { "workspace-write" };
-    json!({"sandbox":sandbox,"approvalPolicy":"untrusted","approvalsReviewer":"user",
-        "config":{"sandbox_workspace_write.network_access":false}})
+/// The allow rules in `rules/*.rules`. What they match runs without a request and outside the sandbox.
+pub(super) fn own_allow_rules(root: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(root.join("rules")).into_iter().flatten().flatten();
+    let mut files: Vec<_> = entries.map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|e| e == "rules")).collect();
+    files.sort();
+    let mut out = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read(&file) else { continue };
+        for call in rule_calls(&rule_tokens(&String::from_utf8_lossy(&text))) {
+            let argument = |name: &str| call.iter().find_map(|argument| match argument {
+                [Token::Word(word), Token::Sign('='), value @ ..] if word == name => Some(value),
+                _ => None,
+            });
+            // Without a decision a rule allows.
+            if let Some([Token::Text(decision)]) = argument("decision") && decision != "allow" { continue; }
+            match argument("pattern").and_then(rule_commands) {
+                Some(commands) => out.extend(commands.iter().map(|command| format!("command({command})"))),
+                None => out.push(super::unreadable_rule(&file)),
+            }
+        }
+    }
+    out
+}
+
+/// The rule files are Starlark: strings, names and signs, with comments after `#`.
+#[derive(PartialEq)]
+enum Token { Text(String), Word(String), Sign(char) }
+
+fn rule_tokens(mut rest: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    while let Some(first) = rest.chars().next() {
+        match first {
+            '#' => rest = rest.find('\n').map_or("", |end| &rest[end..]),
+            '"' | '\'' => {
+                let long = first.to_string().repeat(3);
+                let quote = if rest.starts_with(&long) { long } else { first.to_string() };
+                rest = &rest[quote.len()..];
+                let mut text = String::new();
+                while !rest.is_empty() && !rest.starts_with(&quote) {
+                    let mut chars = rest.chars();
+                    let next = chars.next().filter(|c| *c != '\\').or_else(|| chars.next());
+                    text.extend(next);
+                    rest = chars.as_str();
+                }
+                rest = rest.strip_prefix(&quote).unwrap_or(rest);
+                out.push(Token::Text(text));
+            }
+            c if c.is_alphanumeric() || c == '_' => {
+                let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len());
+                out.push(Token::Word(rest[..end].into()));
+                rest = &rest[end..];
+            }
+            c => {
+                if !c.is_whitespace() { out.push(Token::Sign(c)); }
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+/// The arguments of each `prefix_rule(…)`.
+fn rule_calls(tokens: &[Token]) -> Vec<Vec<&[Token]>> {
+    tokens.split(|token| matches!(token, Token::Word(word) if word == "prefix_rule")).skip(1).map(|call| {
+        let (mut arguments, mut start, mut depth) = (Vec::new(), 1, 0);
+        for (at, token) in call.iter().enumerate() {
+            match token {
+                Token::Sign('(' | '[' | '{') => depth += 1,
+                Token::Sign(')' | ']' | '}') => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 || depth == 1 && *token == Token::Sign(',') {
+                arguments.extend(call.get(start..at));
+                start = at + 1;
+            }
+            if depth == 0 { break; }
+        }
+        arguments
+    }).collect()
+}
+
+/// The commands of a pattern: a list of words, or of lists of words to choose from.
+fn rule_commands(pattern: &[Token]) -> Option<Vec<String>> {
+    let [Token::Sign('['), words @ .., Token::Sign(']')] = pattern else { return None };
+    let mut commands = vec![String::new()];
+    let mut choice: Option<Vec<&str>> = None;
+    for token in words {
+        let found = match token {
+            Token::Sign('[') if choice.is_none() => { choice = Some(Vec::new()); continue }
+            Token::Sign(']') => choice.take()?,
+            Token::Sign(',') => continue,
+            Token::Text(word) => match &mut choice {
+                Some(choice) => { choice.push(word); continue }
+                None => vec![word.as_str()],
+            },
+            _ => return None,
+        };
+        commands = commands.iter().flat_map(|command| found.iter().map(move |word| {
+            let plain = !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || "_-./:=+,@%".contains(c));
+            let word = if plain { word.to_string() } else { format!("'{}'", word.replace('\'', r"'\''")) };
+            if command.is_empty() { word } else { format!("{command} {word}") }
+        })).collect();
+        if commands.len() > 64 { return None; }
+    }
+    (!words.is_empty() && !commands.is_empty()).then_some(commands)
+}
+
+fn role_sandbox(mode: Mode, access: Access) -> &'static str {
+    match mode {
+        _ if access == Access::Read => "read-only",
+        Mode::Plan => "read-only",
+        Mode::Ask | Mode::Edits | Mode::Auto => "workspace-write",
+        Mode::Bypass => "danger-full-access",
+    }
+}
+
+/// The limits of a role when its thread starts. Codex asks frag before each edit and command. With
+/// `never` nothing reaches frag, so only a role without limits gets it: not `tests` in Bypass.
+pub(crate) fn role_mode(mode: Mode, access: Access) -> Value {
+    let sandbox = role_sandbox(mode, access);
+    let never = mode == Mode::Bypass && access == Access::Write;
+    let config = if sandbox == "danger-full-access" { json!({}) } else { json!({"sandbox_workspace_write.network_access":false}) };
+    json!({"sandbox":sandbox,"approvalPolicy":if never { "never" } else { "untrusted" },"approvalsReviewer":"user","config":config})
+}
+
+/// The same limits for the next turns of a running thread. Its MCP servers keep their settings, and
+/// `never` would refuse their tools, so here Codex asks also in Bypass, where frag allows all.
+pub(crate) fn turn_mode(mode: Mode, access: Access) -> Value {
+    let sandbox = match role_sandbox(mode, access) {
+        "read-only" => json!({"type":"readOnly","networkAccess":false}),
+        "workspace-write" => json!({"type":"workspaceWrite","networkAccess":false}),
+        _ => json!({"type":"dangerFullAccess"}),
+    };
+    json!({"sandboxPolicy":sandbox,"approvalPolicy":"untrusted","approvalsReviewer":"user"})
 }
 
 pub struct CodexAdapter {

@@ -131,6 +131,28 @@ pub fn decide_request(mode: Mode, access: Access, subagents: bool, request: &Req
     }
 }
 
+/// Programs that run any other program, or publish and delete with the right argument.
+const OPEN_ENDED: &[&str] = &[
+    "git", "docker", "podman", "cargo", "npm", "pnpm", "yarn", "bun", "make", "just", "find", "env", "xargs", "command",
+    "exec", "eval", "nohup", "nice", "time", "timeout", "python", "python3", "node", "deno", "perl", "ruby",
+];
+
+/// Whether an agent's own allow rule, `command(<start of a command>)`, lets through a sensitive
+/// command, or cannot be read. Only for a warning: no request is decided with it.
+pub fn rule_allows_sensitive(rule: &str) -> bool {
+    let Some(start) = rule.strip_prefix("command(").and_then(|rest| rest.strip_suffix(')')) else {
+        return matches!(rule, "*" | "command") || rule.starts_with("unreadable");
+    };
+    let mut words = start.split_whitespace().filter(|word| !word.starts_with('-') && *word != "*");
+    let open_ended = match (words.next(), words.next()) {
+        (Some(program), None) => program.contains('*') || SHELLS.contains(&program) || OPEN_ENDED.contains(&program),
+        (None, _) => true,
+        _ => false,
+    };
+    // Anything may follow the start, so the crude scan is the right one.
+    open_ended || Place::new("/".into(), "/".into()).scan(start) == Class::Sensitive
+}
+
 /// Whether `path`, relative to the project, looks like a test file.
 pub fn test_file(path: &Path) -> bool {
     let mut parts = Vec::new();
@@ -2305,6 +2327,19 @@ mod tests {
             assert_eq!(decide_request(Mode::Auto, Access::Write, true, &request), Verdict::Card);
             assert!(matches!(decide_request(Mode::Bypass, Access::Read, true, &request), Verdict::Refuse(_)));
         }
+    }
+
+    #[test]
+    fn own_rules_that_publish_or_delete_are_risky() {
+        for rule in ["git push", "git", "git -C", "git *", "*", "", "rm", "rm -rf", "sudo", "gh", "npm publish", "bash", "bash -lc",
+            "/usr/bin/bash -c", "bash -lc 'git push'", "env", "python3 -c", "cargo"] {
+            assert!(rule_allows_sensitive(&format!("command({rule})")), "{rule}");
+        }
+        for rule in ["git tag", "git status", "cargo test", "npm test", "touch", "ls", "bash scripts/test.sh", "curl"] {
+            assert!(!rule_allows_sensitive(&format!("command({rule})")), "{rule}");
+        }
+        assert!(rule_allows_sensitive("unreadable rule in default.rules") && rule_allows_sensitive("*"));
+        assert!(!rule_allows_sensitive("mcp(notes/read)"));
     }
 
     #[test]

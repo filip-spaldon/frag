@@ -1,5 +1,7 @@
-use super::{Rpc, process};
+use super::{RoleStart, Rpc, process};
+use crate::{crew::def::{Access, Mode, RoleDef, RunRule}, model::AgentKind};
 use serde_json::json;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -186,4 +188,52 @@ fn process_reports_garbage_and_oversized_frames() -> anyhow::Result<()> {
     assert!(matches!(child.read_until(end), Some(process::Item::Fault(detail)) if detail.contains("exceeds")));
     assert!(matches!(child.read_until(end), Some(process::Item::Exited { .. })));
     Ok(())
+}
+
+/// Claude's arguments after those that every role has.
+fn claude_mode(mode: Mode, access: Access) -> Vec<String> {
+    let def = RoleDef { agent: AgentKind::Claude, model: String::new(), effort: String::new(), job: String::new(), access,
+        run: RunRule::OnRequest, subagents: true, lean: Some(false) };
+    let mut command = Command::new("claude");
+    crate::adapters::claude::role_command(&mut command, &RoleStart { role: "tester", def: &def, mode, cwd: Path::new("/project"),
+        resume: None, prompt: "", driver_id: "driver", session: "session" }).unwrap();
+    command.get_args().map(|arg| arg.to_str().unwrap().to_owned()).skip_while(|arg| arg != "--permission-mode").collect()
+}
+
+#[test]
+fn mode_table() {
+    const NO_EDITS: [&str; 2] = ["--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit"];
+    let limits = |sandbox: &str, approval: &str| {
+        let config = if sandbox == "danger-full-access" { json!({}) } else { json!({"sandbox_workspace_write.network_access":false}) };
+        json!({"sandbox":sandbox,"approvalPolicy":approval,"approvalsReviewer":"user","config":config})
+    };
+    let full = ["bypassPermissions", "--allow-dangerously-skip-permissions"];
+    for (mode, access, claude, codex) in [
+        (Mode::Ask, Access::Write, vec!["manual"], limits("workspace-write", "untrusted")),
+        (Mode::Edits, Access::Write, vec!["manual"], limits("workspace-write", "untrusted")),
+        (Mode::Auto, Access::Write, vec!["auto"], limits("workspace-write", "untrusted")),
+        (Mode::Plan, Access::Write, [&["manual"][..], &NO_EDITS].concat(), limits("read-only", "untrusted")),
+        (Mode::Bypass, Access::Write, full.to_vec(), limits("danger-full-access", "never")),
+        // Tests may write only tests, also in Bypass, so Codex has to go on asking.
+        (Mode::Auto, Access::Tests, vec!["auto"], limits("workspace-write", "untrusted")),
+        (Mode::Bypass, Access::Tests, full.to_vec(), limits("danger-full-access", "untrusted")),
+    ].into_iter().chain(Mode::ALL.map(|mode| // Reading is all a `read` role ever gets.
+        (mode, Access::Read, [&["manual"][..], &NO_EDITS].concat(), limits("read-only", "untrusted"))))
+    {
+        assert_eq!(claude_mode(mode, access), [&["--permission-mode"], &claude[..]].concat(), "{mode:?} {access:?}");
+        assert_eq!(crate::adapters::codex::role_mode(mode, access), codex, "{mode:?} {access:?}");
+    }
+    // Agy has one mode for all five. frag's policy makes the difference.
+    assert_eq!(crate::adapters::agy::acp_options("", ""), [("mode", "default")]);
+}
+
+#[test]
+fn codex_never_runs_without_asking() {
+    for mode in Mode::ALL {
+        for access in Access::ALL {
+            let never = crate::adapters::codex::role_mode(mode, access)["approvalPolicy"] == "never";
+            assert_eq!(never, mode == Mode::Bypass && access == Access::Write, "{mode:?} {access:?}");
+            assert_eq!(crate::adapters::codex::turn_mode(mode, access)["approvalPolicy"], "untrusted");
+        }
+    }
 }

@@ -468,7 +468,7 @@ pub fn workspace_entries(store: &Store, paths: &Paths, cfg: &Config) -> Vec<Entr
 }
 
 /// Each crew with its mode, then its roles, the Coordinator first. A crew that does not load
-/// shows why and opens `config.toml`.
+/// shows why and opens `config.toml`. Below stand the agents' own allow rules, which no mode changes.
 fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
     let mut out = Vec::new();
     for name in CrewDef::names(cfg) {
@@ -511,6 +511,13 @@ fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
             });
         }
     }
+    out.extend(crate::doctor::own_rules(paths).into_iter().map(|(agent, risky, rules)| Entry {
+        name: format!("{} rules", agent.name()),
+        detail: format!("{} unasked: {rules}", if risky { "publish or delete" } else { "run" }),
+        path: None,
+        kind: Kind::File,
+        note: risky.then(|| "frag cannot stop them".into()),
+    }));
     out
 }
 

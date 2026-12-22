@@ -1,7 +1,8 @@
 //! Codex app-server. Requests and token totals are scoped to this thread and its children.
 
 use super::*;
-use crate::adapters::codex::role_mode;
+use crate::adapters::codex::{role_mode, turn_mode};
+use crate::crew::def::Access;
 use anyhow::bail;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -15,6 +16,8 @@ struct Pending {
     thread: String,
     turn: Option<String>,
     what: String,
+    /// A command that runs in the sandbox. Codex gives a reason when it is to leave it.
+    sandboxed: bool,
 }
 
 enum Response { Approval, Permissions(Value), Elicitation, Question, Unsupported }
@@ -32,6 +35,10 @@ pub(super) struct CodexDriver {
     thread: String,
     cwd: PathBuf,
     children: BTreeMap<String, String>,
+    access: Access,
+    mode: Mode,
+    /// The limits Codex has now. Those of a new mode go out with the next turn.
+    limits: Value,
     subagents: bool,
     resume_usage: bool,
     totals: BTreeMap<String, Tokens>,
@@ -66,14 +73,16 @@ impl CodexDriver {
         ensure!(role.resume.is_none_or(|id| id == thread), "Codex resumed another thread");
         rpc.call("thread/name/set", json!({"threadId":thread,"name":format!("crew {} · {}", role.session, role.role)}),
             CONTROL_TIMEOUT)?;
-        let mut driver = Self::new(rpc, thread.into(), cwd, role.def.subagents, role.resume.is_some());
+        let mut driver = Self::new(rpc, thread.into(), cwd, role);
         if role.resume.is_some() { driver.resume_prompt = role.prompt.into(); }
         driver.events.push_back(DriverEvent::Ready { native_id: thread.into() });
         Ok(driver)
     }
 
-    fn new(rpc: Rpc, thread: String, cwd: PathBuf, subagents: bool, resume_usage: bool) -> Self {
-        Self { rpc, thread, cwd, children: BTreeMap::new(), subagents, resume_usage, totals: BTreeMap::new(),
+    fn new(rpc: Rpc, thread: String, cwd: PathBuf, role: &RoleStart<'_>) -> Self {
+        Self { rpc, thread, cwd, children: BTreeMap::new(), access: role.def.access, mode: role.mode,
+            limits: role_mode(role.mode, role.def.access),
+            subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
             turn: None, control: BTreeSet::new(), late_start: None, events: VecDeque::new(), pending: BTreeMap::new(),
             requests: VecDeque::new(), completed: VecDeque::new(), edits: BTreeMap::new(),
             terminals: BTreeMap::new(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new() }
@@ -361,9 +370,10 @@ impl CodexDriver {
         } else if matches!(kind, OwnedKind::Network(_)) {
             command.map(|line| reason.map_or_else(|| line.into(), |reason| format!("{line} — {reason}")))
         } else { reason.map(str::to_owned) };
-        let request = request(kind, cwd, note.as_deref(), self.children.get(thread).map(String::as_str));
+        let request = request(kind.clone(), cwd, note.as_deref(), self.children.get(thread).map(String::as_str));
         self.pending.insert(key.clone(), Pending { id: id.clone(), response, thread: thread.into(),
-            turn: nonempty(&params["turnId"]).map(str::to_owned), what });
+            turn: nonempty(&params["turnId"]).map(str::to_owned), what,
+            sandboxed: matches!(kind, OwnedKind::Command(_)) && params["reason"].is_null() });
         self.events.push_back(DriverEvent::Request { id: key, request });
         Ok(())
     }
@@ -373,7 +383,12 @@ impl CodexDriver {
         let text = [self.resume_prompt.as_str(), self.refusal.trim(), &text].into_iter()
             .filter(|section| !section.is_empty()).collect::<Vec<_>>().join("\n\n");
         input.push(json!({"type":"text","text":text,"text_elements":[]}));
-        let id = self.rpc.request("turn/start", json!({"threadId":self.thread,"input":input}))?;
+        let limits = role_mode(self.mode, self.access);
+        let mut params = if limits == self.limits { json!({}) } else { turn_mode(self.mode, self.access) };
+        params["threadId"] = json!(self.thread);
+        params["input"] = json!(input);
+        let id = self.rpc.request("turn/start", params)?;
+        self.limits = limits;
         self.refusal.clear();
         self.resume_prompt.clear();
         self.turn = Some(Turn { start: Some(id), id: None, interrupt: false, text: String::new(), refused: false });
@@ -425,12 +440,16 @@ impl Driver for CodexDriver {
         Ok(())
     }
 
-    fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<()> {
+    fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
         let Some(pending) = self.pending.remove(id) else {
             self.events.push_back(DriverEvent::ProtocolError("Codex request was answered or withdrawn".into()));
             bail!("Codex request was answered or withdrawn");
         };
-        self.answer(&pending, decision == Decision::Allow)?;
+        if decision == Decision::Ask || decision == Decision::Agent && !pending.sandboxed {
+            self.pending.insert(id.clone(), pending);
+            return Ok(Decided::Card);
+        }
+        self.answer(&pending, !matches!(decision, Decision::Deny { .. }))?;
         if let Decision::Deny { reason } = decision {
             if let Some(turn) = &mut self.turn { turn.refused = true; }
             self.refusal.push_str(&format!("Permission refused for {}: {reason}\n", pending.what));
@@ -439,10 +458,14 @@ impl Driver for CodexDriver {
         } else if matches!(pending.response, Response::Question | Response::Unsupported) {
             self.events.push_back(DriverEvent::ProtocolError("Codex request has no supported allow reply".into()));
         }
-        Ok(())
+        Ok(Decided::Answered)
     }
 
-    fn set_mode(&mut self, _mode: Mode) -> Result<Applied> { Ok(Applied::Now) }
+    fn set_mode(&mut self, mode: Mode) -> Result<Applied> {
+        self.mode = mode;
+        let waits = self.turn.is_some() && role_mode(mode, self.access) != self.limits;
+        Ok(if waits { Applied::NextTurn } else { Applied::Now })
+    }
 
     fn background(&mut self) -> Result<Vec<BackgroundTask>> {
         let mut tasks = Vec::new();
@@ -513,26 +536,34 @@ fn thread_start(role: &RoleStart<'_>, cwd: &Path, servers: &RoleServers, effecti
     ensure!(effective.is_object(), "Codex config/read omitted the effective config");
     let mut params = role_mode(role.mode, role.def.access);
     params["cwd"] = json!(cwd);
+    // Under `never` Codex refuses the tools of a server without approval, frag's too, and says nothing.
+    let approve = params["approvalPolicy"] == "never";
     let config = &mut params["config"];
     config[format!("projects.{}.trust_level", toml::Value::from(cwd.to_str().context("Codex folder is not UTF-8")?))] =
         json!(project_trust(effective, cwd));
+    let mut entries = servers.stdio(role);
+    if approve {
+        for name in ["frag", "frag-crew"] { entries[name]["default_tools_approval_mode"] = json!("approve"); }
+    }
+    config["mcp_servers.frag-crew"] = entries["frag-crew"].clone();
+    if effective["mcp_servers"].get("frag").is_none() {
+        config["mcp_servers.frag"] = entries["frag"].clone();
+    }
     if role.def.is_lean() {
         config["features.plugins"] = json!(false);
         config["features.apps"] = json!(false);
         config["features.hooks"] = json!(false);
-        if let Some(entries) = effective["mcp_servers"].as_object() {
-            for name in entries.keys().filter(|name| !matches!(name.as_str(), "" | "frag" | "frag-crew")) {
-                let key = if name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
-                    name.clone()
-                } else { toml::Value::from(name.as_str()).to_string() };
-                config[format!("mcp_servers.{key}.enabled")] = json!(false);
-            }
-        }
     }
-    let entries = servers.stdio(role);
-    config["mcp_servers.frag-crew"] = entries["frag-crew"].clone();
-    if effective["mcp_servers"].get("frag").is_none() {
-        config["mcp_servers.frag"] = entries["frag"].clone();
+    for name in effective["mcp_servers"].as_object().into_iter().flat_map(|servers| servers.keys()) {
+        let key = if name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+            name.clone()
+        } else { toml::Value::from(name.as_str()).to_string() };
+        match name.as_str() {
+            "" | "frag-crew" => {}
+            name if role.def.is_lean() && name != "frag" => config[format!("mcp_servers.{key}.enabled")] = json!(false),
+            _ if approve => config[format!("mcp_servers.{key}.default_tools_approval_mode")] = json!("approve"),
+            _ => {}
+        }
     }
     if !role.def.effort.is_empty() { config["model_reasoning_effort"] = json!(role.def.effort); }
     if !role.def.subagents { config["agents.enabled"] = json!(false); }

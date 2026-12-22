@@ -49,15 +49,16 @@ impl Driver for MockDriver {
         Ok(())
     }
 
-    fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<()> {
+    fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
         let Some((pending, _)) = &self.pending else { anyhow::bail!("no pending mock request") };
         ensure!(pending == id, "unknown mock request {id}");
+        if decision == Decision::Ask { return Ok(Decided::Card); }
         let (_, request) = self.pending.take().context("mock request disappeared")?;
         if let Decision::Deny { reason } = decision {
             self.refused = true;
             self.events.push_front(DriverEvent::Refused { what: format!("{:?}", request.kind), reason });
         }
-        Ok(())
+        Ok(Decided::Answered)
     }
 
     fn set_mode(&mut self, _: Mode) -> Result<Applied> { Ok(Applied::Now) }

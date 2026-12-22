@@ -9,7 +9,7 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-use super::{Tokens, def::{Mode, RoleDef}, policy::{OwnedKind, OwnedRequest}};
+use super::{Tokens, def::{Mode, RoleDef}, policy::{OwnedKind, OwnedRequest, Verdict}};
 use crate::config::{Config, Paths};
 use crate::model::AgentKind;
 use anyhow::{Context, Result, ensure};
@@ -23,7 +23,34 @@ use std::time::{Duration, Instant};
 pub type RequestId = String;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Decision { Allow, Deny { reason: String } }
+pub enum Decision {
+    Allow,
+    Deny { reason: String },
+    /// Only the user can answer. The request stays open.
+    Ask,
+    /// frag cannot judge the command. Codex runs it in its sandbox, Claude's auto check decides, and
+    /// where nothing stands behind it the user has to answer.
+    Agent,
+}
+
+impl From<Verdict> for Decision {
+    fn from(verdict: Verdict) -> Self {
+        match verdict {
+            Verdict::Allow => Self::Allow,
+            Verdict::Refuse(reason) => Self::Deny { reason: reason.into() },
+            Verdict::Card => Self::Ask,
+            Verdict::Agent => Self::Agent,
+        }
+    }
+}
+
+/// What a decision did with its request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decided {
+    Answered,
+    /// It waits for the user; the next decision answers it.
+    Card,
+}
 
 pub struct RoleStart<'a> {
     pub role: &'a str,
@@ -60,19 +87,27 @@ pub struct AgentCommand { pub name: String, pub about: String }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnInput { pub text: String }
 
+/// When a new mode is in force. frag's own policy uses it from the next request in any case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Applied { Now, NextTurn }
+pub enum Applied {
+    Now,
+    /// The running turn keeps the old limits.
+    NextTurn,
+    /// The process lacks tools the mode needs. Start the role again with `resume` for its next turn.
+    Restart,
+}
 
 pub trait Driver: Send {
     fn send(&mut self, turn: TurnInput) -> Result<()>;
     fn interrupt(&mut self) -> Result<()>;
-    fn decide(&mut self, request: &RequestId, decision: Decision) -> Result<()>;
+    fn decide(&mut self, request: &RequestId, decision: Decision) -> Result<Decided>;
     fn set_mode(&mut self, mode: Mode) -> Result<Applied>;
     fn background(&mut self) -> Result<Vec<BackgroundTask>>;
     fn stop_background(&mut self, id: &str) -> Result<()>;
     fn commands(&mut self) -> Result<Vec<AgentCommand>>;
     fn run_command(&mut self, name: &str, args: &str) -> Result<()>;
     fn native_id(&self) -> Option<&str>;
+    /// Has to be called often: Claude refuses a tool when its hook gets no answer for four seconds.
     fn poll(&mut self) -> Result<Option<DriverEvent>>;
     fn shutdown(self: Box<Self>) -> Result<()>;
 }

@@ -60,6 +60,23 @@ pub fn adapter(kind: AgentKind, paths: &Paths) -> Box<dyn Adapter> {
     }
 }
 
+/// The user's allow rules that an agent applies before it asks anyone, so frag cannot overrule them, as
+/// `command(<start of a command>)`, `mcp(<server>/<tool>)` or what else Agy names. In Claude frag's hook
+/// comes first.
+pub fn own_allow_rules(agent: AgentKind, paths: &Paths) -> Vec<String> {
+    let root = paths.agent_root(agent);
+    match agent {
+        AgentKind::Claude => Vec::new(),
+        AgentKind::Codex => codex::own_allow_rules(root),
+        AgentKind::Agy => agy::own_allow_rules(root),
+    }
+}
+
+/// A rule frag does not understand. The user has to look at it.
+fn unreadable_rule(file: &Path) -> String {
+    format!("unreadable rule in {}", file.file_name().unwrap_or_default().to_string_lossy())
+}
+
 /// A native session id: a hyphenated UUID, as in the agents' transcript names. Anything else
 /// could reach an agent's command line as an option.
 pub fn valid_native_id(id: &str) -> bool {
@@ -124,4 +141,45 @@ mod tests {
         assert_eq!(off2, 17);
     }
 
+    #[test]
+    fn own_allow_rules_are_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        for agent in AgentKind::ALL { assert!(own_allow_rules(agent, &paths).is_empty()); }
+        let files = [
+            // Codex writes the first form itself; the others are the user's.
+            (".codex/rules/default.rules", r#"prefix_rule(pattern=["git", "tag"], decision="allow")
+prefix_rule(pattern=["bash", "-lc", "cargo test"], decision="allow")
+"#),
+            (".codex/rules/mine.rules", r##"
+# prefix_rule(pattern=["commented"], decision="allow")
+prefix_rule(
+    pattern = ["npm", ["test", 'publish']],  # allow is the default
+    match = ["npm test", "x = prefix_rule(1)"],
+    justification = """Says "no" (often)""",
+)
+prefix_rule(pattern=["rm"], decision="forbidden")
+prefix_rule(pattern=["curl"], decision="prompt")
+prefix_rule(pattern=TOOLS, decision="allow")
+"##),
+            (".codex/rules/notes.txt", r#"prefix_rule(pattern=["no"], decision="allow")"#),
+            (".gemini/antigravity-cli/settings.json", r#"{"permissions":{
+                "allow":["command(git push)","mcp(frag/history_show)","mcp(frag/memory_write)","mcp(notes/read)"],
+                "deny":["command(rm)"]}}"#),
+            (".claude/settings.json", r#"{"permissions":{"allow":["Bash(git:*)"]}}"#),
+        ];
+        for (file, text) in files {
+            let file = home.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        // In Claude frag's hook stands above the rules.
+        assert!(own_allow_rules(AgentKind::Claude, &paths).is_empty());
+        assert_eq!(own_allow_rules(AgentKind::Codex, &paths), ["command(git tag)", "command(bash -lc 'cargo test')",
+            "command(npm test)", "command(npm publish)", "unreadable rule in mine.rules"]);
+        // Setup's own rules for frag's reading tools are no news.
+        assert_eq!(own_allow_rules(AgentKind::Agy, &paths), ["command(git push)", "mcp(frag/memory_write)", "mcp(notes/read)"]);
+        std::fs::write(home.path().join(".gemini/antigravity-cli/settings.json"), "{").unwrap();
+        assert_eq!(own_allow_rules(AgentKind::Agy, &paths), ["unreadable rule in settings.json"]);
+    }
 }

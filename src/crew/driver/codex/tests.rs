@@ -2,9 +2,14 @@ use super::*;
 use crate::{crew::def::{Access, RoleDef, RunRule}, model::AgentKind};
 
 /// The role's own folder differs from the `/project` the fixtures name. The child repeats what it is sent.
-fn replay() -> Result<CodexDriver> {
+fn replay() -> Result<CodexDriver> { replay_role(Mode::Auto) }
+
+fn replay_role(mode: Mode) -> Result<CodexDriver> {
     let rpc = Rpc::spawn(&mut Command::new("cat"), false)?;
-    Ok(CodexDriver::new(rpc, "role-thread".into(), "/role".into(), true, false))
+    let def = RoleDef { subagents: true, ..role_def(Access::Write) };
+    let role = RoleStart { role: "tester", def: &def, mode, cwd: Path::new("/role"), resume: None,
+        prompt: "", driver_id: "driver", session: "session" };
+    Ok(CodexDriver::new(rpc, "role-thread".into(), "/role".into(), &role))
 }
 
 fn sent(driver: &mut CodexDriver) -> Value {
@@ -303,6 +308,83 @@ fn lean_role_starts_without_foreign_servers_and_plugins() -> Result<()> {
             assert_eq!(params["developerInstructions"], "Native instructions\n\nCheck the changes");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn the_sandbox_holds_what_frag_cannot_judge() -> Result<()> {
+    let mut driver = replay()?;
+    driver.frame(command_request(1, "role-thread"))?;
+    assert_eq!(driver.decide(&"1".into(), Decision::Agent)?, Decided::Answered);
+    assert_eq!(sent(&mut driver), json!({"id":1,"result":{"decision":"accept"}}));
+
+    // With a reason the command is to leave the sandbox. Then, and for all but a command, the user answers.
+    let mut escalated = command_request(2, "role-thread");
+    escalated["params"]["reason"] = json!("Retry the failed push with escalated permissions, as requested.");
+    let unknown = json!({"id":3,"method":"item/permissions/requestApproval","params":{"threadId":"role-thread","permissions":{}}});
+    for (id, frame) in [("2", escalated), ("3", unknown)] {
+        driver.frame(frame)?;
+        assert_eq!(driver.decide(&id.into(), Decision::Agent)?, Decided::Card);
+        assert_eq!(driver.decide(&id.into(), Decision::Ask)?, Decided::Card);
+        assert_eq!(driver.decide(&id.into(), Decision::Deny { reason: "no".into() })?, Decided::Answered);
+        assert_eq!(sent(&mut driver)["id"].to_string(), id);
+    }
+    Ok(())
+}
+
+#[test]
+fn mode_change_applies_to_the_running_role() -> Result<()> {
+    let mut driver = replay()?;
+    let turn = |driver: &mut CodexDriver| -> Result<Value> {
+        driver.turn = None;
+        driver.send(TurnInput { text: "go".into() })?;
+        let mut params = sent(driver)["params"].take();
+        let params = params.as_object_mut().unwrap();
+        assert!(params.remove("input").is_some() && params.remove("threadId").is_some());
+        Ok(json!(params))
+    };
+    assert_eq!(turn(&mut driver)?, json!({}));
+    // The same limits in Codex, so frag's policy is all that changes.
+    for mode in [Mode::Ask, Mode::Edits, Mode::Auto] { assert_eq!(driver.set_mode(mode)?, Applied::Now); }
+    // The sandbox of a running turn stays.
+    assert_eq!(driver.set_mode(Mode::Plan)?, Applied::NextTurn);
+    assert_eq!(driver.set_mode(Mode::Auto)?, Applied::Now);
+    assert_eq!(driver.set_mode(Mode::Plan)?, Applied::NextTurn);
+    let limits = |sandbox: Value| json!({"sandboxPolicy":sandbox,"approvalPolicy":"untrusted","approvalsReviewer":"user"});
+    assert_eq!(turn(&mut driver)?, limits(json!({"type":"readOnly","networkAccess":false})));
+    assert_eq!(turn(&mut driver)?, json!({}));
+    driver.turn = None;
+    assert_eq!(driver.set_mode(Mode::Bypass)?, Applied::Now);
+    assert_eq!(turn(&mut driver)?, limits(json!({"type":"dangerFullAccess"})));
+    assert_eq!(driver.set_mode(Mode::Edits)?, Applied::NextTurn);
+    assert_eq!(turn(&mut driver)?, limits(json!({"type":"workspaceWrite","networkAccess":false})));
+
+    // A turn that never asks goes on so.
+    let mut driver = replay_role(Mode::Bypass)?;
+    turn(&mut driver)?;
+    assert_eq!(driver.set_mode(Mode::Ask)?, Applied::NextTurn);
+    assert_eq!(turn(&mut driver)?["approvalPolicy"], "untrusted");
+    Ok(())
+}
+
+#[test]
+fn bypass_approves_the_tools_codex_would_refuse() -> Result<()> {
+    let effective = json!({"mcp_servers":{"frag":{},"notes":{},"foreign.server":{}}});
+    let servers = RoleServers { program: "/stub/frag".into() };
+    let approvals = |mode, lean| -> Result<Vec<String>> {
+        let def = RoleDef { lean: Some(lean), ..role_def(Access::Write) };
+        let role = RoleStart { role: "tester", def: &def, mode, cwd: Path::new("/project"), resume: None,
+            prompt: "", driver_id: "driver", session: "session" };
+        let (_, params) = thread_start(&role, role.cwd, &servers, &effective)?;
+        let mut names: Vec<_> = params["config"].as_object().unwrap().iter()
+            .filter(|(key, value)| key.ends_with(".default_tools_approval_mode") && **value == "approve"
+                || value["default_tools_approval_mode"] == "approve").map(|(key, _)| key.replace(".default_tools_approval_mode", "")).collect();
+        names.sort();
+        Ok(names)
+    };
+    assert_eq!(approvals(Mode::Bypass, false)?, ["mcp_servers.\"foreign.server\"", "mcp_servers.frag", "mcp_servers.frag-crew", "mcp_servers.notes"]);
+    assert_eq!(approvals(Mode::Bypass, true)?, ["mcp_servers.frag", "mcp_servers.frag-crew"]);
+    assert!(approvals(Mode::Auto, false)?.is_empty());
     Ok(())
 }
 

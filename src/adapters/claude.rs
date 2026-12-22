@@ -18,20 +18,29 @@ use std::process::Command;
 pub(crate) fn role_command(command: &mut Command, role: &RoleStart<'_>) -> Result<()> {
     command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]);
-    let (mode_args, mut disabled) = role_mode_args(role.mode, role.def.access);
-    command.args(mode_args);
+    let mode = role_mode(role.mode, role.def.access);
+    command.args(["--permission-mode", mode]);
+    if mode == "bypassPermissions" { command.arg("--allow-dangerously-skip-permissions"); }
     if let Some(id) = role.resume { command.args(["--resume", id]); }
     if !role.def.model.is_empty() { command.args(["--model", &role.def.model]); }
     if !role.def.effort.is_empty() { command.args(["--effort", &role.def.effort]); }
     if role.def.is_lean() { command.arg("--strict-mcp-config"); }
+    let mut disabled = Vec::new();
+    if role.def.access == Access::Read || role.mode == Mode::Plan { disabled.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"]); }
     if !role.def.subagents { disabled.extend(["Task", "Agent"]); }
     if !disabled.is_empty() { command.arg("--disallowedTools").arg(disabled.join(",")); }
     Ok(())
 }
 
-fn role_mode_args(_: Mode, access: Access) -> ([&'static str; 2], Vec<&'static str>) {
-    let disabled = if access == Access::Read { vec!["Edit", "Write", "MultiEdit", "NotebookEdit"] } else { Vec::new() };
-    (["--permission-mode", "manual"], disabled)
+/// Claude's permission mode. frag's hook decides before every tool in each of them; `auto` adds
+/// Claude's own check for what frag cannot judge.
+pub(crate) fn role_mode(mode: Mode, access: Access) -> &'static str {
+    match mode {
+        _ if access == Access::Read => "manual",
+        Mode::Ask | Mode::Edits | Mode::Plan => "manual",
+        Mode::Auto => "auto",
+        Mode::Bypass => "bypassPermissions",
+    }
 }
 
 /// Files for the role's process. Every user can read the arguments of a process, so nothing private

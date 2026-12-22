@@ -404,7 +404,18 @@ pub(crate) fn role_command(command: &mut std::process::Command) {
     command.args(["acp", "--disable-telemetry"]);
 }
 
-pub(crate) fn acp_model_options<'a>(model: &'a str, effort: &'a str) -> Vec<(&'static str, &'a str)> {
+/// `permissions.allow` of the user's settings, without the rules of `frag setup`.
+pub(super) fn own_allow_rules(root: &Path) -> Vec<String> {
+    let file = root.join("antigravity-cli/settings.json");
+    let Ok(text) = std::fs::read(&file) else { return Vec::new() };
+    let Ok(settings) = serde_json::from_slice::<Value>(&text) else { return vec![super::unreadable_rule(&file)] };
+    let own = |rule: &&str| !crate::setup::READ_TOOLS.iter().any(|tool| **rule == format!("mcp(frag/{tool})"));
+    settings["permissions"]["allow"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(own)
+        .map(str::to_owned).collect()
+}
+
+/// The settings of a role's session. In `default` Agy asks before every action, so all modes are frag's.
+pub(crate) fn acp_options<'a>(model: &'a str, effort: &'a str) -> Vec<(&'static str, &'a str)> {
     let (model, variant) = catalog::split_variant(model).unwrap_or((model, ""));
     let effort = if effort.is_empty() { variant } else { effort };
     let mut options = Vec::new();
@@ -412,6 +423,7 @@ pub(crate) fn acp_model_options<'a>(model: &'a str, effort: &'a str) -> Vec<(&'s
     if !effort.is_empty() && !model.starts_with("gemini-pro-orchestrator") {
         options.push(("thought_level", effort));
     }
+    options.push(("mode", "default"));
     options
 }
 

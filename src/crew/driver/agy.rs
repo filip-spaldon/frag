@@ -1,8 +1,7 @@
 //! Antigravity Agent Client Protocol. Agy keeps background commands inside their turn.
 
 use super::*;
-use crate::adapters::agy::acp_model_options;
-use crate::crew::def::Access;
+use crate::adapters::agy::acp_options;
 use anyhow::bail;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -34,8 +33,6 @@ pub(super) struct AgyDriver {
     rpc: Rpc,
     session: String,
     cwd: PathBuf,
-    access: Access,
-    native_mode: &'static str,
     preamble: String,
     active: Option<u64>,
     latest_usage: Option<Tokens>,
@@ -91,9 +88,7 @@ impl AgyDriver {
         };
         ensure!(crate::adapters::valid_native_id(&session), "invalid Antigravity session id");
         let mut config = opened["configOptions"].clone();
-        let native_mode = mode_option(role.mode, role.def.access);
-        let mut options = acp_model_options(&role.def.model, &role.def.effort);
-        options.push(("mode", native_mode));
+        let options = acp_options(&role.def.model, &role.def.effort);
         for &(key, value) in &options {
             apply_option(&mut rpc, &session, &mut config, key, value)?;
         }
@@ -102,7 +97,7 @@ impl AgyDriver {
         }
         let events = VecDeque::from([DriverEvent::Ready { native_id: session.clone() }]);
         Ok(Self {
-            rpc, session, cwd: role.cwd.to_owned(), access: role.def.access, native_mode,
+            rpc, session, cwd: role.cwd.to_owned(),
             preamble: role.prompt.into(),
             active: None, latest_usage: None, refused: false, refusal_reason: None,
             text: String::new(), progress: String::new(), commands: Vec::new(), permissions: BTreeMap::new(),
@@ -390,13 +385,18 @@ impl Driver for AgyDriver {
         Ok(())
     }
 
-    fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<()> {
+    fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
         let Some(permission) = self.permissions.get(id) else {
             let error = "unknown or answered ACP permission request";
             self.events.push_back(DriverEvent::ProtocolError(error.into()));
             bail!("{error}");
         };
-        let denial = match decision { Decision::Allow => None, Decision::Deny { reason } => Some(reason) };
+        let denial = match decision {
+            Decision::Allow => None,
+            Decision::Deny { reason } => Some(reason),
+            // Antigravity has neither a sandbox nor a check of its own.
+            Decision::Ask | Decision::Agent => return Ok(Decided::Card),
+        };
         let reply = if permission.raw_id.is_null() {
             self.events.push_back(DriverEvent::ProtocolError("cannot reply to ACP request without a valid id".into()));
             Ok(())
@@ -427,12 +427,10 @@ impl Driver for AgyDriver {
             }
             self.events.push_back(DriverEvent::Refused { what, reason });
         }
-        Ok(())
+        Ok(Decided::Answered)
     }
 
-    fn set_mode(&mut self, mode: Mode) -> Result<Applied> {
-        Ok(if mode_option(mode, self.access) == self.native_mode { Applied::Now } else { Applied::NextTurn })
-    }
+    fn set_mode(&mut self, _: Mode) -> Result<Applied> { Ok(Applied::Now) }
 
     fn background(&mut self) -> Result<Vec<BackgroundTask>> {
         Ok(self.tools.iter().filter(|(_, tool)| tool.running).filter_map(|(id, tool)| {
@@ -474,7 +472,6 @@ impl Driver for AgyDriver {
     }
 }
 
-fn mode_option(_: Mode, _: Access) -> &'static str { "default" }
 
 fn apply_option(rpc: &mut Rpc, session: &str, config: &mut Value, key: &str, value: &str) -> Result<()> {
     if !current_option(config, key, value) {

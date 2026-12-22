@@ -1,5 +1,5 @@
 use super::*;
-use crate::{crew::def::{RoleDef, RunRule}, model::AgentKind};
+use crate::{crew::def::{Access, RoleDef, RunRule}, model::AgentKind};
 
 const ROOT: &str = "11111111-1111-4111-8111-111111111111";
 const CHILD: &str = "22222222-2222-4222-8222-222222222222";
@@ -207,6 +207,25 @@ fn refusal_ends_turn_and_keeps_reason_for_the_next_prompt() -> Result<()> {
     assert!(!end_turn(&mut driver)?);
     driver.send(TurnInput { text: "second turn".into() })?;
     assert_eq!(echo(&mut driver)["text"], "Previous permission refused: outside edits are forbidden.\n\nsecond turn");
+    Ok(())
+}
+
+#[test]
+fn only_the_user_answers_what_frag_cannot_judge() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    let id = ask(&mut driver, "41", "command-1")?;
+    for decision in [Decision::Agent, Decision::Ask] { assert_eq!(driver.decide(&id, decision)?, Decided::Card); }
+    assert_eq!(driver.decide(&id, Decision::Allow)?, Decided::Answered);
+    assert_eq!(echo(&mut driver)["reply"]["result"]["outcome"]["outcome"], "selected");
+    Ok(())
+}
+
+#[test]
+fn mode_change_applies_to_the_running_role() -> Result<()> {
+    // Agy asks before every action in each mode. The mode is frag's alone.
+    let mut driver = stub(None)?;
+    for mode in Mode::ALL { assert_eq!(driver.set_mode(mode)?, Applied::Now); }
     Ok(())
 }
 

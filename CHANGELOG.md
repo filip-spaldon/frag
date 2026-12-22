@@ -36,6 +36,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - Crew drivers for Claude, Codex and Agy report permission prompts, refusals, command exit codes,
   background tasks and role token usage. Lean Claude and Codex roles keep frag's MCP tools and
   suppress foreign servers. The rebuilt crew is still being wired up.
+- The five crew modes mean the same in Claude, Codex and Agy: frag decides before every tool. Settings → Crew and
+  `frag doctor` list the user's own allow rules of Codex and Agy that no mode can stop, with a warning for those that
+  publish or delete.
 - `frag-server`: idempotent session upload and tombstone deletion by source
   (`/v1/workspaces/{ws}/sessions/by-source/{source}`), unified text search over notes and session
   turns (`POST /v1/workspaces/{ws}/search`), and deterministic 6,000-character workspace project

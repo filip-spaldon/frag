@@ -271,6 +271,11 @@ enum MemoryCmd {
         #[arg(long)]
         apply: bool,
     },
+    /// Merge the older memory folders into ~/.agents/memory (report only unless --apply is passed)
+    Merge {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Rebuild the memory SQLite FTS5 index from Markdown files
     Reindex,
     /// Print memory index statistics and broken wikilinks
@@ -481,6 +486,7 @@ pub fn run() -> Result<()> {
             MemoryCmd::Capture { session, all, llm, dry_run, quiet } => cli::memory_capture(session, all, llm, dry_run, quiet),
             MemoryCmd::Consolidate { project, llm, dry_run } => cli::memory_consolidate(project, llm, dry_run),
             MemoryCmd::Sweep { apply } => cli::memory_sweep(apply),
+            MemoryCmd::Merge { apply } => cli::memory_merge(apply),
             MemoryCmd::Reindex => cli::memory_reindex(),
             MemoryCmd::Stats => cli::memory_stats(),
         },

@@ -18,7 +18,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   matching. A command runs without a question only if its whole text is in a small plain grammar and
   every program, option and operand is in a table; everything else asks.
 
+- `frag memory merge [--apply]`: report, then merge frag's, OpenCode's, Claude's and Codex's memory
+  notes into the shared memory, with a pick for every conflict. Sources are not changed.
+
 ### Changed
+- Memory notes now live in `~/.agents/memory`, shared by all agents (was `~/.config/frag/memory`).
+  Older notes show up after `frag memory merge --apply`.
 - Create a fresh version 10 store with session links, a sync outbox and the rebuilt crew schema.
   Older databases stay in place and the error points to `frag reset`.
 - Index only sessions used since the store was created. `frag import` lists and brings older ones.

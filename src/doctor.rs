@@ -213,9 +213,12 @@ pub fn run(protected_only: bool) -> Result<()> {
     println!("ingest: {files} transcripts, {unknown} unknown records");
 
     println!("shared layer ({}):", ctx.paths.config_dir.display());
-    for rel in ["config.toml", "AGENTS.md", "memory"] {
+    for rel in ["config.toml", "AGENTS.md"] {
         let ok = ctx.paths.config_dir.join(rel).exists();
         println!("  {rel}: {}", if ok { "ok" } else { "MISSING" });
+    }
+    for line in memory_folder(&ctx.paths) {
+        println!("  {line}");
     }
 
     if let Some(warning) = obsolete_transfer_warning(&ctx.paths) {
@@ -254,6 +257,22 @@ pub fn run(protected_only: bool) -> Result<()> {
     Ok(())
 }
 
+/// The shared memory folder, and the old one while it is still there.
+fn memory_folder(paths: &Paths) -> Vec<String> {
+    let dir = paths.memory_dir();
+    let state = match (dir.is_dir(), dir.join(".git").exists()) {
+        (false, _) => "MISSING",
+        (true, false) => "ok",
+        (true, true) => "ok (git)",
+    };
+    let mut lines = vec![format!("{}: {state}", dir.display())];
+    let old = paths.config_dir.join("memory");
+    if old.is_dir() {
+        lines.push(format!("older notes in {}: see `frag memory merge`", old.display()));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +296,19 @@ mod tests {
         assert!(warning.contains("[transfer] summary_command to [memory] llm_command"), "{warning}");
         assert!(warning.contains("[transfer] fallback_summary_command to [memory] llm_fallback_command"), "{warning}");
         assert!(warning.contains("including empty arrays"), "{warning}");
+    }
+
+    #[test]
+    fn reports_the_shared_memory_and_unmerged_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let lines = memory_folder(&paths);
+        assert!(lines[0].ends_with(".agents/memory: MISSING") && lines.len() == 1, "{lines:?}");
+        fs::create_dir_all(paths.memory_dir().join(".git")).unwrap();
+        fs::create_dir_all(paths.config_dir.join("memory")).unwrap();
+        let lines = memory_folder(&paths);
+        assert!(lines[0].ends_with(".agents/memory: ok (git)"), "{lines:?}");
+        assert!(lines[1].contains("frag memory merge"), "{lines:?}");
     }
 
     #[test]

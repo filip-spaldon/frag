@@ -98,8 +98,9 @@ impl Paths {
         Ok(())
     }
 
+    /// The memory all agents share. Write into it only through `fs_safe::memory_file`.
     pub fn memory_dir(&self) -> PathBuf {
-        self.config_dir.join("memory")
+        self.home.join(".agents/memory")
     }
 
     pub fn memory_episodes_dir(&self) -> PathBuf {

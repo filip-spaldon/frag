@@ -63,6 +63,8 @@ pub struct Runner {
     /// Paused or done.
     halted: Option<State>,
     state: State,
+    /// What the agents run without asking frag, as the user was told.
+    unasked: BTreeSet<(AgentKind, String)>,
     /// When `watch` looked last, and the last tool call it saw.
     looked: i64,
     last_call: i64,
@@ -81,7 +83,7 @@ struct Live {
     events: VecDeque<DriverEvent>,
     turn: Option<Turn>,
     grants: Vec<Grant>,
-    /// The process has to start again before its next turn.
+    /// The process has to start again before its next turn. Until then no turn of it has tools of the crew.
     restart: bool,
     /// What a new native session has to know, for its first text.
     preface: String,
@@ -163,7 +165,7 @@ impl Runner {
     fn build(store: Store, paths: &Paths, cfg: &Config, session: String, saved: db::Saved, locks: [ActiveSessionLock; 2]) -> Self {
         let db::Saved { state, def, flow, recorder } = saved;
         Self { store, paths: paths.clone(), session, def, flow, recorder, roles: BTreeMap::new(), todo: None, limits: BTreeMap::new(),
-            given_up: BTreeSet::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, looked: 0, last_call: 0,
+            given_up: BTreeSet::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, unasked: BTreeSet::new(), looked: 0, last_call: 0,
             scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start), clock: Box::new(now_ms), locks }
     }
 

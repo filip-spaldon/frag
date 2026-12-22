@@ -8,6 +8,7 @@ use crate::noise::{self, Class};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -28,15 +29,66 @@ pub(crate) fn role_command(command: &mut Command, role: &RoleStart<'_>) -> Resul
     Ok(())
 }
 
-/// The allow rules in `rules/*.rules`. What they match runs without a request and outside the sandbox.
+/// What runs without a request in every folder: the user's allow rules and approved MCP tools.
 pub(super) fn own_allow_rules(root: &Path) -> Vec<String> {
-    let entries = std::fs::read_dir(root.join("rules")).into_iter().flatten().flatten();
-    let mut files: Vec<_> = entries.map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|e| e == "rules")).collect();
+    let mut out = allow_rules(root);
+    let file = root.join("config.toml");
+    match std::fs::read_to_string(&file).map(|text| toml::from_str::<Value>(&text)) {
+        Ok(Ok(config)) => out.extend(approved_tools(&config)),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        _ => out.push(unknown(&file)),
+    }
+    out
+}
+
+/// The same for one folder, with the `config` Codex has there. `project`: the folder, if the user trusts it.
+pub(crate) fn unasked(root: &Path, project: Option<&Path>, config: &Value) -> Vec<String> {
+    let mut out = allow_rules(root);
+    if let Some(cwd) = project {
+        let top = crate::memory::find_git_root(cwd).map_or_else(|| cwd.to_owned(), |(top, _)| top);
+        let folders: Vec<_> = cwd.ancestors().take_while(|folder| folder.starts_with(&top)).map(|folder| folder.join(".codex")).collect();
+        out.extend(folders.iter().rev().filter(|folder| *folder != root).flat_map(|folder| allow_rules(folder)));
+    }
+    out.extend(approved_tools(config));
+    out
+}
+
+/// A source that is there and cannot be read may allow anything.
+fn unknown(path: &Path) -> String { format!("unreadable, so unknown: {}", path.display()) }
+
+/// The MCP tools that Codex calls without a request, but not frag's own that only read.
+fn approved_tools(config: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (server, entry) in config["mcp_servers"].as_object().into_iter().flatten().filter(|(_, entry)| entry["enabled"] != false) {
+        if entry["default_tools_approval_mode"] == "approve" { out.push(format!("mcp({server}/*)")); }
+        for (tool, settings) in entry["tools"].as_object().into_iter().flatten() {
+            let reads = server == "frag" && crate::setup::READ_TOOLS.contains(&tool.as_str());
+            if settings["approval_mode"] == "approve" && !reads { out.push(format!("mcp({server}/{tool})")); }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The allow rules in `rules/*.rules`. What they match runs without a request and outside the sandbox.
+fn allow_rules(root: &Path) -> Vec<String> {
+    let folder = root.join("rules");
+    let entries = std::fs::read_dir(&folder).and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect::<std::io::Result<Vec<_>>>());
+    let mut files = match entries {
+        Ok(files) => files,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return vec![unknown(&folder)],
+    };
+    files.retain(|path| path.extension().is_some_and(|e| e == "rules"));
     files.sort();
     let mut out = Vec::new();
     for file in files {
-        let Ok(text) = std::fs::read(&file) else { continue };
-        for call in rule_calls(&rule_tokens(&String::from_utf8_lossy(&text))) {
+        let Ok(text) = std::fs::read(&file) else {
+            out.push(unknown(&file));
+            continue;
+        };
+        let tokens = rule_tokens(&String::from_utf8_lossy(&text));
+        for call in rule_calls(&tokens) {
             let argument = |name: &str| call.iter().find_map(|argument| match argument {
                 [Token::Word(word), Token::Sign('='), value @ ..] if word == name => Some(value),
                 _ => None,
@@ -48,6 +100,8 @@ pub(super) fn own_allow_rules(root: &Path) -> Vec<String> {
                 None => out.push(super::unreadable_rule(&file)),
             }
         }
+        let count = |signs: [char; 3]| tokens.iter().filter(|token| matches!(token, Token::Sign(sign) if signs.contains(sign))).count();
+        if count(['(', '[', '{']) != count([')', ']', '}']) { out.push(unknown(&file)); }
     }
     out
 }
@@ -574,6 +628,43 @@ impl Adapter for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_codex_runs_unasked_is_listed_or_unknown() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".codex");
+        assert!(own_allow_rules(&root).is_empty(), "nothing is there");
+        let write = |file: &str, text: &str| {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write("config.toml", r#"
+            [mcp_servers.notes]
+            default_tools_approval_mode = "approve"
+            [mcp_servers.git.tools.push]
+            approval_mode = "approve"
+            [mcp_servers.git.tools.log]
+            approval_mode = "prompt"
+            [mcp_servers.off]
+            enabled = false
+            default_tools_approval_mode = "approve"
+            [mcp_servers.frag.tools.history_show]
+            approval_mode = "approve"
+            [mcp_servers.frag.tools.memory_write]
+            approval_mode = "approve"
+        "#);
+        assert_eq!(own_allow_rules(&root), ["mcp(frag/memory_write)", "mcp(git/push)", "mcp(notes/*)"]);
+
+        let unknown = |file: &str| format!("unreadable, so unknown: {}", root.join(file).display());
+        write("config.toml", "[mcp_servers");
+        write("rules/open.rules", "prefix_rule(pattern=[\"git\"])\nTOOLS = [");
+        std::fs::create_dir(root.join("rules/folder.rules")).unwrap();
+        assert_eq!(own_allow_rules(&root), [unknown("rules/folder.rules"), "command(git)".into(), unknown("rules/open.rules"), unknown("config.toml")]);
+        std::fs::remove_dir_all(root.join("rules")).unwrap();
+        write("rules", "no folder");
+        assert_eq!(own_allow_rules(&root), [unknown("rules"), unknown("config.toml")]);
+    }
 
     fn write(dir: &Path, name: &str, lines: &[String]) -> PathBuf {
         let p = dir.join(name);

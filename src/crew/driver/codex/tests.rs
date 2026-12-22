@@ -12,6 +12,14 @@ fn replay_role(mode: Mode) -> Result<CodexDriver> {
     Ok(CodexDriver::new(rpc, "role-thread".into(), "/role".into(), &role))
 }
 
+/// The same in its turn "turn".
+fn working() -> Result<CodexDriver> {
+    let mut driver = replay()?;
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"turn"}}}))?;
+    driver.events.clear();
+    Ok(driver)
+}
+
 fn sent(driver: &mut CodexDriver) -> Value {
     match driver.rpc.child.read_until(Instant::now() + CONTROL_TIMEOUT) {
         Some(Item::Json(frame)) => frame,
@@ -40,9 +48,9 @@ fn command_request(id: u64, thread: &str) -> Value {
 
 #[test]
 fn unknown_request_method_becomes_a_request_of_kind_unknown() -> Result<()> {
-    let mut driver = replay()?;
+    let mut driver = working()?;
     driver.frame(json!({"id":8,"method":"item/newApproval","params":{"threadId":"role-thread","cwd":"/project/nested"}}))?;
-    let Some(DriverEvent::Request { id, request }) = driver.poll()? else { panic!("missing approval") };
+    let Some(DriverEvent::Request { id, request, .. }) = driver.poll()? else { panic!("missing approval") };
     assert_eq!(request.kind, OwnedKind::Unknown);
     assert_eq!(request.cwd, Path::new("/project/nested"));
     driver.decide(&id, Decision::Deny { reason: "unrecognized operation".into() })?;
@@ -52,7 +60,7 @@ fn unknown_request_method_becomes_a_request_of_kind_unknown() -> Result<()> {
 
 #[test]
 fn an_unknown_request_is_never_accepted() -> Result<()> {
-    let mut driver = replay()?;
+    let mut driver = working()?;
     driver.frame(json!({"id":8,"method":"item/newApproval","params":{"threadId":"role-thread"}}))?;
     driver.events.clear();
     driver.decide(&"8".into(), Decision::Allow)?;
@@ -65,7 +73,7 @@ fn an_unknown_request_is_never_accepted() -> Result<()> {
 
 #[test]
 fn a_request_without_a_thread_is_unknown() -> Result<()> {
-    let mut driver = replay()?;
+    let mut driver = working()?;
     for (id, thread) in [None, Some(Value::Null), Some(json!(7)), Some(json!(""))].into_iter().enumerate() {
         let mut frame = command_request(id as u64, "role-thread");
         match thread {
@@ -90,10 +98,82 @@ fn an_interrupt_answers_open_requests() -> Result<()> {
     driver.frame(command_request(8, "role-thread"))?;
     driver.frame(command_request(9, "child-thread"))?;
     driver.interrupt()?;
+    // This one was on its way when the user stopped the turn.
+    driver.frame(command_request(10, "role-thread"))?;
     assert_eq!(cancelled(&driver), ["8", "9"]);
+    assert_eq!(requests(&driver).len(), 2);
     for id in [8, 9] { assert_eq!(sent(&mut driver), json!({"id":id,"result":{"decision":"decline"}})); }
     assert_eq!(sent(&mut driver)["method"], "turn/interrupt");
+    assert_eq!(sent(&mut driver), json!({"id":10,"result":{"decision":"decline"}}));
     assert!(driver.decide(&"8".into(), Decision::Allow).is_err());
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"turn","status":"interrupted"}}}))?;
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { cut: true, .. })));
+    Ok(())
+}
+
+#[test]
+fn a_request_outside_the_open_turn_is_refused_at_once() -> Result<()> {
+    let mut driver = working()?;
+    driver.children.insert("child-thread".into(), "helper".into());
+    let of_turn = |id: u64, thread: &str, turn: &str| {
+        let mut frame = command_request(id, thread);
+        frame["params"]["turnId"] = json!(turn);
+        frame
+    };
+    let refused = |driver: &mut CodexDriver, frame: Value| -> Result<()> {
+        let id = frame["id"].clone();
+        driver.events.clear();
+        driver.frame(frame)?;
+        assert!(requests(driver).is_empty() && driver.pending.is_empty(), "{id}");
+        assert_eq!(sent(driver), json!({"id":id,"result":{"decision":"decline"}}));
+        assert!(matches!(driver.events[0], DriverEvent::Refused { .. }), "{id}");
+        Ok(())
+    };
+    let end = |thread: &str, turn: &str| json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}});
+    refused(&mut driver, of_turn(1, "role-thread", "earlier"))?;
+    driver.frame(end("child-thread", "child-turn"))?;
+    refused(&mut driver, of_turn(2, "child-thread", "child-turn"))?;
+    for (id, thread, turn) in [(3, "role-thread", "turn"), (4, "child-thread", "next-child-turn")] {
+        driver.events.clear();
+        driver.frame(of_turn(id, thread, turn))?;
+        assert_eq!(requests(&driver).len(), 1, "{thread}");
+    }
+    // Only its own thread can withdraw a request.
+    driver.frame(json!({"method":"serverRequest/resolved","params":{"threadId":"child-thread","requestId":3}}))?;
+    assert!(driver.pending.contains_key("3"));
+    driver.frame(end("role-thread", "turn"))?;
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { cut: false, .. })));
+    assert_eq!(sent(&mut driver)["id"], 4);
+    refused(&mut driver, of_turn(5, "role-thread", "turn"))?;
+    refused(&mut driver, command_request(6, "child-thread"))?;
+    Ok(())
+}
+
+#[test]
+fn a_start_that_codex_does_not_confirm_fails_the_turn() -> Result<()> {
+    let mut driver = replay()?;
+    driver.rpc = Rpc::spawn(Command::new("sh").args(["-c", "cat >/dev/null"]), false)?;
+    driver.send("go".into())?;
+    assert!(matches!(driver.poll()?, Some(DriverEvent::TurnStarted)));
+    let (_, limit) = driver.turn.as_mut().unwrap().start.as_mut().unwrap();
+    let left = limit.duration_since(Instant::now()).as_secs();
+    assert!((58..=60).contains(&left), "{left}");
+    assert!(driver.poll()?.is_none());
+    driver.turn.as_mut().unwrap().start.as_mut().unwrap().1 = Instant::now();
+    let end = Instant::now() + Duration::from_secs(2);
+    let mut events = Vec::new();
+    while !matches!(events.last(), Some(DriverEvent::Exited { .. })) {
+        assert!(Instant::now() < end, "{events:?}");
+        events.extend(driver.poll()?);
+    }
+    assert!(matches!(&events[..], [DriverEvent::ProtocolError(why), DriverEvent::Exited { .. }] if why.contains("60 seconds")), "{events:?}");
+
+    // A confirmed turn may take as long as it wants.
+    let mut driver = replay()?;
+    driver.rpc = Rpc::spawn(Command::new("sh").args(["-c", "cat >/dev/null"]), false)?;
+    driver.send("go".into())?;
+    driver.frame(json!({"id":1,"result":{"turn":{"id":"turn"}}}))?;
+    assert!(driver.turn.as_ref().unwrap().start.is_none());
     Ok(())
 }
 
@@ -116,6 +196,7 @@ fn a_turn_may_end_before_its_start_is_confirmed() -> Result<()> {
     driver.send("quick".into())?;
     let end = json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"turn"}}});
     driver.frame(end.clone())?;
+    assert!(driver.send("next".into()).is_err(), "nobody knows yet which turn has ended");
     driver.frame(json!({"id":1,"result":{"turn":{"id":"turn"}}}))?;
     driver.send("next".into())?;
     // A repeated end of the first turn does not end the second one.
@@ -130,6 +211,10 @@ fn a_turn_may_end_before_its_start_is_confirmed() -> Result<()> {
         }
     }
     assert_eq!(turns, ["start", "done", "start"]);
+    // Nor does the end of a turn that is not the one Codex then confirms.
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"other"}}}))?;
+    driver.frame(json!({"id":2,"result":{"turn":{"id":"second"}}}))?;
+    assert!(driver.poll()?.is_none() && driver.turn.is_some());
     Ok(())
 }
 
@@ -275,7 +360,7 @@ fn lean_role_starts_without_foreign_servers_and_plugins() -> Result<()> {
             cat >/dev/null
         "#]);
         let servers = RoleServers { program: "/stub/frag".into() };
-        let mut driver = CodexDriver::launch(stub, &role, servers)?;
+        let mut driver = CodexDriver::launch(stub, &role, servers, directory.path())?;
         driver.send("First turn".into())?;
         Box::new(driver).shutdown()?;
         let contents = std::fs::read_to_string(&transcript)?;
@@ -315,7 +400,7 @@ fn lean_role_starts_without_foreign_servers_and_plugins() -> Result<()> {
 
 #[test]
 fn the_sandbox_holds_what_frag_cannot_judge() -> Result<()> {
-    let mut driver = replay()?;
+    let mut driver = working()?;
     driver.frame(command_request(1, "role-thread"))?;
     assert_eq!(driver.decide(&"1".into(), Decision::Agent)?, Decided::Answered);
     assert_eq!(sent(&mut driver), json!({"id":1,"result":{"decision":"accept"}}));
@@ -325,7 +410,11 @@ fn the_sandbox_holds_what_frag_cannot_judge() -> Result<()> {
     escalated["params"]["reason"] = json!("Retry the failed push with escalated permissions, as requested.");
     let unknown = json!({"id":3,"method":"item/permissions/requestApproval","params":{"threadId":"role-thread","permissions":{}}});
     for (id, frame) in [("2", escalated), ("3", unknown)] {
+        driver.events.clear();
         driver.frame(frame)?;
+        // The runner has to know it before its policy reads the command.
+        let leaves = matches!(driver.events[0], DriverEvent::Request { escalated, .. } if escalated);
+        assert_eq!(leaves, id == "2");
         assert_eq!(driver.decide(&id.into(), Decision::Agent)?, Decided::Card);
         assert_eq!(driver.decide(&id.into(), Decision::Ask)?, Decided::Card);
         assert_eq!(driver.decide(&id.into(), Decision::Deny { reason: "no".into() })?, Decided::Answered);
@@ -358,14 +447,62 @@ fn mode_change_applies_to_the_running_role() -> Result<()> {
     driver.turn = None;
     assert_eq!(driver.set_mode(Mode::Bypass)?, Applied::Now);
     assert_eq!(turn(&mut driver)?, limits(json!({"type":"dangerFullAccess"})));
-    assert_eq!(driver.set_mode(Mode::Edits)?, Applied::NextTurn);
-    assert_eq!(turn(&mut driver)?, limits(json!({"type":"workspaceWrite","networkAccess":false})));
+    assert_eq!(driver.set_mode(Mode::Edits)?, Applied::Restart);
+    Ok(())
+}
 
-    // A turn that never asks goes on so.
+/// The approval of its MCP tools stays with a thread, so a foreign tool would go on running without a request.
+#[test]
+fn a_thread_never_leaves_bypass() -> Result<()> {
     let mut driver = replay_role(Mode::Bypass)?;
-    turn(&mut driver)?;
-    assert_eq!(driver.set_mode(Mode::Ask)?, Applied::NextTurn);
-    assert_eq!(turn(&mut driver)?["approvalPolicy"], "untrusted");
+    for mode in [Mode::Ask, Mode::Edits, Mode::Auto, Mode::Plan] {
+        assert_eq!(driver.set_mode(mode)?, Applied::Restart, "{mode:?}");
+        assert!(driver.send("go".into()).is_err(), "{mode:?}");
+    }
+    assert_eq!(driver.set_mode(Mode::Bypass)?, Applied::Now);
+    driver.send("go".into())?;
+
+    // The new process has other settings, and the tool asks.
+    let def = role_def(Access::Write);
+    let role = RoleStart { role: "tester", def: &def, mode: Mode::Ask, cwd: Path::new("/project"), resume: Some("role-thread"),
+        prompt: "", driver_id: "driver", session: "session" };
+    let (method, params) = thread_start(&role, role.cwd, &RoleServers { program: "/stub/frag".into() }, &json!({"mcp_servers":{"thr":{}}}))?;
+    assert_eq!((method, &params["approvalPolicy"]), ("thread/resume", &json!("untrusted")));
+    assert!(!params.to_string().contains("default_tools_approval_mode"));
+    let mut driver = working()?;
+    driver.frame(serde_json::from_str(include_str!("../../../../tests/fixtures/crew/task23-codex-requests.jsonl").lines().last().unwrap())?)?;
+    assert_eq!(requests(&driver)[0].0, OwnedKind::Tool { server: "thr".into(), name: "read_thing".into() });
+    Ok(())
+}
+
+#[test]
+fn a_role_says_what_codex_runs_unasked_in_its_folder() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (root, project) = (home.path().join(".codex"), home.path().join("project"));
+    for (folder, rule) in [(&root, "git tag"), (&project.join(".codex"), "npm publish")] {
+        std::fs::create_dir_all(folder.join("rules"))?;
+        std::fs::write(folder.join("rules/default.rules"), format!("prefix_rule(pattern={:?})", rule.split(' ').collect::<Vec<_>>()))?;
+    }
+    let unasked = |mode, lean, trust: &str| -> Result<Vec<String>> {
+        let def = RoleDef { lean: Some(lean), ..role_def(Access::Write) };
+        let role = RoleStart { role: "tester", def: &def, mode, cwd: &project, resume: Some("role-thread"),
+            prompt: "", driver_id: "driver", session: "session" };
+        let config = json!({"id":2,"result":{"config":{"projects":{(project.canonicalize()?.to_str().unwrap()):{"trust_level":trust}},
+            "mcp_servers":{"notes":{"default_tools_approval_mode":"approve"},"frag":{"tools":{"memory_write":{"approval_mode":"approve"}}}}}}});
+        let mut stub = Command::new("sh");
+        stub.env("CONFIG", config.to_string()).args(["-c", r#"
+            IFS= read -r line; printf '%s\n' '{"id":1,"result":{}}'
+            IFS= read -r line; IFS= read -r line; printf '%s\n' "$CONFIG"
+            IFS= read -r line; printf '%s\n' '{"id":3,"result":{"thread":{"id":"role-thread"}}}'
+            cat >/dev/null
+        "#]);
+        let driver = CodexDriver::launch(stub, &role, RoleServers { program: "/stub/frag".into() }, &root)?;
+        Ok(driver.events.iter().find_map(|event| if let DriverEvent::Unasked(rules) = event { Some(rules.clone()) } else { None }).unwrap_or_default())
+    };
+    assert_eq!(unasked(Mode::Auto, false, "trusted")?, ["command(git tag)", "command(npm publish)", "mcp(frag/memory_write)", "mcp(notes/*)"]);
+    // Codex does not read the rules of a folder without trust, and a lean role has no foreign servers.
+    assert_eq!(unasked(Mode::Auto, true, "untrusted")?, ["command(git tag)", "mcp(frag/memory_write)"]);
+    assert!(unasked(Mode::Bypass, false, "trusted")?.is_empty(), "there nothing asks");
     Ok(())
 }
 
@@ -406,7 +543,7 @@ fn resumed_usage_excludes_the_saved_history() -> Result<()> {
 
 #[test]
 fn recorded_command_and_mcp_requests_report_their_scope() -> Result<()> {
-    let mut driver = replay()?;
+    let mut driver = working()?;
     for line in include_str!("../../../../tests/fixtures/crew/task23-codex-requests.jsonl").lines() {
         driver.frame(serde_json::from_str(line)?)?;
     }
@@ -416,6 +553,16 @@ fn recorded_command_and_mcp_requests_report_their_scope() -> Result<()> {
         (OwnedKind::Tool { server: "frag".into(), name: "write_thing".into() }, Path::new("/role")),
         (OwnedKind::Tool { server: "thr".into(), name: "read_thing".into() }, Path::new("/role")),
     ]);
+    Ok(())
+}
+
+/// The runner knows a call of the crew's tools by this name.
+#[test]
+fn a_tool_of_the_crew_is_named_with_its_server() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(json!({"method":"item/started","params":{"threadId":"role-thread","turnId":"turn","item":{"type":"mcpToolCall",
+        "id":"call","server":"frag-crew","tool":"crew_report","status":"inProgress","arguments":{}}}}))?;
+    assert!(matches!(&driver.events[0], DriverEvent::ToolStart { name, .. } if name == "mcp__frag-crew__crew_report"));
     Ok(())
 }
 

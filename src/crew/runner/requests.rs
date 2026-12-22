@@ -53,14 +53,20 @@ fn describe(request: &OwnedRequest) -> String {
 }
 
 impl Runner {
-    pub(super) fn request(&mut self, role: &str, id: String, request: OwnedRequest) -> Result<()> {
+    /// `escalated`: it would run outside the agent's sandbox. That its text is harmless is then not enough.
+    pub(super) fn request(&mut self, role: &str, id: String, request: OwnedRequest, escalated: bool) -> Result<()> {
         let own = self.live(role).turn.as_ref().is_none_or(|turn| turn.item == Some(Item::Own));
         if !own && self.flow.stopped() {
             return self.refuse(role, &id, &describe(&request), "the user stopped the crew", RefusedBy::User("stopped".into()));
         }
         let def = &self.def.roles[role];
-        let verdict = policy::decide_request(self.def.mode, def.access, def.subagents, &request.as_request(self.recorder.project()));
-        let grants = Grant::of(&request);
+        let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
+        let known = request.as_request(self.recorder.project());
+        let verdict = match judge(known) {
+            Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
+            verdict => verdict,
+        };
+        let grants = if escalated { Vec::new() } else { Grant::of(&request) };
         let granted = !grants.is_empty() && grants.iter().all(|grant| self.live(role).grants.contains(grant));
         let verdict = match verdict { Verdict::Card | Verdict::Agent if granted => Verdict::Allow, verdict => verdict };
         if let Verdict::Refuse(reason) = verdict {

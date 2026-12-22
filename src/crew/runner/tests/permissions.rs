@@ -139,6 +139,49 @@ fn what_frag_does_not_know_is_asked_every_time() {
 }
 
 #[test]
+fn what_leaves_the_sandbox_is_not_judged_by_its_text() {
+    let leaves = |crew: &mut Crew, line| {
+        crew.agents.turn(COORDINATOR, [Step::Escalate(line, vec![]), done("ok")]);
+        crew.say("go") == State::NeedsYou
+    };
+    let mut crew = Crew::new();
+    assert!(!asks(&mut crew, command("cargo test")));
+    assert!(leaves(&mut crew, "cargo test"));
+    let (request, _, what) = crew.card();
+    assert_eq!(what, "cargo test");
+    let lasting = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
+    assert!(crew.refused(lasting).contains("once"));
+    crew.allow(Scope::Once);
+    // The answer for the crew was about the command in the sandbox.
+    assert!(asks(&mut crew, command("cargo install x")));
+    crew.allow(Scope::Crew);
+    assert!(!asks(&mut crew, command("cargo install x")));
+    assert!(leaves(&mut crew, "cargo install x"));
+    crew.allow(Scope::Once);
+    crew.tell(Command::Mode(Mode::Plan));
+    assert!(!leaves(&mut crew, "ls"));
+    let last = crew.agents.world().decisions.pop();
+    assert!(matches!(last, Some(agents::Decision::Deny { .. })), "{last:?}");
+    crew.tell(Command::Mode(Mode::Bypass));
+    assert!(!leaves(&mut crew, "cargo test"));
+    let last = crew.agents.world().decisions.pop();
+    assert_eq!(last, Some(agents::Decision::Allow));
+}
+
+/// The user is told once what no mode of the crew can stop.
+#[test]
+fn rules_that_run_unasked_are_named_once() {
+    let unasked = |rules: &[&str]| Step::Event(DriverEvent::Unasked(rules.iter().map(|rule| rule.to_string()).collect()));
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "tag it")]);
+    crew.agents.turn("executor", [unasked(&["command(git tag)"]), report("done", "Tagged."), unasked(&["command(git tag)", "mcp(notes/*)"]), done("")]);
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    crew.say("tag it");
+    assert_eq!(crew.texts(Kind::Notice), ["Codex runs this without asking frag, whatever the mode: command(git tag)",
+        "Codex runs this without asking frag, whatever the mode: mcp(notes/*)"]);
+}
+
+#[test]
 fn an_answer_counts_only_for_its_open_card() {
     let mut crew = Crew::new();
     assert!(asks(&mut crew, command("cargo install x")));
@@ -188,6 +231,24 @@ fn a_new_mode_holds_from_the_next_request() {
     // Antigravity gets its limits when it starts, the others in the running process.
     let started: Vec<_> = world.started.iter().map(|role| (role.role.as_str(), role.mode, role.resume.is_some())).collect();
     assert_eq!(started, [(COORDINATOR, Mode::Auto, false), ("planner", Mode::Auto, false), ("planner", Mode::Ask, true)]);
+}
+
+/// The new limits hold also for the rest of a turn that goes on after a refusal.
+#[test]
+fn a_refused_turn_goes_on_in_the_process_of_the_new_mode() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut("executor").unwrap().agent = AgentKind::Agy;
+    let mut crew = Crew::with(def);
+    crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+    crew.agents.turn("executor", [Step::Ask(command("cargo install x"), vec![])]);
+    crew.agents.turn("executor", [report("done", "Did the rest."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    assert_eq!(crew.say("do it"), State::NeedsYou);
+    crew.tell(Command::Mode(Mode::Ask));
+    assert_eq!(crew.deny("not that"), State::Idle);
+    assert_eq!((crew.jobs(), crew.job(1).report.unwrap().did.as_str()), (1, "Did the rest."), "its tools work there");
+    let started: Vec<_> = crew.agents.world().started.iter().filter(|role| role.role == "executor").map(|role| (role.mode, role.resume.is_some())).collect();
+    assert_eq!(started, [(Mode::Auto, false), (Mode::Ask, true)]);
 }
 
 /// A refusal ends Antigravity's turn; its reason reaches the agent with a further one.

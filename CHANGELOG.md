@@ -54,6 +54,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - The five crew modes mean the same in Claude, Codex and Agy: frag decides before every tool. Settings → Crew and
   `frag doctor` list the user's own allow rules of Codex and Agy that no mode can stop, with a warning for those that
   publish or delete.
+- A crew role that leaves `bypass`, or whose turn was interrupted or failed, gets a new process with the same session:
+  approvals and late calls of the old one do not reach the next turn. What Codex wants to run outside its sandbox is
+  always a question, an answer to Claude holds only for exactly that call, and the crew says which rules and MCP
+  approvals of Codex work without frag in its folder.
 - Crew roles have a small set of tools (`crew_run`, `crew_continue`, `crew_cancel`, `crew_ask`; `crew_report`,
   `crew_ask`, `crew_diff`) and short prompts: one answer per message, in the language of the user.
 - `frag-server`: idempotent session upload and tombstone deletion by source

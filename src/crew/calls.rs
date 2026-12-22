@@ -161,9 +161,7 @@ pub fn report(calls: &[(i64, Call)], last_message: &str) -> Report {
     }
     let mut report = report.unwrap_or_else(|| Report::from_last_message(last_message));
     if let Some((question, options)) = asked {
-        if report.status == Outcome::Done {
-            report.status = Outcome::Partial;
-        }
+        report.status = Outcome::Partial;
         let options = if options.is_empty() { String::new() } else { format!(" ({})", options.join(" / ")) };
         report.why = format!("asks: {question}{options}\n{}", report.why);
     }
@@ -426,6 +424,13 @@ mod tests {
         // A question stays open whatever else the role reports.
         crew.call(&role, "crew_report", json!({"status": "done", "did": "Fixed it."})).unwrap();
         assert_eq!(result("t2").open_items(), ["executor: partial: asks: Which port? (80 / 8080)"]);
+
+        // What stopped the role stays with the question.
+        let role = crew.turn("executor", "blocked");
+        crew.call(&role, "crew_ask", json!({"question": "Which token?"})).unwrap();
+        crew.call(&role, "crew_report", json!({"status": "blocked", "did": "Nothing.", "why": "No access."})).unwrap();
+        let report = result("blocked").report;
+        assert_eq!((report.status, report.why.as_str()), (Outcome::Partial, "asks: Which token?\nNo access."));
 
         // The longest question is an open item as a whole.
         let role = crew.turn("executor", "t3");

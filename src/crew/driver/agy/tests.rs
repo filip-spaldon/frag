@@ -112,6 +112,7 @@ fn deny(reason: &str) -> Decision { Decision::Deny { reason: reason.into() } }
 #[test]
 fn unknown_request_method_becomes_a_request_of_kind_unknown() -> Result<()> {
     let mut driver = stub(None)?;
+    prompt(&mut driver)?;
     driver.frame(json!({"jsonrpc":"2.0","method":"session/future_tool","id":43,"params":{"sessionId":ROOT}}))?;
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Request { request, .. }
         if request.kind == OwnedKind::Unknown && request.cwd == Path::new("/fixture")
@@ -126,6 +127,7 @@ fn unknown_request_method_becomes_a_request_of_kind_unknown() -> Result<()> {
 #[test]
 fn a_request_of_another_session_is_refused_and_reported() -> Result<()> {
     let mut driver = stub(None)?;
+    prompt(&mut driver)?;
     let mut frame = frames("task23-agy-permissions.jsonl")[1].clone();
     frame["params"]["sessionId"] = json!(CHILD);
     driver.events.clear();
@@ -145,6 +147,7 @@ fn a_request_of_another_session_is_refused_and_reported() -> Result<()> {
 #[test]
 fn a_command_runs_where_its_request_says() -> Result<()> {
     let mut driver = stub(None)?;
+    prompt(&mut driver)?;
     for (at, folder) in [("sub", "/fixture/sub"), ("/elsewhere", "/elsewhere")] {
         let mut frame = frames("task23-agy-permissions.jsonl")[1].clone();
         frame["id"] = json!(at);
@@ -172,6 +175,7 @@ fn command_end_has_the_exit_code() -> Result<()> {
 #[test]
 fn request_fixtures_keep_commands_folders_files_and_mcp_names() -> Result<()> {
     let mut driver = stub(None)?;
+    prompt(&mut driver)?;
     for frame in frames("task23-agy-permissions.jsonl") { driver.frame(frame)?; }
     let requests: Vec<_> = driver.events.iter().filter_map(|event| match event {
         DriverEvent::Request { request, .. } => Some((&request.kind, request.cwd.as_path())),
@@ -184,6 +188,18 @@ fn request_fixtures_keep_commands_folders_files_and_mcp_names() -> Result<()> {
         (&OwnedKind::Read("/etc/fixture-file".into()), Path::new("/fixture")),
     ]);
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::CommandEnd { line, exit: 0, .. } if line == "git tag t7")));
+    Ok(())
+}
+
+/// The runner knows a call of the crew's tools by this name.
+#[test]
+fn a_tool_of_the_crew_is_named_with_its_server() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    driver.events.clear();
+    let call = &frames("task23-agy-permissions.jsonl")[2]["params"]["toolCall"];
+    driver.frame(json!({"method":"session/update","params":{"sessionId":ROOT,"update":call}}))?;
+    assert!(matches!(&driver.events[0], DriverEvent::ToolStart { name, .. } if name == "mcp__frag-crew__crewstub_write"));
     Ok(())
 }
 
@@ -259,6 +275,56 @@ fn an_interrupt_answers_the_open_request_and_forgets_the_refusal() -> Result<()>
     assert!(!end_turn(&mut driver)?);
     driver.send("next".into())?;
     assert_eq!(echo(&mut driver)["text"], "next");
+    Ok(())
+}
+
+#[test]
+fn a_request_outside_the_open_turn_is_refused_at_once() -> Result<()> {
+    let mut driver = stub(None)?;
+    let refused = |driver: &mut AgyDriver, id: &str| -> Result<()> {
+        let mut frame = frames("task23-agy-permissions.jsonl")[1].clone();
+        frame["id"] = json!(id);
+        driver.frame(frame)?;
+        assert!(driver.permissions.is_empty() && !driver.events.iter().any(|event| matches!(event, DriverEvent::Request { .. })), "{id}");
+        assert_eq!(echo(driver)["reply"], json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}}));
+        Ok(())
+    };
+    refused(&mut driver, "60")?;
+    prompt(&mut driver)?;
+    driver.interrupt()?;
+    // It was on its way when the user stopped the turn.
+    refused(&mut driver, "61")?;
+    driver.frame(json!({"id":driver.active,"result":{"stopReason":"cancelled"}}))?;
+    assert!(matches!(driver.events.back(), Some(DriverEvent::TurnDone { cut: true, .. })));
+    refused(&mut driver, "62")?;
+    driver.send("next".into())?;
+    echo(&mut driver);
+    ask(&mut driver, "63", "call_2")?;
+    end_turn(&mut driver)?;
+    Ok(())
+}
+
+#[test]
+fn a_long_answer_keeps_its_end() -> Result<()> {
+    let answer = |parts: &[&str]| -> Result<String> {
+        let mut driver = stub(None)?;
+        prompt(&mut driver)?;
+        for part in parts {
+            driver.frame(json!({"method":"session/update","params":{"sessionId":ROOT,
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":part}}}}))?;
+        }
+        driver.frame(json!({"id":driver.active,"result":{"stopReason":"end_turn"}}))?;
+        match driver.events.pop_back() {
+            Some(DriverEvent::TurnDone { text, .. }) => Ok(text),
+            other => panic!("the turn did not end: {other:?}"),
+        }
+    };
+    assert_eq!(answer(&["All ", "done."])?, "All done.");
+    let text = answer(&["The start. ", &"č".repeat(50_000), " Blocked: no network."])?;
+    assert!(text.ends_with("č Blocked: no network.") && !text.contains("The start."));
+    let (note, kept) = text.split_once('\n').unwrap();
+    let cut = "The start. ".len() + 100_000 + " Blocked: no network.".len() - kept.len();
+    assert!(note.contains(&format!("{cut} bytes")) && kept.len() <= MAX_TEXT, "{note}");
     Ok(())
 }
 
@@ -350,7 +416,7 @@ fn malformed_permission_and_repeated_reply_raise_events() -> Result<()> {
     prompt(&mut driver)?;
     driver.frame(json!({"id":"missing-options","method":"session/request_permission","params":{"sessionId":ROOT}}))?;
     let request_id = driver.events.iter().find_map(|e| match e {
-        DriverEvent::Request { id, request } if request.kind == OwnedKind::Unknown => Some(id.clone()),
+        DriverEvent::Request { id, request, .. } if request.kind == OwnedKind::Unknown => Some(id.clone()),
         _ => None,
     }).unwrap();
     driver.decide(&request_id, Decision::Allow)?;

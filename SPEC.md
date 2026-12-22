@@ -1018,14 +1018,22 @@ request. The runner supplies each decision. Refusals carry a reason. Agy sends t
 next message because its ACP permission reply has no reason field. The refusal of a subagent's
 request does not end the role's turn; after another one, which ends Agy's turn, the runner tells it to go on, at most 8 times a turn. A Codex request without a thread id is unknown, and a request
 of a foreign thread or session is refused and reported. An interrupt or the end of a turn answers or
-withdraws its open requests. The transport bounds frame size, kept output and writes and reports
-malformed frames, duplicate replies and process exits. A turn has no time limit; a call the agent
-does not answer in time fails and leaves the role running. Images go along in each agent's own form. A turn that ends because
+withdraws its open requests. A Codex or Agy request that arrives after that, without an open turn or (Codex) of
+another turn, is refused at once. The transport bounds frame size, kept output, writes and the output read at
+once, and reports malformed frames, duplicate replies and process exits. A turn has no time limit; a call the agent
+does not answer in time fails and leaves the role running. Only the start of a Codex turn has to be confirmed
+within 60 s, else the turn fails and the process starts again. Of an Agy answer the last 64 KiB are kept, with a
+line that says how much is missing. Images go along in each agent's own form. A turn that ends because
 the quota is used up is reported as such, with the time of the reset when the agent gives it.
 
 A new Claude session gets its id from frag, so the native id of every role is known before its first
 turn. Codex gets the trust the user gave the folder or the main folder of its repository as a
 per-thread setting, else `untrusted`, and so writes none into the user's config.
+
+A call of the crew's tools names the process that made it, not the turn. After a turn that was interrupted, failed
+or left such a call without its end, the role therefore gets a new process, which resumes its session, before its
+next turn; what it ran in the background ends with the old one. If the old process goes on by itself before that,
+the tools of the crew refuse it.
 
 Drivers keep polling between turns for command results and background tasks. Claude can start a role
 turn when a background task finishes. Subagent requests carry the subagent's identity and belong to
@@ -1050,16 +1058,22 @@ foreign servers, so Agy roles keep their native servers.
 - Claude asks through an SDK hook inside the connection before every tool, also of a subagent, and above the user's
   allow rules. The answer is `allow`, `deny` with the reason, or `ask`: then Claude sends a permission request
   that can wait for the user, and both are one request to the runner. A hook frag cannot read, or without a decision
-  after 3 s (Claude gives up after 4), gets `ask`. If the call changed in between, it is a new request.
-- A command frag cannot judge in `auto` (`Verdict::Agent`): Codex runs it in its sandbox, and one with a reason
-  wants to leave the sandbox and is a card; Claude's own check decides, and what it gives back is a card; in Agy it
-  is a card.
+  after 3 s (Claude gives up after 4), gets `ask`, also while frag waits for another reply of Claude. A decision
+  holds for one call: the same id, tool, whole input and subagent. Anything else is a new request.
+- A command frag cannot judge in `auto` (`Verdict::Agent`): Codex runs it in its sandbox; Claude's own check
+  decides, and what it gives back is a card; in Agy it is a card.
+- A Codex request with a reason is to run outside the sandbox. What frag's policy would allow by its text alone is
+  then judged as something unknown: a card, outside `bypass`. An answer for the whole crew neither covers it nor
+  can be given for it.
 - A new mode counts for frag's policy from the next request. A running Codex turn keeps its sandbox and the new one
   comes with the next turn (`Applied::NextTurn`). A Claude role that started in `plan` has no edit tools and has to
-  start again (`Applied::Restart`). Agy needs nothing.
-- **The user's own allow rules** in Codex (`rules/*.rules`) and Agy (`permissions.allow`) work before anyone asks
-  frag, in Codex also outside the sandbox. frag cannot change that: Settings → Crew and `frag doctor` list them,
-  without those of `frag setup`, and warn about rules that let through a sensitive command or cannot be read.
+  start again (`Applied::Restart`), and so has a Codex role that leaves `bypass`: its thread keeps the approval of
+  its MCP tools. Agy needs nothing.
+- **The user's own allow rules** in Codex (`rules/*.rules`, MCP tools with the approval mode `approve`) and Agy
+  (`permissions.allow`) work before anyone asks frag, in Codex also outside the sandbox. frag cannot change that:
+  Settings → Crew and `frag doctor` list them, without those of `frag setup`, and warn about rules that let through a
+  sensitive command. A file that is there and cannot be read is listed as unknown. A crew also names, once, what
+  holds for a Codex role in its folder: the rules of a trusted project and the approvals of Codex's effective config.
 
 The flow (`src/crew/flow.rs`) runs one item at a time:
 

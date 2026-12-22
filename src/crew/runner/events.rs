@@ -46,11 +46,17 @@ impl Runner {
             }
             DriverEvent::ToolStart { id, name, summary } => {
                 log(self, Kind::Tool, &summary, json!({"id": id, "name": name}))?;
-                if let Some(turn) = &mut self.live(role).turn { turn.tools.insert(id); }
+                if let Some(turn) = &mut self.live(role).turn {
+                    if name.starts_with("mcp__frag-crew__") { turn.crew_calls.insert(id.clone()); }
+                    turn.tools.insert(id);
+                }
             }
             DriverEvent::ToolEnd { id, ok, summary } => {
                 log(self, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok}))?;
-                if let Some(turn) = &mut self.live(role).turn { turn.tools.remove(&id); }
+                if let Some(turn) = &mut self.live(role).turn {
+                    turn.crew_calls.remove(&id);
+                    turn.tools.remove(&id);
+                }
             }
             DriverEvent::CommandEnd { line, exit, tail } => {
                 log(self, Kind::Command, &line, json!({"exit": exit}))?;
@@ -95,17 +101,31 @@ impl Runner {
             DriverEvent::RateLimited { resets_at } => {
                 if let Some(turn) = &mut self.live(role).turn { turn.limit = Some(resets_at); }
             }
-            DriverEvent::Request { id, request } => self.request(role, id, request)?,
+            DriverEvent::Request { id, request, escalated } => self.request(role, id, request, escalated)?,
             DriverEvent::PermissionCancelled { id } => {
                 if let Some(turn) = &mut self.live(role).turn && let Some(open) = turn.requests.remove(&id) { self.withdraw(&open)?; }
             }
-            DriverEvent::TurnDone { text, refused } => return self.turn_done(role, text, refused),
+            DriverEvent::TurnDone { text, refused, cut } => {
+                if let Some(turn) = &mut self.live(role).turn { turn.cut |= cut; }
+                return self.turn_done(role, text, refused);
+            }
             DriverEvent::Exited { code, error } => {
                 let code = code.map_or_else(String::new, |code| format!(" (exit {code})"));
-                let why = format!("the agent ended{code}: {}", error.as_deref().unwrap_or("it gave no reason"));
+                // frag ends a process that breaks the protocol: then its last words are only the signal.
+                let failure = self.live(role).turn.as_ref().map(|turn| turn.failure.clone()).filter(|failure| !failure.is_empty());
+                let reasons = failure.into_iter().chain(error).collect::<Vec<_>>().join("; ");
+                let why = format!("the agent ended{code}: {}", if reasons.is_empty() { "it gave no reason" } else { &reasons });
                 self.close(role)?;
                 if self.live(role).turn.is_none() { log(self, Kind::Error, &why, json!({}))?; }
                 return self.end_turn(role, End::Broken(why));
+            }
+            DriverEvent::Unasked(rules) => {
+                let agent = self.agent(role);
+                let news: Vec<String> = rules.into_iter().filter(|rule| self.unasked.insert((agent, rule.clone()))).collect();
+                if !news.is_empty() {
+                    let text = format!("{} runs this without asking frag, whatever the mode: {}", agent.name(), news.join(", "));
+                    self.event(Entry::new(Kind::Notice, &text))?;
+                }
             }
             DriverEvent::Ready { .. } | DriverEvent::TurnStarted | DriverEvent::Thinking(_) => {}
         }
@@ -117,7 +137,7 @@ impl Runner {
     fn woke(&mut self, role: &str) -> Result<()> {
         let job = self.flow.waits().into_iter().map(|(id, _)| id).find(|id| self.flow.job(*id).is_some_and(|job| job.role == role));
         let item = match job {
-            _ if role != COORDINATOR && job.is_none() => Item::Own,
+            _ if role != COORDINATOR && job.is_none() || self.live(role).restart => Item::Own,
             job if self.todo.is_none() && self.flow.apply(Input::Woke(job)).is_ok() => job.map_or(Item::Lead, Item::Job),
             _ => Item::Own,
         };
@@ -137,16 +157,16 @@ impl Runner {
 
     fn turn_done(&mut self, role: &str, text: String, refused: bool) -> Result<()> {
         let stopped = self.flow.stopped();
-        let live = self.live(role);
-        let Some(turn) = &mut live.turn else { return Ok(()) };
+        let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
         if !text.trim().is_empty() { turn.text = text; }
         // Antigravity ends at a refusal; the reason goes with its next message.
-        if refused && turn.item != Some(Item::Own) && turn.refusals < REFUSALS && !stopped && let Some(process) = &mut live.process {
+        if refused && turn.item != Some(Item::Own) && turn.refusals < REFUSALS && !stopped {
             turn.refusals += 1;
+            let id = turn.id;
             let text = noise::crew_note("Go on without what was refused. If that is not possible, end and say what you could not do.");
-            match process.driver.send(text.into()) {
+            match self.send_more(role, id, text) {
                 Ok(()) => return Ok(()),
-                Err(error) => turn.failure = format!("{error:#}"),
+                Err(error) => if let Some(turn) = &mut self.live(role).turn { turn.failure = format!("{error:#}"); },
             }
         }
         self.end_turn(role, End::Done)

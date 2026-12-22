@@ -16,10 +16,21 @@ const HOOK_LIMIT: Duration = Duration::from_secs(3);
 const STOPPED: &str = "The user stopped this turn.";
 
 struct Pending {
+    call: ToolCall,
     kind: OwnedKind,
     what: String,
-    tool_id: String,
     reply: Reply,
+}
+
+/// What a decision is about. It holds for nothing else.
+#[derive(PartialEq)]
+struct ToolCall {
+    /// "" for a request that belongs to no tool.
+    id: String,
+    name: String,
+    input: Value,
+    /// The subagent that calls.
+    agent: Option<String>,
 }
 
 /// Where the decision goes.
@@ -30,7 +41,7 @@ enum Reply {
     Following,
     /// The decision came before that request. A refusal has its reason.
     Decided(Option<String>),
-    Permission { id: RequestId, input: Value },
+    Permission(RequestId),
     /// A request frag does not know.
     Unsupported,
 }
@@ -111,7 +122,15 @@ impl ClaudeDriver {
         self.child.send(&json!({"type":"control_request","request_id":id,"request":request}))?;
         let deadline = Instant::now() + timeout;
         let mut bytes = 0;
-        while bytes < MAX_BACKLOG && let Some(item) = self.child.read_until(deadline) {
+        while bytes < MAX_BACKLOG {
+            // A hook does not wait for this reply.
+            self.late_hooks()?;
+            let hooks = self.pending.values().filter_map(|pending| match pending.reply { Reply::Hook { until, .. } => Some(until), _ => None });
+            let until = hooks.fold(deadline, Instant::min);
+            let Some(item) = self.child.read_until(until) else {
+                if until < deadline && until <= Instant::now() { continue; }
+                break;
+            };
             match item {
                 Item::Json(frame) if frame["type"] == "control_response" && frame["response"]["request_id"] == id => {
                     remember(&mut self.seen_responses, &id);
@@ -149,12 +168,12 @@ impl ClaudeDriver {
 
     /// Sends the decision of the request `id` to where Claude waits for it.
     fn answer(&mut self, id: &str, pending: &Pending, refusal: Option<&str>) -> Result<()> {
-        if refusal.is_some() && !pending.tool_id.is_empty() { remember(&mut self.refused, &pending.tool_id); }
+        if refusal.is_some() && !pending.call.id.is_empty() { remember(&mut self.refused, &pending.call.id); }
         match (&pending.reply, refusal) {
             (Reply::Hook { .. }, None) => self.hook_reply(id, "allow", "allowed by frag"),
             (Reply::Hook { .. }, Some(reason)) => self.hook_reply(id, "deny", reason),
-            (Reply::Permission { id, input }, None) => self.response(id, json!({"behavior":"allow","updatedInput":input})),
-            (Reply::Permission { id, .. }, Some(reason)) => self.response(id, json!({"behavior":"deny","message":reason})),
+            (Reply::Permission(id), None) => self.response(id, json!({"behavior":"allow","updatedInput":pending.call.input})),
+            (Reply::Permission(id), Some(reason)) => self.response(id, json!({"behavior":"deny","message":reason})),
             (Reply::Following | Reply::Decided(_), _) => Ok(()),
             (Reply::Unsupported, reason) => self.child.send(&json!({"type":"control_response","response":{
                 "subtype":"error","request_id":id,"error":reason
@@ -192,7 +211,7 @@ impl ClaudeDriver {
                 let id = strings(&frame["request_id"]);
                 let waiting = self.pending_of(|key, pending| match &pending.reply {
                     Reply::Hook { .. } | Reply::Unsupported => key == id,
-                    Reply::Permission { id: request, .. } => request == id,
+                    Reply::Permission(request) => request == id,
                     Reply::Following | Reply::Decided(_) => false,
                 });
                 if let Some(id) = waiting { self.withdraw(&id); }
@@ -348,14 +367,13 @@ impl ClaudeDriver {
         let agent = incoming["agent_id"].as_str().or_else(|| hook.and_then(|context| context.agent.as_deref())).map(str::to_owned);
         let cwd = hook.and_then(|context| context.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
         let kind = if permission { tool_kind(name, &incoming["input"], &cwd) } else { OwnedKind::Unknown };
-        let reply = if permission {
-            Reply::Permission { id: id.into(), input: incoming["input"].clone() }
-        } else { Reply::Unsupported };
-        let card = self.pending_of(|_, pending| permission && pending.tool_id == tool
+        let reply = if permission { Reply::Permission(id.into()) } else { Reply::Unsupported };
+        let call = ToolCall { id: tool.into(), name: name.into(), input: incoming["input"].clone(), agent };
+        let card = self.pending_of(|_, pending| permission && pending.call.id == tool
             && matches!(pending.reply, Reply::Following | Reply::Decided(_)));
         if let Some(card) = card {
-            // A decision holds for the call as the hook saw it. Another hook may have changed it.
-            if let Some(pending) = self.pending.get_mut(&card).filter(|pending| pending.kind == kind) {
+            // The hook saw this call, unless another hook has changed it since.
+            if let Some(pending) = self.pending.get_mut(&card).filter(|pending| pending.call == call) {
                 let Reply::Decided(refusal) = std::mem::replace(&mut pending.reply, reply) else { return Ok(()) };
                 let Some(pending) = self.pending.remove(&card) else { return Ok(()) };
                 return self.answer(&card, &pending, refusal.as_deref());
@@ -366,7 +384,7 @@ impl ClaudeDriver {
         let note = about.or_else(|| incoming["decision_reason"].as_str().map(str::to_owned));
         let key = if id.is_empty() { format!("missing-{}", uuid::Uuid::new_v4()) } else { id.to_owned() };
         let what = request_label(Some(&kind), if name.is_empty() { method } else { name });
-        self.report(key, Pending { kind, what, tool_id: tool.into(), reply }, &cwd, note.as_deref(), agent.as_deref())?;
+        self.report(key, Pending { call, kind, what, reply }, &cwd, note.as_deref())?;
         if id.is_empty() { self.protocol("Claude request cannot be tracked"); }
         Ok(())
     }
@@ -384,26 +402,28 @@ impl ClaudeDriver {
             cwd: input["cwd"].as_str().filter(|cwd| Path::new(cwd).is_absolute()).map(PathBuf::from),
             agent: input["agent_id"].as_str().map(str::to_owned),
         };
-        let (cwd, agent) = (context.cwd.clone().unwrap_or_else(|| self.cwd.clone()), context.agent.clone());
-        self.hooks.insert(tool.into(), context);
+        let cwd = context.cwd.clone().unwrap_or_else(|| self.cwd.clone());
         let name = strings(&input["tool_name"]);
+        let call = ToolCall { id: tool.into(), name: name.into(), input: input["tool_input"].clone(), agent: context.agent.clone() };
+        self.hooks.insert(tool.into(), context);
         let kind = tool_kind(name, &input["tool_input"], &cwd);
         let note = (kind == OwnedKind::Unknown).then(|| format!("Claude tool {name}"));
         let reply = Reply::Hook { until: Instant::now() + HOOK_LIMIT, auto: input["permission_mode"] == "auto" };
         let what = request_label(Some(&kind), name);
-        self.report(id.into(), Pending { kind, what, tool_id: tool.into(), reply }, &cwd, note.as_deref(), agent.as_deref())
+        self.report(id.into(), Pending { call, kind, what, reply }, &cwd, note.as_deref())
     }
 
-    fn report(&mut self, id: RequestId, pending: Pending, cwd: &Path, note: Option<&str>, agent: Option<&str>) -> Result<()> {
+    fn report(&mut self, id: RequestId, pending: Pending, cwd: &Path, note: Option<&str>) -> Result<()> {
         if self.interrupting { return self.answer(&id, &pending, Some(STOPPED)); }
-        if let Some(agent) = agent { self.register_agent(agent, None); }
-        let child = agent.and_then(|id| self.agents.get(id)).map(String::as_str);
-        self.events.push_back(DriverEvent::Request { id: id.clone(), request: request(pending.kind.clone(), cwd, note, child) });
+        if let Some(agent) = &pending.call.agent { self.register_agent(agent, None); }
+        let child = pending.call.agent.as_ref().and_then(|id| self.agents.get(id)).map(String::as_str);
+        let request = request(pending.kind.clone(), cwd, note, child);
+        self.events.push_back(DriverEvent::Request { id: id.clone(), request, escalated: false });
         if self.pending.len() >= MAX_PENDING {
             self.protocol("Claude request cannot be tracked");
             return Ok(());
         }
-        self.track_tool(&pending.tool_id, pending.kind.clone());
+        self.track_tool(&pending.call.id, pending.kind.clone());
         self.pending.insert(id, pending);
         Ok(())
     }
@@ -460,7 +480,7 @@ impl ClaudeDriver {
         self.events.push_back(DriverEvent::ToolEnd { id: id.into(), ok, summary: tail.into() });
         let kind = self.tools.remove(id);
         self.hooks.remove(id);
-        if !id.is_empty() && let Some(open) = self.pending_of(|_, pending| pending.tool_id == id) { self.withdraw(&open); }
+        if !id.is_empty() && let Some(open) = self.pending_of(|_, pending| pending.call.id == id) { self.withdraw(&open); }
         let meta = rows(&frame["tool_result_meta"]).find(|meta| meta["id"] == id);
         let known_refusal = self.refused.iter().position(|tool| tool == id)
             .and_then(|pos| self.refused.remove(pos)).is_some();
@@ -537,8 +557,8 @@ impl ClaudeDriver {
                 self.events.push_back(DriverEvent::ProtocolError(error));
             }
         }
-        self.interrupting = false;
-        self.events.push_back(DriverEvent::TurnDone { text, refused: false });
+        let cut = std::mem::take(&mut self.interrupting) || frame["is_error"] == true;
+        self.events.push_back(DriverEvent::TurnDone { text, refused: false, cut });
     }
 }
 

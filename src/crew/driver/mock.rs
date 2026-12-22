@@ -10,6 +10,8 @@ pub enum Step {
     Event(DriverEvent),
     /// A permission request, and what the agent does once it is allowed.
     Ask(OwnedKind, Vec<Step>),
+    /// The same for a command that is to run outside the sandbox.
+    Escalate(&'static str, Vec<Step>),
     /// A tool of `frag mcp --crew`, called as the role's process does it.
     Call(&'static str, Value),
     /// What the agent does on the disk.
@@ -20,7 +22,12 @@ pub enum Step {
 
 pub fn say(text: &str) -> Step { Step::Event(DriverEvent::Message(text.into())) }
 
-pub fn done(text: &str) -> Step { Step::Event(DriverEvent::TurnDone { text: text.into(), refused: false }) }
+pub fn done(text: &str) -> Step { ends(text, false) }
+
+/// A turn that an interrupt or an error ended.
+pub fn cut(text: &str) -> Step { ends(text, true) }
+
+fn ends(text: &str, cut: bool) -> Step { Step::Event(DriverEvent::TurnDone { text: text.into(), refused: false, cut }) }
 
 pub fn command(line: &str) -> OwnedKind { OwnedKind::Command(line.into()) }
 
@@ -115,6 +122,13 @@ impl MockDriver {
         Ok(())
     }
 
+    fn ask(&mut self, kind: OwnedKind, then: Vec<Step>, escalated: bool) -> DriverEvent {
+        self.asked += 1;
+        let id = format!("request {}", self.asked);
+        self.pending = Some((id.clone(), then));
+        DriverEvent::Request { id, request: OwnedRequest { kind, cwd: self.cwd.clone(), agent_note: None }, escalated }
+    }
+
     fn event(&mut self, event: DriverEvent) -> DriverEvent {
         if matches!(event, DriverEvent::TurnDone { .. } | DriverEvent::Exited { .. }) { self.active = false; }
         event
@@ -128,7 +142,7 @@ impl Driver for MockDriver {
         if !self.active { return Ok(()); }
         self.steps.clear();
         if let Some((id, _)) = self.pending.take() { self.steps.push_back(Step::Event(DriverEvent::PermissionCancelled { id })); }
-        self.steps.push_back(done(""));
+        self.steps.push_back(cut(""));
         Ok(())
     }
 
@@ -140,7 +154,7 @@ impl Driver for MockDriver {
         if let Decision::Deny { reason } = decision {
             // A refusal ends Antigravity's turn.
             if self.agent == AgentKind::Agy {
-                self.steps = [Step::Event(DriverEvent::TurnDone { text: String::new(), refused: true })].into();
+                self.steps = [Step::Event(DriverEvent::TurnDone { text: String::new(), refused: true, cut: false })].into();
             }
             self.steps.push_front(Step::Event(DriverEvent::Refused { what: id.clone(), reason }));
         } else {
@@ -175,13 +189,8 @@ impl Driver for MockDriver {
         while self.pending.is_none() {
             match self.steps.pop_front() {
                 Some(Step::Event(event)) => return Ok(Some(self.event(event))),
-                Some(Step::Ask(kind, then)) => {
-                    self.asked += 1;
-                    let id = format!("request {}", self.asked);
-                    self.pending = Some((id.clone(), then));
-                    let request = OwnedRequest { kind, cwd: self.cwd.clone(), agent_note: None };
-                    return Ok(Some(DriverEvent::Request { id, request }));
-                }
+                Some(Step::Ask(kind, then)) => return Ok(Some(self.ask(kind, then, false))),
+                Some(Step::Escalate(line, then)) => return Ok(Some(self.ask(command(line), then, true))),
                 Some(Step::Call(name, args)) => {
                     let reply = calls::call(&Store::open(&self.agents.db)?, &self.caller, name, &args);
                     self.agents.world().replies.push(reply.map_err(|error| format!("{error:#}")));
@@ -191,7 +200,7 @@ impl Driver for MockDriver {
                     self.steps.push_front(Step::Wait);
                     return Ok(None);
                 }
-                None if self.active => return Ok(Some(self.event(DriverEvent::TurnDone { text: String::new(), refused: false }))),
+                None if self.active => return Ok(Some(self.event(DriverEvent::TurnDone { text: String::new(), refused: false, cut: false }))),
                 None => return Ok(None),
             }
         }

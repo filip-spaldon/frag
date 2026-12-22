@@ -67,6 +67,47 @@ fn a_crash_ends_the_job_with_what_is_known() {
     assert_eq!(resumed, [false, true]);
 }
 
+/// frag ends a process that breaks the protocol. The cause is not the signal.
+#[test]
+fn a_process_that_frag_ended_is_reported_with_its_cause() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "add it")]);
+    crew.agents.turn("executor", [Step::Event(DriverEvent::ProtocolError("no confirmation".into())), exited("role terminated by signal 9")]);
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    crew.say("add it");
+    assert!(crew.open_items()[0].contains("no confirmation"), "{:?}", crew.open_items());
+}
+
+/// A crew call that was still on its way when a turn broke off must not count for the next one.
+#[test]
+fn a_turn_that_broke_off_takes_its_process_with_it() {
+    let tool = |name: &str| Step::Event(DriverEvent::ToolStart { id: "1".into(), name: name.into(), summary: String::new() });
+    let end = || Step::Event(DriverEvent::ToolEnd { id: "1".into(), ok: true, summary: String::new() });
+    let call = "mcp__frag-crew__crew_run";
+    for (what, steps, again) in [
+        ("a whole turn", vec![tool(call), end(), done("ok")], false),
+        ("another tool that still runs", vec![tool("Bash"), done("ok")], false),
+        ("an interrupt or an error", vec![cut("ok")], true),
+        ("a crew call without an end", vec![tool(call), done("ok")], true),
+    ] {
+        let mut crew = Crew::new();
+        crew.agents.turn(COORDINATOR, steps);
+        crew.agents.turn(COORDINATOR, [done("And now?")]);
+        crew.say("go");
+        crew.say("go on");
+        let resumed: Vec<bool> = crew.agents.world().started.iter().map(|start| start.resume.is_some()).collect();
+        assert_eq!(resumed, if again { vec![false, true] } else { vec![false] }, "{what}");
+    }
+
+    // Until then it has no tools, also when the agent goes on by itself.
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [cut("Broken."), Step::Event(DriverEvent::TurnStarted), give("executor", "too late"), done("Late.")]);
+    crew.say("go");
+    let replies = std::mem::take(&mut crew.agents.world().replies);
+    assert!(matches!(&replies[..], [Err(why)] if why.contains("your turn has ended")), "{replies:?}");
+    assert_eq!(crew.jobs(), 0);
+}
+
 #[test]
 fn a_crash_of_the_coordinator_is_shown_and_the_next_message_goes_on() {
     let mut crew = Crew::new();

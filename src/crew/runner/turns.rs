@@ -68,6 +68,10 @@ pub(super) struct Turn {
     /// The reasons of frag's own refusals, which the agent's process reports again.
     pub told: Vec<String>,
     pub tools: BTreeSet<String>,
+    /// Those of `tools` that are frag's own for the crew.
+    pub crew_calls: BTreeSet<String>,
+    /// An interrupt or an error ended it.
+    pub cut: bool,
     pub ended_tasks: BTreeSet<String>,
     pub seen: Seen,
     pub tokens: super::super::Tokens,
@@ -236,11 +240,26 @@ impl Runner {
         process.driver.send(TurnInput { text, images: todo.images.clone() })
     }
 
+    /// Tells the agent more in the same turn.
+    pub(super) fn send_more(&mut self, role: &str, id: i64, text: String) -> Result<()> {
+        if self.live(role).restart {
+            self.start_process(role, id)?;
+            self.open_tools(role, id)?;
+        }
+        let live = self.live(role);
+        let text = match std::mem::take(&mut live.preface) { preface if preface.is_empty() => text, preface => format!("{preface}\n\n{text}") };
+        live.process.as_mut().context("the agent does not run")?.driver.send(text.into())
+    }
+
     /// From now on changes count for this turn, and its tools work.
     pub(super) fn open_turn(&mut self, role: &str, id: i64) -> Result<()> {
         let known = self.left_out();
         self.record(|recorder| recorder.begin(id))?;
         self.tell_left_out(&known)?;
+        self.open_tools(role, id)
+    }
+
+    fn open_tools(&mut self, role: &str, id: i64) -> Result<()> {
         let live = self.live(role);
         if live.turn.as_ref().is_some_and(|turn| turn.item == Some(Item::Own)) { return Ok(()); }
         let driver = live.process.as_ref().context("the agent does not run")?.id.clone();
@@ -318,6 +337,8 @@ impl Runner {
         let Some(mut turn) = self.live(role).turn.take() else { return Ok(()) };
         let item = turn.item.unwrap_or(Item::Own);
         if item != Item::Own { calls::end_turn(&self.store, &self.session)?; }
+        // A call of the crew's tools can still be on its way. It names only the process, so the next turn gets another one.
+        if turn.cut || !turn.crew_calls.is_empty() || !matches!(end, End::Done) { self.live(role).restart = true; }
         let (mut files, mut refs, mut error) = (Vec::new(), Vec::new(), String::new());
         if self.recorder.open_turns().contains(&turn.id) {
             let (id, known) = (turn.id, self.left_out());

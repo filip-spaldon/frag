@@ -1,7 +1,7 @@
 use super::*;
 use crate::crew::db::{Card, Command, Decision, Event, Fate, JobState, Kind, Scope};
 use crate::crew::def::{COORDINATOR, Mode, RoleDef, RunRule};
-use crate::crew::driver::mock::{Agents, Step, command, done, ended, say};
+use crate::crew::driver::mock::{Agents, Step, command, cut, done, ended, say};
 use crate::crew::driver::{self as agents, BackgroundTask, DriverEvent};
 use crate::crew::policy::OwnedKind;
 use crate::model::AgentKind;

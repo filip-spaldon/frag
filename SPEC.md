@@ -316,12 +316,14 @@ sessions) unless the search names a session.
   `session` and no query printed. `team` asks the workspace server (the folder's team, elsewhere
   every joined one) and falls back to the last sync, which it says. Messages of a shared session are
   numbered `#0`, `#1`, … as on the server.
-- `memory_write` without `workspace` goes to the folder's team when the role may write and
-  `auto_publish` is not `manual`, else to the personal memory. While a private session of the
-  project was active in the last day, it stays personal and the reply says so: the server does not
-  know which session calls.
+- `memory_write` without `workspace` goes to the folder's team when the role may write and the
+  effective `auto_publish` (stricter of local config and last synced server setting) is not
+  `manual`, else to the personal memory. While any private or personal session of the project
+  (shown or hidden, in any workspace, with no row cap) was active in the last day, it stays
+  personal and the reply says so: the server does not know which session calls.
 - The brief passes the secret filter with the user's `redact_patterns` before it is cut, and calls
-  itself context, not instructions.
+  itself context, not instructions. In a team-bound folder, the brief names only sessions shared
+  with that team and excludes personal notes marked for another project (global personal notes stay).
 
 **Handoff** (`src/handoff.rs`). `session_handoff(link)` looks the link up in `agent_links` and builds a
 text from the index, without a model call and without the items of the link's own native session:
@@ -540,21 +542,23 @@ are configured, the top bar shows `[Personal]` `[<ws>]` pills after `◆ frag` (
 collapse unselected workspace pills first, keeping the active pill visible). Switching to a remote
 workspace `W` merges local sessions where `sessions.workspace = W` (with live lock state) and
 unpulled `shared_sessions_cache` snapshots under `SESSION`, `STATE` (`team` / `private` /
-`not shared: secret` for local sessions, `rw·srv` / `ro·srv` for snapshots; never dropped on a
-narrow terminal), `LOCK` (`@actor` / `—`), `AGENT`, and
+`removing…` / `still shared` / `not shared: secret` for local sessions, `rw·srv` / `ro·srv` for
+snapshots; never dropped on a narrow terminal), `LOCK` (`@actor` / `—`), `AGENT`, and
 `LAST ACTIVE`. Pressing `Enter` on a linked `rw` session runs
 `pull_or_fast_forward_session` (fast-forward if clean, read-only detail with `locked by @<actor>
 — read-only` if contended, or `Dialog::Divergence` offering `Pull latest remote & archive local` vs
 `Keep local as private fork`); `Enter` on an unpulled `rw` remote session opens `Dialog::PullRemote`
 (or a read-only preview with `f` private fork when `ro`, locked, or on an `ro` token). Pressing `p`
-on a `secret_blocked` session opens Decision 2A recovery (`Enable redact-on-push & retry sync` or
-`Downgrade session to private`), `p` on a shared session makes it private at once, and `p` on a
-`private` session opens `Dialog::ShareSession` (its workspace preselected) with live Gate 1
-pre-flight scanning. The detail view takes `p` too and names the state above the overview, with
-the secret filter's finding for `not shared: secret`. The first shared session of a workspace
+on a `secret_blocked` session opens Decision 2A recovery (reading `sync::blocked_reason` first,
+falling back to Gate 1 after shortening home paths), `p` on a shared session makes it private at
+once, and `p` on a `private` session opens `Dialog::ShareSession` (its workspace preselected) with
+live Gate 1 pre-flight scanning. The detail view takes `p` too and names the state above the
+overview, with one sentence and the reason when a private session's server removal is still pending
+or failed, and the secret filter's finding for `not shared: secret`. The first shared session of a workspace
 opens a notice, once: what is sent and how to make it private (`frag session share` prints it). `/` search obeys Decision 1A workspace isolation (`Personal` sees
 only `Personal`; `W` searches `W` local sessions plus unpulled `shared_sessions_cache` hits marked
-`[remote]`). `R` inside `W` re-indexes local transcripts and runs workspace sync (`syncing workspace…`).
+`[remote]`). `R` inside `W` re-indexes local transcripts, syncs `W`, and retries waiting queue
+removals and shares immediately.
 
 Workspace snapshots retain local reservations during a pull. Closing an idle frag window cannot
 release another window's lease.
@@ -681,7 +685,8 @@ frag doctor [--protected]              # versions, unknown records, protected-pa
 
 Tabs: Instructions (`AGENTS.md`), Memory (indexed curated notes and episodes, `MEMORY.md` first),
 Workspaces (configured remote team workspaces with URL, role, `auto_publish`, sync timestamp,
-cached note/session/skill counts, synced skill names, instructions preview, and `R` sync), Crew
+cached note/session/skill counts, synced skill names, instructions preview, `R` sync, and `x`
+leave with confirmation when private removals still wait on the server), Crew
 (crews and roles, see below), Keys (custom TUI keybindings), and Config (`config.toml`, and `Set up
 agents` with the agents that have frag). `enter` opens file entries in `$VISUAL` / `$EDITOR` (default
 `vi`); afterwards frag reloads `config.toml`. On `Set up agents` it opens the setup dialog (§16.2).
@@ -863,11 +868,17 @@ the non-invasive model:
 - **What belongs to the team**: everything is personal unless all of this holds when ingest
   creates the session (`workspace::workspace_of_new_session`): exactly one workspace names a key of
   the start folder's project in `projects` (git remote, folder name or path; an empty list binds
-  nothing; `join` refuses a project another workspace names), the member can write there, its
-  `auto_publish` is not `manual`, and no record of the session is older than the last `join`
-  (`joined_at` in `workspaces-state.json`). A later `cd`, an import, a continuation frag cannot
-  link and a session indexed again after a purge bind nothing. A private session of a team
-  workspace publishes no memory notes.
+  nothing; `join` refuses a project another workspace names; a folder below `~/Work` is its own
+  project and does not inherit `work`/`path:~/Work`), the member can write there, the effective
+  `auto_publish` (stricter of local config and last synced server setting via
+  `workspace::effective_auto_publish`) is not `manual`, and no record of the session is older than
+  the last `join` (`joined_at` in `workspaces-state.json`). A later `cd`, an import, a continuation
+  frag cannot link and a session indexed again after a purge bind nothing. Leaving a workspace
+  (`frag workspace rm` or `x` in Settings → Workspaces) warns and asks (or refuses when
+  non-interactive) if private removals still wait for the server; confirming deletes the workspace's
+  `outbox` rows and resets its sessions to `personal`/`private` in one transaction, noting that
+  already shared sessions stay with the team. A private session of a team workspace publishes no
+  memory notes.
 - **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
   `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
   `removed`, to `outbox`: one row per session, never a copy of the text. `rev` grows with every
@@ -885,7 +896,8 @@ the non-invasive model:
   A background thread flushes every 10 seconds in the open TUI and in a running host of a session
   of that workspace; every `auto_sync_mins` (5, `0` = off) it also indexes new transcripts and,
   in the TUI, pulls from the server. The drawing thread never uploads, and nothing waits for the
-  thread on exit. `frag session share` and `frag workspace sync` flush in the foreground.
+  thread on exit. `frag session share` flushes in the foreground; `frag workspace sync` and `R`
+  flush immediately, retrying waiting removals and shares without backoff or quiet delays.
 - **Pulled snapshots**: a pulled snapshot lives in frag's DB. `rw` snapshots of older clients
   keep exclusive TTL lock leases and version checks for pulling; frag no longer pushes to them.
   The client skips legacy crew snapshots in listings and rejects importing them. The server still

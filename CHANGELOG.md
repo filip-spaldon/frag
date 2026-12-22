@@ -44,11 +44,20 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   removes it from the server.
 - Sessions that start in a project bound with `frag workspace join --project` belong to the team:
   their dialog (no tool output, home folder shortened) is shared by itself. Only sessions started
-  after joining. `p` makes one private or shares it again, the list says `team`, `private` or
-  `not shared: secret`, and the first shared session of a workspace explains what is sent. A
-  workspace joined without `--project` takes nothing by itself and is no longer searched for every
-  folder. A project can be bound to one workspace only. Join again to start the automatic sharing
-  for a workspace joined earlier.
+  after joining. `p` makes one private or shares it again, the list says `team`, `private`,
+  `removing…`, `still shared` or `not shared: secret` (detail adds the reason), and the first
+  shared session of a workspace explains what is sent. Explicit sync (`frag workspace sync` / `R`)
+  retries waiting removals and shares at once. Leaving a workspace (`frag workspace rm` / `x` in
+  Settings → Workspaces) warns when removals still wait on the server, clears its queue and makes
+  its sessions personal and private. A workspace joined without `--project` takes nothing by itself
+  and is no longer searched for every folder. A project can be bound to one workspace only. Join
+  again to start the automatic sharing for a workspace joined earlier.
+- Stricter privacy boundary between personal and team work: `memory_write` stays local whenever any
+  private or personal session worked in the project today (including hidden sessions, across all
+  workspaces); `project_brief` in a team folder names only sessions shared with that team and drops
+  personal notes marked for another project (keeping global notes); folders under `~/Work` no
+  longer inherit `work` / `path:~/Work` project keys; the stricter of local and server
+  `auto_publish` applies everywhere.
 
 - `frag memory merge [--apply]`: report, then merge frag's, OpenCode's, Claude's and Codex's memory
   notes into the shared memory, with a pick for every conflict. Sources are not changed.

@@ -4026,3 +4026,200 @@ fn list_has_one_row_per_session() {
     let out = render(&mut f.app, 40, 14);
     assert!(out.contains("login flow  CL AG"), "{out}");
 }
+
+#[test]
+fn settings_workspaces_leave_warns_on_pending_removals() {
+    let mut f = fx();
+    let ws = crate::config::RemoteWorkspaceCfg {
+        name: "eng".into(),
+        url: "http://127.0.0.1:1".into(),
+        role: "rw".into(),
+        projects: vec!["app".into()],
+        auto_publish: crate::config::AutoPublishMode::Live,
+        allow_insecure_http: true,
+        ..Default::default()
+    };
+    crate::config::save_remote_workspace(&f.app.ctx.paths, &ws).unwrap();
+    crate::config::save_workspace_token(&f.app.ctx.paths, "eng", "frag_ws_tok").unwrap();
+    f.app.ctx.cfg = Config::load(&f.app.ctx.paths).unwrap();
+
+    let sid = f.claude_sid.clone();
+    f.app.ctx.store.set_session_workspace(&sid, "eng", "private").unwrap();
+    // Simulate uploaded rev 1 and unconfirmed removal rev 2.
+    f.app.ctx.store.conn.execute(
+        "INSERT INTO outbox (workspace, kind, key, want, rev, sent_json) VALUES ('eng', 'session', ?1, 'removed', 2, '{\"rev\":1}')",
+        [&sid],
+    ).unwrap();
+
+    f.app.on_key(ch(','));
+    for _ in 0..8 {
+        if matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Workspaces) {
+            break;
+        }
+        f.app.on_key(code(KeyCode::Right));
+    }
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Workspaces));
+
+    // Pressing x asks and warns about 1 session still on the server; esc keeps the workspace.
+    f.app.on_key(ch('x'));
+    let ask_out = render(&mut f.app, 120, 30);
+    assert!(ask_out.contains("1 session") && ask_out.contains("server"), "{ask_out}");
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(Config::load(&f.app.ctx.paths).unwrap().workspaces.remote.iter().any(|w| w.name == "eng"));
+
+    // Pressing x then y leaves the workspace, clears outbox, resets session, and states already shared stays.
+    f.app.on_key(ch('x'));
+    f.app.on_key(ch('y'));
+    assert!(Config::load(&f.app.ctx.paths).unwrap().workspaces.remote.is_empty());
+    let outbox_left: i64 = f.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM outbox WHERE workspace='eng'", [], |r| r.get(0)).unwrap();
+    assert_eq!(outbox_left, 0);
+    let sess = f.app.ctx.store.session(&sid).unwrap();
+    assert_eq!((sess.workspace.as_str(), sess.share_mode.as_str()), ("personal", "private"));
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("stay with the team")), "{:?}", f.app.msg.as_ref().map(|m| m.text.as_str()));
+}
+
+#[test]
+fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retries() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+
+    let mut f = fx();
+    let fail_delete = Arc::new(AtomicBool::new(true));
+    let deletes_ok = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fail_srv = fail_delete.clone();
+    let del_srv = deletes_ok.clone();
+    let done_srv = done.clone();
+    let srv = std::thread::spawn(move || {
+        while !done_srv.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0u8; 16384];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let (status, body) = match (method, path) {
+                ("GET", "/admin/api/workspaces") => (200, serde_json::json!({"workspaces":[{"id":"eng","name":"eng","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string()),
+                ("GET", p) if p.starts_with("/v1/workspaces/eng/notes") => (200, serde_json::json!({"notes":[]}).to_string()),
+                ("GET", p) if p.starts_with("/v1/workspaces/eng/sessions") => (200, serde_json::json!({"sessions":[]}).to_string()),
+                ("GET", "/v1/workspaces/eng/assets") => (404, "{}".to_string()),
+                ("PUT", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => (200, serde_json::json!({"id":"snap-1","version":1}).to_string()),
+                ("DELETE", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => {
+                    if fail_srv.load(Ordering::SeqCst) {
+                        (500, serde_json::json!({"error":"server down"}).to_string())
+                    } else {
+                        del_srv.fetch_add(1, Ordering::SeqCst);
+                        (200, serde_json::json!({"deleted":true}).to_string())
+                    }
+                }
+                _ => (404, "{}".to_string()),
+            };
+            let resp = format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let ws = crate::config::RemoteWorkspaceCfg {
+        name: "eng".into(),
+        url: format!("http://{addr}"),
+        role: "rw".into(),
+        projects: vec!["app".into()],
+        auto_publish: crate::config::AutoPublishMode::Live,
+        allow_insecure_http: true,
+        ..Default::default()
+    };
+    crate::config::save_remote_workspace(&f.app.ctx.paths, &ws).unwrap();
+    crate::config::save_workspace_token(&f.app.ctx.paths, "eng", "frag_ws_tok").unwrap();
+    f.app.ctx.cfg = Config::load(&f.app.ctx.paths).unwrap();
+
+    // Upload session S to eng.
+    let sid = f.claude_sid.clone();
+    let old_ts = crate::model::now_ms() - 60_000;
+    f.app.ctx.store.conn.execute("UPDATE segments SET last_activity_at=?1 WHERE session_id=?2", rusqlite::params![old_ts, &sid]).unwrap();
+    f.app.ctx.store.conn.execute("UPDATE items SET ts=?1", [old_ts]).unwrap();
+    crate::sync::share(&f.app.ctx.store, &sid, "eng").unwrap();
+    assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, &f.app.ctx.cfg, "eng").unwrap().sent, 1);
+
+    // Switch to eng tab and press p to make S private.
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "eng");
+    f.app.on_key(ch('p'));
+
+    // Before removal finishes: list says "removing…", detail says still on server.
+    let list_pending = render(&mut f.app, 120, 30);
+    assert!(list_pending.contains("removing…"), "expected removing…:\n{list_pending}");
+    f.app.on_key(ch('v'));
+    let detail_pending = render(&mut f.app, 120, 30);
+    assert!(!detail_pending.contains("this session stays on this machine"), "{detail_pending}");
+    assert!(detail_pending.contains("server"), "{detail_pending}");
+    f.app.on_key(code(KeyCode::Esc));
+
+    // Removal fails with 500 and enters backoff.
+    assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, &f.app.ctx.cfg, "eng").unwrap().removed, 0);
+    f.app.reload();
+    let list_failed = render(&mut f.app, 120, 30);
+    assert!(list_failed.contains("still shared"), "expected still shared:\n{list_failed}");
+    f.app.on_key(ch('v'));
+    let detail_failed = render(&mut f.app, 120, 30);
+    assert!(detail_failed.contains("server down"), "expected failure reason in detail:\n{detail_failed}");
+    f.app.on_key(code(KeyCode::Esc));
+
+    // Server recovers. Regular flush is still in backoff; explicit sync (R) retries at once.
+    fail_delete.store(false, Ordering::SeqCst);
+    assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, &f.app.ctx.cfg, "eng").unwrap().removed, 0);
+    f.app.refresh_with_workspace_sync();
+    assert_eq!(deletes_ok.load(Ordering::SeqCst), 1, "explicit sync must retry backed-off removal at once");
+    let list_done = render(&mut f.app, 120, 30);
+    assert!(list_done.contains("private") && !list_done.contains("still shared") && !list_done.contains("removing…"), "{list_done}");
+
+    done.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+}
+
+#[test]
+fn secret_blocked_recovery_reads_server_gate2_reason() {
+    let mut f = fx();
+    let ws = crate::config::RemoteWorkspaceCfg {
+        name: "eng".into(),
+        url: "http://127.0.0.1:1".into(),
+        role: "rw".into(),
+        projects: vec!["app".into()],
+        auto_publish: crate::config::AutoPublishMode::Live,
+        allow_insecure_http: true,
+        ..Default::default()
+    };
+    crate::config::save_remote_workspace(&f.app.ctx.paths, &ws).unwrap();
+    f.app.ctx.cfg = Config::load(&f.app.ctx.paths).unwrap();
+
+    let sid = f.claude_sid.clone();
+    f.app.ctx.store.set_session_workspace(&sid, "eng", "ro").unwrap();
+    f.app.ctx.store.set_session_sync_status(&sid, "secret_blocked").unwrap();
+    // Server Gate 2 rejected with a rule not active locally.
+    f.app.ctx.store.conn.execute(
+        "INSERT INTO outbox (workspace, kind, key, want, rev, last_error) VALUES ('eng', 'session', ?1, 'shared', 1, 'turn 1: server_custom_rule (CUST****123)')",
+        [&sid],
+    ).unwrap();
+
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "eng");
+    f.app.on_key(ch('p'));
+    match &f.app.dialog {
+        Some(Dialog::ShareSession(form)) => match &form.kind {
+            ShareSessionMode::Recovery { findings_summary, .. } => {
+                assert_eq!(findings_summary.as_deref(), Some("turn 1: server_custom_rule (CUST****123)"));
+            }
+            _ => panic!("expected Recovery mode"),
+        },
+        _ => panic!("expected ShareSession dialog"),
+    }
+}

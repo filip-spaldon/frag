@@ -684,7 +684,11 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                                 theme::warn(),
                             )),
                             WsCol::Mode => Cell::from(match s.share_mode.as_str() {
-                                "private" => Span::styled("private", theme::dim()),
+                                "private" => match crate::sync::removal_state(&app.ctx.store, &app.ctx.paths, &s.workspace, &s.id).ok().flatten() {
+                                    Some(crate::sync::RemovalState::Pending) => Span::styled("removing…", theme::warn()),
+                                    Some(crate::sync::RemovalState::Failed(_)) => Span::styled("still shared", theme::err()),
+                                    None => Span::styled("private", theme::dim()),
+                                },
                                 _ if s.sync_status == "secret_blocked" => Span::styled("not shared: secret", theme::err()),
                                 _ => Span::styled("team", theme::ok()),
                             }),
@@ -978,7 +982,16 @@ fn sharing_line(app: &App, s: &SessionRow) -> Option<Line<'static>> {
         return None;
     }
     Some(match s.share_mode.as_str() {
-        "private" => Line::styled("private · this session stays on this machine", theme::dim()),
+        "private" => match crate::sync::removal_state(&app.ctx.store, &app.ctx.paths, &s.workspace, &s.id).ok().flatten() {
+            Some(crate::sync::RemovalState::Pending) => {
+                Line::styled("Private here, still on the server until sync removes it.", theme::warn())
+            }
+            Some(crate::sync::RemovalState::Failed(reason)) => Line::styled(
+                format!("Private here, still shared on the server: {}.", reason.trim_end_matches('.')),
+                theme::err(),
+            ),
+            None => Line::styled("private · this session stays on this machine", theme::dim()),
+        },
         _ if s.sync_status == "secret_blocked" => {
             let reason = crate::sync::blocked_reason(&app.ctx.store, &s.workspace, &s.id).ok().flatten();
             let reason = reason.map(|r| format!(" · {r}")).unwrap_or_default();
@@ -2008,6 +2021,15 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             Ask::RemoveRole { crew, role } => format!("Remove role {role} from {crew}? y · esc"),
             Ask::RemoveCrew(crew) if crew == "default" => "default: back to the built-in crew? y · esc".into(),
             Ask::RemoveCrew(crew) => format!("Remove crew {crew}? y · esc"),
+            Ask::RemoveWorkspace { name, pending_removals: 0 } => {
+                format!("Leave {name}? Already shared sessions stay with the team. y · esc")
+            }
+            Ask::RemoveWorkspace { name, pending_removals: 1 } => {
+                format!("Leave {name}? 1 session not removed yet; stays on server. y · esc")
+            }
+            Ask::RemoveWorkspace { name, pending_removals } => {
+                format!("Leave {name}? {pending_removals} sessions not removed yet; stay on server. y · esc")
+            }
         };
         v.push(Line::styled(truncate(&question, w), theme::warn().add_modifier(Modifier::BOLD)));
     }
@@ -2061,8 +2083,11 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 keys.push(("enter", "Edit", 2));
             }
         } else if st.tab == settings::Tab::Workspaces {
-            if !app.ctx.cfg.workspaces.remote.is_empty() {
+            if st.ask.is_some() {
+                keys = vec![("y", "Yes", 0), ("esc", "No", 0)];
+            } else if !app.ctx.cfg.workspaces.remote.is_empty() {
                 keys.push(("R", "Sync", 1));
+                keys.push(("x", "Leave", 1));
             }
         } else if st.tab == settings::Tab::Keys {
             if st.capturing_key.is_some() {

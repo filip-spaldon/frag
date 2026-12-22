@@ -179,16 +179,67 @@ pub fn due(meta: &WorkspaceRuntimeMeta, mins: u32, now: i64) -> bool {
     mins > 0 && meta.auth_error.is_none() && meta.last_synced_at.is_none_or(|at| now - at >= i64::from(mins) * 60_000)
 }
 
-/// Sends what is queued for `ws`. Blocks on the network: never call it on the drawing thread.
-pub fn flush(store: &Store, paths: &Paths, cfg: &Config, ws: &str) -> Result<Flushed> {
-    flush_at(store, paths, cfg, ws, now_ms())
+/// State of a private session whose server copy has not been confirmed removed yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemovalState {
+    /// Queued for removal; no failure yet.
+    Pending,
+    /// Removal failed or stopped with a reason (offline, HTTP error, or rejected token).
+    Failed(String),
 }
 
-fn flush_at(store: &Store, paths: &Paths, cfg: &Config, ws: &str, now: i64) -> Result<Flushed> {
+/// Number of private sessions still waiting to be removed from `ws` on the server.
+pub fn pending_removals(store: &Store, ws: &str) -> Result<usize> {
+    let mut st = store.conn.prepare(
+        "SELECT rev, sent_json FROM outbox WHERE workspace=?1 AND kind='session' AND want='removed'",
+    )?;
+    let mut count = 0;
+    for r in st.query_map([ws], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+        let (rev, sent_json) = r?;
+        let sent: Sent = serde_json::from_str(&sent_json).unwrap_or_default();
+        if sent.rev > 0 && sent.rev < rev {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Reports whether a private session still has an unconfirmed removal from `ws`, and why if failed.
+pub fn removal_state(store: &Store, paths: &Paths, ws: &str, key: &str) -> Result<Option<RemovalState>> {
+    let Some(row) = row(store, ws, key)? else { return Ok(None) };
+    if row.want != Want::Removed || row.sent.rev <= 0 || row.sent.rev >= row.rev {
+        return Ok(None);
+    }
+    let last_error: Option<String> = store.conn.query_row(
+        "SELECT last_error FROM outbox WHERE workspace=?1 AND kind='session' AND key=?2",
+        params![ws, key],
+        |r| r.get(0),
+    )?;
+    if let Some(err) = last_error.filter(|s| !s.trim().is_empty()) {
+        return Ok(Some(RemovalState::Failed(err)));
+    }
+    let meta = workspace::load_workspace_state(paths, ws);
+    if let Some(auth_err) = meta.auth_error.filter(|s| !s.trim().is_empty()) {
+        return Ok(Some(RemovalState::Failed(auth_err)));
+    }
+    Ok(Some(RemovalState::Pending))
+}
+
+/// Sends what is queued for `ws`. Blocks on the network: never call it on the drawing thread.
+pub fn flush(store: &Store, paths: &Paths, cfg: &Config, ws: &str) -> Result<Flushed> {
+    flush_at(store, paths, cfg, ws, now_ms(), false)
+}
+
+/// Explicit sync: retries queued removals and shares immediately, bypassing backoff and quiet waits.
+pub fn flush_now(store: &Store, paths: &Paths, cfg: &Config, ws: &str) -> Result<Flushed> {
+    flush_at(store, paths, cfg, ws, now_ms(), true)
+}
+
+fn flush_at(store: &Store, paths: &Paths, cfg: &Config, ws: &str, now: i64, force: bool) -> Result<Flushed> {
     let mut out = Flushed::default();
     let (remote, token) = workspace::find_remote_and_token(paths, cfg, ws)?;
     let meta = workspace::load_workspace_state(paths, ws);
-    if let Some(why) = &meta.auth_error {
+    if !force && let Some(why) = &meta.auth_error {
         out.stopped = Some(why.clone());
         return Ok(out);
     }
@@ -206,7 +257,7 @@ fn flush_at(store: &Store, paths: &Paths, cfg: &Config, ws: &str, now: i64) -> R
     }
     let mut st = store.conn.prepare("SELECT key FROM outbox WHERE workspace=?1 AND kind='session' ORDER BY rowid")?;
     let keys = st.query_map([ws], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let queue = Queue { store, paths, cfg, ws, remote, token: &token, meta: &meta, now };
+    let queue = Queue { store, paths, cfg, ws, remote, token: &token, meta: &meta, now, force };
     for key in keys {
         match queue.send(&key, &mut out) {
             Ok(Next::Row) => {}
@@ -220,7 +271,7 @@ fn flush_at(store: &Store, paths: &Paths, cfg: &Config, ws: &str, now: i64) -> R
 }
 
 /// `text` with every path under `home` written from `~`.
-fn shorten_home(text: &str, home: &str) -> String {
+pub(crate) fn shorten_home(text: &str, home: &str) -> String {
     let home = home.trim_end_matches('/');
     if home.is_empty() {
         return text.to_string();
@@ -270,6 +321,7 @@ struct Queue<'a> {
     token: &'a str,
     meta: &'a WorkspaceRuntimeMeta,
     now: i64,
+    force: bool,
 }
 
 /// The text of a session as it goes to the team.
@@ -289,6 +341,16 @@ impl Queue<'_> {
             "UPDATE outbox SET sent_json=?3 WHERE workspace=?1 AND kind='session' AND key=?2",
             params![self.ws, key, serde_json::to_string(sent)?],
         )?;
+        Ok(())
+    }
+
+    /// The server took the token again: forget that it once refused it.
+    fn token_works(&self) -> Result<()> {
+        if self.meta.auth_error.is_some() {
+            let mut meta = workspace::load_workspace_state(self.paths, self.ws);
+            meta.auth_error = None;
+            workspace::save_workspace_state(self.paths, self.ws, meta)?;
+        }
         Ok(())
     }
 
@@ -349,7 +411,7 @@ impl Queue<'_> {
                 let redact = session.redact_on_push || self.meta.secret_policy.eq_ignore_ascii_case("redact");
                 let Some((print, last_turn)) = self.print(&session, redact)? else { return Ok(Next::Row) };
                 if row.sent.print != print {
-                    if last_turn.is_some_and(|at| self.now - at < QUIET_MS) {
+                    if !self.force && last_turn.is_some_and(|at| self.now - at < QUIET_MS) {
                         return Ok(Next::Row);
                     }
                     row.sent.print = print;
@@ -357,7 +419,7 @@ impl Queue<'_> {
                     self.raise(key, row.rev)?;
                     continue;
                 }
-                if row.sent.rev >= row.rev || row.sent.blocked == print || row.next_at > self.now {
+                if row.sent.rev >= row.rev || row.sent.blocked == print || (!self.force && row.next_at > self.now) {
                     return Ok(Next::Row);
                 }
                 match self.build(&session, redact)? {
@@ -367,7 +429,7 @@ impl Queue<'_> {
                         return Ok(Next::Row);
                     }
                 }
-            } else if row.sent.rev >= row.rev || row.next_at > self.now {
+            } else if row.sent.rev >= row.rev || (!self.force && row.next_at > self.now) {
                 return Ok(Next::Row);
             }
 
@@ -422,6 +484,7 @@ impl Queue<'_> {
                             out.removed += 1;
                         }
                     }
+                    self.token_works()?;
                     self.done(key, row.rev, &mut row.sent)?;
                 }
                 // Not 403: a role that may not share can still read.
@@ -445,6 +508,7 @@ impl Queue<'_> {
                     if value["deleted"].as_bool() != Some(true) {
                         self.raise(key, current)?;
                     } else if upload.is_none() {
+                        self.token_works()?;
                         self.done(key, row.rev, &mut row.sent)?;
                     } else {
                         // Removed by someone else (an admin, another machine): stays removed.
@@ -873,7 +937,11 @@ mod tests {
         }
 
         fn flush_at(&self, now: i64) -> Flushed {
-            flush_at(&self.store, &self.paths, &self.cfg, "eng", now).unwrap()
+            flush_at(&self.store, &self.paths, &self.cfg, "eng", now, false).unwrap()
+        }
+
+        fn flush_now_at(&self, now: i64) -> Flushed {
+            flush_at(&self.store, &self.paths, &self.cfg, "eng", now, true).unwrap()
         }
 
         fn requests(&self) -> Vec<(String, String, Value)> {
@@ -1486,5 +1554,50 @@ mod tests {
         assert_eq!(t.store.session(&session.id).unwrap().sync_status, "secret_blocked");
         let reason = blocked_reason(&t.store, "eng", &session.id).unwrap().unwrap();
         assert!(reason.contains("turn 1") && !reason.contains(&key), "{reason}");
+    }
+
+    #[test]
+    fn explicit_flush_retries_backed_off_removal_and_waiting_share_at_once() {
+        let t = bound();
+        let app = t.folder("app");
+        let now = now_ms();
+
+        // Session 1: uploaded, then made private; removal fails with 401 -> auth_error -> Failed.
+        let s1 = t.native(NATIVE, &[user(&app, now - 30_000, "first"), assistant(&app, now - 30_000, json!([{"type":"text","text":ANSWER}]))]).unwrap();
+        assert_eq!(t.flush_at(now).sent, 1);
+        make_private(&t.store, &s1.id).unwrap();
+        assert_eq!(removal_state(&t.store, &t.paths, "eng", &s1.id).unwrap(), Some(RemovalState::Pending));
+        assert_eq!(pending_removals(&t.store, "eng").unwrap(), 1);
+
+        t.hub.lock().unwrap().refuse = Some(401);
+        assert!(t.flush_at(now).stopped.is_some());
+        assert!(matches!(removal_state(&t.store, &t.paths, "eng", &s1.id).unwrap(), Some(RemovalState::Failed(msg)) if msg.contains("401")));
+
+        // Session 2: newly shared, within the 10-second quiet wait.
+        let native2 = "0190b000-0000-7000-8000-000000000009";
+        let s2 = t.native(native2, &[user(&app, now, "waiting share"), assistant(&app, now, json!([{"type":"text","text":ANSWER}]))]).unwrap();
+
+        // Server recovers, but regular flush is still stopped by auth_error (and quiet wait).
+        t.hub.lock().unwrap().refuse = None;
+        let regular = t.flush_at(now + 1_000);
+        assert_eq!((regular.sent, regular.removed), (0, 0));
+
+        // Explicit flush tries both at once: removes s1 and uploads s2, clearing auth_error.
+        let explicit = t.flush_now_at(now + 1_000);
+        assert_eq!((explicit.sent, explicit.removed), (1, 1));
+        assert_eq!(removal_state(&t.store, &t.paths, "eng", &s1.id).unwrap(), None);
+        assert_eq!(pending_removals(&t.store, "eng").unwrap(), 0);
+        assert!(t.server_texts_of(&s2.id).is_some());
+        assert_eq!(workspace::load_workspace_state(&t.paths, "eng").auth_error, None);
+
+        // Session 3: a share that failed with 500 and is waiting in backoff is also retried at once.
+        let native3 = "0190b000-0000-7000-8000-000000000010";
+        let s3 = t.native(native3, &[user(&app, now - 30_000, "backed off share"), assistant(&app, now - 30_000, json!([{"type":"text","text":ANSWER}]))]).unwrap();
+        t.hub.lock().unwrap().refuse = Some(500);
+        assert_eq!(t.flush_at(now).sent, 0);
+        t.hub.lock().unwrap().refuse = None;
+        assert_eq!(t.flush_at(now + 1_000).sent, 0);
+        assert_eq!(t.flush_now_at(now + 1_000).sent, 1);
+        assert!(t.server_texts_of(&s3.id).is_some());
     }
 }

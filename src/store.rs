@@ -1345,6 +1345,21 @@ impl Store {
         self.query_sessions(&where_, &args, f.limit)
     }
 
+    /// Folders (`SESSION_CWD`) of active or archived sessions that are private or personal and
+    /// had activity at or after `since` (across all workspaces and visibilities, with no row cap).
+    pub fn private_or_personal_cwds_since(&self, since: i64) -> Result<Vec<String>> {
+        let sql = format!(
+            "SELECT DISTINCT {SESSION_CWD}
+             FROM sessions s
+             WHERE s.status IN ('active', 'archived')
+               AND (s.share_mode = 'private' OR s.workspace = 'personal')
+               AND COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) >= ?1"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map([since], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Number of sessions `list_sessions` would return (ignoring `limit`).
     pub fn count_sessions(&self, f: &SessionFilter) -> Result<usize> {
         let (where_, params) = filter_sql(f);

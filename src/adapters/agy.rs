@@ -173,6 +173,8 @@ impl Adapter for AgyAdapter {
             // Agy can copy the parent steps before the new trajectory is classified.
             return Ok(ParseOutput { retry: true, ..Default::default() });
         }
+        let summary_cwd = out.meta.cwd.clone();
+        let mut first_user_step = true;
         let mut query = db.prepare(
             "SELECT idx, step_type, metadata, step_payload FROM steps
              WHERE status = 3 AND step_format = 0 AND step_type IN (14, 15) ORDER BY idx",
@@ -201,8 +203,11 @@ impl Adapter for AgyAdapter {
                     .and_then(|p| field(p, 12))
                     .and_then(|p| std::str::from_utf8(p).ok())
                     .and_then(file_uri);
-                if out.meta.start_cwd.is_none() {
-                    out.meta.start_cwd = step_cwd();
+                if first_user_step {
+                    first_user_step = false;
+                    if from == 0 {
+                        out.meta.start_cwd = step_cwd().or_else(|| summary_cwd.clone());
+                    }
                 }
                 if out.meta.cwd.is_none() {
                     out.meta.cwd = step_cwd();
@@ -255,9 +260,9 @@ impl Adapter for AgyAdapter {
             }
             return Ok(out);
         }
-        // A conversation keeps its workspace, so without a folder on its first step that is the start.
-        if from == 0 && out.meta.start_cwd.is_none() {
-            out.meta.start_cwd = out.meta.cwd.clone();
+        // A conversation without user steps yet still carries its summary workspace.
+        if from == 0 && first_user_step && out.meta.start_cwd.is_none() {
+            out.meta.start_cwd = summary_cwd;
         }
         if out.meta.title.is_none() {
             out.meta.title = crate::curation::title_source(&out.items)
@@ -555,6 +560,36 @@ mod tests {
         db.execute("DELETE FROM steps WHERE step_type=101", []).unwrap();
         db.execute("DELETE FROM trajectory_meta", []).unwrap();
         assert!(AgyAdapter::new(dir.path().into()).parse(&path, 0).unwrap().retry);
+    }
+
+    #[test]
+    fn start_cwd_falls_back_to_workspace_uri_when_step_one_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "e2223761-ef31-45c1-bc66-4b018b633222";
+        let convs = dir.path().join("antigravity-cli/conversations");
+        let cache = dir.path().join("antigravity-cli/cache");
+        std::fs::create_dir_all(&convs).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let db_path = convs.join(format!("{id}.db"));
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);").unwrap();
+        let meta = message(1, &[8, 24, 16, 10]);
+        // Step 1: no per-step URI. Step 2: carries bound folder /app.
+        let step1 = message(19, &message(3, &message(1, b"Started in personal folder")));
+        let mut step2 = message(3, &message(1, b"Switched to bound folder"));
+        step2.extend(message(12, &message(12, b"file:///app")));
+        db.execute("INSERT INTO steps VALUES (1, 14, 3, 0, ?1, ?2)", (&meta, step1)).unwrap();
+        db.execute("INSERT INTO steps VALUES (2, 14, 3, 0, ?1, ?2)", (&meta, message(19, &step2))).unwrap();
+        drop(db);
+
+        std::fs::write(
+            cache.join("conversation_metadata.json"),
+            serde_json::json!({ "conversations": { id: { "summary": { "Title": "Mine", "WorkspaceURIs": ["file:///mine"] } } } }).to_string(),
+        ).unwrap();
+
+        let adapter = AgyAdapter::new(dir.path().into());
+        let output = adapter.parse(&db_path, 0).unwrap();
+        assert_eq!(output.meta.start_cwd.as_deref(), Some("/mine"));
     }
 
 }

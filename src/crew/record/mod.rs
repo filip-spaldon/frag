@@ -1,16 +1,19 @@
 //! What a job changed: the files of the project, of known places and of the paths its commands name.
 
 pub mod paths;
+pub mod places;
 mod project;
 mod store;
 #[cfg(test)]
 mod tests;
 
 use super::JobId;
+use crate::fs_safe::private;
 use anyhow::{Context, Result, bail, ensure};
 use frag_privacy::{Firewall, ScanOptions, ScanPolicy};
 use project::{Moment, Project};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -21,6 +24,7 @@ use store::{Hidden, Pair, Seen, State, Store, same};
 
 const MAX_FILES: usize = 20_000;
 const MAX_FILE: u64 = 5 * 1024 * 1024;
+const MAX_PLACE_FILE: u64 = 1024 * 1024;
 /// A named folder with more files is only listed.
 const MAX_NAMED: usize = 1_000;
 
@@ -66,6 +70,8 @@ pub struct Recorder {
     /// The folder has more files than that: only the subfolders a job touches are captured, if they are small enough.
     wide: bool,
     subfolders: BTreeMap<PathBuf, bool>,
+    /// The known places with their real paths, and what symlinks in them lead to.
+    places: BTreeSet<PathBuf>,
     jobs: BTreeMap<JobId, Job>,
     /// The files outside git as they were last seen. A copy from the start of the last job is on disk.
     #[serde(skip)]
@@ -80,7 +86,8 @@ struct Job {
     running: bool,
     start: Option<Moment>,
     named: BTreeSet<PathBuf>,
-    /// Named folders with too many files to look at.
+    /// Named folders with many files, which are only listed, and with too many to look at.
+    listed: BTreeSet<PathBuf>,
     unseen: BTreeSet<PathBuf>,
     /// Outside git: files before the job, as the last action on them left them, and touched by someone else since.
     first: BTreeMap<PathBuf, Option<Seen>>,
@@ -115,20 +122,39 @@ impl Job {
 
 impl Recorder {
     pub fn open(cwd: &Path, home: &Path, data: &Path, session: &str) -> Result<Self> {
-        ensure!(!session.is_empty() && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "invalid session id");
+        ensure!(is_session(session), "invalid session id");
         let (cwd, home) = (cwd.canonicalize()?, home.canonicalize()?);
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(data.join("snapshots").join(session))?;
-        Ok(Self { project: Project::find(&cwd, &home), cwd, home, data: data.canonicalize()?, session: session.into(), max_files: MAX_FILES,
-            wide: false, subfolders: BTreeMap::new(), jobs: BTreeMap::new(), seen: None, dirty: State::new() })
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(data.join("snapshots"))?;
+        let recorder = Self { project: Project::find(&cwd, &home), cwd, home, data: data.canonicalize()?, session: session.into(),
+            max_files: MAX_FILES, wide: false, subfolders: BTreeMap::new(), places: BTreeSet::new(), jobs: BTreeMap::new(),
+            seen: None, dirty: State::new() };
+        recorder.delete_old()?;
+        Ok(recorder)
+    }
+
+    /// Snapshots are kept for 30 days: the ones of known places by their age, the rest with the last job of a crew.
+    fn delete_old(&self) -> Result<()> {
+        for entry in fs::read_dir(self.data.join("snapshots"))?.flatten().filter(|entry| entry.file_name().to_str().is_some_and(is_session)) {
+            // Another crew may delete the same folder.
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() && meta.modified()?.elapsed().is_ok_and(|age| age > store::KEPT) { let _ = fs::remove_dir_all(entry.path()); }
+        }
+        self.outside().expire(true).map(drop)
     }
 
     pub fn begin(&mut self, job: JobId) -> Result<()> {
         ensure!(!self.jobs.contains_key(&job), "job {job} has already begun");
-        let start = self.moment()?;
         self.load();
-        // Older contents may go once no job needs them. If all are gone, the files must be read again.
-        if !self.jobs.values().any(|job| job.running) && !self.outside().renew(&self.live(), self.seen())? { self.seen = Some(State::new()); }
+        if !self.jobs.values().any(|job| job.running) {
+            // Older contents may go once no job needs them. What was let go must be read again.
+            if !self.outside().renew(&self.live(), self.seen())? { self.seen = Some(State::new()); }
+            for (_, store) in self.stores().iter().filter(|(in_git, _)| *in_git) {
+                if store.expire(false)? { self.dirty.clear(); }
+            }
+        }
+        let start = self.moment()?;
         self.look_again()?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(self.folder())?;
         let mut file = tempfile::NamedTempFile::new_in(self.folder())?;
         file.write_all(&serde_json::to_vec(self.seen())?)?;
         file.persist(self.folder().join("seen.json"))?;
@@ -168,7 +194,7 @@ impl Recorder {
             let known = self.seen().contains_key(&path) || self.captured(&path) || path.ancestors().any(|path| named.contains(path));
             let old = self.put(&path, now.clone());
             let entry = self.running(job)?;
-            if path.ancestors().any(|path| entry.unseen.contains(path)) { continue; }
+            if !entry.first.contains_key(&path) && path.ancestors().any(|path| entry.unseen.contains(path)) { continue; }
             let old = if known { old } else { Some(Seen::hidden(0, Hidden::Unseen)) };
             let first = entry.first.entry(path.clone()).or_insert(old);
             if !same(first.as_ref(), now.as_ref()) || entry.left.contains_key(&path) {
@@ -212,7 +238,15 @@ impl Recorder {
         }
         if let (Some(project), Some(start), Some(now)) = (&self.project, &entry.start, &now) {
             moves = project::ref_moves(start, now);
-            for (path, (before, after)) in project.changes(start, now)? {
+            let mut found = project.changes(start, now)?;
+            let files = |sides: &(Option<Seen>, Option<Seen>)| [sides.0.clone(), sides.1.clone()].into_iter().flatten()
+                .filter(|seen| !seen.is_submodule()).filter_map(|seen| seen.oid).collect::<Vec<_>>();
+            let oids: Vec<_> = found.values().flat_map(files).collect();
+            let missing = self.stores()[0].1.missing(&oids.iter().map(String::as_str).collect::<Vec<_>>())?;
+            for seen in found.values_mut().flat_map(|(before, after)| [before, after]).flatten() {
+                if seen.oid.as_ref().is_some_and(|oid| missing.contains(oid)) { seen.hidden = Some(Hidden::Missing); }
+            }
+            for (path, (before, after)) in found {
                 // Files named inside a submodule say more than the submodule.
                 let told = after.as_ref().is_some_and(|after| after.hidden == Some(Hidden::Submodule))
                     && changes.keys().any(|file: &PathBuf| file.starts_with(&path));
@@ -294,11 +328,29 @@ impl Recorder {
         if let Some(hidden) = change.hidden() { return Undo::No(hidden.reason().into()); }
         if change.sides().any(Seen::is_link) { return Undo::No("it is a symbolic link".into()); }
         if others { return Undo::No("someone else changed it during the job".into()); }
+        let folder = path.ancestors().skip(1).find(|folder| folder.exists()).unwrap_or(path);
+        let writable = std::ffi::CString::new(folder.as_os_str().as_encoded_bytes())
+            .is_ok_and(|folder| unsafe { libc::access(folder.as_ptr(), libc::W_OK) } == 0);
+        if !writable || path.starts_with(self.home.join(".agents")) {
+            return Undo::No(format!("frag does not write there. To restore it: {}", self.by_hand(path, change, writable)));
+        }
         match (exact, named) {
             (true, _) => Undo::Yes,
             (_, true) => Undo::Ask("a command changed it, and others may have written to it meanwhile".into()),
             _ => Undo::Ask("the crew did not name it, so others may have written to it".into()),
         }
+    }
+
+    /// The shell command that does what undo cannot.
+    fn by_hand(&self, path: &Path, change: &Change, writable: bool) -> String {
+        let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
+        let (path, sudo) = (quoted(path), if writable { "" } else { "sudo " });
+        let Some((mode, oid)) = change.before.as_ref().and_then(|seen| Some((seen.mode & 0o7777, seen.oid.as_ref()?))) else {
+            return format!("{sudo}rm {path}");
+        };
+        // Without the first check a snapshot that is gone would empty the file.
+        let git = format!("git --git-dir={} cat-file", quoted(&self.outside().dir));
+        format!("{git} -e {oid} && {git} blob {oid} | {sudo}tee {path} >/dev/null && {sudo}chmod {mode:o} {path}")
     }
 
     fn running(&mut self, job: JobId) -> Result<&mut Job> {
@@ -332,8 +384,25 @@ impl Recorder {
 
     fn in_project(&self, path: &Path) -> bool { self.project.as_ref().is_some_and(|project| path.starts_with(&project.top)) }
 
-    /// Whether a path lies in the folder of a crew that was opened outside git.
-    fn in_folder(&self, path: &Path) -> bool { self.project.is_none() && path.starts_with(&self.cwd) }
+    /// Whether a path lies in the folder of a crew that was opened outside git, and not in a known place there.
+    fn in_folder(&self, path: &Path) -> bool { self.project.is_none() && path.starts_with(&self.cwd) && !self.in_place(path) }
+
+    /// What the user opened is no place, unless it is the home around them.
+    fn in_place(&self, path: &Path) -> bool {
+        let opened = self.project.is_none() && !self.home.starts_with(&self.cwd) && path.starts_with(&self.cwd);
+        !opened && (path.parent() == Some(&self.home) || self.places.iter().any(|place| path.starts_with(place)))
+    }
+
+    /// How large a file may be to keep its content. None: only its numbers are kept.
+    fn limit(&self, path: &Path) -> Option<u64> {
+        let running = |found: &dyn Fn(&Job, &Path) -> bool| self.jobs.values().filter(|job| job.running)
+            .any(|job| path.ancestors().any(|path| found(job, path)));
+        if running(&|job, path| job.named.contains(path) && !job.listed.contains(path)) { return Some(MAX_FILE); }
+        if self.in_place(path) { return self.project.is_none().then_some(MAX_PLACE_FILE); }
+        let listed = running(&|job, path| job.listed.contains(path))
+            || self.seen().get(path).is_some_and(|seen| seen.hidden == Some(Hidden::Listed));
+        (self.in_folder(path) || !listed).then_some(MAX_FILE)
+    }
 
     fn seen(&self) -> &State { self.seen.as_ref().expect("loaded before use") }
 
@@ -358,17 +427,18 @@ impl Recorder {
 
     /// Looks at every captured file and notes for the running jobs what is not as it was.
     fn look_again(&mut self) -> Result<()> {
-        let mut files: BTreeMap<_, _> = self.jobs.values().filter(|job| job.running).flat_map(|job| job.first.keys())
-            .chain(self.seen().keys()).map(|path| (path.clone(), Some(MAX_FILE))).collect();
+        let avoid = |path: &Path| path == self.data || self.project.as_ref().is_some_and(|project| project.holds(path));
+        let (mut files, places) = places::scan(&self.home, self.max_files, avoid);
+        self.places = places;
+        files.extend(self.jobs.values().filter(|job| job.running).flat_map(|job| job.first.keys()).chain(self.seen().keys()).cloned());
         if self.project.is_none() && !self.wide {
             match self.walk(&self.cwd, self.max_files) {
-                Some(found) => files.extend(found.into_iter().map(|path| (path, Some(MAX_FILE)))),
+                Some(found) => files.extend(found),
                 None => self.wide = true,
             }
         }
-        for folder in self.small_subfolders() {
-            files.extend(self.walk(folder, self.max_files).into_iter().flatten().map(|path| (path, Some(MAX_FILE))));
-        }
+        for folder in self.small_subfolders() { files.extend(self.walk(folder, self.max_files).into_iter().flatten()); }
+        let files = files.into_iter().map(|path| { let limit = self.limit(&path); (path, limit) }).collect();
         self.note(files, |_| true)
     }
 
@@ -387,7 +457,7 @@ impl Recorder {
         for path in paths {
             let Some(first) = path.strip_prefix(&self.cwd).ok().and_then(|inside| inside.components().next()) else { continue };
             let folder = self.cwd.join(first);
-            if !folder.is_dir() || folder.is_symlink() || self.subfolders.contains_key(&folder) { continue; }
+            if !folder.is_dir() || folder.is_symlink() || self.skips(&self.cwd)(&folder) || self.subfolders.contains_key(&folder) { continue; }
             let found = self.walk(&folder, self.max_files);
             self.subfolders.insert(folder, found.is_some());
             self.note(found.into_iter().flatten().map(|path| (path, Some(MAX_FILE))).collect(), Option::is_some)?;
@@ -401,10 +471,15 @@ impl Recorder {
 
     /// Whether frag would have seen a file at this path when the job began.
     fn captured(&self, path: &Path) -> bool {
-        let folder = self.small_subfolders().find(|folder| path.starts_with(folder))
-            .or((self.project.is_none() && !self.wide && path.starts_with(&self.cwd)).then_some(&self.cwd));
-        folder.and_then(|folder| path.strip_prefix(folder).ok()?.parent()).is_some_and(|inside|
-            !inside.components().any(|part| part.as_os_str().to_str().is_none_or(is_artifact)))
+        let mut roots = self.places.iter().chain(self.small_subfolders()).chain((self.project.is_none() && !self.wide).then_some(&self.cwd));
+        path.parent() == Some(&self.home) || roots.any(|root| path.starts_with(root)
+            && !path.ancestors().skip(1).take_while(|folder| folder != root).any(self.skips(root)))
+    }
+
+    /// Folders that are left out below `root`. An agent writes in its own home all the time.
+    fn skips(&self, root: &Path) -> impl Fn(&Path) -> bool + use<> {
+        let (place, own) = (self.places.iter().any(|place| root.starts_with(place)), private(root));
+        move |folder| if place { places::is_skipped(folder) } else { places::is_artifact(folder) || !own && private(folder) }
     }
 
     /// Notes the paths an action names and gives the ones outside the project.
@@ -417,39 +492,31 @@ impl Recorder {
 
     /// The files behind named paths, also the ones that were in a folder and are gone.
     fn files(&mut self, job: JobId, paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<u64>> {
-        let mut files = BTreeMap::new();
+        let mut files = BTreeSet::new();
         for path in paths {
-            files.extend(self.seen().range(path.clone()..).take_while(|(file, _)| file.starts_with(path)).map(|(file, _)| (file.clone(), Some(MAX_FILE))));
+            files.extend(self.seen().range(path.clone()..).take_while(|(file, _)| file.starts_with(path)).map(|(file, _)| file.clone()));
             if !path.is_dir() || path.is_symlink() {
-                files.insert(path.clone(), Some(MAX_FILE));
-            } else if let Some(found) = self.walk(path, MAX_NAMED) {
-                files.extend(found.into_iter().map(|path| (path, Some(MAX_FILE))));
-            } else if let Some(found) = self.walk(path, self.max_files) {
-                files.extend(found.into_iter().map(|path| (path, None)));
-            } else if let Some(job) = self.jobs.get_mut(&job) {
-                job.unseen.insert(path.clone());
+                files.insert(path.clone());
+                continue;
+            }
+            let found = self.walk(path, self.max_files);
+            let Some(job) = self.jobs.get_mut(&job) else { continue };
+            match found {
+                Some(found) => {
+                    if found.len() > MAX_NAMED { job.listed.insert(path.clone()); }
+                    files.extend(found);
+                }
+                None => { job.unseen.insert(path.clone()); }
             }
         }
-        files
+        files.into_iter().map(|path| { let limit = self.limit(&path); (path, limit) }).collect()
     }
 
-    /// The files and links below a folder, without build output. None if there are more than `max`.
+    /// The files below a folder. Known places inside it are looked at on their own, and git's folder shows in the refs.
     fn walk(&self, root: &Path, max: usize) -> Option<Vec<PathBuf>> {
-        let (mut files, mut folders, mut visited) = (Vec::new(), vec![root.to_path_buf()], 0);
-        while let Some(folder) = folders.pop() {
-            visited += 1;
-            for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
-                let (Ok(kind), Some(name)) = (entry.file_type(), entry.file_name().to_str().map(str::to_owned)) else { continue };
-                let path = folder.join(&name);
-                if kind.is_dir() {
-                    if !is_artifact(&name) && path != self.data { folders.push(path); }
-                } else if kind.is_file() || kind.is_symlink() {
-                    files.push(path);
-                }
-                if files.len() > max || visited + folders.len() > max { return None; }
-            }
-        }
-        Some(files)
+        if root.components().any(|part| part.as_os_str() == ".git") { return None; }
+        let skips = self.skips(root);
+        places::walk(root, max, |path| skips(path) || path == self.data || self.places.contains(path))
     }
 
     /// The path under which a change was recorded.
@@ -473,8 +540,8 @@ impl Recorder {
     }
 }
 
-/// Folders that are never captured.
-fn is_artifact(name: &str) -> bool { matches!(name, ".git" | "target" | "node_modules" | ".venv") }
+/// A session's folder has its id as name. Old crews left `<id>.git` beside them, which stays.
+fn is_session(name: &str) -> bool { !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') }
 
 /// The parts of a diff, one per file.
 fn split_files(diff: &str) -> impl Iterator<Item = &str> {
@@ -486,12 +553,25 @@ fn split_files(diff: &str) -> impl Iterator<Item = &str> {
 pub fn store_allowed(path: &Path, real: &Path, bytes: &[u8]) -> bool {
     static FIREWALL: OnceLock<Firewall> = OnceLock::new();
     let firewall = FIREWALL.get_or_init(|| Firewall::new(ScanOptions::default()));
-    !secret_name(path) && !secret_name(real) && firewall.scan(&String::from_utf8_lossy(bytes), ScanPolicy::Strict).allowed
+    !secret_name(path) && !secret_name(real) && firewall.scan(&ascii(bytes), ScanPolicy::Strict).allowed
+}
+
+/// The text with a stand-in of the same kind for every other character: a word boundary next to them makes the
+/// patterns 15 times slower, which is seconds for the pictures in a config folder.
+fn ascii(bytes: &[u8]) -> Cow<'_, str> {
+    let text = String::from_utf8_lossy(bytes);
+    if text.is_ascii() { return text; }
+    text.chars().map(|c| match c {
+        c if c.is_ascii() => c,
+        c if c.is_alphanumeric() => 'x',
+        c if c.is_whitespace() => ' ',
+        _ => '~',
+    }).collect()
 }
 
 fn secret_name(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    crate::fs_safe::private(path)
+    private(path)
         || path.components().any(|c| matches!(c.as_os_str().to_str(), Some("keyrings" | "gcloud" | "secrets" | ".secrets" | "credentials")))
         || ["token", "secret", "credential"].iter().any(|part| name.contains(part))
         || [".env", "id_", "cookies"].iter().any(|start| name.starts_with(start))
@@ -523,5 +603,9 @@ mod filter_tests {
         assert!(store_allowed(&notes, &notes, b"\xff\0binary"));
         assert!(!store_allowed(&notes, &notes, b"notes\nkey is sk-ant-api03-abcdef1234567890"));
         assert!(!store_allowed(&notes, &notes, b"\xff\nAPI_KEY=abcdef1234567890\n"));
+        for text in ["\u{17e}lt\u{fd} API_KEY=k\u{f4}\u{148}12\u{20ac}34", "\u{201c}sk-ant-api03-abcdef1234567890\u{201d}", "heslo\u{a0}password: \"\u{17e}lt\u{fd}\""] {
+            assert!(!store_allowed(&notes, &notes, text.as_bytes()), "{text}");
+        }
+        assert!(store_allowed(&notes, &notes, "\u{17e}lt\u{fd} k\u{f4}\u{148} \u{2014} token".as_bytes()));
     }
 }

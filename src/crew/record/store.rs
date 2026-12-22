@@ -5,10 +5,11 @@ use crate::fs_safe::{rename_exclusive, safe_location};
 use crate::git::{clear_git_env, run_git};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -17,12 +18,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Contents given to git at once.
 const BATCH: usize = 32 * 1024 * 1024;
+pub(super) const KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
+const GONE: &str = "the snapshot is gone: frag keeps it for 30 days";
 
 pub(super) type State = BTreeMap<PathBuf, Seen>;
 
 /// Why a file is listed by name only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Hidden { Secret, Large, Unreadable, Listed, Submodule, Unseen }
+pub(super) enum Hidden { Secret, Large, Unreadable, Listed, Submodule, Unseen, Missing }
 
 impl Hidden {
     pub fn reason(self) -> &'static str {
@@ -33,6 +36,7 @@ impl Hidden {
             Self::Listed => "frag kept only its name, size and time",
             Self::Submodule => "files inside this submodule changed",
             Self::Unseen => "frag did not see the file before the change",
+            Self::Missing => "git does not have its content here",
         }
     }
 }
@@ -73,6 +77,8 @@ impl Seen {
     fn numbers(&self) -> (u32, u64, i64, u64) { (self.mode, self.size, self.mtime, self.ino) }
 
     pub fn is_link(&self) -> bool { self.mode & 0o170000 == 0o120000 }
+
+    pub fn is_submodule(&self) -> bool { self.mode & 0o170000 == 0o160000 }
 }
 
 /// The mode git knows for a file, link or submodule.
@@ -115,6 +121,15 @@ fn look(path: &Path, meta: &fs::Metadata, max: u64) -> (Seen, Option<Vec<u8>>) {
 
 /// One change for the two sides of a diff.
 pub(super) type Pair<'a> = (&'a Path, Option<&'a Seen>, Option<&'a Seen>);
+
+pub(super) struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A child forked meanwhile would keep the lock if closing had to release it.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN); }
+    }
+}
 
 /// A private repository whose trees start at `root`.
 pub(super) struct Store { pub dir: PathBuf, pub root: PathBuf, pub objects: Option<PathBuf>, pub format: String }
@@ -191,6 +206,7 @@ impl Store {
     /// Stores contents the filter has let through and gives their object ids.
     pub fn add(&self, reference: Option<&str>, files: &[(&Path, u32, &[u8])]) -> Result<Vec<String>> {
         if files.is_empty() { return Ok(Vec::new()); }
+        let _lock = self.lock()?;
         self.create()?;
         let mut input = Vec::new();
         for (mark, (_, _, bytes)) in files.iter().enumerate() {
@@ -206,6 +222,38 @@ impl Store {
         let ids: Vec<_> = out.lines().map(str::to_owned).collect();
         ensure!(ids.len() == files.len(), "git stored {} of {} files", ids.len(), files.len());
         Ok(ids)
+    }
+
+    /// Holds other crews back: no new object may be pruned before a ref leads to it.
+    pub fn lock(&self) -> Result<Lock> {
+        if let Some(folder) = self.dir.parent() { fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?; }
+        let file = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(self.dir.with_extension("lock"))?;
+        // SAFETY: the descriptor is open for as long as the call lasts.
+        ensure!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0, std::io::Error::last_os_error());
+        Ok(Lock(file))
+    }
+
+    /// Deletes snapshots older than 30 days, and all contents nothing leads to; without `always` only after an old
+    /// one. True if contents that were known may be gone.
+    pub fn expire(&self, always: bool) -> Result<bool> {
+        if !self.dir.exists() { return Ok(true); }
+        let _lock = self.lock()?;
+        let list = self.git(&["for-each-ref", "--format=%(committerdate:unix) %(refname)"], &[], None)?;
+        let limit = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().saturating_sub(KEPT).as_secs();
+        let old: String = String::from_utf8_lossy(&list).lines().filter_map(|line| line.split_once(' '))
+            .filter(|(time, _)| time.parse::<u64>().is_ok_and(|time| time < limit)).map(|(_, name)| format!("delete {name}\n")).collect();
+        if !old.is_empty() { self.git(&["update-ref", "--stdin"], &[], Some(old.as_bytes()))?; }
+        if always || !old.is_empty() { self.git(&["prune", "--expire=now"], &[], None)?; }
+        Ok(!old.is_empty())
+    }
+
+    /// Which of some objects neither frag nor the user's repository has, as in a partial clone.
+    pub fn missing(&self, oids: &[&str]) -> Result<BTreeSet<String>> {
+        if oids.is_empty() { return Ok(BTreeSet::new()); }
+        let _lock = self.lock()?;
+        self.create()?;
+        let out = self.git(&["cat-file", "--batch-check=%(objectname)"], &[], Some((oids.join("\n") + "\n").as_bytes()))?;
+        Ok(String::from_utf8_lossy(&out).lines().filter_map(|line| line.strip_suffix(" missing")).map(str::to_owned).collect())
     }
 
     fn import(&self, input: &[u8]) -> Result<Vec<u8>> {
@@ -236,6 +284,7 @@ impl Store {
 
     /// Lets `reference` hold only the contents of `known`, without its history. False if it is gone.
     pub fn renew(&self, reference: &str, known: &State) -> Result<bool> {
+        let _lock = self.lock()?;
         let Some(tree) = self.dir.exists().then(|| self.id(&format!("{reference}^{{tree}}"))).flatten() else { return Ok(false) };
         let mut input = Vec::new();
         commit(&mut input, reference, None);
@@ -252,6 +301,7 @@ impl Store {
 
     /// Keeps the two sides of some changes as `<base>/before` and `<base>/after`.
     pub fn save(&self, base: &str, pairs: &[Pair]) -> Result<()> {
+        let _lock = self.lock()?;
         self.create()?;
         let mut input = Vec::new();
         for side in ["before", "after"] {
@@ -261,7 +311,7 @@ impl Store {
                 if let Some(seen) = seen && let Some(oid) = &seen.oid { self.entry(&mut input, seen.mode, oid, path); }
             }
         }
-        self.import(&input).map(drop)
+        self.import(&input).context(GONE).map(drop)
     }
 
     /// Lines added and removed per file.
@@ -280,7 +330,7 @@ impl Store {
         let absolute = ["--src-prefix=/", "--dst-prefix=/"];
         let options = if self.objects.is_none() { &absolute[..] } else { &[] };
         let out = self.compare(base, &[&["-p", "--no-ext-diff", "--no-textconv"], options].concat(), path)
-            .context("the snapshot is gone: frag keeps it for 30 days")?;
+            .context(GONE)?;
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
@@ -291,7 +341,7 @@ impl Store {
     }
 
     pub fn read(&self, oid: &str) -> Result<Vec<u8>> {
-        self.git(&["cat-file", "blob", oid], &[], None).context("the snapshot is gone: frag keeps it for 30 days")
+        self.git(&["cat-file", "blob", oid], &[], None).context(GONE)
     }
 }
 

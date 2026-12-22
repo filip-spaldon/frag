@@ -899,11 +899,22 @@ and role entries.
   the job in this worktree changed; branch, tag and HEAD moves are listed as refs. No undo: that is git's job. A
   submodule shows its commit; files inside it only when they are named. A repository that holds the whole home is
   treated as a folder.
-- **Folder outside git**: a snapshot of up to 20,000 files (without `.git`, `target`, `node_modules`, `.venv`; content
-  up to 5 MB). In a larger folder the first-level subfolder of a named path is captured when first seen.
+- **Folder outside git**: a snapshot of up to 20,000 files (without `.git`, `target`, `node_modules`, `.venv`, logins and
+  the agents' homes; content up to 5 MB). In a larger folder the first-level subfolder of a named path is captured when
+  first seen.
+- **Outside the project**: named paths are captured wherever they are, also from a git project. A named folder with
+  more than 1,000 files is only listed, one with more than 20,000 not looked at.
+- **Known places** (`places.rs`): `~/.config`, `~/.local/bin`, `~/.agents`, files directly in home, `/usr/local`, and what
+  symlinks in them lead to inside home, under the real path. Browsers, caches and logs are skipped. For a crew opened
+  outside git their content is kept up to 1 MB per file; from a git project only names, sizes and times are compared.
+  A change there that no action named has `named` false ("also changed").
+- **Store**: everything outside git goes to `<data>/snapshots/places.git`, shared by all crews. A file lock is held from a
+  new object until a ref leads to it, and by the prune. When a crew opens, snapshots older than 30 days are deleted
+  with their objects.
 - **Undo** outside git restores content and mode of one file, only while it still is what the crew left. It checks
   that before and after it moves the file aside. An edit between two actions of the job, after it or during the undo
-  is a refusal. A file changed by a command can hold someone else's text too, so frag asks first.
+  is a refusal. A file changed by a command can hold someone else's text too, so frag asks first. Where frag cannot
+  write (root) or never writes (`~/.agents`), it gives the shell command that restores the file.
 
 ## 17. Initial content (seed)
 

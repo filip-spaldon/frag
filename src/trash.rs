@@ -1,5 +1,6 @@
 //! Trash: frag-session trash, native transcript moves (SPEC §18) and purge.
 
+use crate::running::{self, Running};
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
@@ -158,7 +159,7 @@ pub fn native_files(store: &Store, sid: &str) -> Result<Vec<(AgentKind, PathBuf)
 
 /// Confirmation text for native deletion (SPEC §18): every file, restore and purge info, Codex note.
 pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKind, PathBuf)]) -> Vec<String> {
-    let mut l = vec![format!("Native transcripts of session {}:", sid.chars().take(8).collect::<String>())];
+    let mut l = vec![format!("Transcripts of session {}:", sid.chars().take(8).collect::<String>())];
     for (a, f) in files {
         l.push(format!("  [{a}] {}{}", f.display(), if f.exists() { "" } else { "  (already missing)" }));
     }
@@ -176,11 +177,13 @@ pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKin
 
 /// Moves the native files of a session to the trash and marks the session trashed.
 /// `approved` is the list the user confirmed; if the session's files changed since, nothing is
-/// moved and the user has to confirm again. Returns the files moved.
-pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)]) -> Result<usize> {
+/// moved and the user has to confirm again. Nothing moves while an agent in `running` has the
+/// session. Returns the files moved.
+pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)], running: &[Running]) -> Result<usize> {
     safe_session_id(sid)?;
+    running::refuse(running, sid)?;
     if native_files(store, sid)? != approved {
-        bail!("the session's native files changed since you confirmed; nothing was moved, delete again to see the new list");
+        bail!("the session's transcript files changed since you confirmed; nothing was moved, delete again to see the new list");
     }
     if approved.iter().any(|(agent, _)| *agent == AgentKind::Agy) {
         bail!("Antigravity manages its own SQLite conversations; use frag-only trash or agy conversations clean");
@@ -384,11 +387,36 @@ mod tests {
         let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n1", transcript_path: &path, cwd: "/w", meta: &meta }).unwrap();
         let sid = store.ensure_session_for_segment(&seg).unwrap();
         // The user saw no file at all: nothing moves.
-        assert!(trash_native(&store, &paths, &sid, &[]).is_err());
+        assert!(trash_native(&store, &paths, &sid, &[], &[]).is_err());
         assert!(f.exists());
         let shown = native_files(&store, &sid).unwrap();
-        assert_eq!(trash_native(&store, &paths, &sid, &shown).unwrap(), 1);
+        assert_eq!(trash_native(&store, &paths, &sid, &shown, &[]).unwrap(), 1);
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn running_session_cannot_be_trashed() {
+        use crate::model::SegmentMeta;
+        use crate::running::tests::{info, put};
+        use crate::store::SegmentUpsert;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        fs::create_dir_all(paths.agent_root(AgentKind::Claude)).unwrap();
+        let f = paths.agent_root(AgentKind::Claude).join("a.jsonl");
+        fs::write(&f, "x").unwrap();
+        let meta = SegmentMeta::default();
+        let path = f.to_string_lossy().into_owned();
+        let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n1", transcript_path: &path, cwd: "/w", meta: &meta }).unwrap();
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+        let hosts = d.path().join("hosts");
+        put(&hosts, &info("h1", Some(&sid), AgentKind::Claude, d.path()));
+        let running = running::collect(&store, Some(&hosts)).unwrap();
+        let shown = native_files(&store, &sid).unwrap();
+        let err = trash_native(&store, &paths, &sid, &shown, &running).unwrap_err();
+        assert_eq!(err.to_string(), "Claude still runs this session; stop it first");
+        assert!(f.exists() && store.session(&sid).unwrap().status == "active");
     }
 
     #[test]
@@ -410,7 +438,7 @@ mod tests {
         let seg_out = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-out", transcript_path: &out_path, cwd: "/w", meta: &meta }).unwrap();
         let sid_out = store.ensure_session_for_segment(&seg_out).unwrap();
         let shown_out = native_files(&store, &sid_out).unwrap();
-        assert!(trash_native(&store, &paths, &sid_out, &shown_out).is_err());
+        assert!(trash_native(&store, &paths, &sid_out, &shown_out, &[]).is_err());
         assert!(outside.exists());
 
         // 2. A symlink inside agent_root is refused (even when pointing inside agent_root),
@@ -423,7 +451,7 @@ mod tests {
         let seg_link = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-link", transcript_path: &link_path, cwd: "/w", meta: &meta }).unwrap();
         let sid_link = store.ensure_session_for_segment(&seg_link).unwrap();
         let shown_link = native_files(&store, &sid_link).unwrap();
-        assert!(trash_native(&store, &paths, &sid_link, &shown_link).is_err());
+        assert!(trash_native(&store, &paths, &sid_link, &shown_link, &[]).is_err());
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert!(target.exists());
 
@@ -437,17 +465,17 @@ mod tests {
         let seg_esc = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-esc", transcript_path: &via_dir_path, cwd: "/w", meta: &meta }).unwrap();
         let sid_esc = store.ensure_session_for_segment(&seg_esc).unwrap();
         let shown_esc = native_files(&store, &sid_esc).unwrap();
-        assert!(trash_native(&store, &paths, &sid_esc, &shown_esc).is_err());
+        assert!(trash_native(&store, &paths, &sid_esc, &shown_esc, &[]).is_err());
         assert!(escaped_file.exists());
 
         // 3. A regular file inside agent_root still needs interactive confirmation, then moves.
         let target_path = target.to_string_lossy().into_owned();
         let seg_ok = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-ok", transcript_path: &target_path, cwd: "/w", meta: &meta }).unwrap();
         let sid_ok = store.ensure_session_for_segment(&seg_ok).unwrap();
-        assert!(trash_native(&store, &paths, &sid_ok, &[]).is_err());
+        assert!(trash_native(&store, &paths, &sid_ok, &[], &[]).is_err());
         assert!(target.exists());
         let shown_ok = native_files(&store, &sid_ok).unwrap();
-        assert_eq!(trash_native(&store, &paths, &sid_ok, &shown_ok).unwrap(), 1);
+        assert_eq!(trash_native(&store, &paths, &sid_ok, &shown_ok, &[]).unwrap(), 1);
         assert!(!target.exists());
     }
 

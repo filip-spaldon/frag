@@ -398,10 +398,11 @@ pub enum KeyAction {
     Workspace,
     Share,
     New,
+    Stop,
 }
 
 impl KeyAction {
-    pub const ALL: [KeyAction; 19] = [
+    pub const ALL: [KeyAction; 20] = [
         KeyAction::Rename,
         KeyAction::Search,
         KeyAction::Filter,
@@ -421,6 +422,7 @@ impl KeyAction {
         KeyAction::Workspace,
         KeyAction::Share,
         KeyAction::New,
+        KeyAction::Stop,
     ];
 
     pub fn toml_key(self) -> &'static str {
@@ -444,6 +446,7 @@ impl KeyAction {
             KeyAction::Workspace => "workspace",
             KeyAction::Share => "share",
             KeyAction::New => "new",
+            KeyAction::Stop => "stop",
         }
     }
 
@@ -468,6 +471,7 @@ impl KeyAction {
             KeyAction::Workspace => "Switch workspace",
             KeyAction::Share => "Share / recovery",
             KeyAction::New => "New session",
+            KeyAction::Stop => "Stop a background agent",
         }
     }
 
@@ -492,6 +496,7 @@ impl KeyAction {
             KeyAction::Workspace => "w",
             KeyAction::Share => "p",
             KeyAction::New => "n",
+            KeyAction::Stop => "x",
         }
     }
 }
@@ -518,6 +523,9 @@ pub struct KeysCfg {
     pub workspace: String,
     pub share: String,
     pub new: String,
+    pub stop: String,
+    /// Returns from an agent to the list; a control key such as `ctrl+]`, not one of the list's.
+    pub detach: String,
 }
 
 impl Default for KeysCfg {
@@ -542,6 +550,8 @@ impl Default for KeysCfg {
             workspace: KeyAction::Workspace.default_key().into(),
             share: KeyAction::Share.default_key().into(),
             new: KeyAction::New.default_key().into(),
+            stop: KeyAction::Stop.default_key().into(),
+            detach: "ctrl+]".into(),
         }
     }
 }
@@ -568,6 +578,7 @@ impl KeysCfg {
             KeyAction::Workspace => &self.workspace,
             KeyAction::Share => &self.share,
             KeyAction::New => &self.new,
+            KeyAction::Stop => &self.stop,
         }
     }
 
@@ -592,6 +603,7 @@ impl KeysCfg {
             KeyAction::Workspace => &mut self.workspace,
             KeyAction::Share => &mut self.share,
             KeyAction::New => &mut self.new,
+            KeyAction::Stop => &mut self.stop,
         };
         *slot = spec;
     }

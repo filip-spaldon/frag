@@ -5,7 +5,8 @@ use super::input::Input;
 use super::theme::{self, accent, plain};
 use super::ui;
 use crate::model::{AgentKind, now_ms};
-use crate::{git, host, launch, open};
+use crate::running::{self, Running};
+use crate::{git, launch, open};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Span};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,9 @@ pub struct AgentRow {
     pub agent: AgentKind,
     /// The native session it continues; without one it starts anew.
     pub native: Option<open::Native>,
-    /// A frag window runs it, or a host reports it at work.
+    /// It runs this session now; choosing it switches there.
+    pub running: Option<Running>,
+    /// It works or asks, or another window is about to run it.
     pub working: bool,
 }
 
@@ -108,6 +111,7 @@ fn branch(folder: &str) -> Option<String> {
 
 impl App {
     pub(super) fn open_dialog(&mut self, session: Option<&str>) {
+        self.poll_running();
         match self.open_form(session) {
             Ok(form) => self.dialog = Some(Dialog::Open(Box::new(form))),
             Err(e) => self.error(format!("{e:#}")),
@@ -117,18 +121,16 @@ impl App {
     fn open_form(&self, session: Option<&str>) -> anyhow::Result<OpenForm> {
         let row = session.map(|sid| self.ctx.store.session(sid)).transpose()?;
         let locked = session.map(|sid| launch::running_agents(&self.ctx.paths, sid)).unwrap_or_default();
-        let hosted: Vec<AgentKind> = self.hosts.iter().flat_map(|dir| host::list(dir))
-            .filter(|h| h.state == host::RunState::Works && h.session.is_some() && h.session.as_deref() == session)
-            .filter_map(|h| h.agent)
-            .collect();
         let rows = self.ctx.cfg.enabled_agents().into_iter().map(|agent| {
+            let running = session.and_then(|sid| running::find(&self.running, sid, agent)).cloned();
             Ok(AgentRow {
                 agent,
                 native: match session {
                     Some(sid) => open::current(&self.ctx.store, sid, agent)?,
                     None => None,
                 },
-                working: locked.contains(&agent) || hosted.contains(&agent),
+                working: running.as_ref().map_or(locked.contains(&agent), Running::busy),
+                running,
             })
         }).collect::<anyhow::Result<Vec<_>>>()?;
         anyhow::ensure!(!rows.is_empty(), "no agent is enabled");
@@ -181,6 +183,19 @@ impl App {
     }
 
     fn open_chosen(&mut self, mut f: Box<OpenForm>) {
+        let chosen = &f.rows[f.sel];
+        if let Some(r) = &chosen.running {
+            if f.message.text().trim().is_empty() {
+                let place = r.place.clone();
+                if let Some(sid) = &f.session {
+                    self.finished.remove(sid);
+                }
+                return self.switch_to(&place);
+            }
+            f.error = Some(format!("{} already runs this session: clear the message and write it there", chosen.agent.name()));
+            self.dialog = Some(Dialog::Open(f));
+            return;
+        }
         match self.open_plan(&mut f) {
             Ok(Some(plan)) => self.pending = Some(Pending::Open(plan)),
             Ok(None) => self.dialog = Some(Dialog::Open(f)),
@@ -198,6 +213,7 @@ impl App {
     /// `None` when the user has to say yes once more.
     fn open_plan(&mut self, f: &mut OpenForm) -> anyhow::Result<Option<open::OpenPlan>> {
         let chosen = &f.rows[f.sel];
+        // Only a lock without a host is left: another window is starting it.
         let (agent, again) = (chosen.agent, chosen.working);
         anyhow::ensure!(!again, "{} already runs this session", agent.name());
         let cwd = match &f.session {
@@ -260,8 +276,10 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16) -> (String, Vec<Line<'st
         if f.news && row.native.as_ref().is_some_and(|n| n.news) {
             text.push_str(" · gets what changed since");
         }
-        if row.working {
-            text.push_str(" · working");
+        match &row.running {
+            Some(r) => text.extend([" · ", r.word()]),
+            None if row.working => text.push_str(" · working"),
+            None => {}
         }
         let chosen = if on && f.focus == Focus::Agent { theme::selected() } else { plain() };
         lines.push(Line::from(vec![
@@ -283,6 +301,8 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16) -> (String, Vec<Line<'st
     if f.has_news() && f.focus == Focus::Agent {
         keys.push(("x", if f.news { "leave out changes" } else { "add changes" }, 1));
     }
+    let detach = app.ctx.cfg.keys.detach.clone();
+    keys.push((&detach, "in the agent returns", 2));
     lines.push(Line::from(ui::fit_hints(&keys, iw)));
     (title, lines, cursor)
 }

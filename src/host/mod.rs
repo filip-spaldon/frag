@@ -70,8 +70,14 @@ pub struct HostInfo {
     pub session: Option<String>,
     pub link: Option<String>,
     pub agent: Option<AgentKind>,
+    /// The native session, when it was known at the start.
+    pub native: Option<String>,
     pub cwd: PathBuf,
     pub title: String,
+    /// When the host started, in epoch milliseconds.
+    pub started_at: i64,
+    /// A client shows it.
+    pub attached: bool,
     /// The version of the database the host runs on.
     pub schema: i64,
     pub state: RunState,
@@ -182,12 +188,8 @@ fn start(mut cmd: Command, dir: &Path, id: &str, cwd: &Path) -> Result<HostInfo>
     bail!("{why}")
 }
 
-/// Ends a host and what it runs, and waits until it is gone.
-pub fn stop(host: &HostInfo) -> Result<()> {
-    stop_in(&dir()?, host)
-}
-
-fn stop_in(dir: &Path, host: &HostInfo) -> Result<()> {
+/// Ends a host of `dir` and what it runs, and waits until it is gone.
+pub fn stop(dir: &Path, host: &HostInfo) -> Result<()> {
     let gone_within = |wait: Duration| {
         let end = Instant::now() + wait;
         while host.alive() {
@@ -610,7 +612,8 @@ mod tests {
         let (pid, start_ticks) = own_process().unwrap();
         HostInfo {
             id: id.into(), kind: HostKind::Agent, pid, start_ticks, session: Some("s1".into()), link: None,
-            agent: Some(AgentKind::Claude), cwd: "/w".into(), title: title.into(), schema: 10, state: RunState::Works,
+            agent: Some(AgentKind::Claude), native: None, cwd: "/w".into(), title: title.into(), started_at: 0,
+            attached: false, schema: 10, state: RunState::Works,
         }
     }
 
@@ -723,7 +726,7 @@ mod tests {
     impl Drop for StopAll<'_> {
         fn drop(&mut self) {
             for host in list(self.0) {
-                let _ = stop_in(self.0, &host);
+                let _ = stop(self.0, &host);
             }
         }
     }
@@ -746,13 +749,13 @@ mod tests {
         let mut client = UnixStream::connect(file(dir.path(), "h1", "sock")).unwrap();
         say(&mut client, &ClientMsg::Attach { rows: 24, cols: 80 });
         assert_eq!(hear(&mut client, 1), [HostMsg::Screen(b"still here".to_vec())]);
-        stop_in(dir.path(), host).unwrap();
+        stop(dir.path(), host).unwrap();
         assert!(!host.alive());
         assert_eq!(list(dir.path()), []);
         // The log of this one holds what the test harness prints.
         assert_eq!(names(dir.path()), ["h1.log"]);
         // Stopping what already ended is harmless.
-        stop_in(dir.path(), host).unwrap();
+        stop(dir.path(), host).unwrap();
     }
 
     #[test]

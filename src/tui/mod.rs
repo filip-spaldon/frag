@@ -157,6 +157,14 @@ fn event_loop(term: &mut Term, app: &mut App, previous: libc::sighandler_t) -> R
             continue;
         }
         if let Some(p) = app.pending.take() {
+            // Starting a host draws nothing: the list stays, and says what it does.
+            if matches!(p, app::Pending::Open(_)) {
+                app.busy = Some("starting the agent…".to_string());
+                draw(term, app)?;
+                app.execute(p);
+                app.busy = None;
+                continue;
+            }
             // Suspend: normal screen, cooked mode, visible cursor.
             app.mouse.reset();
             leave();

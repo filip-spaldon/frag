@@ -14,7 +14,9 @@ use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
 use crate::setup;
 use super::role_form::{Ask, Field, NameForm, NewName, RoleForm};
+use crate::host::{self, AttachEnd, DetachKey, HostInfo};
 use crate::live::{Live, Need, State};
+use crate::running::{self, Place, Running};
 use crate::usage::{self, AgentUsage};
 use crate::sync;
 use crate::workspace::{self, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
@@ -274,8 +276,10 @@ pub struct Msg {
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
 pub enum Pending {
-    /// Runs an agent in the terminal until it ends.
+    /// Starts the agent in a host, then attaches.
     Open(OpenPlan),
+    /// The agent gets the terminal until the user comes back.
+    Attach(Box<HostInfo>),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
     Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
 }
@@ -683,7 +687,16 @@ impl SetupForm {
     }
 }
 
+pub struct StopForm {
+    pub name: String,
+    pub agents: Vec<Running>,
+}
+
 pub enum Dialog {
+    /// Asks before the agents of a row are stopped.
+    Stop(StopForm),
+    /// What goes on when the list closes.
+    Quit(Vec<Running>),
     Open(Box<OpenForm>),
     Settings(SettingsForm),
     Setup(Box<SetupForm>),
@@ -1034,6 +1047,18 @@ fn release_open(ctx: &Ctx, open: WorkspaceOpen) {
     drop(open.reservation);
 }
 
+/// The row of an agent that frag has no session for yet.
+fn unlisted_row(r: &Running) -> SessionRow {
+    let started = r.started_at.unwrap_or_else(now_ms);
+    SessionRow {
+        id: r.row_id(), title: r.title.clone(), cwd: r.cwd.to_string_lossy().into_owned(), origin: "frag".into(),
+        status: "active".into(), created_at: started, updated_at: started, chain: vec![r.agent], last_activity_at: Some(started),
+        dialog_chars: 0, marker_chars: 0, io_chars: 0, turns: 0, hidden: None, workspace: "personal".into(),
+        share_mode: "private".into(), remote_snap_id: None, remote_version: 0, last_synced_item_id: 0,
+        sync_status: String::new(), redact_on_push: false,
+    }
+}
+
 pub struct App {
     pub(super) mouse: super::mouse::Mouse,
     pub ctx: Ctx,
@@ -1073,6 +1098,14 @@ pub struct App {
     pub agents: HashMap<String, Vec<AgentKind>>,
     /// Where background agents report their state; unset until `tui::run`.
     pub hosts: Option<PathBuf>,
+    /// The agents that run now.
+    pub running: Vec<Running>,
+    /// Sessions whose agent ended while nobody looked.
+    pub finished: HashSet<String>,
+    /// Running items the user saw end or stopped; their host may still be indexing.
+    ended: HashSet<String>,
+    running_checked: Instant,
+    indexed_at: Instant,
 }
 
 impl App {
@@ -1112,6 +1145,11 @@ impl App {
             auto: None,
             agents: HashMap::new(),
             hosts: None,
+            running: Vec::new(),
+            finished: HashSet::new(),
+            ended: HashSet::new(),
+            running_checked: Instant::now(),
+            indexed_at: Instant::now(),
         };
         a.reload();
         a
@@ -1237,7 +1275,19 @@ impl App {
         };
 
         let local_rows = match self.ctx.store.list_sessions(&filter(self.view)) {
-            Ok(rows) => rows,
+            Ok(mut rows) => {
+                // What runs stays in reach, also when the curation rules would hide it.
+                if self.view == View::Active {
+                    let shown: HashSet<&str> = rows.iter().map(|s| s.id.as_str()).collect();
+                    let hidden = SessionFilter { visibility: Visibility::Any, ..filter(View::Active) };
+                    let running: Vec<SessionRow> = self.ctx.store.list_sessions(&hidden).unwrap_or_default().into_iter()
+                        .filter(|s| !shown.contains(s.id.as_str()) && self.running.iter().any(|r| r.session.as_ref() == Some(&s.id)))
+                        .collect();
+                    counts[0] += running.len();
+                    rows.extend(running);
+                }
+                rows
+            }
             Err(e) => {
                 self.error(format!("loading sessions: {e:#}"));
                 return;
@@ -1246,6 +1296,25 @@ impl App {
 
         if self.workspace == "personal" {
             let mut rows = local_rows;
+            // An agent frag has no session for yet gets a row of its own, so that it can be reached.
+            if self.view == View::Active {
+                let new: Vec<SessionRow> = self.running.iter()
+                    .filter(|r| r.session.is_none())
+                    .filter(|r| match self.filter {
+                        Filter::All => true,
+                        Filter::Agent(agent) => r.agent == agent,
+                        Filter::Cwd => r.cwd.starts_with(&self.cwd),
+                    })
+                    .map(unlisted_row)
+                    .collect();
+                for r in &self.running {
+                    if r.session.is_none() {
+                        self.agents.insert(r.row_id(), vec![r.agent]);
+                    }
+                }
+                counts[0] += new.len();
+                rows.extend(new);
+            }
             sort_sessions(&mut rows, self.sort, &self.ctx);
             self.list_rows = rows
                 .iter()
@@ -1260,7 +1329,11 @@ impl App {
             self.counts = counts;
             self.sel = keep
                 .and_then(|k| match k {
-                    SelKey::Local(id) => self.sessions.iter().position(|s| s.id == id),
+                    SelKey::Local(id) => {
+                        // A row of a new agent turns into its session.
+                        let id = self.running.iter().find(|r| format!("host:{}", r.id()) == id).map_or(id, Running::row_id);
+                        self.sessions.iter().position(|s| s.id == id)
+                    }
                     SelKey::Remote(_) => None,
                 })
                 .unwrap_or(self.sel);
@@ -1345,11 +1418,13 @@ impl App {
             }
             Err(e) => self.error(format!("index failed: {e:#}")),
         }
+        self.indexed_at = Instant::now();
         match trash::purge_expired(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg) {
             Ok(n) if n > 0 => self.info(format!("purged {n} expired trashed session(s)")),
             Ok(_) => {}
             Err(e) => self.error(format!("trash purge failed: {e:#}")),
         }
+        self.poll_running();
         self.reload();
         self.offer_share_notice();
     }
@@ -1381,23 +1456,160 @@ impl App {
         }
     }
 
-    /// Runs the editor in the real terminal after suspending the TUI.
+    /// Does what a key asked for. Only the editor and an attached agent take the terminal.
     pub fn execute(&mut self, p: Pending) {
         match p {
             Pending::Edit { path, tab, sel, memory_filter } => self.edit(&path, tab, sel, memory_filter),
-            Pending::Open(plan) => self.run_agent(&plan),
+            Pending::Open(plan) => self.start_agent(&plan),
+            Pending::Attach(host) => self.show_agent(&host),
         }
     }
 
-    /// The agent has the terminal; afterwards its new native session joins the index.
-    fn run_agent(&mut self, plan: &OpenPlan) {
-        let ran = open::run(&self.ctx.paths, &self.ctx.store, &self.ctx.cfg, plan);
+    fn start_agent(&mut self, plan: &OpenPlan) {
+        let started = (|| {
+            // Before the start: a wrong key would leave no way back.
+            DetachKey::of(&self.ctx.cfg)?;
+            let dir = self.hosts.clone().context("there is no folder for background agents")?;
+            let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+            open::start(&self.ctx.paths, &self.ctx.store, &self.ctx.cfg, plan, (rows, cols), |args, cwd| host::spawn(&dir, args, cwd))
+        })();
+        match started {
+            Ok(host) => self.pending = Some(Pending::Attach(Box::new(host))),
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    /// The agent has the terminal until the detach key or its end; afterwards what it wrote joins
+    /// the index.
+    fn show_agent(&mut self, host: &HostInfo) {
+        let ended = DetachKey::of(&self.ctx.cfg).and_then(|key| host::attach(host, key));
+        self.came_back(host, ended);
+    }
+
+    pub(super) fn came_back(&mut self, host: &HostInfo, ended: anyhow::Result<AttachEnd>) {
+        if matches!(ended, Ok(AttachEnd::Exited(_))) {
+            self.forget(&host.id);
+        }
         self.refresh();
         self.nudge_sync();
-        match ran {
-            Ok(status) if status.success() => {}
-            Ok(status) => self.error(format!("{} ended with {status}", plan.agent.name())),
+        let row = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id).or_else(|| host.session.clone());
+        if let Some(i) = self.sessions.iter().position(|s| Some(&s.id) == row.as_ref()) {
+            self.sel = i;
+        }
+        let agent = host.agent.map_or("the program", |a| a.name());
+        match ended {
+            Ok(AttachEnd::Detached | AttachEnd::Exited(Some(0))) => {}
+            Ok(AttachEnd::Replaced) => self.info(format!("another window took {agent} over")),
+            Ok(AttachEnd::Exited(Some(code))) => self.error(format!("{agent} ended with exit code {code}")),
+            Ok(AttachEnd::Exited(None)) => self.error(format!("{agent} ended without an exit code")),
             Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    // ---------- background agents ----------
+
+    /// Asks what runs now. True when the list has to change.
+    pub(super) fn poll_running(&mut self) -> bool {
+        self.running_checked = Instant::now();
+        let mut now = match running::collect(&self.ctx.store, self.hosts.as_deref()) {
+            Ok(running) => running,
+            Err(e) => {
+                self.error(format!("background agents: {e:#}"));
+                return false;
+            }
+        };
+        now.retain(|r| !self.ended.contains(r.id()));
+        for gone in &self.running {
+            if let Some(sid) = &gone.session
+                && !now.iter().any(|r| r.id() == gone.id())
+            {
+                self.finished.insert(sid.clone());
+            }
+        }
+        let seen = |r: &Running| (r.row_id(), r.id().to_string(), r.state, r.attached);
+        let changed = !now.iter().map(seen).eq(self.running.iter().map(seen));
+        self.running = now;
+        changed
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.ended.insert(id.to_string());
+        self.running.retain(|r| r.id() != id);
+    }
+
+    /// The agents of a row, the one the user wants to see first.
+    pub(super) fn running_in(&self, row: &str) -> Vec<&Running> {
+        let mut here: Vec<&Running> = self.running.iter().filter(|r| r.row_id() == row).collect();
+        here.sort_by_key(|r| r.urgency());
+        here
+    }
+
+    /// What the State column says about a row.
+    pub(super) fn state_word(&self, row: &str) -> &'static str {
+        if let Some(r) = self.running_in(row).first() {
+            r.word()
+        } else if self.finished.contains(row) {
+            "done in the background"
+        } else if self.active_sessions.contains(row) {
+            "open in another window"
+        } else {
+            ""
+        }
+    }
+
+    pub(super) fn switch_to(&mut self, place: &Place) {
+        match place {
+            Place::Host(host) => self.pending = Some(Pending::Attach(Box::new(host.clone()))),
+        }
+    }
+
+    fn ask_stop(&mut self) {
+        let Some(s) = self.selected() else { return };
+        let (row, name) = (s.id.clone(), s.title.clone());
+        self.poll_running();
+        let agents: Vec<Running> = self.running_in(&row).into_iter().cloned().collect();
+        if agents.is_empty() {
+            return self.info("no agent runs here");
+        }
+        self.dialog = Some(Dialog::Stop(StopForm { name, agents }));
+    }
+
+    /// Ends what the hosts run, all at once: each may take some seconds.
+    fn stop_agents(&mut self, agents: &[Running]) {
+        let dir = self.hosts.clone().unwrap_or_default();
+        let failed: Vec<String> = std::thread::scope(|scope| {
+            let stops: Vec<_> = agents.iter().map(|r| match &r.place {
+                Place::Host(host) => scope.spawn(|| host::stop(&dir, host)),
+            }).collect();
+            stops.into_iter().filter_map(|stop| match stop.join() {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("{e:#}")),
+                Err(_) => Some("stopping failed".into()),
+            }).collect()
+        });
+        for r in agents {
+            self.forget(r.id());
+        }
+        self.refresh();
+        match failed.first() {
+            Some(e) => self.error(e.clone()),
+            None => self.info("stopped"),
+        }
+    }
+
+    /// Closes the list; what works goes on, and frag says so first.
+    fn ask_quit(&mut self) {
+        self.poll_running();
+        let mut busy: Vec<Running> = self.running.iter().filter(|r| r.busy() && !r.attached).cloned().collect();
+        // Under the name the list has for it.
+        for r in &mut busy {
+            if let Some(session) = self.sessions.iter().find(|s| r.session.as_ref() == Some(&s.id)) {
+                r.title = session.title.clone();
+            }
+        }
+        match busy.is_empty() {
+            true => self.quit = true,
+            false => self.dialog = Some(Dialog::Quit(busy)),
         }
     }
 
@@ -1476,8 +1688,21 @@ impl App {
         let n = self.list_len();
         let keys = &self.ctx.cfg.keys;
         if keys.matches(KeyAction::Quit, k) {
-            self.quit = true;
+            self.ask_quit();
             return;
+        }
+        if keys.matches(KeyAction::Stop, k) {
+            self.ask_stop();
+            return;
+        }
+        // A row of a new agent is no session yet: it can only be opened and stopped.
+        const NEEDS_SESSION: [KeyAction; 7] = [KeyAction::Rename, KeyAction::Share, KeyAction::Details,
+            KeyAction::Archive, KeyAction::Reopen, KeyAction::Delete, KeyAction::Pick];
+        if self.workspace == "personal"
+            && self.selected().is_some_and(|s| s.id.starts_with("host:"))
+            && NEEDS_SESSION.iter().any(|&a| keys.matches(a, k))
+        {
+            return self.info("this agent has written nothing yet; open it or stop it");
         }
         if keys.matches(KeyAction::Help, k) {
             self.dialog = Some(Dialog::Help);
@@ -1696,6 +1921,18 @@ impl App {
     fn open_local_session(&mut self, s: &SessionRow) {
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
+        }
+        self.poll_running();
+        // One agent runs it: switch to that. With two, the dialog asks which.
+        if let [r] = self.running_in(&s.id)[..] {
+            let place = r.place.clone();
+            self.finished.remove(&s.id);
+            return self.switch_to(&place);
+        }
+        self.finished.remove(&s.id);
+        // A row of a new agent that has just ended.
+        if s.id.starts_with("host:") {
+            return self.refresh();
         }
         if launch::is_session_active(&self.ctx.paths, &s.id) {
             self.active_sessions.insert(s.id.clone());
@@ -1927,6 +2164,10 @@ impl App {
             return self.error("already in the trash; r restores it, the trash purges itself later");
         }
         let (id, title) = (s.id.clone(), s.title.clone());
+        self.poll_running();
+        if let Err(e) = running::refuse(&self.running, &id) {
+            return self.error(format!("{e:#}"));
+        }
         let files = trash::native_files(&self.ctx.store, &id).unwrap_or_default();
         let warning = trash::native_warning(&self.ctx.paths, &self.ctx.cfg, &id, &files);
         self.dialog = Some(Dialog::Delete(DeleteForm { sid: id, title, files, warning, native: false, typed: Input::default() }));
@@ -1985,7 +2226,7 @@ impl App {
                 r.kept.len(),
                 r.kept[0].display()
             )),
-            Ok(r) if r.moved > 0 => self.info(format!("{} -> active, {} native file(s) restored", cli::short(&id), r.moved)),
+            Ok(r) if r.moved > 0 => self.info(format!("{} -> active, {} transcript file(s) restored", cli::short(&id), r.moved)),
             Ok(_) => self.info(format!("{} -> active", cli::short(&id))),
             Err(e) => self.error(format!("{e:#}")),
         }
@@ -2123,7 +2364,12 @@ impl App {
             && d.session.share_mode != "rw"
         {
             let session = d.session.clone();
-            return self.open_local_session(&session);
+            self.poll_running();
+            // From the history the user chooses: a running agent is one of the rows.
+            if self.running_in(&session.id).is_empty() {
+                return self.open_local_session(&session);
+            }
+            return self.open_dialog(Some(&session.id));
         }
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return;
@@ -2392,11 +2638,31 @@ impl App {
             Some(Dialog::Publish(f)) => return self.publish_key(f, k),
             Some(Dialog::Usage(f)) => return self.usage_key(f, k),
             Some(Dialog::Setup(f)) => return self.setup_key(f, k),
+            Some(Dialog::Stop(f)) => {
+                return match k.code {
+                    KeyCode::Enter | KeyCode::Char('y') => self.stop_agents(&f.agents),
+                    KeyCode::Esc | KeyCode::Char('n' | 'q') => {}
+                    _ => self.dialog = Some(Dialog::Stop(f)),
+                };
+            }
+            Some(Dialog::Quit(busy)) => {
+                return match k.code {
+                    KeyCode::Enter => self.quit = true,
+                    KeyCode::Char('k') => {
+                        self.stop_agents(&busy);
+                        // One that does not stop stays on the screen.
+                        self.quit = !self.msg.as_ref().is_some_and(|m| m.err);
+                    }
+                    KeyCode::Esc => {}
+                    _ => self.dialog = Some(Dialog::Quit(busy)),
+                };
+            }
             Some(d) => d,
             None => return,
         };
         let out = match &mut d {
-            Dialog::Open(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => Outcome::Keep,
+            Dialog::Open(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_)
+                | Dialog::Stop(_) | Dialog::Quit(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -2668,10 +2934,14 @@ impl App {
                 }
             }
             Dialog::Delete(f) => {
+                self.poll_running();
                 let res = if f.native {
-                    trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files).map(|n| format!("trashed, {n} native file(s) moved"))
+                    trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files, &self.running)
+                        .map(|n| format!("trashed, {n} transcript file(s) moved"))
                 } else {
-                    self.ctx.store.set_status(&f.sid, "trashed").map(|_| "trashed (native transcripts untouched)".to_string())
+                    running::refuse(&self.running, &f.sid)
+                        .and_then(|()| self.ctx.store.set_status(&f.sid, "trashed"))
+                        .map(|_| "trashed (transcripts untouched)".to_string())
                 };
                 match res {
                     Ok(m) => self.info(format!("{} {m}", cli::short(&f.sid))),
@@ -2688,7 +2958,8 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::Open(_) | Dialog::Help | Dialog::ShareNotice(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => {}
+            Dialog::Open(_) | Dialog::Help | Dialog::ShareNotice(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_)
+                | Dialog::Stop(_) | Dialog::Quit(_) => {}
         }
     }
 
@@ -3344,11 +3615,27 @@ impl App {
             // Also after another dialog was in the way.
             self.offer_share_notice();
         }
+        if self.running_checked.elapsed() >= Duration::from_secs(1) {
+            self.follow_running();
+        }
         self.tick_live(now_ms());
         self.take_sync_news();
         match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
             _ => false,
+        }
+    }
+
+    /// Keeps the list with what runs: an end, or an agent without a session yet, needs the index.
+    pub(super) fn follow_running(&mut self) {
+        let before: Vec<String> = self.running.iter().map(|r| r.id().to_string()).collect();
+        let changed = self.poll_running();
+        let gone = before.iter().any(|id| !self.running.iter().any(|r| r.id() == id));
+        let unlisted = self.running.iter().any(|r| r.session.is_none());
+        if gone || (unlisted && self.indexed_at.elapsed() >= Duration::from_secs(5)) {
+            self.refresh();
+        } else if changed {
+            self.reload();
         }
     }
 

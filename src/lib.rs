@@ -23,6 +23,7 @@ mod model;
 mod noise;
 mod open;
 mod query_child;
+mod running;
 mod settings;
 mod setup;
 mod store;
@@ -192,6 +193,8 @@ enum HostCmd {
         link: Option<String>,
         #[arg(long)]
         agent: Option<String>,
+        #[arg(long)]
+        native: Option<String>,
         #[arg(long)]
         title: String,
         #[arg(long)]
@@ -532,9 +535,9 @@ pub fn run() -> Result<()> {
         Some(Cmd::Watch) => cli::watch(),
         Some(Cmd::Setup { undo }) => setup::cmd(undo),
         Some(Cmd::Host { dir, id, cmd }) => match cmd {
-            HostCmd::Agent { session, link, agent, title, rows, cols, command } => {
+            HostCmd::Agent { session, link, agent, native, title, rows, cols, command } => {
                 let agent = agent.map(|a| model::AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}'"))).transpose()?;
-                let run = host::agent::AgentRun { session, link, agent, title, rows, cols, command };
+                let run = host::agent::AgentRun { session, link, agent, native, title, rows, cols, command };
                 host::agent::run(&config::Paths::from_env()?, &dir, &id, run)
             }
             HostCmd::Crew => bail!("the crew is being rebuilt"),

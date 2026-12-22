@@ -357,6 +357,9 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             View::Trashed => (k.get(KeyAction::Reopen), "Restore"),
         };
         let mut items = vec![("enter", "Open", 0u8), (k.get(KeyAction::New), "New", 2)];
+        if app.workspace == "personal" && app.selected().is_some_and(|s| !app.running_in(&s.id).is_empty()) {
+            items.push((k.get(KeyAction::Stop), "Stop", 1));
+        }
         if !app.ctx.cfg.workspaces.remote.is_empty() {
             items.push((k.get(KeyAction::Workspace), "Workspace", 2));
         }
@@ -425,9 +428,11 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .into_iter()
         .filter(|c| *c != SortCol::Hidden || hidden)
         .collect();
+    // Grows for a long state.
+    let state_w = app.sessions.iter().map(|s| app.state_word(&s.id).len()).max().unwrap_or(0).max(13);
     let fixed = |c: SortCol| match c {
         SortCol::Hidden => 16,
-        SortCol::State => 13,
+        SortCol::State => state_w,
         SortCol::Prompts => 7,
         SortCol::Size => 8,
         SortCol::LastActive => 13,
@@ -515,9 +520,13 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
                         Cell::from(Span::styled(reason, theme::warn()))
                     }
                     SortCol::State => {
-                        let mut spans = vec![Span::styled("native", theme::dim())];
-                        if let Some((badge, style)) = session_badge(app, &s.id) { spans.push(Span::styled(badge, style)); }
-                        Cell::from(Line::from(spans))
+                        let word = app.state_word(&s.id);
+                        let style = match word {
+                            "needs you" => theme::warn(),
+                            "works" => accent(),
+                            _ => theme::dim(),
+                        };
+                        Cell::from(Span::styled(word, style))
                     }
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
                     SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),
@@ -1163,7 +1172,7 @@ fn draw_segments(f: &mut Frame, area: Rect, segs: &[SegmentRow]) {
                 ("transferred", Some(p)) => format!("transfer from #{}", p + 1),
                 ("transferred", None) => "transfer".into(),
                 ("native", _) if g.import_bytes > 0 => "workspace import".into(),
-                _ => "native session".into(),
+                _ => "session".into(),
             };
             Row::new(vec![
                 Cell::from((i + 1).to_string()),
@@ -1312,6 +1321,29 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Publish(p) => return draw_publish(f, p, area),
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
         Dialog::Setup(s) => return draw_setup(f, s, area),
+        Dialog::Stop(s) => {
+            let names: Vec<&str> = s.agents.iter().map(|r| r.agent.name()).collect();
+            let lines = vec![
+                Line::styled(format!("Stop {} in “{}”?", names.join(" and "), truncate(&s.name, 50)), bold()),
+                Line::raw("What it did stays; open the session again to go on."),
+                Line::raw(""),
+                hint_line(&[("enter y", "Stop"), ("esc", "Cancel")]),
+            ];
+            ("Stop", false, lines, 72, 7)
+        }
+        Dialog::Quit(busy) => {
+            let mut lines = vec![Line::raw("These go on in the background:")];
+            lines.extend(busy.iter().map(|r| {
+                Line::raw(format!("  {} · {} · {}", truncate(&r.title, 40), r.agent.name(), r.word()))
+            }));
+            lines.extend([
+                Line::raw("Start frag again to return to them."),
+                Line::raw(""),
+                hint_line(&[("enter", "Close"), ("k", "Pause them too"), ("esc", "Back")]),
+            ]);
+            let h = lines.len() as u16 + 3;
+            ("Close frag", false, lines, 72, h)
+        }
         Dialog::ShareNotice(ws) => {
             let text = crate::workspace::share_notice(ws, app.ctx.cfg.keys.get(KeyAction::Share));
             let lines = vec![Line::raw(text), Line::raw(""), Line::from(hints(&[("enter", "OK"), ("esc", "Close")]))];
@@ -1342,8 +1374,10 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 (k.get(KeyAction::Details).into(), "Details (o shows tool outputs)"),
                 (ar_pair, "Archive / reopen (reopen also restores trashed files"),
                 (String::new(), "and shows a hidden session again)"),
-                (k.get(KeyAction::Delete).into(), "Delete: move to the trash, optionally the native files"),
+                (k.get(KeyAction::Delete).into(), "Delete: move to the trash, optionally the transcript files"),
                 (k.get(KeyAction::Pick).into(), "Attach a segment to another session"),
+                (k.get(KeyAction::Stop).into(), "Stop the agent that runs in the background"),
+                (k.detach.clone(), "In an agent: back to this list, the agent goes on"),
                 (k.get(KeyAction::Refresh).into(), "Re-index / sync active remote workspace"),
                 (quit_pair, "Quit / back, close"),
             ];
@@ -1517,7 +1551,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Delete(x) => {
             let mut v = vec![Line::styled(format!("Move session “{}” to the trash?", truncate(&x.title, 50)), bold())];
             if x.native {
-                v.push(Line::styled(format!("Also move the {}", plural(x.files.len(), "native transcript file", "native transcript files")), theme::err()));
+                v.push(Line::styled(format!("Also move the {}", plural(x.files.len(), "transcript file", "transcript files")), theme::err()));
                 v.extend(x.warning.iter().map(|l| Line::raw(l.clone())));
                 v.push(Line::raw(""));
                 let iw = usize::from(area.width.min(100)).saturating_sub(6);
@@ -1527,10 +1561,10 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 v.push(Line::raw(""));
                 v.push(hint_line(&[("enter", "Confirm (after typing yes)"), ("tab", "frag record only"), ("esc", "Cancel")]));
             } else {
-                v.push(Line::raw("Only the frag record is trashed; native transcripts stay untouched."));
+                v.push(Line::raw("Only the frag record is trashed; the transcripts stay untouched."));
                 v.push(Line::raw(format!("It can be restored with r; the trash is purged after {} days.", app.ctx.cfg.trash.purge_after_days)));
                 v.push(Line::raw(""));
-                v.push(hint_line(&[("enter y", "Trash"), ("tab", "Also move native files"), ("esc", "Cancel")]));
+                v.push(hint_line(&[("enter y", "Trash"), ("tab", "Also move the transcripts"), ("esc", "Cancel")]));
             }
             ("Delete", x.native, v, 100, if x.native { 12 + x.warning.len() as u16 } else { 8 })
         }

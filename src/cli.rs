@@ -6,6 +6,8 @@ use crate::ingest;
 use crate::launch;
 use crate::memory::{self, MemoryTier, QueryOpts};
 use crate::open;
+use crate::host::{self, AttachEnd, DetachKey};
+use crate::running::{self, Place};
 use crate::trash;
 use crate::sync;
 use crate::workspace::{self, JoinOpts, PublishNoteInput, ShareSessionOpts};
@@ -285,17 +287,41 @@ pub fn show(session: String, turns: Option<String>, tools: bool) -> Result<()> {
 }
 
 pub fn open(session: Option<String>, agent: String, message: Option<String>, news: bool) -> Result<()> {
+    use std::io::IsTerminal;
     let agent = AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}' (claude|codex|agy)"))?;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("frag open needs an interactive terminal");
+    }
     let mut ctx = Ctx::open()?;
     ctx.refresh()?;
+    let key = DetachKey::of(&ctx.cfg)?;
     let session = session.map(|s| ctx.store.resolve_session(&s)).transpose()?;
-    let cwd = std::env::current_dir()?;
-    let plan = open::plan(&ctx.paths, &ctx.store, session.as_deref(), agent, &cwd, message.as_deref(), news)?;
-    let status = open::run(&ctx.paths, &ctx.store, &ctx.cfg, &plan)?;
+    let hosts = host::dir_of(&ctx.paths.data_dir)?;
+    let running = running::collect(&ctx.store, Some(&hosts))?;
+    let running = session.as_deref().and_then(|sid| running::find(&running, sid, agent));
+    let host = match running.map(|r| &r.place) {
+        Some(Place::Host(host)) => {
+            if message.is_some() {
+                bail!("{} already runs this session: leave --message out and write it there", agent.name());
+            }
+            host.clone()
+        }
+        None => {
+            let cwd = std::env::current_dir()?;
+            let plan = open::plan(&ctx.paths, &ctx.store, session.as_deref(), agent, &cwd, message.as_deref(), news)?;
+            let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+            open::start(&ctx.paths, &ctx.store, &ctx.cfg, &plan, (rows, cols), |args, cwd| host::spawn(&hosts, args, cwd))?
+        }
+    };
+    let end = host::attach(&host, key)?;
     // The new native session joins its frag session.
     ctx.refresh()?;
-    if !status.success() {
-        bail!("{} ended with {status}", agent.name());
+    match end {
+        AttachEnd::Detached => println!("{} goes on in the background; frag lists it", agent.name()),
+        AttachEnd::Replaced => println!("another window took {} over", agent.name()),
+        AttachEnd::Exited(Some(0)) => {}
+        AttachEnd::Exited(Some(code)) => bail!("{} ended with exit code {code}", agent.name()),
+        AttachEnd::Exited(None) => bail!("{} ended without an exit code", agent.name()),
     }
     Ok(())
 }
@@ -339,7 +365,7 @@ pub fn reopen(session: String) -> Result<()> {
     let sid = ctx.store.resolve_session(&session)?;
     let r = trash::reopen(&ctx.store, &ctx.paths, &sid)?;
     if r.moved > 0 {
-        println!("restored {} native file(s)", r.moved);
+        println!("restored {} transcript file(s)", r.moved);
     }
     for f in &r.kept {
         eprintln!("frag: kept in the trash, its path is taken: {}", plain(&f.display().to_string()));
@@ -355,9 +381,11 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     use std::io::{IsTerminal, Write};
     let ctx = Ctx::open()?;
     let sid = ctx.store.resolve_session(&session)?;
+    let running = running::collect(&ctx.store, Some(&host::dir_of(&ctx.paths.data_dir)?))?;
+    running::refuse(&running, &sid)?;
     if !native {
         ctx.store.set_status(&sid, "trashed")?;
-        println!("{} -> trashed (native transcripts untouched)", short(&sid));
+        println!("{} -> trashed (transcripts untouched)", short(&sid));
         return Ok(());
     }
     let files = trash::native_files(&ctx.store, &sid)?;
@@ -374,8 +402,8 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     if ans.trim() != "yes" {
         bail!("aborted; nothing was changed");
     }
-    let n = trash::trash_native(&ctx.store, &ctx.paths, &sid, &files)?;
-    println!("{} -> trashed, {n} native file(s) moved", short(&sid));
+    let n = trash::trash_native(&ctx.store, &ctx.paths, &sid, &files, &running)?;
+    println!("{} -> trashed, {n} transcript file(s) moved", short(&sid));
     Ok(())
 }
 

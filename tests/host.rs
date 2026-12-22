@@ -1,7 +1,11 @@
 use frag::host::proto::{ClientMsg, FrameReader, HostMsg};
 use frag::host::{HostKind, list};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -68,4 +72,106 @@ fn frag_host_agent_runs_a_command_line_in_a_terminal() {
     assert!(shown.contains("30 100") && shown.contains(home.to_str().unwrap()), "{shown:?}");
     assert!(host.0.wait().unwrap().success());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "files are left behind");
+}
+
+/// `frag` with a home of its own and a stub for Claude first on PATH.
+fn frag(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_frag"));
+    let path = format!("{}:{}", home.join("bin").display(), std::env::var("PATH").unwrap());
+    cmd.current_dir(home).env("PATH", path).env("HOME", home).env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data")).env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_RUNTIME_DIR", home.join("runtime")).env_remove("HERDR_ENV").env_remove("HERDR_WORKSPACE_ID")
+        .env_remove("CLAUDE_CONFIG_DIR").env_remove("CODEX_HOME");
+    cmd
+}
+
+/// A terminal for a child: the test holds the master end.
+struct Pty {
+    master: std::fs::File,
+    shown: Vec<u8>,
+}
+
+impl Pty {
+    fn spawn(mut cmd: Command) -> (Pty, KillOnDrop) {
+        let (mut master, mut slave) = (0, 0);
+        let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+        // SAFETY: both descriptors are written before they are used; the size is read only.
+        assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size) }, 0);
+        // SAFETY: the descriptors are open and owned by nobody else.
+        let (master, slave) = unsafe { (std::fs::File::from_raw_fd(master), std::fs::File::from_raw_fd(slave)) };
+        cmd.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
+        // SAFETY: `setsid` and `ioctl` are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        (Pty { master, shown: Vec::new() }, KillOnDrop(cmd.spawn().unwrap()))
+    }
+
+    /// Reads until `text` has appeared.
+    fn shows(&mut self, text: &str) {
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut buf = [0; 4096];
+        while !String::from_utf8_lossy(&self.shown).contains(text) {
+            let mut fds = [libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            // SAFETY: one valid entry.
+            unsafe { libc::poll(fds.as_mut_ptr(), 1, 100) };
+            if fds[0].revents != 0 {
+                let n = self.master.read(&mut buf).unwrap_or(0);
+                self.shown.extend_from_slice(&buf[..n]);
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            assert!(Instant::now() < end, "no {text:?} in {:?}", String::from_utf8_lossy(&self.shown));
+        }
+    }
+}
+
+/// Ends the hosts a test left, also when it fails.
+struct StopHosts(PathBuf);
+
+impl Drop for StopHosts {
+    fn drop(&mut self) {
+        for host in list(&self.0) {
+            let _ = frag::host::stop(&self.0, &host);
+            // SAFETY: a host of this test, checked to be alive just now.
+            if host.alive() {
+                unsafe { libc::kill(host.pid, libc::SIGTERM) };
+            }
+        }
+    }
+}
+
+#[test]
+fn frag_open_starts_the_agent_in_a_host_and_attaches_again() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap();
+    let dir = home.join("runtime/frag");
+    for folder in ["bin", "runtime", "data", "config"] {
+        std::fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    let stub = home.join("bin/claude");
+    std::fs::write(&stub, "#!/bin/sh\necho stub-runs\nwhile read -r line; do [ \"$line\" = end ] && exit 3; echo \"got $line\"; done\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _stop = StopHosts(dir.clone());
+
+    let mut open = frag(&home);
+    open.args(["open", "--agent", "claude"]);
+    let (mut term, mut child) = Pty::spawn(open);
+    term.shows("stub-runs");
+    let host = list(&dir).pop().expect("no host");
+    assert_eq!((host.agent.map(|a| a.name()), host.title.as_str()), (Some("Claude"), "new Claude session"));
+    assert!(host.native.is_some());
+    term.master.write_all(b"\x1d").unwrap();
+    term.shows("Claude goes on in the background");
+    assert!(child.0.wait().unwrap().success());
+    assert!(host.alive(), "the agent went with frag");
+
+    // The stop of a host is what `x` in the list does.
+    frag::host::stop(&dir, &host).unwrap();
+    assert!(!host.alive() && list(&dir).is_empty());
 }

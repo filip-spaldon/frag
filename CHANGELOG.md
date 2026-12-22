@@ -7,10 +7,13 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ### Added
 - `enter` on a session asks which agent opens it (continue, or start with a handoff), with an
   optional first message; `n` starts a new session the same way. The list shows each session's
-  agents after its title. The agent runs in the terminal and frag returns when it ends. History
-  stays on `v`.
+  agents after its title. History stays on `v`.
+- Agents keep working after frag closes. `ctrl+]` (`[keys] detach`) returns from an agent to the
+  list, `enter` switches back, `x` stops it, and `q` closes only the list and says what goes on. The
+  State column says `works`, `needs you`, `idle`, `done in the background` or `open in another
+  window`. A running session cannot be trashed.
 - `frag open [session] --agent claude|codex|agy [--message ...] [--no-news]` opens a session in any
-  agent, in this terminal: the agent's own resume, or a new session with a handoff. A return after
+  agent and attaches: the agent's own resume, or a new session with a handoff. A return after
   another agent's work gets what changed since.
 - `frag setup` registers frag once in the agents' own configs: the MCP server, approval of its read
   tools, the shared memory and the shared skills. It shows every change, asks once and backs up each

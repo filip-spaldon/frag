@@ -9,6 +9,77 @@ use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+use crate::config::Paths;
+use crate::crew::{def::{Access, Mode}, driver::{RoleServers, RoleStart}};
+use crate::launch::{PrivateFile, write_private_file};
+use serde_json::json;
+use std::process::Command;
+
+pub(crate) fn role_command(command: &mut Command, role: &RoleStart<'_>) -> Result<()> {
+    command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]);
+    let mode = role_mode(role.mode, role.def.access);
+    command.args(["--permission-mode", mode]);
+    if mode == "bypassPermissions" { command.arg("--allow-dangerously-skip-permissions"); }
+    if let Some(id) = role.resume { command.args(["--resume", id]); }
+    if !role.def.model.is_empty() { command.args(["--model", &role.def.model]); }
+    if !role.def.effort.is_empty() { command.args(["--effort", &role.def.effort]); }
+    if role.def.is_lean() { command.arg("--strict-mcp-config"); }
+    let mut disabled = Vec::new();
+    if role.def.access == Access::Read || role.mode == Mode::Plan { disabled.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"]); }
+    if !role.def.subagents { disabled.extend(["Task", "Agent"]); }
+    if !disabled.is_empty() { command.arg("--disallowedTools").arg(disabled.join(",")); }
+    Ok(())
+}
+
+/// Claude's permission mode. frag's hook decides before every tool in each of them; `auto` adds
+/// Claude's own check for what frag cannot judge.
+pub(crate) fn role_mode(mode: Mode, access: Access) -> &'static str {
+    match mode {
+        _ if access == Access::Read => "manual",
+        Mode::Ask | Mode::Edits | Mode::Plan => "manual",
+        Mode::Auto => "auto",
+        Mode::Bypass => "bypassPermissions",
+    }
+}
+
+/// Files for the role's process. Every user can read the arguments of a process, so nothing private
+/// stands there. The files live as long as the returned guards.
+pub(crate) fn role_files(command: &mut Command, role: &RoleStart<'_>, servers: &RoleServers, paths: &Paths)
+    -> Result<Vec<PrivateFile>>
+{
+    let mut mcp = servers.stdio(role);
+    if !role.def.is_lean() {
+        // In the usual case setup's user-scope frag server loads alongside the crew server.
+        mcp.as_object_mut().expect("role servers are an object").remove("frag");
+    }
+    let mut contents = vec![("--mcp-config", "mcp.json", json!({"mcpServers":mcp}).to_string())];
+    if role.def.is_lean() {
+        contents.push(("--settings", "settings.json", lean_settings(paths.agent_root(AgentKind::Claude), role.cwd).to_string()));
+    }
+    // Claude keeps the text of the first start. A resumed session gets it with its next message.
+    if role.resume.is_none() && !role.prompt.is_empty() {
+        contents.push(("--append-system-prompt-file", "prompt.md", role.prompt.to_owned()));
+    }
+    let id = uuid::Uuid::new_v4();
+    contents.into_iter().map(|(flag, name, content)| {
+        let file = write_private_file(&paths.generated, &format!("role-{id}-{name}"), &content)?;
+        command.arg(flag).arg(&file.path);
+        Ok(file)
+    }).collect()
+}
+
+/// Claude merges settings from all places, so each plugin has to be switched off by its name.
+fn lean_settings(root: &Path, cwd: &Path) -> Value {
+    let plugins: serde_json::Map<_, _> = [root.join("settings.json"), cwd.join(".claude/settings.json"),
+        cwd.join(".claude/settings.local.json")].iter()
+        .filter_map(|path| serde_json::from_slice::<Value>(&std::fs::read(path).ok()?).ok())
+        .flat_map(|settings| settings["enabledPlugins"].as_object().into_iter().flat_map(|plugins| plugins.keys())
+            .map(|name| (name.clone(), json!(false))).collect::<Vec<_>>())
+        .collect();
+    json!({"enabledPlugins":plugins,"disableAllHooks":true})
+}
+
 /// `/btw` side questions from Claude Code's prompt history (`history.jsonl` in its home), read
 /// from byte offset `from`: (native session id, question) and the offset after the last complete
 /// line. Claude Code never writes the answer to disk.

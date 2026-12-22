@@ -13,10 +13,13 @@ use std::path::PathBuf;
 /// Rounds of jobs and their results per user message before frag asks whether to go on.
 const ROUNDS: u32 = 3;
 
+/// The arguments of `crew_run`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewJob {
     pub role: String,
     pub instruction: String,
+    #[serde(default)]
     pub files: Vec<PathBuf>,
 }
 

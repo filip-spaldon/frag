@@ -3,6 +3,7 @@
 //! hard-capped.
 
 use crate::config::{AccessRole, AutoPublishMode, Config, Paths, RemoteWorkspaceCfg};
+use crate::crew::calls;
 use crate::handoff;
 use crate::memory::frontmatter::fold_text;
 use crate::memory::privacy::Scrubber;
@@ -32,7 +33,9 @@ const BRIEF_GOAL_HITS: usize = 5;
 /// Generous upper bound for a single JSON-RPC stdio line (4 MiB).
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-pub fn serve() -> Result<()> {
+/// `crew_tools`: serves a role the tools of its crew instead of the shared ones.
+pub fn serve(crew_tools: bool) -> Result<()> {
+    let caller = crew_tools.then(|| calls::Caller::from_env(|name| std::env::var(name).ok())).transpose()?;
     let paths = Paths::from_env()?;
     let server = Server {
         store: OnceCell::new(),
@@ -40,6 +43,7 @@ pub fn serve() -> Result<()> {
         agent: Cell::new(None),
         cwd: std::env::current_dir().unwrap_or_else(|_| paths.home.clone()),
         crew: std::env::var_os("FRAG_CREW").is_some_and(|v| !v.is_empty()),
+        caller,
         paths,
     };
     let stdin = std::io::stdin();
@@ -59,6 +63,8 @@ pub struct Server {
     cwd: PathBuf,
     /// Serves a crew role (`FRAG_CREW`): frag gives it its task, and the brief with it.
     crew: bool,
+    /// Set in `frag mcp --crew`: who calls the crew's tools.
+    caller: Option<calls::Caller>,
 }
 
 /// The name each agent gives in `clientInfo`.
@@ -240,7 +246,7 @@ impl Server {
         let result: std::result::Result<Value, (i64, String)> = match method {
             "initialize" => Ok(self.initialize(params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => Ok(json!({ "tools": self.caller.as_ref().map_or_else(tools, |caller| calls::tools(&caller.role)) })),
             "tools/call" => Ok(self.call(params)),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -279,9 +285,16 @@ impl Server {
         let name = p["name"].as_str().unwrap_or("");
         let empty = json!({});
         let args = p.get("arguments").unwrap_or(&empty);
-        let r = self.call_tool(name, args);
-        // The handoff keeps its own limit.
-        let max = if name == "session_handoff" { handoff::BUDGET } else { Self::max_chars(args) };
+        let r = match &self.caller {
+            Some(caller) => self.store().and_then(|store| calls::call(store, caller, name, args)),
+            None => self.call_tool(name, args),
+        };
+        // The handoff and the crew's tools keep their own limits.
+        let max = match name {
+            _ if self.caller.is_some() => usize::MAX,
+            "session_handoff" => handoff::BUDGET,
+            _ => Self::max_chars(args),
+        };
         match r {
             Ok(text) => json!({"content": [{"type": "text", "text": cap(text, max)}]}),
             Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
@@ -1389,7 +1402,7 @@ mod tests {
     use crate::workspace::{RemoteNoteRecord, RemoteSessionRecord};
 
     fn serving(store: Store, paths: Paths, cfg: Config, dir: &Path) -> Server {
-        Server { store: store.into(), paths, cfg, agent: Cell::new(None), cwd: dir.into(), crew: false }
+        Server { store: store.into(), paths, cfg, agent: Cell::new(None), cwd: dir.into(), crew: false, caller: None }
     }
 
     /// Calls a tool about one session.
@@ -2320,6 +2333,7 @@ mod tests {
             agent: Cell::new(None),
             cwd: dir.into(),
             crew: false,
+            caller: None,
         }
     }
 
@@ -2396,6 +2410,27 @@ mod tests {
         assert!(said.contains("project_brief") && said.ends_with('.') && said.matches(". ").count() == 0, "one sentence: {said}");
         s.crew = true;
         assert!(initialize(&s, "claude-code").get("instructions").is_none(), "a crew role gets its task from frag");
+    }
+
+    #[test]
+    fn crew_server_has_only_the_crew_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fresh(dir.path(), dir.path(), Config::default());
+        let caller = calls::Caller { session: "s1".into(), role: "tester".into(), driver: "d1".into() };
+        s.caller = Some(caller.clone());
+        assert_eq!(listed(&s)["tools"], calls::tools("tester"));
+        let store = s.store().unwrap();
+        store.conn.execute("INSERT INTO sessions(id,title,cwd,created_at,updated_at) VALUES('s1','t','/',0,0)", []).unwrap();
+        store.conn.execute("INSERT INTO crews(session_id,name,def_json,mode,status,flow_json,recorder_json,created_at,updated_at)
+            VALUES('s1','default','{}','auto','running','{}','{}',0,0)", []).unwrap();
+        let ask = || s.call(&json!({"name": "crew_ask", "arguments": {"question": "Which?"}}));
+        let refused = ask();
+        assert!(refused["isError"] == true && refused.to_string().contains("your turn has ended"), "{refused}");
+        calls::begin_turn(store, &caller, "t1").unwrap();
+        assert!(ask().get("isError").is_none());
+        // A role has the shared tools from the other server.
+        let shared = s.call(&json!({"name": "memory_read", "arguments": {"id": "x"}}));
+        assert!(shared["isError"] == true && shared.to_string().contains("yours are crew_report"), "{shared}");
     }
 
     #[test]

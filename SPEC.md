@@ -40,7 +40,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   `~/.agents/memory/` (§16.3).
 - **N2** Launching `claude` or `codex` directly works exactly as it does without frag.
 - **N3** Apart from setup, frag writes nothing into agent homes; role injection (`launch::role_injection`, §9)
-  only carries frag's MCP server and private launch files. Rules are loaded by the agents
+  only carries frag's MCP servers and private launch files. Rules are loaded by the agents
   themselves.
 - **N4** Agent data is read-only for frag, with one exception: native session files may be
   deleted, only after the user's explicit interactive confirmation (§18). frag never modifies
@@ -221,12 +221,13 @@ frag does not own private agent homes and does not render or sync shared rules, 
 subagents, hooks, themes or third-party MCP servers into any agent directory. Agents load rules
 and their own configuration themselves.
 
-`launch::role_injection(frag_bin)` returns an `Injection` carrying only `frag_bin` (frag's MCP
-server); `instructions_file` is `None` and `mcp` is empty. `launch::role_env(command)` strips
-every `HERDR_*` variable (configured or inherited) so a crew role never reports into the user's
-herdr pane, while leaving home variables untouched. `launch::write_private_file` writes
-locked `0600` per-process files that are removed on drop, and `launch::sweep_stale_mcp_configs`
-cleans up stale unlocked `mcp-*.json` files.
+`launch::role_injection(frag_bin)` supplies the per-role MCP commands for `frag` and `frag-crew`.
+`launch::role_env(command)` strips the `HERDR_*` environment and shell, Git and ripgrep overrides
+that could make a command act differently from what the permission policy classified. Home
+variables stay as inherited. `launch::write_private_file` writes
+locked `0600` per-process files that are removed on drop, and `launch::sweep_stale_files` cleans up
+stale unlocked `role-*` files. A role's instructions and folder never stand in process arguments,
+which other users can read.
 
 ### 9.1 Opening a session in an agent
 
@@ -693,7 +694,7 @@ frag session share <id> --workspace W [--redact] [--dry-run]
 frag server init [--dir D] [--external-pg]
                                        # generate docker-compose.yml and 0600 .env for frag-server
 frag mcp                               # MCP server for the agents (stdio): history, memory, briefs
-frag doctor [--protected]              # versions, unknown records, protected-path checksums
+frag doctor [--protected]              # versions, unknown records, own allow rules, protected-path checksums
 ```
 
 ## 16. Shared layer
@@ -741,7 +742,7 @@ efforts come live from the agent; a failed fetch shows `unavailable` with its re
 the whole crew to `config.toml` and keeps comments and other tables; an invalid crew is not written.
 A role that changed in `config.toml` while its form was open is not overwritten; every other change
 is made to the file as it is then. A crew that does not load shows why, and `enter` opens
-`config.toml`.
+`config.toml`. Below the crews stand the user's own allow rules of Codex and Agy, which no mode stops (§16.5).
 
 ### 16.2 Setup (`frag setup`)
 
@@ -985,6 +986,55 @@ Without a `[crews.default]` table the built-in crew `default` applies: coordinat
 (Claude, read), executor (Codex, write), tester (Claude, tests, after changes) and reviewer (Agy,
 read, after changes). The `[crew]` table of earlier versions is ignored; the TUI says so at start.
 
+Role drivers (`src/crew/driver/`) run Claude stream JSON, Codex app-server or Agy ACP in the
+project directory. They report structured permission requests to the runner, including unknown
+methods, and emit the observed outcome of commands and edits, including actions that ran without a
+request. The runner supplies each decision. Refusals carry a reason. Agy sends the reason with the
+next message because its ACP permission reply has no reason field; the refusal of a subagent's
+request does not end the role's turn. A Codex request without a thread id is unknown, and a request
+of a foreign thread or session is refused and reported. An interrupt or the end of a turn answers or
+withdraws its open requests. The transport bounds frame size, kept output and writes and reports
+malformed frames, duplicate replies and process exits. A turn has no time limit; a call the agent
+does not answer in time fails and leaves the role running.
+
+A new Claude session gets its id from frag, so the native id of every role is known before its first
+turn. Codex gets the trust the user gave the folder or the main folder of its repository as a
+per-thread setting, else `untrusted`, and so writes none into the user's config.
+
+Drivers keep polling between turns for command results and background tasks. Claude can start a role
+turn when a background task finishes. Subagent requests carry the subagent's identity and belong to
+the parent role. Claude reports deltas of cumulative `modelUsage`. Codex adds the deltas of its
+thread and its child threads. Agy reports its ACP turn usage once. Read and test roles default to lean
+startup: no plugins, no hooks of the user and no MCP servers but `frag` and `frag-crew`, for this
+process only. Rules, permissions and environment stay the user's. Agy ACP has no measured way to disable
+foreign servers, so Agy roles keep their native servers.
+
+**Modes in the agents.** frag's policy (below) decides every request, and the agents are set so that they ask:
+
+| Mode | Claude `--permission-mode` | Codex sandbox / `approvalPolicy` | Agy `mode` |
+|---|---|---|---|
+| `ask`, `edits` | `manual` | `workspace-write` / `untrusted` | `default` |
+| `auto` | `auto` | `workspace-write` / `untrusted` | `default` |
+| `plan`, and access `read` in every mode | `manual`, no edit tools | `read-only` / `untrusted` | `default` |
+| `bypass` | `bypassPermissions` | `danger-full-access` / `never` | `default`, frag allows all |
+
+- Codex sends its requests to frag (`approvalsReviewer: "user"`) and has no network outside `bypass`. A `tests`
+  role stays `untrusted` in `bypass`, because it may still write only tests. Under `never` Codex would refuse MCP
+  tools in silence, so frag approves them in the thread's settings.
+- Claude asks through an SDK hook inside the connection before every tool, also of a subagent, and above the user's
+  allow rules. The answer is `allow`, `deny` with the reason, or `ask`: then Claude sends a permission request
+  that can wait for the user, and both are one request to the runner. A hook frag cannot read, or without a decision
+  after 3 s (Claude gives up after 4), gets `ask`. If the call changed in between, it is a new request.
+- A command frag cannot judge in `auto` (`Verdict::Agent`): Codex runs it in its sandbox, and one with a reason
+  wants to leave the sandbox and is a card; Claude's own check decides, and what it gives back is a card; in Agy it
+  is a card.
+- A new mode counts for frag's policy from the next request. A running Codex turn keeps its sandbox and the new one
+  comes with the next turn (`Applied::NextTurn`). A Claude role that started in `plan` has no edit tools and has to
+  start again (`Applied::Restart`). Agy needs nothing.
+- **The user's own allow rules** in Codex (`rules/*.rules`) and Agy (`permissions.allow`) work before anyone asks
+  frag, in Codex also outside the sandbox. frag cannot change that: Settings → Crew and `frag doctor` list them,
+  without those of `frag setup`, and warn about rules that let through a sensitive command or cannot be read.
+
 The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs one item at a time:
 
 - A user message waits for the running item, then goes to the Coordinator before anything else.
@@ -1014,6 +1064,28 @@ success of the same line. Open items are a status other than `done`, work not do
 failed commands, unsolved refusals (not those of the role's own `access`) and what the role still
 waits for; a job is finished only without any. The text for the Coordinator is cut to the room it has,
 never in the open items or in what passed later. Every list and string of a role is limited, and items are one line each.
+
+Tools (`src/crew/calls.rs`, served by `frag mcp --crew`; the runner is not wired yet):
+
+| Role | Tools |
+|---|---|
+| Coordinator | `crew_run{role, instruction, files?}`, `crew_continue{}`, `crew_cancel{job}`, `crew_ask{question, options?}` |
+| Others | `crew_report{status, did, not_done?, why?, checks?, waits_for?}`, `crew_ask`, `crew_diff{path?, offset?}` |
+
+- The server knows its crew, role and driver from `FRAG_CREW`, `FRAG_ROLE` and `FRAG_CREW_DRIVER` and does not
+  start without them. Every call needs the open turn of exactly this driver: the runner opens and ends a turn as a
+  row of kind `turn` in `crew_inbox`. The process of a role that was replaced, or a call after the end of the turn, gets an error.
+- A call is checked at once (unknown fields and roles, empty texts, a job that is not open, 64 KiB of arguments) and
+  kept in `crew_inbox` (kind `call`) for the runner. A wrong call is an error for the model and is not kept.
+- A turn asks at most one question of 500 characters with up to 4 answers. The Coordinator's goes to the user. A
+  role's goes to the Coordinator: the job is `partial` and the question is an open item, whatever else the role reports.
+  `partial` and `blocked` need a `why`. The last `crew_report` of a turn counts.
+- `crew_diff` shows the changes of all ended jobs, 16 KiB per call, with the offset of the next page.
+
+Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,600 characters for the Coordinator, with the
+roles, their agents, access and jobs (cut to fit), and 900 for a role. Both write to the user once, at the end, in the
+language of the user's message. A job's message holds the role's job, the user's message word for word (2,000 characters,
+with a note when it was longer), the instruction and the files, and nothing of the conversation or other jobs.
 
 ### 16.6 Background processes
 

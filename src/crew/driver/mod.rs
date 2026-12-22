@@ -1,0 +1,304 @@
+//! Headless role processes. The runner owns permission decisions.
+
+mod agy;
+mod claude;
+mod codex;
+pub mod mock;
+mod process;
+
+#[cfg(test)]
+mod tests;
+
+use super::{Tokens, def::{Mode, RoleDef}, policy::{OwnedKind, OwnedRequest, Verdict}};
+use crate::config::{Config, Paths};
+use crate::model::AgentKind;
+use anyhow::{Context, Result, ensure};
+use process::{Item, JsonChild};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, VecDeque};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub type RequestId = String;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny { reason: String },
+    /// Only the user can answer. The request stays open.
+    Ask,
+    /// frag cannot judge the command. Codex runs it in its sandbox, Claude's auto check decides, and
+    /// where nothing stands behind it the user has to answer.
+    Agent,
+}
+
+impl From<Verdict> for Decision {
+    fn from(verdict: Verdict) -> Self {
+        match verdict {
+            Verdict::Allow => Self::Allow,
+            Verdict::Refuse(reason) => Self::Deny { reason: reason.into() },
+            Verdict::Card => Self::Ask,
+            Verdict::Agent => Self::Agent,
+        }
+    }
+}
+
+/// What a decision did with its request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decided {
+    Answered,
+    /// It waits for the user; the next decision answers it.
+    Card,
+}
+
+pub struct RoleStart<'a> {
+    pub role: &'a str,
+    pub def: &'a RoleDef,
+    pub mode: Mode,
+    pub cwd: &'a Path,
+    pub resume: Option<&'a str>,
+    pub prompt: &'a str,
+    pub driver_id: &'a str,
+    pub session: &'a str,
+}
+
+impl RoleStart<'_> {
+    pub(crate) fn environment(&self) -> [(&'static str, &str); 6] {
+        [
+            ("FRAG_CREW", self.session), ("FRAG_CREW_DRIVER", self.driver_id), ("FRAG_ROLE", self.role),
+            ("FRAG_SESSION_ID", self.session), ("FRAG_CWD", self.cwd.to_str().unwrap_or_default()),
+            ("FRAG_AGENT", self.def.agent.as_str()),
+        ]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundTask {
+    pub id: String,
+    pub title: String,
+    pub running: bool,
+    pub ok: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentCommand { pub name: String, pub about: String }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnInput { pub text: String }
+
+/// When a new mode is in force. frag's own policy uses it from the next request in any case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    Now,
+    /// The running turn keeps the old limits.
+    NextTurn,
+    /// The process lacks tools the mode needs. Start the role again with `resume` for its next turn.
+    Restart,
+}
+
+pub trait Driver: Send {
+    fn send(&mut self, turn: TurnInput) -> Result<()>;
+    fn interrupt(&mut self) -> Result<()>;
+    fn decide(&mut self, request: &RequestId, decision: Decision) -> Result<Decided>;
+    fn set_mode(&mut self, mode: Mode) -> Result<Applied>;
+    fn background(&mut self) -> Result<Vec<BackgroundTask>>;
+    fn stop_background(&mut self, id: &str) -> Result<()>;
+    fn commands(&mut self) -> Result<Vec<AgentCommand>>;
+    fn run_command(&mut self, name: &str, args: &str) -> Result<()>;
+    fn native_id(&self) -> Option<&str>;
+    /// Has to be called often: Claude refuses a tool when its hook gets no answer for four seconds.
+    fn poll(&mut self) -> Result<Option<DriverEvent>>;
+    fn shutdown(self: Box<Self>) -> Result<()>;
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum DriverEvent {
+    Ready { native_id: String },
+    TurnStarted,
+    TextDelta(String),
+    Message(String),
+    Thinking(String),
+    ToolStart { id: String, name: String, summary: String },
+    ToolEnd { id: String, ok: bool, summary: String },
+    FileChange { path: String },
+    SubagentStarted { native_id: String, name: String },
+    Request { id: RequestId, request: OwnedRequest },
+    PermissionCancelled { id: RequestId },
+    Refused { what: String, reason: String },
+    CommandEnd { line: String, exit: i32, tail: String },
+    BackgroundChanged,
+    Usage { new: u64, cached: u64, out: u64 },
+    TurnDone { text: String, refused: bool },
+    Exited { code: Option<i32>, error: Option<String> },
+    ProtocolError(String),
+}
+
+impl From<Tokens> for DriverEvent {
+    fn from(tokens: Tokens) -> Self {
+        Self::Usage { new: tokens.new, cached: tokens.cached, out: tokens.out }
+    }
+}
+
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING: usize = 128;
+/// Other frames kept while a call waits for its reply.
+const MAX_BACKLOG: usize = 8 << 20;
+const MAX_TAIL: usize = 4096;
+
+pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
+    let paths = Paths::from_env()?;
+    let cfg = Config::load(&paths)?;
+    let binary = &cfg.agent(role.def.agent).binary;
+    let (command, servers) = crate::adapters::role_command(binary, &role)?;
+    match role.def.agent {
+        AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, &role, servers, &paths)?)),
+        AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, &role, servers)?)),
+        AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, &role, servers)?)),
+    }
+}
+
+/// Models are discovered by the existing live catalog, independently of any role turn.
+pub fn models(agent: AgentKind) -> Result<Vec<crate::live::ModelInfo>> {
+    let paths = Paths::from_env()?;
+    crate::catalog::fetch(&paths, &Config::load(&paths)?, agent)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RoleServers { pub program: std::path::PathBuf }
+
+impl RoleServers {
+    pub(crate) fn stdio(&self, role: &RoleStart<'_>) -> Value {
+        let env: std::collections::BTreeMap<_, _> = role.environment().into_iter().collect();
+        json!({
+            "frag": {"command": self.program, "args": ["mcp"], "env": env},
+            "frag-crew": {"command": self.program, "args": ["mcp", "--crew"], "env": env},
+        })
+    }
+}
+
+fn strings(value: &Value) -> &str { value.as_str().unwrap_or_default() }
+
+fn rows(value: &Value) -> impl Iterator<Item = &Value> { value.as_array().into_iter().flatten() }
+
+fn clipped_tail(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(MAX_TAIL);
+    while !text.is_char_boundary(start) { start += 1; }
+    &text[start..]
+}
+
+fn request(kind: OwnedKind, cwd: &Path, note: Option<&str>, subagent: Option<&str>) -> OwnedRequest {
+    let agent_note = match (subagent, note) {
+        (Some(child), Some(note)) => Some(format!("Subagent {child}: {note}")),
+        (Some(child), None) => Some(format!("Subagent {child}")),
+        (None, note) => note.map(str::to_owned),
+    };
+    OwnedRequest { kind, cwd: cwd.to_owned(), agent_note }
+}
+
+/// Why a call can get no reply any more.
+fn broken(item: &Item) -> &str {
+    match item {
+        Item::Fault(error) | Item::Exited { error: Some(error), .. } => error,
+        _ => "the role process ended",
+    }
+}
+
+fn child_event(item: Item) -> Option<DriverEvent> {
+    match item {
+        Item::Json(_) => None,
+        Item::Fault(error) => Some(DriverEvent::ProtocolError(error)),
+        Item::Exited { code, error } => Some(DriverEvent::Exited { code, error }),
+    }
+}
+
+/// Shared transport for Codex app-server and Agy ACP. Calls keep the frames that arrive before their
+/// reply. A call without a reply fails; the role goes on.
+struct Rpc {
+    child: JsonChild,
+    next_id: u64,
+    jsonrpc: bool,
+    backlog: VecDeque<(Item, usize)>,
+    backlog_bytes: usize,
+    /// Calls that were given up. Their replies mean nothing any more.
+    unanswered: BTreeSet<u64>,
+}
+
+impl Rpc {
+    fn spawn(command: &mut std::process::Command, jsonrpc: bool) -> Result<Self> {
+        Ok(Self { child: JsonChild::spawn(command)?, next_id: 0, jsonrpc, backlog: VecDeque::new(), backlog_bytes: 0,
+            unanswered: BTreeSet::new() })
+    }
+
+    fn send(&mut self, mut value: Value) -> Result<()> {
+        if self.jsonrpc { value["jsonrpc"] = json!("2.0"); }
+        self.child.send(&value)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(json!({"id":id,"method":method,"params":params}))?;
+        Ok(id)
+    }
+
+    fn notify(&mut self, method: &str, params: Value) -> Result<()> {
+        let message = if params.is_null() { json!({"method":method}) } else { json!({"method":method,"params":params}) };
+        self.send(message)
+    }
+
+    fn reply(&mut self, id: &Value, result: Value) -> Result<()> {
+        self.send(json!({"id":id,"result":result}))
+    }
+
+    fn reject(&mut self, id: &Value, code: i32, message: &str) -> Result<()> {
+        self.send(json!({"id":id,"error":{"code":code,"message":message}}))
+    }
+
+    fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.call_filter(method, params, timeout, |_| true)
+    }
+
+    fn call_filter(&mut self, method: &str, params: Value, timeout: Duration, keep: impl Fn(&Value) -> bool) -> Result<Value> {
+        let id = self.request(method, params)?;
+        let deadline = Instant::now() + timeout;
+        while self.backlog_bytes < MAX_BACKLOG && let Some(item) = self.child.read_until(deadline) {
+            let bytes = match &item {
+                Item::Json(frame) if frame["id"] == id && frame.get("method").is_none() => {
+                    ensure!(frame["error"].is_null(), "{method} rejected: {}", frame["error"]["message"]);
+                    return frame.get("result").cloned().with_context(|| format!("{method} returned no result"));
+                }
+                Item::Json(frame) if frame.get("id").is_none() && !keep(frame) => continue,
+                Item::Json(frame) => frame.to_string().len(),
+                Item::Fault(_) | Item::Exited { .. } => {
+                    let error = format!("{method}: {}", broken(&item));
+                    self.backlog.push_back((item, 0));
+                    anyhow::bail!("{error}");
+                }
+            };
+            self.backlog_bytes += bytes;
+            self.backlog.push_back((item, bytes));
+        }
+        self.unanswered.insert(id);
+        anyhow::bail!("{method} got no reply in time")
+    }
+
+    fn poll(&mut self) -> Option<Item> {
+        loop {
+            let item = match self.backlog.pop_front() {
+                Some((item, bytes)) => {
+                    self.backlog_bytes -= bytes;
+                    item
+                }
+                None => self.child.poll()?,
+            };
+            match &item {
+                Item::Json(frame) if frame.get("method").is_none()
+                    && frame["id"].as_u64().is_some_and(|id| self.unanswered.remove(&id)) => {}
+                _ => return Some(item),
+            }
+        }
+    }
+}

@@ -2116,20 +2116,17 @@ pub fn write_note(
     let (scope, projects, target_dir) = resolve_write_target(paths, &req.scope, req.cwd.as_deref())?;
     let base_slug = slugify(&title);
     let memory_root = paths.memory_dir();
-    fs::create_dir_all(memory_root.join(&target_dir))
-        .with_context(|| format!("creating {}", memory_root.join(&target_dir).display()))?;
-
     let (rel_path, abs_path) = pick_unique_note_path(&memory_root, &target_dir, &base_slug)?;
     let id = format!("mem_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let mut clean_tags = Vec::new();
     for t in &req.tags {
-        push_ci_unique(&mut clean_tags, t.trim());
+        push_ci_unique(&mut clean_tags, &scrubber.redact(t.trim()).0);
     }
     let mut clean_topics = Vec::new();
     for t in &req.topics {
-        push_ci_unique(&mut clean_topics, t.trim());
+        push_ci_unique(&mut clean_topics, &scrubber.redact(t.trim()).0);
     }
     let agent = req
         .agent
@@ -2164,7 +2161,7 @@ pub fn write_note(
         format!("{body_scrubbed}\n")
     };
     let rendered = frontmatter::render(&meta, &body_final);
-    atomic_write(&abs_path, &rendered, false)?;
+    write_memory(&memory_root, &abs_path, rendered.as_bytes(), false)?;
 
     let mut force_paths = HashSet::new();
     force_paths.insert(rel_path.clone());
@@ -2187,7 +2184,7 @@ pub fn write_note(
             &[("status", Some("superseded")), ("modified", Some(&now_iso))],
         );
         let is_private = old_page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-        atomic_write(&old_abs, &updated, is_private)?;
+        write_memory(&memory_root, &old_abs, updated.as_bytes(), is_private)?;
         force_paths.insert(old_page.path.clone());
         superseded.push(old_page.path);
     }
@@ -2360,7 +2357,7 @@ fn update_note_frontmatter(
         .with_context(|| format!("reading {}", abs.display()))?;
     let updated = frontmatter::update_fields(&raw, updates);
     let is_private = page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-    atomic_write(&abs, &updated, is_private)?;
+    write_memory(&paths.memory_dir(), &abs, updated.as_bytes(), is_private)?;
     let mut force = HashSet::new();
     force.insert(page.path.clone());
     sync_inner(
@@ -2553,6 +2550,10 @@ fn matches_scope_filter(filter: &str, page: &PageRow, projects: &[String]) -> bo
 /// episodes are stored under `data_dir`.
 pub fn ensure_episodes_dir(paths: &Paths, cfg: &Config) -> Result<PathBuf> {
     let dir = paths.effective_episodes_dir(cfg);
+    let memory = paths.memory_dir();
+    if dir.starts_with(&memory) {
+        crate::fs_safe::memory_file_allowed(&memory, &dir.join("episode.md"))?;
+    }
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     #[cfg(unix)]
     if !cfg.memory.episodes_in_config {
@@ -2566,11 +2567,16 @@ pub fn ensure_episodes_dir(paths: &Paths, cfg: &Config) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn atomic_write(target: &Path, content: &str, private: bool) -> Result<()> {
+/// Replaces a note or an episode. Inside `memory_root` it goes through the shared memory guard.
+pub(crate) fn write_memory(memory_root: &Path, target: &Path, content: &[u8], private: bool) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("path has no parent: {}", target.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    if target.starts_with(memory_root) {
+        crate::fs_safe::memory_file(memory_root, target)?;
+    } else {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -2589,7 +2595,7 @@ fn atomic_write(target: &Path, content: &str, private: bool) -> Result<()> {
                 .open(&tmp)
                 .with_context(|| format!("creating temp file {}", tmp.display()))?
         };
-        f.write_all(content.as_bytes())?;
+        f.write_all(content)?;
         f.flush()?;
         Ok(())
     })();
@@ -2621,6 +2627,25 @@ mod tests {
         let cfg = Config::default();
         let store = Store::open(&paths.db).unwrap();
         (dir, paths, cfg, store)
+    }
+
+    #[test]
+    fn writes_stay_inside_the_shared_memory() {
+        let (_dir, paths, cfg, store) = test_env();
+        assert_eq!(paths.memory_dir(), paths.home.join(".agents/memory"));
+        let req = |title: &str, scope: &str| WriteNoteReq {
+            title: title.into(), body: "body".into(), scope: scope.into(), kind: "fact".into(),
+            tags: vec!["ghp_1234567890abcdefghij1234".into()], ..Default::default()
+        };
+        let note = write_note(&store, &paths, &cfg, &req("ok", "global")).unwrap();
+        assert!(note.path.starts_with(paths.memory_dir()));
+        assert!(!fs::read_to_string(&note.path).unwrap().contains("ghp_"), "tags are scrubbed too");
+
+        let outside = paths.home.join(".agents/skills");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, paths.memory_dir().join("projects")).unwrap();
+        assert!(write_note(&store, &paths, &cfg, &req("no", "project:x")).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[test]
@@ -3348,7 +3373,7 @@ mod tests {
 
         // Private atomic_write creates 0600 file.
         let priv_path = paths.data_dir.join("memory/priv-test.md");
-        atomic_write(&priv_path, "secret\n", true).unwrap();
+        write_memory(&paths.memory_dir(), &priv_path, b"secret\n", true).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

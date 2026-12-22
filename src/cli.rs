@@ -11,6 +11,7 @@ use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{SessionFilter, SessionRow, Store, Visibility};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -796,6 +797,77 @@ pub fn memory_sweep(apply: bool) -> Result<()> {
     }
     if rep.dry_run {
         println!("Run with --apply to execute.");
+    }
+    Ok(())
+}
+
+/// The older memory folders that exist: frag's, OpenCode's, Claude's per project and Codex's.
+fn merge_sources(paths: &Paths) -> Vec<(memory::merge::Source, PathBuf)> {
+    use memory::merge::Source;
+    let mut sources = vec![(Source::Frag, paths.config_dir.join("memory"))];
+    if let Some(config) = paths.config_dir.parent() {
+        sources.push((Source::OpenCode, config.join("opencode/memory")));
+    }
+    sources.extend(memory::merge::claude_sources(&paths.agent_root(AgentKind::Claude).join("projects")));
+    sources.push((Source::Codex, paths.agent_root(AgentKind::Codex).join("memories")));
+    sources.retain(|(_, dir)| dir.is_dir());
+    sources
+}
+
+/// Asks which version of each conflict to keep. Anything but a listed number stops the merge.
+fn ask_picks(
+    entries: &BTreeMap<PathBuf, memory::merge::Entry>,
+    scrubber: &memory::privacy::Scrubber,
+) -> Result<BTreeMap<PathBuf, memory::merge::Source>> {
+    use std::io::Write;
+    let mut picks = BTreeMap::new();
+    for (key, entry) in entries {
+        let memory::merge::Entry::Conflict(versions) = entry else { continue };
+        println!("\nconflict: {}", plain(&key.display().to_string()));
+        print!("{}", memory::merge::side_by_side(versions, scrubber));
+        print!("keep which version [1-{}], anything else stops: ", versions.len());
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        let version = answer.trim().parse::<usize>().ok().and_then(|n| versions.get(n.checked_sub(1)?));
+        let Some((source, _)) = version else { bail!("merge stopped, nothing was written") };
+        picks.insert(key.clone(), source.clone());
+    }
+    Ok(picks)
+}
+
+pub fn memory_merge(apply: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    // No `Ctx`: the report must not create or upgrade frag's database.
+    let paths = Paths::from_env()?;
+    let cfg = Config::load(&paths)?;
+    let scrubber = memory::privacy::Scrubber::new(&cfg.memory.redact_patterns);
+    let target = paths.memory_dir();
+    let sources = merge_sources(&paths);
+    let mut entries = memory::merge::scan(&sources, &target)?;
+    let secrets = memory::merge::screen(&mut entries, &sources, &target, &scrubber)?;
+    print!("{}", memory::merge::report(&entries, &target, &scrubber));
+    for (source, path) in &secrets {
+        println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
+    }
+    for (_, dir) in &sources {
+        let index = dir.join("MEMORY.md");
+        if index.is_file() {
+            println!("index not merged, copy what you need by hand: {}", plain(&index.display().to_string()));
+        }
+    }
+    if !apply {
+        println!("nothing written; run `frag memory merge --apply` to merge");
+        return Ok(());
+    }
+    let picks = if std::io::stdin().is_terminal() { ask_picks(&entries, &scrubber)? } else { BTreeMap::new() };
+    let done = memory::merge::apply(&entries, &picks, &target, &sources, &paths.state_dir)?;
+    for (source, path) in &done.secrets {
+        println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
+    }
+    println!("written {} file(s){}", done.written.len(), if done.committed { ", committed" } else { "" });
+    if let Some(dir) = done.backup {
+        println!("previous folder copied to {}", plain(&dir.display().to_string()));
     }
     Ok(())
 }

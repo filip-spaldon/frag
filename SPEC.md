@@ -35,7 +35,8 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   paths include: `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.claude/skills/`,
   `~/.claude/agents/`, `~/.claude/projects/*/memory/`, `~/.claude.json` (MCP registrations),
   `~/.codex/config.toml`, `~/.codex/hooks.json`, `~/.codex/AGENTS.md`, `~/.codex/skills/`,
-  `~/.agents/skills/`. No hooks are installed.
+  `~/.agents/skills/`. No hooks are installed. The one exception is the shared memory
+  `~/.agents/memory/` (§16.3).
 - **N2** Launching `claude` or `codex` directly works exactly as it does without frag.
 - **N3** frag writes nothing into agent homes; role injection (`launch::role_injection`, §9)
   only carries frag's MCP server and private launch files. Rules are loaded by the agents
@@ -87,9 +88,10 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 
 | Path | Content | Git |
 |---|---|---|
-| `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md`, `memory/` | yes, private remote |
+| `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md` | yes, private remote |
+| `~/.agents/memory/` | the memory all agents share: curated notes and `MEMORY.md` (§16.3) | local repository, no remote |
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
-| `~/.local/state/frag/` | `frag.log` | never |
+| `~/.local/state/frag/` | `frag.log`, `memory-backups/` (copies made by `frag memory merge`) | never |
 | `$XDG_RUNTIME_DIR/frag/`, without that variable `~/.local/share/frag/run/` | state file, socket and log of each background process (0700 dir / 0600 files, §16.6) | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store uses the resolved directory. Opening another connection preserves process locks.
@@ -518,6 +520,7 @@ frag import [--agent A] [--list [--all]] [ID]  # bring an older native session i
 frag usage [agent] [--json]            # live subscription quotas + local frag.db stats
 frag memory {search|ls|show|publish|topics|topic|capture|consolidate|sweep|reindex|stats}
                                        # shared memory search, team publish, capture, decay & index
+frag memory merge [--apply]            # bring the older memory folders into ~/.agents/memory (§16.3)
 frag workspace {ls|join|sync|rm|assets|instructions|skill}
                                        # manage remote team workspaces, instructions & skills
 frag session {share|ls|pull|lock|unlock|push}
@@ -532,9 +535,11 @@ frag doctor [--protected]              # versions, unknown records, protected-pa
 
 ## 16. Shared layer
 
-- Lives in `~/.config/frag/` (git, private remote): `AGENTS.md` (shared rules), `memory/`.
+- `~/.config/frag/` (git, private remote): `AGENTS.md` (shared rules). The shared memory lives in
+  `~/.agents/memory/` (§16.3).
 - Rules are not rendered or injected by frag; agents load their own rules and configuration.
-- frag never writes into `~/.claude`, `~/.codex`, `~/.gemini` or `~/.agents`.
+- frag never writes into `~/.claude`, `~/.codex` or `~/.gemini`, and in `~/.agents` only into
+  `memory/`.
 
 ### 16.1 Settings (`,` in the TUI)
 
@@ -546,7 +551,7 @@ cached note/session/skill counts, synced skill names, instructions preview, and 
 
 On the **Memory** tab, `f` cycles the view filter (`curated` -> `all (+episodes)` -> `team` ->
 `stale/archived`), `p` toggles `pinned` on a personal note, `P` promotes a local episode into
-git-tracked curated memory, `x` archives or restores a personal note, `S` opens the Publish
+curated memory, `x` archives or restores a personal note, `S` opens the Publish
 modal (workspace selector, topics input, live Gate 1 `frag-privacy` secret scan with `x`
 `--redact` toggle) when an `rw`/`admin` workspace is configured, and `R` syncs remote team
 workspaces into the local `frag.db` cache. Selecting a note renders a read-only preview with its
@@ -566,11 +571,28 @@ frag shares a structured, searchable memory layer across all agents without rely
 agent hooks (N1):
 
 - **Two-tier storage**:
-  - *Curated wiki* (`~/.config/frag/memory/**/*.md`, git-tracked): durable facts, decisions,
+  - *Curated wiki* (`~/.agents/memory/**/*.md`): durable facts, decisions,
     gotchas, procedures, rules, and `MEMORY.md` index; default `pinned: true`.
   - *Local episodes* (`~/.local/share/frag/memory/episodes/`, mode `0700`, outside git):
     auto-captured session episodes; default `pinned: false`. Setting `episodes_in_config = true`
-    stores them under `~/.config/frag/memory/auto/episodes` instead.
+    stores them under `~/.agents/memory/auto/episodes` instead.
+- **Writing into `~/.agents/memory`** (`fs_safe::memory_file`): `memory_write`, feedback, capture and
+  the merge reach only files inside this folder, without `..`, `.git` or a link below it. The folder
+  itself may be a link (dotfiles), but not into the rest of `~/.agents` or a protected place. Every
+  other frag writer still refuses all of `~/.agents`.
+- **Merge** (`frag memory merge [--apply]`): brings the older folders into the shared memory:
+  `~/.config/frag/memory` and `~/.config/opencode/memory` (same relative paths), each Claude
+  project's `memory/` (to `projects/<slug>/` of the folder its name encodes, the home folder to
+  `global/`) and Codex's `memories/` (to `global/`). Only `.md` notes; hidden names, links and
+  source `MEMORY.md` files are left out. Notes already in the target are a version of their own
+  and stay byte for byte unless another version is picked. Without `--apply` frag only reports:
+  counts, notes found in one place, conflicts side by side, notes holding a secret. Sources are
+  never changed, and a source note with a secret is not merged. `--apply` asks for each conflict
+  and writes nothing while one has no pick. Before the first write, and before any later one that
+  replaces a file, the folder is copied to `~/.local/state/frag/memory-backups/`. The text of
+  `MEMORY.md` above the marker `<!-- frag index: rebuilt below this line -->` is kept; the list of
+  notes below it is rebuilt. The folder is a git repository without a remote; each apply that
+  changes something makes one commit, without notes that hold a secret.
 - **YAML frontmatter & links**: optional leading YAML frontmatter supports `id`, `name`,
   `description`, `kind` (`fact|decision|gotcha|procedure|rule|episode`), `scope`
   (`global|project|project:<slug>`), `projects`, `tags`, `agent` (`any|claude|codex|agy`),
@@ -595,7 +617,7 @@ agent hooks (N1):
   episodes, `2x` for curated notes; `cold_threshold = 0.20`). Archived local episodes older
   than `hard_delete_after_days = 180` are eligible for hard deletion during `frag memory sweep
   --apply`; `pinned`, `rule`, and `procedure` notes are exempt from decay and archiving, and
-  curated git-tracked files are never hard-deleted.
+  curated files are never hard-deleted.
 - **Privacy scrubber (`src/memory/privacy.rs`)**: redacts provider keys (`sk-ant-`, `sk-`, `gh*`,
   `github_pat_`, `AIza`, `xox*`, `AKIA`), `Bearer`/`Basic` authorization headers, PEM private
   keys, credentialed URLs, env/config secrets, and custom `[memory] redact_patterns` before
@@ -637,7 +659,7 @@ the non-invasive model:
   - *Gate 2 (server)*: `frag-server` independently re-scans every write and rejects unredacted
     secrets with `422 secret_detected` plus an audit/quarantine log entry.
   - *Quarantine (`0600`)*: blocked auto-captured notes or MCP `memory_write` payloads never touch
-    `~/.config/frag/memory/`; they are written symlink-safely to `~/.local/share/frag/quarantine/`
+    `~/.agents/memory/`; they are written symlink-safely to `~/.local/share/frag/quarantine/`
     (`0700` dir, `0600` files).
 - **Decision 1A history isolation & Decision 2A recovery**: History searches (`/` in TUI,
   `frag ls --workspace`, MCP `history_sessions` / `history_search`) are strictly isolated to the active

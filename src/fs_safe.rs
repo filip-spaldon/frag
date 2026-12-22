@@ -39,6 +39,40 @@ fn protected_location(path: &Path) -> bool {
     private_location(path) || std::env::var_os("HOME").is_some_and(|home| path.starts_with(Path::new(&home).join(".agents")))
 }
 
+/// The only way into `~/.agents`: refuses `path` unless it lies inside the shared memory folder
+/// `root`, without `..`, `.git` or a link below it. `root` itself may be a link (dotfiles), but not
+/// into the rest of `~/.agents` or another protected place.
+pub fn memory_file_allowed(root: &Path, path: &Path) -> Result<()> {
+    let refused = || format!("outside the shared memory: {}", path.display());
+    let rest = path.strip_prefix(root).with_context(refused)?;
+    ensure!(!rest.as_os_str().is_empty() && rest.components().all(|c| matches!(c, Component::Normal(name) if name != ".git")), refused());
+    if fs::symlink_metadata(root).is_ok() {
+        let real = fs::canonicalize(root).with_context(refused)?;
+        if real != root {
+            let agents = fs::canonicalize(root.parent().context("memory folder has no parent")?)?;
+            let name = root.file_name().context("memory folder has no name")?;
+            ensure!(!private(&real) && (real == agents.join(name) || !real.starts_with(&agents)), refused());
+        }
+    }
+    let mut prefix = root.to_path_buf();
+    for component in rest.components() {
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => ensure!(!meta.is_symlink() && (meta.is_dir() != (prefix == path)), refused()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// [`memory_file_allowed`], then creates the parent folders of `path`.
+pub fn memory_file(root: &Path, path: &Path) -> Result<()> {
+    memory_file_allowed(root, path)?;
+    let parent = path.parent().context("file has no parent")?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))
+}
+
 fn artifact_name(path: &Path) -> bool {
     path.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | "node_modules" | ".venv")))
 }
@@ -149,6 +183,43 @@ mod tests {
         assert!(safe_path(&root.join(".git/config")).is_err());
         assert!(safe_path(Path::new("relative")).is_err());
         assert!(!root.join("file").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_memory_folder_of_agents_is_writable() -> Result<()> {
+        let dir = tempfile::tempdir_in(safe_temp_root()?)?;
+        let home = dir.path().canonicalize()?;
+        let agents = home.join(".agents");
+        let memory = agents.join("memory");
+        fs::create_dir_all(agents.join("skills"))?;
+        memory_file(&memory, &memory.join("projects/x/note.md"))?;
+        assert!(memory.join("projects/x").is_dir());
+        for bad in [agents.join("skills/s.md"), agents.join("AGENTS.md"), memory.clone(),
+            memory.join("../skills/s.md"), memory.join("a/../../x"), memory.join(".git/config")] {
+            assert!(memory_file(&memory, &bad).is_err(), "{}", bad.display());
+        }
+        symlink(agents.join("skills"), memory.join("link"))?;
+        symlink(agents.join("AGENTS.md"), memory.join("file.md"))?;
+        assert!(memory_file(&memory, &memory.join("link/sub/s.md")).is_err());
+        assert!(memory_file(&memory, &memory.join("file.md")).is_err());
+        assert!(!agents.join("skills/sub").exists());
+        // The folder itself may be a link (dotfiles), but not into another protected place.
+        fs::remove_dir_all(&memory)?;
+        for target in [agents.join("skills"), home.join(".claude/memory")] {
+            fs::create_dir_all(&target)?;
+            symlink(&target, &memory)?;
+            assert!(memory_file(&memory, &memory.join("n.md")).is_err(), "{}", target.display());
+            fs::remove_file(&memory)?;
+        }
+        symlink(home.join("missing"), &memory)?;
+        assert!(memory_file(&memory, &memory.join("n.md")).is_err());
+        fs::remove_file(&memory)?;
+        fs::create_dir_all(home.join("dotfiles/memory"))?;
+        symlink(home.join("dotfiles/memory"), &memory)?;
+        memory_file(&memory, &memory.join("n.md"))?;
+        // The general writers keep refusing all of ~/.agents.
+        assert!(safe_path(&agents.join("memory/n.md")).is_err());
         Ok(())
     }
 

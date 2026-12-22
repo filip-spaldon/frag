@@ -84,6 +84,17 @@ impl Crew {
         }
     }
 
+    /// The number of the next command, which the crew's process took and has not done.
+    fn takes(&mut self) -> i64 {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.f.app.tick_crew();
+            if let Some((id, _)) = db::take(&self.runner.conn, &self.sid).unwrap() { break id; }
+            assert!(Instant::now() < end, "nothing was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn told_nothing(&mut self) {
         std::thread::sleep(Duration::from_millis(100));
         look(&mut self.f.app);
@@ -180,6 +191,131 @@ fn open_items_stay_visible() {
     assert_eq!(c.told(), Command::Dismiss(1));
     db::dismiss(&c.runner.conn, &c.sid, 1).unwrap();
     assert!(!c.see(100, 30).contains("the README"));
+}
+
+#[test]
+fn replacing_a_pressed_card_cancels_the_click() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    let first = c.asks_for("executor", "old command", true);
+    let out = c.see(100, 30);
+    let row = out.lines().position(|line| line.contains("1 once")).unwrap() as u16;
+    let column = out.lines().nth(row as usize).unwrap().find("1 once").unwrap() as u16;
+    let mouse = |c: &mut Crew, kind| c.f.app.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+    std::thread::sleep(Duration::from_millis(310));
+    mouse(&mut c, MouseEventKind::Down(MouseButton::Left));
+    db::settle(&c.runner.conn, first, None).unwrap();
+    c.asks_for("executor", "new command", true);
+    assert!(c.see(100, 30).lines().nth(row as usize).unwrap().contains("1 once"));
+    std::thread::sleep(Duration::from_millis(310));
+    mouse(&mut c, MouseEventKind::Up(MouseButton::Left));
+    c.told_nothing();
+}
+
+#[test]
+fn a_refusal_whose_question_is_gone_is_no_message() {
+    let mut c = crew();
+    let first = c.asks_for("executor", "old command", true);
+    c.see(100, 30);
+    std::thread::sleep(Duration::from_millis(310));
+    c.press('3');
+    type_str(&mut c.f.app, "not this");
+    // Another window answers, and the next question takes the place of the card.
+    db::settle(&c.runner.conn, first, None).unwrap();
+    c.asks_for("executor", "new command", true);
+    let out = c.see(100, 30);
+    assert!(out.contains("the question is gone") && out.contains("not this") && !out.contains("new command"), "{out}");
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
+        let out = c.see(w, h);
+        assert!(["the question is gone", "why not ❯ not this", "Drop it"].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");
+    }
+    // The user still writes.
+    type_str(&mut c.f.app, " one");
+    c.key(KeyCode::Enter);
+    c.told_nothing();
+    // The text stays bound to its question when the window is left.
+    c.f.app.on_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+    let sid = c.sid.clone();
+    c.f.app.show_crew(&sid, false);
+    let out = c.see(100, 30);
+    assert!(out.contains("the question is gone") && out.contains("not this one"), "{out}");
+    c.key(KeyCode::Enter);
+    c.told_nothing();
+    // Only the user's word makes it a message.
+    c.key(KeyCode::Tab);
+    assert!(c.see(100, 30).contains("new command"));
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Message("not this one".into()));
+}
+
+#[test]
+fn a_whole_question_that_changes_takes_no_digit_at_once() {
+    let mut c = crew();
+    let first = c.asks_for("executor", "old command", true);
+    c.see(100, 30);
+    c.key(KeyCode::Enter);
+    std::thread::sleep(Duration::from_millis(310));
+    db::settle(&c.runner.conn, first, None).unwrap();
+    let second = c.asks_for("executor", "new command", true);
+    assert!(c.see(100, 30).contains("new command"));
+    c.press('1');
+    c.told_nothing();
+    c.press('1');
+    assert_eq!(c.told(), Command::Decide { request: second, decision: Decision::Allow, scope: Scope::Once });
+}
+
+#[test]
+fn esc_drops_a_refusal_whose_question_is_gone() {
+    let mut c = crew();
+    let first = c.asks_for("executor", "old command", true);
+    c.see(100, 30);
+    std::thread::sleep(Duration::from_millis(310));
+    c.press('3');
+    db::settle(&c.runner.conn, first, None).unwrap();
+    c.see(100, 30);
+    // Also what is typed only now.
+    type_str(&mut c.f.app, "no");
+    c.key(KeyCode::Enter);
+    c.told_nothing();
+    c.key(KeyCode::Esc);
+    let out = c.see(100, 30);
+    assert!(matches!(c.f.app.screen, Screen::Crew(_)) && !out.contains("question is gone") && !out.contains("❯ no"), "{out}");
+}
+
+#[test]
+fn a_refusal_that_was_not_sent_waits_for_its_question() {
+    let mut c = crew();
+    let first = c.asks_for("executor", "a command", true);
+    c.see(100, 30);
+    std::thread::sleep(Duration::from_millis(310));
+    c.press('3');
+    type_str(&mut c.f.app, "too wide");
+    c.key(KeyCode::Enter);
+    let id = c.takes();
+    db::finish(&c.runner.conn, id, &Err(anyhow::anyhow!("refused"))).unwrap();
+    let out = c.see(100, 30);
+    assert!(out.contains("why not ❯ too wide"), "{out}");
+    c.key(KeyCode::Enter);
+    let reason = "too wide".to_owned();
+    assert_eq!(c.told(), Command::Decide { request: first, decision: Decision::Deny { reason }, scope: Scope::Once });
+}
+
+#[test]
+fn a_click_on_no_keeps_the_message_in_the_line() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    let first = c.asks_for("executor", "a command", true);
+    type_str(&mut c.f.app, "a message");
+    let out = c.see(100, 30);
+    let row = out.lines().position(|line| line.contains("no, say why")).unwrap();
+    let column = out.lines().nth(row).unwrap().find("3 no").unwrap();
+    std::thread::sleep(Duration::from_millis(310));
+    click(&mut c.f.app, (column as u16, row as u16));
+    type_str(&mut c.f.app, "why");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Decide { request: first, decision: Decision::Deny { reason: "why".into() }, scope: Scope::Once });
+    db::settle(&c.runner.conn, first, None).unwrap();
+    assert!(c.see(100, 30).contains("❯ a message"));
 }
 
 #[test]
@@ -363,22 +499,88 @@ fn a_refused_message_stands_in_the_line_again() {
 }
 
 #[test]
-fn a_message_its_process_did_not_take_is_sent_again() {
+fn failed_messages_wait_behind_a_draft_across_window_changes() {
+    let mut c = crew();
+    type_str(&mut c.f.app, "first");
+    c.key(KeyCode::Enter);
+    let first = c.takes();
+    type_str(&mut c.f.app, "second");
+    c.key(KeyCode::Enter);
+    let second = c.takes();
+    type_str(&mut c.f.app, "third");
+    c.key(KeyCode::Esc);
+    assert!(matches!(c.f.app.screen, Screen::List));
+    // The threads that sent them may still have their news.
+    std::thread::sleep(Duration::from_millis(50));
+    for id in [first, second] { db::finish(&c.runner.conn, id, &Err(anyhow::anyhow!("refused"))).unwrap(); }
+    // The list hears of it and shows the window with what was typed.
+    let out = c.see(100, 30);
+    assert!(out.contains("❯ third") && out.contains("2 texts not sent"), "{out}");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Message("third".into()));
+    assert!(c.see(100, 30).contains("❯ first"));
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Message("first".into()));
+    assert!(c.see(100, 30).contains("❯ second"));
+}
+
+#[test]
+fn a_message_to_a_stopped_crew_is_not_sent_when_its_window_opens_again() {
     let mut c = crew();
     type_str(&mut c.f.app, "go");
     c.key(KeyCode::Enter);
-    // The window gave it to a process that goes before it takes it.
-    let hosts = c.f.app.hosts.clone().unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
     let waits = |c: &Crew| c.runner.conn.query_row("SELECT COUNT(*) FROM crew_inbox WHERE status='waits'", [], |row| row.get::<_, i64>(0)).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
     while waits(&c) == 0 { assert!(Instant::now() < end, "nothing was sent"); }
+    c.key(KeyCode::Esc);
+    std::fs::remove_file(c.f.app.hosts.clone().unwrap().join("c1.json")).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    c.see(100, 30);
+    let sid = c.sid.clone();
+    c.f.app.show_crew(&sid, false);
+    let out = c.see(100, 30);
+    assert!(out.contains("❯ go") && out.contains("try again"), "{out}");
+    c.told_nothing();
+}
+
+#[test]
+fn a_message_its_process_did_not_take_is_sent_again() {
+    let mut c = crew();
+    // The next process is one the test makes.
+    let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (count, sid, folder) = (starts.clone(), c.sid.clone(), c.folder.clone());
+    c.f.app.crew_calls.start = std::sync::Arc::new(move |_, dir, args| {
+        assert_eq!(args, ["crew", sid.as_str()]);
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let info = HostInfo { kind: crate::host::HostKind::Crew, ..crate::running::tests::info("c2", Some(&sid), AgentKind::Claude, &folder) };
+        crate::running::tests::put(dir, &info);
+        Ok(info)
+    });
+    type_str(&mut c.f.app, "go");
+    c.key(KeyCode::Enter);
+    // The window gave it to a process that goes before it takes it.
+    let end = Instant::now() + Duration::from_secs(10);
+    let waits = |c: &Crew| c.runner.conn.query_row("SELECT id FROM crew_inbox WHERE status='waits'", [], |row| row.get::<_, i64>(0)).ok();
+    let first = loop {
+        if let Some(id) = waits(&c) { break id; }
+        assert!(Instant::now() < end, "nothing was sent");
+    };
     std::thread::sleep(Duration::from_millis(50));
     c.f.app.tick_crew();
-    std::fs::remove_file(hosts.join("c1.json")).unwrap();
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    std::fs::remove_file(c.f.app.hosts.clone().unwrap().join("c1.json")).unwrap();
     look(&mut c.f.app);
-    let (sid, folder) = (c.sid.clone(), c.folder.clone());
-    crew_host(&mut c.f, &sid, &folder);
-    assert_eq!(c.told(), Command::Message("go".into()));
+    let (second, command) = loop {
+        // Only the next process takes something.
+        if starts.load(std::sync::atomic::Ordering::SeqCst) > 0 && let Some(taken) = db::take(&c.runner.conn, &c.sid).unwrap() { break taken; }
+        assert!(Instant::now() < end, "nothing was sent again");
+        std::thread::sleep(Duration::from_millis(10));
+        c.f.app.tick_crew();
+    };
+    assert_eq!(command, Command::Message("go".into()));
+    assert!(second != first && starts.load(std::sync::atomic::Ordering::SeqCst) == 1, "{first} {second}");
+    assert_eq!(db::fate(&c.runner.conn, first).unwrap(), db::Fate::Cancelled);
+    db::finish(&c.runner.conn, second, &Ok(())).unwrap();
     c.told_nothing();
 }
 

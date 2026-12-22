@@ -1,0 +1,53 @@
+//! What is on its way to a crew, and what did not get there. It belongs to the crew: a window that closes leaves it behind.
+
+use crate::crew::db::{Command, Decision};
+use std::collections::VecDeque;
+
+/// A text of the user that nobody got.
+pub(super) struct Draft {
+    pub text: String,
+    /// The question it says no to. It is no answer to another one, and no message.
+    pub refuses: Option<i64>,
+}
+
+impl Draft {
+    /// What the user typed of a command, if anything.
+    fn of(command: Command) -> Option<Self> {
+        match command {
+            Command::Message(text) | Command::RunCommand { typed: Some(text), .. } => Some(Self { text, refuses: None }),
+            Command::Decide { request, decision: Decision::Deny { reason }, .. } if !reason.is_empty() => Some(Self { text: reason, refuses: Some(request) }),
+            _ => None,
+        }
+    }
+}
+
+/// A command for the crew, or none when it only needs its process.
+pub(super) struct Outgoing {
+    pub command: Option<Command>,
+    /// The number it had when its process went before it took it.
+    pub lost: Option<i64>,
+}
+
+#[derive(Default)]
+pub(super) struct Post {
+    /// Waits for the one before it, is on its way, is in the database but not done.
+    pub queue: VecDeque<Outgoing>,
+    pub under_way: Option<Option<Command>>,
+    pub sent: Vec<(i64, Command)>,
+    /// What was not sent, oldest first. Each stands in the line again once that is empty.
+    pub kept: VecDeque<Draft>,
+    /// The line of a window that was left.
+    pub line: Option<Draft>,
+    /// No window looked after it for a while: what no process took is not sent behind the user's back.
+    pub left: bool,
+}
+
+impl Post {
+    pub fn give_back(&mut self, command: Option<Command>) { self.kept.extend(command.and_then(Draft::of)); }
+
+    /// The commands the crew has not done yet.
+    pub fn pending(&self) -> impl DoubleEndedIterator<Item = &Command> {
+        self.sent.iter().map(|(_, command)| command).chain(self.under_way.iter().flatten())
+            .chain(self.queue.iter().filter_map(|out| out.command.as_ref()))
+    }
+}

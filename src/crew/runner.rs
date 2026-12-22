@@ -152,8 +152,8 @@ impl Runner {
         Self::create_with_privacy(store, paths, def, name, session, cwd, false)
     }
 
-    /// Like `create`; when `private` is true, a new crew in a team folder stays private before its process starts
-    /// and is never queued in `outbox`.
+    /// Like `create`; when `private` is true, a new crew in a team folder is never queued in `outbox`, and a shared
+    /// session is withdrawn from its team, both before the crew's process starts.
     pub fn create_with_privacy(store: Store, paths: &Paths, def: CrewDef, name: &str, session: Option<&str>, cwd: &Path, private: bool) -> Result<Self> {
         def.validate()?;
         let cfg = Config::load(paths)?;
@@ -187,6 +187,7 @@ impl Runner {
                 sync::share(&store, &id, &team)?;
             }
         }
+        if session.is_some() && private { sync::keep_private(&store, &id)?; }
         tx.commit()?;
         Self::build(store, paths, &cfg, id, db::Saved { state: State::Idle, def, flow, recorder, runtime: serde_json::json!({}) }, locks)
     }

@@ -33,7 +33,7 @@ pub enum CrewCmd {
         /// Go on with an ordinary session as a crew
         #[arg(long)]
         session: Option<String>,
-        /// Keep a new crew private in a team folder
+        /// Keep the crew from the team of its folder, and withdraw the shared session it goes on with
         #[arg(long)]
         private: bool,
     },
@@ -87,7 +87,6 @@ pub fn run(command: CrewCmd) -> Result<()> {
         CrewCmd::Ls => return show(&list(&ctx.store, &ctx.paths)?),
         CrewCmd::Log { session } => return show(&log(&ctx.store, &crew(&ctx.store, &session)?)?),
         CrewCmd::New { message, crew, session, private } => {
-            ensure!(!private || session.is_none(), "--private applies only to a new crew");
             let def = CrewDef::load(&ctx.cfg, &crew)?;
             // The Coordinator goes on with the newest native session.
             if session.is_some() { ctx.refresh()?; }

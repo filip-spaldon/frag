@@ -424,7 +424,6 @@ fn edit_workspace_states(
         let json = serde_json::to_string_pretty(&all)?;
         write_private_0600(&workspace_state_file(paths), &json)?;
     }
-    lock.unlock()?;
     Ok(())
 }
 
@@ -1278,8 +1277,6 @@ pub fn join_workspace(
     tx.commit()?;
     let sync_rep = pull_with_token(store, paths, &final_cfg, token)?;
 
-    lock.unlock()?;
-
     Ok(JoinResult {
         workspace: ws_id,
         url,
@@ -1308,7 +1305,6 @@ pub fn sync_all_workspaces(
         let current = Config::load(paths)?;
         let (ws, token) = find_remote_and_token(paths, &current, ws_name)?;
         reports.push(pull_with_token(store, paths, ws, &token)?);
-        lock.unlock()?;
     }
     Ok(reports)
 }
@@ -1586,7 +1582,6 @@ pub(crate) fn remove_workspace_confirmed(
         [trimmed],
     )?;
     tx.commit()?;
-    lock.unlock()?;
     Ok(())
 }
 
@@ -2408,6 +2403,12 @@ pub(crate) fn build_session_turns_from_store(
         Some(line) => (line, store.session_segments(sid)?.iter().filter(|s| s.author.is_none()).map(|s| s.turns).sum()),
         None => (sess.title.clone(), sess.turns),
     };
+    let summary = format!("{from} ({asked} turns)");
+    Ok((sess.title, summary, dialog(items)))
+}
+
+/// What the user and the agents said, as a team reads it.
+pub(crate) fn dialog(items: Vec<crate::store::ItemRow>) -> Vec<RemoteSessionTurn> {
     let mut turns = Vec::new();
     for it in items {
         let ts = it
@@ -2439,8 +2440,7 @@ pub(crate) fn build_session_turns_from_store(
             _ => {}
         }
     }
-    let summary = format!("{from} ({asked} turns)");
-    Ok((sess.title, summary, turns))
+    turns
 }
 
 pub(crate) fn scan_local_snapshot(
@@ -3465,7 +3465,13 @@ pub fn server_init(dir: &Path, external_pg: bool) -> Result<ServerInitReport> {
     let env_file = dir.join(".env");
     let readme_file = dir.join("README.md");
 
-    for existing in [&compose_file, &env_file] {
+    let deploy = dir.join("deploy");
+    let scripts = [
+        (deploy.join("backup.sh"), include_str!("../crates/frag-server/deploy/backup.sh")),
+        (deploy.join("restore.sh"), include_str!("../crates/frag-server/deploy/restore.sh")),
+    ];
+
+    for existing in [&compose_file, &env_file, &scripts[0].0, &scripts[1].0] {
         if existing.exists() {
             bail!(
                 "refusing to overwrite existing {} (pick an empty directory or remove it first)",
@@ -3495,15 +3501,14 @@ pub fn server_init(dir: &Path, external_pg: bool) -> Result<ServerInitReport> {
          frag workspace join <url> --workspace <id> --token <token> --projects <project>\n\
          frag workspace sync\n\
          ```\n\n\
-         **Backup and restore** (`pg_dump` custom format, mode `0600`; restore into an empty database only\n\
-         with `frag-server` stopped):\n\n\
+         **Backup and restore** (`pg_dump` custom format, mode `0600`):\n\n\
          ```sh\n\
-         {backup_cmd}\n\
-         # Restore into an EMPTY database only:\n\
-         docker compose stop frag-server\n\
-         {restore_cmd}\n\
-         docker compose start frag-server\n\
+         {database}./deploy/backup.sh /path/to/frag-$(date -u +%Y%m%d).dump\n\
+         ./deploy/restore.sh /path/to/frag-20261222.dump frag_recovered\n\
          ```\n\n\
+         Restore creates the named database and stops if that name already exists. The existing database stays\n\
+         available. Keep clients off the restored one until you verify it, and use a fresh name on retry.\n\
+         After verification, {switch}, then run `docker compose up -d`.\n\n\
          **Update:** back up first, bump the `frag-server` image tag in `docker-compose.yml` (or pull),\n\
          then restart (migrations run on start):\n\n\
          ```sh\n\
@@ -3515,17 +3520,24 @@ pub fn server_init(dir: &Path, external_pg: bool) -> Result<ServerInitReport> {
         } else {
             ""
         },
-        backup_cmd = if external_pg {
-            "pg_dump --format=custom --no-owner --no-privileges \"$FRAG_DATABASE_URL\" > frag-$(date -u +%Y%m%d).dump"
+        database = if external_pg {
+            "# A role that may create databases and the extensions of the backup:\n\
+             export FRAG_DATABASE_URL=\"$(sed -n 's/^FRAG_DATABASE_URL=//p' .env)\"\n"
         } else {
-            "docker compose exec -T postgres pg_dump --format=custom --no-owner --no-privileges -U frag frag > frag-$(date -u +%Y%m%d).dump"
+            ""
         },
-        restore_cmd = if external_pg {
-            "pg_restore --no-owner --no-privileges --dbname=\"$FRAG_DATABASE_URL\" frag-YYYYMMDD.dump"
+        switch = if external_pg {
+            "set the database name in `FRAG_DATABASE_URL` in `.env` to `frag_recovered`"
         } else {
-            "docker compose exec -T postgres pg_restore --no-owner --no-privileges -U frag -d frag < frag-YYYYMMDD.dump"
+            "set `FRAG_PG_DB=frag_recovered` in `.env`"
         },
     );
+
+    fs::create_dir_all(&deploy).with_context(|| format!("creating {}", deploy.display()))?;
+    for (path, text) in &scripts {
+        fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).with_context(|| format!("making {} executable", path.display()))?;
+    }
 
     fs::write(&compose_file, compose)
         .with_context(|| format!("writing {}", compose_file.display()))?;
@@ -3820,6 +3832,40 @@ mod tests {
         assert!(ext_env.contains("FRAG_DATABASE_URL=postgres://"));
         assert!(ext_env.contains("FRAG_TRUST_PROXY=true"));
         assert!(!ext_env.contains("FRAG_PG_PASSWORD="));
+    }
+
+    #[test]
+    fn server_init_installs_backup_and_restore_workflow() {
+        let dir = tempfile::tempdir().unwrap();
+        for external_pg in [false, true] {
+            let stack = dir.path().join(if external_pg { "external" } else { "bundled" });
+            let report = server_init(&stack, external_pg).unwrap();
+            let readme = fs::read_to_string(report.readme_file).unwrap();
+            assert!(readme.contains("./deploy/backup.sh /path/to/frag-$(date -u +%Y%m%d).dump"));
+            assert!(readme.contains("./deploy/restore.sh /path/to/frag-20261222.dump frag_recovered"));
+            assert!(readme.contains("After verification"));
+            assert!(readme.contains(if external_pg { "export FRAG_DATABASE_URL" } else { "FRAG_PG_DB=frag_recovered" }));
+            for (name, source) in [
+                ("backup.sh", include_str!("../crates/frag-server/deploy/backup.sh")),
+                ("restore.sh", include_str!("../crates/frag-server/deploy/restore.sh")),
+            ] {
+                let path = stack.join("deploy").join(name);
+                assert_eq!(fs::read_to_string(&path).unwrap(), source);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o755);
+                }
+            }
+        }
+
+        let existing = dir.path().join("existing");
+        fs::create_dir_all(existing.join("deploy")).unwrap();
+        let backup = existing.join("deploy/backup.sh");
+        fs::write(&backup, "existing script").unwrap();
+        assert!(server_init(&existing, false).is_err());
+        assert_eq!(fs::read_to_string(backup).unwrap(), "existing script");
+        assert!(!existing.join("docker-compose.yml").exists());
     }
 
     use crate::model::AgentKind;

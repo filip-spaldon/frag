@@ -195,6 +195,18 @@ fn joined(parts: &Parts) -> String {
     parts.words.iter().map(|(_, word)| *word).collect::<Vec<_>>().join(" ")
 }
 
+/// The name of the program a command line starts, without its path. A line that does more, or whose first word is
+/// no plain name, has none that tells something.
+fn program(line: &str) -> String {
+    let words = program_words(line).unwrap_or_else(|| match line.contains([';', '|', '&', '\n', '`', '$', '(']) {
+        true => Vec::new(),
+        false => line.split_whitespace().take(1).map(str::to_owned).collect(),
+    });
+    let name = words.iter().find(|word| !word.contains('=')).and_then(|word| word.rsplit('/').next()).unwrap_or_default();
+    let plain = (1..=40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b));
+    if plain { name.to_owned() } else { "a command".into() }
+}
+
 impl Facts {
     /// Notes the end of a command: a failure stays until the same line succeeds in the same folder. A
     /// later success of the same command without its last words, there too, marks it as passed later,
@@ -255,17 +267,21 @@ impl JobResult {
         self.report.status == Outcome::Done && self.open_items().is_empty()
     }
 
+    /// What a team reads of it: which programs failed with which exit code, and how many other points are open. No
+    /// word of a role: it can quote anything. `clean` gets each whole command line before its program is taken.
+    pub(crate) fn open_facts(&self, clean: &mut dyn FnMut(&str) -> String) -> Vec<String> {
+        let failed: Vec<&FailedCommand> = self.facts.failed.iter().filter(|command| command.passed_later.is_none()).collect();
+        let mut open: Vec<String> = failed.iter().take(LIST)
+            .map(|command| format!("{} failed with exit {}", program(&clean(&command.line)), command.exit)).collect();
+        if failed.len() > LIST { open.push(format!("and {} more failed commands", failed.len() - LIST)); }
+        let refused = self.facts.refused.iter().filter(|refusal| !refusal.solved && refusal.by != RefusedBy::Access).count();
+        let points = self.report.not_done.len() + refused + self.facts.no_tests.len() + self.report.waits_for.len();
+        if points > 0 { open.push(format!("{points} open point{}", if points == 1 { "" } else { "s" })); }
+        open
+    }
+
     /// What is left open, one line each. It goes to the Coordinator and stands under its answer.
     pub fn open_items(&self) -> Vec<String> {
-        self.open_items_inner(true)
-    }
-
-    /// Open items without command output (`tail`), for team snapshots.
-    pub(crate) fn open_items_without_output(&self) -> Vec<String> {
-        self.open_items_inner(false)
-    }
-
-    fn open_items_inner(&self, with_output: bool) -> Vec<String> {
         let role = line(&self.role);
         let mut open = Vec::new();
         let report = &self.report;
@@ -284,12 +300,8 @@ impl JobResult {
         let failed: Vec<&FailedCommand> = self.facts.failed.iter().filter(|command| command.passed_later.is_none()).collect();
         add("failed commands", failed.len(), &mut failed.iter().map(|command| {
             // A progress bar writes over its line with `\r`.
-            let said = if with_output {
-                command.tail.rsplit(['\n', '\r']).map(|l| line(&uncolored(l))).find(|l| !l.is_empty())
-                    .map_or_else(String::new, |said| format!(" ({said})"))
-            } else {
-                String::new()
-            };
+            let said = command.tail.rsplit(['\n', '\r']).map(|l| line(&uncolored(l))).find(|l| !l.is_empty())
+                .map_or_else(String::new, |said| format!(" ({said})"));
             format!("failed with exit {}: {}{said}", command.exit, line(&command.line))
         }));
         let refused: Vec<String> = self.facts.refused.iter().filter(|refusal| !refusal.solved).filter_map(|refusal| {
@@ -430,6 +442,21 @@ mod tests {
     use super::*;
     use crate::crew::record::Undo;
     use std::path::Path;
+
+    #[test]
+    fn a_team_reads_programs_and_counts_only() {
+        for (line, name) in [("cargo test --lib", "cargo"), ("TOKEN=abc /usr/bin/curl -H 'x y'", "curl"), ("curl [REDACTED:key]", "curl"),
+            ("cd x && make", "a command"), ("A='one two' b --help", "a command"), ("$(cat secret)", "a command"), ("", "a command")] {
+            assert_eq!(program(line), name, "{line}");
+        }
+        let mut result = job(Outcome::Blocked);
+        result.report = Report { not_done: vec!["OUTPUT".into()], why: "OUTPUT".into(), waits_for: vec!["OUTPUT".into()], ..result.report };
+        result.facts.refused.push(Refusal { what: "OUTPUT".into(), by: RefusedBy::User("OUTPUT".into()), solved: false });
+        result.facts.failed.push(FailedCommand { line: "make OUTPUT".into(), exit: 2, tail: "OUTPUT".into(), cwd: "/p".into(), refused: false, passed_later: None });
+        let mut whole = Vec::new();
+        assert_eq!(result.open_facts(&mut |line| { whole.push(line.to_owned()); line.to_owned() }), ["make failed with exit 2", "3 open points"]);
+        assert_eq!(whole, ["make OUTPUT"]);
+    }
 
     fn report(status: Outcome) -> Report {
         Report { status, did: "Installed it.".into(), not_done: Vec::new(), why: String::new(), checks: Vec::new(), waits_for: Vec::new() }

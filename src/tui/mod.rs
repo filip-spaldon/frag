@@ -6,6 +6,7 @@ mod crew_card;
 mod crew_changes;
 mod crew_detail;
 mod crew_input;
+mod crew_post;
 mod crew_talk;
 mod crew_window;
 mod input;

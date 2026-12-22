@@ -153,11 +153,26 @@ pub fn share(store: &Store, key: &str, ws: &str) -> Result<()> {
 /// in its workspace.
 pub fn make_private(store: &Store, key: &str) -> Result<()> {
     let tx = store.immediate_tx()?;
-    withdraw(store, key)?;
-    store.set_session_private(key)?;
-    store.set_session_sync_status(key, "")?;
+    keep_private(store, key)?;
     tx.commit()?;
     Ok(())
+}
+
+/// The same inside the caller's transaction.
+pub(crate) fn keep_private(store: &Store, key: &str) -> Result<()> {
+    withdraw(store, key)?;
+    store.set_session_private(key)?;
+    store.set_session_sync_status(key, "")
+}
+
+/// The team that is to have a session.
+pub(crate) fn shared_with(store: &Store, key: &str) -> Result<Option<String>> {
+    Ok(store.conn.query_row(
+        "SELECT o.workspace FROM outbox o JOIN sessions s ON s.id=o.key
+         WHERE o.kind='session' AND o.key=?1 AND o.want='shared' AND s.share_mode!='private'",
+        [key],
+        |r| r.get(0),
+    ).optional()?)
 }
 
 /// Queues the removal of a session from every workspace it was queued for.
@@ -355,11 +370,24 @@ pub fn flush_now(store: &Store, paths: &Paths, cfg: &Config, ws: &str) -> Result
 }
 
 /// Persistent lock file shared by sends, joins and leave. Leaving never removes it.
-pub(crate) fn workspace_lock(paths: &Paths, ws: &str) -> Result<fs::File> {
+pub(crate) fn workspace_lock(paths: &Paths, ws: &str) -> Result<WorkspaceLock> {
     let name = workspace::validate_path_segment("workspace", ws)?;
     let dir = paths.data_dir.join("sync-locks");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(name))?)
+    Ok(WorkspaceLock(fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(name))?))
+}
+
+/// Unlocks when it goes, on every way out: a child another thread is just starting may still hold the descriptor,
+/// and closing alone would leave the lock with it.
+pub(crate) struct WorkspaceLock(fs::File);
+
+impl std::ops::Deref for WorkspaceLock {
+    type Target = fs::File;
+    fn deref(&self) -> &fs::File { &self.0 }
+}
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) { let _ = self.0.unlock(); }
 }
 
 fn flush_at(store: &Store, paths: &Paths, _cfg: &Config, ws: &str, now: i64, force: bool) -> Result<Flushed> {
@@ -392,8 +420,6 @@ fn flush_at(store: &Store, paths: &Paths, _cfg: &Config, ws: &str, now: i64, for
             Err(e) => { queue.failed(&key, rev, &format!("{e:#}"), &mut out)?; }
         }
     }
-    // Explicitly: a child another thread is just starting may still hold the descriptor.
-    lock.unlock()?;
     Ok(out)
 }
 
@@ -767,7 +793,8 @@ impl Queue<'_> {
     fn print(&self, session: &SessionRow, redact: bool, may_have_copy: bool) -> Result<Option<(String, Option<i64>)>> {
         if self.store.is_crew_session(&session.id)? {
             let built = crate::crew::snapshot::build(self.store, &session.id, &self.paths.home)?;
-            if built.turns.is_empty() && !may_have_copy {
+            // Nothing is finished yet: what the server may have stays.
+            if built.turns.is_empty() {
                 return Ok(None);
             }
             let state = serde_json::to_vec(&(
@@ -2514,6 +2541,108 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_ends_although_a_child_still_has_its_descriptor() {
+        let t = team();
+        let mut state = workspace::load_workspace_state(&t.paths, "eng");
+        state.auth_error = Some("no".into());
+        workspace::save_workspace_state(&t.paths, "eng", state).unwrap();
+        let lock = workspace_lock(&t.paths, "eng").unwrap();
+        lock.try_lock().unwrap();
+        let _child = lock.try_clone().unwrap();
+        drop(lock);
+        assert!(!t.flush().busy);
+    }
+
+    /// One turn of a crew's Coordinator, done.
+    fn crew_turn(conn: &rusqlite::Connection, sid: &str, asked: &str, answer: &str) {
+        use crate::crew::db::{self, Entry, Kind};
+        let takes = db::event(conn, sid, Entry::new(Kind::User, asked)).unwrap();
+        let start = db::event(conn, sid, Entry::new(Kind::Turn, "PROMPT").role("coordinator").with(json!({"takes": takes}))).unwrap();
+        db::event(conn, sid, Entry::new(Kind::TurnEnd, "").role("coordinator").parent(start)).unwrap();
+        db::event(conn, sid, Entry::new(Kind::Answer, answer).role("coordinator").parent(start)).unwrap();
+    }
+
+    #[test]
+    fn review_w_unfinished_crew_turn_never_uploads() {
+        use crate::crew::db::{self, Entry, Kind};
+        use crate::crew::def::{COORDINATOR, CrewDef};
+        use crate::crew::runner::Runner;
+
+        let t = bound();
+        fs::create_dir_all(t.folder("app")).unwrap();
+        let runner = Runner::create(Store::open(&t.paths.db).unwrap(), &t.paths, CrewDef::built_in(), "default", None, &t.folder("app")).unwrap();
+        let sid = runner.session().to_owned();
+        drop(runner);
+        let conn = &t.store.conn;
+        let msg = db::event(conn, &sid, Entry::new(Kind::User, "unfinished")).unwrap();
+        let start = db::event(conn, &sid, Entry::new(Kind::Turn, "t").role(COORDINATOR).with(json!({"takes": msg}))).unwrap();
+        assert_eq!(t.flush_now_at(now_ms() + 60_000).sent, 0);
+        assert!(t.requests().is_empty());
+        db::event(conn, &sid, Entry::new(Kind::TurnEnd, "").role(COORDINATOR).parent(start)).unwrap();
+        db::event(conn, &sid, Entry::new(Kind::Answer, "finished").role(COORDINATOR).parent(start)).unwrap();
+        assert_eq!(t.flush_at(now_ms()).sent, 0);
+        assert_eq!(t.flush_at(now_ms() + 60_000).sent, 1);
+        assert_eq!(t.server_texts_of(&sid).unwrap(), ["unfinished", "finished"]);
+        // The next turn changes nothing on the server while a job of it runs, however long nothing happens.
+        t.requests();
+        let msg = db::event(conn, &sid, Entry::new(Kind::User, "SECOND")).unwrap();
+        assert_eq!(t.flush_at(now_ms() + 60_000).sent, 0);
+        let start = db::event(conn, &sid, Entry::new(Kind::Turn, "t").role(COORDINATOR).with(json!({"takes": msg}))).unwrap();
+        db::event(conn, &sid, Entry::new(Kind::Job, "j").role("executor").job(Some(1))).unwrap();
+        db::add_job(conn, &sid, 1, &crate::crew::flow::NewJob { role: "executor".into(), instruction: "j".into(), files: vec![] }).unwrap();
+        db::set_job(conn, &sid, 1, db::JobState::Runs).unwrap();
+        db::event(conn, &sid, Entry::new(Kind::TurnEnd, "").role(COORDINATOR).parent(start)).unwrap();
+        conn.execute("UPDATE crews SET status='works' WHERE session_id=?1", [&sid]).unwrap();
+        assert_eq!(t.flush_now_at(now_ms() + 60_000).sent, 0);
+        // The job is done, but the Coordinator has not answered.
+        db::set_job(conn, &sid, 1, db::JobState::Done).unwrap();
+        assert_eq!(t.flush_now_at(now_ms() + 60_000).sent, 0);
+        assert!(t.requests().is_empty());
+        db::event(conn, &sid, Entry::new(Kind::Answer, "both").role(COORDINATOR)).unwrap();
+        conn.execute("UPDATE crews SET status='idle' WHERE session_id=?1", [&sid]).unwrap();
+        assert_eq!(t.flush_at(now_ms() + 60_000).sent, 1);
+        assert!(t.server_texts_of(&sid).unwrap()[3].contains("both"));
+    }
+
+    #[test]
+    fn review_w_crew_conversion_preserves_native_prefix() {
+        use crate::crew::def::CrewDef;
+        use crate::crew::runner::Runner;
+
+        let mut t = team();
+        t.store.conn.execute("UPDATE sessions SET cwd=?2 WHERE id=?1", params![t.sid, t.dir.path().to_str().unwrap()]).unwrap();
+        assert_eq!(t.flush().sent, 1);
+        let prefix = t.server_texts().unwrap();
+        let runner = Runner::create(Store::open(&t.paths.db).unwrap(), &t.paths, CrewDef::built_in(),
+            "default", Some(&t.sid), t.dir.path()).unwrap();
+        drop(runner);
+        t.flush_now_at(now_ms());
+        assert_eq!(t.server_texts().unwrap(), prefix);
+        // The Coordinator goes on in the same transcript: its prompts are not the user's dialog.
+        t.add(ItemKind::User, "PROMPT", now_ms() + 1_000);
+        t.add(ItemKind::Assistant, "SAID", now_ms() + 2_000);
+        crew_turn(&t.store.conn, &t.sid, "continue it", "continued");
+        assert_eq!(t.flush_now_at(now_ms()).sent, 1);
+        assert_eq!(t.server_texts().unwrap(), [prefix[0].as_str(), "continue it", "continued"]);
+        assert_eq!(t.requests().last().unwrap().2["from_turn"], 1);
+    }
+
+    #[test]
+    fn a_crew_with_nothing_finished_leaves_the_server_copy() {
+        use crate::crew::def::CrewDef;
+        use crate::crew::runner::Runner;
+
+        let t = team();
+        t.store.conn.execute("UPDATE sessions SET cwd=?2 WHERE id=?1", params![t.sid, t.dir.path().to_str().unwrap()]).unwrap();
+        assert_eq!(t.flush().sent, 1);
+        drop(Runner::create(Store::open(&t.paths.db).unwrap(), &t.paths, CrewDef::built_in(), "default", Some(&t.sid), t.dir.path()).unwrap());
+        // The index lost the dialog, such as in a run that reads the transcript anew.
+        t.store.conn.execute("DELETE FROM items", []).unwrap();
+        assert_eq!(t.flush_now_at(now_ms()).sent, 0);
+        assert_eq!(t.server_texts().unwrap(), ["find the pelican bug"]);
+    }
+
+    #[test]
     fn crew_in_a_team_folder_is_shared_read_only() {
         use crate::crew::db::{self, Entry, JobState, Kind as CrewKind, Seen};
         use crate::crew::def::{COORDINATOR, CrewDef};
@@ -2533,7 +2662,7 @@ mod tests {
         let conn = &t.store.conn;
         t.store.sync_title(&sid, "Add dark mode").unwrap();
         let u1 = db::event(conn, &sid, Entry::new(CrewKind::User, "Add dark mode to the UI")).unwrap();
-        db::event(conn, &sid, Entry::new(CrewKind::Turn, "Add dark mode").role(COORDINATOR).with(json!({"takes": u1}))).unwrap();
+        let turn = db::event(conn, &sid, Entry::new(CrewKind::Turn, "Add dark mode").role(COORDINATOR).with(json!({"takes": u1}))).unwrap();
         db::event(conn, &sid, Entry::new(CrewKind::Said, "ROLE_SECRET_PROGRESS_TEXT").role("executor")).unwrap();
         db::event(conn, &sid, Entry::new(CrewKind::Job, "implement dark mode").role("executor").job(Some(1))).unwrap();
         db::add_job(conn, &sid, 1, &NewJob { role: "executor".into(), instruction: "implement dark mode".into(), files: vec![] }).unwrap();
@@ -2556,6 +2685,7 @@ mod tests {
         }).unwrap();
         db::event(conn, &sid, Entry::new(CrewKind::Changes, "+diff --git a/src/theme.rs\n+DIFF_BODY_MUST_NOT_LEAK").role("executor").job(Some(1))).unwrap();
         db::event(conn, &sid, Entry::new(CrewKind::Answer, "Dark mode is wired up; clippy still fails.").role(COORDINATOR)).unwrap();
+        db::event(conn, &sid, Entry::new(CrewKind::TurnEnd, "").role(COORDINATOR).parent(turn)).unwrap();
 
         // Queued by Runner::create in the bound folder; flushing shares it through the same outbox.
         assert_eq!(t.queued(), [(sid.clone(), "shared".to_string())]);
@@ -2567,18 +2697,18 @@ mod tests {
         assert_eq!(sent[0].0, "PUT");
         assert!(sent[0].2["crew"].is_object(), "PUT body must include crew object: {}", sent[0].2);
         let wire = sent[0].2.to_string();
-        for must in ["Add dark mode to the UI", "Dark mode is wired up", "Executor", "Codex", "partial", "src/theme.rs", "update docs", "cargo clippy"] {
+        for must in ["Add dark mode to the UI", "Dark mode is wired up", "Executor", "Codex", "partial", "src/theme.rs", "cargo failed with exit 1", "1 open point"] {
             assert!(wire.contains(must), "missing {must} in {wire}");
         }
         for forbidden in ["ROLE_SECRET_PROGRESS_TEXT", "FULL_ROLE_REPORT_TEXT_MUST_NOT_LEAK", "COMMAND_OUTPUT_MUST_NOT_LEAK",
-            "DIFF_BODY_MUST_NOT_LEAK", "CHECK_DETAIL_MUST_NOT_LEAK", "unrelated.toml"] {
+            "DIFF_BODY_MUST_NOT_LEAK", "CHECK_DETAIL_MUST_NOT_LEAK", "unrelated.toml",
+            "update docs", "clippy failed", "cargo clippy"] {
             assert!(!wire.contains(forbidden), "leaked {forbidden} in {wire}");
         }
 
         // A secret in the crew's conversation blocks upload under strict policy.
         let secret = format!("{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
-        let u2 = db::event(conn, &sid, Entry::new(CrewKind::User, &format!("use {secret}"))).unwrap();
-        db::event(conn, &sid, Entry::new(CrewKind::Turn, "secret").role(COORDINATOR).with(json!({"takes": u2}))).unwrap();
+        crew_turn(conn, &sid, &format!("use {secret}"), "no");
         let blocked = t.flush_at(now + 120_000);
         assert_eq!(blocked.sent, 0);
         assert_eq!(t.store.session(&sid).unwrap().sync_status, "secret_blocked");

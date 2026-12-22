@@ -4442,6 +4442,49 @@ fn the_open_dialog_starts_a_crew() {
 }
 
 #[test]
+fn open_shared_session_offers_private_crew_continuation() {
+    let (mut f, sid, _) = login_flow();
+    crate::sync::share(&f.app.ctx.store, &sid, "team").unwrap();
+    f.app.open_dialog(Some(&sid));
+    assert!(!render(&mut f.app, 120, 30).contains("p private"));
+    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("p private"), "{out}");
+    f.app.on_key(ch('p'));
+    assert!(render(&mut f.app, 120, 30).contains("withdraw"));
+    // Only a crew: an agent goes on with the session as it is.
+    f.app.on_key(code(KeyCode::Up));
+    let out = render(&mut f.app, 120, 30);
+    assert!(!out.contains("withdraw") && !out.contains("p share"), "{out}");
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Down));
+    type_str(&mut f.app, "go");
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Pending::NewCrew(new)) = &f.app.pending else { panic!("no crew") };
+    assert_eq!((new.session.as_deref(), new.private), (Some(sid.as_str()), true));
+}
+
+#[test]
+fn creating_private_crew_withdraws_own_shared_session() {
+    let (f, sid, folder) = login_flow();
+    // The window's store of this test is in memory; the crew needs the session on the disk.
+    f.app.ctx.store.conn.execute("VACUUM INTO ?1", [f.app.ctx.paths.db.to_str().unwrap()]).unwrap();
+    let store = &Store::open(&f.app.ctx.paths.db).unwrap();
+    crate::sync::share(store, &sid, "team").unwrap();
+    crate::crew::runner::Runner::create_with_privacy(
+        Store::open(&f.app.ctx.paths.db).unwrap(), &f.app.ctx.paths, crate::crew::def::CrewDef::built_in(),
+        "default", Some(&sid), &folder, true,
+    ).unwrap();
+    let row = store.session(&sid).unwrap();
+    assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team", "private"));
+    let want: String = store.conn.query_row(
+        "SELECT want FROM outbox WHERE workspace='team' AND key=?1", [&sid], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(want, "removed");
+    assert!(store.is_crew_session(&sid).unwrap());
+}
+
+#[test]
 fn a_started_crew_is_in_the_list_and_keeps_its_message_when_no_process_starts() {
     let (mut f, _, folder) = login_flow();
     f.app.ctx.store = Store::open(&f.app.ctx.paths.db).unwrap();

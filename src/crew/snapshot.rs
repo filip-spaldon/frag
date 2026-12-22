@@ -1,12 +1,12 @@
-//! Read-only team snapshots of a crew (design §8): the conversation as the window shows it,
-//! one line per job with role, agent, result, changed files' names and open items, never the
-//! roles' full texts, commands' output or diffs.
+//! Read-only team snapshots of a crew (design §8): the dialog the session had before it became a crew, then the
+//! finished turns as the window shows them, with one line per job: role, agent, result, changed files' names and
+//! what frag saw open. Never a role's own words, a command's arguments or output, or a diff.
 
 use super::JobId;
 use super::db::{self, JobState, Kind, State};
 use super::def::COORDINATOR;
 use super::report::flat;
-use super::view::{Job, View};
+use super::view::{Job, Turn, View};
 use crate::model::AgentKind;
 use crate::store::Store;
 use crate::sync::shorten_home;
@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Gets a whole field with its name before anything is cut from it, and gives back what may be used.
+type Clean<'a> = &'a mut dyn FnMut(&str, &str) -> String;
 
 /// Snapshot format written by the rebuilt crew (format 1 was the pre-rework format with diffs).
 pub const FORMAT: u32 = 2;
@@ -104,13 +107,13 @@ fn state_word(state: JobState) -> &'static str {
     }
 }
 
-fn display_path(path: &Path, cwd: &Path, home: &str) -> String {
-    let shown = path
+fn display_path(path: &str, cwd: &Path, home: &str) -> String {
+    let shown = Path::new(path)
         .strip_prefix(cwd)
         .ok()
         .map(|rel| rel.to_string_lossy().into_owned())
         .filter(|rel| !rel.is_empty())
-        .unwrap_or_else(|| shorten_home(&path.to_string_lossy(), home));
+        .unwrap_or_else(|| shorten_home(path, home));
     flat(&shown)
 }
 
@@ -131,11 +134,11 @@ fn job_line(job: &SnapshotJob) -> String {
     line
 }
 
-fn build_job(view: &View, job: &Job, cwd: &Path, home: &str) -> SnapshotJob {
+fn build_job(view: &View, job: &Job, cwd: &Path, home: &str, clean: Clean) -> SnapshotJob {
     let agent = view.def.roles.get(&job.job.role).map(|spec| spec.agent);
     let mut files = Vec::new();
     for changed in job.job.seen.facts.changed.iter().filter(|file| file.named) {
-        let name = display_path(&changed.path, cwd, home);
+        let name = display_path(&clean("changed file", &changed.path.to_string_lossy()), cwd, home);
         if !name.is_empty() && !files.contains(&name) {
             files.push(name);
         }
@@ -143,12 +146,7 @@ fn build_job(view: &View, job: &Job, cwd: &Path, home: &str) -> SnapshotJob {
     let open = if job.job.dismissed {
         Vec::new()
     } else {
-        job.job
-            .open_items_without_output()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|item| flat(&shorten_home(&item, home)))
-            .collect()
+        job.job.open_facts(&mut |line| clean("failed command", line)).unwrap_or_default()
     };
     SnapshotJob {
         id: job.job.id,
@@ -160,8 +158,32 @@ fn build_job(view: &View, job: &Job, cwd: &Path, home: &str) -> SnapshotJob {
     }
 }
 
-/// Builds the read-only team snapshot of a crew directly from SQLite.
+/// The dialog of an ordinary session before a crew took it over. What the Coordinator's agent wrote since then is in
+/// the same transcript and stays here, with frag's prompts.
+fn dialog_before(store: &Store, sid: &str, home: &str) -> Result<Vec<RemoteSessionTurn>> {
+    let start: i64 = store.conn.query_row("SELECT created_at FROM crews WHERE session_id=?1", [sid], |row| row.get(0))?;
+    let mut before = false;
+    let mut items = store.own_items(sid, false)?;
+    // One without a time stands with the one before it.
+    items.retain(|item| { before = item.ts.map_or(before, |at| at < start); before });
+    let mut turns = workspace::dialog(items);
+    for turn in &mut turns { turn.text = shorten_home(&turn.text, home); }
+    Ok(turns)
+}
+
+/// When the last thing in these turns happened.
+fn last_activity(view: &View, turns: &[Turn]) -> Option<i64> {
+    let said = turns.iter().flat_map(|turn| turn.messages.iter().map(|message| message.at).chain(turn.events.iter().map(|event| event.at)));
+    let ended = turns.iter().flat_map(|turn| &turn.jobs).filter_map(|job| view.jobs.get(job)?.ended);
+    said.chain(ended).max()
+}
+
+/// Builds the read-only team snapshot of a crew directly from SQLite, before the secret filter.
 pub fn build(store: &Store, sid: &str, home: &Path) -> Result<Built> {
+    build_with(store, sid, home, &mut |_, text| text.to_owned())
+}
+
+fn build_with(store: &Store, sid: &str, home: &Path, clean: Clean) -> Result<Built> {
     let sess = store.session(sid)?;
     if sess.status == "trashed" {
         bail!("session '{}' is in the trash", &sid[..8.min(sid.len())]);
@@ -185,21 +207,20 @@ pub fn build(store: &Store, sid: &str, home: &Path) -> Result<Built> {
         roles.push(role_entry(name, spec));
     }
 
-    let snap_jobs: BTreeMap<JobId, SnapshotJob> = view
-        .jobs
-        .iter()
-        .map(|(&id, job)| (id, build_job(&view, job, cwd, &home_str)))
-        .collect();
+    let finished = view.finished();
+    let rests = finished.len() == view.turns.len();
+    let mut snap_jobs: BTreeMap<JobId, SnapshotJob> = BTreeMap::new();
+    for id in finished.iter().flat_map(|turn| &turn.jobs) {
+        if let Some(job) = view.jobs.get(id) { snap_jobs.insert(*id, build_job(&view, job, cwd, &home_str, clean)); }
+    }
 
-    let coordinator_open: Vec<String> = db::coordinator_seen(&store.conn, sid)?
-        .map(|seen| seen.coordinator_items_without_output())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|item| flat(&shorten_home(&item, &home_str)))
-        .collect();
+    // They come from all turns, also from one that is not over.
+    let coordinator_open: Vec<String> = db::coordinator_seen(&store.conn, sid)?.filter(|_| rests)
+        .map(|seen| seen.coordinator_facts(&mut |line| clean("failed command", line)))
+        .unwrap_or_default();
 
-    let mut turns: Vec<RemoteSessionTurn> = Vec::new();
-    for turn in &view.turns {
+    let mut turns = dialog_before(store, sid, &home_str)?;
+    for turn in finished {
         let user_msgs: Vec<_> = turn
             .messages
             .iter()
@@ -280,16 +301,12 @@ pub fn build(store: &Store, sid: &str, home: &Path) -> Result<Built> {
         None => shorten_home(&format!("crew {}: {} ({user_turns} turns)", view.name, view.title), &home_str),
     };
     let agent = view.def.roles.get(COORDINATOR).map_or("", |spec| spec.agent.as_str());
-    let last_activity: Option<i64> = store.conn.query_row(
-        "SELECT COALESCE(MAX(e.ts), (SELECT updated_at FROM crews WHERE session_id=?1))
-         FROM crew_events e WHERE e.session_id=?1",
-        [sid],
-        |r| r.get(0),
-    )?;
+    let last_activity = last_activity(&view, finished);
     let snapshot = Snapshot {
         format: FORMAT,
         name: shorten_home(&view.name, &home_str),
-        state: view.state,
+        // Of what is shared: a turn that runs is not.
+        state: if rests { view.state } else { State::Idle },
         roles,
         jobs: snap_jobs.into_values().collect(),
         open: coordinator_open,
@@ -305,7 +322,8 @@ pub fn build(store: &Store, sid: &str, home: &Path) -> Result<Built> {
     })
 }
 
-/// Builds and runs Gate 1 (`Firewall`) across title, summary, turns and the `crew` JSON object.
+/// Builds and runs Gate 1 (`Firewall`): first on the whole fields of which only a part is shared, so that a cut cannot
+/// hide a secret from it, then across title, summary, turns and the `crew` JSON object as they go out.
 pub fn scan(
     store: &Store,
     fw: &Firewall,
@@ -313,9 +331,14 @@ pub fn scan(
     home: &Path,
     redact: bool,
 ) -> Result<std::result::Result<Scanned, Vec<String>>> {
-    let built = build(store, sid, home)?;
     let policy = if redact { ScanPolicy::Redact } else { ScanPolicy::Strict };
     let mut blocked = Vec::new();
+    let built = build_with(store, sid, home, &mut |field, text| {
+        let report = fw.scan(text, policy);
+        if report.findings.is_empty() { return text.to_owned(); }
+        if !report.allowed { blocked.extend(report.findings.iter().map(|found| format!("{field}: {}", found.rule))); }
+        report.sanitized
+    })?;
     let mut redacted_count = 0usize;
     let mut stripped_count = 0usize;
 
@@ -389,30 +412,32 @@ mod tests {
 
         let dropped = db::event(&store.conn, &sid, Entry::new(Kind::User, "DROPPED_DRAFT")).unwrap();
         db::event(&store.conn, &sid, Entry::new(Kind::NotSent, "DROPPED_DRAFT").parent(dropped)).unwrap();
-        let secret = format!("{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let secret = "PRIVATEVALUEabcdefghijklmnopqrst";
         let u = db::event(&store.conn, &sid, Entry::new(Kind::User, &format!("check {}/a.rs", proj.display()))).unwrap();
-        db::event(&store.conn, &sid, Entry::new(Kind::Turn, "t").role(COORDINATOR).with(json!({"takes": u}))).unwrap();
+        let start = db::event(&store.conn, &sid, Entry::new(Kind::Turn, "t").role(COORDINATOR).with(json!({"takes": u}))).unwrap();
         db::event(&store.conn, &sid, Entry::new(Kind::Job, "j").role("executor").job(Some(1))).unwrap();
         db::add_job(&store.conn, &sid, 1, &NewJob { role: "executor".into(), instruction: "j".into(), files: vec![] }).unwrap();
         db::set_job(&store.conn, &sid, 1, JobState::Partial).unwrap();
         let mut seen = Seen::default();
         seen.facts.failed.push(FailedCommand {
-            line: format!("curl -H 'Authorization: Bearer {secret}'"), exit: 22, tail: "TAIL_NEVER_SENT".into(),
+            line: format!("curl {}{secret}", "a".repeat(280)), exit: 22, tail: "TAIL_NEVER_SENT".into(),
             cwd: proj.clone(), refused: false, passed_later: None,
         });
         db::set_seen(&store.conn, &sid, 1, &seen).unwrap();
         db::set_report(&store.conn, &sid, 1, &Report {
-            status: Outcome::Partial, did: "DID_NEVER_SENT".into(), not_done: vec![], why: "auth".into(), checks: vec![], waits_for: vec![],
+            status: Outcome::Partial, did: "DID_NEVER_SENT".into(), not_done: vec!["COPIED_OUTPUT_NOT_DONE".into()], why: "COPIED_OUTPUT_WHY".into(), checks: vec![], waits_for: vec![],
         }).unwrap();
+        db::event(&store.conn, &sid, Entry::new(Kind::TurnEnd, "").role(COORDINATOR).parent(start)).unwrap();
         db::event(&store.conn, &sid, Entry::new(Kind::Question, "Retry?").role(COORDINATOR).with(json!({"options": ["yes", "no"]}))).unwrap();
 
-        let fw = workspace::build_firewall(&[], &[]);
+        let fw = Firewall::new(frag_privacy::ScanOptions { extra_patterns: vec![frag_privacy::CustomRule { name: "test_value".into(), pattern: secret.into() }], ..Default::default() });
         // Strict mode blocks because the failed command line contains a token.
         assert!(scan(&store, &fw, &sid, dir.path(), false).unwrap().is_err());
         // Redact mode cleans both turns and crew JSON, shortens home, keeps Question options, omits dropped/did/tail.
         let clean = scan(&store, &fw, &sid, dir.path(), true).unwrap().unwrap();
         let all = format!("{:?} {}", clean.turns, clean.crew);
-        assert!(!all.contains(&secret), "secret leaked: {all}");
+        assert!(!all.contains("PRIVATEVALUE"), "secret leaked: {all}");
+        assert!(!all.contains("COPIED_OUTPUT") && all.contains("1 open point") && all.contains("curl"));
         assert!(!all.contains("DROPPED_DRAFT") && !all.contains("TAIL_NEVER_SENT") && !all.contains("DID_NEVER_SENT"));
         assert!(clean.turns[0].text.contains("~/proj/a.rs"));
         assert!(clean.turns[1].text.contains("Retry?") && clean.turns[1].text.contains("· yes"));

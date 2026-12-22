@@ -1,7 +1,7 @@
 //! What a window shows of a crew: its conversation as turns, the jobs with their times, what asks and what is open.
 
 use super::JobId;
-use super::db::{self, Card, Event, Kind, State};
+use super::db::{self, Card, Event, JobState, Kind, State};
 use super::def::{COORDINATOR, CrewDef};
 use crate::store::Store;
 use anyhow::Result;
@@ -91,6 +91,28 @@ impl View {
         self.cards = db::cards(conn, session)?;
         self.open = db::open_items(conn, session)?;
         Ok(())
+    }
+
+    /// The turns that are over, up to the first that is not. The crew does not go on with them.
+    pub fn finished(&self) -> &[Turn] {
+        let count = self.turns.iter().enumerate().take_while(|(at, turn)| self.is_over(*at, turn)).count();
+        &self.turns[..count]
+    }
+
+    fn is_over(&self, at: usize, turn: &Turn) -> bool {
+        let ended = |start: &Event| turn.events.iter().any(|event| event.kind == Kind::TurnEnd && event.parent == Some(start.id));
+        let runs = |job: &JobId| self.jobs.get(job).is_none_or(|job| matches!(job.job.state, JobState::Queued | JobState::Runs | JobState::Waits));
+        if !turn.taken || turn.jobs.iter().any(runs) || turn.events.iter().any(|event| event.kind == Kind::Turn && !ended(event)) { return false; }
+        // The crew has gone on to another one.
+        if at != self.now { return true; }
+        // Between two turns of its agents the crew still works on it, also when it waits for a quota or the user's yes.
+        let last = |kinds: &[Kind]| turn.events.iter().rev().find(|event| kinds.contains(&event.kind)).map(|event| event.id);
+        self.cards.is_empty() && match self.state {
+            State::Idle | State::NeedsYou | State::Done => true,
+            State::Works | State::Waits => false,
+            // Paused after the answer to all results, or in the middle.
+            State::Paused => last(&[Kind::Answer, Kind::Question]).is_some_and(|answer| last(&[Kind::Result]).is_none_or(|result| result < answer)),
+        }
     }
 
     /// Puts an event into the turn it belongs to. The user can write while the crew still works on an earlier message.

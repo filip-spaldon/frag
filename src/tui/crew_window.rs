@@ -5,6 +5,7 @@ use super::app::{App, HerdrNews, Msg, Screen};
 use super::crew_card::{self, Answer};
 use super::crew_changes::Changes;
 use super::crew_input::Wrapped;
+use super::crew_post::{Draft, Outgoing, Post};
 use super::crew_talk::{self, Item};
 use super::input::Input;
 use super::mouse::{self, Target};
@@ -20,7 +21,7 @@ use crate::crew::def::{COORDINATOR, CrewDef, Mode, RunRule};
 use crate::crew::runner::Runner;
 use crate::crew::view::View;
 use crate::git;
-use crate::host::crew::{self as hosts, Crews};
+use crate::host::crew::{self as hosts, Crews, Start};
 use crate::model::now_ms;
 use crate::store::Store;
 use anyhow::{Context, Result};
@@ -29,7 +30,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -53,13 +54,6 @@ pub struct NewCrew {
     pub cwd: PathBuf,
     pub command: Option<Command>,
     pub private: bool,
-}
-
-/// A command for the crew, or none when it only needs its process.
-struct Outgoing {
-    command: Option<Command>,
-    /// The number it had when its process went before it took it.
-    lost: Option<i64>,
 }
 
 enum Page {
@@ -97,6 +91,8 @@ pub struct CrewWindow {
     rows: usize,
     height: usize,
     card: crew_card::Seen,
+    /// The question the line says no to. It can be gone while the user still writes.
+    refusing: Option<i64>,
     mode: Option<(Mode, Instant)>,
     /// Inline mode choice opened by `/mode`.
     mode_picker: Option<usize>,
@@ -105,10 +101,7 @@ pub struct CrewWindow {
     slash_gen: u64,
     #[cfg(test)]
     pub(super) skill_scans: usize,
-    /// Waits for the one before it, is on its way, is in the database but not done.
-    queue: VecDeque<Outgoing>,
-    under_way: Option<Option<Command>>,
-    sent: Vec<(i64, Command)>,
+    post: Post,
     branch: Option<String>,
     branch_asked: Option<Instant>,
     looked: Instant,
@@ -135,22 +128,25 @@ pub(super) struct CrewCalls {
     rx: Receiver<CrewNews>,
     /// Calls whose loss the user would notice: frag does not quit meanwhile.
     pub under_way: usize,
-    /// What was written and not sent when a window was left, by its session.
-    drafts: std::collections::HashMap<String, String>,
+    /// Of the crews without a window here, by their session.
+    posts: HashMap<String, Post>,
+    looked: Instant,
+    /// Starts the host of a crew.
+    pub start: Start,
 }
 
 impl Default for CrewCalls {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { tx, rx, under_way: 0, drafts: Default::default() }
+        Self { tx, rx, under_way: 0, posts: HashMap::new(), looked: Instant::now(), start: hosts::start() }
     }
 }
 
 /// Reaches the crew's process, which is started when there is none.
-fn reach(paths: &Paths, dir: Option<&Path>, session: &str, out: &Outgoing) -> Result<Option<i64>> {
+fn reach(paths: &Paths, dir: Option<&Path>, start: &Start, session: &str, out: &Outgoing) -> Result<Option<i64>> {
     let dir = dir.context("there is no folder for background agents")?;
     let store = Store::open(&paths.db)?;
-    let crews = Crews::new(&store, paths, dir);
+    let crews = Crews::with_spawn(&store, paths, dir, Box::new(|args| start(paths, dir, args)));
     match (&out.command, out.lost) {
         (None, _) => crews.wake(session).map(|()| None),
         (Some(command), Some(id)) => crews.again(session, id, command).map(Some),
@@ -191,14 +187,27 @@ impl CrewWindow {
     /// Whether an empty message lets the crew go on.
     fn rests(&self) -> bool { matches!(self.word(), "paused" | "stopped") }
 
-    /// What was not sent stands in the line again, unless the user writes already.
-    fn give_back(&mut self, command: Option<Command>) {
-        if !self.input.text().is_empty() { return; }
-        match command {
-            Some(Command::Message(text)) => { self.input.paste(&text); }
-            Some(Command::RunCommand { typed: Some(text), .. }) => { self.input.paste(&text); }
-            _ => {}
-        }
+    /// What was not sent stands in the line again once that is empty. Not while a card waits for a digit.
+    fn offer(&mut self) {
+        if !self.input.text().is_empty() || self.refusing.is_some() || self.mode_picker.is_some() { return; }
+        let asks = self.asks().map(|(id, ..)| *id);
+        let Some(draft) = self.post.kept.pop_front_if(|draft| asks.is_none() || draft.refuses == asks) else { return };
+        self.write(draft);
+    }
+
+    fn write(&mut self, draft: Draft) {
+        self.input.paste(&draft.text);
+        self.refusing = draft.refuses;
+    }
+
+    /// The question the line says no to got its answer elsewhere. The text is no message until the user says so.
+    fn refusal_gone(&self) -> bool { self.refusing.is_some_and(|id| !self.view.cards.iter().any(|(card, ..)| *card == id)) }
+
+    /// What a digit says to the card with this number. Only the one the user has seen for a moment gets an answer.
+    fn answer(&self, id: i64, digit: char) -> Option<Answer> {
+        if self.refusing.is_some() || self.mode.is_some() || self.mode_picker.is_some() { return None; }
+        let (_, _, card) = self.asks().filter(|(asks, ..)| *asks == id)?;
+        crew_card::answer(&self.card, id, card, digit)
     }
 
     /// Live protocol skills published by the running Coordinator, if the host runs.
@@ -217,7 +226,7 @@ impl CrewWindow {
 
     fn slash_visible(&self) -> bool {
         matches!(self.page, Page::Talk)
-            && !self.card.refusing
+            && self.refusing.is_none()
             && self.mode.is_none()
             && self.mode_picker.is_none()
             && self.selected.is_none()
@@ -242,21 +251,16 @@ impl CrewWindow {
         menu.entries.into_iter().nth(at)
     }
 
-    /// The commands the crew has not done yet.
-    fn pending(&self) -> impl DoubleEndedIterator<Item = &Command> {
-        self.sent.iter().map(|(_, command)| command).chain(self.under_way.iter().flatten())
-            .chain(self.queue.iter().filter_map(|out| out.command.as_ref()))
-    }
-
-    /// The oldest question without an answer.
+    /// The question the user says no to, else the oldest without an answer.
     fn asks(&self) -> Option<&(i64, String, Card)> {
+        if let Some(card) = self.view.cards.iter().find(|(id, ..)| Some(*id) == self.refusing) { return Some(card); }
         self.view.cards.iter().find(|(id, ..)| {
-            !self.pending().any(|command| matches!(command, Command::Decide { request, .. } if request == id))
+            !self.post.pending().any(|command| matches!(command, Command::Decide { request, .. } if request == id))
         })
     }
 
     fn current_mode(&self) -> Mode {
-        let sent = self.pending().filter_map(|command| if let Command::Mode(mode) = command { Some(*mode) } else { None }).next_back();
+        let sent = self.post.pending().filter_map(|command| if let Command::Mode(mode) = command { Some(*mode) } else { None }).next_back();
         self.mode.map(|(mode, _)| mode).or(sent).unwrap_or(self.view.def.mode)
     }
 
@@ -312,7 +316,8 @@ impl CrewWindow {
                 vec![hint("enter", "Run", 0), hint("tab", "Complete", 0), hint("↑↓", "Select", 1), hint("esc", "Close", 0)],
             Page::Talk if matches!(self.mode, Some((Mode::Bypass, _))) =>
                 vec![hint("enter", "Turn bypass on", 0), hint("shift+tab", "Next mode", 1), hint("esc", "Leave it", 0)],
-            Page::Talk if self.card.refusing => vec![hint("enter", "Refuse", 0), hint("esc", "Back", 0)],
+            Page::Talk if self.refusal_gone() => vec![hint("tab", "Make it a message", 0), hint("esc", "Drop it", 0)],
+            Page::Talk if self.refusing.is_some() => vec![hint("enter", "Refuse", 0), hint("esc", "Back", 0)],
             Page::Talk if self.selected.is_some() => {
                 let mut keys = vec![hint("enter", "Details", 0), hint("c", "Changes", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)];
                 if matches!(self.selected, Some(Item::Open(_))) { keys.insert(0, hint("x", "Dismiss", 0)); }
@@ -366,21 +371,22 @@ impl App {
         let store = &self.ctx.store;
         let opened = View::open(store, session).and_then(|view| {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
-            let mut input = Input::whole();
-            if let Some(draft) = self.crew_calls.drafts.remove(session) { input.paste(&draft); }
             let mut window = CrewWindow {
-                session: session.to_owned(), alone, input, view, project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), mode: None, mode_picker: None, slash: None, slash_gen: 0,
+                session: session.to_owned(), alone, input: Input::whole(), view, project, runs: false, page: Page::Talk, selected: None, top: None,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), refusing: None, mode: None, mode_picker: None, slash: None, slash_gen: 0,
                 #[cfg(test)]
                 skill_scans: 0,
-                queue: VecDeque::new(), under_way: None,
-                sent: Vec::new(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
+                post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
             };
             window.read(store, self.hosts.as_deref())?;
             Ok(window)
         });
         match opened {
-            Ok(window) => {
+            Ok(mut window) => {
+                self.put_away();
+                window.post = self.crew_calls.posts.remove(session).unwrap_or_default();
+                if let Some(draft) = window.post.line.take() { window.write(draft); }
+                window.offer();
                 (self.search, self.search_back) = (None, None);
                 self.screen = Screen::Crew(Box::new(window));
                 self.ask_branch();
@@ -390,18 +396,23 @@ impl App {
         }
     }
 
+    /// Keeps what the window has not sent, and what the crew has not done, for the next window.
+    fn put_away(&mut self) {
+        let Screen::Crew(window) = &mut self.screen else { return };
+        let text = window.input.text();
+        let line = (!text.is_empty()).then(|| Draft { text: text.to_owned(), refuses: window.refusing });
+        let post = Post { line, left: true, ..std::mem::take(&mut window.post) };
+        self.crew_calls.posts.insert(window.session.clone(), post);
+    }
+
     fn leave_crew(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if window.alone {
             if self.crew_calls.under_way == 0 { self.quit = true; } else { self.info(super::app::STILL_REACHING); }
             return;
         }
-        let (session, queue) = (window.session.clone(), std::mem::take(&mut window.queue));
-        if !window.input.text().is_empty() && !window.card.refusing {
-            self.crew_calls.drafts.insert(window.session.clone(), window.input.text().to_owned());
-        }
+        self.put_away();
         self.screen = Screen::List;
-        for out in queue { self.reach_crew(session.clone(), false, out); }
         self.call_herdr(|herdr| {
             let _ = herdr.release_crew(now_ms());
             HerdrNews::Told
@@ -439,26 +450,41 @@ impl App {
 
     fn reach_crew(&mut self, session: String, open: bool, out: Outgoing) {
         self.crew_calls.under_way += 1;
-        let (paths, dir) = (self.ctx.paths.clone(), self.hosts.clone());
+        let (paths, dir, start) = (self.ctx.paths.clone(), self.hosts.clone(), self.crew_calls.start.clone());
         self.crew_thread(move || {
-            let sent = reach(&paths, dir.as_deref(), &session, &out);
+            let sent = reach(&paths, dir.as_deref(), &start, &session, &out);
             CrewNews::Told { session, open, command: out.command, sent }
         });
     }
 
     /// Sends a command from the window, behind those before it. None: only its process is needed.
     fn send_crew(&mut self, command: Option<Command>) {
-        if let Screen::Crew(window) = &mut self.screen { window.queue.push_back(Outgoing { command, lost: None }); }
-        self.pump_crew();
+        let Screen::Crew(window) = &mut self.screen else { return };
+        window.post.queue.push_back(Outgoing { command, lost: None });
+        let session = window.session.clone();
+        self.pump_crew(session);
     }
 
-    fn pump_crew(&mut self) {
-        let Screen::Crew(window) = &mut self.screen else { return };
-        if window.under_way.is_some() { return; }
-        let Some(out) = window.queue.pop_front() else { return };
-        window.under_way = Some(out.command.clone());
-        let session = window.session.clone();
+    fn post(&mut self, session: &str) -> &mut Post {
+        match &mut self.screen {
+            Screen::Crew(window) if window.session == session => &mut window.post,
+            _ => self.crew_calls.posts.entry(session.to_owned()).or_default(),
+        }
+    }
+
+    /// Sends the next command, one after the other, also when the window was left.
+    fn pump_crew(&mut self, session: String) {
+        let post = self.post(&session);
+        if post.under_way.is_some() { return; }
+        let Some(out) = post.queue.pop_front() else { return };
+        post.under_way = Some(out.command.clone());
         self.reach_crew(session, false, out);
+    }
+
+    /// Something for a crew without a window here failed. The text stands in the line of its window.
+    fn crew_failed(&mut self, session: &str, why: String) {
+        if matches!(self.screen, Screen::List) && self.dialog.is_none() && self.search.is_none() { self.show_crew(session, false); }
+        self.error(why);
     }
 
     fn crew_news(&mut self, news: CrewNews) {
@@ -489,35 +515,50 @@ impl App {
             }
             CrewNews::Told { session, open, command, sent } => {
                 let here = matches!(&self.screen, Screen::Crew(window) if window.session == session);
-                match (sent, here) {
-                    (Ok(_), false) if open => return self.open_crew(&session),
-                    (Ok(_), false) => return,
-                    // What was not sent needs the line of its window.
-                    (Err(e), false) => {
-                        if matches!(self.screen, Screen::List) && self.dialog.is_none() { self.show_crew(&session, false); }
-                        if let Screen::Crew(window) = &mut self.screen && window.session == session { window.give_back(command); }
-                        return self.error(format!("not sent: {e:#}"));
+                let post = self.post(&session);
+                if !open { post.under_way = None; }
+                match sent {
+                    Ok(id) => {
+                        post.sent.extend(id.zip(command));
+                        if open && !here { self.open_crew(&session); }
                     }
-                    (sent, true) => {
-                        let Screen::Crew(window) = &mut self.screen else { return };
-                        window.under_way = None;
-                        match sent {
-                            Ok(id) => window.sent.extend(id.zip(command)),
-                            Err(e) => {
-                                window.give_back(command);
-                                self.error(format!("{e:#}"));
-                            }
-                        }
+                    Err(e) => {
+                        post.give_back(command);
+                        if here { self.error(format!("{e:#}")); } else { self.crew_failed(&session, format!("not sent: {e:#}")); }
                     }
                 }
-                self.pump_crew();
+                if let Screen::Crew(window) = &mut self.screen { window.offer(); }
+                self.pump_crew(session);
             }
         }
+    }
+
+    /// Looks what became of the commands whose window was left. One that waits is left alone: the user may have
+    /// stopped the crew meanwhile.
+    fn look_after_posts(&mut self) {
+        if self.crew_calls.looked.elapsed() < LOOK { return; }
+        self.crew_calls.looked = Instant::now();
+        let mut failed = Vec::new();
+        for (session, post) in &mut self.crew_calls.posts {
+            for (id, command) in std::mem::take(&mut post.sent) {
+                let why = match db::fate(&self.ctx.store.conn, id) {
+                    Ok(Fate::Applied) => continue,
+                    Ok(Fate::Refused(why)) if why.ends_with("unknown outcome") => UNKNOWN.into(),
+                    Ok(Fate::Refused(why)) => why,
+                    Ok(Fate::Cancelled) => NOT_DONE.into(),
+                    Ok(Fate::Waits | Fate::Taken) | Err(_) => { post.sent.push((id, command)); continue; }
+                };
+                post.give_back(Some(command));
+                failed.push((session.clone(), why));
+            }
+        }
+        for (session, why) in failed { self.crew_failed(&session, why); }
     }
 
     /// Reads what the crew did since.
     pub(super) fn tick_crew(&mut self) {
         while let Ok(news) = self.crew_calls.rx.try_recv() { self.crew_news(news); }
+        self.look_after_posts();
         let Screen::Crew(window) = &mut self.screen else { return };
         if let Some((mode, since)) = window.mode && mode != Mode::Bypass && since.elapsed() >= MODE_RESTS {
             window.mode = None;
@@ -530,21 +571,23 @@ impl App {
         let mut again = false;
         let fates = window.read(store, self.hosts.as_deref()).and_then(|new| {
             again = new;
-            std::mem::take(&mut window.sent).into_iter().map(|(id, command)| Ok((db::fate(&store.conn, id)?, id, command))).collect::<Result<Vec<_>>>()
+            window.post.sent.iter().map(|(id, _)| db::fate(&store.conn, *id)).collect::<Result<Vec<_>>>()
         });
+        let left = fates.is_ok() && std::mem::take(&mut window.post.left);
         let mut fail = |text: String| failed = Some(Msg { text, err: true });
         match fates {
             Err(e) => fail(format!("{e:#}")),
-            Ok(fates) => for (fate, id, command) in fates {
+            Ok(fates) => for (fate, (id, command)) in fates.into_iter().zip(std::mem::take(&mut window.post.sent)) {
                 let why = match fate {
                     Fate::Applied => continue,
+                    Fate::Waits if !window.runs && left && db::cancel(&store.conn, id).unwrap_or(false) => NOT_DONE.into(),
                     Fate::Waits if !window.runs => {
-                        window.queue.push_back(Outgoing { command: Some(command), lost: Some(id) });
+                        window.post.queue.push_back(Outgoing { command: Some(command), lost: Some(id) });
                         continue;
                     }
                     Fate::Taken if !window.runs => UNKNOWN.into(),
                     Fate::Waits | Fate::Taken => {
-                        window.sent.push((id, command));
+                        window.post.sent.push((id, command));
                         continue;
                     }
                     // So the next process marks what the one before it had taken.
@@ -552,13 +595,12 @@ impl App {
                     Fate::Refused(why) => why,
                     Fate::Cancelled => NOT_DONE.into(),
                 };
-                window.give_back(Some(command));
+                window.post.give_back(Some(command));
                 fail(why);
             },
         }
-        if window.card.refusing && !window.view.cards.iter().any(|(id, ..)| Some(*id) == window.card.id()) {
-            fail("the question is gone; enter would send this as a message".into());
-        }
+        window.offer();
+        let session = window.session.clone();
         if failed.is_some() { self.msg = failed; }
         if let Screen::Crew(window) = &mut self.screen
             && let Some(proto) = window.live_protocol_skills()
@@ -566,7 +608,7 @@ impl App {
         {
             slash.skills = Some(proto);
         }
-        self.pump_crew();
+        self.pump_crew(session);
         if again { self.ask_branch(); }
         self.report_crew();
     }
@@ -599,7 +641,7 @@ impl App {
 
     fn sync_slash(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
-        if window.card.refusing || !window.input.text().starts_with('/') {
+        if window.refusing.is_some() || !window.input.text().starts_with('/') {
             window.slash = None;
             return;
         }
@@ -666,15 +708,9 @@ impl App {
         let Screen::Crew(window) = &mut self.screen else { return };
         if leaves(&self.ctx.cfg.keys.detach, k) { return self.leave_crew(); }
         if let KeyCode::Char(c @ '1'..='3') = k.code && k.modifiers.is_empty() && matches!(window.page, Page::Talk | Page::Detail(None, _))
-            && !window.card.refusing && window.mode.is_none() && window.mode_picker.is_none() && window.input.text().is_empty()
-            && let Some(said) = window.asks().and_then(|(id, _, card)| crew_card::answer(&window.card, *id, card, c))
+            && window.input.text().is_empty() && let Some(id) = window.card.id() && let Some(said) = window.answer(id, c)
         {
-            (window.page, window.selected, window.top) = (Page::Talk, None, None);
-            match said {
-                Answer::Send(command) => self.send_crew(Some(command)),
-                Answer::AskWhy => window.card.refusing = true,
-            }
-            return;
+            return self.decide(id, said);
         }
         match k.code {
             KeyCode::PageUp | KeyCode::PageDown => {
@@ -700,8 +736,33 @@ impl App {
         }
     }
 
+    /// A click on what a card offers. It counts only for the card it was drawn for.
+    pub(super) fn click_card(&mut self, id: i64, digit: char) {
+        let Screen::Crew(window) = &self.screen else { return };
+        if let Some(said) = window.answer(id, digit) { self.decide(id, said); }
+    }
+
+    fn decide(&mut self, id: i64, said: Answer) {
+        let Screen::Crew(window) = &mut self.screen else { return };
+        (window.page, window.selected, window.top) = (Page::Talk, None, None);
+        match said {
+            Answer::Send(command) => self.send_crew(Some(command)),
+            Answer::AskWhy => {
+                // A click can meet a message in the line; it comes back after the reason.
+                let text = window.input.text().to_owned();
+                if !text.trim().is_empty() { window.post.kept.push_front(Draft { text, refuses: None }); }
+                window.input.clear();
+                (window.slash, window.refusing) = (None, Some(id));
+            }
+        }
+    }
+
     fn talk_key(&mut self, k: KeyEvent) {
         let Screen::Crew(window) = &mut self.screen else { return };
+        if k.code == KeyCode::Tab && window.refusal_gone() {
+            window.refusing = None;
+            return self.sync_slash();
+        }
         if let Some(at) = window.mode_picker {
             match k.code {
                 KeyCode::Up => window.mode_picker = Some(at.saturating_sub(1)),
@@ -776,7 +837,7 @@ impl App {
         }
         let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match k.code {
-            KeyCode::Esc if window.card.refusing => { window.card.refusing = false; window.input.clear(); }
+            KeyCode::Esc if window.refusing.is_some() => { window.refusing = None; window.input.clear(); }
             KeyCode::Esc if window.selected.is_some() => (window.selected, window.top) = (None, None),
             KeyCode::Esc => self.leave_crew(),
             KeyCode::Up | KeyCode::Down => window.step(k.code == KeyCode::Down),
@@ -798,12 +859,12 @@ impl App {
     fn crew_enter(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if let Some(item) = window.selected { window.page = Page::Detail(Some(item), 0); return; }
+        if window.refusal_gone() { return; }
         let text = window.input.text().to_owned();
-        if !window.card.refusing && text.starts_with('/') {
+        if window.refusing.is_none() && text.starts_with('/') {
             return self.run_slash_line(text);
         }
-        let command = if window.card.refusing && let Some(id) = window.card.id() {
-            window.card.refusing = false;
+        let command = if let Some(id) = window.refusing.take() {
             Some(crew_card::refusal(id, text.trim().to_owned()))
         } else if !text.trim().is_empty() {
             Some(Command::Message(text))
@@ -904,6 +965,10 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     if matches!(window.page, Page::Detail(None, _)) && window.asks().is_none() { window.page = Page::Talk; }
     f.render_widget(Paragraph::new(head(window, paths, usize::from(top.width))), top);
     mouse::hit(body, Target::Wheel);
+    if matches!(window.page, Page::Talk | Page::Detail(None, _)) {
+        let shown = window.asks().map(|(id, ..)| *id).filter(|_| !window.refusal_gone());
+        window.card.shows(shown);
+    }
     match &window.page {
         Page::Talk => draw_talk(f, body, window, free),
         Page::Detail(item, _) => {
@@ -965,9 +1030,8 @@ fn draw_changes(f: &mut Frame, area: Rect, window: &mut CrewWindow, paths: &Path
 
 fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     let width = usize::from(area.width);
-    let asks = window.asks().map(|(id, ..)| *id);
-    window.card.shows(asks);
-    let prompt = if window.card.refusing { " why not ❯ " } else { " ❯ " };
+    let gone = window.refusal_gone();
+    let prompt = if window.refusing.is_some() { " why not ❯ " } else { " ❯ " };
     let left = Span::raw(prompt).width();
     let input = Wrapped::new(&window.input, width.saturating_sub(left + 1));
     let height = usize::from(area.height);
@@ -980,6 +1044,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     } else {
         match (window.mode, window.asks()) {
             (Some((Mode::Bypass, _)), _) => crew_talk::marked(" ! ", "bypass: the agents ask for nothing, outside the project too", warn(), width, 2),
+            _ if gone => crew_talk::marked(" ! ", "the question is gone: this was not sent", warn(), width, 2),
             (_, Some((_, role, card))) => {
                 let more = window.view.cards.len() - 1;
                 let mut lines = crew_card::lines(&window.view.def, &window.project, role, card, width, height.saturating_sub(input_rows + 1 + usize::from(more > 0)));
@@ -990,20 +1055,24 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         }
     };
     // Some air where there is room.
-    if height >= 12 { below.insert(0, Line::default()); }
+    if height >= 12 {
+        let kept = window.post.kept.len();
+        if kept > 0 { below.push(Line::styled(format!("   {} not sent: back here once the line is empty", ui::plural(kept, "text", "texts")), dim())); }
+        below.insert(0, Line::default());
+    }
     let [talk, card, line] = Layout::vertical([Constraint::Min(1), Constraint::Length(below.len() as u16), Constraint::Length(input_rows as u16)]).areas(area);
     // The last row of a card names its keys.
-    if asks.is_some() && !window.card.refusing && window.mode.is_none() && window.mode_picker.is_none() && !window.slash_visible()
+    if let Some(id) = window.card.id() && window.refusing.is_none() && window.mode.is_none() && window.mode_picker.is_none() && !window.slash_visible()
         && let Some(keys) = below.iter().rposition(|line| line.spans.iter().any(|span| span.style == key()))
     {
-        mouse::hints(mouse::row(card, keys), &below[keys]);
+        mouse::card_hints(mouse::row(card, keys), &below[keys], id);
     }
     f.render_widget(Paragraph::new(below), card);
     f.render_widget(Paragraph::new(Span::styled(prompt, key())), line);
     input.draw(f, Rect { x: line.x + (left as u16).min(line.width), width: line.width.saturating_sub(left as u16), ..line }, free);
 
     let word = window.word();
-    let waiting = window.pending().filter_map(|command| match command {
+    let waiting = window.post.pending().filter_map(|command| match command {
         Command::Message(text) => Some(text.as_str()),
         Command::RunCommand { typed: Some(text), .. } => Some(text.as_str()),
         _ => None,

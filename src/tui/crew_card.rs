@@ -14,17 +14,16 @@ use std::time::{Duration, Instant};
 /// A key this soon after a card appeared was meant for something else.
 const TOO_SOON: Duration = Duration::from_millis(300);
 
-/// The card the user sees, since when, and whether they are writing why not.
+/// The card the user sees, and since when.
 #[derive(Default)]
 pub(super) struct Seen {
     card: Option<(i64, Instant)>,
-    pub refusing: bool,
 }
 
 impl Seen {
     /// Notes the card that is drawn now.
     pub fn shows(&mut self, card: Option<i64>) {
-        if self.card.map(|(id, _)| id) != card { *self = Self { card: card.map(|id| (id, Instant::now())), refusing: false }; }
+        if self.card.map(|(id, _)| id) != card { self.card = card.map(|id| (id, Instant::now())); }
     }
 
     pub fn id(&self) -> Option<i64> { self.card.map(|(id, _)| id) }

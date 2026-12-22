@@ -541,7 +541,8 @@ right, the folder and branch; one row per enabled agent with what it would do (`
 preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on an
 agent goes to the message, `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
 needed the cursor goes to it. For a new session in a folder bound to a team, a line says that the
-team reads it; `p` on an agent or the Crew row makes it private before it starts (§16.4). An agent that runs the session is switched to (without a message);
+team reads it; `p` on an agent or the Crew row makes it private before it starts (§16.4). The Crew row offers `p` also
+on an own shared session: the crew goes on in private and the team loses the session. An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`.
 
 The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `tab` takes the next crew
@@ -557,14 +558,18 @@ dismissed with `x`.
 
 - `enter` sends; with an empty line it lets a paused or stopped crew go on, else shows the whole question or the last
   turn. `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
-  `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line.
+  `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
+  or is on its way goes on in its order.
 - A question of a role is a card above the line: who, what and why, answered with `1` once, `2` until the crew ends, `3`
   no with a reason. A digit counts only on an empty line and from 300 ms after the card appeared; pasted text never does.
+  A click on a card's key answers only the card it was pressed on. A reason belongs to its question: when that got its
+  answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
 - `c` on a chosen item or in its details shows the changes: files of the project, files outside it, "also changed" folded,
   and moved refs. `enter` shows a diff, `u` brings a file outside the project back after `y`; in the project that is git's.
   A file reads "brought back" once the log says so.
-- Commands reach the crew's process on threads. A message that was refused stands in the line again. One no process took
-  goes to the next; one whose process ended while it did it has an unknown outcome and is never sent again by itself. `q`
+- Commands reach the crew's process on threads. A text that was refused or not sent is kept for its
+  crew while frag runs, also when its window closes, and stands in the line again once that is empty and no card asks. One
+  no process took goes to the next, unless the window was left meanwhile: then it stands in the line; one whose process ended while it did it has an unknown outcome and is never sent again by itself. `q`
   waits for commands on their way.
 
 **Agents in the background.** Outside herdr, frag starts an agent in a host (§16.6) and attaches: the agent has
@@ -997,9 +1002,14 @@ the non-invasive model:
   session. The home folder is written as `~`. A session without dialog or one the list hides
   (§Hidden sessions) is not sent by itself. A crew in a team folder (`src/crew/snapshot.rs`,
   format 2) is shared read-only through the same outbox: the user's messages, the Coordinator's
-  answers and one line per job (role, agent, result, changed files' names and open items without
-  command output), filtered for secrets (both turns and the `crew` JSON object), never roles' full
-  texts, commands' output or diffs; making it private withdraws it like an ordinary session. A private session is
+  answers and one line per job: role, agent, result, changed files' names and what frag saw open (the
+  program and exit code of a failed command, the number of other open points), never a role's words, a
+  command's arguments or output, or a diff. The secret filter reads the whole command lines and paths
+  before anything is cut, then everything that goes out (turns and the `crew` JSON object); in strict
+  mode a secret in a failed command line holds the crew back, too. Only finished turns are shared: the message is taken, all turns
+  and jobs of the roles have ended and the crew does not go on with them; the 10 quiet seconds count
+  from there. A crew made from an own session keeps that session's dialog, up to the crew's start, as
+  the beginning of its snapshot. A snapshot without a turn replaces nothing on the server. Making a crew private withdraws it like an ordinary session. A private session is
   never queued as `shared`, and a `422` reply never marks a private session `secret_blocked`. If a
   pull sees a server copy owned by this actor whose local wish is private or `removed` (for instance
   after a server backup restore), it skips caching it and re-queues a `DELETE` above the server's
@@ -1038,7 +1048,8 @@ the non-invasive model:
 - **Private before the start** (`src/private_start.rs`): `p` in the open dialog (for agents and for
   the Crew row), `frag open --agent <agent> --private`, or `frag crew new --private`. For a new crew
   started private in a team folder, `sessions.share_mode='private'` is written before the crew's
-  process starts and nothing is queued in `outbox`. For single agents, the start stores the wish in `private_starts` (under a
+  process starts and nothing is queued in `outbox`. A crew on an own shared session (`p`, or `--session S --private`)
+  stores the withdrawal and the private state in the transaction that creates it. For single agents, the start stores the wish in `private_starts` (under a
   short-lived lock until its host or tab is recorded) before the agent runs, and the session is
   private from its first index run. Claude gets its id from frag, and any further Claude session
   begun in the same folder while that run lasts (such as `/clear`) also stays private; herdr reports
@@ -1089,8 +1100,8 @@ the non-invasive model:
   After verification, point the server at the new database. HTTPS proxy mode uses a secure
   admin cookie and requires the trusted proxy to set forwarded headers. SSH-tunnel mode
   uses a loopback HTTP public URL with proxy trust disabled. `frag server init`
-  generates deployment `docker-compose.yml`, `0600` `.env`, and `README.md` directly from
-  `crates/frag-server/docker-compose.yml` and `.env.example` (replacing the `build:` section with
+  generates deployment `docker-compose.yml`, `0600` `.env`, `README.md` and copies of both scripts in `deploy/` directly from
+  `crates/frag-server/docker-compose.yml`, `.env.example` and `deploy/` (replacing the `build:` section with
   the version-tagged published image `ghcr.io/filip-spaldon/frag-server:v<version>`, deriving
   `--external-pg` from the same template without `postgres`/`volumes`, and with no bundled Ollama
   service).

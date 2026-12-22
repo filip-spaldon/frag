@@ -169,6 +169,7 @@ impl Runner {
     pub fn create_with_privacy(store: Store, paths: &Paths, def: CrewDef, name: &str, session: Option<&str>, cwd: &Path, private: bool) -> Result<Self> {
         def.validate()?;
         let cfg = Config::load(paths)?;
+        sync::refresh_here(&store, paths, &cfg)?;
         let tx = store.immediate_tx()?;
         let (native, directory) = match session {
             Some(id) => {

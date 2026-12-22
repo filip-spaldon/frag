@@ -896,7 +896,10 @@ async fn list_workspaces_handler(
         )
     };
     let workspaces = state.store.list_workspaces(scoped).await?;
-    Ok(Json(json!({ "workspaces": workspaces })))
+    Ok(Json(json!({
+        "server_id": state.store.server_id(),
+        "workspaces": workspaces
+    })))
 }
 
 #[derive(Deserialize)]
@@ -4177,6 +4180,15 @@ mod tests {
         let arr = ws_list["workspaces"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["id"], "ws-a");
+        // The server says which one it is, always the same, and another one says something else.
+        let id = ws_list["server_id"].as_str().unwrap();
+        assert!(uuid::Uuid::parse_str(id).is_ok(), "{id}");
+        let (_, _, again) = send(&app, Method::GET, "/admin/api/workspaces", Some(&auth_b), None, None).await;
+        assert_eq!(again["server_id"], id);
+        assert_ne!(InMemoryStore::new().server_id(), id);
+        // It is not told to strangers.
+        let (st, _, denied) = send(&app, Method::GET, "/admin/api/workspaces", None, None, None).await;
+        assert_eq!((st, denied.get("server_id")), (StatusCode::UNAUTHORIZED, None));
 
         // Workspace B has auto_publish=review -> non-admin note starts as pending_review
         let (st, _, pending) = send(
@@ -7355,6 +7367,14 @@ mod tests {
                 .await
                 .expect("connect PgStore using FRAG_TEST_DATABASE_URL");
             Arc::new(store)
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FRAG_TEST_DATABASE_URL"]
+        async fn the_server_keeps_its_identity() {
+            let first = pg_store().await;
+            assert!(uuid::Uuid::parse_str(first.server_id()).is_ok());
+            assert_eq!(pg_store().await.server_id(), first.server_id());
         }
 
         #[tokio::test]

@@ -12,11 +12,22 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   a `SKILL.md` that is a pipe no longer blocks the list.
 - A shared crew sends only finished turns, and of open work only programs, exit codes and counts, never a role's words.
   A crew made from a shared session keeps the earlier dialog on the server.
-- `p` on the Crew row (or `frag crew new --session S --private`) goes on with a shared session in private and withdraws it.
+- `p` on the Crew row (or `frag crew new --session S --private`) goes on with a shared session in private and withdraws it,
+  also when it was shared with another account or server.
 - `frag server init` writes `deploy/backup.sh` and `deploy/restore.sh`, and its README uses them.
-- After joining a team again with another account, shared sessions sync there. A different server gets nothing by itself:
-  earlier sessions say `not shared here` until you share them again. What only the earlier account can remove is named
-  in `frag workspace ls` and on the session.
+- Team sharing knows a server by an id the server gives itself, no longer by its address. When another server answers
+  at the address, frag sends nothing and says so. Update `frag-server` first, then join each workspace again.
+- After joining a team again with another account or at another server, nothing is shared there by itself: earlier
+  sessions say `not shared here` until you share them again. Making a session private withdraws it everywhere it was
+  shared, and sharing it as another account no longer cancels that. What only an earlier account can remove is named in
+  `frag workspace ls`, `frag workspace rm` and on the session.
+- A running `frag mcp` uses a workspace that was joined again at once, and never sends the new token to the old address.
+- The title and summary of a shared crew come only from finished messages, and the dialog from before the crew stays on
+  the server also when its agent writes no times.
+- Crew window: a reason made a message with `tab` is always text, also when it begins with `/` (`/stop` stopped the crew).
+- When a crew cannot be made, the dialog comes back with the first message and the reason.
+- An agent that starts late in a herdr tab no longer takes the focus from an open dialog, search or crew.
+- `skill_read` keeps its size limit also when frag's data folder has a very long path.
 - A team server that refuses or answers nonsense no longer costs an agent its local brief; a brief that fits is never
   cut, and cut briefs and skills say so.
 - A sync waits a moment for another one, and a busy workspace does not hold back the others. An agent that becomes ready

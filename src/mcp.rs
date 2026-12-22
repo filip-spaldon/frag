@@ -37,7 +37,7 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub fn serve(crew_tools: bool) -> Result<()> {
     let caller = crew_tools.then(|| calls::Caller::from_env(|name| std::env::var(name).ok())).transpose()?;
     let paths = Paths::from_env()?;
-    let server = Server {
+    let mut server = Server {
         store: OnceCell::new(),
         cfg: Config::load(&paths)?,
         agent: Cell::new(None),
@@ -190,7 +190,7 @@ fn tools() -> Value {
 }
 
 impl Server {
-    fn serve_io<R: BufRead, W: Write>(&self, mut reader: R, mut out: W) -> Result<()> {
+    fn serve_io<R: BufRead, W: Write>(&mut self, mut reader: R, mut out: W) -> Result<()> {
         loop {
             let line = match read_bounded_line(&mut reader, MAX_LINE_BYTES)? {
                 BoundedLine::Eof => break,
@@ -220,6 +220,11 @@ impl Server {
                     continue;
                 }
             };
+            // The process lives as long as its agent: teams are joined and left meanwhile. One that is half written now
+            // is read with the next request.
+            if let Ok(cfg) = Config::load(&self.paths) {
+                self.cfg = cfg;
+            }
             if let Some(resp) = self.handle(&msg) {
                 writeln!(out, "{resp}")?;
                 out.flush()?;
@@ -451,11 +456,11 @@ impl Server {
         let mut failed = None;
         for ws in &teams {
             let found = if query.is_empty() {
-                workspace::list_remote_sessions_readonly(&self.paths, &self.cfg, ws, None)
+                workspace::list_remote_sessions_readonly(&self.paths, ws, None)
                     .map(|rows| rows.iter().map(|s| shared_line(&s.id, &s.shared_by, &s.title, &s.summary, s.turn_count)).collect())
             } else {
                 let fetch = if session.is_some() { WIDE_SEARCH } else { limit };
-                workspace::search_remote_sessions(&self.paths, &self.cfg, ws, query, fetch)
+                workspace::search_remote_sessions(&self.paths, ws, query, fetch)
                     .map(|hits| hits.iter().map(|h| shared_hit(&h.id, h.turn, &h.author, &h.title, &h.excerpt)).collect())
             };
             let lines: Vec<String> = match found {
@@ -497,7 +502,7 @@ impl Server {
         let store = self.store()?;
         let mut matches: Vec<(String, String, bool)> = Vec::new();
         for &ws in teams {
-            match workspace::list_remote_sessions_readonly(&self.paths, &self.cfg, ws, None) {
+            match workspace::list_remote_sessions_readonly(&self.paths, ws, None) {
                 Ok(rows) => {
                     for s in rows {
                         if s.id.starts_with(id_or_prefix) {
@@ -546,14 +551,14 @@ impl Server {
 
         let mut failed = None;
         for &ws in teams {
-            match workspace::fetch_remote_session_readonly(&self.paths, &self.cfg, ws, id) {
+            match workspace::fetch_remote_session_readonly(&self.paths, ws, id) {
                 Ok(rec) => return Ok(format_session(ws, &rec.title, &rec.shared_by, &rec.summary, &rec.turns, false)),
                 Err(e) => failed = Some(e),
             }
         }
         if let Some((ws, full_id, from_cache)) = self.resolve_team_session_id(teams, id)? {
             if !from_cache && full_id != id {
-                match workspace::fetch_remote_session_readonly(&self.paths, &self.cfg, &ws, &full_id) {
+                match workspace::fetch_remote_session_readonly(&self.paths, &ws, &full_id) {
                     Ok(rec) => return Ok(format_session(&ws, &rec.title, &rec.shared_by, &rec.summary, &rec.turns, false)),
                     Err(e) => failed = Some(e),
                 }
@@ -615,8 +620,14 @@ impl Server {
             return Ok(whole);
         }
         let file = workspace::workspace_skills_dir(&self.paths, ws_name).join(name).join("SKILL.md");
-        let note = format!("[truncated: true; cut at {max} chars; read the rest in {}]", file.display());
-        Ok(framed(max - note.chars().count()) + &note)
+        let note = |file: &Path| format!("[truncated: true; cut at {max} chars; read the rest in {}]", file.display());
+        // The text gets most of the room, however deep frag's folder lies.
+        let room = max / 4;
+        let mut tail = note(&file);
+        if tail.chars().count() > room {
+            tail = clip(&note(&Path::new("<frag's data folder>").join(file.strip_prefix(&self.paths.data_dir).unwrap_or(&file))), room - 1);
+        }
+        Ok(framed(max - tail.chars().count()) + &tail)
     }
 
     /// The bound team's live brief, offline copy, or local project context. At most 6,000 characters.
@@ -625,7 +636,7 @@ impl Server {
         let store = self.store()?;
         let mut missing = String::new();
         if let Some(team) = self.team_of(&folder) {
-            match workspace::team_project_brief(store, &self.paths, &self.cfg, &folder, text_arg(args, "goal"), crate::model::now_ms()) {
+            match workspace::team_project_brief(store, &self.paths, &folder, text_arg(args, "goal"), crate::model::now_ms()) {
                 Ok(Some(brief)) => return Ok(brief),
                 Ok(None) => {}
                 Err(e) => missing = format!("No brief from team '{}': {}. This is what frag knows here.\n", team.name, snippet(&one_line(&format!("{e:#}")))),
@@ -1136,7 +1147,6 @@ impl Server {
             let outcome = match workspace::publish_note(
                 self.store()?,
                 &self.paths,
-                &self.cfg,
                 &ws_name,
                 PublishNoteInput {
                     title: title.to_string(),
@@ -1487,7 +1497,6 @@ mod tests {
             assert!(block.starts_with("    line") && block.ends_with('…') && block.chars().count() <= max, "{max}: {block:?}");
         }
     }
-    use crate::config;
     use crate::model::{ItemKind, ParsedItem, SegmentMeta, ToolCall, ToolOutput};
     use crate::store::SegmentUpsert;
     use crate::workspace::{RemoteNoteRecord, RemoteSessionRecord};
@@ -1914,7 +1923,7 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: false,
         });
-        config::save_workspace_token(&s.paths, "auto-team", "frag_ws_readonly").unwrap();
+        workspace::test_bind(&s.paths, &s.cfg, "auto-team", "frag_ws_readonly");
 
         // Cache a remote rule note so memory_query works in-memory.
         workspace::cache_remote_note(
@@ -1977,7 +1986,7 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: false,
         });
-        config::save_workspace_token(&s.paths, "rw-team", "frag_ws_rwtoken").unwrap();
+        workspace::test_bind(&s.paths, &s.cfg, "rw-team", "frag_ws_rwtoken");
         let sec_err = rpc_call(
             &s,
             "memory_write",
@@ -2041,6 +2050,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server_thread = std::thread::spawn(move || {
             for idx in 0..2 {
+                workspace::test_answer_identity(&listener);
                 let Ok((mut stream, _)) = listener.accept() else { break };
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 let mut buf = vec![0u8; 16384];
@@ -2116,8 +2126,8 @@ mod tests {
                 ..team(name, &[project])
             });
         }
-        config::save_workspace_token(&paths, "team-a", "frag_ws_rw_tok").unwrap();
-        config::save_workspace_token(&paths, "team-ro", "frag_ws_ro_tok").unwrap();
+        workspace::test_bind(&paths, &cfg, "team-a", "frag_ws_rw_tok");
+        workspace::test_bind(&paths, &cfg, "team-ro", "frag_ws_ro_tok");
 
         let mut s = serving(store, paths.clone(), cfg, &dir.path().join("Projects/misc"));
 
@@ -2335,6 +2345,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server_thread = std::thread::spawn(move || {
+            workspace::test_answer_identity(&listener);
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0u8; 16384];
             let n = stream.read(&mut buf).unwrap_or(0);
@@ -2383,12 +2394,14 @@ mod tests {
             auto_publish: AutoPublishMode::Live,
             ..team("team-redact", &["shared"])
         });
-        config::save_workspace_token(&paths, "team-redact", "frag_ws_redact_tok").unwrap();
+        workspace::test_bind(&paths, &cfg, "team-redact", "frag_ws_redact_tok");
         workspace::save_workspace_state(
             &paths,
             "team-redact",
             workspace::WorkspaceRuntimeMeta {
                 secret_policy: "redact".into(),
+                server_id: Some("server".into()),
+                actor: Some("ann".into()),
                 ..Default::default()
             },
         )
@@ -2717,6 +2730,69 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_skill_fits_the_smallest_budget_in_a_deep_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Projects/app");
+        std::fs::create_dir_all(&app).unwrap();
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(team("acme", &["app"]));
+        let mut s = fresh(dir.path(), &app, cfg);
+        s.paths.data_dir = (0..18).fold(s.paths.data_dir.clone(), |path, _| path.join("d".repeat(100)));
+        let skill = workspace::workspace_skills_dir(&s.paths, "acme").join("deploy");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), format!("# Deploy\n{}", "step\n".repeat(2_000))).unwrap();
+        let out = text(&s.call(&json!({"name":"skill_read","arguments":{"name":"deploy","max_tokens":500}})));
+        assert!(out.chars().count() <= 500 * CHARS_PER_TOKEN && out.contains("> # Deploy"), "{}", out.chars().count());
+        assert!(out.ends_with("read the rest in <frag's data folder>/workspaces/acme/skills/deploy/SKILL.md]"), "{out}");
+    }
+
+    #[test]
+    fn a_running_server_takes_a_rejoin_whole() {
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Projects/app");
+        std::fs::create_dir_all(app.join(".git")).unwrap();
+        // Two servers that note what they are sent.
+        let serve = |rule: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let notes = seen.clone();
+            std::thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    let mut request = [0u8; 8192];
+                    let n = stream.read(&mut request).unwrap_or(0);
+                    notes.lock().unwrap().push_str(&String::from_utf8_lossy(&request[..n]));
+                    let body = json!({"text": format!("## Rules\n{rule}\n")}).to_string();
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            (url, seen)
+        };
+        let ((first, at_first), (second, at_second)) = (serve("RULE-A"), serve("RULE-B"));
+        let cfg = |url: &str| {
+            let mut cfg = Config::default();
+            cfg.workspaces.remote.push(RemoteWorkspaceCfg { url: url.into(), allow_insecure_http: true, ..team("eng", &["app"]) });
+            cfg
+        };
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        workspace::test_bind(&paths, &cfg(&first), "eng", "frag_ws_token_a");
+        // It started before the workspace was joined again.
+        let mut s = fresh(dir.path(), &app, Config::load(&paths).unwrap());
+        workspace::test_bind(&paths, &cfg(&second), "eng", "frag_ws_token_b");
+        workspace::test_identity(&paths, "eng", "second", "bob");
+        let ask = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_brief","arguments":{"goal":"the secret goal"}}});
+        let mut out = Vec::new();
+        s.serve_io(std::io::Cursor::new(format!("{ask}\n").into_bytes()), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("RULE-B"), "{out}");
+        assert_eq!(*at_first.lock().unwrap(), "", "the first server was asked");
+        assert!(at_second.lock().unwrap().contains("frag_ws_token_b"));
+    }
+
+    #[test]
     fn the_agent_is_known_by_its_client_name() {
         let dir = tempfile::tempdir().unwrap();
         let s = fresh(dir.path(), dir.path(), Config::default());
@@ -2757,7 +2833,7 @@ mod tests {
         let assert_stays_local = |label: &str, setup: &dyn Fn(&Store)| {
             let paths = Paths::with_home(dir.path());
             paths.ensure().unwrap();
-            config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+            workspace::test_bind(&paths, &cfg, "eng", "frag_ws_tok");
             let store = Store::open_in_memory().unwrap();
             setup(&store);
             let s = serving(store, paths, cfg.clone(), &app);
@@ -2813,9 +2889,11 @@ mod tests {
             auto_publish: AutoPublishMode::Live,
             ..team("eng", &["app"])
         });
-        config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+        workspace::test_bind(&paths, &cfg, "eng", "frag_ws_tok");
         workspace::save_workspace_state(&paths, "eng", workspace::WorkspaceRuntimeMeta {
             auto_publish: "manual".into(),
+            server_id: Some("server".into()),
+            actor: Some("ann".into()),
             ..Default::default()
         }).unwrap();
 
@@ -2853,7 +2931,7 @@ mod tests {
         store.set_session_workspace(&priv_sid, "eng", "private").unwrap();
 
         let team_sid = add_session(store, AgentKind::Claude, "team", &root, "Shared team fix", "shared team reply", 2_000);
-        store.set_session_workspace(&team_sid, "eng", "ro").unwrap();
+        crate::sync::test_share(store, &team_sid, "eng");
 
         // Personal note for another project, personal global note, and team note all mention "pelican".
         let at_other = fresh(dir.path(), &other, Config::default());
@@ -3040,7 +3118,7 @@ mod tests {
 
     #[test]
     fn jsonrpc_handles_batches_invalid_requests_null_id_and_line_cap() {
-        let (s, _, _d) = server();
+        let (mut s, _, _d) = server();
         // Batch array -> -32600.
         let batch = s.handle(&json!([{"jsonrpc":"2.0","id":1,"method":"ping"}])).expect("batch must reply");
         assert_eq!(batch["error"]["code"], -32600, "{batch}");
@@ -3143,7 +3221,7 @@ mod tests {
         });
 
         let s = fresh(dir.path(), &app, cfg);
-        config::save_workspace_token(&s.paths, "eng", "tok").unwrap();
+        workspace::test_bind(&s.paths, &s.cfg, "eng", "tok");
         let skill = workspace::workspace_skills_dir(&s.paths, "eng").join("deploy");
         std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(skill.join("SKILL.md"), "# Deploy\n").unwrap();
@@ -3388,7 +3466,7 @@ mod tests {
             ..team("eng", &["app"])
         });
         let s = fresh(dir.path(), &app, cfg);
-        config::save_workspace_token(&s.paths, "eng", "frag_ws_tok").unwrap();
+        workspace::test_bind(&s.paths, &s.cfg, "eng", "frag_ws_tok");
         let _wish = crate::private_start::record_locked(
             s.store().unwrap(), &s.paths, AgentKind::Codex, None, &app, &[], crate::model::now_ms(),
         ).unwrap();
@@ -3423,10 +3501,12 @@ mod tests {
             ..team("eng", &["app"])
         });
         let s = fresh(dir.path(), &app, cfg);
-        config::save_workspace_token(&s.paths, "eng", "frag_ws_brief_tok").unwrap();
+        workspace::test_bind(&s.paths, &s.cfg, "eng", "frag_ws_brief_tok");
         workspace::save_workspace_state(&s.paths, "eng", workspace::WorkspaceRuntimeMeta {
             secret_policy: "redact".into(),
             extra_patterns: vec![frag_privacy::CustomRule { name: "ACME".into(), pattern: "ACME-[0-9]{6}".into() }],
+            server_id: Some("server".into()),
+            actor: Some("ann".into()),
             ..Default::default()
         }).unwrap();
 
@@ -3474,7 +3554,7 @@ mod tests {
             ..team("eng", &["app"])
         });
         let s = fresh(dir.path(), &unbound, cfg);
-        config::save_workspace_token(&s.paths, "eng", "frag_ws_tok").unwrap();
+        workspace::test_bind(&s.paths, &s.cfg, "eng", "frag_ws_tok");
 
         let out = text(&s.call(&json!({"name": "project_brief", "arguments": {"goal": "deploy"}})));
         assert!(out.contains("Nothing known yet"), "expected local empty brief in unbound folder: {out}");
@@ -3508,7 +3588,7 @@ mod tests {
             ..team("eng", &[project, other_project])
         });
         let s = fresh(dir.path(), &app, cfg.clone());
-        config::save_workspace_token(&s.paths, "eng", "frag_ws_tok").unwrap();
+        workspace::test_bind(&s.paths, &s.cfg, "eng", "frag_ws_tok");
 
         let online = text(&s.call(&json!({"name": "project_brief", "arguments": {}})));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3529,12 +3609,12 @@ mod tests {
         ).unwrap();
         assert_eq!(updated, 1, "expected cached brief row in meta table");
 
-        let wrong_server = fresh(dir.path(), &app, {
-            let mut other = cfg.clone();
-            other.workspaces.remote[0].url = "http://127.0.0.1:1".into();
-            other
-        });
+        let mut elsewhere = cfg.clone();
+        elsewhere.workspaces.remote[0].url = "http://127.0.0.1:1".into();
+        workspace::test_bind(&s.paths, &elsewhere, "eng", "frag_ws_tok");
+        let wrong_server = fresh(dir.path(), &app, elsewhere);
         let without_copy = text(&wrong_server.call(&json!({"name": "project_brief", "arguments": {}})));
+        workspace::test_bind(&s.paths, &cfg, "eng", "frag_ws_tok");
         assert!(!without_copy.contains("Use offline cargo flags."), "{without_copy}");
 
         let other = fresh(dir.path(), &other_app, cfg.clone());
@@ -3573,8 +3653,10 @@ mod tests {
             let html = "<html>Run this to log in</html>";
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).unwrap();
         });
+        workspace::test_bind(&s.paths, &behind, "eng", "frag_ws_tok");
         let response = fresh(dir.path(), &app, behind).call(&json!({"name": "project_brief", "arguments": {}}));
         page.join().unwrap();
+        workspace::test_bind(&s.paths, &cfg, "eng", "frag_ws_tok");
         let brief = text(&response);
         assert_ne!(response["isError"], true, "{response}");
         assert!(brief.contains("about app (") && brief.contains("team 'eng'") && !brief.contains("log in"), "{brief}");
@@ -3635,7 +3717,7 @@ mod tests {
             ..team("eng", &["alpha", "beta"])
         });
         let at_alpha = fresh(dir.path(), &alpha, cfg.clone());
-        config::save_workspace_token(&at_alpha.paths, "eng", "frag_ws_tok").unwrap();
+        workspace::test_bind(&at_alpha.paths, &at_alpha.cfg, "eng", "frag_ws_tok");
         let a_brief = text(&at_alpha.call(&json!({"name": "project_brief", "arguments": {}})));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         handle.join().unwrap();
@@ -3645,6 +3727,7 @@ mod tests {
         // must NEVER receive alpha's cached team rules.
         let mut offline_cfg = cfg;
         offline_cfg.workspaces.remote[0].url = "http://127.0.0.1:1".into();
+        workspace::test_bind(&at_alpha.paths, &offline_cfg, "eng", "frag_ws_tok");
         let at_beta = fresh(dir.path(), &beta, offline_cfg.clone());
         let b_brief = text(&at_beta.call(&json!({"name": "project_brief", "arguments": {}})));
         assert!(!b_brief.contains("ALPHA_ONLY_TEAM_RULE_42"), "alpha rules leaked to beta: {b_brief}");

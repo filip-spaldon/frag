@@ -1203,6 +1203,13 @@ fn add_remote_ws(app: &mut App, name: &str, url: &str, role: &str) {
         allow_insecure_http: url.starts_with("http://"),
         ..Default::default()
     });
+    join_as(app, name, "server", "alice");
+}
+
+/// The workspace is joined at this server as this account.
+fn join_as(app: &App, name: &str, server: &str, actor: &str) {
+    crate::workspace::test_identity(&app.ctx.paths, name, server, actor);
+    crate::sync::refresh_here(&app.ctx.store, &app.ctx.paths, &app.ctx.cfg).unwrap();
 }
 
 fn seed_remote_session_cache(
@@ -1394,8 +1401,8 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
     );
     let s2 = f.app.ctx.store.create_session_in("Downgrade team session", "/work/team", "frag", "frag-team", "ro").unwrap();
     f.app.ctx.store.attach_segment(&s2_seg, &s2).unwrap();
+    crate::sync::share(&f.app.ctx.store, &s2, "frag-team").unwrap();
     f.app.ctx.store.set_session_sync_status(&s2, "secret_blocked").unwrap();
-    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &s2, crate::sync::Want::Shared).unwrap();
 
     f.app.on_key(ch('w'));
     assert_eq!(f.app.workspace, "frag-team");
@@ -1518,7 +1525,7 @@ fn private_is_offered_only_in_a_teams_folder() {
     let (mut f, _, folder) = login_flow();
     add_remote_ws(&mut f.app, "frag-team", "http://127.0.0.1:9", "rw");
     f.app.ctx.cfg.workspaces.remote[0].projects = vec!["app".into()];
-    let meta = crate::workspace::WorkspaceRuntimeMeta { joined_at: Some(1), ..Default::default() };
+    let meta = crate::workspace::WorkspaceRuntimeMeta { joined_at: Some(1), server_id: Some("server".into()), actor: Some("alice".into()), ..Default::default() };
     crate::workspace::save_workspace_state(&f.app.ctx.paths, "frag-team", meta).unwrap();
     let elsewhere = f.dir.path().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
@@ -1855,6 +1862,7 @@ fn memory_publish_reports_server_error_without_blocking_redraw() {
     let mut f = fx_on_disk(true);
     seed_memory_notes(&f);
     let srv = TestMockServer::spawn(|method, path, _| {
+        if path == "/admin/api/workspaces" { return (200, r#"{"server_id":"server"}"#.into()); }
         assert_eq!((method, path), ("POST", "/v1/workspaces/frag-team/notes"));
         std::thread::sleep(Duration::from_millis(1300));
         (500, r#"{"error":"server down"}"#.into())
@@ -1898,7 +1906,7 @@ fn workspace_sync_and_share_submit_round_trip() {
     let mut f = fx_on_disk(true);
     let srv = TestMockServer::spawn(move |method, path, body| {
         if method == "GET" && path == "/admin/api/workspaces" {
-            (200, json!({"workspaces":[{"id":"frag-team","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string())
+            (200, json!({"server_id":"server","workspaces":[{"id":"frag-team","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string())
         } else if method == "GET" && path.starts_with("/v1/workspaces/frag-team/notes") {
             (200, json!({
                 "notes": [{
@@ -1972,7 +1980,7 @@ fn workspace_sync_and_share_submit_round_trip() {
     f.app.ctx.cfg.workspaces.remote[0].auto_sync_mins = 0;
     crate::config::save_remote_workspace(&f.app.ctx.paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
     crate::config::save_workspace_token(&f.app.ctx.paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
-    let state = crate::workspace::WorkspaceRuntimeMeta { actor: Some("alice".into()), ..Default::default() };
+    let state = crate::workspace::WorkspaceRuntimeMeta { server_id: Some("server".into()), actor: Some("alice".into()), ..Default::default() };
     crate::workspace::save_workspace_state(&f.app.ctx.paths, "frag-team", state).unwrap();
 
     // 1. Settings -> Workspaces tab -> 'R' syncs workspace and updates counts + toast.
@@ -3375,7 +3383,7 @@ fn share_key_makes_a_session_private_and_shares_it_again() {
     let mut f = fx();
     add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
     let sid = team_session(&mut f.app, "t1", "Team task", "ro");
-    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &sid, crate::sync::Want::Shared).unwrap();
+    crate::sync::share(&f.app.ctx.store, &sid, "frag-team").unwrap();
     f.app.on_key(ch('w'));
     select_team_row(&mut f.app, &sid);
     for (w, h) in [(120, 30), (60, 16)] {
@@ -3403,8 +3411,8 @@ fn a_session_shared_with_another_server_says_so_and_p_shares_it() {
     let mut f = fx();
     add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
     let sid = team_session(&mut f.app, "t2", "Earlier task", "ro");
-    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &sid, crate::sync::Want::Shared).unwrap();
-    f.app.ctx.store.set_session_sync_status(&sid, crate::store::NOT_HERE).unwrap();
+    crate::sync::share(&f.app.ctx.store, &sid, "frag-team").unwrap();
+    join_as(&f.app, "frag-team", "another", "alice");
     f.app.on_key(ch('w'));
     select_team_row(&mut f.app, &sid);
     for (w, h) in [(120, 30), (60, 16), (50, 30)] {
@@ -3413,7 +3421,7 @@ fn a_session_shared_with_another_server_says_so_and_p_shares_it() {
     }
     f.app.on_key(ch('v'));
     let out = render(&mut f.app, 60, 16);
-    assert!(out.contains("not shared here · was for another server · p shares it") && out.contains("p Share"), "{out}");
+    assert!(out.contains("not shared here · was for another server or account · p") && out.contains("p Share"), "{out}");
     f.app.on_key(ch('p'));
     assert!(matches!(&f.app.dialog, Some(Dialog::ShareSession(_))));
     f.app.on_key(code(KeyCode::Enter));
@@ -3428,7 +3436,7 @@ fn list_and_detail_name_the_state_and_the_reason() {
     let mut f = fx();
     add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
     let blocked = team_session(&mut f.app, "t2", "Blocked task", "ro");
-    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &blocked, crate::sync::Want::Shared).unwrap();
+    crate::sync::share(&f.app.ctx.store, &blocked, "frag-team").unwrap();
     f.app.ctx.store.set_session_sync_status(&blocked, "secret_blocked").unwrap();
     f.app.ctx.store.conn.execute("UPDATE outbox SET last_error='turn 1: github_token (line 1)'", []).unwrap();
     f.app.on_key(ch('w'));
@@ -3465,7 +3473,7 @@ fn first_shared_session_of_a_workspace_is_explained_once() {
     f.app.refresh();
     assert!(f.app.dialog.is_none());
     let sid = team_session(&mut f.app, "t3", "Team task", "ro");
-    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &sid, crate::sync::Want::Shared).unwrap();
+    crate::sync::share(&f.app.ctx.store, &sid, "frag-team").unwrap();
     f.app.refresh();
     for (w, h) in [(120, 30), (60, 16)] {
         let out = render(&mut f.app, w, h);
@@ -4017,12 +4025,13 @@ fn settings_workspaces_leave_warns_on_pending_removals() {
     crate::config::save_remote_workspace(&f.app.ctx.paths, &ws).unwrap();
     crate::config::save_workspace_token(&f.app.ctx.paths, "eng", "frag_ws_tok").unwrap();
     f.app.ctx.cfg = Config::load(&f.app.ctx.paths).unwrap();
+    join_as(&f.app, "eng", "server", "alice");
 
     let sid = f.claude_sid.clone();
     f.app.ctx.store.set_session_workspace(&sid, "eng", "private").unwrap();
     // Simulate uploaded rev 1 and unconfirmed removal rev 2.
     f.app.ctx.store.conn.execute(
-        "INSERT INTO outbox (workspace, kind, key, want, rev, sent_json) VALUES ('eng', 'session', ?1, 'removed', 2, '{\"rev\":1}')",
+        "INSERT INTO outbox (workspace, server, actor, url, key, want, rev, sent_json) VALUES ('eng', 'server', 'alice', '', ?1, 'removed', 2, '{\"rev\":1}')",
         [&sid],
     ).unwrap();
 
@@ -4065,7 +4074,7 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
     let srv = TestMockServer::spawn(move |method, path, body| {
         use serde_json::json;
         let (status, reply) = match (method, path) {
-            ("GET", "/admin/api/workspaces") => (200, json!({"workspaces":[{"id":"eng","name":"eng","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]})),
+            ("GET", "/admin/api/workspaces") => (200, json!({"server_id":"server","workspaces":[{"id":"eng","name":"eng","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]})),
             ("GET", p) if p.starts_with("/v1/workspaces/eng/notes") => (200, json!({"notes":[]})),
             ("GET", p) if p.starts_with("/v1/workspaces/eng/sessions") => (200, json!({"sessions":[]})),
             ("PUT", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => {
@@ -4097,17 +4106,18 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
     };
     crate::config::save_remote_workspace(&f.app.ctx.paths, &ws).unwrap();
     crate::config::save_workspace_token(&f.app.ctx.paths, "eng", "frag_ws_tok").unwrap();
-    let state = crate::workspace::WorkspaceRuntimeMeta { actor: Some("alice".into()), ..Default::default() };
+    let state = crate::workspace::WorkspaceRuntimeMeta { server_id: Some("server".into()), actor: Some("alice".into()), ..Default::default() };
     crate::workspace::save_workspace_state(&f.app.ctx.paths, "eng", state).unwrap();
     f.app.ctx.cfg = Config::load(&f.app.ctx.paths).unwrap();
 
+    join_as(&f.app, "eng", "server", "alice");
     // Upload session S to eng.
     let sid = f.claude_sid.clone();
     let old_ts = crate::model::now_ms() - 60_000;
     f.app.ctx.store.conn.execute("UPDATE segments SET last_activity_at=?1 WHERE session_id=?2", rusqlite::params![old_ts, &sid]).unwrap();
     f.app.ctx.store.conn.execute("UPDATE items SET ts=?1", [old_ts]).unwrap();
     crate::sync::share(&f.app.ctx.store, &sid, "eng").unwrap();
-    assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, &f.app.ctx.cfg, "eng").unwrap().sent, 1);
+    assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, "eng").unwrap().sent, 1);
 
     // Switch to eng tab and press p to make S private.
     f.app.on_key(ch('w'));
@@ -4124,7 +4134,7 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
     f.app.on_key(code(KeyCode::Esc));
 
     // Removal fails with 500 and enters backoff.
-    assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, &f.app.ctx.cfg, "eng").unwrap().removed, 0);
+    assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, "eng").unwrap().removed, 0);
     f.app.reload();
     let list_failed = render(&mut f.app, 120, 30);
     assert!(list_failed.contains("still shared"), "expected still shared:\n{list_failed}");
@@ -4135,7 +4145,7 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
 
     // Server recovers. Regular flush is still in backoff; explicit sync (R) retries at once.
     fail_delete.store(false, Ordering::SeqCst);
-    assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, &f.app.ctx.cfg, "eng").unwrap().removed, 0);
+    assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, "eng").unwrap().removed, 0);
     f.app.refresh_with_workspace_sync();
     wait_for_sync(&mut f.app, "synced eng:");
     assert_eq!(deletes_ok.load(Ordering::SeqCst), 1, "explicit sync must retry backed-off removal at once");
@@ -4157,13 +4167,14 @@ fn secret_blocked_recovery_reads_server_gate2_reason() {
     };
     crate::config::save_remote_workspace(&f.app.ctx.paths, &ws).unwrap();
     f.app.ctx.cfg = Config::load(&f.app.ctx.paths).unwrap();
+    join_as(&f.app, "eng", "server", "alice");
 
     let sid = f.claude_sid.clone();
     f.app.ctx.store.set_session_workspace(&sid, "eng", "ro").unwrap();
     f.app.ctx.store.set_session_sync_status(&sid, "secret_blocked").unwrap();
     // Server Gate 2 rejected with a rule not active locally.
     f.app.ctx.store.conn.execute(
-        "INSERT INTO outbox (workspace, kind, key, want, rev, last_error) VALUES ('eng', 'session', ?1, 'shared', 1, 'turn 1: server_custom_rule (CUST****123)')",
+        "INSERT INTO outbox (workspace, server, actor, url, key, want, rev, last_error) VALUES ('eng', 'server', 'alice', '', ?1, 'shared', 1, 'turn 1: server_custom_rule (CUST****123)')",
         [&sid],
     ).unwrap();
 
@@ -4383,6 +4394,34 @@ fn a_late_agent_takes_the_screen_from_no_dialog() {
 }
 
 #[test]
+fn a_late_herdr_tab_takes_the_focus_from_no_dialog() {
+    let (mut f, sid, folder) = crewed();
+    crew_host(&mut f, &sid, &folder);
+    let stub = crate::herdr::tests::Stub::new();
+    f.app.herdr = Some(stub.herdr());
+    let focused = |f: &mut Fx| {
+        let pane = crate::herdr::PaneAgent {
+            pane: "w1:p7".into(), tab: "w1:t7".into(), name: String::new(), agent: Some(AgentKind::Claude), cwd: folder.clone(), native_id: None, state: None,
+        };
+        f.app.agent_started(AgentKind::Claude, Ok(crate::open::Launched::Tab(pane)));
+        f.app.settle();
+        stub.calls().iter().filter(|call| call.starts_with("tab focus w1:t7")).count()
+    };
+    f.app.on_key(ch('?'));
+    assert_eq!(focused(&mut f), 0);
+    assert!(f.app.msg.as_ref().unwrap().text.contains("runs in a herdr tab") && matches!(f.app.dialog, Some(Dialog::Help)));
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(ch('/'));
+    assert_eq!(focused(&mut f), 0);
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.show_crew(&sid, false);
+    assert!(matches!(f.app.screen, Screen::Crew(_)));
+    assert_eq!(focused(&mut f), 0);
+    f.app.screen = Screen::List;
+    assert_eq!(focused(&mut f), 1);
+}
+
+#[test]
 fn a_slow_herdr_holds_up_nothing() {
     let (mut f, sid, folder) = login_flow();
     let stub = crate::herdr::tests::Stub::new();
@@ -4504,7 +4543,7 @@ fn the_open_dialog_starts_a_crew() {
 #[test]
 fn open_shared_session_offers_private_crew_continuation() {
     let (mut f, sid, _) = login_flow();
-    crate::sync::share(&f.app.ctx.store, &sid, "team").unwrap();
+    crate::sync::test_share(&f.app.ctx.store, &sid, "team");
     f.app.open_dialog(Some(&sid));
     assert!(!render(&mut f.app, 120, 30).contains("p private"));
     for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
@@ -4525,12 +4564,42 @@ fn open_shared_session_offers_private_crew_continuation() {
 }
 
 #[test]
+fn a_share_at_another_server_offers_the_private_crew_too() {
+    let (mut f, sid, folder) = login_flow();
+    f.app.ctx.store.conn.execute("VACUUM INTO ?1", [f.app.ctx.paths.db.to_str().unwrap()]).unwrap();
+    f.app.ctx.store = Store::open(&f.app.ctx.paths.db).unwrap();
+    add_remote_ws(&mut f.app, "team", "http://127.0.0.1:9", "rw");
+    crate::sync::share(&f.app.ctx.store, &sid, "team").unwrap();
+    f.app.ctx.store.conn.execute("UPDATE outbox SET sent_json='{\"rev\":1}'", []).unwrap();
+    // Another server is joined now: the share goes on once the first one is back.
+    join_as(&f.app, "team", "second", "alice");
+    f.app.cwd = folder.to_string_lossy().into_owned();
+    f.app.open_dialog(Some(&sid));
+    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    for (w, h) in [(120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Shared with team") && out.contains("p private"), "{w}x{h}: {out}");
+    }
+    f.app.on_key(ch('p'));
+    assert!(render(&mut f.app, 120, 30).contains("frag withdraws the session from team"));
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Pending::NewCrew(new)) = f.app.pending.take() else { panic!("no crew") };
+    assert!(new.private);
+    crate::crew::runner::Runner::create_with_privacy(
+        Store::open(&f.app.ctx.paths.db).unwrap(), &f.app.ctx.paths, CrewDef::built_in(), "default", Some(&sid), &folder, new.private,
+    ).unwrap();
+    assert_eq!(wish(&f.app, &sid), "removed");
+    join_as(&f.app, "team", "server", "alice");
+    assert!(f.app.ctx.store.session(&sid).unwrap().stays_here());
+}
+
+#[test]
 fn creating_private_crew_withdraws_own_shared_session() {
     let (f, sid, folder) = login_flow();
     // The window's store of this test is in memory; the crew needs the session on the disk.
     f.app.ctx.store.conn.execute("VACUUM INTO ?1", [f.app.ctx.paths.db.to_str().unwrap()]).unwrap();
     let store = &Store::open(&f.app.ctx.paths.db).unwrap();
-    crate::sync::share(store, &sid, "team").unwrap();
+    crate::sync::test_share(store, &sid, "team");
     crate::crew::runner::Runner::create_with_privacy(
         Store::open(&f.app.ctx.paths.db).unwrap(), &f.app.ctx.paths, crate::crew::def::CrewDef::built_in(),
         "default", Some(&sid), &folder, true,
@@ -4549,7 +4618,7 @@ fn a_started_crew_is_in_the_list_and_keeps_its_message_when_no_process_starts() 
     let (mut f, _, folder) = login_flow();
     f.app.ctx.store = Store::open(&f.app.ctx.paths.db).unwrap();
     let command = Some(db::Command::Message("go".into()));
-    f.app.execute(Pending::NewCrew(NewCrew { session: None, name: "default".into(), mode: Mode::Ask, cwd: folder, command, private: false }));
+    f.app.execute(Pending::NewCrew(NewCrew { session: None, name: "default".into(), mode: Mode::Ask, cwd: folder, command, private: false, form: None }));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while f.app.msg.as_ref().is_none_or(|msg| !msg.err) {
         assert!(std::time::Instant::now() < end, "no answer");
@@ -4566,6 +4635,54 @@ fn a_started_crew_is_in_the_list_and_keeps_its_message_when_no_process_starts() 
     f.app.poll_running();
     f.app.open_dialog(Some(&sid));
     assert!(render(&mut f.app, 120, 30).contains("❯ Crew     continue"));
+}
+
+#[test]
+fn a_crew_that_cannot_be_made_gives_the_dialog_back() {
+    let (mut f, _, folder) = login_flow();
+    f.app.cwd = folder.to_string_lossy().into_owned();
+    let ask = |f: &mut Fx| {
+        f.app.on_key(ch('n'));
+        for _ in 0..4 { f.app.on_key(code(KeyCode::Down)); }
+        type_str(&mut f.app, "a long first message");
+        f.app.on_key(code(KeyCode::Enter));
+        f.app.pending.take().expect("a crew")
+    };
+    let wait = |f: &mut Fx| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while f.app.crew_calls.under_way > 0 {
+            assert!(std::time::Instant::now() < end, "no answer");
+            f.app.tick_crew();
+        }
+    };
+    let given_back = |f: &mut Fx, why: &str| {
+        let out = render(&mut f.app, 120, 30);
+        assert!(matches!(f.app.dialog, Some(Dialog::Open(_))) && out.contains("a long first message") && out.contains(why), "{why}: {out}");
+        f.app.on_key(code(KeyCode::Esc));
+    };
+    // The folder went away before the thread looked.
+    let new = ask(&mut f);
+    std::fs::rename(&folder, folder.with_file_name("gone")).unwrap();
+    f.app.execute(new);
+    wait(&mut f);
+    given_back(&mut f, "cannot open crew folder");
+    std::fs::rename(folder.with_file_name("gone"), &folder).unwrap();
+    // The crew's definition does not load.
+    let new = ask(&mut f);
+    f.app.ctx.cfg.crews.insert("default".into(), toml::toml! { mode = "nonsense" }.into());
+    f.app.execute(new);
+    given_back(&mut f, "nonsense");
+    f.app.ctx.cfg.crews.clear();
+    // Another dialog is open: it stays, and the draft comes after it.
+    let new = ask(&mut f);
+    std::fs::rename(&folder, folder.with_file_name("gone")).unwrap();
+    f.app.execute(new);
+    f.app.on_key(ch('?'));
+    wait(&mut f);
+    assert!(matches!(f.app.dialog, Some(Dialog::Help)) && f.app.msg.as_ref().unwrap().err);
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.tick_crew();
+    given_back(&mut f, "cannot open crew folder");
 }
 
 #[test]
@@ -4606,7 +4723,7 @@ fn a_crew_can_start_private_and_refuses_teammate_crew() {
     add_remote_ws(&mut f.app, "frag-team", "http://127.0.0.1:9", "rw");
     f.app.ctx.cfg.workspaces.remote[0].projects = vec!["app".into()];
     crate::config::save_remote_workspace(&f.app.ctx.paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
-    let meta = crate::workspace::WorkspaceRuntimeMeta { joined_at: Some(1), ..Default::default() };
+    let meta = crate::workspace::WorkspaceRuntimeMeta { joined_at: Some(1), server_id: Some("server".into()), actor: Some("alice".into()), ..Default::default() };
     crate::workspace::save_workspace_state(&f.app.ctx.paths, "frag-team", meta).unwrap();
 
     // New session in team folder -> Crew row -> `p` makes it private -> Enter accepts it.

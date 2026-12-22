@@ -477,7 +477,7 @@ pub(crate) mod tests {
             projects: crate::memory::resolve_project(folder, &paths.home).keys, ..Default::default()
         };
         crate::config::save_remote_workspace(paths, &remote).unwrap();
-        crate::config::save_workspace_token(paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        crate::workspace::test_join(paths, "eng", "server", "ann");
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
             let deadline = Instant::now() + PATIENCE;
@@ -501,7 +501,8 @@ pub(crate) mod tests {
                 if assets {
                     on_assets();
                 }
-                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                let body = r#"{"server_id":"server"}"#;
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 if assets {
                     return;
                 }

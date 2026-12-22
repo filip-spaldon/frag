@@ -293,7 +293,9 @@ fn a_new_crew_in_a_teams_folder_belongs_to_the_team() {
         auto_publish = \"live\"\nallow_insecure_http = true\n";
     fs::create_dir_all(&crew.paths.config_dir).unwrap();
     fs::write(crew.paths.config_dir.join("config.toml"), team).unwrap();
-    let joined = crate::workspace::WorkspaceRuntimeMeta { joined_at: Some(1_000), ..Default::default() };
+    let joined = crate::workspace::WorkspaceRuntimeMeta {
+        joined_at: Some(1_000), server_id: Some("server".into()), actor: Some("ann".into()), ..Default::default()
+    };
     crate::workspace::save_workspace_state(&crew.paths, "eng", joined).unwrap();
     crew.open(crew_without_checks(Mode::Auto), None).unwrap();
     let row: (String, i64) = crew.store.conn.query_row("SELECT workspace, (SELECT COUNT(*) FROM outbox WHERE key=s.id) FROM sessions s WHERE id=?1",

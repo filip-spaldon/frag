@@ -1708,7 +1708,7 @@ fn apply_candidates(
                 supersedes,
                 redact: false,
             };
-            match crate::workspace::try_auto_publish_note_detailed(store, paths, cfg, ws, input) {
+            match crate::workspace::try_auto_publish_note_detailed(store, paths, &ws.name, input) {
                 crate::workspace::AutoPublishDetail::Published(_) => {
                     report.notes_created += 1;
                 }
@@ -2783,8 +2783,9 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: false,
         });
-        crate::config::save_workspace_token(&paths, "team", "frag_ws_testtoken").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "team", "frag_ws_testtoken");
         let sid = store.create_session_in("CI", &repo.to_string_lossy(), "frag", "team", "ro").unwrap();
+        crate::sync::test_share(&store, &sid, "team");
 
         let cand = ExtractCandidate {
             action: "create".into(),
@@ -2855,6 +2856,7 @@ mod tests {
         listener.set_nonblocking(false).unwrap();
         let server = std::thread::spawn(move || {
             let _ = listener.set_nonblocking(false);
+            crate::workspace::test_answer_identity(&listener);
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 let mut buf = vec![0u8; 16384];
@@ -2922,11 +2924,12 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: true,
         });
-        crate::config::save_workspace_token(&paths, "team-a", "frag_ws_team_a").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "team-a", "frag_ws_team_a");
 
         let sid = store
             .create_session_in("Team WAL discussion", &cwd, "frag", "team-a", "ro")
             .unwrap();
+        crate::sync::test_share(&store, &sid, "team-a");
         let meta = SegmentMeta { title: Some("Team WAL discussion".into()), ..Default::default() };
         let seg = store
             .upsert_segment(&SegmentUpsert {
@@ -3045,7 +3048,7 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: true,
         });
-        crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "frag-team", "frag_ws_testtoken");
 
         let sid = store
             .create_session_in("Personal note", &repo.to_string_lossy(), "frag", "personal", "private")
@@ -3103,7 +3106,7 @@ mod tests {
             role: "rw".into(),
             ..Default::default()
         });
-        crate::config::save_workspace_token(&paths, "team-a", "frag_ws_team_a").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "team-a", "frag_ws_team_a");
         let sid = store.create_session_in("Mine", "/w/app", "frag", "team-a", "private").unwrap();
         let candidate = ExtractCandidate {
             action: "create".into(),
@@ -3127,6 +3130,7 @@ mod tests {
         let personal = store.create_session_in("P", "/p", "frag", "personal", "private").unwrap();
         let private_team = store.create_session_in("PT", "/p", "frag", "eng", "private").unwrap();
         let shared_team = store.create_session_in("ST", "/p", "frag", "eng", "ro").unwrap();
+        crate::sync::test_share(&store, &shared_team, "eng");
 
         assert_eq!(team_publish_workspace(&store, None), None);
         assert_eq!(team_publish_workspace(&store, Some(&personal)), None);

@@ -983,15 +983,21 @@ fn sharing_line(app: &App, s: &SessionRow) -> Option<Line<'static>> {
             None => Line::styled("private · this session stays on this machine", theme::dim()),
         },
         _ if s.sync_status == "secret_blocked" => {
-            let reason = crate::sync::blocked_reason(&app.ctx.store, &s.workspace, &s.id).ok().flatten();
+            let reason = crate::sync::last_error(&app.ctx.store, &s.workspace, &s.id).ok().flatten();
             let reason = reason.map(|r| format!(" · {r}")).unwrap_or_default();
             Line::styled(format!("not shared: secret{reason}"), theme::err())
         }
         _ if s.stays_here() => {
             let key = app.ctx.cfg.keys.get(KeyAction::Share);
-            Line::styled(format!("not shared here · was for another server · {key} shares it"), theme::dim())
+            Line::styled(format!("not shared here · was for another server or account · {key} shares it"), theme::dim())
         }
-        _ => Line::styled(format!("team · {}", s.workspace), theme::ok()),
+        // Made private before with an account or server that is not joined now, and shared again since.
+        _ => match crate::sync::removal_state(&app.ctx.store, &app.ctx.paths, &s.workspace, &s.id).ok().flatten() {
+            Some(crate::sync::RemovalState::Failed(why)) => {
+                Line::styled(format!("team · {} · an earlier copy is still to be removed: {why}", s.workspace), theme::warn())
+            }
+            _ => Line::styled(format!("team · {}", s.workspace), theme::ok()),
+        },
     })
 }
 

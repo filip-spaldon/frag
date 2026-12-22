@@ -71,9 +71,6 @@ pub struct SegmentRow {
     pub author: Option<String>,
 }
 
-/// `sync_status` of a session that was shared with another server than the one its workspace is joined to now.
-pub const NOT_HERE: &str = "not_here";
-
 #[derive(Clone, Debug)]
 pub struct SessionRow {
     pub id: String,
@@ -94,6 +91,9 @@ pub struct SessionRow {
     pub hidden: Option<String>,
     pub workspace: String,
     pub share_mode: String,
+    /// The user shared it at the server and account its workspace is joined to now.
+    pub shared_here: bool,
+    /// The id of that copy.
     pub remote_snap_id: Option<String>,
     pub sync_status: String,
     pub redact_on_push: bool,
@@ -104,7 +104,7 @@ pub struct SessionRow {
 impl SessionRow {
     /// The team's server is to know nothing of it.
     pub fn stays_here(&self) -> bool {
-        self.share_mode == "private" || self.sync_status == NOT_HERE
+        self.share_mode == "private" || !self.shared_here
     }
 }
 
@@ -984,7 +984,7 @@ impl Store {
     /// Keeps a session on this machine and forgets its copy on the server.
     pub fn set_session_private(&self, sid: &str) -> Result<()> {
         let n = self.conn.execute(
-            "UPDATE sessions SET share_mode='private', remote_snap_id=NULL, updated_at=?2, held_by=NULL WHERE id=?1",
+            "UPDATE sessions SET share_mode='private', updated_at=?2, held_by=NULL WHERE id=?1",
             params![sid, now_ms()],
         )?;
         if n == 0 {
@@ -1387,7 +1387,8 @@ impl Store {
             "SELECT DISTINCT {SESSION_CWD}
              FROM sessions s
              WHERE s.status IN ('active', 'archived')
-               AND (s.share_mode = 'private' OR s.workspace = 'personal' OR s.sync_status = '{NOT_HERE}')
+               AND (s.share_mode = 'private' OR s.workspace = 'personal'
+                    OR NOT EXISTS (SELECT 1 FROM shared_here h WHERE h.workspace=s.workspace AND h.key=s.id))
                AND COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) >= ?1
              UNION SELECT cwd FROM private_starts WHERE started_at >= ?1 OR ended_at >= ?1 OR ended_at IS NULL"
         );
@@ -1420,11 +1421,12 @@ impl Store {
                     s.hidden,
                     s.workspace,
                     s.share_mode,
-                    s.remote_snap_id,
+                    h.key IS NOT NULL,
+                    h.snapshot,
                     s.sync_status,
                     s.redact_on_push,
                     s.held_by IS NOT NULL
-             FROM sessions s {where_}
+             FROM sessions s LEFT JOIN shared_here h ON h.workspace=s.workspace AND h.key=s.id {where_}
              ORDER BY COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) DESC{limit}",
         );
         let mut st = self.conn.prepare(&sql)?;
@@ -1451,10 +1453,11 @@ impl Store {
                 hidden: r.get(13)?,
                 workspace: r.get(14)?,
                 share_mode: r.get(15)?,
-                remote_snap_id: r.get(16)?,
-                sync_status: r.get(17)?,
-                redact_on_push: r.get::<_, i64>(18)? != 0,
-                held: r.get(19)?,
+                shared_here: r.get(16)?,
+                remote_snap_id: r.get(17)?,
+                sync_status: r.get(18)?,
+                redact_on_push: r.get::<_, i64>(19)? != 0,
+                held: r.get(20)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1953,7 +1956,7 @@ mod tests {
         assert_eq!(version, 10);
         for name in [
             "meta", "sessions", "segments", "items", "ingest_state", "items_fts",
-            "agent_links", "starts", "private_starts", "outbox", "crews", "crew_roles", "crew_jobs", "crew_events",
+            "agent_links", "starts", "private_starts", "outbox", "team_accounts", "crews", "crew_roles", "crew_jobs", "crew_events",
             "crew_inbox", "crew_native_sessions", "memory_pages", "memory_file_hashes",
             "memory_tags", "memory_projects", "memory_links", "memory_access_log",
             "memory_capture", "memory_fts", "memory_topics", "shared_sessions_cache",

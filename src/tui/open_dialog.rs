@@ -12,6 +12,7 @@ use crate::running::{self, Running};
 use crate::cli::Ctx;
 use crate::config::KeyAction;
 use crate::store::SharedSessionCacheRow;
+use crate::sync::{self, SavedShare};
 use crate::{git, launch, open, teammate, workspace};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Span};
@@ -26,6 +27,7 @@ pub enum Focus {
     Message,
 }
 
+#[derive(Clone, Debug)]
 pub struct AgentRow {
     pub agent: AgentKind,
     /// The native session it continues; without one it starts anew.
@@ -37,6 +39,7 @@ pub struct AgentRow {
 }
 
 /// The row below the agents: a crew for the session.
+#[derive(Clone, Debug)]
 pub struct CrewRow {
     pub names: Vec<String>,
     pub at: usize,
@@ -47,6 +50,7 @@ pub struct CrewRow {
     warned: bool,
 }
 
+#[derive(Clone, Debug)]
 pub struct OpenForm {
     /// `None`: a new session, in the folder typed.
     pub session: Option<String>,
@@ -58,8 +62,8 @@ pub struct OpenForm {
     pub folder: Input,
     /// The team that reads a new session in that folder, unless it is `private`.
     pub team: Option<String>,
-    /// The team that reads the session already. A crew can go on with it in private.
-    pub shared: Option<String>,
+    /// The team that has the session already, or gets it again with another account. A crew can go on with it in private.
+    pub shared: Option<SavedShare>,
     pub private: bool,
     /// A new agent gets a handoff.
     pub handoff: bool,
@@ -90,7 +94,7 @@ impl OpenForm {
 
     /// The team that would read what the chosen row starts, where the user can still say no.
     fn reader(&self) -> Option<&String> {
-        self.team.as_ref().or_else(|| self.shared.as_ref().filter(|_| self.on_crew() && self.crew.state.is_none()))
+        self.team.as_ref().or_else(|| self.shared.as_ref().filter(|_| self.on_crew() && self.crew.state.is_none()).map(|share| &share.team))
     }
 
     fn step(&mut self, down: bool) {
@@ -214,7 +218,7 @@ impl App {
             place,
             folder: if session.is_none() { crate::cli::home_rel(&self.ctx.paths, &self.cwd).into() } else { Input::default() },
             team: None,
-            shared: session.map(|sid| crate::sync::shared_with(&self.ctx.store, sid)).transpose()?.flatten(),
+            shared: session.map(|sid| sync::saved_share(&self.ctx.store, sid)).transpose()?.flatten(),
             private: false,
             handoff: row.as_ref().is_some_and(|s| !s.chain.is_empty()),
             rows,
@@ -339,7 +343,8 @@ impl App {
                 Ok(cwd) => {
                     let name = f.crew.names[f.crew.at].clone();
                     let private = f.private && f.reader().is_some();
-                    self.pending = Some(Pending::NewCrew(NewCrew { session: f.session.clone(), name, mode: f.crew.mode, cwd, command, private }));
+                    let (session, mode) = (f.session.clone(), f.crew.mode);
+                    self.pending = Some(Pending::NewCrew(NewCrew { session, name, mode, cwd, command, private, form: Some(f) }));
                     return;
                 }
                 Err(e) => f.error = Some(format!("{e:#}")),
@@ -460,6 +465,8 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
             Line::raw(format!("Private: frag withdraws the session from {team}"))
         } else if f.private {
             Line::raw("Private: stays on this machine")
+        } else if f.team.is_none() && f.shared.as_ref().is_some_and(|share| !share.here) {
+            Line::styled(format!("Shared with {team} as another account or on another server"), theme::warn())
         } else {
             Line::styled(format!("The team {team} reads this session"), theme::ok())
         });

@@ -332,6 +332,15 @@ pub struct WorkspaceRuntimeMeta {
     pub joined_at: Option<i64>,
     /// The user read what a shared session sends.
     pub share_notice_seen: bool,
+    /// The id the joined server gave itself. Without it (while a join runs, or after one of an older frag) nothing is
+    /// asked of or sent to the team.
+    pub server_id: Option<String>,
+}
+
+impl WorkspaceRuntimeMeta {
+    pub(crate) fn destination(&self, url: &str) -> Option<sync::Destination> {
+        Some(sync::Destination { server: self.server_id.clone()?, actor: self.actor.clone()?, url: url.trim_end_matches('/').into() })
+    }
 }
 
 fn workspace_state_file(paths: &Paths) -> PathBuf {
@@ -845,11 +854,6 @@ fn parse_api_error(status: u16, body: &str) -> anyhow::Error {
     }
 }
 
-/// One request to a workspace server: status and body, or why it could not be asked.
-pub(crate) fn request(ws: &RemoteWorkspaceCfg, token: &str, method: &str, path: &str, body: &Value) -> Result<(u16, String)> {
-    curl_request(target_for(ws, token, DEFAULT_HTTP_TIMEOUT_SECS), method, path, Some(body))
-}
-
 fn ensure_success(status: u16, body: &str) -> Result<()> {
     if (200..300).contains(&status) {
         Ok(())
@@ -872,24 +876,87 @@ fn target_for<'a>(
     }
 }
 
-pub(crate) fn find_remote_and_token<'a>(
-    paths: &Paths,
-    cfg: &'a Config,
-    ws_name: &str,
-) -> Result<(&'a RemoteWorkspaceCfg, String)> {
-    let ws = cfg
-        .workspaces
-        .remote
-        .iter()
-        .find(|w| w.name == ws_name)
-        .with_context(|| format!("remote workspace '{ws_name}' is not configured (run `frag workspace join` first)"))?;
-    let tokens = config::load_workspace_tokens(paths);
-    let token = tokens
-        .get(ws_name)
-        .cloned()
-        .filter(|t| !t.trim().is_empty())
-        .with_context(|| format!("missing token for workspace '{ws_name}' in {}", paths.workspace_tokens_file().display()))?;
-    Ok((ws, token))
+/// All that a request to a team needs, read together: the address with its token, the server and the account they are
+/// of, and the secret patterns. Load it for each request: another process may join the workspace again at any time.
+pub(crate) struct Binding {
+    pub ws: RemoteWorkspaceCfg,
+    pub meta: WorkspaceRuntimeMeta,
+    pub redact_patterns: Vec<String>,
+    token: String,
+    destination: sync::Destination,
+}
+
+pub(crate) fn unknown_server(ws: &str) -> String {
+    format!("frag does not know which server workspace '{ws}' was joined to; run `frag workspace join` again")
+}
+
+impl Binding {
+    /// `None` when there is no token: the team is not asked.
+    pub(crate) fn find(paths: &Paths, name: &str) -> Result<Option<Self>> {
+        // A join takes the identity out first and writes the new one last, so what is read between two equal ones
+        // belongs to it.
+        for look in 0..5 {
+            if look > 0 { std::thread::sleep(std::time::Duration::from_millis(20)); }
+            let before = load_workspace_state(paths, name);
+            let cfg = Config::load(paths)?;
+            let ws = cfg.workspaces.remote.into_iter().find(|ws| ws.name == name)
+                .with_context(|| format!("remote workspace '{name}' is not configured (run `frag workspace join` first)"))?;
+            let token = config::load_workspace_tokens(paths).remove(name).filter(|token| !token.trim().is_empty());
+            let meta = load_workspace_state(paths, name);
+            let Some(token) = token else { return Ok(None) };
+            let Some(destination) = meta.destination(&ws.url) else { continue };
+            if (&before.server_id, &before.actor, before.joined_at) == (&meta.server_id, &meta.actor, meta.joined_at) {
+                return Ok(Some(Self { ws, meta, redact_patterns: cfg.memory.redact_patterns, token, destination }));
+            }
+        }
+        bail!(unknown_server(name))
+    }
+
+    pub(crate) fn load(paths: &Paths, name: &str) -> Result<Self> {
+        Self::find(paths, name)?
+            .with_context(|| format!("missing token for workspace '{name}' in {}", paths.workspace_tokens_file().display()))
+    }
+
+    pub(crate) fn destination(&self) -> sync::Destination {
+        self.destination.clone()
+    }
+
+    pub(crate) fn firewall(&self) -> Firewall {
+        build_firewall(&self.meta.extra_patterns, &self.redact_patterns)
+    }
+
+    fn target(&self, timeout_secs: u64) -> HttpTarget<'_> {
+        target_for(&self.ws, &self.token, timeout_secs)
+    }
+
+    /// One request: status and body, or why the server could not be asked.
+    pub(crate) fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, String)> {
+        curl_request(self.target(DEFAULT_HTTP_TIMEOUT_SECS), method, path, body)
+    }
+
+    /// Asks the server who it is, before anything of the user goes there, and what it says about the workspace.
+    pub(crate) fn verify(&self) -> Result<Option<RemoteWorkspaceSummary>> {
+        let (server, teams) = ask_server(self.target(DEFAULT_HTTP_TIMEOUT_SECS))?;
+        if server != self.destination.server {
+            bail!(
+                "another server answers at {} than the one workspace '{}' was joined to, so nothing is sent; run `frag workspace join` again if that is right",
+                self.ws.url, self.ws.name
+            );
+        }
+        Ok(teams.into_iter().find(|team| team.id == self.ws.name))
+    }
+}
+
+/// The server's own id and the workspaces the token may see.
+fn ask_server(target: HttpTarget<'_>) -> Result<(String, Vec<RemoteWorkspaceSummary>)> {
+    let (status, body) = curl_request(target, "GET", "/admin/api/workspaces", None)?;
+    ensure_pull_success(status, &body)?;
+    let val: Value = serde_json::from_str(&body).context("parsing /admin/api/workspaces response")?;
+    let id = val["server_id"].as_str().map(str::trim).filter(|id| !id.is_empty())
+        .with_context(|| format!("the server at {} does not say which one it is, so nothing is sent; update frag-server", target.url))?;
+    let teams = val["workspaces"].as_array().into_iter().flatten()
+        .filter_map(|team| serde_json::from_value(team.clone()).ok()).collect();
+    Ok((id.to_string(), teams))
 }
 
 /* ==================== GATE 1 FIREWALL ==================== */
@@ -910,11 +977,6 @@ pub fn build_firewall(extra_patterns: &[CustomRule], local_redact_patterns: &[St
         strip_local_paths: true,
         strip_origin_session: true,
     })
-}
-
-fn firewall_for_workspace(paths: &Paths, cfg: &Config, ws_name: &str) -> Firewall {
-    let meta = load_workspace_state(paths, ws_name);
-    build_firewall(&meta.extra_patterns, &cfg.memory.redact_patterns)
 }
 
 #[derive(Clone, Debug)]
@@ -1206,18 +1268,8 @@ pub fn join_workspace(
         .to_string();
     let actor = me.username.filter(|actor| !actor.trim().is_empty()).context("server did not identify workspace actor")?;
 
-    let (ws_st, ws_body) = curl_request(target, "GET", "/admin/api/workspaces", None)?;
-    ensure_success(ws_st, &ws_body)?;
-    let ws_val: Value = serde_json::from_str(&ws_body)
-        .context("parsing /admin/api/workspaces response")?;
-    let summaries: Vec<RemoteWorkspaceSummary> = ws_val
-        .get("workspaces")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .context("decoding workspace summary list")?
-        .unwrap_or_default();
-    let summary = summaries
+    let (server, teams) = ask_server(target)?;
+    let summary = teams
         .into_iter()
         .find(|w| w.id == ws_id)
         .with_context(|| format!("workspace '{ws_id}' not accessible with this token"))?;
@@ -1232,18 +1284,13 @@ pub fn join_workspace(
     let lock = sync::workspace_lock(paths, &ws_id)?;
     lock.try_lock().context("workspace sync is running; retry join after it finishes")?;
     let tx = store.immediate_tx()?;
-    let previous = Config::load(paths)?;
-    let previous_actor = load_workspace_state(paths, &ws_id).actor;
-    let previous_url = previous.workspaces.remote.iter().find(|ws| ws.name == ws_id).map(|ws| ws.url.as_str());
-    sync::check_join_identity(&tx, &ws_id, &url, &actor, previous_url.zip(previous_actor.as_deref()))?;
-    if previous_actor.as_deref() != Some(&actor) || previous_url != Some(url.as_str()) {
-        clear_cached_briefs(&tx, &ws_id)?;
-        // An interrupted rejoin must not pair its replacement token with the old actor.
-        let mut state = load_workspace_state(paths, &ws_id);
-        state.actor = None;
-        save_workspace_state(paths, &ws_id, state)?;
-    }
-    sync::joined(&tx, &ws_id, previous_url, &sync::Destination::new(&url, &actor))?;
+    let destination = sync::Destination { server, actor: actor.clone(), url: url.trim_end_matches('/').into() };
+    sync::check_join_identity(&tx, &ws_id, &destination)?;
+    clear_cached_briefs(&tx, &ws_id)?;
+    // An interrupted join must not pair its new token with the old address or account.
+    let before = load_workspace_state(paths, &ws_id);
+    save_workspace_state(paths, &ws_id, WorkspaceRuntimeMeta { server_id: None, actor: None, ..before })?;
+    sync::set_here(&tx, &ws_id, Some(&destination))?;
     config::save_workspace_token(paths, &ws_id, token)?;
     config::save_remote_workspace(paths, &final_cfg)?;
     save_workspace_state(
@@ -1259,24 +1306,13 @@ pub fn join_workspace(
             auth_error: None,
             // Only sessions started from now on are bound; see `workspace_of_new_session`.
             joined_at: Some(now_ms()),
-            share_notice_seen: load_workspace_state(paths, &ws_id).share_notice_seen,
+            // `save_workspace_state` keeps an earlier yes.
+            share_notice_seen: false,
+            server_id: Some(destination.server),
         },
     )?;
-
-    let mut refreshed_cfg = cfg.clone();
-    if let Some(existing) = refreshed_cfg
-        .workspaces
-        .remote
-        .iter_mut()
-        .find(|w| w.name == ws_id)
-    {
-        *existing = final_cfg.clone();
-    } else {
-        refreshed_cfg.workspaces.remote.push(final_cfg.clone());
-    }
-
     tx.commit()?;
-    let sync_rep = pull_with_token(store, paths, &final_cfg, token)?;
+    let sync_rep = pull_with(store, paths, &Binding::load(paths, &ws_id)?)?;
 
     Ok(JoinResult {
         workspace: ws_id,
@@ -1305,9 +1341,7 @@ pub fn sync_all_workspaces(
         if !lock.wait()? {
             return Err(SyncBusy.into());
         }
-        let current = Config::load(paths)?;
-        let (ws, token) = find_remote_and_token(paths, &current, ws_name)?;
-        reports.push(pull_with_token(store, paths, ws, &token)?);
+        reports.push(pull_with(store, paths, &Binding::load(paths, ws_name)?)?);
     }
     Ok(reports)
 }
@@ -1343,43 +1377,32 @@ impl std::fmt::Display for SyncUnauthorized {
 
 impl std::error::Error for SyncUnauthorized {}
 
-fn pull_with_token(
-    store: &Store,
-    paths: &Paths,
-    ws: &RemoteWorkspaceCfg,
-    token: &str,
-) -> Result<SyncWorkspaceReport> {
-    match pull_workspace(store, paths, ws, token) {
-        Err(err) if err.is::<SyncUnauthorized>() => Err(anyhow::anyhow!(record_auth_failure(paths, &ws.name)?)),
+pub(crate) fn refused_token(err: &anyhow::Error) -> bool {
+    err.is::<SyncUnauthorized>()
+}
+
+fn pull_with(store: &Store, paths: &Paths, binding: &Binding) -> Result<SyncWorkspaceReport> {
+    match pull_workspace(store, paths, binding) {
+        Err(err) if refused_token(&err) => Err(anyhow::anyhow!(record_auth_failure(paths, &binding.ws.name)?)),
         result => result,
     }
 }
 
-fn pull_workspace(store: &Store, paths: &Paths, ws: &RemoteWorkspaceCfg, token: &str) -> Result<SyncWorkspaceReport> {
+fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<SyncWorkspaceReport> {
+    let ws = &binding.ws;
     let ws_id = validate_path_segment("workspace", &ws.name)?;
-    let target = target_for(ws, token, DEFAULT_HTTP_TIMEOUT_SECS);
-    let mut runtime = load_workspace_state(paths, &ws_id);
-    if let Some(actor) = &runtime.actor {
-        sync::change_identity(store, &ws_id, &sync::Destination::new(&ws.url, actor))?;
+    let target = binding.target(DEFAULT_HTTP_TIMEOUT_SECS);
+    let mut runtime = binding.meta.clone();
+    // Nothing of another server gets into this workspace; its policy and patterns come with the answer.
+    if let Some(sum) = binding.verify()? {
+        runtime.secret_policy = sum.secret_policy;
+        runtime.auto_publish = sum.auto_publish;
+        runtime.extra_patterns = sum.extra_patterns;
     }
-
-    // Refresh workspace firewall policy / extra_patterns when accessible.
-    if let Ok((st, body)) = curl_request(target, "GET", "/admin/api/workspaces", None)
-        && (200..300).contains(&st)
-        && let Ok(val) = serde_json::from_str::<Value>(&body)
-        && let Some(arr) = val.get("workspaces").and_then(Value::as_array)
-    {
-        for item in arr {
-            if let Ok(sum) = serde_json::from_value::<RemoteWorkspaceSummary>(item.clone())
-                && sum.id == ws_id
-            {
-                runtime.secret_policy = sum.secret_policy;
-                runtime.auto_publish = sum.auto_publish;
-                runtime.extra_patterns = sum.extra_patterns;
-                break;
-            }
-        }
-    }
+    let here = binding.destination();
+    let tx = store.immediate_tx()?;
+    sync::set_here(&tx, &ws_id, Some(&here))?;
+    tx.commit()?;
 
     const NOTES_PAGE_LIMIT: usize = 1000;
     let topic_filters: Vec<Option<&str>> = if ws.topics.is_empty() {
@@ -1470,7 +1493,7 @@ fn pull_workspace(store: &Store, paths: &Paths, ws: &RemoteWorkspaceCfg, token: 
     let mut withdrawals = HashSet::new();
     for sum in &summaries {
         if let Some(source) = &sum.source_id
-            && sync::withdraw_restored(store, ws, &sum.shared_by, source, sum.rev, &sum.id, runtime.actor.as_deref())?
+            && sync::withdraw_restored(store, &ws_id, &here, &sum.shared_by, source, sum.rev, &sum.id)?
         {
             withdrawals.insert(sum.id.clone());
         }
@@ -1589,11 +1612,11 @@ pub(crate) fn remove_workspace_confirmed(
     tx.execute("DELETE FROM memory_pages WHERE workspace = ?1", [trimmed])?;
     tx.execute("DELETE FROM shared_sessions_cache WHERE workspace = ?1", [trimmed])?;
     tx.execute("DELETE FROM outbox WHERE workspace = ?1", [trimmed])?;
+    sync::set_here(&tx, trimmed, None)?;
     tx.execute(
         "UPDATE sessions
          SET workspace = 'personal',
              share_mode = 'private',
-             remote_snap_id = NULL,
              held_by = NULL,
              sync_status = ''
          WHERE workspace = ?1",
@@ -1744,12 +1767,12 @@ pub fn cache_remote_session_record(
 pub fn publish_note(
     store: &Store,
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     input: PublishNoteInput,
     dry_run: bool,
 ) -> Result<PublishOutcome> {
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
+    let binding = Binding::load(paths, ws_name)?;
+    let ws = &binding.ws;
     let _ = validate_server_url(&ws.url, ws.allow_insecure_http)?;
 
     if AccessRole::parse(&ws.role) == Some(AccessRole::Ro) {
@@ -1759,8 +1782,7 @@ pub fn publish_note(
         );
     }
 
-    let fw = firewall_for_workspace(paths, cfg, &ws.name);
-    let (sanitized, redacted_count, stripped_count) = scan_note_gate1(&fw, &input)?;
+    let (sanitized, redacted_count, stripped_count) = scan_note_gate1(&binding.firewall(), &input)?;
 
     if dry_run {
         return Ok(PublishOutcome {
@@ -1787,8 +1809,8 @@ pub fn publish_note(
 
     let ws_id = validate_path_segment("workspace", &ws.name)?;
     let path = format!("/v1/workspaces/{}/notes", pct_encode(&ws_id));
-    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
-    let (status, resp_body) = curl_request(target, "POST", &path, Some(&req_body))?;
+    binding.verify()?;
+    let (status, resp_body) = binding.request("POST", &path, Some(&req_body))?;
     ensure_success(status, &resp_body)?;
 
     let note: RemoteNoteRecord =
@@ -1823,12 +1845,16 @@ pub enum AutoPublishOutcome {
 /// The effective `auto_publish` mode for `ws`: the stricter of the local config and the last
 /// synced server setting (`Manual` > `Review` > `Live`).
 pub fn effective_auto_publish(paths: &Paths, ws: &RemoteWorkspaceCfg) -> AutoPublishMode {
+    stricter_auto_publish(ws, &load_workspace_state(paths, &ws.name))
+}
+
+fn stricter_auto_publish(ws: &RemoteWorkspaceCfg, meta: &WorkspaceRuntimeMeta) -> AutoPublishMode {
     let rank = |m: AutoPublishMode| match m {
         AutoPublishMode::Live => 0u8,
         AutoPublishMode::Review => 1,
         AutoPublishMode::Manual => 2,
     };
-    let server = AutoPublishMode::parse(&load_workspace_state(paths, &ws.name).auto_publish);
+    let server = AutoPublishMode::parse(&meta.auto_publish);
     match server {
         Some(srv) if rank(srv) > rank(ws.auto_publish) => srv,
         _ => ws.auto_publish,
@@ -1840,11 +1866,14 @@ pub fn effective_auto_publish(paths: &Paths, ws: &RemoteWorkspaceCfg) -> AutoPub
 pub fn try_auto_publish_note_detailed(
     store: &Store,
     paths: &Paths,
-    cfg: &Config,
-    ws: &RemoteWorkspaceCfg,
+    ws_name: &str,
     input: PublishNoteInput,
 ) -> AutoPublishDetail {
-    if effective_auto_publish(paths, ws) == AutoPublishMode::Manual {
+    let Ok(Some(binding)) = Binding::find(paths, ws_name) else {
+        return AutoPublishDetail::Skipped;
+    };
+    let ws = &binding.ws;
+    if stricter_auto_publish(ws, &binding.meta) == AutoPublishMode::Manual {
         return AutoPublishDetail::Skipped;
     }
     let Some(role) = AccessRole::parse(&ws.role) else {
@@ -1853,10 +1882,6 @@ pub fn try_auto_publish_note_detailed(
     if !matches!(role, AccessRole::Rw | AccessRole::Admin) {
         return AutoPublishDetail::Skipped;
     }
-    let tokens = config::load_workspace_tokens(paths);
-    let Some(token) = tokens.get(&ws.name).filter(|t| !t.trim().is_empty()) else {
-        return AutoPublishDetail::Skipped;
-    };
     if validate_server_url(&ws.url, ws.allow_insecure_http).is_err() {
         return AutoPublishDetail::Skipped;
     }
@@ -1865,8 +1890,7 @@ pub fn try_auto_publish_note_detailed(
         redact: false,
         ..input
     };
-    let fw = firewall_for_workspace(paths, cfg, &ws.name);
-    let sanitized = match scan_note_gate1(&fw, &strict_input) {
+    let sanitized = match scan_note_gate1(&binding.firewall(), &strict_input) {
         Ok((s, _, _)) => s,
         Err(err) => {
             if let Some(blocked) = err.downcast_ref::<SecretBlockedError>() {
@@ -1891,8 +1915,10 @@ pub fn try_auto_publish_note_detailed(
         "redact": false,
     });
     let path = format!("/v1/workspaces/{}/notes", pct_encode(&ws_id));
-    let target = target_for(ws, token, DEFAULT_HTTP_TIMEOUT_SECS);
-    let Ok((status, resp_body)) = curl_request(target, "POST", &path, Some(&req_body)) else {
+    if binding.verify().is_err() {
+        return AutoPublishDetail::Skipped;
+    }
+    let Ok((status, resp_body)) = binding.request("POST", &path, Some(&req_body)) else {
         return AutoPublishDetail::Skipped;
     };
     if status == 422 {
@@ -1921,20 +1947,18 @@ pub fn try_auto_publish_note_detailed(
 pub fn try_auto_publish_note(
     store: &Store,
     paths: &Paths,
-    cfg: &Config,
-    ws: &RemoteWorkspaceCfg,
+    ws_name: &str,
     input: PublishNoteInput,
 ) -> AutoPublishOutcome {
-    match try_auto_publish_note_detailed(store, paths, cfg, ws, input) {
+    match try_auto_publish_note_detailed(store, paths, ws_name, input) {
         AutoPublishDetail::Published(id) => AutoPublishOutcome::Published(id),
         AutoPublishDetail::QuarantinedSecrets(_) => AutoPublishOutcome::QuarantinedSecrets,
         AutoPublishDetail::Skipped => AutoPublishOutcome::Skipped,
     }
 }
 
-pub fn search_workspace(
-    ws: &RemoteWorkspaceCfg,
-    token: &str,
+pub(crate) fn search_workspace(
+    binding: &Binding,
     query: &str,
     topic: Option<&str>,
     project: Option<&str>,
@@ -1947,44 +1971,37 @@ pub fn search_workspace(
         "kinds": ["note"],
         "limit": limit.clamp(1, 100),
     });
-    post_search(ws, token, &req_body)
+    post_search(binding, &req_body)
 }
 
 /// Searches the turns of the team's shared sessions on the server.
 pub fn search_remote_sessions(
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     query: &str,
     limit: usize,
 ) -> Result<Vec<RemoteSessionHit>> {
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
     let req_body = json!({ "query": query, "kinds": ["session"], "limit": limit.clamp(1, 100) });
-    post_search(ws, &token, &req_body)
+    post_search(&Binding::load(paths, ws_name)?, &req_body)
 }
 
 fn post_search<T: serde::de::DeserializeOwned>(
-    ws: &RemoteWorkspaceCfg,
-    token: &str,
+    binding: &Binding,
     req_body: &Value,
 ) -> Result<Vec<T>> {
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
+    let ws_id = validate_path_segment("workspace", &binding.ws.name)?;
     let path = format!("/v1/workspaces/{}/search", pct_encode(&ws_id));
-    let target = target_for(ws, token, SEARCH_HTTP_TIMEOUT_SECS);
-    let (status, resp_body) = curl_request(target, "POST", &path, Some(req_body))?;
+    let (status, resp_body) = curl_request(binding.target(SEARCH_HTTP_TIMEOUT_SECS), "POST", &path, Some(req_body))?;
     ensure_success(status, &resp_body)?;
     let val: Value = serde_json::from_str(&resp_body).context("parsing workspace search response")?;
     Ok(val.get("hits").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default())
 }
 
-pub fn list_workspace_topics(
-    ws: &RemoteWorkspaceCfg,
-    token: &str,
-) -> Result<Vec<RemoteTopicSummary>> {
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
+pub fn list_workspace_topics(paths: &Paths, ws_name: &str) -> Result<Vec<RemoteTopicSummary>> {
+    let binding = Binding::load(paths, ws_name)?;
+    let ws_id = validate_path_segment("workspace", ws_name)?;
     let path = format!("/v1/workspaces/{}/topics", pct_encode(&ws_id));
-    let target = target_for(ws, token, DEFAULT_HTTP_TIMEOUT_SECS);
-    let (status, body) = curl_request(target, "GET", &path, None)?;
+    let (status, body) = binding.request("GET", &path, None)?;
     ensure_success(status, &body)?;
     let val: Value = serde_json::from_str(&body).context("parsing workspace topics response")?;
     let topics: Vec<RemoteTopicSummary> = val
@@ -1998,19 +2015,19 @@ pub fn list_workspace_topics(
 
 pub fn fetch_topic_brief(
     store: &Store,
-    ws: &RemoteWorkspaceCfg,
-    token: &str,
+    paths: &Paths,
+    ws_name: &str,
     slug: &str,
 ) -> Result<RemoteTopicBrief> {
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
+    let binding = Binding::load(paths, ws_name)?;
+    let ws_id = validate_path_segment("workspace", ws_name)?;
     let clean_slug = validate_path_segment("topic", slug)?.to_ascii_lowercase();
     let path = format!(
         "/v1/workspaces/{}/topics/{}/brief",
         pct_encode(&ws_id),
         pct_encode(&clean_slug)
     );
-    let target = target_for(ws, token, DEFAULT_HTTP_TIMEOUT_SECS);
-    let (status, body) = curl_request(target, "GET", &path, None)?;
+    let (status, body) = binding.request("GET", &path, None)?;
     ensure_success(status, &body)?;
     let brief: RemoteTopicBrief =
         serde_json::from_str(&body).context("parsing topic brief response")?;
@@ -2229,20 +2246,20 @@ pub(crate) fn private_today(store: &Store, paths: &Paths, dir: &Path, now: i64) 
 pub fn team_project_brief(
     store: &Store,
     paths: &Paths,
-    cfg: &Config,
     cwd: &Path,
     goal: Option<&str>,
     now_ms: i64,
 ) -> Result<Option<String>> {
     let scope = resolve_project(cwd, &paths.home);
-    let Some(ws) = cfg.workspace_for(&scope.keys) else {
+    let cfg = Config::load(paths)?;
+    let Some(team) = cfg.workspace_for(&scope.keys) else {
         return Ok(None);
     };
-    let epoch = brief_cache_epoch(store, ws)?;
-    let tokens = config::load_workspace_tokens(paths);
-    let Some(token) = tokens.get(&ws.name).filter(|token| !token.trim().is_empty()) else {
+    let epoch = brief_cache_epoch(store, team)?;
+    let Some(binding) = Binding::find(paths, &team.name)? else {
         return Ok(None);
     };
+    let ws = &binding.ws;
     let ws_id = validate_path_segment("workspace", &ws.name)?;
     let path = format!("/v1/workspaces/{}/brief", pct_encode(&ws_id));
     let bound_key = project_key_for_workspace(ws, &scope).context("missing bound project key")?;
@@ -2255,9 +2272,8 @@ pub fn team_project_brief(
     } else {
         bound_key
     };
-    let meta = load_workspace_state(paths, &ws.name);
-    let fw = build_firewall(&meta.extra_patterns, &cfg.memory.redact_patterns);
-    let policy = if meta.secret_policy.eq_ignore_ascii_case("redact") { ScanPolicy::Redact } else { ScanPolicy::Strict };
+    let fw = binding.firewall();
+    let policy = if binding.meta.secret_policy.eq_ignore_ascii_case("redact") { ScanPolicy::Redact } else { ScanPolicy::Strict };
     let goal = goal.filter(|_| !private_today(store, paths, cwd, now_ms))
         .and_then(|goal| {
             let report = fw.scan(goal, policy);
@@ -2267,8 +2283,7 @@ pub fn team_project_brief(
         Some(goal) => json!({ "project": project, "goal": goal }),
         None => json!({ "project": project }),
     };
-    let target = target_for(ws, token, BRIEF_HTTP_TIMEOUT_SECS);
-    let failed = match curl_request(target, "POST", &path, Some(&req)) {
+    let failed = match curl_request(binding.target(BRIEF_HTTP_TIMEOUT_SECS), "POST", &path, Some(&req)) {
         Ok((status, body)) if !(500..600).contains(&status) => {
             anyhow::ensure!((200..300).contains(&status), "HTTP {status}");
             let val: Option<Value> = serde_json::from_str(&body).ok();
@@ -2522,7 +2537,8 @@ pub fn workspace_of_new_session(cfg: &Config, paths: &Paths, cwd: &Path, started
     if !writes || effective_auto_publish(paths, ws) == AutoPublishMode::Manual {
         return None;
     }
-    let joined = load_workspace_state(paths, &ws.name).joined_at?;
+    let state = load_workspace_state(paths, &ws.name);
+    let joined = state.destination(&ws.url).and(state.joined_at)?;
     (started_at >= joined).then(|| ws.name.clone())
 }
 
@@ -2551,10 +2567,10 @@ pub fn mark_share_notice_seen(paths: &Paths, ws: &str) -> Result<()> {
 pub fn share_session(
     store: &Store,
     paths: &Paths,
-    cfg: &Config,
     opts: ShareSessionOpts,
 ) -> Result<ShareSessionOutcome> {
-    let (ws, _) = find_remote_and_token(paths, cfg, &opts.workspace)?;
+    let binding = Binding::load(paths, &opts.workspace)?;
+    let ws = &binding.ws;
     let _ = validate_server_url(&ws.url, ws.allow_insecure_http)?;
     if AccessRole::parse(&ws.role) == Some(AccessRole::Ro) {
         bail!(
@@ -2564,8 +2580,7 @@ pub fn share_session(
     }
 
     let sid = store.resolve_session(&opts.session)?;
-    let fw = firewall_for_workspace(paths, cfg, &ws.name);
-    let sanitized = scan_local_snapshot(store, &fw, &sid, &paths.home, &opts)?;
+    let sanitized = scan_local_snapshot(store, &binding.firewall(), &sid, &paths.home, &opts)?;
     let mut out = ShareSessionOutcome {
         session_id: sid.clone(),
         dry_run: opts.dry_run,
@@ -2582,25 +2597,23 @@ pub fn share_session(
     // Asked for by name: it goes even if the list hides it.
     store.set_keep(&sid)?;
     sync::share(store, &sid, &ws.name)?;
-    out.flushed = Some(sync::flush(store, paths, cfg, &ws.name)?);
+    out.flushed = Some(sync::flush(store, paths, &ws.name)?);
     Ok(out)
 }
 
 /// Fetches the team's session summaries without writing to `shared_sessions_cache`.
 pub fn list_remote_sessions_readonly(
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     topic: Option<&str>,
 ) -> Result<Vec<RemoteSessionSummary>> {
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
+    let binding = Binding::load(paths, ws_name)?;
+    let ws_id = validate_path_segment("workspace", ws_name)?;
     let mut path = format!("/v1/workspaces/{}/sessions", pct_encode(&ws_id));
     if let Some(t) = topic.map(str::trim).filter(|s| !s.is_empty()) {
         path.push_str(&format!("?topic={}", pct_encode(t)));
     }
-    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
-    let (status, body) = curl_request(target, "GET", &path, None)?;
+    let (status, body) = binding.request("GET", &path, None)?;
     ensure_success(status, &body)?;
     let val: Value = serde_json::from_str(&body).context("parsing remote sessions response")?;
     let sessions: Vec<RemoteSessionSummary> = val
@@ -2615,13 +2628,11 @@ pub fn list_remote_sessions_readonly(
 pub fn list_remote_sessions(
     store: &Store,
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     topic: Option<&str>,
 ) -> Result<Vec<RemoteSessionSummary>> {
-    let (ws, _) = find_remote_and_token(paths, cfg, ws_name)?;
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
-    let sessions = list_remote_sessions_readonly(paths, cfg, ws_name, topic)?;
+    let ws_id = validate_path_segment("workspace", ws_name)?;
+    let sessions = list_remote_sessions_readonly(paths, ws_name, topic)?;
 
     for sum in &sessions {
         if let Some(mut existing) = store.get_shared_session_cache(&sum.id)? {
@@ -2663,20 +2674,18 @@ pub fn list_remote_sessions(
 /// Fetches one shared session from the team's server without writing to `shared_sessions_cache`.
 pub fn fetch_remote_session_readonly(
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     snap_id: &str,
 ) -> Result<RemoteSessionRecord> {
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
+    let binding = Binding::load(paths, ws_name)?;
+    let ws_id = validate_path_segment("workspace", ws_name)?;
     let clean_id = validate_path_segment("session id", snap_id)?;
     let path = format!(
         "/v1/workspaces/{}/sessions/{}",
         pct_encode(&ws_id),
         pct_encode(&clean_id)
     );
-    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
-    let (status, body) = curl_request(target, "GET", &path, None)?;
+    let (status, body) = binding.request("GET", &path, None)?;
     ensure_success(status, &body)?;
     let rec: RemoteSessionRecord =
         serde_json::from_str(&body).context("parsing shared session response")?;
@@ -2690,13 +2699,11 @@ pub fn fetch_remote_session_readonly(
 pub fn fetch_remote_session(
     store: &Store,
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     snap_id: &str,
 ) -> Result<RemoteSessionRecord> {
-    let (ws, _) = find_remote_and_token(paths, cfg, ws_name)?;
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
-    let rec = fetch_remote_session_readonly(paths, cfg, ws_name, snap_id)?;
+    let ws_id = validate_path_segment("workspace", ws_name)?;
+    let rec = fetch_remote_session_readonly(paths, ws_name, snap_id)?;
     cache_remote_session_record(store, &ws_id, &rec)?;
     Ok(rec)
 }
@@ -2705,13 +2712,12 @@ pub fn fetch_remote_session(
 pub fn pull_session(
     store: &Store,
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     snap_id: &str,
     cwd: &Path,
 ) -> Result<String> {
     anyhow::ensure!(!ws_name.eq_ignore_ascii_case("personal"), "the workspace name 'personal' is reserved for local sessions");
-    let rec = fetch_remote_session(store, paths, cfg, ws_name, snap_id)?;
+    let rec = fetch_remote_session(store, paths, ws_name, snap_id)?;
     let from = store.get_shared_session_cache(&rec.id)?.context("the session was not cached")?;
     let sid = crate::store::new_session_id();
     if let Err(e) = crate::teammate::copy(store, &sid, &from, cwd) {
@@ -3139,29 +3145,27 @@ fn sync_workspace_assets_inner(
 
 pub fn sync_workspace_assets(
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     timeout_secs: Option<u64>,
 ) -> Result<bool> {
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
-    let ws_id = validate_ws_name(&ws.name)?;
-    let target = target_for(ws, &token, timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS));
+    let binding = Binding::load(paths, ws_name)?;
+    let ws_id = validate_ws_name(ws_name)?;
+    let target = binding.target(timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS));
     sync_workspace_assets_inner(paths, &ws_id, target, false)
 }
 
 pub fn set_workspace_instructions(
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     content: &str,
 ) -> Result<RemoteWorkspaceInstructions> {
     if content.len() > MAX_INSTRUCTIONS_BYTES {
         bail!("instructions content exceeds 256 KiB limit");
     }
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
-    let ws_id = validate_ws_name(&ws.name)?;
+    let binding = Binding::load(paths, ws_name)?;
+    let ws_id = validate_ws_name(ws_name)?;
 
-    let fw = firewall_for_workspace(paths, cfg, &ws_id);
+    let fw = binding.firewall();
     let rep = fw.scan(content, ScanPolicy::Strict);
     if !rep.allowed {
         let refs: Vec<String> = rep
@@ -3177,7 +3181,8 @@ pub fn set_workspace_instructions(
 
     let req_body = json!({ "content": rep.sanitized });
     let path = format!("/v1/workspaces/{}/instructions", pct_encode(&ws_id));
-    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
+    binding.verify()?;
+    let target = binding.target(DEFAULT_HTTP_TIMEOUT_SECS);
     let (status, resp_body) = curl_request(target, "PUT", &path, Some(&req_body))?;
     ensure_success(status, &resp_body)?;
 
@@ -3243,7 +3248,6 @@ fn collect_skill_dir_files(
 
 pub fn push_workspace_skill(
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     dir: &Path,
 ) -> Result<RemoteWorkspaceSkill> {
@@ -3266,10 +3270,10 @@ pub fn push_workspace_skill(
     collect_skill_dir_files(dir, dir, 0, &mut files, &mut total_bytes)?;
     validate_skill_files(&files)?;
 
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
-    let ws_id = validate_ws_name(&ws.name)?;
+    let binding = Binding::load(paths, ws_name)?;
+    let ws_id = validate_ws_name(ws_name)?;
 
-    let fw = firewall_for_workspace(paths, cfg, &ws_id);
+    let fw = binding.firewall();
     let mut blocked = Vec::new();
     let mut sanitized_files = BTreeMap::new();
     for (rel_path, content) in files {
@@ -3294,7 +3298,8 @@ pub fn push_workspace_skill(
         pct_encode(&ws_id),
         pct_encode(skill_name)
     );
-    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
+    binding.verify()?;
+    let target = binding.target(DEFAULT_HTTP_TIMEOUT_SECS);
     let (status, resp_body) = curl_request(target, "PUT", &path, Some(&req_body))?;
     ensure_success(status, &resp_body)?;
 
@@ -3306,12 +3311,11 @@ pub fn push_workspace_skill(
 
 pub fn delete_workspace_skill(
     paths: &Paths,
-    cfg: &Config,
     ws_name: &str,
     skill_name: &str,
 ) -> Result<()> {
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
-    let ws_id = validate_ws_name(&ws.name)?;
+    let binding = Binding::load(paths, ws_name)?;
+    let ws_id = validate_ws_name(ws_name)?;
     validate_skill_name(skill_name)?;
 
     let path = format!(
@@ -3319,7 +3323,8 @@ pub fn delete_workspace_skill(
         pct_encode(&ws_id),
         pct_encode(skill_name)
     );
-    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
+    binding.verify()?;
+    let target = binding.target(DEFAULT_HTTP_TIMEOUT_SECS);
     let (status, resp_body) = curl_request(target, "DELETE", &path, None)?;
     ensure_success(status, &resp_body)?;
     sync_workspace_assets_inner(paths, &ws_id, target, false)?;
@@ -3667,6 +3672,41 @@ pub(crate) fn fnv1a_128_hex(bytes: &[u8]) -> String {
     format!("{h:032x}")
 }
 
+/// The token, and which server and account the workspace was joined to, as a join leaves them.
+#[cfg(test)]
+pub(crate) fn test_join(paths: &Paths, name: &str, server: &str, actor: &str) {
+    config::save_workspace_token(paths, name, "frag_ws_testtoken1234567890").unwrap();
+    test_identity(paths, name, server, actor);
+}
+
+#[cfg(test)]
+pub(crate) fn test_identity(paths: &Paths, name: &str, server: &str, actor: &str) {
+    let mut state = load_workspace_state(paths, name);
+    (state.server_id, state.actor) = (Some(server.into()), Some(actor.into()));
+    save_workspace_state(paths, name, state).unwrap();
+}
+
+/// Answers the one question who the server is, as "server".
+#[cfg(test)]
+pub(crate) fn test_answer_identity(listener: &std::net::TcpListener) {
+    use std::io::{Read as _, Write as _};
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut request = [0u8; 8192];
+    let n = stream.read(&mut request).unwrap();
+    assert!(request[..n].starts_with(b"GET /admin/api/workspaces "), "{}", String::from_utf8_lossy(&request[..n]));
+    let body = r#"{"server_id":"server","workspaces":[]}"#;
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+}
+
+/// A workspace of `cfg` as a join leaves it on the disk: at the server "server", as "ann".
+#[cfg(test)]
+pub(crate) fn test_bind(paths: &Paths, cfg: &Config, name: &str, token: &str) {
+    let ws = cfg.workspaces.remote.iter().find(|ws| ws.name == name).unwrap();
+    config::save_remote_workspace(paths, ws).unwrap();
+    test_join(paths, name, "server", "ann");
+    config::save_workspace_token(paths, name, token).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3759,14 +3799,12 @@ mod tests {
             ..Default::default()
         };
         config::save_remote_workspace(&paths, &ws).unwrap();
-        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
-        let cfg = Config::load(&paths).unwrap();
+        test_join(&paths, "eng", "server", "ann");
 
         let secret = "sk-ant-api03-SuperSecretKey9876543210";
         let err = publish_note(
             &store,
             &paths,
-            &cfg,
             "eng",
             PublishNoteInput {
                 title: "Leak test".into(),
@@ -3796,7 +3834,6 @@ mod tests {
         let out = publish_note(
             &store,
             &paths,
-            &cfg,
             "eng",
             PublishNoteInput {
                 title: "Clean test".into(),
@@ -3998,7 +4035,13 @@ mod tests {
                         String::new()
                     };
                     reqs_bg.lock().unwrap().push((method.clone(), path.clone()));
-                    let (status, body) = handler(&method, &path, &hdrs, &req_body);
+                    let (mut status, mut body) = handler(&method, &path, &hdrs, &req_body);
+                    // Every server says who it is.
+                    if path == "/admin/api/workspaces" && !body.contains("server_id") {
+                        let mut teams: Value = serde_json::from_str(&body).unwrap();
+                        teams["server_id"] = json!("server");
+                        (status, body) = (200, teams.to_string());
+                    }
                     let resp = format!(
                         "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -4059,9 +4102,8 @@ mod tests {
             name: "personal".into(), url: format!("http://{}", server.addr), role: "ro".into(),
             allow_insecure_http: true, ..Default::default()
         })?;
-        config::save_workspace_token(&paths, "personal", "frag_ws_testtoken1234567890")?;
-        let cfg = Config::load(&paths)?;
-        let error = pull_session(&store, &paths, &cfg, "personal", "snap", dir.path()).unwrap_err();
+        test_join(&paths, "personal", "server", "ann");
+        let error = pull_session(&store, &paths, "personal", "snap", dir.path()).unwrap_err();
         assert!(error.to_string().contains("reserved"), "{error:#}");
         assert!(store.list_sessions(&Default::default())?.is_empty());
         drop(server.finish());
@@ -4091,17 +4133,19 @@ mod tests {
         };
         // Queued for the server this name stood for until now.
         config::save_remote_workspace(&paths, &RemoteWorkspaceCfg { name: "eng".into(), url: "http://127.0.0.1:9".into(), ..Default::default() }).unwrap();
+        test_join(&paths, "eng", "earlier", "ann");
+        sync::refresh_here(&store, &paths, &Config::load(&paths).unwrap()).unwrap();
         let sid = store.create_session("Earlier", "", "frag").unwrap();
         sync::share(&store, &sid, "eng").unwrap();
         let taken = join_workspace(&store, &paths, &cfg, opts("app")).unwrap_err().to_string();
-        assert_eq!(store.session(&sid).unwrap().sync_status, "");
+        assert!(!store.session(&sid).unwrap().stays_here());
         assert!(taken.contains("already bound to workspace 'ops'"), "{taken}");
         assert_eq!(load_workspace_state(&paths, "eng").joined_at, None);
 
         let before = now_ms();
         join_workspace(&store, &paths, &cfg, opts("web")).unwrap();
         assert!(load_workspace_state(&paths, "eng").joined_at.is_some_and(|at| at >= before));
-        assert_eq!(store.session(&sid).unwrap().sync_status, "not_here");
+        assert!(store.session(&sid).unwrap().stays_here());
     }
 
     #[test]
@@ -4131,14 +4175,12 @@ mod tests {
             ..Default::default()
         };
         config::save_remote_workspace(&paths, &ws).unwrap();
-        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
-        let cfg = Config::load(&paths).unwrap();
+        test_join(&paths, "eng", "server", "ann");
 
         let outcome = try_auto_publish_note(
             &store,
             &paths,
-            &cfg,
-            &ws,
+            "eng",
             PublishNoteInput {
                 title: "Custom org secret".into(),
                 description: String::new(),
@@ -4152,7 +4194,7 @@ mod tests {
             },
         );
         let reqs = server.finish();
-        assert_eq!(reqs, vec![("POST".into(), "/v1/workspaces/eng/notes".into())]);
+        assert_eq!(reqs, vec![("GET".into(), "/admin/api/workspaces".into()), ("POST".into(), "/v1/workspaces/eng/notes".into())]);
         assert_eq!(outcome, AutoPublishOutcome::QuarantinedSecrets);
     }
 
@@ -4178,15 +4220,13 @@ mod tests {
             ..Default::default()
         };
         config::save_remote_workspace(&paths, &ws).unwrap();
-        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
-        let cfg = Config::load(&paths).unwrap();
+        test_join(&paths, "eng", "server", "ann");
 
         // Empty body is a validation error (not a secret) -> must return Skipped, not QuarantinedSecrets.
         let empty_out = try_auto_publish_note_detailed(
             &store,
             &paths,
-            &cfg,
-            &ws,
+            "eng",
             PublishNoteInput {
                 title: "Empty".into(),
                 description: String::new(),
@@ -4205,8 +4245,7 @@ mod tests {
         let non_secret_422 = try_auto_publish_note_detailed(
             &store,
             &paths,
-            &cfg,
-            &ws,
+            "eng",
             PublishNoteInput {
                 title: "Clean Note".into(),
                 description: String::new(),
@@ -4245,10 +4284,10 @@ mod tests {
             allow_insecure_http: true,
             ..Default::default()
         });
-        crate::config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
-        let hits = search_remote_sessions(&paths, &cfg, "eng", "lock", 5).unwrap();
+        test_bind(&paths, &cfg, "eng", "frag_ws_tok");
+        let hits = search_remote_sessions(&paths, "eng", "lock", 5).unwrap();
         assert_eq!((hits[0].id.as_str(), hits[0].turn, hits[0].author.as_str()), ("snap-1", 4, "bob"));
-        assert!(search_workspace(&cfg.workspaces.remote[0], "frag_ws_tok", "lock", None, None, 5).unwrap().is_empty());
+        assert!(search_workspace(&Binding::load(&paths, "eng").unwrap(), "lock", None, None, 5).unwrap().is_empty());
     }
 
     #[test]
@@ -4326,11 +4365,10 @@ mod tests {
             ..Default::default()
         };
         config::save_remote_workspace(&paths, &ws).unwrap();
-        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
-        let cfg = Config::load(&paths).unwrap();
+        test_join(&paths, "eng", "server", "ann");
 
         // 1. Listing remote sessions before sync must store summary with version=0, updated_at=0.
-        let listed = list_remote_sessions(&store, &paths, &cfg, "eng", None).unwrap();
+        let listed = list_remote_sessions(&store, &paths, "eng", None).unwrap();
         assert_eq!(listed.len(), 1);
         let row_after_list = store.get_shared_session_cache("sh_1").unwrap().unwrap();
         assert_eq!(row_after_list.version, 0);
@@ -4338,21 +4376,21 @@ mod tests {
         assert_eq!(row_after_list.turns_json, "[]");
 
         // 2. sync_workspace fetches full v1 turns.
-        pull_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        pull_with(&store, &paths, &Binding::load(&paths, "eng").unwrap()).unwrap();
         let row_v1 = store.get_shared_session_cache("sh_1").unwrap().unwrap();
         assert_eq!(row_v1.version, 1);
         assert!(row_v1.turns_json.contains("hello v1"));
 
         // 3. Server bumps to v2; list_remote_sessions updates summary metadata without clobbering turns or bumping version.
         *server_version.lock().unwrap() = 2;
-        list_remote_sessions(&store, &paths, &cfg, "eng", None).unwrap();
+        list_remote_sessions(&store, &paths, "eng", None).unwrap();
         let row_after_v2_list = store.get_shared_session_cache("sh_1").unwrap().unwrap();
         assert_eq!(row_after_v2_list.version, 1);
         assert!(row_after_v2_list.turns_json.contains("hello v1"));
         assert_eq!(row_after_v2_list.title, "Session v2");
 
         // 4. sync_workspace sees version 1 != 2 and fetches v2 turns.
-        pull_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        pull_with(&store, &paths, &Binding::load(&paths, "eng").unwrap()).unwrap();
         let row_v2 = store.get_shared_session_cache("sh_1").unwrap().unwrap();
         assert_eq!(row_v2.version, 2);
         assert!(row_v2.turns_json.contains("hello v2"));
@@ -4362,7 +4400,7 @@ mod tests {
         let mut poisoned = row_v2.clone();
         poisoned.turns_json = "[]".into();
         store.upsert_shared_session_cache(&poisoned).unwrap();
-        pull_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        pull_with(&store, &paths, &Binding::load(&paths, "eng").unwrap()).unwrap();
         let healed = store.get_shared_session_cache("sh_1").unwrap().unwrap();
         assert!(healed.turns_json.contains("hello v2"));
 
@@ -4454,9 +4492,9 @@ mod tests {
             ..Default::default()
         };
         config::save_remote_workspace(&paths, &ws).unwrap();
-        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        test_join(&paths, "eng", "server", "ann");
 
-        let rep = pull_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        let rep = pull_with(&store, &paths, &Binding::load(&paths, "eng").unwrap()).unwrap();
         assert_eq!(rep.notes_synced, 1003);
 
         let rt = load_workspace_state(&paths, "eng");
@@ -4503,7 +4541,9 @@ mod tests {
             role: "rw".into(),
             ..Default::default()
         };
-        let rep2 = pull_with_token(&store, &paths, &ws2, "frag_ws_testtoken1234567890").unwrap();
+        config::save_remote_workspace(&paths, &ws2).unwrap();
+        test_join(&paths, "eng2", "server", "ann");
+        let rep2 = pull_with(&store, &paths, &Binding::load(&paths, "eng2").unwrap()).unwrap();
         assert_eq!(rep2.notes_synced, 1000);
         let stuck_reqs = stuck_server.finish();
         let stuck_note_reqs = stuck_reqs
@@ -4784,26 +4824,25 @@ mod tests {
             ..Default::default()
         };
         config::save_remote_workspace(&paths, &ws).unwrap();
-        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
-        let cfg = Config::load(&paths).unwrap();
+        test_join(&paths, "eng", "server", "ann");
 
         // First sync gets 200 and sets assets_updated = true.
-        let rep1 = pull_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        let rep1 = pull_with(&store, &paths, &Binding::load(&paths, "eng").unwrap()).unwrap();
         assert!(rep1.assets_updated);
         assert_eq!(fs::read_to_string(workspace_instructions_path(&paths, "eng")).unwrap(), "Initial rules");
 
         // Second sync sends If-None-Match and gets 304 -> returns false.
-        assert!(!sync_workspace_assets(&paths, &cfg, "eng", Some(2)).unwrap());
-        let rep2 = pull_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        assert!(!sync_workspace_assets(&paths, "eng", Some(2)).unwrap());
+        let rep2 = pull_with(&store, &paths, &Binding::load(&paths, "eng").unwrap()).unwrap();
         assert!(!rep2.assets_updated);
 
         // Admin set_workspace_instructions updates server & re-syncs cache.
-        let saved_inst = set_workspace_instructions(&paths, &cfg, "eng", "Updated team rules").unwrap();
+        let saved_inst = set_workspace_instructions(&paths, "eng", "Updated team rules").unwrap();
         assert_eq!(saved_inst.version, 2);
         assert_eq!(fs::read_to_string(workspace_instructions_path(&paths, "eng")).unwrap(), "Updated team rules");
 
         // Gate 1 blocks secret in instructions before HTTP.
-        let err = set_workspace_instructions(&paths, &cfg, "eng", "token sk-ant-api03-SuperSecretKey9876543210").unwrap_err();
+        let err = set_workspace_instructions(&paths, "eng", "token sk-ant-api03-SuperSecretKey9876543210").unwrap_err();
         assert!(err.to_string().contains("anthropic_key"), "{err:#}");
 
         // Admin push_workspace_skill reads local skill dir, validates, pushes, re-syncs cache.
@@ -4811,7 +4850,7 @@ mod tests {
         fs::create_dir_all(skill_src.join("refs")).unwrap();
         fs::write(skill_src.join("SKILL.md"), "---\ndescription: Ops check\n---\n# Ops\n").unwrap();
         fs::write(skill_src.join("refs/checklist.md"), "1. Verify").unwrap();
-        let pushed_skill = push_workspace_skill(&paths, &cfg, "eng", &skill_src).unwrap();
+        let pushed_skill = push_workspace_skill(&paths, "eng", &skill_src).unwrap();
         assert_eq!(pushed_skill.name, "ops-check");
         assert!(workspace_skills_dir(&paths, "eng").join("ops-check/refs/checklist.md").is_file());
 
@@ -4822,14 +4861,14 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.path(), bad_skill_dir.join("leak")).unwrap();
-            assert!(push_workspace_skill(&paths, &cfg, "eng", &bad_skill_dir).is_err());
+            assert!(push_workspace_skill(&paths, "eng", &bad_skill_dir).is_err());
             fs::remove_file(bad_skill_dir.join("leak")).unwrap();
         }
         fs::write(bad_skill_dir.join("bin.dat"), [0xffu8, 0x00, 0xfe]).unwrap();
-        assert!(push_workspace_skill(&paths, &cfg, "eng", &bad_skill_dir).is_err());
+        assert!(push_workspace_skill(&paths, "eng", &bad_skill_dir).is_err());
 
         // Admin delete_workspace_skill deletes on server and prunes local cache.
-        delete_workspace_skill(&paths, &cfg, "eng", "deploy").unwrap();
+        delete_workspace_skill(&paths, "eng", "deploy").unwrap();
         assert!(!workspace_skills_dir(&paths, "eng").join("deploy").exists());
 
         let inm_seen = seen_if_none_match.lock().unwrap().clone();
@@ -4887,16 +4926,15 @@ mod tests {
         config::save_remote_workspace(&paths, &RemoteWorkspaceCfg {
             name: "eng".into(), url: format!("http://{}", server.addr), role: "ro".into(), allow_insecure_http: true, ..Default::default()
         })?;
-        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890")?;
-        let cfg = Config::load(&paths)?;
-        let first = pull_session(&store, &paths, &cfg, "eng", "snap", dir.path())?;
-        let second = pull_session(&store, &paths, &cfg, "eng", "snap", dir.path())?;
+        test_join(&paths, "eng", "server", "ann");
+        let first = pull_session(&store, &paths, "eng", "snap", dir.path())?;
+        let second = pull_session(&store, &paths, "eng", "snap", dir.path())?;
         assert_ne!(first, second);
         let session = store.session(&first)?;
         assert_eq!((session.workspace.as_str(), session.share_mode.as_str(), session.chain), ("eng", "private", vec![AgentKind::Codex]));
         let segments = store.session_segments(&first)?;
         assert_eq!(crate::teammate::line_of(&segments).as_deref(), Some("continues Fix the login by anna"));
-        assert!(pull_session(&store, &paths, &cfg, "eng", "gone", dir.path()).is_err());
+        assert!(pull_session(&store, &paths, "eng", "gone", dir.path()).is_err());
         assert_eq!(store.list_sessions(&Default::default())?.len(), 2);
         drop(server.finish());
         Ok(())
@@ -5112,7 +5150,7 @@ mod tests {
         ]).unwrap();
         store.refresh_segment_stats(&seg).unwrap();
         sync::share(&store, &sid, "eng").unwrap();
-        assert_eq!(sync::flush(&store, &paths, &cfg, "eng").unwrap().sent, 1);
+        assert_eq!(sync::flush(&store, &paths, "eng").unwrap().sent, 1);
         assert_eq!(put_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // User leaves eng.
@@ -5140,8 +5178,7 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: true,
         }).unwrap();
-        let cfg = Config::load(&paths).unwrap();
-        assert_eq!(sync::flush(&store, &paths, &cfg, "eng").unwrap().sent, 0);
+        assert_eq!(sync::flush(&store, &paths, "eng").unwrap().sent, 0);
         assert_eq!(put_count.load(std::sync::atomic::Ordering::SeqCst), 1, "re-join must not upload old session");
         drop(server.finish());
     }
@@ -5167,7 +5204,7 @@ mod tests {
                 auto_publish: AutoPublishMode::Live,
                 ..Default::default()
             });
-            save_workspace_state(&paths, "eng", WorkspaceRuntimeMeta { joined_at: Some(1_000), ..Default::default() }).unwrap();
+            save_workspace_state(&paths, "eng", WorkspaceRuntimeMeta { joined_at: Some(1_000), server_id: Some("server".into()), actor: Some("ann".into()), ..Default::default() }).unwrap();
             assert_eq!(workspace_of_new_session(&cfg, &paths, &personal_repo, 2_000), None, "{project_key}: git repo under ~/Work");
             assert_eq!(workspace_of_new_session(&cfg, &paths, &scratch, 2_000), None, "{project_key}: folder under ~/Work");
             assert_eq!(workspace_of_new_session(&cfg, &paths, &work, 2_000).as_deref(), Some("eng"), "{project_key}: ~/Work itself");
@@ -5196,15 +5233,17 @@ mod tests {
         };
         let mut cfg = Config::default();
         cfg.workspaces.remote.push(ws.clone());
-        config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+        test_bind(&paths, &cfg, "eng", "frag_ws_tok");
         save_workspace_state(&paths, "eng", WorkspaceRuntimeMeta {
             joined_at: Some(1_000),
             auto_publish: "manual".into(),
+            server_id: Some("server".into()),
+            actor: Some("ann".into()),
             ..Default::default()
         }).unwrap();
 
         assert_eq!(workspace_of_new_session(&cfg, &paths, &app, 2_000), None);
-        let note_out = try_auto_publish_note_detailed(&store, &paths, &cfg, &ws, PublishNoteInput {
+        let note_out = try_auto_publish_note_detailed(&store, &paths, "eng", PublishNoteInput {
             title: "Auto note".into(),
             description: "desc".into(),
             body: "body".into(),

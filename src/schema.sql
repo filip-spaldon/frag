@@ -12,7 +12,6 @@ CREATE TABLE sessions (
   named               INTEGER NOT NULL DEFAULT 0,
   workspace           TEXT NOT NULL DEFAULT 'personal',
   share_mode          TEXT NOT NULL DEFAULT 'private',
-  remote_snap_id      TEXT,
   sync_status         TEXT NOT NULL DEFAULT '',
   redact_on_push      INTEGER NOT NULL DEFAULT 0,
   -- The private start (`private_starts`) this session may have come from: not shared until frag knows.
@@ -49,7 +48,8 @@ CREATE TABLE segments (
 );
 CREATE INDEX segments_session ON segments(session_id, position);
 CREATE TABLE items (
-  id           INTEGER PRIMARY KEY,
+  -- Never given twice: a crew remembers the last item before it (`crews.before_item`).
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
   segment_id   TEXT NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
   ord          INTEGER NOT NULL,
   turn         INTEGER NOT NULL,
@@ -274,17 +274,27 @@ CREATE TABLE private_starts (
   -- The row of `starts` while the agent runs, and when it was seen to be gone.
   start TEXT, ended_at INTEGER
 );
+-- What each place that may have a copy of a session (`key`) should hold: the server by the id it gives itself, and the
+-- account there. `url` is only where that server was last.
 CREATE TABLE outbox (
-  workspace TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('session','note')), key TEXT NOT NULL,
+  workspace TEXT NOT NULL, server TEXT NOT NULL, actor TEXT NOT NULL, url TEXT NOT NULL, key TEXT NOT NULL,
   want TEXT NOT NULL CHECK (want IN ('shared','removed')), rev INTEGER NOT NULL,
   sent_json TEXT NOT NULL DEFAULT '{}',
   next_at INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-  PRIMARY KEY (workspace, kind, key)
+  PRIMARY KEY (workspace, server, actor, key)
 );
+CREATE INDEX outbox_key ON outbox(key);
+-- The one of them each workspace is joined to now, after `workspaces-state.json`.
+CREATE TABLE team_accounts (workspace TEXT PRIMARY KEY, server TEXT NOT NULL, actor TEXT NOT NULL, url TEXT NOT NULL);
+CREATE VIEW shared_here AS
+  SELECT workspace, key, json_extract(sent_json, '$.snapshot') AS snapshot
+  FROM outbox JOIN team_accounts USING (workspace, server, actor) WHERE want='shared';
 CREATE TABLE crews (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL, def_json TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
   flow_json TEXT NOT NULL, recorder_json TEXT NOT NULL, runtime_json TEXT NOT NULL DEFAULT '{}',
+  -- What the session was before it became this crew: its last item (0 for a new session) and its title then.
+  before_item INTEGER NOT NULL DEFAULT 0, before_title TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE crew_roles (

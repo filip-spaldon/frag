@@ -170,11 +170,12 @@ fn settle(store: &Store, id: i64) -> Result<()> {
     for (session, workspace, agent, native, cwd, started) in held {
         let Some(agent) = AgentKind::parse(&agent) else { continue };
         let by = match claim(store, agent, &native, Path::new(&cwd), started)? {
-            None => {
+            // Without a joined server there is no team to share it with.
+            None if sync::knows_server(store, &workspace)? => {
                 sync::share(store, &session, &workspace)?;
                 continue;
             }
-            Some(Claim::Is) => None,
+            None | Some(Claim::Is) => None,
             Some(Claim::MayBe(other)) => Some(other),
         };
         store.conn.execute("UPDATE sessions SET held_by=?2 WHERE id=?1", params![session, by])?;

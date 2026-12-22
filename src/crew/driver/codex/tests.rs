@@ -715,7 +715,7 @@ for raw in sys.stdin:
     let running = driver.background()?;
     assert_eq!(running.len(), 2);
     assert!(running.iter().all(|task| task.running));
-    driver.stop_background("role-thread/34017")?;
+    driver.stop_background("role-thread/34017", CONTROL_TIMEOUT)?;
     let running = driver.background()?;
     assert_eq!(running.len(), 1);
     assert_eq!(running[0].title, "sleep 20; echo BG-ONE");
@@ -724,5 +724,26 @@ for raw in sys.stdin:
     driver.frame(serde_json::from_str(done)?)?;
     assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { id, ok: Some(true), tail, .. }
         if id == "role-thread/31770" && tail == "BG-ONE\n")));
+    Ok(())
+}
+
+/// The result can still come after the first list without the terminal.
+#[test]
+fn a_missing_terminal_is_given_up_with_the_second_list() -> Result<()> {
+    let mut driver = replay()?;
+    let mut stub = Command::new("python3");
+    stub.args(["-u", "-c", r#"
+import json, sys
+tasks = [dict(itemId="item", processId="7", command="sleep 300")]
+for raw in sys.stdin:
+    print(json.dumps(dict(id=json.loads(raw)["id"], result=dict(data=tasks))), flush=True)
+    tasks = []
+"#]);
+    driver.rpc = Rpc::spawn(&mut stub, false)?;
+    let titles = |driver: &mut CodexDriver| driver.background().map(|tasks| tasks.into_iter().map(|task| task.title).collect::<Vec<_>>());
+    assert_eq!([titles(&mut driver)?, titles(&mut driver)?, titles(&mut driver)?], [["sleep 300"]; 3], "two lists at once are one");
+    driver.stop_background("role-thread/7", CONTROL_TIMEOUT)?;
+    driver.terminals.get_mut("role-thread/7").unwrap().missing = Instant::now().checked_sub(MISSING);
+    assert!(titles(&mut driver)?.is_empty());
     Ok(())
 }

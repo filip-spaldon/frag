@@ -20,6 +20,7 @@ mod permissions;
 mod quota;
 mod restart;
 mod roles;
+mod tasks;
 
 const MINUTE: i64 = 60_000;
 

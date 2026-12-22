@@ -1137,7 +1137,10 @@ resumes once the old process has no running tasks. If the old process goes on by
 of the crew refuse it.
 
 Drivers keep polling between turns for command results and background tasks. Claude can start a role
-turn when a background task finishes. Subagent requests carry the subagent's identity and belong to
+turn when a background task finishes; its result then names the origin `task-notification`. When such a result
+comes while a text of frag waits, it does not end frag's turn: Claude has 10 s to begin that one, else the turn
+fails. The end of a Claude task waits 1 s for the notification with its output. A Codex terminal that left the list
+still runs for frag until its result comes or, at least a second later, another list lacks it too. Subagent requests carry the subagent's identity and belong to
 the parent role. Claude reports deltas of cumulative `modelUsage`. Codex adds the deltas of its
 thread and its child threads. Agy reports its ACP turn usage once. Read and test roles default to lean
 startup: no plugins, no hooks of the user and no MCP servers but `frag` and `frag-crew`, for this
@@ -1192,12 +1195,18 @@ The flow (`src/crew/flow.rs`) runs one item at a time:
   and up to 16 KiB of output tail. The original job keeps the task's results and file changes.
 - A job that waits for tasks stays open until every requested task finishes or disappears. The role
   receives the results and available output when it resumes. A missing end resolves to `unknown` and
-  releases the wait. Other task outcomes go to the log and the Coordinator's next message.
+  releases the wait. Other task outcomes go to the log and the Coordinator's next message, except those of
+  commands that ended in the turn that started them: for the user these are no background tasks.
 - A role's driver stays open while a task runs, including between turns. Stop drops queued work
   and interrupts running turns. `frag crew stop` lists running tasks and requires `--stop-tasks`
-  or `--leave-tasks` when the list is nonempty. Ending the crew requires resolving its active tasks.
+  or `--leave-tasks` when the list is nonempty, and fails with the names of tasks that did not stop; the rest
+  is stopped all the same. Ending the crew requires resolving its active tasks.
+- A process that has to end stops its tasks through its agent first, all together within 5 s, then with its
+  process group. A task that may still run is an open item. A pause ends the turns but stops no task: the
+  processes with tasks stay, a line in the log names the tasks, and a role that was interrupted goes on after
+  its tasks have ended.
 - An Antigravity command stays inside the running turn. Its job remains working and stopping the task
-  cancels the turn. `--leave-tasks` lets such a turn finish. Antigravity roles are told to stop their
+  cancels the turn. `--leave-tasks` is refused while one runs, and a pause ends it. Antigravity roles are told to stop their
   programs before finishing.
 
 Results (`src/crew/report.rs`). A role's report has a status (`done`, `partial`,
@@ -1255,11 +1264,14 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   sent again when frag is not sure; twice is better than never.
 - **A turn** has one number: its event, its name in the recorder and for the tools. The recorder begins before the text goes
   out and ends when the agent has ended. A turn an agent begins by itself counts as the Coordinator's, or as the next one of
-  its job when all the background tasks that job waited for have ended, else only for the log.
+  its job when all the background tasks that job waited for have ended, else only for the log. Such a job is not sent for
+  10 s, so that Claude can begin itself. A turn Claude began for a task is never the Coordinator's answer to the user. One
+  that begins in a paused crew is interrupted.
 - **A background task** is known by its role and native id and belongs to the turn and job that started it, until it ends.
   Its result and the files its command names go to that job, also when the job has ended or another one runs. When the same
   command line runs in the background and in the turn and one of them fails, nobody can say which: the failure is an open
-  item of both jobs that says so, until the same line clearly succeeds for that job.
+  item of both jobs that says so, until the same line clearly succeeds for that job. The end of a command whose task frag
+  never saw counts for the running turn, and between turns for the last job of the role.
 - **The status of a job** is what the facts allow: `done` with an open item is shown as `partial`, with the role's own word
   beside it. The Coordinator's own failures and refusals are open items too. They go with each of its turns until they are
   solved or dismissed; an answer makes up for a turn that failed before.
@@ -1315,7 +1327,11 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   `/skill:NAME`. When the list comes only from folders, an unknown `/name` is sent as `RunCommand` so the driver decides
   and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude and Agy: `/name args`;
   Codex: `turn/start` skill input + text) while the user's message stays in the crew log (`Kind::User`) exactly as
-  typed.
+  typed. A command does not wait: it is refused, with the reason, while a role works, a job waits, the Coordinator's quota
+  is used up, or the Coordinator has to start again and still has background tasks. frag starts the Coordinator if needed
+  and asks its agent before it writes anything: a command the agent does not know is refused and leaves the process, its
+  tasks, the title, the log and the open items as they were. One that is taken opens a paused or finished crew as a
+  message does.
 
 `frag crew` leaves a command in the inbox of the crew's process, and starts that first when there is none. `new`, `say` and
 `open` then print what happens until the crew rests; Ctrl+C ends only the printing. `answer` and `stop` return when the crew

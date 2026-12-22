@@ -218,10 +218,6 @@ impl Runner {
         self.answer_agent(role, id.to_owned(), agents::Decision::Deny { reason: reason.into() })
     }
 
-    pub(super) fn refuse_stopped(&mut self, role: &str, id: &str, open: &Open) -> Result<()> {
-        self.refuse(role, id, &open.request, STOPPED, RefusedBy::User("stopped".into()))
-    }
-
     fn take_request(&mut self, role: &str, id: &str) -> Option<Open> {
         self.live(role).turn.as_mut()?.requests.remove(id)
     }
@@ -313,11 +309,6 @@ impl Runner {
                 self.tell(role, id, request, Vec::new(), agents::Decision::Deny { reason }, Some(answer))
             }
         }
-    }
-
-    /// Whether a role has a turn of the flow, so that it cannot change now.
-    pub(super) fn works(&self, role: &str) -> bool {
-        self.roles.get(role).and_then(|live| live.turn.as_ref()).is_some_and(|turn| turn.item != Some(Item::Own))
     }
 }
 

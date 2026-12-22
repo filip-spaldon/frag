@@ -10,6 +10,8 @@ use std::process::Command;
 const RECENT: usize = 512;
 /// How long Codex may take to confirm the start of a turn. The turn itself has no limit.
 const START_LIMIT: Duration = Duration::from_secs(60);
+/// How long a terminal has to be missing at least before the next list decides that its result is lost.
+const MISSING: Duration = Duration::from_secs(1);
 
 struct Pending {
     id: Value,
@@ -31,6 +33,14 @@ struct Turn {
     interrupt: bool,
     text: String,
     refused: bool,
+}
+
+struct Terminal {
+    /// Output deltas name only the item.
+    item: String,
+    title: String,
+    /// Since when it is not in Codex's list. The result of its command can come after that.
+    missing: Option<Instant>,
 }
 
 pub(super) struct CodexDriver {
@@ -55,8 +65,10 @@ pub(super) struct CodexDriver {
     completed: VecDeque<(String, String)>,
     completed_turns: BTreeSet<(String, String)>,
     edits: BTreeMap<(String, String), Vec<PathBuf>>,
-    // Native task id to item id (output deltas name only the item).
-    terminals: BTreeMap<String, String>,
+    /// The background terminals by native task id.
+    terminals: BTreeMap<String, Terminal>,
+    /// Those that have ended, until the runner has heard of it.
+    ended: Vec<BackgroundTask>,
     next_terminal_check: Instant,
     stopped: BTreeSet<String>,
     refusal: String,
@@ -96,7 +108,7 @@ impl CodexDriver {
             subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
             quota: Value::Null, turn: None, control: BTreeSet::new(), events: VecDeque::new(), pending: BTreeMap::new(),
             requests: VecDeque::new(), completed: VecDeque::new(), completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
-            terminals: BTreeMap::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new() }
+            terminals: BTreeMap::new(), ended: Vec::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new() }
     }
 
     fn frame(&mut self, frame: Value) -> Result<()> {
@@ -163,7 +175,7 @@ impl CodexDriver {
             }
             "item/commandExecution/outputDelta" => {
                 if let Some(item) = nonempty(&params["itemId"]) && let Some(delta) = nonempty(&params["delta"])
-                    && let Some((id, _)) = self.terminals.iter().find(|(id, listed)| listed.as_str() == item
+                    && let Some((id, _)) = self.terminals.iter().find(|(id, listed)| listed.item == item
                         && id.rsplit_once('/').is_some_and(|(owner, _)| owner == thread))
                 {
                     self.events.push_back(DriverEvent::TaskOutput { id: id.clone(), delta: crate::crew::db::task_tail(delta).into() });
@@ -357,7 +369,10 @@ impl CodexDriver {
         let exit = item["exitCode"].as_i64().and_then(|code| i32::try_from(code).ok());
         let task = item["processId"].as_str().map(|pid| format!("{thread}/{pid}"));
         let stopped = task.as_ref().is_some_and(|id| self.stopped.remove(id));
-        let background = task.filter(|id| self.terminals.remove(id).is_some());
+        let background = task.filter(|id| self.terminals.remove(id).is_some_and(|terminal| {
+            self.ended.push(BackgroundTask { id: id.clone(), title: terminal.title, running: true, ok: None });
+            true
+        }));
         let ok = stopped || (!matches!(status, "failed" | "declined" | "cancelled") &&
             item["success"] != false && item["error"].is_null() && exit.is_none_or(|code| code == 0));
         match kind {
@@ -509,6 +524,26 @@ impl CodexDriver {
         }
     }
 
+    /// Takes what Codex has sent already.
+    fn drain_ready(&mut self) -> Result<()> {
+        for _ in 0..MAX_PENDING {
+            match self.rpc.poll() {
+                Some(Item::Json(frame)) => self.frame(frame)?,
+                Some(other) => {
+                    self.events.extend(child_event(other));
+                    break;
+                }
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn skill(&mut self, name: &str) -> Result<(AgentCommand, String)> {
+        let name = name.trim_start_matches('/');
+        self.skills()?.into_iter().find(|(command, _)| command.name == name).context("unknown Codex skill")
+    }
+
     fn skills(&mut self) -> Result<Vec<(AgentCommand, String)>> {
         let result = self.rpc.call("skills/list", json!({"cwds":[self.cwd],"forceReload":true}), CONTROL_TIMEOUT)?;
         Ok(rows(&result["data"]).flat_map(|group| rows(&group["skills"])).filter_map(|skill| {
@@ -577,7 +612,8 @@ impl Driver for CodexDriver {
 
     fn background(&mut self) -> Result<Vec<BackgroundTask>> {
         self.next_terminal_check = Instant::now() + Duration::from_secs(5);
-        let mut tasks = Vec::new();
+        self.drain_ready()?;
+        let mut tasks: Vec<BackgroundTask> = Vec::new();
         let threads: Vec<_> = std::iter::once(self.thread.clone()).chain(self.children.keys().cloned()).collect();
         let mut terminals = BTreeMap::new();
         let end = Instant::now() + CONTROL_TIMEOUT;
@@ -590,23 +626,34 @@ impl Driver for CodexDriver {
                     ensure!(tasks.len() < MAX_PENDING, "Codex exceeded the background terminal limit");
                     if let Some(pid) = nonempty(&item["processId"]) {
                         let id = format!("{thread}/{pid}");
-                        terminals.insert(id.clone(), strings(&item["itemId"]).into());
-                        tasks.push(BackgroundTask { id, title: strings(&item["command"]).into(), running: true, ok: None });
+                        let title = strings(&item["command"]).to_owned();
+                        terminals.insert(id.clone(), Terminal { item: strings(&item["itemId"]).into(), title: title.clone(), missing: None });
+                        tasks.push(BackgroundTask { id, title, running: true, ok: None });
                     }
                 }
                 if result["nextCursor"].is_null() { break; }
                 cursor = result["nextCursor"].clone();
             }
         }
+        for (id, mut gone) in std::mem::take(&mut self.terminals) {
+            if terminals.contains_key(&id) || gone.missing.is_some_and(|since| since.elapsed() >= MISSING) { continue; }
+            gone.missing.get_or_insert_with(Instant::now);
+            tasks.push(BackgroundTask { id: id.clone(), title: gone.title.clone(), running: true, ok: None });
+            terminals.insert(id, gone);
+        }
         self.terminals = terminals;
+        self.ended.retain(|task| ending(&self.events, &task.id));
+        let ended = self.ended.iter().filter(|ended| !tasks.iter().any(|task| task.id == ended.id)).cloned().collect::<Vec<_>>();
+        tasks.extend(ended);
         Ok(tasks)
     }
 
-    fn stop_background(&mut self, id: &str) -> Result<()> {
+    fn stop_background(&mut self, id: &str, limit: Duration) -> Result<()> {
+        if ending(&self.events, id) || self.terminals.get(id).is_some_and(|terminal| terminal.missing.is_some()) { return Ok(()); }
         ensure!(self.terminals.contains_key(id), "unknown Codex background task");
         let (thread, process) = id.rsplit_once('/').context("invalid Codex background task id")?;
         let result = self.rpc.call("thread/backgroundTerminals/terminate",
-            json!({"threadId":thread,"processId":process}), CONTROL_TIMEOUT)?;
+            json!({"threadId":thread,"processId":process}), limit)?;
         ensure!(result["terminated"] == true, "Codex did not terminate the background task");
         self.terminals.remove(id);
         if self.stopped.len() < MAX_PENDING { self.stopped.insert(id.into()); }
@@ -618,9 +665,10 @@ impl Driver for CodexDriver {
         Ok(self.skills()?.into_iter().map(|(command, _)| command).collect())
     }
 
+    fn check_command(&mut self, name: &str) -> Result<()> { self.skill(name).map(drop) }
+
     fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
-        let (command, path) = self.skills()?.into_iter().find(|(command, _)| command.name == name.trim_start_matches('/'))
-            .context("unknown Codex skill")?;
+        let (command, path) = self.skill(name)?;
         self.input(vec![json!({"type":"skill","name":command.name,"path":path})], args.into())
     }
 

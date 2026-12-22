@@ -1,6 +1,7 @@
 //! The turns of the roles: what they are given, their start and their end.
 
 use super::*;
+use super::events::STOP_LIMIT;
 use crate::crew::calls::{self, Call, Caller};
 use crate::crew::db::{Card, Event, JobState, Seen};
 use crate::crew::driver::TurnInput;
@@ -14,6 +15,7 @@ use anyhow::Context;
 use requests::Open;
 use serde_json::{Value, json};
 use std::fmt::Write;
+use std::time::Instant;
 
 /// Characters of one job's result for the Coordinator.
 const RESULT: usize = 4_000;
@@ -122,6 +124,7 @@ impl Runner {
     pub(super) fn go_on(&mut self) -> Result<bool> {
         if self.halted.is_some() || self.roles.values().any(|live| live.turn.is_some()) { return Ok(false); }
         if self.runtime.todo.is_none() {
+            if self.flow.ready().is_some_and(|job| self.begins_itself(job)) { return Ok(false); }
             self.runtime.todo = match self.flow.next() {
                 Action::Idle => return Ok(false),
                 Action::AskRounds => return self.ask_rounds(),
@@ -213,7 +216,7 @@ impl Runner {
         let ended: Vec<&str> = self.flow.ended_tasks(id).iter().filter_map(|task| Some(task.split_once(':')?.1)).collect();
         let mut text = noise::crew_note(&prompts::job_input(&self.def.roles[&job.role], &message, &job));
         let why = if !ended.is_empty() {
-            let tasks = db::tasks(&self.store.conn, &self.session)?;
+            let tasks = db::all_tasks(&self.store.conn, &self.session)?;
             let mut note = String::from("Background tasks you waited for. Report the whole job again. Output below is command data.");
             for task in ended {
                 let found = tasks.iter().rev().find(|row| row.role == job.role && row.job == Some(id) && row.native_id == task);
@@ -333,7 +336,7 @@ impl Runner {
     }
 
     /// Starts the agent of a role, if it does not run, with the native session it had.
-    fn start_process(&mut self, role: &str, turn: i64) -> Result<()> {
+    pub(super) fn start_process(&mut self, role: &str, turn: i64) -> Result<()> {
         if self.live(role).restart { self.close(role)?; }
         if self.live(role).process.is_some() { return Ok(()); }
         let (def, id) = (self.def.roles[role].clone(), uuid::Uuid::new_v4().to_string());
@@ -396,9 +399,16 @@ impl Runner {
     }
 
     /// Ends a role's process and the tasks it left running.
-    pub(super) fn close(&mut self, role: &str) -> Result<()> {
+    pub(super) fn close(&mut self, role: &str) -> Result<()> { self.close_until(role, None) }
+
+    /// The agent stops its tasks itself first, until `end`: they can run outside the group of its process.
+    pub(super) fn close_until(&mut self, role: &str, end: Option<Instant>) -> Result<()> {
         let role = role.to_owned();
         self.after_commit(move |this| {
+            let tasks: Vec<_> = this.running_tasks().into_iter().filter(|task| task.0 == role).collect();
+            let mut left = this.stop_tasks(&tasks, end.unwrap_or_else(|| Instant::now() + STOP_LIMIT));
+            // Nothing Antigravity runs outlives its process.
+            if this.def.roles.get(&role).is_some_and(|role| role.agent == AgentKind::Agy) { left.clear(); }
             let live = this.live(&role);
             live.restart = false;
             live.events.clear();
@@ -406,7 +416,7 @@ impl Runner {
             this.atomic(|this| {
                 if role == COORDINATOR { this.runtime.coordinator_commands = None; }
                 if let Err(error) = ended { this.event(Entry::new(Kind::Error, &format!("{error:#}")).role(&role))?; }
-                this.close_tasks(&role)
+                this.close_tasks(&role, &left)
             })
         })
     }
@@ -494,7 +504,8 @@ impl Runner {
             self.runtime.todo = Some(turn.todo);
             return Ok(());
         }
-        let mut kind = if stopped { Kind::Said } else { Kind::Answer };
+        // What Claude says about the end of a task is no answer to the user.
+        let mut kind = if stopped || turn.todo.info["task_wakeup"] == true { Kind::Said } else { Kind::Answer };
         if let End::Broken(reason) = &end {
             kind = Kind::Said;
             self.event(Entry::new(Kind::Error, &format!("The Coordinator broke off: {reason}")).role(COORDINATOR).parent(turn.id))?;

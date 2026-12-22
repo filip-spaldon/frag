@@ -1,11 +1,13 @@
 //! What takes time: used up quotas, agents that give no sign of life, and what was left when frag was killed.
 
+use super::events::STOP_LIMIT;
 use super::turns::{End, Item, quota_name};
 use super::*;
 use crate::crew::calls;
 use crate::crew::db::{Card, Decision, JobState};
 use crate::crew::flow::Input;
 use crate::crew::report;
+use std::time::Instant;
 
 const MINUTE: i64 = 60_000;
 /// After the reset, as the clocks differ.
@@ -13,6 +15,8 @@ const MARGIN: i64 = 30_000;
 /// The longest wait when the time of the reset is over and the quota is still used up.
 const LONGEST: i64 = 15 * MINUTE;
 const SILENT: i64 = 10 * MINUTE;
+
+fn paused() -> End { End::Later("The crew was paused.".into()) }
 
 pub(super) struct Limit {
     /// None: until the user says so.
@@ -43,16 +47,38 @@ impl Runner {
         Ok(true)
     }
 
-    /// Ends all processes. What they worked on goes on when the user says so.
+    /// Ends all turns. What they worked on goes on when the user says so. A process with background tasks stays for them.
     pub(super) fn pause(&mut self) -> Result<()> {
         self.halted = Some(State::Paused);
-        self.after_commit(|this| this.close_all(|| End::Later("The crew was paused.".into())))
+        // A command of Antigravity is a part of its turn.
+        let tasks: Vec<_> = self.running_tasks().into_iter().filter(|(role, ..)| self.agent(role) != AgentKind::Agy).collect();
+        if !tasks.is_empty() {
+            let text = format!("The crew is paused, but these background tasks go on: {}. An interrupted role goes on after its tasks have ended.",
+                Self::task_names(&tasks));
+            self.event(Entry::new(Kind::Notice, &text))?;
+        }
+        let stay: BTreeSet<String> = tasks.into_iter().map(|(role, ..)| role).collect();
+        self.after_commit(move |this| {
+            for role in this.roles.keys().cloned().collect::<Vec<_>>() {
+                let stays = stay.contains(&role) && this.interrupt_agent(&role).is_ok();
+                if !stays { this.close(&role)?; }
+                this.end_turn(&role, paused())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Ends all processes because frag's own ends. The interrupted work goes on when the user says so.
+    pub(super) fn leave_all(&mut self) -> Result<()> {
+        self.halted = Some(State::Paused);
+        self.after_commit(|this| this.close_all(paused))
     }
 
     /// Ends all processes and their turns.
     pub(super) fn close_all(&mut self, end: impl Fn() -> End) -> Result<()> {
+        let until = Instant::now() + STOP_LIMIT;
         for role in self.roles.keys().cloned().collect::<Vec<_>>() {
-            self.close(&role)?;
+            self.close_until(&role, Some(until))?;
             self.end_turn(&role, end())?;
         }
         Ok(())
@@ -60,24 +86,23 @@ impl Runner {
 
     /// Ends the running turns. The processes stay, with what they run in the background.
     pub(super) fn interrupt(&mut self) -> Result<()> {
-        self.interrupt_turns(false)
-    }
-
-    pub(super) fn interrupt_turns(&mut self, leave_tasks: bool) -> Result<()> {
-        for role in self.roles.keys().cloned().collect::<Vec<_>>() {
-            if leave_tasks && self.stays(&role) { continue; }
-            let live = self.live(&role);
-            let (Some(_), Some(process)) = (&live.turn, &mut live.process) else { continue };
-            if let Err(error) = process.driver.interrupt() {
-                self.close(&role)?;
-                self.end_turn(&role, End::Broken(format!("{error:#}")))?;
-            }
-        }
+        for role in self.roles.keys().cloned().collect::<Vec<_>>() { self.interrupt_role(&role)?; }
         Ok(())
     }
 
-    /// Interrupting Antigravity would end its commands in the background too.
-    fn stays(&mut self, role: &str) -> bool { self.agent(role) == AgentKind::Agy && !self.live(role).tasks.is_empty() }
+    fn interrupt_agent(&mut self, role: &str) -> Result<()> {
+        let live = self.live(role);
+        let (Some(_), Some(process)) = (&live.turn, &mut live.process) else { return Ok(()) };
+        process.driver.interrupt()
+    }
+
+    pub(super) fn interrupt_role(&mut self, role: &str) -> Result<()> {
+        if let Err(error) = self.interrupt_agent(role) {
+            self.close(role)?;
+            self.end_turn(role, End::Broken(format!("{error:#}")))?;
+        }
+        Ok(())
+    }
 
     /// A message ends the pause: what was interrupted does not go on before the Coordinator has read it.
     pub(super) fn set_aside(&mut self) -> Result<()> {
@@ -183,9 +208,8 @@ impl Runner {
         self.end_turn(&role, if later { End::Later(why) } else { End::Broken(why) })
     }
 
-    /// The user stops everything: nothing that waits will run. The caller ends the running turns, except those that
-    /// go on because of `leave_tasks`.
-    pub(super) fn stop(&mut self, leave_tasks: bool) -> Result<()> {
+    /// The user stops everything: nothing that waits will run. The caller ends the running turns.
+    pub(super) fn stop(&mut self) -> Result<()> {
         for message in db::waiting_messages(&self.store.conn, &self.session)? {
             self.event(Entry::new(Kind::NotSent, &message.text).parent(message.id))?;
         }
@@ -205,18 +229,14 @@ impl Runner {
             self.flow.apply(Input::Notice(format!("The user stopped the crew. These jobs did not end:\n- {jobs}")))?;
         }
         self.halted = None;
-        self.end_requests(leave_tasks)
+        self.end_requests()
     }
 
-    /// No answer counts for a stopped turn any more. An agent that is not interrupted is told so.
-    fn end_requests(&mut self, leave_tasks: bool) -> Result<()> {
+    /// No answer counts for a stopped turn any more.
+    fn end_requests(&mut self) -> Result<()> {
         for role in self.roles.keys().cloned().collect::<Vec<_>>() {
-            let told = leave_tasks && self.stays(&role);
             let Some(turn) = self.live(&role).turn.as_mut().filter(|turn| turn.item != Some(Item::Own)) else { continue };
-            for (id, open) in std::mem::take(&mut turn.requests) {
-                if told { self.refuse_stopped(&role, &id, &open)?; }
-                self.withdraw(&open)?;
-            }
+            for open in std::mem::take(&mut turn.requests).into_values() { self.withdraw(&open)?; }
         }
         Ok(())
     }

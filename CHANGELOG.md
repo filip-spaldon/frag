@@ -9,6 +9,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   allowed, leaves no permission for the crew and does not hide an earlier refusal; after a crash its outcome is "unknown".
 - Crew: a job whose turn broke with an error is partial also when the role had reported "done", a failed command that two jobs
   could have run is listed for both, and a new agent session no longer loses the crew's history when its first message fails.
+- Crew background tasks: a failed command is always listed, results that come late are kept, and what Claude says about a
+  finished task no longer reads as the answer to your message. Commands that end in their own turn make no notice. A pause
+  leaves tasks running and names them; when the crew's process ends it stops them, and names those it could not stop.
+- `frag crew stop` fails with the reason when a task does not stop, or when `--leave-tasks` is not possible (Antigravity).
+- Crew slash commands: one the agent does not know is refused without ending the agent or its tasks, and a command that
+  cannot run now says why.
 - Team withdrawals stay pending until frag-server confirms them for the server and actor that
   uploaded the session. Leaving checks pending withdrawals before removing the workspace.
 - Starting an agent in a background host keeps keyboard input and redraws responsive during team sync.

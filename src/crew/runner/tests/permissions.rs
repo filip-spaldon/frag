@@ -591,9 +591,9 @@ fn review_26b_a_kill_before_the_agent_confirms_solves_no_refusal() {
     assert!(still_refused(&crew), "{:?}", crew.open_items());
 }
 
-/// Its turn is not interrupted, so that its commands go on. The question must not wait for ever.
+/// Its command cannot go on without its turn, so nothing is stopped and the question stays.
 #[test]
-fn review_26b_a_stop_that_leaves_the_tasks_answers_antigravity() {
+fn review_26b_a_stop_that_cannot_leave_the_tasks_keeps_the_question() {
     let mut def = crew_without_checks(Mode::Auto);
     def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Agy;
     let mut crew = Crew::with(def);
@@ -601,8 +601,9 @@ fn review_26b_a_stop_that_leaves_the_tasks_answers_antigravity() {
     crew.agents.world().tasks.insert(COORDINATOR.into(), vec![task]);
     crew.agents.turn(COORDINATOR, [Step::Event(DriverEvent::BackgroundChanged), Step::Ask(command("cargo install x"), vec![])]);
     assert_eq!(crew.say("go"), State::NeedsYou);
-    crew.tell(Command::StopWithTasks { stop_tasks: Some(false) });
+    assert!(crew.refused(Command::StopWithTasks { stop_tasks: Some(false) }).contains("server"));
+    assert_eq!(crew.cards().len(), 1);
+    crew.tell(Command::StopWithTasks { stop_tasks: Some(true) });
     assert!(crew.cards().is_empty());
-    assert!(matches!(crew.agents.world().decisions.last(), Some(agents::Decision::Deny { reason }) if reason.contains("stopped")));
     assert!(!crew.runner.as_ref().unwrap().in_turn());
 }

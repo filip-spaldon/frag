@@ -14,6 +14,10 @@ mod tests;
 const HOOK_TIMEOUT: Duration = Duration::from_secs(4);
 const HOOK_LIMIT: Duration = Duration::from_secs(3);
 const STOPPED: &str = "The user stopped this turn.";
+/// How long the notification of a task may come after the news that it has ended.
+const OUTPUT_WAIT: Duration = Duration::from_secs(1);
+/// How long Claude may take to begin the turn it was given after one it had begun itself.
+const OWN_TURN: Duration = Duration::from_secs(10);
 
 struct Pending {
     call: ToolCall,
@@ -88,6 +92,8 @@ struct Task {
     info: BackgroundTask,
     command: Option<String>,
     notified: bool,
+    /// The runner knows that it has ended, but its notification has not come.
+    told: bool,
     wait_for_output: Option<Instant>,
 }
 
@@ -103,6 +109,10 @@ pub(super) struct ClaudeDriver {
     native_id: String,
     resume_prompt: Option<String>,
     active: bool,
+    /// The turn belongs to a text of frag, whose result is still to come.
+    asked: bool,
+    /// A turn Claude had begun itself came first. Until then the one for frag's text has to begin.
+    begins: Option<Instant>,
     interrupting: bool,
     usage: Tokens,
     /// The quota Claude refused last, with its reset.
@@ -146,7 +156,7 @@ impl ClaudeDriver {
             child, _files: Vec::new(), cwd: role.cwd.to_owned(), native_id,
             access: role.def.access, native_mode: role_mode(role.mode, role.def.access), planned: role.mode == Mode::Plan,
             resume_prompt: role.resume.filter(|_| !role.prompt.is_empty()).map(|_| role.prompt.to_owned()),
-            active: false, interrupting: false, usage: Tokens::default(), limit: None, events: VecDeque::new(),
+            active: false, asked: false, begins: None, interrupting: false, usage: Tokens::default(), limit: None, events: VecDeque::new(),
             pending: BTreeMap::new(), seen_requests: VecDeque::new(), seen_responses: VecDeque::new(),
             unanswered: VecDeque::new(),
             hooks: BTreeMap::new(), tools: BTreeMap::new(), refused: VecDeque::new(),
@@ -278,11 +288,13 @@ impl ClaudeDriver {
         ensure!(!self.active, "Claude turn is already active");
         self.child.send(&json!({"type":"user","message":{"role":"user","content":content},
             "session_id":"","parent_tool_use_id":null}))?;
+        self.asked = true;
         self.begin_turn();
         Ok(())
     }
 
     fn begin_turn(&mut self) {
+        self.begins = None;
         if self.active { return; }
         self.active = true;
         self.events.push_back(DriverEvent::TurnStarted);
@@ -314,7 +326,11 @@ impl ClaudeDriver {
             Some("background_tasks_changed") => {
                 let listed = |id: &str| rows(&frame["tasks"]).any(|task|
                     task["task_type"] == "local_bash" && task["task_id"] == id);
-                self.tasks.retain(|id, task| !task.info.running || listed(id));
+                // Its end can come after the list. The notification has the exit code and the output.
+                for (id, task) in self.tasks.iter_mut().filter(|(_, task)| task.info.running) {
+                    if listed(id) { task.wait_for_output = None; }
+                    else { task.wait_for_output.get_or_insert_with(|| Instant::now() + OUTPUT_WAIT); }
+                }
                 for task in rows(&frame["tasks"]).filter(|task| task["task_type"] == "local_bash") {
                     self.task_started(task, None);
                     if self.tasks.len() >= MAX_PENDING { break; }
@@ -363,7 +379,7 @@ impl ClaudeDriver {
         }
         let title = command.clone().unwrap_or_else(|| clipped_tail(strings(&frame["description"])).into());
         let info = BackgroundTask { id: id.into(), title, running: true, ok: None };
-        self.tasks.insert(id.into(), Task { info, command, notified: false, wait_for_output: None });
+        self.tasks.insert(id.into(), Task { info, command, notified: false, told: false, wait_for_output: None });
     }
 
     fn task_done(&mut self, frame: &Value) {
@@ -377,11 +393,11 @@ impl ClaudeDriver {
         };
         let notification = frame["subtype"] == "task_notification";
         // The notification follows the status patch and carries the output.
-        if task.notified { return; }
+        if task.notified || task.told && !notification { return; }
         task.info.running = false;
         task.info.ok = ok;
-        if !notification && ok.is_some() {
-            task.wait_for_output.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+        if !notification {
+            task.wait_for_output.get_or_insert_with(|| Instant::now() + OUTPUT_WAIT);
             return;
         }
         task.wait_for_output = None;
@@ -594,10 +610,18 @@ impl ClaudeDriver {
             self.usage = Tokens { new: self.usage.new.max(totals.new), cached: self.usage.cached.max(totals.cached),
                 out: self.usage.out.max(totals.out) };
         }
-        self.active = false;
         self.child.set_deadline(None);
         while let Some(id) = self.pending.keys().next().cloned() { self.withdraw(&id); }
         self.hooks.clear();
+        let by_task = frame["origin"]["kind"] == "task-notification";
+        if by_task && self.asked && !self.interrupting && frame["is_error"] != true {
+            self.begins = Some(Instant::now() + OWN_TURN);
+            return;
+        }
+        self.active = false;
+        if by_task && !self.asked { self.events.push_back(DriverEvent::WokenByTask); }
+        self.asked = false;
+        self.begins = None;
         // Keep tool calls until their result arrives, including events after the top-level result.
         let text = frame["result"].as_str().map(str::to_owned).unwrap_or_else(|| {
             rows(&frame["errors"]).filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
@@ -742,24 +766,31 @@ impl Driver for ClaudeDriver {
 
     fn background(&mut self) -> Result<Vec<BackgroundTask>> {
         Ok(self.tasks.values().map(|task| BackgroundTask {
-            running: task.info.running || task.wait_for_output.is_some(), ..task.info.clone()
+            running: task.info.running || task.wait_for_output.is_some() || ending(&self.events, &task.info.id), ..task.info.clone()
         }).collect())
     }
 
-    fn stop_background(&mut self, id: &str) -> Result<()> {
-        ensure!(self.tasks.get(id).is_some_and(|task| task.info.running), "unknown or finished Claude background task");
-        self.control(json!({"subtype":"stop_task","task_id":id}), CONTROL_TIMEOUT)?;
+    fn stop_background(&mut self, id: &str, limit: Duration) -> Result<()> {
+        let task = self.tasks.get(id).context("unknown Claude background task")?;
+        if !task.info.running || task.wait_for_output.is_some() { return Ok(()); }
+        self.control(json!({"subtype":"stop_task","task_id":id}), limit)?;
         Ok(())
     }
 
     fn commands(&mut self) -> Result<Vec<AgentCommand>> { Ok(self.commands.clone()) }
 
-    fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
+    fn check_command(&mut self, name: &str) -> Result<()> {
         let name = name.trim_start_matches('/');
         ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid Claude slash command");
         if self.commands_seen || !self.commands.is_empty() {
             ensure!(self.commands.iter().any(|command| command.name == name), "unknown Claude slash command");
         }
+        Ok(())
+    }
+
+    fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
+        self.check_command(name)?;
+        let name = name.trim_start_matches('/');
         let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
         self.write_turn(json!(text))
     }
@@ -777,11 +808,22 @@ impl Driver for ClaudeDriver {
             }
         }
         let now = Instant::now();
-        let mut ended = false;
         for task in self.tasks.values_mut() {
-            ended |= task.wait_for_output.take_if(|until| *until <= now).is_some();
+            if task.wait_for_output.take_if(|until| *until <= now).is_none() { continue; }
+            task.info.running = false;
+            task.told = true;
+            self.events.push_back(DriverEvent::TaskFinished { id: task.info.id.clone(),
+                line: task.command.clone().unwrap_or_else(|| task.info.title.clone()), ok: task.info.ok, exit: None, tail: String::new() });
+            self.events.push_back(DriverEvent::BackgroundChanged);
         }
-        if ended { self.events.push_back(DriverEvent::BackgroundChanged); }
+        if self.begins.take_if(|until| *until <= now).is_some() {
+            self.child.set_deadline(None);
+            self.active = false;
+            self.asked = false;
+            self.interrupting = false;
+            self.events.push_back(DriverEvent::ProtocolError("Claude ended a turn of its own and did not begin the one it was given".into()));
+            self.events.push_back(DriverEvent::TurnDone { text: String::new(), refused: false, cut: true });
+        }
         Ok(self.events.pop_front())
     }
 

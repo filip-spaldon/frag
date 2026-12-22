@@ -27,7 +27,7 @@ use requests::Grant;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use turns::{Todo, Turn};
+use turns::{End, Todo, Turn};
 use waits::Limit;
 
 #[cfg(test)]
@@ -259,9 +259,8 @@ impl Runner {
     /// Ends the agents, because their process ends. A crew that works is paused, so its job can go on later.
     pub fn leave(&mut self) -> Result<()> {
         self.atomic(|this| {
-            if this.in_turn() || matches!(this.state, State::Works | State::Waits) { return this.pause(); }
-            for role in this.roles.keys().cloned().collect::<Vec<_>>() { this.close(&role)?; }
-            Ok(())
+            if this.in_turn() || matches!(this.state, State::Works | State::Waits) { return this.leave_all(); }
+            this.after_commit(|this| this.close_all(|| End::Later("frag ended.".into())))
         })
     }
 

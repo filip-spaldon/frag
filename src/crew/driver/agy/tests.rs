@@ -166,15 +166,16 @@ fn stopping_a_task_cancels_the_turn() -> Result<()> {
     driver.frame(records[0].clone())?;
     assert!(driver.background()?.iter().any(|task| task.running && task.title == "sleep 613"));
     assert!(driver.active.is_some());
-    driver.stop_background("call_1")?;
+    driver.stop_background("call_1", CONTROL_TIMEOUT)?;
     assert!(driver.cancelling);
     for frame in &records[1..] { driver.frame(frame.clone())?; }
     driver.frame(json!({"id":driver.active,"result":{"stopReason":"cancelled"}}))?;
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::TaskFinished { line, ok: None, exit: None, tail, .. }
         if line == "sleep 613" && tail.contains("canceled"))));
-    assert!(driver.background()?.is_empty());
     assert!(matches!(driver.events.back(), Some(DriverEvent::TurnDone { cut: true, .. })));
     assert_eq!(driver.events.iter().filter(|e| matches!(e, DriverEvent::ToolEnd { .. })).count(), 1);
+    driver.events.clear();
+    assert!(driver.background()?.is_empty());
     Ok(())
 }
 
@@ -360,6 +361,8 @@ fn a_command_that_waits_or_was_left_is_not_running() -> Result<()> {
         assert_eq!(driver.background()?.len(), running, "{status}");
     }
     end_turn(&mut driver)?;
+    assert_eq!(driver.background()?.len(), 1, "the runner has not heard of the end");
+    driver.events.clear();
     assert!(driver.background()?.is_empty());
     Ok(())
 }

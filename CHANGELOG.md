@@ -9,6 +9,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   tools, the shared memory and the shared skills. It shows every change, asks once and backs up each
   file. `frag setup --undo` takes back exactly what it added. The TUI offers it on the first start
   and in Settings → Config, and `frag doctor` shows which agents are set up.
+- Crews defined as data (`[crews.<name>]` in `config.toml`) with a built-in `default` crew, and a
+  Settings tab `Crew` to add, copy and remove crews and roles and to change the mode and each role's
+  agent, model, effort, access, run rule and job. The old `[crew]` table is ignored with a notice.
 - `frag-server`: idempotent session upload and tombstone deletion by source
   (`/v1/workspaces/{ws}/sessions/by-source/{source}`), unified text search over notes and session
   turns (`POST /v1/workspaces/{ws}/search`), and deterministic 6,000-character workspace project
@@ -19,7 +22,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   matching. A command runs without a question only if its whole text is in a small plain grammar and
   every program, option and operand is in a table; everything else asks.
 
+- `frag memory merge [--apply]`: report, then merge frag's, OpenCode's, Claude's and Codex's memory
+  notes into the shared memory, with a pick for every conflict. Sources are not changed.
+
 ### Changed
+- Memory notes now live in `~/.agents/memory`, shared by all agents (was `~/.config/frag/memory`).
+  Older notes show up after `frag memory merge --apply`.
 - Create a fresh version 10 store with session links, a sync outbox and the rebuilt crew schema.
   Older databases stay in place and the error points to `frag reset`.
 - Index only sessions used since the store was created. `frag import` lists and brings older ones.

@@ -420,7 +420,7 @@ fn the_door_opens_only_for_the_setup_files() {
     refused(&|plan| plan.links = vec![(home.at(".claude/skills/review"), home.at(".ssh"), LinkState::Create)]);
     // The guard of all other code does not know about setup.
     for change in &home.plan().changes {
-        assert!(crate::fs_safe::write_file(&change.path, b"x", None).is_err(), "{:?}", change.path);
+        assert!(crate::fs_safe::write_file(&change.path, &crate::fs_safe::private_places(&home.paths), b"x", None).is_err(), "{:?}", change.path);
     }
 }
 

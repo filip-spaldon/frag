@@ -4,6 +4,7 @@ pub mod app;
 mod clipboard;
 mod input;
 mod mouse;
+mod role_form;
 mod selection;
 pub mod theme;
 pub mod ui;

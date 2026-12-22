@@ -11,6 +11,7 @@ use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{SessionFilter, SessionRow, Store, Visibility};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -800,6 +801,85 @@ pub fn memory_sweep(apply: bool) -> Result<()> {
     Ok(())
 }
 
+/// The older memory folders: frag's, OpenCode's, Claude's per project and Codex's.
+fn merge_sources(paths: &Paths) -> Vec<(memory::merge::Source, PathBuf)> {
+    use memory::merge::Source;
+    let mut sources = vec![(Source::Frag, paths.config_dir.join("memory"))];
+    if let Some(data) = paths.data_dir.parent() {
+        sources.push((Source::OpenCode, data.join("opencode/files/memory")));
+    }
+    sources.extend(memory::merge::claude_sources(&paths.agent_root(AgentKind::Claude).join("projects")));
+    sources.push((Source::Codex, paths.agent_root(AgentKind::Codex).join("memories")));
+    sources
+}
+
+/// Asks which version of each conflict to keep. Anything but a listed number stops the merge.
+fn ask_picks(
+    entries: &BTreeMap<PathBuf, memory::merge::Entry>,
+    scrubber: &memory::privacy::Scrubber,
+) -> Result<BTreeMap<PathBuf, memory::merge::Source>> {
+    use std::io::Write;
+    let mut picks = BTreeMap::new();
+    for (key, entry) in entries {
+        let memory::merge::Entry::Conflict(versions) = entry else { continue };
+        println!("\nconflict: {}", plain(&key.display().to_string()));
+        print!("{}", memory::merge::side_by_side(versions, scrubber));
+        print!("keep which version [1-{}], anything else stops: ", versions.len());
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        let version = answer.trim().parse::<usize>().ok().and_then(|n| versions.get(n.checked_sub(1)?));
+        let Some((source, _)) = version else { bail!("merge stopped, nothing was written") };
+        picks.insert(key.clone(), source.clone());
+    }
+    Ok(picks)
+}
+
+pub fn memory_merge(apply: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    // No `Ctx`: the report must not create or upgrade frag's database.
+    let paths = Paths::from_env()?;
+    let cfg = Config::load(&paths)?;
+    let scrubber = memory::privacy::Scrubber::new(&cfg.memory.redact_patterns);
+    let target = paths.memory_dir();
+    let sources = merge_sources(&paths);
+    let mut entries = memory::merge::scan(&sources, &target)?;
+    let secrets = memory::merge::screen(&mut entries, &sources, &target, &scrubber)?;
+    let decided = memory::merge::forget_decided(&mut entries, &paths.state_dir)?;
+    let claude = paths.agent_root(AgentKind::Claude).join("projects");
+    print!("{}", memory::merge::source_report(&sources, &target, &claude, &scrubber)?);
+    if decided > 0 {
+        println!("conflicts decided earlier, unchanged since: {decided}");
+    }
+    print!("{}", memory::merge::report(&entries, &target, &scrubber));
+    for (source, path) in &secrets {
+        println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
+    }
+    for (_, dir) in &sources {
+        let index = dir.join("MEMORY.md");
+        if index.is_file() {
+            println!("index not merged, copy what you need by hand: {}", plain(&index.display().to_string()));
+        }
+    }
+    if !apply {
+        println!("nothing written; run `frag memory merge --apply` to merge");
+        return Ok(());
+    }
+    let picks = if std::io::stdin().is_terminal() { ask_picks(&entries, &scrubber)? } else { BTreeMap::new() };
+    let done = memory::merge::apply(&entries, &picks, &target, &sources, &paths.state_dir)?;
+    for (source, path) in &done.secrets {
+        println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
+    }
+    println!("written {} file(s){}", done.written.len(), if done.committed { ", committed" } else { "" });
+    if let Some(repo) = done.outer_repo {
+        println!("not committed: the folder lies inside the git repository {}", plain(&repo.display().to_string()));
+    }
+    if let Some(dir) = done.backup {
+        println!("previous folder copied to {}", plain(&dir.display().to_string()));
+    }
+    Ok(())
+}
+
 pub fn memory_reindex() -> Result<()> {
     let ctx = Ctx::open()?;
     let rep = memory::index::reindex(&ctx.store, &ctx.paths, &ctx.cfg)?;
@@ -1557,6 +1637,19 @@ pub fn server_init(dir: Option<PathBuf>, external_pg: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_reads_the_older_memory_folders_where_the_agents_keep_them() {
+        use memory::merge::Source;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        // Listed also when missing, so that a wrong path shows up in the report.
+        assert_eq!(merge_sources(&paths), [
+            (Source::Frag, d.path().join(".config/frag/memory")),
+            (Source::OpenCode, d.path().join(".local/share/opencode/files/memory")),
+            (Source::Codex, d.path().join(".codex/memories")),
+        ]);
+    }
 
     #[test]
     fn plain_escapes_terminal_controls() {

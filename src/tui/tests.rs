@@ -3111,3 +3111,334 @@ fn setup_dialog_shows_the_new_plan_when_a_file_changed_meanwhile() {
     let text = std::fs::read_to_string(settings).unwrap();
     assert!(text.contains("light") && text.contains("mcp__frag__memory_read"), "{text}");
 }
+
+fn open_crew_tab(app: &mut App) {
+    app.on_key(ch(','));
+    while !matches!(&app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Crew) {
+        app.on_key(code(KeyCode::Right));
+    }
+}
+
+fn select_row(app: &mut App, name: &str) {
+    let Some(Dialog::Settings(st)) = &mut app.dialog else { panic!("expected settings") };
+    st.sel = st.entries.iter().position(|e| e.name.trim() == name).unwrap();
+}
+
+/// Ticks until the catalog the open form asked for has arrived.
+fn catalog(app: &mut App, agent: AgentKind) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut now = 1_800_000_000_000;
+    while matches!(app.live.models(agent), crate::live::State::Loading) {
+        assert!(std::time::Instant::now() < end, "no catalog");
+        app.tick_live(now);
+        now += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn saved_crew(app: &App) -> crate::crew::def::CrewDef {
+    crate::crew::def::CrewDef::load(&Config::load(&app.ctx.paths).unwrap(), "default").unwrap()
+}
+
+#[test]
+fn settings_crew_tab_lists_crews_and_changes_the_mode() {
+    use crate::crew::def::Mode;
+    let mut f = fx();
+    open_crew_tab(&mut f.app);
+    let out = render(&mut f.app, 120, 30);
+    for text in ["default", "mode auto", "coordinator", "planner", "executor", "tester", "reviewer", "after changes"] {
+        assert!(out.contains(text), "{text}:\n{out}");
+    }
+    f.app.on_key(ch('m'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    // Bypass is only set after a yes; 'n' goes on to the next mode.
+    f.app.on_key(ch('m'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Bypass"), "{out}");
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    assert!(matches!(f.app.dialog, Some(Dialog::Settings(_))));
+    f.app.on_key(ch('m'));
+    f.app.on_key(ch('y'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Bypass);
+    f.app.on_key(ch('m'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Ask);
+    for (w, h) in [(60, 16), (160, 8), (50, 30)] {
+        render(&mut f.app, w, h);
+    }
+}
+
+#[test]
+fn crew_role_form_takes_models_and_efforts_from_the_agent() {
+    use crate::live::{ModelInfo, tests::Fake};
+    let mut f = fx();
+    let fake = std::sync::Arc::new(Fake::default());
+    fake.catalogs.lock().unwrap().insert(AgentKind::Codex, vec![
+        ModelInfo { id: "gpt-a".into(), efforts: vec!["low".into(), "high".into()], default: true, ..Default::default() },
+        ModelInfo { id: "gpt-b".into(), efforts: vec!["medium".into()], ..Default::default() },
+    ]);
+    f.app.live = crate::live::Live::with(fake);
+    open_crew_tab(&mut f.app);
+    select_row(&mut f.app, "executor");
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Model") && out.contains("loading"), "{out}");
+    catalog(&mut f.app, AgentKind::Codex);
+    // Model, then the efforts of that model.
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("gpt-b") && out.contains("medium"), "{out}");
+    // The job is typed; 'q' and ',' are text there, and a paste lands there.
+    for _ in 0..8 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    f.app.on_key(ch('q'));
+    f.app.on_key(ch(','));
+    f.app.on_paste(" now");
+    for (w, h) in [(60, 16), (160, 8), (50, 30)] {
+        render(&mut f.app, w, h);
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    let role = saved_crew(&f.app).roles["executor"].clone();
+    assert_eq!((role.model.as_str(), role.effort.as_str()), ("gpt-b", "medium"));
+    assert!(role.job.ends_with("q, now"), "{}", role.job);
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.role.is_none()));
+}
+
+#[test]
+fn crew_role_form_shows_unavailable_and_refuses_an_invalid_role() {
+    use crate::live::tests::Fake;
+    let mut f = fx();
+    let fake = std::sync::Arc::new(Fake::default());
+    *fake.models.lock().unwrap() = Some("not signed in".into());
+    f.app.live = crate::live::Live::with(fake);
+    open_crew_tab(&mut f.app);
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    catalog(&mut f.app, AgentKind::Claude);
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("unavailable"), "{out}");
+    // Access 'write' on a role that runs after changes is refused and nothing is written.
+    for _ in 0..3 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("after_changes"), "{out}");
+    assert!(!f.app.ctx.paths.config_dir.join("config.toml").exists());
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.role.is_none()));
+}
+
+#[test]
+fn a_broken_crew_is_shown_and_the_old_table_is_announced() {
+    let f = fx();
+    let Fx { app, dir, .. } = f;
+    let paths = app.ctx.paths.clone();
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(paths.config_dir.join("config.toml"), "[crew]\n[crews.default]\nmode = \"fast\"\n").unwrap();
+    let ctx = Ctx { cfg: Config::load(&paths).unwrap(), paths, store: Store::open_in_memory().unwrap() };
+    let mut app = App::with_cwd(ctx, "/work".into());
+    assert!(app.msg.as_ref().is_some_and(|m| m.text.contains("[crew]")));
+    open_crew_tab(&mut app);
+    let out = render(&mut app, 120, 30);
+    assert!(out.contains("fast"), "{out}");
+    app.on_key(ch('m'));
+    assert!(app.msg.as_ref().is_some_and(|m| m.err));
+    drop(dir);
+}
+
+const COMMENTED: &str = "# mine\n[frag]\nagents = [\"claude\", \"codex\"] # two\n\n[crews.default]\nmode = \"ask\" # careful\n\n[crews.default.roles.coordinator]\nagent = \"claude\"\n\n# checks\n[crews.default.roles.tester]\nagent = \"claude\"\naccess = \"tests\"\nrun = \"after_changes\"\n\n# last\n[trash]\npurge_after_days = 7\n";
+
+fn crew_fx(text: &str) -> Fx {
+    let mut f = fx();
+    std::fs::create_dir_all(&f.app.ctx.paths.config_dir).unwrap();
+    std::fs::write(config_file(&f.app), text).unwrap();
+    f.app.ctx.cfg = Config::load(&f.app.ctx.paths).unwrap();
+    open_crew_tab(&mut f.app);
+    f
+}
+
+fn config_file(app: &App) -> std::path::PathBuf {
+    app.ctx.paths.config_dir.join("config.toml")
+}
+
+fn config_text(app: &App) -> String {
+    std::fs::read_to_string(config_file(app)).unwrap()
+}
+
+fn kept(text: &str) {
+    for part in ["# mine", "# two", "# last", "[trash]", "purge_after_days = 7"] {
+        assert!(text.contains(part), "{part}:\n{text}");
+    }
+}
+
+fn settings_form(app: &App) -> &SettingsForm {
+    match &app.dialog {
+        Some(Dialog::Settings(st)) => st,
+        _ => panic!("expected settings"),
+    }
+}
+
+#[test]
+fn crew_tab_adds_a_role_with_defaults() {
+    use crate::crew::def::{Access, RunRule};
+    let mut f = crew_fx(COMMENTED);
+    f.app.on_key(ch('n'));
+    type_str(&mut f.app, "Docs");
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("a-z, 0-9"), "{out}");
+    assert!(out.contains("enter Create") && !out.contains("esc Close"), "{out}");
+    // Not accepted, and 'q' and 'x' are only letters here.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).role.is_none());
+    for _ in 0..4 {
+        f.app.on_key(code(KeyCode::Backspace));
+    }
+    type_str(&mut f.app, "tester");
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("exists"), "{out}");
+    for _ in 0..6 {
+        f.app.on_key(code(KeyCode::Backspace));
+    }
+    type_str(&mut f.app, "qx-docs");
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("qx-docs") && out.contains("Codex") && out.contains("on request"), "{out}");
+    assert_eq!(config_text(&f.app), COMMENTED, "nothing is written before the form is saved");
+    f.app.on_key(code(KeyCode::Enter));
+    let role = saved_crew(&f.app).roles["qx-docs"].clone();
+    assert_eq!((role.agent, role.access, role.run), (AgentKind::Codex, Access::Read, RunRule::OnRequest));
+    kept(&config_text(&f.app));
+    let st = settings_form(&f.app);
+    assert_eq!(st.entries[st.sel].name.trim(), "qx-docs");
+}
+
+#[test]
+fn crew_tab_copies_a_crew_under_a_new_name() {
+    let mut f = crew_fx(COMMENTED);
+    f.app.on_key(ch('c'));
+    type_str(&mut f.app, "default");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).name.is_some());
+    for _ in 0..7 {
+        f.app.on_key(code(KeyCode::Backspace));
+    }
+    f.app.on_paste("fast");
+    f.app.on_key(code(KeyCode::Enter));
+    let cfg = Config::load(&f.app.ctx.paths).unwrap();
+    let load = |name| crate::crew::def::CrewDef::load(&cfg, name).unwrap();
+    assert_eq!(load("fast"), load("default"));
+    kept(&config_text(&f.app));
+    let st = settings_form(&f.app);
+    assert_eq!(st.entries[st.sel].name, "fast");
+}
+
+#[test]
+fn crew_tab_removes_roles_and_crews_after_a_yes() {
+    let more = "\n[crews.fast.roles.coordinator]\nagent = \"codex\"\n";
+    let mut f = crew_fx(&format!("{COMMENTED}{more}"));
+    let before = config_text(&f.app);
+    select_row(&mut f.app, "coordinator");
+    let out = render(&mut f.app, 60, 16);
+    assert!(!out.contains("x Remove"), "{out}");
+    f.app.on_key(ch('x'));
+    assert!(settings_form(&f.app).ask.is_none() && f.app.msg.as_ref().is_some_and(|m| m.err));
+    select_row(&mut f.app, "tester");
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("x Remove") && out.contains("enter Edit"), "{out}");
+    f.app.on_key(ch('x'));
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("Remove role tester"), "{out}");
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!(config_text(&f.app), before);
+    f.app.on_key(ch('x'));
+    f.app.on_key(ch('y'));
+    assert!(!saved_crew(&f.app).roles.contains_key("tester"));
+    kept(&config_text(&f.app));
+
+    select_row(&mut f.app, "fast");
+    let out = render(&mut f.app, 60, 16);
+    for hint in ["m Mode", "n Role", "c Copy", "x Remove", "esc Close"] {
+        assert!(out.contains(hint), "{hint}:\n{out}");
+    }
+    f.app.on_key(ch('x'));
+    f.app.on_key(ch('y'));
+    assert!(!config_text(&f.app).contains("fast"));
+
+    select_row(&mut f.app, "default");
+    f.app.on_key(ch('x'));
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("built-in"), "{out}");
+    f.app.on_key(ch('y'));
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("built-in")));
+    assert!(!config_text(&f.app).contains("crews"), "{}", config_text(&f.app));
+    kept(&config_text(&f.app));
+    // Nothing is left to remove.
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("planner") && !out.contains("x Remove"), "{out}");
+    f.app.on_key(ch('x'));
+    assert!(settings_form(&f.app).ask.is_none());
+}
+
+#[test]
+fn crew_form_does_not_overwrite_a_change_on_disk() {
+    let mut f = crew_fx(COMMENTED);
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    let changed = COMMENTED.replace("access = \"tests\"", "access = \"tests\"\njob = \"by hand\"");
+    std::fs::write(config_file(&f.app), &changed).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).role.as_ref().is_some_and(|form| form.error.as_ref().is_some_and(|e| e.contains("changed"))));
+    assert_eq!(config_text(&f.app), changed);
+    // A change elsewhere is kept, and the save goes through.
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(ch('m'));
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    let other = config_text(&f.app).replace("purge_after_days = 7", "purge_after_days = 9");
+    std::fs::write(config_file(&f.app), &other).unwrap();
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).role.is_none());
+    assert!(config_text(&f.app).contains("purge_after_days = 9"));
+}
+
+#[test]
+fn crew_job_is_edited_as_text_of_its_own() {
+    let job = "Checks the change. ".repeat(12);
+    let text = format!("[crews.default.roles.coordinator]\nagent = \"claude\"\n[crews.default.roles.writer]\nagent = \"codex\"\njob = \"{}\"\n", job.trim());
+    let mut f = crew_fx(&text);
+    select_row(&mut f.app, "writer");
+    f.app.on_key(code(KeyCode::Enter));
+    for _ in 0..8 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.matches("the change.").count() >= 3 && out.contains("alt+enter Newline"), "{out}");
+    let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+    f.app.on_key(alt(KeyCode::Enter));
+    type_str(&mut f.app, "Last line.");
+    // Up stays in the text while there is a line above.
+    f.app.on_key(code(KeyCode::Up));
+    f.app.on_key(code(KeyCode::Home));
+    type_str(&mut f.app, ">");
+    for _ in 0..40 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    f.app.on_key(code(KeyCode::End));
+    f.app.on_paste("\r\nPasted.");
+    for (w, h) in [(160, 8), (50, 30), (20, 6)] {
+        render(&mut f.app, w, h);
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    let saved = saved_crew(&f.app).roles["writer"].job.clone();
+    assert!(saved.contains(">Checks") && saved.ends_with("\nLast line.\nPasted."), "{saved}");
+}

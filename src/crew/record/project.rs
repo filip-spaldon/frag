@@ -2,11 +2,11 @@
 
 use super::store::{Hidden, Seen, State, Store, paths, same};
 use super::{MAX_FILE, RefMove};
+use crate::fs_safe::read_regular;
 use crate::git::{clear_git_env, run_git};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,11 +46,14 @@ impl Moment {
 impl Project {
     /// The repository around `cwd`. One that holds the whole home, like versioned dotfiles, is no project.
     pub fn find(cwd: &Path, home: &Path) -> Option<Self> {
-        let out = git(cwd, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "objects",
-            "--git-path", "logs/HEAD", "--show-object-format"], None).ok()?;
-        let text = String::from_utf8(out).ok()?;
-        let [top, objects, log, format] = text.lines().collect::<Vec<_>>()[..] else { return None };
-        (!home.starts_with(top)).then(|| Self { top: top.into(), objects: objects.into(), format: format.into(), log: log.into() })
+        // One question at a time: a path can hold a line break.
+        let ask = |args: &[&str]| {
+            let out = git(cwd, &[&["rev-parse", "--path-format=absolute"], args].concat(), None).ok()?;
+            Some(String::from_utf8(out).ok()?.strip_suffix('\n')?.to_owned())
+        };
+        let (top, format) = (PathBuf::from(ask(&["--show-toplevel"])?), ask(&["--show-object-format"])?);
+        let (objects, log) = (ask(&["--git-path", "objects"])?.into(), ask(&["--git-path", "logs/HEAD"])?.into());
+        (!home.starts_with(&top)).then_some(Self { top, objects, format, log })
     }
 
     /// Whether a path is part of the project itself: not in `.git` and not in a repository inside it.
@@ -74,11 +77,11 @@ impl Project {
         let raw = self.git(&["diff-index", "--raw", "-z", "--no-renames", "--ignore-submodules=none", &base, "--"], None)?;
         let (mut dirty, mut files) = (BTreeMap::new(), BTreeMap::new());
         for (path, old, new) in self.entries(&raw) {
-            let old = Seen::in_git(&path, old.0, old.1);
+            let old = in_git(old);
             let seen = if new.0 == 0o160000 || new.0 == 0 && old.as_ref().is_some_and(|old| old.mode == 0o160000) {
                 submodule(&path)
             } else if new.1.bytes().any(|byte| byte != b'0') {
-                Seen::in_git(&path, new.0, new.1)
+                in_git(new)
             } else {
                 files.insert(path.clone(), Some(MAX_FILE));
                 None
@@ -86,7 +89,7 @@ impl Project {
             dirty.insert(path, (old, seen));
         }
         let untracked = self.git(&["ls-files", "--others", "--exclude-standard", "-z"], None)?;
-        for path in paths(&untracked).filter(|path| !path.as_os_str().as_encoded_bytes().ends_with(b"/")) {
+        for path in paths(&untracked).filter(|path| path.to_str().is_some_and(|path| !path.ends_with('/'))) {
             let path = self.top.join(path);
             files.insert(path.clone(), Some(MAX_FILE));
             dirty.entry(path).or_insert((None, None));
@@ -94,8 +97,6 @@ impl Project {
         for (path, seen) in store.observe(None, files, known)? {
             if let Some(sides) = dirty.get_mut(&path) { sides.1 = seen; }
         }
-        // The recorder is saved as JSON, which has no other names.
-        dirty.retain(|path, _| path.to_str().is_some());
         Ok(Moment { head, branch: self.line(&["symbolic-ref", "--quiet", "HEAD"]), refs, dirty, at,
             log: fs::metadata(&self.log).map_or(0, |meta| meta.len()) })
     }
@@ -107,7 +108,8 @@ impl Project {
         }
     }
 
-    /// Path, old and new side of git's raw output. A merge has several old sides; the first counts.
+    /// Path, old and new side of git's raw output. A merge has several old sides; the first counts. The recorder is
+    /// saved as JSON, so names that are not UTF-8 are left out.
     fn entries<'a>(&self, raw: &'a [u8]) -> Vec<(PathBuf, Entry<'a>, Entry<'a>)> {
         let mut fields = raw.split(|byte| *byte == 0);
         let mut out = Vec::new();
@@ -116,8 +118,8 @@ impl Project {
             let sides = meta.len() - meta.trim_start_matches(':').len();
             let parts: Vec<_> = meta[sides..].split(' ').collect();
             let side = |at: usize| Some((u32::from_str_radix(parts.get(at)?, 8).ok()?, *parts.get(sides + 1 + at)?));
-            if let (Some(old), Some(new)) = (side(0), side(sides)) {
-                out.push((self.top.join(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path)), old, new));
+            if let (Some(old), Some(new), Ok(path)) = (side(0), side(sides), std::str::from_utf8(path)) {
+                out.push((self.top.join(path), old, new));
             }
         }
         out
@@ -126,9 +128,7 @@ impl Project {
     fn sides(&self, raw: &[u8]) -> BTreeMap<PathBuf, Sides> {
         let mut out: BTreeMap<PathBuf, Sides> = BTreeMap::new();
         for (path, old, new) in self.entries(raw) {
-            let new = Seen::in_git(&path, new.0, new.1);
-            let old = Seen::in_git(&path, old.0, old.1);
-            out.entry(path).or_insert((old, None)).1 = new;
+            out.entry(path).or_insert((in_git(old), None)).1 = in_git(new);
         }
         out
     }
@@ -136,15 +136,18 @@ impl Project {
     /// The files the job changed. When HEAD moved, that is what differs from the new HEAD and what the job's own
     /// commits changed; other commits that came in are not its work.
     pub fn changes(&self, before: &Moment, after: &Moment) -> Result<BTreeMap<PathBuf, Sides>> {
-        let mut moved = BTreeMap::new();
-        if before.head != after.head {
-            let (old, new) = (self.tree(before.head.as_deref())?, self.tree(after.head.as_deref())?);
-            moved = self.sides(&self.git(&["diff-tree", "-r", "-z", "--raw", "--no-renames", &old, &new, "--"], None)?);
-        }
+        let since = |old: Option<&String>| -> Result<BTreeMap<PathBuf, Sides>> {
+            if old == after.head.as_ref() { return Ok(BTreeMap::new()); }
+            let (old, new) = (self.tree(old.map(String::as_str))?, self.tree(after.head.as_deref())?);
+            Ok(self.sides(&self.git(&["diff-tree", "-r", "-z", "--raw", "--no-renames", &old, &new, "--"], None)?))
+        };
+        let moved = since(before.head.as_ref())?;
         let head: Vec<_> = after.head.iter().collect();
         let mut own = self.own_commits(&head, before)?;
-        // An amended or rebased commit repeats files that the folder had before.
-        own.retain(|path, _| moved.contains_key(path) || before.dirty.contains_key(path));
+        // An amended or rebased commit repeats files that its branch had before.
+        let tip = after.branch.as_ref().and_then(|branch| before.refs.get(branch)).or(before.head.as_ref());
+        let other = if tip == before.head.as_ref() { None } else { Some(since(tip)?) };
+        own.retain(|path, _| other.as_ref().unwrap_or(&moved).contains_key(path) || before.dirty.contains_key(path));
         for (path, sides) in self.own_commits(&self.left_branches(before, after), before)? { own.entry(path).or_insert(sides); }
         let candidates: BTreeSet<_> = before.dirty.keys().chain(after.dirty.keys()).chain(own.keys()).collect();
         Ok(candidates.into_iter().filter_map(|path| {
@@ -157,7 +160,7 @@ impl Project {
 
     /// Commits on branches that this worktree had checked out during the job and left again.
     fn left_branches<'a>(&self, before: &Moment, after: &'a Moment) -> Vec<&'a String> {
-        let log = fs::read(&self.log).unwrap_or_default();
+        let log = read_regular(&self.log, u64::MAX).map_or_else(|_| Vec::new(), |(_, log)| log);
         let log = String::from_utf8_lossy(log.get(before.log as usize..).unwrap_or_default()).into_owned();
         let visited: BTreeSet<_> = log.lines().filter_map(|line| line.split(' ').nth(1)).collect();
         after.refs.iter().filter(|(name, oid)| before.refs.get(*name) != Some(*oid) && after.head.as_ref() != Some(*oid)
@@ -187,11 +190,13 @@ pub(super) fn ref_moves(before: &Moment, after: &Moment) -> Vec<RefMove> {
         to: after.refs.get(name).cloned() })).filter(|moved| moved.from != moved.to).collect()
 }
 
+fn in_git((mode, oid): Entry) -> Option<Seen> { (mode != 0).then(|| Seen::stored(mode, oid.into())) }
+
 /// A submodule is its commit, and a mark when files inside differ from it.
 fn submodule(path: &Path) -> Option<Seen> {
     if !path.join(".git").exists() { return None; }
     let head = String::from_utf8(git(path, &["rev-parse", "--verify", "HEAD"], None).ok()?).ok()?;
-    let clean = git(path, &["status", "--porcelain"], None).is_ok_and(|status| status.is_empty());
+    let clean = git(path, &["status", "--porcelain", "--untracked-files=normal"], None).is_ok_and(|status| status.is_empty());
     let mut seen = Seen::stored(0o160000, head.trim_end().into());
     seen.hidden = (!clean).then_some(Hidden::Submodule);
     Some(seen)
@@ -202,6 +207,6 @@ fn git(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     clear_git_env(&mut cmd);
     cmd.current_dir(cwd).env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1").env("GIT_TERMINAL_PROMPT", "0")
-        .args(["--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]);
+        .args(["--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-c", "gc.auto=0"]);
     run_git(cmd, args, &[], input)
 }

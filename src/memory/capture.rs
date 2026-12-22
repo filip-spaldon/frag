@@ -1,7 +1,6 @@
 //! Automatic memory capture (zero-LLM episode extraction), opt-in LLM semantic extraction
 //! and episode consolidation, and retention decay / forget sweeps.
 
-use crate::adapters;
 use crate::config::{Config, Paths};
 use crate::markers;
 use crate::memory::{
@@ -16,7 +15,6 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -256,7 +254,7 @@ pub fn capture_session_zero_llm(
     });
     let rendered = frontmatter::render(&meta, &body);
 
-    atomic_write_private(&episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
+    atomic_write_private(&paths.memory_dir(), &episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
 
     let ep_path_str = episode_path.to_string_lossy().into_owned();
     {
@@ -701,7 +699,7 @@ pub fn consolidate_project(
 
 /// Evaluates retention decay / expiry across active non-pinned, non-rule/procedure notes and
 /// optionally hard-deletes long-archived local episode files inside `paths.memory_episodes_dir()`.
-/// Never deletes files inside git-tracked `~/.config/frag/memory/`.
+/// Never deletes files inside git-tracked `~/.agents/memory/`.
 pub fn sweep(
     store: &Store,
     paths: &Paths,
@@ -1071,42 +1069,24 @@ fn try_acquire_session_lock(paths: &Paths, short_id: &str) -> Result<Option<fs::
     }
 }
 
-/// Atomically writes `content` to `target` using `adapters::create_private` (`0o600` from
-/// creation) + rename so private episode files never exist with permissive permissions.
-fn atomic_write_private(target: &Path, content: &str, private_dir: bool) -> Result<()> {
+/// Atomically writes `content` to `target` as a `0o600` file from creation + rename so private episode files never exist with permissive permissions.
+fn atomic_write_private(memory_root: &Path, target: &Path, content: &str, private_dir: bool) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("episode path has no parent: {}", target.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    // `episodes_in_config` keeps episodes inside the shared memory.
+    if target.starts_with(memory_root) {
+        crate::fs_safe::memory_file(memory_root, target)?;
+    } else {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
     #[cfg(unix)]
     if private_dir {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("setting 0700 on {}", parent.display()))?;
     }
-
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("episode.md");
-    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let tmp = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
-
-    let write_res = (|| -> Result<()> {
-        let mut f = adapters::create_private(&tmp)
-            .with_context(|| format!("creating private temp file {}", tmp.display()))?;
-        f.write_all(content.as_bytes())?;
-        f.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("renaming temp episode to {}", target.display()));
-    }
-    Ok(())
+    index::write_memory(memory_root, target, content.as_bytes(), true)
 }
 
 // ---------- Helpers: Deterministic Episode Extraction ----------
@@ -2618,7 +2598,7 @@ mod tests {
         )
         .unwrap();
 
-        // Curated notes in ~/.config/frag/memory/:
+        // Curated notes in ~/.agents/memory/:
         // 6. Unpinned cold rule -> spared!
         fs::write(
             mem.join("notes/unpinned-rule.md"),
@@ -2723,7 +2703,7 @@ mod tests {
         .unwrap();
         let rep_cfg = sweep(&store, &paths, &cfg_in_config, false).unwrap();
         assert!(rep_cfg.deleted.is_empty());
-        assert!(tracked_ep.exists(), "episodes inside ~/.config/frag/memory must never be deleted");
+        assert!(tracked_ep.exists(), "episodes inside ~/.agents/memory must never be deleted");
     }
 
     #[test]
@@ -2895,7 +2875,7 @@ mod tests {
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
         ));
 
-        // Quarantined note must NOT be written into git-tracked ~/.config/frag/memory/,
+        // Quarantined note must NOT be written into git-tracked ~/.agents/memory/,
         // and MUST be quarantined at 0600 inside paths.quarantine_dir().
         let pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
         assert!(pages.is_empty(), "quarantined secret must not land in memory/: {pages:?}");
@@ -3027,7 +3007,7 @@ mod tests {
             .unwrap();
         store.refresh_segment_stats(&seg).unwrap();
 
-        // Zero-LLM episode capture must NOT write into git-tracked ~/.config/frag/memory/ even when episodes_in_config=true.
+        // Zero-LLM episode capture must NOT write into git-tracked ~/.agents/memory/ even when episodes_in_config=true.
         let ep = capture_session_zero_llm(&store, &paths, &cfg, &sid).unwrap();
         if let Some(ep_path) = ep {
             assert!(!ep_path.starts_with(paths.memory_dir()), "workspace episode leaked into git-tracked memory/: {}", ep_path.display());

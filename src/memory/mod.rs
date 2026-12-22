@@ -231,7 +231,7 @@ fn path_key(p: &Path, home: &Path) -> String {
 }
 
 /// Walks up from `cwd` looking for `.git` (directory or worktree file). Returns `(repo_root, git_config_path)`.
-fn find_git_root(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn find_git_root(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
     for dir in cwd.ancestors() {
         let dot_git = dir.join(".git");
         let Ok(md) = fs::symlink_metadata(&dot_git) else {

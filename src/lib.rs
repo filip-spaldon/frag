@@ -14,7 +14,7 @@ mod herdr;
 mod homes;
 pub mod host;
 mod ingest;
-pub mod launch;
+mod launch;
 mod live;
 mod llm;
 mod markers;

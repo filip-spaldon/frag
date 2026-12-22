@@ -40,7 +40,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   `~/.agents/memory/` (§16.3).
 - **N2** Launching `claude` or `codex` directly works exactly as it does without frag.
 - **N3** Apart from setup, frag writes nothing into agent homes; role injection (`launch::role_injection`, §9)
-  only carries frag's MCP server and private launch files. Rules are loaded by the agents
+  only carries frag's MCP servers and private launch files. Rules are loaded by the agents
   themselves.
 - **N4** Agent data is read-only for frag, with one exception: native session files may be
   deleted, only after the user's explicit interactive confirmation (§18). frag never modifies
@@ -221,12 +221,13 @@ frag does not own private agent homes and does not render or sync shared rules, 
 subagents, hooks, themes or third-party MCP servers into any agent directory. Agents load rules
 and their own configuration themselves.
 
-`launch::role_injection(frag_bin)` returns an `Injection` carrying only `frag_bin` (frag's MCP
-server); `instructions_file` is `None` and `mcp` is empty. `launch::role_env(command)` strips
-every `HERDR_*` variable (configured or inherited) so a crew role never reports into the user's
-herdr pane, while leaving home variables untouched. `launch::write_private_file` writes
-locked `0600` per-process files that are removed on drop, and `launch::sweep_stale_mcp_configs`
-cleans up stale unlocked `mcp-*.json` files.
+`launch::role_injection(frag_bin)` supplies the per-role MCP commands for `frag` and `frag-crew`.
+`launch::role_env(command)` strips the `HERDR_*` environment and shell, Git and ripgrep overrides
+that could make a command act differently from what the permission policy classified. Home
+variables stay as inherited. `launch::write_private_file` writes
+locked `0600` per-process files that are removed on drop, and `launch::sweep_stale_files` cleans up
+stale unlocked `role-*` files. A role's instructions and folder never stand in process arguments,
+which other users can read.
 
 ### 9.1 Opening a session in an agent
 
@@ -961,6 +962,30 @@ role without `write`). Unknown keys are errors. A crew needs the role `coordinat
 Without a `[crews.default]` table the built-in crew `default` applies: coordinator (Claude), planner
 (Claude, read), executor (Codex, write), tester (Claude, tests, after changes) and reviewer (Agy,
 read, after changes). The `[crew]` table of earlier versions is ignored; the TUI says so at start.
+
+Role drivers (`src/crew/driver/`) run Claude stream JSON, Codex app-server or Agy ACP in the
+project directory. They report structured permission requests to the runner, including unknown
+methods, and emit the observed outcome of commands and edits, including actions that ran without a
+request. The runner supplies each decision. Refusals carry a reason. Agy sends the reason with the
+next message because its ACP permission reply has no reason field; the refusal of a subagent's
+request does not end the role's turn. A Codex request without a thread id is unknown, and a request
+of a foreign thread or session is refused and reported. An interrupt or the end of a turn answers or
+withdraws its open requests. The transport bounds frame size, kept output and writes and reports
+malformed frames, duplicate replies and process exits. A turn has no time limit; a call the agent
+does not answer in time fails and leaves the role running.
+
+A new Claude session gets its id from frag, so the native id of every role is known before its first
+turn. Codex gets the trust the user gave the folder or the main folder of its repository as a
+per-thread setting, else `untrusted`, and so writes none into the user's config.
+
+Drivers keep polling between turns for command results and background tasks. Claude can start a role
+turn when a background task finishes. Subagent requests carry the subagent's identity and belong to
+the parent role. Claude reports deltas of cumulative `modelUsage`. Codex adds the deltas of its
+thread and its child threads. Agy reports its ACP turn usage once. Read and test roles default to lean
+startup: no plugins, no hooks of the user and no MCP servers but `frag` and `frag-crew`, for this
+process only. Rules, permissions and environment stay the user's. Agy ACP has no measured way to disable
+foreign servers, so Agy roles keep their native servers. Drivers currently use Ask-style native
+settings and are ready for runner integration.
 
 The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs one item at a time:
 

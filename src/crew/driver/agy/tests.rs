@@ -1,0 +1,347 @@
+use super::*;
+use crate::{crew::def::{RoleDef, RunRule}, model::AgentKind};
+
+const ROOT: &str = "11111111-1111-4111-8111-111111111111";
+const CHILD: &str = "22222222-2222-4222-8222-222222222222";
+
+const STUB: &str = r#"
+import json, sys
+
+config = {"mode":"auto","model":"gemini-old","thought_level":"high"}
+
+def send(obj):
+    print(json.dumps({"jsonrpc":"2.0", **obj}), flush=True)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    method, params = frame.get("method"), frame.get("params", {})
+    if method == "initialize":
+        result = dict(protocolVersion=1, agentCapabilities=dict(loadSession=True))
+    elif method in ("session/new", "session/load"):
+        server, = params["mcpServers"]
+        env = {item["name"]: item["value"] for item in server.pop("env")}
+        assert server == dict(name="frag-crew", command="/fixture/frag", args=["mcp", "--crew"])
+        assert env["FRAG_CREW_DRIVER"] == "driver" and env["FRAG_ROLE"] == "checker"
+        assert env["FRAG_CWD"] == "/fixture" and env["FRAG_AGENT"] == "agy"
+        assert env["FRAG_SESSION_ID"] == env["FRAG_CREW"] == "session"
+        assert params["cwd"] == "/fixture"
+        if method == "session/load":
+            assert params["sessionId"] == sys.argv[1]
+            send(dict(method="session/update", params=dict(sessionId=sys.argv[1], update=dict(
+                sessionUpdate="agent_message_chunk", content=dict(text="history")))))
+        result = dict(sessionId=sys.argv[1], configOptions=[
+            dict(id=key, currentValue=value) for key,value in config.items()])
+    elif method == "session/set_config_option":
+        assert params["configId"] in ("mode", "model", "thought_level")
+        assert params["value"] == {"mode":"default","model":"gemini-4-hydrogen",
+                                   "thought_level":"low"}[params["configId"]]
+        config[params["configId"]] = params["value"]
+        result = dict(configOptions=[dict(id=key, currentValue=value) for key,value in config.items()])
+    elif method == "session/prompt":
+        send(dict(method="fixture/prompt", params=dict(text=params["prompt"][0]["text"])))
+        continue
+    elif method == "session/cancel" or method == "session/close":
+        continue
+    elif method is None:
+        send(dict(method="fixture/reply", params=dict(reply=frame)))
+        continue
+    else:
+        raise ValueError(method)
+    send(dict(id=frame["id"], result=result))
+"#;
+
+fn role_def() -> RoleDef {
+    RoleDef { agent: AgentKind::Agy, model: "gemini-4-hydrogen-low".into(), effort: String::new(),
+        job: String::new(), access: Access::Read, run: RunRule::OnRequest, subagents: true, lean: Some(true) }
+}
+
+fn start_role<'a>(def: &'a RoleDef, resume: Option<&'static str>) -> RoleStart<'a> {
+    RoleStart { role: "checker", def, mode: Mode::Ask, cwd: Path::new("/fixture"),
+        resume, prompt: "Role brief.", driver_id: "driver", session: "session" }
+}
+
+fn stub(resume: Option<&'static str>) -> Result<AgyDriver> {
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", STUB, ROOT]);
+    let def = role_def();
+    AgyDriver::launch(command, &start_role(&def, resume), RoleServers { program: "/fixture/frag".into() })
+}
+
+fn frames(name: &str) -> Vec<Value> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew").join(name);
+    std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn prompt(driver: &mut AgyDriver) -> Result<()> {
+    driver.send(TurnInput { text: "first turn".into() })?;
+    assert_eq!(echo(driver)["text"], "Role brief.\n\nfirst turn");
+    Ok(())
+}
+
+/// What the stub got: the text of a prompt or the reply to a request.
+fn echo(driver: &mut AgyDriver) -> Value {
+    match driver.rpc.child.read_until(Instant::now() + CONTROL_TIMEOUT) {
+        Some(Item::Json(frame)) => frame["params"].clone(),
+        _ => panic!("the stub got nothing"),
+    }
+}
+
+fn ask(driver: &mut AgyDriver, id: &str, tool: &str) -> Result<RequestId> {
+    let mut frame = frames("task23-agy-permissions.jsonl")[1].clone();
+    frame["id"] = json!(id);
+    frame["params"]["toolCall"]["toolCallId"] = json!(tool);
+    driver.frame(frame)?;
+    match driver.events.back() {
+        Some(DriverEvent::Request { id, .. }) => Ok(id.clone()),
+        other => panic!("no request: {other:?}"),
+    }
+}
+
+fn end_turn(driver: &mut AgyDriver) -> Result<bool> {
+    driver.frame(json!({"id":driver.active,"result":{"stopReason":"end_turn"}}))?;
+    match driver.events.pop_back() {
+        Some(DriverEvent::TurnDone { refused, .. }) => Ok(refused),
+        other => panic!("the turn did not end: {other:?}"),
+    }
+}
+
+fn deny(reason: &str) -> Decision { Decision::Deny { reason: reason.into() } }
+
+#[test]
+fn unknown_request_method_becomes_a_request_of_kind_unknown() -> Result<()> {
+    let mut driver = stub(None)?;
+    driver.frame(json!({"jsonrpc":"2.0","method":"session/future_tool","id":43,"params":{"sessionId":ROOT}}))?;
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Request { request, .. }
+        if request.kind == OwnedKind::Unknown && request.cwd == Path::new("/fixture")
+        && request.agent_note.as_deref() == Some("session/future_tool"))));
+    driver.decide(&"43".into(), Decision::Allow)?;
+    let reply = &echo(&mut driver)["reply"];
+    assert_eq!((&reply["id"], &reply["error"]["code"]), (&json!(43), &json!(-32601)));
+    assert!(reply.get("result").is_none(), "an unknown method is never accepted");
+    Ok(())
+}
+
+#[test]
+fn a_request_of_another_session_is_refused_and_reported() -> Result<()> {
+    let mut driver = stub(None)?;
+    let mut frame = frames("task23-agy-permissions.jsonl")[1].clone();
+    frame["params"]["sessionId"] = json!(CHILD);
+    driver.events.clear();
+    driver.frame(frame.clone())?;
+    let reply = &echo(&mut driver)["reply"];
+    assert_eq!((&reply["id"], &reply["error"]["code"]), (&json!("42"), &json!(-32602)));
+    assert!(matches!(driver.events.make_contiguous(), [DriverEvent::Refused { what, .. }] if what == "session/request_permission"));
+    assert!(driver.permissions.is_empty());
+    // Without any session it is a card, and never a command frag knows.
+    frame["params"].as_object_mut().unwrap().remove("sessionId");
+    frame["id"] = json!("43");
+    driver.frame(frame)?;
+    assert!(matches!(driver.events.back(), Some(DriverEvent::Request { request, .. }) if request.kind == OwnedKind::Unknown));
+    Ok(())
+}
+
+#[test]
+fn a_command_runs_where_its_request_says() -> Result<()> {
+    let mut driver = stub(None)?;
+    for (at, folder) in [("sub", "/fixture/sub"), ("/elsewhere", "/elsewhere")] {
+        let mut frame = frames("task23-agy-permissions.jsonl")[1].clone();
+        frame["id"] = json!(at);
+        frame["params"]["toolCall"]["rawInput"]["Cwd"] = json!(at);
+        driver.frame(frame)?;
+        assert!(matches!(driver.events.back(), Some(DriverEvent::Request { request, .. }) if request.cwd == Path::new(folder)));
+    }
+    Ok(())
+}
+
+#[test]
+fn command_end_has_the_exit_code() -> Result<()> {
+    let mut driver = stub(None)?;
+    let records = frames("task23-agy-background.jsonl");
+    driver.frame(records[0].clone())?;
+    assert!(driver.background()?.iter().any(|task| task.running && task.title == "sleep 613"));
+    for frame in &records[1..] { driver.frame(frame.clone())?; }
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::CommandEnd { line, exit: -1, tail }
+        if line == "sleep 613" && tail.contains("canceled"))));
+    assert!(driver.background()?.iter().all(|task| !task.running));
+    assert_eq!(driver.events.iter().filter(|e| matches!(e, DriverEvent::ToolEnd { .. })).count(), 1);
+    Ok(())
+}
+
+#[test]
+fn request_fixtures_keep_commands_folders_files_and_mcp_names() -> Result<()> {
+    let mut driver = stub(None)?;
+    for frame in frames("task23-agy-permissions.jsonl") { driver.frame(frame)?; }
+    let requests: Vec<_> = driver.events.iter().filter_map(|event| match event {
+        DriverEvent::Request { request, .. } => Some((&request.kind, request.cwd.as_path())),
+        _ => None,
+    }).collect();
+    assert_eq!(requests, [
+        (&OwnedKind::Edit(vec!["/fixture/edit2.txt".into()]), Path::new("/fixture")),
+        (&OwnedKind::Command("touch ../outside/o2".into()), Path::new("/fixture")),
+        (&OwnedKind::Tool { server: "frag-crew".into(), name: "crewstub_write".into() }, Path::new("/fixture")),
+        (&OwnedKind::Read("/etc/fixture-file".into()), Path::new("/fixture")),
+    ]);
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::CommandEnd { line, exit: 0, .. } if line == "git tag t7")));
+    Ok(())
+}
+
+#[test]
+fn refusal_ends_turn_and_keeps_reason_for_the_next_prompt() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    let records = frames("task23-agy-refusal.jsonl");
+    driver.frame(records[0].clone())?;
+    let request_id = driver.events.iter().find_map(|e| match e {
+        DriverEvent::Request { id, .. } => Some(id.clone()), _ => None,
+    }).unwrap();
+    driver.decide(&request_id, Decision::Deny { reason: "outside edits are forbidden.".into() })?;
+    let mut end = records[1].clone();
+    end["id"] = json!(driver.active);
+    driver.frame(end)?;
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::TurnDone { refused: true, .. })));
+    assert_eq!(echo(&mut driver)["reply"]["result"]["outcome"], json!({"outcome":"selected","optionId":"deny"}));
+    // A command of Agy starts with its slash, so the reason waits for the next message.
+    driver.commands = vec![AgentCommand { name: "checks".into(), about: String::new() }];
+    driver.run_command("checks", "all")?;
+    assert_eq!(echo(&mut driver)["text"], "/checks all");
+    assert!(!end_turn(&mut driver)?);
+    driver.send(TurnInput { text: "second turn".into() })?;
+    assert_eq!(echo(&mut driver)["text"], "Previous permission refused: outside edits are forbidden.\n\nsecond turn");
+    Ok(())
+}
+
+#[test]
+fn a_refused_subagent_does_not_refuse_the_turn() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    let id = ask(&mut driver, "51", &format!("{CHILD}:call_1"))?;
+    driver.decide(&id, deny("not outside"))?;
+    assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { reason, .. }) if reason == "not outside"));
+    echo(&mut driver);
+    assert!(!end_turn(&mut driver)?);
+    driver.send(TurnInput { text: "next".into() })?;
+    assert_eq!(echo(&mut driver)["text"], "next");
+    Ok(())
+}
+
+#[test]
+fn an_interrupt_answers_the_open_request_and_forgets_the_refusal() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    let id = ask(&mut driver, "51", "call_1")?;
+    driver.decide(&id, deny("old reason"))?;
+    echo(&mut driver);
+    let open = ask(&mut driver, "52", "call_2")?;
+    driver.interrupt()?;
+    assert_eq!(echo(&mut driver)["reply"], json!({"jsonrpc":"2.0","id":"52","result":{"outcome":{"outcome":"cancelled"}}}));
+    assert!(matches!(driver.events.back(), Some(DriverEvent::PermissionCancelled { id }) if *id == open));
+    assert!(!end_turn(&mut driver)?);
+    driver.send(TurnInput { text: "next".into() })?;
+    assert_eq!(echo(&mut driver)["text"], "next");
+    Ok(())
+}
+
+#[test]
+fn the_role_text_and_a_refusal_go_out_together() -> Result<()> {
+    let mut driver = stub(None)?;
+    driver.commands = vec![AgentCommand { name: "checks".into(), about: String::new() }];
+    driver.run_command("checks", "")?;
+    assert_eq!(echo(&mut driver)["text"], "/checks");
+    let id = ask(&mut driver, "51", "call_1")?;
+    driver.decide(&id, deny("not outside"))?;
+    echo(&mut driver);
+    assert!(end_turn(&mut driver)?);
+    driver.send(TurnInput { text: "go on".into() })?;
+    assert_eq!(echo(&mut driver)["text"], "Role brief.\n\nPrevious permission refused: not outside\n\ngo on");
+    Ok(())
+}
+
+#[test]
+fn a_command_that_waits_or_was_left_is_not_running() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    let mut update = frames("task23-agy-background.jsonl")[0].clone();
+    for (status, running) in [("in_progress", 1), ("pending", 0), ("in_progress", 1)] {
+        update["params"]["update"]["status"] = json!(status);
+        driver.frame(update.clone())?;
+        assert_eq!(driver.background()?.len(), running, "{status}");
+    }
+    end_turn(&mut driver)?;
+    assert!(driver.background()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn agy_refuses_to_start_a_role_without_subagents() {
+    let def = RoleDef { subagents: false, ..role_def() };
+    let started = AgyDriver::launch(Command::new("/fixture/must-not-run"), &start_role(&def, None),
+        RoleServers { program: "/fixture/frag".into() });
+    assert!(started.is_err_and(|error| error.to_string().contains("cannot switch its subagents off")));
+}
+
+#[test]
+fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    for frame in frames("task23-agy-subagent.jsonl") { driver.frame(frame)?; }
+    // The capture was cancelled while waiting on a background process and only has turnUsage.
+    // Reuse the latest sample at completion. Test it is reported once, never once per update.
+    driver.frame(json!({"id":driver.active,"result":{"stopReason":"cancelled"}}))?;
+    assert_eq!(driver.native_id(), Some(ROOT));
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::SubagentStarted { native_id, name }
+        if native_id == CHILD && name == "Command Runner")));
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Request { request, .. }
+        if request.kind == OwnedKind::Command("git tag sub2".into())
+        && request.agent_note.as_deref().is_some_and(|note| note.contains("Command Runner")))));
+    let usage: Vec<_> = driver.events.iter().filter(|e| matches!(e, DriverEvent::Usage { .. })).collect();
+    assert!(matches!(&usage[..], [DriverEvent::Usage { new: 29390, cached: 58480, out: 990 }]));
+
+    // Two subagents one after the other: each has its own name.
+    driver.preamble.clear();
+    driver.send(TurnInput { text: "again".into() })?;
+    for (number, name) in [("3", "Searcher"), ("4", "Checker")] {
+        let mut started = frames("task23-agy-subagent.jsonl")[0].clone();
+        started["params"]["update"]["toolCallId"] = json!(format!("call_{number}"));
+        started["params"]["update"]["rawInput"]["Role"] = json!(name);
+        driver.frame(started)?;
+        let child = CHILD.replace('2', number);
+        ask(&mut driver, &format!("6{number}"), &format!("{child}:call_1"))?;
+        assert!(matches!(driver.events.back(), Some(DriverEvent::Request { request, .. })
+            if request.agent_note.as_deref().is_some_and(|note| note.contains(name))), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_starts_ordinary_roles_and_resumes_without_replaying_messages() -> Result<()> {
+    let mut command = Command::new("/fixture/agy");
+    crate::adapters::agy::role_command(&mut command);
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["acp", "--disable-telemetry"]);
+    let mut driver = stub(Some(ROOT))?;
+    assert!(matches!(driver.poll()?, Some(DriverEvent::Ready { native_id }) if native_id == ROOT));
+    assert!(driver.poll()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn malformed_permission_and_repeated_reply_raise_events() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    driver.frame(json!({"id":"missing-options","method":"session/request_permission","params":{"sessionId":ROOT}}))?;
+    let request_id = driver.events.iter().find_map(|e| match e {
+        DriverEvent::Request { id, request } if request.kind == OwnedKind::Unknown => Some(id.clone()),
+        _ => None,
+    }).unwrap();
+    driver.decide(&request_id, Decision::Allow)?;
+    assert!(!driver.permissions.contains_key(&request_id));
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::ProtocolError(message)
+        if message.contains("one-time approval"))));
+
+    let completion = json!({"id":driver.active,"result":{"stopReason":"end_turn"}});
+    driver.frame(completion.clone())?;
+    driver.frame(completion)?;
+    assert_eq!(driver.events.iter().filter(|e| matches!(e, DriverEvent::TurnDone { .. })).count(), 1);
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::ProtocolError(message)
+        if message.contains("repeated ACP reply"))));
+    Ok(())
+}

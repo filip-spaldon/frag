@@ -399,6 +399,22 @@ fn file_uri(value: &str) -> Option<String> {
     String::from_utf8(result).ok()
 }
 
+pub(crate) fn role_command(command: &mut std::process::Command) {
+    // ACP loads native customizations even when the flag to omit them is set.
+    command.args(["acp", "--disable-telemetry"]);
+}
+
+pub(crate) fn acp_model_options<'a>(model: &'a str, effort: &'a str) -> Vec<(&'static str, &'a str)> {
+    let (model, variant) = catalog::split_variant(model).unwrap_or((model, ""));
+    let effort = if effort.is_empty() { variant } else { effort };
+    let mut options = Vec::new();
+    if !model.is_empty() { options.push(("model", model)); }
+    if !effort.is_empty() && !model.starts_with("gemini-pro-orchestrator") {
+        options.push(("thought_level", effort));
+    }
+    options
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

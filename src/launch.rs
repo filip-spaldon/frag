@@ -1,7 +1,7 @@
-//! Role injection (frag MCP only), locks, and private launch files for frag sessions.
+//! Role injection, locks, and private launch files for frag sessions.
 
-pub use crate::adapters::Injection;
 use crate::adapters;
+use crate::crew::driver::RoleServers;
 use crate::config::Paths;
 use crate::model::AgentKind;
 use crate::store;
@@ -12,14 +12,9 @@ use std::time::Duration;
 /// Title of a frag-origin session until its first segment provides one.
 pub const PLACEHOLDER_TITLE: &str = "new session";
 
-/// Per-launch injection for a crew role: only frag's MCP server; agents load rules and
-/// their own MCP servers themselves.
-pub fn role_injection(frag_bin: PathBuf) -> Injection {
-    Injection {
-        instructions_file: None,
-        frag_bin: Some(frag_bin),
-        mcp: Vec::new(),
-    }
+/// MCP commands for a role. Both run frag with the role process's environment.
+pub(crate) fn role_injection(frag_bin: PathBuf) -> RoleServers {
+    RoleServers { program: frag_bin }
 }
 
 /// What a role's program must not get from the user's shell: `HERDR_*`, so it never reports into the
@@ -229,13 +224,13 @@ pub fn check_workspace_links(
 }
 
 /// A private launch file (0600), locked while this guard lives and removed on drop.
-pub struct PrivateMcp {
+pub struct PrivateFile {
     pub path: PathBuf,
     _lock: std::fs::File,
 }
 
-pub fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<PrivateMcp> {
-    sweep_stale_mcp_configs(dir);
+pub fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<PrivateFile> {
+    sweep_stale_files(dir);
     std::fs::create_dir_all(dir)?;
     let path = dir.join(name);
     let f = adapters::create_private(&path)?;
@@ -243,33 +238,32 @@ pub fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<Priva
         use std::os::fd::AsRawFd;
         let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     }
-    let mut file = PrivateMcp { path, _lock: f };
+    let mut file = PrivateFile { path, _lock: f };
     std::io::Write::write_all(&mut file._lock, content.as_bytes())?;
     Ok(file)
 }
 
-impl Drop for PrivateMcp {
+impl Drop for PrivateFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-const MCP_SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
+const SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
 
 /// Removes stale MCP, settings and prompt files left behind when a previous frag process was killed.
 /// Skips symlinks, files younger than 1 day, and files locked by a live frag process.
-pub fn sweep_stale_mcp_configs(dir: &Path) {
-    sweep_stale_mcp_configs_older_than(dir, MCP_SWEEP_AGE);
+pub fn sweep_stale_files(dir: &Path) {
+    sweep_stale_files_older_than(dir, SWEEP_AGE);
 }
 
-fn sweep_stale_mcp_configs_older_than(dir: &Path, max_age: Duration) {
+fn sweep_stale_files_older_than(dir: &Path, max_age: Duration) {
     use std::os::fd::AsRawFd;
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = name.starts_with("mcp-") && name.ends_with(".json");
-        if !ours {
+        if !name.starts_with("role-") {
             continue;
         }
         let path = entry.path();
@@ -306,10 +300,10 @@ mod tests {
     use std::os::fd::AsRawFd;
 
     #[test]
-    fn sweep_removes_stale_unlocked_mcp_configs_and_keeps_active_ones() {
+    fn sweep_removes_stale_unlocked_role_files_and_keeps_active_ones() {
         let d = tempfile::tempdir().unwrap();
-        let stale = d.path().join("mcp-stale.json");
-        let active = d.path().join("mcp-active.json");
+        let stale = d.path().join("role-stale-prompt.md");
+        let active = d.path().join("role-active-mcp.json");
         let other = d.path().join("instructions.md");
         std::fs::write(&stale, "{}").unwrap();
         std::fs::write(&other, "hi").unwrap();
@@ -317,15 +311,15 @@ mod tests {
         assert_eq!(unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
 
         // With a large age threshold, fresh files are kept.
-        sweep_stale_mcp_configs_older_than(d.path(), Duration::from_secs(3600));
+        sweep_stale_files_older_than(d.path(), Duration::from_secs(3600));
         assert!(stale.exists());
         assert!(active.exists());
         assert!(other.exists());
 
-        // With a zero threshold, only the unlocked stale mcp-*.json is swept; locked & non-mcp files stay.
-        sweep_stale_mcp_configs_older_than(d.path(), Duration::ZERO);
-        assert!(!stale.exists(), "stale unlocked mcp config should be removed");
-        assert!(active.exists(), "locked active mcp config must not be removed");
+        // With a zero threshold, only the unlocked stale role file is swept; locked and other files stay.
+        sweep_stale_files_older_than(d.path(), Duration::ZERO);
+        assert!(!stale.exists(), "stale unlocked role file should be removed");
+        assert!(active.exists(), "locked active role file must not be removed");
         assert!(other.exists(), "unrelated files must not be removed");
         drop(lock_file);
     }
@@ -357,14 +351,6 @@ mod tests {
         // Re-acquiring succeeds immediately after drop.
         let _guard2 = ActiveSessionLock::try_acquire(&paths, "sess-abc").unwrap();
         assert!(is_session_active(&paths, "sess-abc"));
-    }
-
-    #[test]
-    fn role_injection_has_only_frag() {
-        let injection = role_injection(PathBuf::from("/usr/bin/frag"));
-        assert!(injection.mcp.is_empty());
-        assert!(injection.instructions_file.is_none());
-        assert!(injection.frag_bin.is_some());
     }
 
     #[test]

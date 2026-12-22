@@ -11,16 +11,29 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// What frag injects into one role launch. Everything is per process; nothing is written
-/// into agent configuration.
-#[derive(Clone, Debug, Default)]
-pub struct Injection {
-    /// Always `None`; rules are loaded by the agents themselves.
-    pub instructions_file: Option<PathBuf>,
-    /// frag executable used as the MCP server: `<frag_bin> mcp`.
-    pub frag_bin: Option<PathBuf>,
-    /// Always empty; agents keep their own MCP servers.
-    pub mcp: Vec<String>,
+use crate::crew::driver::{RoleServers, RoleStart};
+use std::process::Command;
+
+pub(crate) fn role_command(binary: &str, role: &RoleStart<'_>) -> Result<(Command, RoleServers)> {
+    let servers = crate::launch::role_injection(crate::launch::frag_exe()?);
+    anyhow::ensure!(role.cwd.to_str().is_some(), "role working directory must be UTF-8");
+    anyhow::ensure!(servers.program.to_str().is_some(), "frag executable path must be UTF-8");
+    let agent = role.def.agent;
+    let mut command = Command::new(binary);
+    command.current_dir(role.cwd)
+        .envs(role.environment())
+        .env_remove("FRAG_WORKSPACE");
+
+    anyhow::ensure!(role.def.model.is_empty() || valid_model(&role.def.model), "invalid role model");
+    anyhow::ensure!(role.def.effort.is_empty() || valid_model(&role.def.effort), "invalid role effort");
+    anyhow::ensure!(role.resume.is_none_or(valid_native_id), "invalid role resume id");
+
+    match agent {
+        AgentKind::Claude => claude::role_command(&mut command, role)?,
+        AgentKind::Codex => codex::role_command(&mut command, role)?,
+        AgentKind::Agy => agy::role_command(&mut command),
+    }
+    Ok((command, servers))
 }
 
 pub trait Adapter: Send + Sync {

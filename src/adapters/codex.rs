@@ -12,6 +12,28 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use crate::crew::{def::{Access, Mode}, driver::RoleStart};
+use anyhow::ensure;
+use serde_json::json;
+use std::process::Command;
+
+pub(crate) fn role_command(command: &mut Command, role: &RoleStart<'_>) -> Result<()> {
+    for value in [&role.def.model, &role.def.effort] {
+        ensure!(value.is_empty() || super::valid_model(value), "invalid Codex model or effort");
+    }
+    command.arg("app-server");
+    if !role.def.subagents {
+        command.args(["-c", "agents.enabled=false"]);
+    }
+    Ok(())
+}
+
+pub(crate) fn role_mode(_mode: Mode, access: Access) -> Value {
+    let sandbox = if access == Access::Read { "read-only" } else { "workspace-write" };
+    json!({"sandbox":sandbox,"approvalPolicy":"untrusted","approvalsReviewer":"user",
+        "config":{"sandbox_workspace_write.network_access":false}})
+}
+
 pub struct CodexAdapter {
     root: PathBuf,
 }

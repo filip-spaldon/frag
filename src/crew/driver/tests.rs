@@ -1,0 +1,189 @@
+use super::{Rpc, process};
+use serde_json::json;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+#[test]
+fn process_reports_partial_line_and_exit() -> anyhow::Result<()> {
+    let mut command = Command::new("sh");
+    command.args(["-c", "printf '{\"ok\":true}\n{\"partial\":'; exit 7"]);
+    let mut child = process::JsonChild::spawn(&mut command)?;
+    let end = Instant::now() + Duration::from_secs(2);
+    assert!(matches!(child.read_until(end), Some(process::Item::Json(_))));
+    assert!(matches!(child.read_until(end), Some(process::Item::Fault(_))));
+    assert!(matches!(child.read_until(end), Some(process::Item::Exited { code: Some(7), .. })));
+    assert!(child.poll().is_none());
+    Ok(())
+}
+
+fn shell(script: &str) -> Command {
+    let mut command = Command::new("sh");
+    command.args(["-c", script]);
+    command
+}
+
+#[test]
+fn blank_lines_are_no_frames() -> anyhow::Result<()> {
+    let mut child = process::JsonChild::spawn(&mut shell("printf '\\n  \\r\\n{\"ok\":true}\\n'"))?;
+    let item = child.read_until(Instant::now() + Duration::from_secs(2));
+    assert!(matches!(item, Some(process::Item::Json(frame)) if frame["ok"] == true));
+    Ok(())
+}
+
+#[test]
+fn a_large_message_reaches_a_role_that_writes_first() -> anyhow::Result<()> {
+    let mut child = process::JsonChild::spawn(&mut shell(r#"
+        printf '{"filler":"%s"}\n' "$(head -c 300000 /dev/zero | tr '\0' x)"
+        head -c 300000 /dev/zero >&2
+        printf '{"got":%s}\n' "$(head -n 1 | wc -c)"
+    "#))?;
+    let message = json!({"text":"y".repeat(200_000)});
+    child.send(&message)?;
+    let end = Instant::now() + Duration::from_secs(5);
+    assert!(matches!(child.read_until(end), Some(process::Item::Json(frame)) if frame["filler"].as_str().unwrap().len() == 300_000));
+    assert!(matches!(child.read_until(end), Some(process::Item::Json(frame)) if frame["got"] == message.to_string().len() + 1));
+    Ok(())
+}
+
+#[test]
+fn a_call_keeps_all_that_comes_before_its_reply() -> anyhow::Result<()> {
+    let mut rpc = Rpc::spawn(&mut shell(r#"
+        IFS= read -r call
+        seq 1500 | sed 's/.*/{"method":"delta","params":&}/'
+        printf '%s\n' '{"id":1,"result":{"ok":true},"error":null}'
+        cat >/dev/null
+    "#), false)?;
+    assert_eq!(rpc.call("list", json!({}), Duration::from_secs(5))?, json!({"ok":true}));
+    for number in 1..=1500 {
+        assert!(matches!(rpc.poll(), Some(process::Item::Json(frame)) if frame["params"] == number));
+    }
+    assert!(rpc.poll().is_none());
+    Ok(())
+}
+
+#[test]
+fn a_call_without_a_reply_leaves_the_role_alone() -> anyhow::Result<()> {
+    let mut rpc = Rpc::spawn(&mut shell(r#"
+        IFS= read -r first
+        IFS= read -r second
+        printf '%s\n' '{"id":1,"result":{}}' '{"id":2,"result":{"ok":true}}'
+        cat >/dev/null
+    "#), false)?;
+    assert!(rpc.call("slow", json!({}), Duration::from_millis(50)).is_err());
+    assert_eq!(rpc.call("next", json!({}), Duration::from_secs(5))?, json!({"ok":true}));
+    assert!(rpc.poll().is_none(), "the late reply is nobody's");
+    Ok(())
+}
+
+include!("../../test_process.rs");
+
+#[test]
+fn a_role_ends_with_all_its_programs() -> anyhow::Result<()> {
+    type End = fn(process::JsonChild);
+    let ends: [End; 3] = [|mut child| child.shutdown().unwrap(), drop, |mut child| {
+        child.fail("broken".into());
+        while child.poll().is_some() {}
+    }];
+    for end in ends {
+        // The agent ignores the end of its input, as Claude does while a task runs.
+        let mut child = process::JsonChild::spawn(&mut shell(
+            r#"sleep 300 & printf '{"agent":%s,"program":%s}\n' $$ $!; sleep 300"#))?;
+        let Some(process::Item::Json(pids)) = child.read_until(Instant::now() + Duration::from_secs(2)) else {
+            anyhow::bail!("no pids");
+        };
+        let lives = |name: &str| std::path::Path::new(&format!("/proc/{}", pids[name])).exists();
+        assert!(lives("agent") && lives("program"));
+        end(child);
+        assert!(!lives("agent"), "the agent is reaped");
+        assert_process_stopped(&pids["program"].to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_time_limit_does_not_drop_what_came_before_it() -> anyhow::Result<()> {
+    let mut child = process::JsonChild::spawn(&mut shell("printf '{\"ok\":true}\\n'; exec sleep 30"))?;
+    std::thread::sleep(Duration::from_millis(200));
+    child.set_deadline(Some(Instant::now()));
+    assert!(matches!(child.poll(), Some(process::Item::Json(_))));
+    assert!(matches!(child.poll(), Some(process::Item::Fault(_))));
+    Ok(())
+}
+
+#[test]
+fn process_times_out_when_a_reply_is_due() -> anyhow::Result<()> {
+    let mut command = Command::new("sh");
+    command.args(["-c", "exec sleep 30"]);
+    let mut child = process::JsonChild::spawn(&mut command)?;
+    child.set_deadline(Some(Instant::now()));
+    assert!(matches!(child.poll(), Some(process::Item::Fault(_))));
+    assert!(matches!(child.poll(), Some(process::Item::Exited { .. })));
+    Ok(())
+}
+
+#[test]
+fn mock_replays_recorded_permission_cards_one_at_a_time() -> anyhow::Result<()> {
+    use super::{Decision, Driver, DriverEvent, TurnInput, mock::{MockDriver, Script}};
+    use crate::crew::policy::OwnedRequest;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Capture { requests: Vec<Captured> }
+
+    #[derive(Deserialize)]
+    struct Captured {
+        event_id: u64,
+        #[serde(flatten)]
+        request: OwnedRequest,
+    }
+
+    let fixture = include_str!("../../../tests/fixtures/crew/reviewer-requests-2026-12-16.json");
+    let capture: Capture = serde_json::from_str(fixture)?;
+    let count = capture.requests.len();
+    let turn = capture.requests.into_iter().map(|row| DriverEvent::Request {
+        id: row.event_id.to_string(), request: row.request,
+    }).collect();
+    let script = Script([("reviewer".into(), vec![turn])].into());
+    let mut driver = MockDriver::from_script(&script, "reviewer", 0);
+    driver.send(TurnInput { text: "Review".into() })?;
+    assert!(matches!(driver.poll()?, Some(DriverEvent::Ready { .. })));
+    assert!(matches!(driver.poll()?, Some(DriverEvent::TurnStarted)));
+    for _ in 0..count {
+        let Some(DriverEvent::Request { id, request }) = driver.poll()? else {
+            anyhow::bail!("expected request");
+        };
+        assert!(request.cwd.is_absolute());
+        assert!(driver.poll()?.is_none());
+        driver.decide(&id, Decision::Deny { reason: "fixture".into() })?;
+        assert!(matches!(driver.poll()?, Some(DriverEvent::Refused { .. })));
+    }
+    assert!(matches!(driver.poll()?, Some(DriverEvent::TurnDone { refused: true, .. })));
+    Ok(())
+}
+
+#[test]
+fn process_scrubs_shell_overrides_and_bounds_writes() -> anyhow::Result<()> {
+    let mut command = Command::new("sh");
+    command.args(["-c", r#"printf '{"rg":"%s","kept":"%s"}\n' "${RIPGREP_CONFIG_PATH-unset}" "${KEEP_VAR}"; exec sleep 30"#])
+        .env("RIPGREP_CONFIG_PATH", "override").env("KEEP_VAR", "yes");
+    let mut child = process::JsonChild::spawn(&mut command)?;
+    let end = Instant::now() + Duration::from_secs(2);
+    let Some(process::Item::Json(frame)) = child.read_until(end) else { anyhow::bail!("no frame") };
+    assert_eq!(frame, serde_json::json!({"rg":"unset","kept":"yes"}));
+    assert!(child.send(&serde_json::json!({"text":"x".repeat(1 << 20)})).is_err());
+    assert!(matches!(child.poll(), Some(process::Item::Fault(_))));
+    assert!(matches!(child.poll(), Some(process::Item::Exited { .. })));
+    Ok(())
+}
+
+#[test]
+fn process_reports_garbage_and_oversized_frames() -> anyhow::Result<()> {
+    let mut command = Command::new("sh");
+    command.args(["-c", "printf 'garbage\n'; head -c 4194305 /dev/zero; exec sleep 30"]);
+    let mut child = process::JsonChild::spawn(&mut command)?;
+    let end = Instant::now() + Duration::from_secs(3);
+    assert!(matches!(child.read_until(end), Some(process::Item::Fault(detail)) if detail.contains("invalid")));
+    assert!(matches!(child.read_until(end), Some(process::Item::Fault(detail)) if detail.contains("exceeds")));
+    assert!(matches!(child.read_until(end), Some(process::Item::Exited { .. })));
+    Ok(())
+}

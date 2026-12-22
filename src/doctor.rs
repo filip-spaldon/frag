@@ -189,6 +189,11 @@ pub fn run(protected_only: bool) -> Result<()> {
         println!("  {k}: {text}");
     }
     println!("  frag: {}", env!("CARGO_PKG_VERSION"));
+    for k in AgentKind::ALL {
+        for line in crate::homes::ignored_from_env(k) {
+            println!("warning: {}", crate::cli::plain(&line));
+        }
+    }
 
     let count = |sql: &str| -> i64 { ctx.store.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(-1) };
     let size = fs::metadata(&ctx.paths.db).map(|m| m.len()).unwrap_or(0);
@@ -218,11 +223,15 @@ pub fn run(protected_only: bool) -> Result<()> {
         }
     }
     println!("ingest: {files} transcripts, {unknown} unknown records");
+    if let Some(warning) = crate::ingest::future_start(&ctx.store)? {
+        println!("  warning: {warning}");
+    }
 
     println!("shared layer ({}):", ctx.paths.config_dir.display());
-    for rel in ["config.toml", "AGENTS.md"] {
-        let ok = ctx.paths.config_dir.join(rel).exists();
-        println!("  {rel}: {}", if ok { "ok" } else { "MISSING" });
+    let ok = ctx.paths.config_dir.join("config.toml").exists();
+    println!("  config.toml: {}", if ok { "ok" } else { "MISSING" });
+    if let Some(line) = unused_rules(&ctx.paths) {
+        println!("  {line}");
     }
     for line in memory_folder(&ctx.paths) {
         println!("  {line}");
@@ -272,6 +281,19 @@ pub fn run(protected_only: bool) -> Result<()> {
     Ok(())
 }
 
+/// The rules file of earlier versions, while it has text no agent gets.
+fn unused_rules(paths: &Paths) -> Option<String> {
+    let old = paths.config_dir.join("AGENTS.md");
+    if fs::read_to_string(&old).ok()?.trim().is_empty() {
+        return None;
+    }
+    let shared = paths.home.join(".agents/AGENTS.md");
+    if fs::canonicalize(&old).ok() == fs::canonicalize(&shared).ok() {
+        return None;
+    }
+    Some(format!("{}: not used any more (shared rules are in {})", old.display(), shared.display()))
+}
+
 /// The shared memory folder, and the old one while it is still there.
 fn memory_folder(paths: &Paths) -> Vec<String> {
     let dir = paths.memory_dir();
@@ -311,6 +333,25 @@ mod tests {
         assert!(warning.contains("[transfer] summary_command to [memory] llm_command"), "{warning}");
         assert!(warning.contains("[transfer] fallback_summary_command to [memory] llm_fallback_command"), "{warning}");
         assert!(warning.contains("including empty arrays"), "{warning}");
+    }
+
+    #[test]
+    fn an_old_rules_file_with_content_is_reported_as_unused() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let old = paths.config_dir.join("AGENTS.md");
+        assert_eq!(unused_rules(&paths), None);
+        fs::write(&old, " \n").unwrap();
+        assert_eq!(unused_rules(&paths), None);
+        fs::write(&old, "be brief\n").unwrap();
+        let line = unused_rules(&paths).unwrap();
+        assert!(line.contains(old.to_str().unwrap()) && line.contains("not used any more"), "{line}");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "be brief\n");
+        // The shared file links to it: the text is in use.
+        fs::create_dir_all(d.path().join(".agents")).unwrap();
+        std::os::unix::fs::symlink(&old, d.path().join(".agents/AGENTS.md")).unwrap();
+        assert_eq!(unused_rules(&paths), None);
     }
 
     #[test]

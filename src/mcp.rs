@@ -1378,7 +1378,8 @@ fn fit_indented(s: &str, max_chars: usize) -> String {
         let next = target * max_chars / len;
         target = if next < target { next } else { target - 1 };
     }
-    String::new()
+    // Too little room for both ends and their note.
+    ind.chars().take(max_chars.saturating_sub(1)).chain(['…']).collect()
 }
 
 fn one_line(s: &str) -> String {
@@ -1405,6 +1406,15 @@ fn cap(text: String, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_output_in_little_room_stays_visible() {
+        let output = "line of output\n".repeat(50);
+        for max in [39, 60, 89] {
+            let block = fit_indented(&output, max);
+            assert!(block.starts_with("    line") && block.ends_with('…') && block.chars().count() <= max, "{max}: {block:?}");
+        }
+    }
     use crate::config;
     use crate::model::{ItemKind, ParsedItem, SegmentMeta, ToolCall, ToolOutput};
     use crate::store::SegmentUpsert;

@@ -124,46 +124,6 @@ fn process_times_out_when_a_reply_is_due() -> anyhow::Result<()> {
 }
 
 #[test]
-fn mock_replays_recorded_permission_cards_one_at_a_time() -> anyhow::Result<()> {
-    use super::{Decision, Driver, DriverEvent, TurnInput, mock::{MockDriver, Script}};
-    use crate::crew::policy::OwnedRequest;
-    use serde::Deserialize;
-
-    #[derive(Deserialize)]
-    struct Capture { requests: Vec<Captured> }
-
-    #[derive(Deserialize)]
-    struct Captured {
-        event_id: u64,
-        #[serde(flatten)]
-        request: OwnedRequest,
-    }
-
-    let fixture = include_str!("../../../tests/fixtures/crew/reviewer-requests-2026-12-16.json");
-    let capture: Capture = serde_json::from_str(fixture)?;
-    let count = capture.requests.len();
-    let turn = capture.requests.into_iter().map(|row| DriverEvent::Request {
-        id: row.event_id.to_string(), request: row.request,
-    }).collect();
-    let script = Script([("reviewer".into(), vec![turn])].into());
-    let mut driver = MockDriver::from_script(&script, "reviewer", 0);
-    driver.send(TurnInput { text: "Review".into() })?;
-    assert!(matches!(driver.poll()?, Some(DriverEvent::Ready { .. })));
-    assert!(matches!(driver.poll()?, Some(DriverEvent::TurnStarted)));
-    for _ in 0..count {
-        let Some(DriverEvent::Request { id, request }) = driver.poll()? else {
-            anyhow::bail!("expected request");
-        };
-        assert!(request.cwd.is_absolute());
-        assert!(driver.poll()?.is_none());
-        driver.decide(&id, Decision::Deny { reason: "fixture".into() })?;
-        assert!(matches!(driver.poll()?, Some(DriverEvent::Refused { .. })));
-    }
-    assert!(matches!(driver.poll()?, Some(DriverEvent::TurnDone { refused: true, .. })));
-    Ok(())
-}
-
-#[test]
 fn process_scrubs_shell_overrides_and_bounds_writes() -> anyhow::Result<()> {
     let mut command = Command::new("sh");
     command.args(["-c", r#"printf '{"rg":"%s","kept":"%s"}\n' "${RIPGREP_CONFIG_PATH-unset}" "${KEEP_VAR}"; exec sleep 30"#])

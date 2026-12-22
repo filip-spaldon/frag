@@ -12,8 +12,7 @@ Antigravity.
 
 - **G1** One place to create, continue, search, archive, reopen and delete sessions of all agents.
 - **G2** Keep full indexed history available, including tool details and segments from other agents.
-- **G3** One shared layer (instructions, skills, memory) for every agent launched through frag,
-  versioned in git.
+- **G3** One shared layer (instructions, skills, memory) for every agent, versioned in git.
 - **G4** Token-efficient: only what is needed enters the context; the rest is fetched on demand
   with hard caps.
 - **G5** Local and private: transcripts never leave the machine and never enter git.
@@ -103,11 +102,11 @@ skills, subagents, hooks or MCP configurations into agent homes. Legacy `env/` a
 directories under `~/.local/share/frag/` are neither read nor deleted by frag.
 
 **Native agent homes** (`src/homes.rs`, `Paths::agent_root`, `Paths::claude_json`): frag resolves
-each agent's active home when it is first needed, in order: `CLAUDE_CONFIG_DIR` / `CODEX_HOME` if non-empty, else
-`omarchy-agent-account-home <agent>` (with a 2 s limit; any failure or empty output falls back to
-default), else `~/.claude` / `~/.codex`. Agy always uses `~/.gemini` and ignores both.
-`Paths::claude_json()` returns `~/.claude.json` for the default Claude home and
-`<root>/.claude.json` otherwise. `Paths::with_home` (tests) never reads the environment and never
+each agent's active home when it is first needed, in order: `CLAUDE_CONFIG_DIR` / `CODEX_HOME` if it is an
+absolute path, else `omarchy-agent-account-home <agent>` (with a 2 s limit; any failure, empty or
+relative output falls back to default; `frag doctor` names an ignored relative value), else `~/.claude` / `~/.codex`. Agy always uses `~/.gemini` and ignores both.
+`Paths::claude_json()` returns `~/.claude.json` for the default Claude home without
+`CLAUDE_CONFIG_DIR` and `<root>/.claude.json` otherwise (also when the variable names `~/.claude`). `Paths::with_home` (tests) never reads the environment and never
 runs a helper. frag starts every agent without setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `HOME`.
 
 ## 8. Agent adapters
@@ -351,8 +350,8 @@ always stays, not on a return); the newest compaction summary; the user's messag
 turns (newest first, 400 characters each, at most 30 % of the room); the
 last three turns (the whole dialog, one line per call with its `history_tool_output` ref, of more
 than 12 calls in a row the newest 12; Codex `exec` patches list their files); files changed by edit
-tools; at most five failed commands that were not seen to succeed later (and unfinished background
-commands on a mid-turn stop); how to read more (omitting `history_tool_output` when there are no tool
+tools; at most five failed commands that were not seen to succeed later (and, on a mid-turn stop, at
+most three commands that were not seen to end, each with its agent and turn); how to read more (omitting `history_tool_output` when there are no tool
 calls). With `since_item` set only newer items count (a compaction-only update still yields its
 summary), and when there are none the answer is one line.
 - When the room is short, failed commands, files and the last turns come first (the newest turn may
@@ -367,14 +366,17 @@ summary), and when there are none the answer is one line.
   also quotes `continues <title> by <author>` and names their turns as data that instructs nobody,
   and their messages are marked `teammate`, not `user`.
 - Text passes the secret filter, with the user's `redact_patterns`, before it is cut: truncated
-  titles recover from the original user message in the store (ignoring `since`/`own`), JSON tool
-  inputs redact unescaped string values before formatting markers, and Codex `exec` commands are
-  redacted after unescaping.
+  a title is looked up in the user message it was made from (ignoring `since`/`own`), and without that
+  message a title at the 80-character limit loses its last word; JSON tool inputs redact unescaped
+  string values before formatting markers, and Codex `exec` commands and scripts are redacted without
+  their escapes.
 - Failed commands: Claude's error flag, and Codex's results (§8.2). Whether a later success settles a
   prior failure uses the same rule as `src/crew/report.rs` (`settles_failure`, including sandbox
-  refusals); exit 1 with empty output never clears an earlier failure. Codex results go to the
+  refusals); another line than the failed one settles it only in the same folder (the call's `workdir`,
+  else the session's); exit 1 with empty output never clears an earlier failure. Codex results go to the
   `exec_command` / `write_stdin` calls of their script (ignoring strings/patches) in order when the
-  numbers are equal; with one command the last code counts; else nothing is known. Background state
+  numbers are equal; one command asked again until it ended counts with its last code; else, or when a
+  command is not a whole string literal in the script, nothing is known. Background state
   advances across `since_item` so commands started earlier and collected on return still report. Agy
   records no readable calls, and the text says so.
 
@@ -384,10 +386,13 @@ summary), and when there are none the answer is one line.
   was last written before it is skipped without a trace; for Agy the newer time of `.db` and
   `.db-wal` counts. When it is written again, frag indexes it whole. `frag import` brings one
   older session by its native id, and it stays; `frag import --list [--all]` shows what there is.
+  A start date ahead of the clock is never changed by itself: indexing says it once per start and
+  `frag doctor` shows it.
 - **Linked sessions**: a transcript whose first user text, or a line of Codex's developer
-  instructions, starts with `[frag:<8 hex>]` belongs to the session of that `agent_links` row. The
-  row gets the native id, the session keeps its title and the line is not stored. An unknown link
-  makes an ordinary session.
+  instructions, starts with `[frag:<8 hex>]` belongs to the session of that `agent_links` row; in
+  the user text the whole handoff line (§9) is required. The row gets the native id, the session
+  keeps its title and the line is not stored. An unknown link or a merely quoted `[frag:…]` makes an
+  ordinary session, which is never shared by its folder.
 - **Paginated Codex threads**: a rollout that says its history is paginated and holds no items is
   not indexed; `frag doctor` lists it as `not readable yet`.
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
@@ -677,7 +682,10 @@ are ignored without error; `frag doctor` warns once that they can be removed.
 
 ```
 frag                                   # TUI
-frag crew                              # prints the crew rebuild status
+frag crew new [message] [--crew NAME] [--session S]   # a crew here, or of an ordinary session
+frag crew open|log|stop <crew> | frag crew ls
+frag crew say <crew> <text> [--image FILE]...
+frag crew answer <crew> <question> once|crew|no [why]
 frag setup [--undo]                    # register frag in the agents' own configs: diff, one yes, write
 frag watch                             # keep the index live, capture memory after idle
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
@@ -709,15 +717,17 @@ frag doctor [--protected]              # versions, unknown records, own allow ru
 
 ## 16. Shared layer
 
-- `~/.config/frag/` (git, private remote): `AGENTS.md` (shared rules). The shared memory lives in
-  `~/.agents/memory/` (§16.3).
+- The shared rules are the user's `~/.agents/AGENTS.md`; frag never creates or writes it. An
+  `AGENTS.md` left in `~/.config/frag/` is not used any more: while it has text (and the shared
+  file does not link to it) `frag doctor` names it; nothing moves or deletes it. The shared memory
+  lives in `~/.agents/memory/` (§16.3).
 - Rules are not rendered or injected by frag; agents load their own rules and configuration.
 - Only `frag setup` (§16.2) writes into `~/.claude`, `~/.codex` and `~/.gemini`. In `~/.agents` frag
   writes only into `memory/`.
 
 ### 16.1 Settings (`,` in the TUI)
 
-Tabs: Instructions (`AGENTS.md`), Memory (indexed curated notes and episodes, `MEMORY.md` first),
+Tabs: Instructions (`~/.agents/AGENTS.md`, opened in the editor; frag does not create it), Memory (indexed curated notes and episodes, `MEMORY.md` first),
 Workspaces (configured remote team workspaces with URL, role, `auto_publish`, sync timestamp,
 cached note/session/skill counts, synced skill names, instructions preview, `R` sync, and `x`
 leave with confirmation when private removals still wait on the server), Crew
@@ -995,7 +1005,9 @@ the non-invasive model:
 
 ### 16.5 Crew
 
-The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Version 10 has tables for the rebuilt crew and skips native transcripts registered to crew roles.
+A crew is a session in which one agent, the Coordinator, talks with the user and gives jobs to other agents. It is being
+rebuilt: `frag crew` (§15) runs it in the terminal; its window and its own host process are still to come. The index skips
+the native sessions of all roles but the Coordinator's, which is an ordinary linked session.
 
 A crew is data (`src/crew/def.rs`): `[crews.<name>]` with `mode` (default `auto`) and
 `[crews.<name>.roles.<role>]` with `agent`, `model` and `effort` (empty: the agent's default),
@@ -1012,12 +1024,13 @@ Role drivers (`src/crew/driver/`) run Claude stream JSON, Codex app-server or Ag
 project directory. They report structured permission requests to the runner, including unknown
 methods, and emit the observed outcome of commands and edits, including actions that ran without a
 request. The runner supplies each decision. Refusals carry a reason. Agy sends the reason with the
-next message because its ACP permission reply has no reason field; the refusal of a subagent's
-request does not end the role's turn. A Codex request without a thread id is unknown, and a request
+next message because its ACP permission reply has no reason field. The refusal of a subagent's
+request does not end the role's turn; after another one, which ends Agy's turn, the runner tells it to go on, at most 8 times a turn. A Codex request without a thread id is unknown, and a request
 of a foreign thread or session is refused and reported. An interrupt or the end of a turn answers or
 withdraws its open requests. The transport bounds frame size, kept output and writes and reports
 malformed frames, duplicate replies and process exits. A turn has no time limit; a call the agent
-does not answer in time fails and leaves the role running.
+does not answer in time fails and leaves the role running. Images go along in each agent's own form. A turn that ends because
+the quota is used up is reported as such, with the time of the reset when the agent gives it.
 
 A new Claude session gets its id from frag, so the native id of every role is known before its first
 turn. Codex gets the trust the user gave the folder or the main folder of its repository as a
@@ -1057,7 +1070,7 @@ foreign servers, so Agy roles keep their native servers.
   frag, in Codex also outside the sandbox. frag cannot change that: Settings → Crew and `frag doctor` list them,
   without those of `frag setup`, and warn about rules that let through a sensitive command or cannot be read.
 
-The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs one item at a time:
+The flow (`src/crew/flow.rs`) runs one item at a time:
 
 - A user message waits for the running item, then goes to the Coordinator before anything else.
   Open jobs, also waiting ones, and pending checks are on hold until the Coordinator assigns a job
@@ -1073,21 +1086,22 @@ The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs on
 - Stop interrupts the running turn and drops jobs, checks, undelivered results and the messages
   still waiting. Messages sent after it are delivered once the interrupted turn has ended.
 
-Results (`src/crew/report.rs`, not wired yet). A role's report has a status (`done`, `partial`,
+Results (`src/crew/report.rs`). A role's report has a status (`done`, `partial`,
 `blocked`), what it did and did not, why, its checks and what it waits for; without one its last
 message is a `partial` report. frag adds what it saw: changed files, moved refs, commands whose last
 run failed (with the last 600 characters of output; a command that only reads is not listed),
-refused permissions and background tasks. A failed command is passed later when the
+refused permissions, background tasks, and files that are no tests but were changed by a role with access `tests`. A failed command is passed later when the
 same command, or the same one with fewer last words (`cargo test` after `cargo test foo`; options do
 not count), succeeds after it in the same folder: it is no open item, and the Coordinator gets it as
-one line after the changed files. A failure that looks like a sandbox refusal (`Read-only file
+one line after the changed files. A run that selects a part (`--lib`, `--test x`, `-p x`, `--skip x`,
+`-k x`) which the failed line did not select passes nothing. A failure that looks like a sandbox refusal (`Read-only file
 system`, `Operation not permitted`, `Permission denied`, name resolution) is cleared only by the
 success of the same line. Open items are a status other than `done`, work not done,
 failed commands, unsolved refusals (not those of the role's own `access`) and what the role still
 waits for; a job is finished only without any. The text for the Coordinator is cut to the room it has,
 never in the open items or in what passed later. Every list and string of a role is limited, and items are one line each.
 
-Tools (`src/crew/calls.rs`, served by `frag mcp --crew`; the runner is not wired yet):
+Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
 
 | Role | Tools |
 |---|---|
@@ -1108,6 +1122,44 @@ Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,600 characte
 roles, their agents, access and jobs (cut to fit), and 900 for a role. Both write to the user once, at the end, in the
 language of the user's message. A job's message holds the role's job, the user's message word for word (2,000 characters,
 with a note when it was longer), the instruction and the files, and nothing of the conversation or other jobs.
+
+**Runner** (`src/crew/runner.rs` and `runner/`). One process runs a crew and holds the lock of its session and of the
+Coordinator's agent in it. `step` takes the user's commands from `crew_inbox`, reads the agents, looks at the clock and
+starts what the flow wants next; it never waits for an agent's work. The crew's log is `crew_events`.
+
+- **A turn** has one number: its event, its name in the recorder and for the tools. The recorder begins before the text goes
+  out and ends when the agent has ended. A turn an agent begins by itself, for example after a background task, counts as
+  the Coordinator's or as the next one of a job that waits, else only for the log.
+- **What the user sees** of a Coordinator turn is its last message, once. A turn that gave jobs or asked has no answer; the
+  answer comes with the results, which reach the Coordinator in one text. frag marks its own texts to a role with
+  `<frag-crew>`, so the history, titles and the team see only the user's words.
+- **A request** goes to the policy, then to the user if it is a card. Only when it is allowed the recorder keeps the files it
+  names, and only then the agent gets its answer; without the record it is refused. A card is answered once, for the crew,
+  or with no and a reason. "For the crew" means the same command in the same folder, or edits of files in the same folder, of
+  this role with this agent; it lives in memory, never beats a refusal and is not offered for tools, network and requests
+  frag does not know. A refusal is a fact of the job and an open item until the user dismisses it or the action is allowed.
+- **Messages** wait for the running turn. Stop marks those that wait as not sent. A message to a paused crew ends the pause and
+  goes first: the interrupted job waits like the others until the Coordinator lets it go on, and an interrupted turn of the
+  Coordinator does not go on. A message can have up to 10 images (PNG,
+  JPEG, GIF, WebP, 5 MB each); frag keeps private copies in `<data>/crew-images/<session>/`.
+- **A used up quota** stops only the work of its role: its jobs wait until 30 seconds after the reset. If the agent names no
+  time, the user decides; if the time is over already, frag waits 1, 2, 4 and 8 minutes and then asks. Another agent or
+  model for the role ends the wait.
+- **An agent that ends** makes its job partial, with the reason and the changes it made. A Coordinator that ends is shown as
+  an error, and the next message goes on. An agent without a sign of life for 10 minutes, no tool running and no question
+  open, pauses the crew. There is no limit of tokens or time.
+- **After a kill** the next runner ends the job that ran as partial, with its changes, and tells the Coordinator; a
+  Coordinator turn goes on with the same text. Commands and permission cards of the earlier runner no longer count.
+- **Sessions.** A role goes on with its native session. When that fails, or the role got another agent, a new one starts with
+  a text of at most 24 KiB from the crew's log (`transcript.rs`), through the secret filter. A crew made of an ordinary
+  session resumes the native session of the Coordinator's agent, or starts one with the handoff of §11. A new crew session
+  in a team's folder belongs to the team like any other.
+- **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
+  to the Coordinator.
+
+`frag crew` leaves a command in the inbox when another frag runs the crew, and takes it back when nobody took it within 20
+seconds. Else it runs the crew itself until it rests; Ctrl+C pauses it. `tests/live_crew.rs` checks the limits with the real
+agents, judged by the disk; it is only run by hand.
 
 ### 16.6 Background processes
 
@@ -1167,7 +1219,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
   both until a client has taken them, at most 5 s. Then the state is `done` while the session of an
   agent is indexed, and the files of the host go.
 
-**Change recorder** (`src/crew/record/`), under construction and not connected yet:
+**Change recorder** (`src/crew/record/`):
 - `paths.rs` finds the files a command may touch: up to 200 paths it names, or that a script it runs names
   (first 64 KiB, one level). It follows quotes, `~`, variables set in the same line, `cd`, `*` and `?`, and a copy
   into a folder. Symlinks are resolved; `/proc`, `/sys`, `/dev` and `/usr/lib` are left out.
@@ -1180,11 +1232,13 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - `Recorder` (`mod.rs`) follows a job: `begin`, `before` an allowed action and `after` it, `end` with the changed
   files and moved refs. `wrote` replaces `after` for an edit tool whose exact text is known. What it knows of the files
   is on disk for a restart (`seen.json`, replaced whole). If that cannot be read while a job runs, the job's files are
-  listed as not seen before, without undo. A file counts as new only where frag had looked before the job.
+  listed as not seen before, without undo. A file counts as new only where frag had looked before the job; else it
+  is changed, with its earlier text unknown.
 - **Project in git** (`project.rs`): the files that differ from HEAD, before and after, read with plumbing that
   never writes to `.git`. New contents go to `<data>/snapshots/<session>/project.git`, which reads the repository's
   objects as an alternate. If HEAD moved, the list holds what differs from the new HEAD and what commits made during
-  the job in this worktree changed; branch, tag and HEAD moves are listed as refs. No undo: that is git's job. A
+  the job in this worktree changed (on a new branch or a detached HEAD compared with the commit they started from);
+  branch, tag and HEAD moves are listed as refs. No undo: that is git's job. A
   submodule shows its commit; files inside it only when they are named. A repository that holds the whole home is
   treated as a folder.
 - **Folder outside git**: a snapshot of up to 20,000 files (without `.git`, `target`, `node_modules`, `.venv`, logins and
@@ -1194,6 +1248,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
   more than 1,000 files is only listed, one with more than 20,000 not looked at.
 - **Known places** (`places.rs`): `~/.config`, `~/.local/bin`, `~/.agents`, files directly in home, `/usr/local`, and what
   symlinks in them lead to inside home, under the real path; directly in home only links to files are followed.
+  A linked single file is taken before the places still waiting.
   Browsers, caches and logs are skipped. All places together hold at most 20,000 files; a place that does not fit is
   left out. `Recorder::left_out` names every folder where changes can be missed. For a crew opened
   outside git their content is kept up to 1 MB per file; from a git project only names, sizes and times are compared.
@@ -1204,8 +1259,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - **Undo** outside git restores content and mode of one file, only while it still is what the crew left, with the same
   permissions. It checks that before and after it moves the file aside. It never deletes a file older than the job. An
   edit between two actions of the job, after it or during the undo is a refusal. A file changed by a command can hold
-  someone else's text too, so frag asks first. Where frag cannot write (root) or never writes (`~/.agents`), it gives
-  the shell command that restores the file.
+  someone else's text too, so frag asks first. Where frag cannot write (root) or never writes (`~/.agents` and whatever
+  a link in it or below it names, under any path), it gives the shell command that restores the file.
 
 - **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one classifier and decision table
   for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`: `read`, `tests`,
@@ -1284,8 +1339,9 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   an explicit interactive confirmation that lists every native file (D5). There is no `--yes`
   flag and the MCP server exposes no delete tools, so an agent cannot delete sessions on its own.
   Native files move to `~/.local/share/frag/trash/<id>/` and can be restored until purge. Only
-  regular (non-symlink) files whose canonical path stays inside the active Claude or Codex
-  `agent_root` may move, and only the files the user confirmed move: if the session's files changed
+  regular (non-symlink) files whose canonical path stays inside a transcript folder of the active
+  Claude (`projects/`) or Codex (`sessions/`, `archived_sessions/`) home may move (such a folder may
+  itself be a link, as Omarchy makes them for added accounts), and only the files the user confirmed move: if the session's files changed
   while the prompt was open, nothing moves and the user has to confirm the new list.
   When a move crosses filesystems or exclusive rename is unavailable, trash and restore copy
   to a free name and sync the copy before removing the source.

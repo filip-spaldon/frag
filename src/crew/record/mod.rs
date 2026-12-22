@@ -139,6 +139,20 @@ impl Job {
 
 fn within(path: &Path, folders: &BTreeSet<PathBuf>) -> bool { path.ancestors().any(|path| folders.contains(path)) }
 
+fn leads_into(path: &Path, folders: &BTreeSet<PathBuf>) -> bool { within(path, folders) || within(&leads_to(path, 40), folders) }
+
+/// Where a path leads, also when the file or what a link names is gone.
+fn leads_to(path: &Path, hops: u8) -> PathBuf {
+    if let Ok(real) = path.canonicalize() { return real; }
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return path.into() };
+    let folder = leads_to(folder, hops);
+    let own = folder.join(name);
+    match fs::read_link(&own) {
+        Ok(target) if hops > 0 => leads_to(&folder.join(target), hops - 1),
+        _ => own,
+    }
+}
+
 impl Recorder {
     pub fn open(cwd: &Path, paths: &Paths, session: &str) -> Result<Self> {
         ensure!(is_session(session), "invalid session id");
@@ -150,6 +164,15 @@ impl Recorder {
         recorder.delete_old()?;
         Ok(recorder)
     }
+
+    /// The folder the crew was opened in.
+    pub fn cwd(&self) -> &Path { &self.cwd }
+
+    /// The folder whose files are the crew's work: the repository, or the folder the crew was opened in.
+    pub fn project(&self) -> &Path { self.project.as_ref().map_or(&self.cwd, |project| project.top()) }
+
+    /// The turns that have begun and not ended.
+    pub fn open_turns(&self) -> Vec<JobId> { self.jobs.iter().filter(|(_, job)| job.running).map(|(id, _)| *id).collect() }
 
     /// Folders with too many files, where changes can be missed. The window has to say so.
     pub fn left_out(&self) -> BTreeSet<&Path> {
@@ -191,6 +214,7 @@ impl Recorder {
         self.load();
         let paths = self.name(job, paths);
         self.capture_subfolders(&paths)?;
+        let listed = self.jobs[&job].listed.len();
         let files = self.files(job, &paths);
         for (path, now) in self.observe(files)? {
             let captured = self.captured(&path);
@@ -204,6 +228,8 @@ impl Recorder {
             if changed { entry.others.insert(path.clone()); }
             if first.as_ref().is_none_or(|first| first.hidden != Some(Hidden::Listed)) { entry.first.entry(path).or_insert(first); }
         }
+        // The files of a listed folder are only known from here: a restart must not lose them.
+        if self.jobs[&job].listed.len() > listed { self.remember()?; }
         Ok(())
     }
 
@@ -218,7 +244,9 @@ impl Recorder {
             let old = self.put(&path, now.clone());
             let entry = self.running(job)?;
             if !entry.first.contains_key(&path) {
-                let known = captured && !entry.lost || within(&path, &named) && !within(&path, &entry.unseen);
+                // A lost record knew the files of a listed folder only itself.
+                let looked = within(&path, &named) && !within(&path, &entry.unseen) && !(entry.lost && within(&path, &entry.listed));
+                let known = captured && !entry.lost || looked;
                 let Some(first) = entry.earlier(&path, old, known) else { continue };
                 entry.first.insert(path.clone(), first);
             }
@@ -275,7 +303,8 @@ impl Recorder {
             store.check(changes.iter_mut().filter(|(_, change)| change.in_git == in_git).flat_map(|(path, change)|
                 change.before.iter_mut().chain(&mut change.after).map(|seen| (path.as_path(), seen))))?;
         }
-        for (path, change) in &mut changes { change.undo = self.undo_of(path, change, entry); }
+        let shared = self.shared();
+        for (path, change) in &mut changes { change.undo = self.undo_of(path, change, entry, &shared); }
         let counts = self.save(&job.to_string(), &changes)?;
         let files = changes.iter().map(|(path, change)| {
             let (added, removed) = counts.get(path).copied().unwrap_or_default();
@@ -322,6 +351,8 @@ impl Recorder {
             .changes.get(&path).with_context(|| format!("job {job} did not change {}", path.display()))?;
         if let Undo::No(why) = &change.undo { bail!("{}: {why}", path.display()); }
         ensure!(!private(&path, &self.private), "{} is private", path.display());
+        // A link may have been made since the job ended.
+        if leads_into(&path, &self.shared()) { bail!("{}: {}", path.display(), self.left_to_the_user(&path, change, true)); }
         let store = self.outside();
         let content = |seen: &Option<Seen>| seen.as_ref().and_then(|seen| Some((seen.mode, seen.oid.as_ref()?)))
             .map(|(mode, oid)| Ok::<_, anyhow::Error>((mode, store.read(oid)?))).transpose();
@@ -340,7 +371,7 @@ impl Recorder {
         self.remember()
     }
 
-    fn undo_of(&self, path: &Path, change: &Change, job: &Job) -> Undo {
+    fn undo_of(&self, path: &Path, change: &Change, job: &Job, shared: &BTreeSet<PathBuf>) -> Undo {
         if self.in_project(path) { return Undo::No("use git".into()); }
         if let Some(hidden) = change.hidden() { return Undo::No(hidden.reason().into()); }
         if job.lost { return Undo::No(Hidden::Unseen.reason().into()); }
@@ -355,14 +386,31 @@ impl Recorder {
         let folder = path.ancestors().skip(1).find(|folder| folder.exists()).unwrap_or(path);
         let writable = std::ffi::CString::new(folder.as_os_str().as_encoded_bytes())
             .is_ok_and(|folder| unsafe { libc::access(folder.as_ptr(), libc::W_OK) } == 0);
-        if !writable || path.starts_with(self.home.join(".agents")) {
-            return Undo::No(format!("frag does not write there. To restore it: {}", self.by_hand(path, change, writable)));
-        }
+        if !writable || leads_into(path, shared) { return Undo::No(self.left_to_the_user(path, change, writable)); }
         match (left.is_some_and(|left| left.exact), job.names(path)) {
             (true, _) => Undo::Yes,
             (_, true) => Undo::Ask("a command changed it, and others may have written to it meanwhile".into()),
             _ => Undo::Ask("the crew did not name it, so others may have written to it".into()),
         }
+    }
+
+    /// `~/.agents`, the links in it and in the folders they lead to, and what all of them name: frag writes nothing
+    /// that shows there.
+    fn shared(&self) -> BTreeSet<PathBuf> {
+        let (mut places, mut waiting) = (BTreeSet::new(), vec![self.home.join(".agents")]);
+        while let Some(path) = waiting.pop() {
+            let real = leads_to(&path, 40);
+            // A link to the home or above it is a shortcut, not something shared.
+            if self.home.starts_with(&real) { continue; }
+            let new = places.insert(real.clone());
+            places.insert(path);
+            if new { waiting.extend(places::walk(&real, usize::MAX, |_| false).into_iter().flatten().filter(|path| path.is_symlink())); }
+        }
+        places
+    }
+
+    fn left_to_the_user(&self, path: &Path, change: &Change, writable: bool) -> String {
+        format!("frag does not write there. To restore it: {}", self.by_hand(path, change, writable))
     }
 
     /// The shell command that does what undo cannot.

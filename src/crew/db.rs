@@ -1,0 +1,481 @@
+//! The rows of a crew: what it is, what happened in it and what waits for an answer.
+
+use super::def::{CrewDef, Mode, RoleDef};
+use super::flow::{Flow, NewJob};
+use super::policy::OwnedRequest;
+use super::record::Recorder;
+use super::report::{Facts, JobResult, Outcome, Report};
+use super::{JobId, TaskId, Tokens};
+use crate::model::{AgentKind, now_ms};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// What a crew does now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Works,
+    /// Only the user can go on.
+    NeedsYou,
+    /// A quota is used up.
+    Waits,
+    Idle,
+    Paused,
+    Done,
+}
+
+/// What an event tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// A message of the user, and one that Stop dropped before anybody read it.
+    User,
+    NotSent,
+    /// The start of a role's turn with its text, and its end with the tokens.
+    Turn,
+    TurnEnd,
+    /// What a role wrote besides the answer.
+    Said,
+    /// The one answer of the Coordinator's turn.
+    Answer,
+    Question,
+    /// A job was given.
+    Job,
+    Result,
+    Tool,
+    ToolEnd,
+    Command,
+    File,
+    Subagent,
+    Changes,
+    /// A question of frag to the user, and its end.
+    Card,
+    Settled,
+    Refused,
+    Notice,
+    Error,
+}
+
+/// An enum of this module as the text its column holds.
+fn word<T: Serialize>(value: T) -> Result<String> {
+    Ok(serde_json::to_value(value)?.as_str().context("not a word")?.to_owned())
+}
+
+fn from_word<T: DeserializeOwned>(word: String) -> rusqlite::Result<T> {
+    serde_json::from_value(Value::String(word)).map_err(broken)
+}
+
+fn from_json<T: DeserializeOwned>(text: String) -> rusqlite::Result<T> { serde_json::from_str(&text).map_err(broken) }
+
+fn broken(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
+pub struct Saved {
+    pub state: State,
+    pub def: CrewDef,
+    pub flow: Flow,
+    pub recorder: Recorder,
+}
+
+pub fn create(conn: &Connection, session: &str, name: &str, def: &CrewDef, flow: &Flow, recorder: &Recorder) -> Result<()> {
+    conn.execute("INSERT INTO crews(session_id,name,def_json,mode,status,flow_json,recorder_json,created_at,updated_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)", params![session, name, serde_json::to_string(def)?, def.mode.as_str(), word(State::Idle)?,
+        serde_json::to_string(flow)?, serde_json::to_string(recorder)?, now_ms()])?;
+    Ok(())
+}
+
+pub fn load(conn: &Connection, session: &str) -> Result<Saved> {
+    conn.query_row("SELECT status,def_json,flow_json,recorder_json FROM crews WHERE session_id=?1", [session],
+        |row| Ok(Saved { state: from_word(row.get(0)?)?, def: from_json(row.get(1)?)?, flow: from_json(row.get(2)?)?,
+        recorder: from_json(row.get(3)?)? }))
+        .optional()?.with_context(|| format!("session {session} is no crew"))
+}
+
+fn save(conn: &Connection, session: &str, column: &str, value: &impl Serialize) -> Result<()> {
+    conn.execute(&format!("UPDATE crews SET {column}=?2, updated_at=?3 WHERE session_id=?1"),
+        params![session, serde_json::to_string(value)?, now_ms()])?;
+    Ok(())
+}
+
+pub fn save_flow(conn: &Connection, session: &str, flow: &Flow) -> Result<()> { save(conn, session, "flow_json", flow) }
+
+pub fn save_recorder(conn: &Connection, session: &str, recorder: &Recorder) -> Result<()> { save(conn, session, "recorder_json", recorder) }
+
+pub fn save_def(conn: &Connection, session: &str, def: &CrewDef) -> Result<()> {
+    save(conn, session, "def_json", def)?;
+    conn.execute("UPDATE crews SET mode=?2 WHERE session_id=?1", [session, def.mode.as_str()])?;
+    Ok(())
+}
+
+pub fn set_state(conn: &Connection, session: &str, state: State) -> Result<()> {
+    conn.execute("UPDATE crews SET status=?2, updated_at=?3 WHERE session_id=?1", params![session, word(state)?, now_ms()])?;
+    Ok(())
+}
+
+pub struct Summary {
+    pub session: String,
+    pub title: String,
+    pub name: String,
+    pub cwd: String,
+    pub state: State,
+    pub updated_at: i64,
+}
+
+/// All crews outside the trash, the last used first.
+pub fn crews(conn: &Connection) -> Result<Vec<Summary>> {
+    let mut query = conn.prepare("SELECT s.id,s.title,c.name,s.cwd,c.status,c.updated_at FROM crews c JOIN sessions s ON s.id=c.session_id
+        WHERE s.status<>'trashed' ORDER BY c.updated_at DESC, s.id")?;
+    let rows = query.query_map([], |row| Ok(Summary { session: row.get(0)?, title: row.get(1)?, name: row.get(2)?, cwd: row.get(3)?,
+        state: from_word(row.get(4)?)?, updated_at: row.get(5)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// ---------- roles ----------
+
+/// The native session a role goes on with.
+pub fn native(conn: &Connection, session: &str, role: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT native_id FROM crew_roles WHERE session_id=?1 AND role=?2", [session, role], |row| row.get(0)).optional()?.flatten())
+}
+
+pub fn set_native(conn: &Connection, session: &str, role: &str, native: Option<&str>) -> Result<()> {
+    conn.execute("INSERT INTO crew_roles(session_id,role,native_id) VALUES(?1,?2,?3)
+        ON CONFLICT(session_id,role) DO UPDATE SET native_id=excluded.native_id", params![session, role, native])?;
+    Ok(())
+}
+
+pub fn add_tokens(conn: &Connection, session: &str, role: &str, tokens: Tokens) -> Result<()> {
+    conn.execute("UPDATE crew_roles SET tokens_new=tokens_new+?3, tokens_cached=tokens_cached+?4, tokens_out=tokens_out+?5
+        WHERE session_id=?1 AND role=?2", params![session, role, tokens.new as i64, tokens.cached as i64, tokens.out as i64])?;
+    Ok(())
+}
+
+/// Keeps a role's native session out of the user's list. The Coordinator's one is the user's session.
+pub fn hide_native(conn: &Connection, session: &str, role: &str, agent: AgentKind, native: &str) -> Result<()> {
+    conn.execute("INSERT OR IGNORE INTO crew_native_sessions(agent,native_id,crew_session_id,role) VALUES(?1,?2,?3,?4)",
+        [agent.as_str(), native, session, role])?;
+    Ok(())
+}
+
+// ---------- events ----------
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub id: i64,
+    pub at: i64,
+    pub kind: Kind,
+    pub role: Option<String>,
+    pub job: Option<JobId>,
+    /// The turn it belongs to, or the event it ends.
+    pub parent: Option<i64>,
+    pub text: String,
+    pub payload: Value,
+}
+
+/// An event to write.
+pub struct Entry<'a> {
+    kind: Kind,
+    role: Option<&'a str>,
+    job: Option<JobId>,
+    parent: Option<i64>,
+    text: &'a str,
+    payload: Value,
+}
+
+impl<'a> Entry<'a> {
+    pub fn new(kind: Kind, text: &'a str) -> Self { Self { kind, role: None, job: None, parent: None, text, payload: json!({}) } }
+    pub fn role(self, role: &'a str) -> Self { Self { role: Some(role), ..self } }
+    pub fn job(self, job: Option<JobId>) -> Self { Self { job, ..self } }
+    pub fn parent(self, parent: i64) -> Self { Self { parent: Some(parent), ..self } }
+    pub fn with(self, payload: Value) -> Self { Self { payload, ..self } }
+}
+
+pub fn event(conn: &Connection, session: &str, new: Entry) -> Result<i64> {
+    conn.execute("INSERT INTO crew_events(session_id,ts,kind,role,task_id,parent_id,text,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![session, now_ms(), word(new.kind)?, new.role, new.job, new.parent, new.text, new.payload.to_string()])?;
+    Ok(conn.last_insert_rowid())
+}
+
+const EVENT: &str = "SELECT id,ts,kind,role,task_id,parent_id,text,payload_json FROM crew_events";
+
+fn read_event(row: &Row) -> rusqlite::Result<Event> {
+    Ok(Event { id: row.get(0)?, at: row.get(1)?, kind: from_word(row.get(2)?)?, role: row.get(3)?, job: row.get(4)?, parent: row.get(5)?,
+        text: row.get(6)?, payload: from_json(row.get(7)?)? })
+}
+
+/// The events after `after`, oldest first.
+pub fn events(conn: &Connection, session: &str, after: i64) -> Result<Vec<Event>> {
+    let mut query = conn.prepare_cached(&format!("{EVENT} WHERE session_id=?1 AND id>?2 ORDER BY id"))?;
+    Ok(query.query_map(params![session, after], read_event)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The last turn of a role, or of one of its jobs.
+pub fn last_turn(conn: &Connection, session: &str, role: &str, job: Option<JobId>) -> Result<Option<Event>> {
+    Ok(conn.query_row(&format!("{EVENT} WHERE session_id=?1 AND kind='turn' AND role=?2 AND (?3 IS NULL OR task_id=?3) ORDER BY id DESC LIMIT 1"),
+        params![session, role, job], read_event).optional()?)
+}
+
+/// The turns that have no end: frag was killed in them.
+pub fn open_turns(conn: &Connection, session: &str) -> Result<Vec<Event>> {
+    let mut query = conn.prepare(&format!("{EVENT} e WHERE session_id=?1 AND kind='turn'
+        AND NOT EXISTS (SELECT 1 FROM crew_events d WHERE d.session_id=?1 AND d.kind='turn_end' AND d.parent_id=e.id) ORDER BY id"))?;
+    Ok(query.query_map([session], read_event)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The user's messages that no turn has taken and Stop has not dropped.
+pub fn waiting_messages(conn: &Connection, session: &str) -> Result<Vec<Event>> {
+    let mut query = conn.prepare_cached(&format!("{EVENT} e WHERE session_id=?1 AND kind='user'
+        AND id > COALESCE((SELECT MAX(json_extract(payload_json,'$.takes')) FROM crew_events WHERE session_id=?1 AND kind='turn'), 0)
+        AND NOT EXISTS (SELECT 1 FROM crew_events d WHERE d.session_id=?1 AND d.kind='not_sent' AND d.parent_id=e.id) ORDER BY id"))?;
+    Ok(query.query_map([session], read_event)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What the user wrote for a job; without one what they wrote last to the Coordinator.
+pub fn message(conn: &Connection, session: &str, job: Option<JobId>) -> Result<String> {
+    Ok(conn.query_row("SELECT json_extract(payload_json,'$.message') FROM crew_events WHERE session_id=?1
+        AND CASE WHEN ?2 IS NULL THEN kind='turn' AND json_extract(payload_json,'$.takes') ELSE kind='job' AND task_id=?2 END
+        ORDER BY id DESC LIMIT 1", params![session, job], |row| row.get(0)).optional()?.unwrap_or_default())
+}
+
+/// The Coordinator asked something and the user has not written since.
+pub fn asked(conn: &Connection, session: &str) -> Result<bool> {
+    let last: Option<String> = conn.query_row("SELECT kind FROM crew_events WHERE session_id=?1 AND kind IN ('question','user')
+        ORDER BY id DESC LIMIT 1", [session], |row| row.get(0)).optional()?;
+    Ok(last.as_deref() == Some("question"))
+}
+
+// ---------- jobs ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState { Queued, Runs, Waits, Done, Partial, Blocked, Stopped }
+
+impl From<Outcome> for JobState {
+    fn from(outcome: Outcome) -> Self {
+        match outcome { Outcome::Done => Self::Done, Outcome::Partial => Self::Partial, Outcome::Blocked => Self::Blocked }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: JobId,
+    pub role: String,
+    pub state: JobState,
+    pub report: Option<Report>,
+    pub seen: Seen,
+    pub dismissed: bool,
+}
+
+/// What frag knows of a job itself, over all its turns.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Seen {
+    pub facts: Facts,
+    pub tokens: Tokens,
+}
+
+impl Job {
+    /// The result of a job that has ended.
+    pub fn result(&self) -> Option<JobResult> {
+        Some(JobResult { role: self.role.clone(), report: self.report.clone()?, facts: self.seen.facts.clone(), tokens: self.seen.tokens })
+    }
+}
+
+/// A round ends when the Coordinator gets results.
+pub fn add_job(conn: &Connection, session: &str, id: JobId, job: &NewJob) -> Result<()> {
+    conn.execute("INSERT INTO crew_jobs(session_id,ord,round,role,instruction,files_json,status,facts_json) VALUES(?1,?2,
+        1+(SELECT COUNT(DISTINCT json_extract(payload_json,'$.results')) FROM crew_events WHERE session_id=?1 AND kind='turn'),?3,?4,?5,?6,?7)",
+        params![session, id, job.role, job.instruction, serde_json::to_string(&job.files)?, word(JobState::Queued)?,
+        serde_json::to_string(&Seen::default())?])?;
+    Ok(())
+}
+
+const JOB: &str = "SELECT ord,role,status,report_json,facts_json,dismissed FROM crew_jobs";
+
+fn read_job(row: &Row) -> rusqlite::Result<Job> {
+    Ok(Job { id: row.get(0)?, role: row.get(1)?, state: from_word(row.get(2)?)?,
+        report: row.get::<_, Option<String>>(3)?.map(from_json).transpose()?, seen: from_json(row.get(4)?)?, dismissed: row.get(5)? })
+}
+
+pub fn find_job(conn: &Connection, session: &str, id: JobId) -> Result<Option<Job>> {
+    Ok(conn.query_row(&format!("{JOB} WHERE session_id=?1 AND ord=?2"), params![session, id], read_job).optional()?)
+}
+
+pub fn job(conn: &Connection, session: &str, id: JobId) -> Result<Job> {
+    find_job(conn, session, id)?.with_context(|| format!("no job {id}"))
+}
+
+pub fn jobs(conn: &Connection, session: &str) -> Result<Vec<Job>> {
+    let mut query = conn.prepare_cached(&format!("{JOB} WHERE session_id=?1 ORDER BY ord"))?;
+    Ok(query.query_map([session], read_job)?.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn set_job(conn: &Connection, session: &str, id: JobId, state: JobState) -> Result<()> {
+    let started = (state == JobState::Runs).then(now_ms);
+    let ended = (!matches!(state, JobState::Queued | JobState::Runs | JobState::Waits)).then(now_ms);
+    conn.execute("UPDATE crew_jobs SET status=?3, started_at=COALESCE(started_at,?4), ended_at=?5 WHERE session_id=?1 AND ord=?2",
+        params![session, id, word(state)?, started, ended])?;
+    Ok(())
+}
+
+pub fn set_report(conn: &Connection, session: &str, id: JobId, report: &Report) -> Result<()> {
+    conn.execute("UPDATE crew_jobs SET report_json=?3 WHERE session_id=?1 AND ord=?2", params![session, id, serde_json::to_string(report)?])?;
+    Ok(())
+}
+
+pub fn set_seen(conn: &Connection, session: &str, id: JobId, seen: &Seen) -> Result<()> {
+    conn.execute("UPDATE crew_jobs SET facts_json=?3 WHERE session_id=?1 AND ord=?2", params![session, id, serde_json::to_string(seen)?])?;
+    Ok(())
+}
+
+pub fn dismiss(conn: &Connection, session: &str, id: JobId) -> Result<()> {
+    let found = conn.execute("UPDATE crew_jobs SET dismissed=1 WHERE session_id=?1 AND ord=?2 AND report_json IS NOT NULL", params![session, id])?;
+    ensure!(found > 0, "job {id} has no open items");
+    Ok(())
+}
+
+/// What the jobs left open, until it is solved or the user dismisses it.
+pub fn open_items(conn: &Connection, session: &str) -> Result<Vec<(JobId, Vec<String>)>> {
+    Ok(jobs(conn, session)?.into_iter().filter(|job| !job.dismissed)
+        .filter_map(|job| Some((job.id, job.result()?.open_items()))).filter(|(_, items)| !items.is_empty()).collect())
+}
+
+// ---------- what waits for the user ----------
+
+/// A question of frag, kept in the inbox until it has an answer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "card", rename_all = "snake_case")]
+pub enum Card {
+    /// A role wants to do `what`. `lasting`: the answer can hold until the crew ends.
+    Permission { what: String, request: OwnedRequest, lasting: bool },
+    /// Three rounds of jobs are over: go on?
+    Rounds,
+    /// The quota of a role's agent is used up: try again now?
+    Quota { until: Option<i64>, hits: u32 },
+}
+
+pub fn add_card(conn: &Connection, session: &str, role: &str, turn: i64, card: &Card) -> Result<i64> {
+    conn.execute("INSERT INTO crew_inbox(session_id,role,turn_id,kind,payload_json,status,created_at) VALUES(?1,?2,?3,'card',?4,'open',?5)",
+        params![session, role, turn.to_string(), serde_json::to_string(card)?, now_ms()])?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The open cards with their ids and roles, oldest first.
+pub fn cards(conn: &Connection, session: &str) -> Result<Vec<(i64, String, Card)>> {
+    let mut query = conn.prepare_cached("SELECT id,role,payload_json FROM crew_inbox WHERE session_id=?1 AND kind='card' AND status='open' ORDER BY id")?;
+    Ok(query.query_map([session], |row| Ok((row.get(0)?, row.get(1)?, from_json(row.get(2)?)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Ends a card with the answer it got, or with none.
+pub fn settle(conn: &Connection, card: i64, answer: Option<&Decision>) -> Result<()> {
+    conn.execute("UPDATE crew_inbox SET status=?2, answer_json=?3, answered_by=?4, answered_at=?5 WHERE id=?1 AND kind='card' AND status='open'",
+        params![card, if answer.is_some() { "answered" } else { "withdrawn" }, answer.map(serde_json::to_string).transpose()?,
+        answer.map(|_| "user"), now_ms()])?;
+    Ok(())
+}
+
+// ---------- commands of the user ----------
+
+/// The user's answer to a card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    Deny { reason: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    Once,
+    /// The same command, or files in the same folder, until the crew ends.
+    Crew,
+}
+
+/// What the user can tell a crew. Windows and the command line leave it in the inbox for the runner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Command {
+    Message(String),
+    Images { text: String, images: Vec<PathBuf> },
+    Stop,
+    /// Ends the agents and keeps the work, or goes on with it.
+    Pause(bool),
+    Mode(Mode),
+    Decide { request: i64, decision: Decision, scope: Scope },
+    /// The user has seen what a job left open.
+    Dismiss(JobId),
+    /// Brings back a file that a turn changed.
+    Undo { turn: i64, path: PathBuf },
+    /// A slash command of the Coordinator's agent.
+    RunCommand { name: String, args: String },
+    StopTask(TaskId),
+    /// Changes a role, or turns it off.
+    SetRole { name: String, role: Option<RoleDef> },
+    Finish,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// No runner has taken it.
+    Waits,
+    Taken,
+    Applied,
+    Refused(String),
+    Cancelled,
+}
+
+pub fn send(conn: &Connection, session: &str, command: &Command) -> Result<i64> {
+    conn.execute("INSERT INTO crew_inbox(session_id,role,turn_id,kind,payload_json,status,created_at) VALUES(?1,'user','','command',?2,'waits',?3)",
+        params![session, serde_json::to_string(command)?, now_ms()])?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The next command for the runner. It is taken once, whatever happens to the runner.
+pub fn take(conn: &Connection, session: &str) -> Result<Option<(i64, Command)>> {
+    let row = conn.query_row("UPDATE crew_inbox SET status='taken' WHERE id=(SELECT id FROM crew_inbox WHERE session_id=?1 AND kind='command'
+        AND status='waits' ORDER BY id LIMIT 1) AND status='waits' RETURNING id,payload_json", [session],
+        |row| Ok((row.get(0)?, from_json(row.get(1)?)?))).optional()?;
+    Ok(row)
+}
+
+pub fn finish(conn: &Connection, command: i64, outcome: &Result<()>) -> Result<()> {
+    let (status, answer) = match outcome { Ok(()) => ("applied", None), Err(error) => ("refused", Some(json!(format!("{error:#}")).to_string())) };
+    conn.execute("UPDATE crew_inbox SET status=?2, answer_json=?3, answered_at=?4 WHERE id=?1", params![command, status, answer, now_ms()])?;
+    Ok(())
+}
+
+pub fn fate(conn: &Connection, command: i64) -> Result<Fate> {
+    let (status, answer): (String, Option<String>) = conn.query_row("SELECT status,answer_json FROM crew_inbox WHERE id=?1", [command],
+        |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(match status.as_str() {
+        "waits" => Fate::Waits,
+        "taken" => Fate::Taken,
+        "applied" => Fate::Applied,
+        "refused" => Fate::Refused(answer.map(|text| serde_json::from_str(&text)).transpose()?.unwrap_or_default()),
+        _ => Fate::Cancelled,
+    })
+}
+
+/// Takes a command back that no runner has taken. False when one has.
+pub fn cancel(conn: &Connection, command: i64) -> Result<bool> {
+    Ok(conn.execute("UPDATE crew_inbox SET status='cancelled' WHERE id=?1 AND status='waits'", [command])? > 0)
+}
+
+/// Commands that an earlier runner did not finish mean nothing to a new one.
+pub fn cancel_old(conn: &Connection, session: &str) -> Result<()> {
+    conn.execute("UPDATE crew_inbox SET status='cancelled' WHERE session_id=?1 AND kind='command' AND status IN ('waits','taken')", [session])?;
+    Ok(())
+}
+
+/// When a role last called a tool of the crew.
+pub fn last_call(conn: &Connection, session: &str) -> Result<i64> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(created_at),0) FROM crew_inbox WHERE session_id=?1 AND kind='call'", [session], |row| row.get(0))?)
+}
+
+/// Where the images of a message lie.
+pub fn images(event: &Event) -> Vec<PathBuf> {
+    event.payload["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|path| Path::new(path).to_owned()).collect()
+}

@@ -121,8 +121,8 @@ fn assemble(paths: &Paths, session: Option<String>, agent: AgentKind, cwd: PathB
     if linked && !setup::registered(paths, agent) {
         bail!("frag is not set up in {}: run frag setup", agent.name());
     }
-    let link = linked.then(|| uuid::Uuid::new_v4().simple().to_string()[..8].to_string());
-    let line = link.as_deref().map(noise::handoff_line);
+    let link = linked.then(new_link);
+    let line = link.as_deref().map(link_line);
     let message = message.filter(|m| !m.is_empty());
     if message.is_some_and(|m| m.len() > MESSAGE_MAX) {
         bail!("Message is over 100 KiB. Shorten it before opening.");
@@ -216,18 +216,35 @@ fn store_start(store: &Store, plan: &OpenPlan, before: &[String], started_at: i6
 
 fn store_link(store: &Store, plan: &OpenPlan) -> Result<()> {
     let (Some(link), Some(session)) = (&plan.link, &plan.session) else { return Ok(()) };
+    let resumed = matches!(plan.kind, OpenKind::Continue { .. });
+    add_link(store, link, session, plan.agent, plan.native_id(), resumed)
+}
+
+/// The first line of what an agent is told when it takes over a session.
+pub fn link_line(link: &str) -> String { noise::handoff_line(link) }
+
+fn new_link() -> String { uuid::Uuid::new_v4().simple().to_string()[..8].to_string() }
+
+fn add_link(store: &Store, link: &str, session: &str, agent: AgentKind, native: Option<&str>, resumed: bool) -> Result<()> {
     // The receiving agent's last turn: its time, and its id for what has no time.
-    let (since, since_ts): (i64, Option<i64>) = match &plan.kind {
-        OpenKind::Continue { native_id, .. } => store.conn.query_row(
+    let (since, since_ts): (i64, Option<i64>) = match native.filter(|_| resumed) {
+        Some(native) => store.conn.query_row(
             "SELECT COALESCE(MAX(id), 0), MAX(ts) FROM items WHERE segment_id=?1",
-            [segment_id(plan.agent, native_id)], |r| Ok((r.get(0)?, r.get(1)?)))?,
-        OpenKind::New { .. } => (0, None),
+            [segment_id(agent, native)], |r| Ok((r.get(0)?, r.get(1)?)))?,
+        None => (0, None),
     };
     store.conn.execute(
         "INSERT INTO agent_links(link, session_id, agent, native_id, since_item, since_ts, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![link, session, plan.agent.as_str(), plan.native_id(), since, since_ts, now_ms()],
+        params![link, session, agent.as_str(), native, since, since_ts, now_ms()],
     )?;
     Ok(())
+}
+
+/// Links a native session that runs already to a session, and gives the link.
+pub fn link_native(store: &Store, session: &str, agent: AgentKind, native: &str, resumed: bool) -> Result<String> {
+    let link = new_link();
+    add_link(store, &link, session, agent, Some(native), resumed)?;
+    Ok(link)
 }
 
 /// What `launch` made of a plan.

@@ -113,11 +113,11 @@ fn the_end_of_a_turn_withdraws_the_requests_of_its_subagents() -> Result<()> {
 fn a_turn_may_end_before_its_start_is_confirmed() -> Result<()> {
     let mut driver = replay()?;
     driver.rpc = Rpc::spawn(Command::new("sh").args(["-c", "cat >/dev/null"]), false)?;
-    driver.send(TurnInput { text: "quick".into() })?;
+    driver.send("quick".into())?;
     let end = json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"turn"}}});
     driver.frame(end.clone())?;
     driver.frame(json!({"id":1,"result":{"turn":{"id":"turn"}}}))?;
-    driver.send(TurnInput { text: "next".into() })?;
+    driver.send("next".into())?;
     // A repeated end of the first turn does not end the second one.
     driver.frame(end)?;
     let mut turns = Vec::new();
@@ -276,7 +276,7 @@ fn lean_role_starts_without_foreign_servers_and_plugins() -> Result<()> {
         "#]);
         let servers = RoleServers { program: "/stub/frag".into() };
         let mut driver = CodexDriver::launch(stub, &role, servers)?;
-        driver.send(TurnInput { text: "First turn".into() })?;
+        driver.send("First turn".into())?;
         Box::new(driver).shutdown()?;
         let contents = std::fs::read_to_string(&transcript)?;
         let calls: Vec<Value> = contents.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
@@ -298,9 +298,11 @@ fn lean_role_starts_without_foreign_servers_and_plugins() -> Result<()> {
         assert!(params["config"].get("mcp_servers.frag.enabled").is_none());
         assert_eq!(params["config"]["mcp_servers.frag-crew"]["command"], "/stub/frag");
         assert_eq!(params["config"]["mcp_servers.frag-crew"]["env"]["FRAG_CREW_DRIVER"], "driver");
-        let sent = &calls[5]["params"]["input"][0]["text"];
+        // The thread to resume can be the user's, with a name of its own.
+        assert_eq!(calls.iter().any(|call| call["method"] == "thread/name/set"), resume.is_none());
+        let sent = &calls.last().unwrap()["params"]["input"][0]["text"];
         if resume.is_some() {
-            assert_eq!(sent, "Check the changes\n\nFirst turn");
+            assert_eq!(sent, "<frag-crew>\nCheck the changes\n</frag-crew>\n\nFirst turn");
             assert_eq!(params["threadId"], "role-thread");
             assert!(params.get("developerInstructions").is_none());
         } else {
@@ -337,7 +339,7 @@ fn mode_change_applies_to_the_running_role() -> Result<()> {
     let mut driver = replay()?;
     let turn = |driver: &mut CodexDriver| -> Result<Value> {
         driver.turn = None;
-        driver.send(TurnInput { text: "go".into() })?;
+        driver.send("go".into())?;
         let mut params = sent(driver)["params"].take();
         let params = params.as_object_mut().unwrap();
         assert!(params.remove("input").is_some() && params.remove("threadId").is_some());
@@ -392,7 +394,7 @@ fn bypass_approves_the_tools_codex_would_refuse() -> Result<()> {
 fn resumed_usage_excludes_the_saved_history() -> Result<()> {
     let mut driver = replay()?;
     driver.resume_usage = true;
-    driver.send(TurnInput { text: "First after resume".into() })?;
+    driver.send("First after resume".into())?;
     driver.frame(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"role-thread",
         "turnId":"new-turn","tokenUsage":{"total":{"inputTokens":10000,"cachedInputTokens":9500,"outputTokens":400},
         "last":{"inputTokens":92,"cachedInputTokens":75,"outputTokens":9}}}}))?;
@@ -414,5 +416,49 @@ fn recorded_command_and_mcp_requests_report_their_scope() -> Result<()> {
         (OwnedKind::Tool { server: "frag".into(), name: "write_thing".into() }, Path::new("/role")),
         (OwnedKind::Tool { server: "thr".into(), name: "read_thing".into() }, Path::new("/role")),
     ]);
+    Ok(())
+}
+
+#[test]
+fn a_turn_takes_the_images_of_the_user() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (image, text) = (home.path().join("shot.gif"), home.path().join("text.gif"));
+    std::fs::write(&image, b"GIF89a\x01\0\x01\0")?;
+    std::fs::write(&text, "no image")?;
+    let mut driver = replay()?;
+    assert!(driver.send(TurnInput { text: "What is this?".into(), images: vec![text] }).is_err());
+    driver.send(TurnInput { text: "What is this?".into(), images: vec![image.clone()] })?;
+    assert_eq!(sent(&mut driver)["params"]["input"], json!([{"type":"localImage","path":image},
+        {"type":"text","text":"What is this?","text_elements":[]}]));
+    Ok(())
+}
+
+#[test]
+fn a_used_up_quota_is_no_failure_of_the_turn() -> Result<()> {
+    let end = |error: Value| json!({"method":"turn/completed","params":{"threadId":"role-thread",
+        "turn":{"id":"turn","status":"failed","error":error}}});
+    for error in [json!({"message":"Try later","codexErrorInfo":"usageLimitExceeded"}), json!({"message":"You've hit your usage limit"})] {
+        let mut driver = replay()?;
+        let reset = chrono::Utc::now().timestamp() + 3_600;
+        driver.frame(json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+            "primary":{"usedPercent":100,"resetsAt":reset},"secondary":{"usedPercent":20,"resetsAt":reset + 9}}}}))?;
+        driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"turn"}}}))?;
+        driver.frame(json!({"method":"error","params":{"threadId":"role-thread","error":error,"willRetry":false}}))?;
+        driver.frame(end(error))?;
+        let events: Vec<_> = driver.events.iter().filter(|event| !matches!(event, DriverEvent::TurnStarted | DriverEvent::BackgroundChanged)).collect();
+        assert!(matches!(events[..], [DriverEvent::RateLimited { resets_at: Some(at) }, DriverEvent::TurnDone { .. }] if *at == reset), "{events:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_file_comes_with_its_content() -> Result<()> {
+    let mut driver = replay()?;
+    let item = json!({"type":"fileChange","status":"completed","changes":[{"path":"/project/new","kind":{"type":"add"},"diff":"hi\n"},
+        {"path":"/project/old","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-a\n+b\n"}]});
+    driver.completed_item(&item, "role-thread", "1", String::new());
+    let changes: Vec<_> = driver.events.iter().filter_map(|event|
+        if let DriverEvent::FileChange { path, content } = event { Some((path.as_str(), content.as_deref())) } else { None }).collect();
+    assert_eq!(changes, [("/project/new", Some("hi\n")), ("/project/old", None)]);
     Ok(())
 }

@@ -40,7 +40,7 @@ fn fx() -> Fx {
     let mut tool = item("3", ItemKind::Tool, "", false);
     tool.text = None;
     tool.tool = Some(ToolCall { call_id: "c1".into(), name: "Bash".into(), input: "{}".into(), marker: "Bash ls".into(), ..Default::default() });
-    let a_path = paths.agent_root(AgentKind::Claude).join("a1.jsonl");
+    let a_path = paths.agent_root(AgentKind::Claude).join("projects/w/a1.jsonl");
     let a = seg(
         &store,
         AgentKind::Claude,
@@ -453,7 +453,7 @@ fn native_delete_requires_typing_yes() {
     let mut f = fx();
     let idx = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.sel = idx;
-    let file = f.app.ctx.paths.agent_root(AgentKind::Claude).join("a1.jsonl");
+    let file = f.app.ctx.paths.agent_root(AgentKind::Claude).join("projects/w/a1.jsonl");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "x").unwrap();
     f.app.on_key(ch('d'));

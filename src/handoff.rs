@@ -3,9 +3,10 @@
 //! part passes the secret filter before it is cut: half a token would get through.
 
 use crate::adapters::codex::{self, Printed};
-use crate::markers::{self, Asked};
+use crate::markers::{self, Asked, Folder};
 use crate::memory::privacy::Scrubber;
 use crate::model::{AgentKind, ItemKind, local_time};
+use crate::noise;
 use crate::store::{Store, segment_id};
 use crate::teammate;
 use anyhow::{Context, Result, ensure};
@@ -19,6 +20,10 @@ const MESSAGE_CHARS: usize = 400;
 const COMMAND_CHARS: usize = 200;
 const TITLE_CHARS: usize = 120;
 const FAILURES: usize = 5;
+/// The length at which the adapters cut a title from a message.
+const TITLE_CUT: usize = 80;
+/// Commands named as not seen to end.
+const UNFINISHED: usize = 3;
 /// Calls shown between two texts of a turn; the earlier ones are counted.
 const CALLS: usize = 12;
 /// Changes of the agent named in the header.
@@ -58,6 +63,8 @@ impl Turn {
 struct Failure {
     /// The command without its line breaks and double spaces: how a later run is recognized.
     command: String,
+    /// The folder it ran in, when that is known.
+    folder: Option<String>,
     turn: i64,
     code: i64,
     printed: String,
@@ -79,8 +86,8 @@ struct Past {
     /// Oldest first, each once.
     files: Vec<(String, i64)>,
     failures: Vec<Failure>,
-    /// Commands still running in Codex background when the session stopped.
-    running: Vec<String>,
+    /// Commands of Codex with no result when the session stopped, the newest ones.
+    unfinished: Vec<Unfinished>,
     has_tools: bool,
     until: i64,
 }
@@ -110,15 +117,7 @@ pub fn build(store: &Store, link: &str, scrubber: &Scrubber, budget: usize) -> R
     let clean = |text: &str| scrubber.redact(text).0;
     let message = |text: &str| cut(&one_line(&clean(text)), MESSAGE_CHARS);
 
-    // A title made from a message may end inside a token: look up the original user message in the
-    // store (ignoring `since`/`own`) and scrub it before cutting.
-    let start = session.title.trim_end_matches('…');
-    let asked = if session.title.ends_with('…') && !start.is_empty() {
-        find_redacted_title_source(store, &sid, start, scrubber)?
-    } else {
-        None
-    };
-    let title = cut(&one_line(&asked.unwrap_or_else(|| clean(&session.title))), TITLE_CHARS);
+    let title = cut(&one_line(&title(store, &sid, &session.title, scrubber)?), TITLE_CHARS);
     let (newest_n, newest_seg, agents_line, has_agy) = match past.turns.last() {
         Some(newest) => (
             newest.n,
@@ -187,7 +186,11 @@ pub fn build(store: &Store, link: &str, scrubber: &Scrubber, budget: usize) -> R
     let files: Vec<String> = past.files.iter().rev().map(|(path, turn)| format!("- {} (t{turn})\n", one_line(&clean(path)))).collect();
     let files = list("Changed files (by the edit tools; git status knows the rest)", &files, files.len(), (room * 8 / 100).max(200).min(room / 10));
 
-    let running: Vec<String> = past.running.iter().map(|c| cut(&one_line(&clean(c)), COMMAND_CHARS)).collect();
+    let unfinished: Vec<String> = past
+        .unfinished
+        .iter()
+        .map(|u| format!("`{}` by {} t{}", cut(&one_line(&clean(&u.command)), COMMAND_CHARS), AgentKind::Codex, u.turn))
+        .collect();
     let mut last = past.turns.split_off(past.turns.len().saturating_sub(LAST_TURNS));
     for turn in &mut last {
         for step in &mut turn.steps {
@@ -205,7 +208,7 @@ pub fn build(store: &Store, link: &str, scrubber: &Scrubber, budget: usize) -> R
     let turn_needs: Vec<usize> = last
         .iter()
         .enumerate()
-        .map(|(i, t)| turn_text(t, usize::MAX, if i == 0 { &running } else { &[] }).len())
+        .map(|(i, t)| turn_text(t, usize::MAX, if i == 0 { &unfinished } else { &[] }).len())
         .collect();
     let last_need = if last.is_empty() { 0 } else { LAST.len() + turn_needs.iter().sum::<usize>() };
 
@@ -251,7 +254,7 @@ pub fn build(store: &Store, link: &str, scrubber: &Scrubber, budget: usize) -> R
         .iter()
         .enumerate()
         .zip(allot(turns_room, &shares))
-        .map(|((i, t), room)| turn_text(t, room, if i == 0 { &running } else { &[] }))
+        .map(|((i, t), room)| turn_text(t, room, if i == 0 { &unfinished } else { &[] }))
         .collect();
     turns.reverse();
 
@@ -303,7 +306,7 @@ fn read(store: &Store, sid: &str, own: Option<&str>, since: i64, since_ts: Optio
             {
                 let (input, output) = io(store, item.id)?;
                 if let Some(script) = codex::script(&output) {
-                    let _ = background.ended(&item.segment_id, name, &input, script);
+                    let _ = background.ended(&item.segment_id, item.turn, name, &input, script);
                 }
             }
             continue;
@@ -328,14 +331,20 @@ fn read(store: &Store, sid: &str, own: Option<&str>, since: i64, since_ts: Optio
                     ("Bash", Some(_)) => {
                         let args: Value = serde_json::from_str(&input).unwrap_or_default();
                         let (code, printed) = if failed { exit_line(&output) } else { (0, output.as_str()) };
-                        past.ran(args["command"].as_str().unwrap_or_default(), turn, code, printed);
+                        let folder = folders.get(&item.segment_id).cloned();
+                        past.ran(args["command"].as_str().unwrap_or_default(), folder, turn, code, printed);
                     }
                     ("exec" | "wait", _) => {
                         if let Some(script) = codex::script(&output) {
                             // A command that failed leaves the patches of its script in place.
                             changes = !script.threw;
-                            for (command, code, printed) in background.ended(&item.segment_id, &name, &input, script) {
-                                past.ran(&command, turn, code, &printed);
+                            for (command, folder, code, printed) in background.ended(&item.segment_id, turn, &name, &input, script) {
+                                let folder = match folder {
+                                    Folder::Session => folders.get(&item.segment_id).cloned(),
+                                    Folder::At(dir) => Some(dir),
+                                    Folder::Unknown => None,
+                                };
+                                past.ran(&command, folder, turn, code, &printed);
                             }
                         }
                     }
@@ -370,49 +379,70 @@ fn read(store: &Store, sid: &str, own: Option<&str>, since: i64, since_ts: Optio
             .is_some_and(|w| UI_COMMANDS.iter().any(|cmd| w.eq_ignore_ascii_case(cmd)))
     };
     past.turns.retain(|t| !t.steps.iter().all(|s| matches!(s, Step::User(text) if ui_command(text))));
-    past.running = background.unfinished();
+    past.unfinished = background.unfinished();
     Ok(past)
 }
 
 impl Past {
-    fn ran(&mut self, command: &str, turn: i64, code: i64, printed: &str) {
+    fn ran(&mut self, command: &str, folder: Option<String>, turn: i64, code: i64, printed: &str) {
         let command = one_line(command);
         if code == 0 {
-            self.failures.retain(|f| crate::crew::report::settles_failure(&command, &f.command, f.refused).is_none());
+            // Another line passes a failure only where it failed.
+            self.failures.retain(|f| {
+                !(command == f.command || folder.is_some() && folder == f.folder)
+                    || crate::crew::report::settles_failure(&command, &f.command, f.refused).is_none()
+            });
         } else if markers::failed(code, printed) {
             self.failures.retain(|f| f.command != command);
             let refused = crate::crew::report::sandbox_refused(printed);
-            self.failures.push(Failure { command, turn, code, printed: printed.to_string(), refused });
+            self.failures.push(Failure { command, folder, turn, code, printed: printed.to_string(), refused });
         }
     }
+}
+
+/// A command of Codex with no result.
+struct Unfinished {
+    turn: i64,
+    command: String,
 }
 
 /// What Codex left running when a call ended. The ids count per native session.
 #[derive(Default)]
 struct Background {
-    /// Scripts by their cell: what they asked for and printed so far.
-    scripts: HashMap<(String, String), (Vec<Asked>, Vec<Printed>)>,
-    /// Commands by their session, with the text so far.
-    commands: HashMap<(String, i64), (String, String)>,
+    /// Scripts that go on, by their cell.
+    scripts: HashMap<(String, String), Waiting>,
+    /// Commands by their session.
+    commands: HashMap<(String, i64), Started>,
+}
+
+/// A script's turn, what it asked for and what it printed so far.
+type Waiting = (i64, Vec<Asked>, Vec<Printed>);
+
+struct Started {
+    command: String,
+    folder: Folder,
+    turn: i64,
+    /// The text so far.
+    output: String,
 }
 
 impl Background {
-    /// The commands known to have ended with this call of `exec` or `wait`: command, code, text.
-    fn ended(&mut self, segment: &str, name: &str, input: &str, script: codex::Script) -> Vec<(String, i64, String)> {
-        let (asked, mut results) = if name == "exec" {
-            (markers::asked(input), Vec::new())
+    /// The commands known to have ended with this call of `exec` or `wait`: command, folder, code, text.
+    fn ended(&mut self, segment: &str, turn: i64, name: &str, input: &str, script: codex::Script) -> Vec<(String, Folder, i64, String)> {
+        let (turn, asked, mut results) = if name == "exec" {
+            (turn, markers::asked(input), Vec::new())
         } else {
             let args: Value = serde_json::from_str(input).unwrap_or_default();
             let cell = args["cell_id"].as_str().unwrap_or_default().to_string();
-            self.scripts.remove(&(segment.to_string(), cell)).unwrap_or_default()
+            self.scripts.remove(&(segment.to_string(), cell)).unwrap_or((turn, Vec::new(), Vec::new()))
         };
         results.extend(script.results);
         if let Some(cell) = script.cell {
-            self.scripts.insert((segment.to_string(), cell), (asked, results));
+            self.scripts.insert((segment.to_string(), cell), (turn, asked, results));
             return Vec::new();
         }
         // One command, asked again until it ended: the last result has the code.
-        if asked.len() == 1 && results.len() > 1 {
+        if asked.len() == 1 && results.len() > 1 && results[..results.len() - 1].iter().all(|r| r.code.is_none()) {
             let output = results.iter().map(|r| r.output.as_str()).collect();
             results = results.pop().map(|last| Printed { output, ..last }).into_iter().collect();
         }
@@ -422,18 +452,18 @@ impl Background {
         }
         let mut ended = Vec::new();
         for (asked, result) in asked.into_iter().zip(results) {
-            let (command, before) = match asked {
-                Asked::Command(command) => (command, String::new()),
+            let mut started = match asked {
+                Asked::Command(command, folder) => Started { command, folder, turn, output: String::new() },
                 Asked::Rest(session) => match self.commands.remove(&(segment.to_string(), session)) {
                     Some(started) => started,
                     None => continue,
                 },
             };
-            let output = before + &result.output;
+            started.output.push_str(&result.output);
             match (result.code, result.session) {
-                (Some(code), _) => ended.push((command, code, output)),
+                (Some(code), _) => ended.push((started.command, started.folder, code, started.output)),
                 (None, Some(session)) => {
-                    self.commands.insert((segment.to_string(), session), (command, output));
+                    self.commands.insert((segment.to_string(), session), started);
                 }
                 (None, None) => {}
             }
@@ -441,47 +471,53 @@ impl Background {
         ended
     }
 
-    /// Commands still running when the transcript ended, in deterministic order.
-    fn unfinished(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut cmds: Vec<(&(String, i64), &String)> = self.commands.iter().map(|(k, (cmd, _))| (k, cmd)).collect();
-        cmds.sort_by_key(|(a, _)| *a);
-        for (_, cmd) in cmds {
-            if !out.contains(cmd) {
-                out.push(cmd.clone());
+    /// The newest commands with no result when the transcript ended, oldest first.
+    fn unfinished(&self) -> Vec<Unfinished> {
+        let mut commands: Vec<(&(String, i64), &Started)> = self.commands.iter().collect();
+        commands.sort_by_key(|(key, started)| (started.turn, *key));
+        let mut all: Vec<(i64, &String)> = commands.into_iter().map(|(_, s)| (s.turn, &s.command)).collect();
+        // Of a script that printed a result, which command it belongs to is not known.
+        let mut scripts: Vec<_> = self.scripts.iter().filter(|(_, (_, _, results))| results.is_empty()).collect();
+        scripts.sort_by_key(|(key, (turn, ..))| (*turn, *key));
+        for (_, (turn, asked, _)) in scripts {
+            all.extend(asked.iter().filter_map(|a| if let Asked::Command(command, _) = a { Some((*turn, command)) } else { None }));
+        }
+        all.sort_by_key(|(turn, _)| *turn);
+        let mut out: Vec<Unfinished> = Vec::new();
+        for (turn, command) in all.into_iter().rev() {
+            if out.len() < UNFINISHED && !out.iter().any(|u| u.command == *command) {
+                out.push(Unfinished { turn, command: command.clone() });
             }
         }
-        let mut scripts: Vec<(&(String, String), &Vec<Asked>)> = self.scripts.iter().map(|(k, (asked, _))| (k, asked)).collect();
-        scripts.sort_by_key(|(a, _)| *a);
-        for (_, asked) in scripts {
-            for a in asked {
-                if let Asked::Command(cmd) = a
-                    && !out.contains(cmd)
-                {
-                    out.push(cmd.clone());
-                }
-            }
-        }
+        out.reverse();
         out
     }
 }
 
-fn find_redacted_title_source(store: &Store, sid: &str, start: &str, scrubber: &Scrubber) -> Result<Option<String>> {
+/// The session's title without secrets. A title is the start of a message, so a secret may be cut in
+/// it: the whole message tells. Without that message a title at the limit loses its last word.
+fn title(store: &Store, sid: &str, title: &str, scrubber: &Scrubber) -> Result<String> {
     let mut st = store.conn.prepare_cached(
         "SELECT i.text FROM items i JOIN segments g ON g.id=i.segment_id
          WHERE g.session_id=?1 AND i.kind='user' AND i.text IS NOT NULL ORDER BY i.id ASC",
     )?;
-    let rows = st.query_map([sid], |r| r.get::<_, String>(0))?;
-    for row in rows {
-        let text = row?;
-        if one_line(&text).starts_with(start) {
+    let mut found = false;
+    for text in st.query_map([sid], |r| r.get::<_, String>(0))? {
+        let text = text?;
+        if noise::one_line(&text, TITLE_CUT) == title {
             let (redacted, hits) = scrubber.redact(&text);
             if hits > 0 {
-                return Ok(Some(redacted));
+                return Ok(noise::one_line(&redacted, TITLE_CHARS));
             }
+            found = true;
         }
     }
-    Ok(None)
+    let clean = scrubber.redact(title).0;
+    if found || title.chars().count() < TITLE_CUT {
+        return Ok(clean);
+    }
+    let whole = clean.trim_end().rsplit_once(char::is_whitespace).map_or("", |(whole, _)| whole);
+    Ok(format!("{}{}", whole.trim_end(), MARK.trim_end()))
 }
 
 fn redact_json(val: &mut Value, scrubber: &Scrubber) {
@@ -497,6 +533,8 @@ fn clean_marker(agent: AgentKind, name: &str, input: &str, stored_marker: &str, 
     let raw = match agent {
         AgentKind::Codex => match name {
             "exec" => {
+                // The script's escapes would hide a secret from the filter.
+                let plain = || scrubber.redact(&input.replace("\\n", " ").replace('\\', "")).0.trim().chars().take(80).collect::<String>();
                 let cmds = markers::extract_cmds(input);
                 if !cmds.is_empty() {
                     let cleaned: Vec<String> = cmds
@@ -513,12 +551,12 @@ fn clean_marker(agent: AgentKind, name: &str, input: &str, stored_marker: &str, 
                         .map(|f| one_line(&scrubber.redact(&f).0))
                         .collect();
                     if files.is_empty() {
-                        markers::finish(&format!("exec {}", scrubber.redact(input).0.trim().chars().take(80).collect::<String>()))
+                        markers::finish(&format!("exec {}", plain()))
                     } else {
                         markers::finish(&format!("exec apply_patch {}", files.join(" ")))
                     }
                 } else {
-                    markers::finish(&format!("exec {}", scrubber.redact(input).0.trim().chars().take(80).collect::<String>()))
+                    markers::finish(&format!("exec {}", plain()))
                 }
             }
             "apply_patch" => {
@@ -598,19 +636,16 @@ fn stretches(turns: &[Turn]) -> String {
 }
 
 /// One turn within `room` bytes. When it does not fit, the user's words and the newest steps stay.
-fn turn_text(turn: &Turn, room: usize, running: &[String]) -> String {
+fn turn_text(turn: &Turn, room: usize, unfinished: &[String]) -> String {
     let steps = &turn.steps;
     let at = if turn.from > 0 { local_time(turn.from) } else { String::new() };
     let title = format!("{}\n", format!("\n### t{} {}{} {at}", turn.n, turn.agent, turn.whose()).trim_end());
     let end = if matches!(steps.last(), Some(Step::Reply(_))) {
         String::new()
-    } else if running.is_empty() {
+    } else if unfinished.is_empty() {
         "(no final reply)\n".into()
     } else {
-        format!(
-            "(still running: {})\n(no final reply)\n",
-            running.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")
-        )
+        format!("(not seen to end: {})\n(no final reply)\n", unfinished.join(", "))
     };
     let room = room.saturating_sub(title.len() + end.len());
 
@@ -955,6 +990,102 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_title_without_its_message_loses_the_last_word() {
+        let cut = noise::one_line(&format!("Fix the deploy job that uploads the release with our token {TOKEN} now"), 80);
+        let past = Past::new(&cut);
+        let seg = past.segment(AgentKind::Claude, "t");
+        past.turn(&seg, "go on", &[Says("ok")]);
+        let text = past.handoff(BUDGET);
+        assert!(text.starts_with("# Handoff: Fix the deploy job that uploads the release with our token […]\n"), "{text}");
+        // A short title is whole.
+        let short = Past::new("Fix the deploy job");
+        let seg = short.segment(AgentKind::Claude, "s");
+        short.turn(&seg, "go on", &[Says("ok")]);
+        assert!(short.handoff(BUDGET).starts_with("# Handoff: Fix the deploy job\n"));
+    }
+
+    /// One Codex call per script, each with what its commands printed.
+    fn codex_past(title: &str, calls: &[(&str, &[String])]) -> Past {
+        let past = Past::new(title);
+        let codex = past.segment(AgentKind::Codex, "p");
+        let mut items = vec![ParsedItem { source_ref: "u".into(), kind: ItemKind::User, text: Some("go".into()), tool: None, ts: Some(1_000), starts_turn: true }];
+        for (i, (js, printed)) in calls.iter().enumerate() {
+            let printed: Vec<&str> = printed.iter().map(String::as_str).collect();
+            let tool = exec(js, output_text(&script("Script completed", &printed)), false);
+            items.push(ParsedItem { source_ref: format!("t{i}"), kind: ItemKind::Tool, text: None, tool: Some(tool), ts: Some(1_100), starts_turn: false });
+        }
+        past.store.insert_items(&codex, &items).unwrap();
+        past.store.refresh_segment_stats(&codex).unwrap();
+        past
+    }
+
+    fn at(cmd: &str, dir: &str) -> String {
+        format!("text(JSON.stringify(await tools.exec_command({{cmd: {}, workdir: {}}})));\n", json!(cmd), json!(dir))
+    }
+
+    #[test]
+    fn a_failure_is_settled_only_in_its_folder() {
+        let fail = "cargo test --offline --test two_windows";
+        let other = codex_past("Folders", &[
+            (&at(fail, "/p/app"), &[done(101, "held")]),
+            (&at("cargo test --offline", "/other/repo"), &[done(0, "ok")]),
+            ("const d = dir;\ntext(JSON.stringify(await tools.exec_command({cmd: \"cargo test\", workdir: d})));", &[done(0, "ok")]),
+        ]);
+        assert!(other.handoff(BUDGET).contains("two_windows`, exit 101"), "another folder settled it");
+        // No workdir is the folder of the session.
+        let same = codex_past("Folders", &[
+            (&at(fail, "/p/app"), &[done(101, "held")]),
+            ("text(JSON.stringify(await tools.exec_command({cmd: \"cargo test --offline\"})));", &[done(0, "ok")]),
+        ]);
+        assert!(!same.handoff(BUDGET).contains("## Failed commands"));
+        // The same line settles it anywhere.
+        let line = codex_past("Folders", &[(&at(fail, "/p/app"), &[done(101, "held")]), (&at(fail, "/other"), &[done(0, "ok")])]);
+        assert!(!line.handoff(BUDGET).contains("## Failed commands"));
+    }
+
+    #[test]
+    fn results_that_cannot_be_told_apart_are_not_claimed() {
+        // One call in the script's text, run twice with two codes: not one command asked again.
+        let js = "for (const d of dirs) text(JSON.stringify(await tools.exec_command({cmd: \"make check\", workdir: d})));";
+        let looped = codex_past("Loop", &[(js, &[done(101, "first"), done(0, "second")])]);
+        assert!(!looped.handoff(BUDGET).contains("## Failed commands"));
+        // A command frag cannot read makes the order unknown.
+        let js = "await tools.exec_command({cmd: \"make one\"});\nawait Promise.all(jobs.map(j => tools.exec_command(j)));";
+        let mapped = codex_past("Jobs", &[(js, &[done(0, "one"), done(101, "two")])]);
+        assert!(!mapped.handoff(BUDGET).contains("## Failed commands"));
+    }
+
+    #[test]
+    fn what_was_not_seen_to_end_names_its_turn() {
+        let past = Past::new("Running");
+        let codex = past.segment(AgentKind::Codex, "r");
+        let js = runs(&["serve 1", "serve 2", "serve 3", "serve 4"]);
+        let printed: Vec<String> = (1..=4).map(|i| still_running(i, "up")).collect();
+        let printed: Vec<&str> = printed.iter().map(String::as_str).collect();
+        // A script that goes on, with one command already ended: nothing is said about it.
+        let cell = exec(&runs(&["make ended", "make next"]), output_text(&script("Script running with cell ID 7", &[&done(0, "ok")])), false);
+        let tool = exec(&js, output_text(&script("Script completed", &printed)), false);
+        let item = |id: &str, tool| ParsedItem { source_ref: id.into(), kind: ItemKind::Tool, text: None, tool: Some(tool), ts: Some(1_100), starts_turn: false };
+        let ask = |id: &str| ParsedItem { source_ref: id.into(), kind: ItemKind::User, text: Some("go".into()), tool: None, ts: Some(1_000), starts_turn: true };
+        past.store.insert_items(&codex, &[ask("u1"), item("t1", tool), item("t2", cell)]).unwrap();
+        past.store.refresh_segment_stats(&codex).unwrap();
+        let claude = past.segment(AgentKind::Claude, "c");
+        past.turn(&claude, "continue", &[Runs("ls", "a", 0)]);
+        let text = past.handoff(BUDGET);
+        let line = text.lines().find(|l| l.starts_with("(not seen to end")).unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(line, "(not seen to end: `serve 2` by codex t1, `serve 3` by codex t1, `serve 4` by codex t1)");
+        assert!(!text.contains("make ended` by"), "{text}");
+    }
+
+    #[test]
+    fn a_script_without_a_literal_command_has_no_secrets() {
+        let js = "const c = \"DB_PASSWORD=\\\"super_secret_pw\\\" ./run\";\nawait tools.exec_command({cmd: c});";
+        let past = codex_past("Script", &[(js, &[done(0, "ok")])]);
+        let text = past.handoff(BUDGET);
+        assert!(text.contains("DB_PASSWORD") && !text.contains("super_secret"), "{text}");
+    }
+
+    #[test]
     fn handoff_fits_and_keeps_the_newest() {
         let past = Past::new("Three hundred turns");
         let seg = past.segment(AgentKind::Claude, "long");
@@ -1275,11 +1406,13 @@ mod tests {
         assert!(!text.contains("ACME-") && text.contains("[REDACTED]"), "{text}");
 
         // A title made from the first message, cut inside the token.
-        let past = Past::new(&format!("use {}…", &TOKEN[..20]));
+        let ask = format!("{}use {TOKEN} please", "and then ".repeat(6));
+        let past = Past::new(&noise::one_line(&ask, 80));
         let seg = past.segment(AgentKind::Claude, "t");
-        past.turn(&seg, &format!("use {TOKEN} please"), &[Says("ok")]);
+        past.turn(&seg, &ask, &[Says("ok")]);
         let text = past.handoff(BUDGET);
-        assert!(!text.contains("ghp_") && text.contains("# Handoff: use [REDACTED]"), "{text}");
+        let head = text.lines().next().unwrap();
+        assert!(!text.contains("ghp_") && head.ends_with("then use [REDACTED] please"), "{text}");
     }
 
     #[test]
@@ -1327,7 +1460,10 @@ mod tests {
 
     #[test]
     fn return_title_scrubs_truncated_secret_and_sanitizes_cwd() {
-        let past = Past::new(&format!("Fix deploy using {}…", &TOKEN[..14]));
+        let ask = format!("Fix the deploy job that uploads the release with our token {TOKEN} now");
+        let cut_title = noise::one_line(&ask, 80);
+        assert!(cut_title.contains("ghp_") && !cut_title.contains(TOKEN), "the title ends inside the token: {cut_title}");
+        let past = Past::new(&cut_title);
         let meta = SegmentMeta { git_branch: Some("fix/one\n## Evil".into()), started_at: Some(1_766_000_000_000), ..Default::default() };
         let claude = past.store.upsert_segment(&SegmentUpsert {
             agent: AgentKind::Claude,
@@ -1337,7 +1473,7 @@ mod tests {
             meta: &meta,
         }).unwrap();
         past.store.attach_segment(&claude, &past.sid).unwrap();
-        past.turn(&claude, &format!("Fix deploy using {TOKEN} now"), &[Says("started")]);
+        past.turn(&claude, &ask, &[Says("started")]);
         let since = past.last_item();
         let codex = past.store.upsert_segment(&SegmentUpsert {
             agent: AgentKind::Codex,
@@ -1352,7 +1488,7 @@ mod tests {
         past.link("ret11111", AgentKind::Claude, Some("c1"), since);
         let text = build(&past.store, "ret11111", &Scrubber::new(&[]), BUDGET).unwrap().text;
         assert!(!text.contains("ghp_"), "leaked token in title or cwd: {text}");
-        assert!(text.contains("# News since your last turn: Fix deploy using [REDACTED]"), "{text}");
+        assert!(text.contains("# News since your last turn: Fix the deploy job that uploads the release with our token [REDACTED]"), "{text}");
         assert!(!text.contains("\n## Injected") && !text.contains("\n## Evil"), "newline injection: {text}");
 
         // A bare ellipsis title must not match an arbitrary user message containing a secret.
@@ -1536,7 +1672,7 @@ mod tests {
         ]).unwrap();
         bg.store.refresh_segment_stats(&codex).unwrap();
         let text = bg.handoff(BUDGET);
-        assert!(text.contains("still running") && text.contains("cargo build --release"), "missing unfinished bg cmd: {text}");
+        assert!(text.contains("not seen to end: `cargo build --release` by codex t1") && !text.contains("still running"), "missing unfinished bg cmd: {text}");
 
         // 3. Agy-only handoff omits history_tool_output hint.
         let agy_past = Past::new("Agy only");

@@ -2,7 +2,7 @@
 
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, Paths};
-use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, now_ms};
 use crate::private_start::{self, Claim};
 use crate::{curation, noise, sync, workspace};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
@@ -11,6 +11,7 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -133,14 +134,16 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
     let stored = |link: &str| store.conn
         .query_row("SELECT EXISTS(SELECT 1 FROM agent_links WHERE link=?1)", [link], |r| r.get::<_, bool>(0))
         .unwrap_or(false);
-    let marker = if at_first_user {
+    let (continuation, link) = if at_first_user {
         // Even an unknown one marks a continuation, which is never shared by its folder.
-        let user_link = parsed.items.iter().find(|item| item.kind == ItemKind::User)
-            .and_then(|item| noise::split_link_line(item.text.as_deref()?)).map(|(link, _)| link.to_string());
-        strip_first_user_link(&mut parsed, &stored);
-        parsed.developer_link.take().or(user_link)
+        let quoted = parsed.items.iter().find(|item| item.kind == ItemKind::User)
+            .is_some_and(|item| item.text.as_deref().and_then(noise::split_link_line).is_some());
+        // Only the whole handoff line claims a link.
+        let own = strip_first_user_link(&mut parsed, &stored);
+        let link = parsed.developer_link.take().or(own);
+        (quoted || link.is_some(), link)
     } else {
-        None
+        (false, None)
     };
     // A return with news sends the line again, later in a session that is already linked.
     for item in parsed.items.iter_mut().filter(|item| item.kind == ItemKind::User) {
@@ -209,14 +212,14 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
     let new_session = seg.as_ref().is_none_or(|s| s.session_id.is_none());
-    let linked = store.attach_agent_link(agent, &native_id, marker.as_deref(), &seg_id)?;
+    let linked = store.attach_agent_link(agent, &native_id, link.as_deref(), &seg_id)?;
     let (session_id, preserve_title) = match linked {
         Some(session) => (session, true),
         None => (store.ensure_session_for_segment(&seg_id)?, false),
     };
     // A session gets its workspace here or never: only read from its first line, with no link to
     // another session (a continuation may belong to a private one) and never after a purge.
-    if new_session && !preserve_title && marker.is_none() && start == 0
+    if new_session && !preserve_title && !continuation && start == 0
         && let Some((cfg, paths)) = team
         && let Some(cwd) = parsed.meta.start_cwd.as_deref()
         // The oldest trace counts: a copy of an older history is older than its file.
@@ -356,6 +359,16 @@ pub fn older_sessions(store: &Store, paths: &Paths, agent: Option<AgentKind>, cw
     Ok(sessions)
 }
 
+/// A start date ahead of the clock hides every new transcript until then. It is only said.
+pub fn future_start(store: &Store) -> Result<Option<String>> {
+    let ahead = store.index_since()? - now_ms();
+    Ok((ahead > 0).then(|| format!(
+        "frag's start date is {} min in the future (was the clock wrong when the database was made?): \
+         new sessions are not indexed until then",
+        ahead / 60_000 + 1,
+    )))
+}
+
 pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<IngestReport> {
     let t0 = Instant::now();
     if full {
@@ -364,6 +377,13 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     let index_since = store.index_since()?;
     let noise_res = noise::compile(&cfg.noise.extra_patterns);
     let mut rep = IngestReport::default();
+    // Once per start of frag, not on every pass of the list.
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if let Some(warning) = future_start(store)?
+        && !SAID.swap(true, Ordering::Relaxed)
+    {
+        rep.errors.push(warning);
+    }
     for kind in AgentKind::ALL {
         let adapter = adapters::adapter(kind, paths);
         let files = match adapter.discover() {
@@ -622,6 +642,43 @@ mod tests {
             let expected = if wrapped { "\n\tExact prompt\n" } else { prompt };
             assert!(found.iter().any(|text| text == expected), "{found:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_quoted_link_line_does_not_claim_the_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(dir.path());
+        let store = Store::open_in_memory()?;
+        store.set_index_since(0)?;
+        let sid = store.create_session("Waiting", "/w", "frag")?;
+        store.conn.execute(
+            "INSERT INTO agent_links(link, session_id, agent, created_at) VALUES('9c1e44d0',?1,'claude',0)", [&sid])?;
+        let id = nid("quote");
+        let path = paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, format!("{}\n", U1.replace("hello pelican", "[frag:9c1e44d0] why is this here?")))?;
+        run(&store, &paths, &Config::default(), false)?;
+        assert_ne!(store.segment(&segment_id(AgentKind::Claude, &id))?.unwrap().session_id.as_deref(), Some(sid.as_str()));
+        let claimed: Option<String> = store.conn
+            .query_row("SELECT native_id FROM agent_links WHERE link='9c1e44d0'", [], |r| r.get(0))?;
+        assert_eq!(claimed, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_start_date_in_the_future_is_said_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(dir.path());
+        let store = Store::open_in_memory()?;
+        assert_eq!(future_start(&store)?, None);
+        let ahead = crate::model::now_ms() + 3 * 3_600_000;
+        store.set_index_since(ahead)?;
+        let warning = future_start(&store)?.unwrap();
+        assert!(warning.contains("in the future"), "{warning}");
+        assert_eq!(run(&store, &paths, &Config::default(), false)?.errors, [warning]);
+        assert!(run(&store, &paths, &Config::default(), false)?.errors.is_empty());
+        assert_eq!(store.index_since()?, ahead);
         Ok(())
     }
 

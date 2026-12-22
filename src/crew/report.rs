@@ -62,7 +62,7 @@ impl Report {
 }
 
 /// A command whose last run failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedCommand {
     pub line: String,
     pub exit: i32,
@@ -79,16 +79,18 @@ const SANDBOX: [&str; 9] = ["read-only file system", "operation not permitted", 
     "could not resolve", "name resolution", "name or service not known", "failed to lookup address", "enotfound", "eai_again"];
 
 /// Who refused a permission, with the reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefusedBy {
     User(String),
     Agent(String),
     /// The role's own access: it is told to the role and stays open for nobody.
     Access,
     Mode,
+    /// frag could not record the action, so it did not let it run.
+    Frag(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     pub what: String,
     pub by: RefusedBy,
@@ -96,7 +98,7 @@ pub struct Refusal {
 }
 
 /// What frag saw of a job.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
     pub changed: Vec<ChangedFile>,
     pub refs: Vec<RefMove>,
@@ -104,6 +106,8 @@ pub struct Facts {
     pub refused: Vec<Refusal>,
     /// Tasks still in the background.
     pub background: Vec<String>,
+    /// What a role that may only change tests changed besides.
+    pub no_tests: Vec<PathBuf>,
 }
 
 /// Whether command output indicates a sandbox refusal (settled only by the exact same line).
@@ -114,7 +118,8 @@ pub(crate) fn sandbox_refused(output: &str) -> bool {
 
 /// Whether a succeeding command settles an earlier failing command. Returns the settling program
 /// words when it does (e.g. `cargo test` settles `cargo test foo`, while `cargo test bar` and
-/// `cargo` do not). A sandbox refusal is settled only by the exact same command line.
+/// `cargo` do not). A run that selects a part the failed line did not select settles nothing. A sandbox
+/// refusal is settled only by the exact same command line.
 pub(crate) fn settles_failure(success: &str, failed: &str, refused: bool) -> Option<String> {
     if refused {
         return (success == failed).then(|| success.to_string());
@@ -124,7 +129,29 @@ pub(crate) fn settles_failure(success: &str, failed: &str, refused: bool) -> Opt
     }
     let words = program_words(success)?;
     let prev = program_words(failed)?;
+    let selected = selections(failed);
+    if selections(success).iter().any(|part| !selected.contains(part)) {
+        return None;
+    }
     (prev == words || (words.len() > 1 && prev.starts_with(&words))).then(|| words.join(" "))
+}
+
+/// The options of a line that make a run do less than all, each with its value.
+fn selections(line: &str) -> Vec<(&str, &str)> {
+    const ALONE: [&str; 7] = ["--lib", "--bins", "--examples", "--tests", "--benches", "--doc", "--ignored"];
+    const WITH_VALUE: [&str; 13] = ["--bin", "--test", "--example", "--bench", "-p", "--package", "--exclude",
+        "--skip", "-k", "-m", "--filter", "--grep", "--run"];
+    let mut words = line.split_whitespace().map(|word| word.trim_matches(['"', '\''])).peekable();
+    let mut out = Vec::new();
+    while let Some(word) = words.next() {
+        let (option, value) = word.split_once('=').map_or((word, None), |(option, value)| (option, Some(value)));
+        if ALONE.contains(&option) {
+            out.push((option, ""));
+        } else if WITH_VALUE.contains(&option) {
+            out.push((option, value.or_else(|| words.next_if(|next| !next.starts_with('-'))).unwrap_or_default()));
+        }
+    }
+    out
 }
 
 impl Facts {
@@ -144,6 +171,31 @@ impl Facts {
             let start = output.char_indices().rev().nth(TAIL - 1).map_or(0, |(at, _)| at);
             self.failed.push(FailedCommand { line: line.to_string(), exit, tail: output[start..].to_string(),
                 cwd: cwd.to_path_buf(), refused: sandbox_refused(output), passed_later: None });
+        }
+    }
+
+    /// A refused action that was allowed later is no open item any more.
+    pub fn allowed(&mut self, what: &str) {
+        for refusal in self.refused.iter_mut().filter(|refusal| refusal.what == what) { refusal.solved = true; }
+    }
+
+    /// Adds the changes of a turn. A job can have several.
+    pub fn changes(&mut self, files: Vec<ChangedFile>, refs: Vec<RefMove>) {
+        for file in files {
+            match self.changed.iter_mut().find(|known| known.path == file.path) {
+                Some(known) => {
+                    let status = if known.status == 'A' && file.status == 'M' { 'A' } else { file.status };
+                    *known = ChangedFile { status, added: known.added + file.added, removed: known.removed + file.removed,
+                        named: known.named || file.named, ..file };
+                }
+                None => self.changed.push(file),
+            }
+        }
+        for moved in refs {
+            match self.refs.iter_mut().find(|known| known.name == moved.name) {
+                Some(known) => known.to = moved.to,
+                None => self.refs.push(moved),
+            }
         }
     }
 }
@@ -190,6 +242,7 @@ impl JobResult {
                 RefusedBy::User(reason) => ("you", reason.as_str()),
                 RefusedBy::Agent(reason) => ("the agent", reason.as_str()),
                 RefusedBy::Mode => ("the mode", ""),
+                RefusedBy::Frag(reason) => ("frag", reason.as_str()),
                 RefusedBy::Access => return None,
             };
             let reason = line(reason);
@@ -197,6 +250,10 @@ impl JobResult {
             Some(format!("refused by {by}: {}{colon}{reason}", line(&refusal.what)))
         }).collect();
         add("refused permissions", refused.len(), &mut refused.into_iter());
+        let no_tests = &self.facts.no_tests;
+        add("files that are no tests", no_tests.len(), &mut no_tests.iter().map(|path| {
+            format!("may only change tests, but changed {}", line(&path.to_string_lossy()))
+        }));
         add("waited for", report.waits_for.len(), &mut report.waits_for.iter().map(|task| format!("waits for: {}", line(task))));
         open
     }
@@ -441,6 +498,21 @@ mod tests {
     }
 
     #[test]
+    fn a_run_of_a_selected_part_passes_nothing_else() {
+        let failed = "cargo test --offline --test two_windows";
+        for later in ["cargo test --lib", "cargo test --test other", "cargo test -p app", "cargo test --test=other",
+            "cargo test --offline -- --skip two_windows", "cargo test --doc", "cargo test --offline -- --ignored"] {
+            assert_eq!(settles_failure(later, failed, false), None, "{later}");
+        }
+        assert_eq!(settles_failure("cargo test --test two_windows", "cargo test two_windows", false), None);
+        assert_eq!(settles_failure("pytest -k fast", "pytest", false), None);
+        for (later, failed) in [("cargo test --offline", failed), ("cargo test --workspace", "cargo test"),
+            ("cargo test --lib", "cargo test --lib parser"), ("cargo test -p app", "cargo test -p app two_windows")] {
+            assert!(settles_failure(later, failed, false).is_some(), "{later} after {failed}");
+        }
+    }
+
+    #[test]
     fn a_refusal_of_the_sandbox_is_cleared_only_by_the_same_line() {
         for output in ["error: Read-only file system (os error 30)", "bind: Operation not permitted", "sh: PERMISSION DENIED",
             "curl: (6) Could not resolve host: crates.io", "Temporary failure in name resolution"] {
@@ -511,5 +583,34 @@ mod tests {
         let text = result.for_coordinator(4_000);
         assert!(!text.contains('\u{1b}') && !text.contains("\n- nothing") && !text.contains("\nopen:\n- nothing"), "{text}");
         assert!(text.chars().count() < 4_000 + 8_000);
+    }
+
+    #[test]
+    fn an_action_allowed_later_is_no_open_item() {
+        let mut result = job(Outcome::Done);
+        result.facts.refused = vec![refusal(RefusedBy::User("not now".into()), false), Refusal { what: "git tag v1".into(), ..refusal(RefusedBy::Mode, false) }];
+        result.facts.allowed("git push origin dev");
+        assert_eq!(result.open_items(), ["executor: refused by the mode: git tag v1"]);
+    }
+
+    #[test]
+    fn a_role_for_tests_cannot_hide_other_changes() {
+        let mut result = job(Outcome::Done);
+        result.facts.no_tests.push("/p/src/lib.rs".into());
+        assert!(!result.finished());
+        assert_eq!(result.open_items(), ["executor: may only change tests, but changed /p/src/lib.rs"]);
+    }
+
+    #[test]
+    fn the_changes_of_several_turns_add_up() {
+        let file = |status, added, removed| ChangedFile { path: "a.rs".into(), status, added, removed, named: true, undo: Undo::Yes };
+        let moved = |from: &str, to: &str| RefMove { name: "HEAD".into(), from: Some(from.into()), to: Some(to.into()) };
+        let mut facts = Facts::default();
+        facts.changes(vec![file('A', 5, 0)], vec![moved("1", "2")]);
+        facts.changes(vec![file('M', 2, 1)], vec![moved("2", "3")]);
+        assert_eq!(facts.changed, [file('A', 7, 1)]);
+        assert_eq!(facts.refs, [moved("1", "3")]);
+        let saved = serde_json::to_string(&facts).unwrap();
+        assert_eq!(serde_json::from_str::<Facts>(&saved).unwrap(), facts);
     }
 }

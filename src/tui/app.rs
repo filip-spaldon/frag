@@ -3407,7 +3407,7 @@ impl App {
     /// Runs the editor on a frag config or memory file.
     fn edit(&mut self, path: &Path, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) {
         let res = (|| -> Result<bool> {
-            settings::ensure_file(path)?;
+            settings::ensure_file(&self.ctx.paths, path)?;
             run_editor(path)
         })();
         match res.and_then(|ok| self.reload_config().map(|_| ok)) {

@@ -4,6 +4,7 @@ pub(crate) mod catalog;
 
 use super::{Adapter, valid_native_id};
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem};
+use crate::noise;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -212,7 +213,7 @@ impl Adapter for AgyAdapter {
                 if out.meta.cwd.is_none() {
                     out.meta.cwd = step_cwd();
                 }
-                user_text(step)
+                user_text(step).map(|text| if noise::only_crew_notes(&text) { text } else { noise::user_text(&text) })
             } else {
                 field(payload, 20)
                     .and_then(|p| field(p, 1))
@@ -222,7 +223,7 @@ impl Adapter for AgyAdapter {
             let Some(text) = text.filter(|s| !s.trim().is_empty()) else {
                 continue;
             };
-            let kind = if user && text.starts_with("This is a continuation of frag session ") {
+            let kind = if user && (text.starts_with("This is a continuation of frag session ") || noise::only_crew_notes(&text)) {
                 ItemKind::Injected
             } else if user {
                 ItemKind::User

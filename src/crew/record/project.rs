@@ -56,6 +56,8 @@ impl Project {
         (!home.starts_with(&top)).then_some(Self { top, objects, format, log })
     }
 
+    pub fn top(&self) -> &Path { &self.top }
+
     /// Whether a path is part of the project itself: not in `.git` and not in a repository inside it.
     pub fn holds(&self, path: &Path) -> bool {
         path.strip_prefix(&self.top).is_ok_and(|inside| inside.components().all(|part| part.as_os_str() != ".git"))
@@ -143,12 +145,18 @@ impl Project {
         };
         let moved = since(before.head.as_ref())?;
         let head: Vec<_> = after.head.iter().collect();
-        let mut own = self.own_commits(&head, before)?;
-        // An amended or rebased commit repeats files that its branch had before.
-        let tip = after.branch.as_ref().and_then(|branch| before.refs.get(branch)).or(before.head.as_ref());
+        let commits = self.commits(&head, before)?;
+        let mut own = self.files_of(&commits)?;
+        // An amended or rebased commit repeats files that its branch had before. A new branch or a detached HEAD
+        // had none: there the commits sit on what was checked out for them.
+        let visited = self.visited(before);
+        let base = || commits.first().and_then(|oldest| self.line(&["rev-parse", "--quiet", "--verify", &format!("{oldest}^")]))
+            .filter(|base| visited.contains(base));
+        let tip = after.branch.as_ref().and_then(|branch| before.refs.get(branch)).cloned().or_else(base).or_else(|| before.head.clone());
+        let tip = tip.as_ref();
         let other = if tip == before.head.as_ref() { None } else { Some(since(tip)?) };
         own.retain(|path, _| other.as_ref().unwrap_or(&moved).contains_key(path) || before.dirty.contains_key(path));
-        for (path, sides) in self.own_commits(&self.left_branches(before, after), before)? { own.entry(path).or_insert(sides); }
+        for (path, sides) in self.files_of(&self.commits(&self.left_branches(before, after), before)?)? { own.entry(path).or_insert(sides); }
         let candidates: BTreeSet<_> = before.dirty.keys().chain(after.dirty.keys()).chain(own.keys()).collect();
         Ok(candidates.into_iter().filter_map(|path| {
             let (was, is, own, moved) = (before.dirty.get(path), after.dirty.get(path), own.get(path), moved.get(path));
@@ -160,25 +168,35 @@ impl Project {
 
     /// Commits on branches that this worktree had checked out during the job and left again.
     fn left_branches<'a>(&self, before: &Moment, after: &'a Moment) -> Vec<&'a String> {
-        let log = read_regular(&self.log, u64::MAX).map_or_else(|_| Vec::new(), |(_, log)| log);
-        let log = String::from_utf8_lossy(log.get(before.log as usize..).unwrap_or_default()).into_owned();
-        let visited: BTreeSet<_> = log.lines().filter_map(|line| line.split(' ').nth(1)).collect();
+        let visited = self.visited(before);
         after.refs.iter().filter(|(name, oid)| before.refs.get(*name) != Some(*oid) && after.head.as_ref() != Some(*oid)
-            && visited.contains(oid.as_str())).map(|(_, oid)| oid).collect()
+            && visited.contains(*oid)).map(|(_, oid)| oid).collect()
     }
 
-    /// The files of commits made since `before` that lead to `tips`: oldest old side, newest new side.
-    fn own_commits(&self, tips: &[&String], before: &Moment) -> Result<BTreeMap<PathBuf, Sides>> {
+    /// What HEAD of this worktree has pointed to since `before`.
+    fn visited(&self, before: &Moment) -> BTreeSet<String> {
+        let log = read_regular(&self.log, u64::MAX).map_or_else(|_| Vec::new(), |(_, log)| log);
+        let log = String::from_utf8_lossy(log.get(before.log as usize..).unwrap_or_default()).into_owned();
+        log.lines().filter_map(|line| line.split(' ').nth(1)).map(str::to_owned).collect()
+    }
+
+    /// The commits made since `before` that lead to `tips`, oldest first.
+    fn commits(&self, tips: &[&String], before: &Moment) -> Result<Vec<String>> {
         let known = before.refs.iter().filter(|(name, _)| name.starts_with("refs/heads/") || name.starts_with("refs/remotes/"))
             .map(|(_, oid)| oid).chain(&before.head);
         let input: String = tips.iter().map(|oid| format!("{oid}\n")).chain(known.map(|oid| format!("^{oid}\n"))).collect();
-        if tips.is_empty() { return Ok(BTreeMap::new()); }
+        if tips.is_empty() { return Ok(Vec::new()); }
         let list = self.git(&["rev-list", "--timestamp", "--reverse", "--topo-order", "--stdin"], Some(input.as_bytes()))?;
-        let commits: String = String::from_utf8_lossy(&list).lines().filter_map(|line| line.split_once(' '))
-            .filter(|(time, _)| time.parse::<i64>().is_ok_and(|time| time >= before.at)).map(|(_, oid)| format!("{oid}\n")).collect();
+        Ok(String::from_utf8_lossy(&list).lines().filter_map(|line| line.split_once(' '))
+            .filter(|(time, _)| time.parse::<i64>().is_ok_and(|time| time >= before.at)).map(|(_, oid)| oid.to_owned()).collect())
+    }
+
+    /// The files of commits: oldest old side, newest new side.
+    fn files_of(&self, commits: &[String]) -> Result<BTreeMap<PathBuf, Sides>> {
         if commits.is_empty() { return Ok(BTreeMap::new()); }
+        let input: String = commits.iter().map(|oid| format!("{oid}\n")).collect();
         Ok(self.sides(&self.git(&["diff-tree", "-r", "-z", "--raw", "-c", "--root", "--no-renames", "--no-commit-id", "--stdin"],
-            Some(commits.as_bytes()))?))
+            Some(input.as_bytes()))?))
     }
 }
 

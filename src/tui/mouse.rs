@@ -189,7 +189,7 @@ impl App {
             None => match &self.screen {
                 Screen::List => format!("list {:?} {:?}", self.view, self.selected().map(|s| &s.id)),
                 Screen::Detail(d) => format!("detail {}", d.session.id),
-                Screen::Crew(log) => format!("crew {}", log.session),
+                Screen::Crew(window) => format!("crew {}", window.session),
             },
         };
         self.mouse.finish(size, scope);
@@ -210,6 +210,7 @@ impl App {
             Screen::Detail(d) if region == Region::Detail => {
                 d.scroll = if up { d.scroll.saturating_sub(1) } else { d.scroll + 1 };
             }
+            Screen::Crew(_) if region == Region::Crew => self.scroll_crew(!up, 1),
             _ => {}
         }
     }
@@ -250,6 +251,7 @@ impl App {
             Target::Status => {}
             Target::Help => self.dialog = Some(Dialog::Help),
             Target::Key(key) => self.on_key(key),
+            Target::Wheel if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) => self.scroll_crew(direction == KeyCode::Down, 3),
             Target::Wheel => self.on_key(direction.into()),
             Target::Cycle(at, n) => {
                 if direction == KeyCode::Up && at > 0 { self.on_key(KeyCode::Left.into()); }
@@ -272,10 +274,12 @@ impl App {
                     Some(Dialog::Rename(d)) => Some(&mut d.title),
                     Some(Dialog::Delete(d)) => Some(&mut d.typed),
                     Some(Dialog::Publish(d)) => { d.field = 1; Some(&mut d.topics_input) }
+                    None if let Screen::Crew(window) = &mut self.screen => Some(&mut window.input),
                     None => self.search.as_mut().map(|s| &mut s.query),
                     _ => None,
                 } { input.place(at); }
             }
+            Target::Row(i, _) if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) => self.click_crew(i),
             Target::Row(i, _) => {
                 self.mouse.selection.offset = None;
                 match &mut self.dialog {

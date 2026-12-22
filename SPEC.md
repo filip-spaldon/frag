@@ -548,10 +548,23 @@ The **Crew** row (`new · default · auto`) starts a crew in the folder, or on t
 of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A
 session that has a crew goes on with that one, and its row is preselected.
 
-**Crew log** (`src/tui/crew_log.rs`; the crew's own window follows). Opening a crew shows its state, its log as `frag crew
-log` prints it, and a line to write to it. `enter` sends; with an empty line it lets a paused or stopped crew go on. `↑↓`
-and `PgUp`/`PgDn` scroll, `esc` goes back while the crew works on. A message that was refused stands in the line again.
-Permission cards are answered with the command the log names.
+**Crew window** (`src/tui/crew_window.rs`, screens in `docs/design/crew/`). A conversation: the user's messages, one answer
+of the crew to each, and the roles only as lines below it with frag's own status, time and tokens. Progress texts, reports
+and commands are behind `enter` (a turn, a job or an open item, chosen with `↑↓` or the mouse); a role's own word on its
+job stands there beside frag's status. What a job or the Coordinator left open stays listed at the end until it is solved or
+dismissed with `x`.
+
+- `enter` sends; with an empty line it lets a paused or stopped crew go on, else shows the whole question or the last
+  turn. `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
+  `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line.
+- A question of a role is a card above the line: who, what and why, answered with `1` once, `2` until the crew ends, `3`
+  no with a reason. A digit counts only on an empty line and from 300 ms after the card appeared; pasted text never does.
+- `c` on a chosen item or in its details shows the changes: files of the project, files outside it, "also changed" folded,
+  and moved refs. `enter` shows a diff, `u` brings a file outside the project back after `y`; in the project that is git's.
+  A file reads "brought back" once the log says so.
+- Commands reach the crew's process on threads. A message that was refused stands in the line again. One no process took
+  goes to the next; one whose process ended while it did it has an unknown outcome and is never sent again by itself. `q`
+  waits for commands on their way.
 
 **Agents in the background.** Outside herdr, frag starts an agent in a host (§16.6) and attaches: the agent has
 the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where it works on.

@@ -185,7 +185,7 @@ impl Input {
     }
 }
 
-fn printable(grapheme: &str) -> &str {
+pub(super) fn printable(grapheme: &str) -> &str {
     if grapheme.chars().any(char::is_control) { " " } else { grapheme }
 }
 

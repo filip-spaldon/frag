@@ -3,7 +3,7 @@
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
-use super::{crew_log::{CrewLog, NewCrew}, input::Input, theme};
+use super::{crew_window::{CrewCalls, CrewWindow, NewCrew}, input::Input, theme};
 use crate::open::{self, Launched, OpenPlan};
 use crate::herdr::PaneAgent;
 use super::open_dialog::OpenForm;
@@ -11,7 +11,7 @@ use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
 use crate::config::{AccessRole, KeyAction, format_key_event};
-use crate::crew::{self, db::Command};
+use crate::crew;
 use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
 use crate::setup;
@@ -264,6 +264,8 @@ pub struct Msg {
     pub err: bool,
 }
 
+pub(super) const STILL_REACHING: &str = "still reaching a crew; try again in a moment";
+
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
 pub enum Pending {
@@ -271,8 +273,6 @@ pub enum Pending {
     Open(OpenPlan),
     /// The agent gets the terminal until the user comes back.
     Attach(Box<HostInfo>),
-    /// Gives a crew a command, or only its process; `lost` names a command whose process went.
-    Crew { session: String, command: Option<Command>, lost: Option<i64> },
     /// Starts a crew.
     NewCrew(NewCrew),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
@@ -986,7 +986,7 @@ pub fn group_hits(hits: Vec<SearchHit>, last_active: impl Fn(&str) -> Option<i64
 pub enum Screen {
     List,
     Detail(Box<Detail>),
-    Crew(Box<CrewLog>),
+    Crew(Box<CrewWindow>),
 }
 
 /// The row of an agent that frag has no session for yet.
@@ -1101,6 +1101,7 @@ pub struct App {
     pub running: Vec<Running>,
     /// What the crews do, by their session.
     pub crews: HashMap<String, crew::db::State>,
+    pub(super) crew_calls: CrewCalls,
     /// Sessions whose agent went while nobody looked, and whether it was done then.
     pub finished: HashMap<String, bool>,
     /// Why an agent did not stop, by the id of what runs it.
@@ -1152,6 +1153,7 @@ impl App {
             calls: Default::default(),
             running: Vec::new(),
             crews: HashMap::new(),
+            crew_calls: CrewCalls::default(),
             finished: HashMap::new(),
             stop_failed: HashMap::new(),
             ended: HashSet::new(),
@@ -1424,7 +1426,6 @@ impl App {
             Pending::Edit { path, tab, sel, memory_filter } => self.edit(&path, tab, sel, memory_filter),
             Pending::Open(plan) => self.start_agent(&plan),
             Pending::Attach(host) => self.show_agent(&host),
-            Pending::Crew { session, command, lost } => self.tell_crew(session, command, lost),
             Pending::NewCrew(new) => self.new_crew(new),
         }
     }
@@ -1725,6 +1726,9 @@ impl App {
         if self.calls.opening.is_some() {
             return self.info("still starting a herdr tab; try again in a moment");
         }
+        if self.crew_calls.under_way > 0 {
+            return self.info(STILL_REACHING);
+        }
         self.poll_running();
         let mut busy: Vec<Running> = self.running.iter().filter(|r| r.busy()).cloned().collect();
         // Under the name the list has for it.
@@ -1792,8 +1796,8 @@ impl App {
                     && search.query.paste(text)
                 {
                     self.run_search();
-                } else if let Screen::Crew(log) = &mut self.screen {
-                    log.input.paste(text);
+                } else if let Screen::Crew(window) = &mut self.screen {
+                    window.input.paste(text);
                 }
             }
             _ => {}

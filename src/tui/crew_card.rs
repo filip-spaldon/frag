@@ -1,0 +1,130 @@
+//! What frag asks the user in the crew window: who wants what, and why it is asked.
+
+use super::crew_talk::speaker;
+use super::theme::{self, bold, dim, key, plain, warn};
+use super::ui::wrap_line;
+use crate::cli::plain as printable;
+use crate::crew::db::{Card, Command, Decision, Scope};
+use crate::crew::def::CrewDef;
+use crate::crew::policy::{Class, OwnedKind, classify};
+use ratatui::text::{Line, Span};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// A key this soon after a card appeared was meant for something else.
+const TOO_SOON: Duration = Duration::from_millis(300);
+
+/// The card the user sees, since when, and whether they are writing why not.
+#[derive(Default)]
+pub(super) struct Seen {
+    card: Option<(i64, Instant)>,
+    pub refusing: bool,
+}
+
+impl Seen {
+    /// Notes the card that is drawn now.
+    pub fn shows(&mut self, card: Option<i64>) {
+        if self.card.map(|(id, _)| id) != card { *self = Self { card: card.map(|id| (id, Instant::now())), refusing: false }; }
+    }
+
+    pub fn id(&self) -> Option<i64> { self.card.map(|(id, _)| id) }
+
+    fn ready(&self, id: i64) -> bool { self.card.is_some_and(|(shown, since)| shown == id && since.elapsed() >= TOO_SOON) }
+}
+
+pub(super) enum Answer {
+    Send(Command),
+    /// The line takes the reason.
+    AskWhy,
+}
+
+/// What a key says to a card. None: it is text.
+pub(super) fn answer(seen: &Seen, id: i64, card: &Card, c: char) -> Option<Answer> {
+    if !seen.ready(id) { return None; }
+    let allow = |scope| Some(Answer::Send(Command::Decide { request: id, decision: Decision::Allow, scope }));
+    match (c, card) {
+        ('1', _) => allow(Scope::Once),
+        ('2', Card::Permission { lasting: true, .. }) => allow(Scope::Crew),
+        ('3', Card::Permission { .. }) => Some(Answer::AskWhy),
+        ('3', _) => Some(Answer::Send(refusal(id, String::new()))),
+        _ => None,
+    }
+}
+
+pub(super) fn refusal(id: i64, reason: String) -> Command {
+    Command::Decide { request: id, decision: Decision::Deny { reason }, scope: Scope::Once }
+}
+
+/// The keys of a card with what they do.
+pub(super) fn keys(card: &Card) -> &'static [(&'static str, &'static str)] {
+    match card {
+        Card::Permission { lasting: true, .. } => &[("1", "once"), ("2", "until the crew ends"), ("3", "no, say why")],
+        Card::Permission { .. } => &[("1", "once"), ("3", "no, say why")],
+        Card::Rounds => &[("1", "go on"), ("3", "stop")],
+        Card::Quota { .. } => &[("1", "try now"), ("3", "give up")],
+    }
+}
+
+/// Who asks, what exactly, and why: the head and the text below it.
+fn text(def: &CrewDef, project: &Path, role: &str, card: &Card) -> (String, Vec<String>, Option<String>) {
+    let who = speaker(def, role);
+    let (what, request, lasting) = match card {
+        Card::Rounds => return ("The crew has done three rounds of jobs for this message. Go on?".into(), Vec::new(), None),
+        Card::Quota { until, .. } => {
+            let until = until.map_or_else(|| "frag does not know until when.".into(), |until| format!("frag goes on at {}.", crate::model::local_time(until)));
+            return (format!("The quota of {who} is used up. {until}"), Vec::new(), None);
+        }
+        Card::Permission { what, request, lasting } => (what, request, *lasting),
+    };
+    let class = classify(&request.as_request(project));
+    let command = matches!(request.kind, OwnedKind::Command(_));
+    let place = match class {
+        // A command that can never be allowed for longer would run without the agent's sandbox.
+        _ if command && !lasting => " outside the agent's sandbox",
+        Class::Outside => " outside the project",
+        Class::Sensitive => " that publishes or deletes",
+        Class::Unclear if command => " frag cannot judge",
+        Class::EditInside | Class::CommandInside => " in the project",
+        _ => "",
+    };
+    let (wants, text) = match &request.kind {
+        OwnedKind::Command(line) => (format!("run a command{place}"), vec![line.clone()]),
+        OwnedKind::Edit(paths) => (format!("change files{place}"), paths.iter().map(|path| path.display().to_string()).collect()),
+        OwnedKind::Read(path) => (format!("read{place}"), vec![path.display().to_string()]),
+        OwnedKind::Tool { server, name } => ("use a tool".into(), vec![format!("{name} of {server}")]),
+        OwnedKind::Network(target) => ("connect to the network".into(), vec![target.clone()]),
+        OwnedKind::Delegate => ("start a subagent".into(), Vec::new()),
+        OwnedKind::Unknown => ("do something frag does not know".into(), vec![what.clone()]),
+    };
+    let end = if text.is_empty() { "" } else { ":" };
+    (format!("{who} wants to {wants}{end}"), text, request.agent_note.clone().filter(|note| !note.trim().is_empty()))
+}
+
+/// The card in at most `height` rows. The keys always show; a cut text says so.
+pub(super) fn lines(def: &CrewDef, project: &Path, role: &str, card: &Card, width: usize, height: usize) -> Vec<Line<'static>> {
+    let (head, what, note) = text(def, project, role, card);
+    let row = |mark: &'static str, text: &str, style| {
+        let wrapped = wrap_line(&Line::styled(printable(text).into_owned(), style), width.saturating_sub(3));
+        wrapped.into_iter().enumerate().map(move |(n, line)| {
+            let mut spans = vec![Span::styled(if n == 0 { mark } else { "   " }, warn().patch(bold()))];
+            spans.extend(line.spans.into_iter().map(|span| span.style(style)));
+            Line::from(spans)
+        }).collect::<Vec<_>>()
+    };
+    let mut lines = row(" ! ", &head, warn());
+    for text in what.iter().flat_map(|text| text.lines()) { lines.extend(row("   ", text, bold())); }
+    if let Some(note) = note { for text in note.lines() { lines.extend(row("   ", text, dim())); } }
+    let mut spans = vec![Span::raw("   ")];
+    for (n, (name, what)) in keys(card).iter().enumerate() {
+        if n > 0 { spans.push(Span::styled(" · ", theme::line())); }
+        spans.extend([Span::styled(*name, key()), Span::styled(format!(" {what}"), plain())]);
+    }
+    let room = height.saturating_sub(1);
+    if lines.len() > room {
+        let gone = lines.len() + 1 - room.max(1);
+        lines.truncate(room.saturating_sub(1));
+        if room > 0 { lines.push(Line::styled(format!("   … {gone} more rows · enter shows all"), warn())); }
+    }
+    lines.extend(wrap_line(&Line::from(spans), width));
+    lines
+}

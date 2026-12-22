@@ -1,6 +1,6 @@
 //! `enter` on a session and `n`: which agent opens it (design §4).
 
-use super::crew_log::NewCrew;
+use super::crew_window::NewCrew;
 use super::app::{App, Dialog, FolderState, Pending, folder_path, folder_state};
 use super::input::Input;
 use super::theme::{self, accent, plain};
@@ -310,7 +310,7 @@ impl App {
         if let (Some(session), Some(_)) = (&f.session, f.crew.state) {
             match command {
                 None => self.open_crew(session),
-                command => self.pending = Some(Pending::Crew { session: session.clone(), command, lost: None }),
+                Some(command) => self.tell_crew(session.clone(), command),
             }
             return;
         }

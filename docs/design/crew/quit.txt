@@ -1,0 +1,24 @@
+◆ frag   Active 1   Archived 0   Hidden 0   Trash 0       all sessions    ? Keys
+
+╭─ Sessions ───────────────────────────────────────────────────────────────────╮
+│   Session              State          Folder            Turns  Last active ▼ │
+│ ──────────────────────────────────────────────────────────────────────────── │
+│ ▌ kvoty                works          …Projects/frag        0  just now      │
+│                                                                              │
+│                                                                              │
+│   ╭─ Close frag ─────────────────────────────────────────────────────────╮   │
+│   │                                                                      │   │
+│   │  These go on in the background:                                      │   │
+│   │    kvoty · crew · works                                              │   │
+│   │  Start frag again to return to them.                                 │   │
+│   │                                                                      │   │
+│   │  enter Close   k Pause them too   esc Back                           │   │
+│   ╰──────────────────────────────────────────────────────────────────────╯   │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+╰─────────────────────────────────────────────────────────────────── 1–1 of 1 ─╯
+enter Open  n New  x Stop  / Search  v Details  s Sort  tab View  q Quit

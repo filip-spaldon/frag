@@ -89,7 +89,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 
 | Path | Content | Git |
 |---|---|---|
-| `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md` | yes, private remote |
+| `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored) | yes, private remote |
 | `~/.agents/memory/` | the memory all agents share: curated notes and `MEMORY.md` (§16.3) | local repository, no remote |
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json` | never |
 | `~/.local/state/frag/` | `frag.log`, `setup.json` (what `frag setup --undo` takes back, 0600), `memory-backups/` and `memory-picks.json` (`frag memory merge`) | never |
@@ -98,8 +98,9 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store uses the resolved directory. Opening another connection preserves process locks.
 
 `generated/` holds temporary private launch files (`0600`, §9). frag does not render shared rules,
-skills, subagents, hooks or MCP configurations into agent homes. Legacy `env/` and `env-ws/`
-directories under `~/.local/share/frag/` are neither read nor deleted by frag.
+skills, subagents, hooks or MCP configurations into agent homes. What earlier versions left (the shared layer in
+`~/.config/frag/`, `env/` and `env-ws/` in the data folder, a database of an older version) is not used; only
+`frag reset` (§18) takes it away. The old database stays beside the new one as `frag.db.v<version>.<epoch>`.
 
 **Native agent homes** (`src/homes.rs`, `Paths::agent_root`, `Paths::claude_json`): frag resolves
 each agent's active home when it is first needed, in order: `CLAUDE_CONFIG_DIR` / `CODEX_HOME` if it is an
@@ -736,6 +737,7 @@ frag crew log|stop <crew> | frag crew ls
 frag crew say <crew> <text> [--image FILE]...
 frag crew answer <crew> <question> once|crew|no [why]
 frag setup [--undo]                    # register frag in the agents' own configs: diff, one yes, write
+frag reset --plan | --backup DIR       # start from zero: what would go, or do it after the word `reset` (§18)
 frag watch                             # keep the index live, capture memory after idle
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
                                        # --all: also archived and hidden sessions
@@ -1610,6 +1612,25 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   secrets). Remote workspace tokens (`workspaces.local.toml`) and sync state
   are stored with mode `0600`, and remote URLs require `https://` outside loopback unless
   `--allow-insecure-http` is explicitly configured.
+- `frag reset` (`src/reset.rs`) starts from zero: it sets `frag.db` aside and deletes what earlier versions left.
+  - **The list** is fixed: in the config folder `memory`, `skills`, `AGENTS.md`, `overlays`, `agents`, `roles`, `claude`,
+    `codex`, `agy`, `mcp.toml` and `mcp.local.toml`; in the data folder `env`, `env-ws`, `generated`,
+    `snapshots/<id>.git` for each session id of the database (crews of earlier versions; the present ones use other
+    names), `workspaces-state.json` and `workspaces/<ws>` for each team it names. All teams go, because the state counts what
+    the database already has; each has to be joined again. Everything else is shown as `left alone`, `config.toml` too, with
+    the names of its obsolete tables.
+  - `--plan` prints the paths with their sizes, what is left alone, the sessions that only the old agent homes have with their
+    place in the backup, and what is in the way now. It changes nothing and needs no backup.
+  - `--backup DIR` is required for the reset: `DIR/config` and `DIR/data` are copies of the two folders. Each file on the list
+    must be there byte for byte, as another file, and each link with the same target; otherwise nothing is deleted.
+  - It refuses without a terminal, while a host runs or starts, while another process has `frag.db` open (Linux: `/proc`, macOS:
+    `lsof`; Linux lets nobody look into a few system processes, which are passed over), when a listed path, or a folder on the
+    way to it, is a link, when another file system is mounted in it, and when it overlaps an agent's home, `~/.agents`, the
+    backup or the target of a link in one of these (a skill of an agent may be a link into the old shared layer).
+  - It asks for the word `reset`; there is no `--yes`. Then it takes the lock that keeps hosts from starting, repeats every
+    check, and compares with the list that was shown. The database is checkpointed and held exclusively meanwhile. Each file is
+    deleted by itself, only if it is still the one that was checked, and links are never followed: a file that came later stays,
+    with its folder. The database is renamed last and never deleted, so a reset that was stopped half way is simply run again.
 - `frag rm` moves the frag session to trash (frag records only by default).
 - Native deletion (`frag rm --native`, or the option in the TUI delete dialog) happens only after
   an explicit interactive confirmation that lists every native file (D5). There is no `--yes`

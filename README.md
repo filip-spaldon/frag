@@ -52,6 +52,7 @@ Other commands:
 frag open --agent codex [session]      # open a session, or a new one, in this terminal
 frag ls / frag search <text> / frag show <id>
 frag import --list                     # older native sessions of this folder
+frag reset --plan                      # what a start from zero would delete; --backup DIR does it, after asking
 frag doctor                            # versions, formats, registration, protected paths
 ```
 

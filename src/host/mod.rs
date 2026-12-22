@@ -112,11 +112,20 @@ pub fn dir_of(data: &Path) -> Result<PathBuf> {
     dir_in(std::env::var_os("XDG_RUNTIME_DIR"), data)
 }
 
-fn dir_in(runtime: Option<OsString>, data: &Path) -> Result<PathBuf> {
-    let dir = match runtime.map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir()) {
+/// The same without making it.
+pub(crate) fn dir_path(data: &Path) -> PathBuf {
+    dir_path_in(std::env::var_os("XDG_RUNTIME_DIR"), data)
+}
+
+fn dir_path_in(runtime: Option<OsString>, data: &Path) -> PathBuf {
+    match runtime.map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir()) {
         Some(runtime) => runtime.join("frag"),
         None => data.join("run"),
-    };
+    }
+}
+
+fn dir_in(runtime: Option<OsString>, data: &Path) -> Result<PathBuf> {
+    let dir = dir_path_in(runtime, data);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let meta = fs::symlink_metadata(&dir)?;
     ensure!(meta.is_dir() && meta.uid() == own_uid(), "{} is not a directory of this user", dir.display());
@@ -143,6 +152,22 @@ pub fn list(dir: &Path) -> Vec<HostInfo> {
     }
     hosts.sort_by(|a, b| (a.start_ticks, &a.id).cmp(&(b.start_ticks, &b.id)));
     hosts
+}
+
+/// For `frag reset`: an error when a host of `dir` runs or a state file does not tell. Unlike `list` it removes nothing.
+pub(crate) fn none_running(dir: &Path) -> Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            let host: HostInfo = serde_json::from_slice(&fs::read(&path)?).ok()
+                .with_context(|| format!("cannot tell whether the host of {} runs", crate::cli::plain(&path.display().to_string())))?;
+            ensure!(!host.alive(), "'{}' is running (process {}); stop it first", crate::cli::plain(&host.name()), host.pid);
+        }
+    }
+    Ok(())
 }
 
 /// Starts `frag host … <args>` in `cwd`, detached from this process and its terminal. `args`
@@ -366,6 +391,13 @@ pub fn upgrade_lock(data: &Path, hosts: &Path) -> Result<File> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// For `frag reset`: refuses at once while a host or an upgrade holds it.
+pub(crate) fn reset_lock(data: &Path) -> Result<File> {
+    let file = open_upgrade_lock(data)?;
+    file.try_lock().context("a frag host or a database upgrade is running")?;
+    Ok(file)
 }
 
 fn open_upgrade_lock(data: &Path) -> Result<File> {

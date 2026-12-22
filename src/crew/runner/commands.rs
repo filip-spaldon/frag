@@ -77,12 +77,25 @@ impl Runner {
                 self.recorder.undo(turn, &path)?;
                 self.notice(&format!("The user brought back {} as it was before.", path.display()))
             }
-            Command::RunCommand { name, args } => {
+            Command::RunCommand { name, args, typed } => {
+                let name = name.trim_start_matches('/');
+                ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid skill or command name");
                 ensure!(self.flow.running().is_none() && !self.works(COORDINATOR), "the crew works; a command needs a crew that rests");
                 ensure!(self.live(COORDINATOR).turn.is_none(), "the Coordinator works; a command needs a crew that rests");
+                ensure!(self.runtime.todo.is_none() && !self.flow.goes_on(), "the crew works; a command needs a crew that rests");
                 self.flow.apply(Input::Woke(None))?;
                 self.halted = None;
-                self.begin(COORDINATOR, Todo::command(&name, &args))
+                let typed = typed.filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") });
+                let user_id = self.event(Entry::new(Kind::User, &typed).with(json!({"images": []})))?;
+                for (id, _, card) in db::cards(&self.store.conn, &self.session)? {
+                    if matches!(card, Card::Rounds) { self.settle(id, None, "withdrawn")?; }
+                }
+                if self.store.session(&self.session)?.title == PLACEHOLDER_TITLE {
+                    self.store.sync_title(&self.session, &clip(&flat(&typed), TITLE))?;
+                }
+                self.store.touch_session(&self.session)?;
+                self.begin(COORDINATOR, Todo::command(name, &args, &typed, user_id))
             }
             Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),

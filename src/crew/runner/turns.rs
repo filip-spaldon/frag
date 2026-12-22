@@ -39,8 +39,12 @@ impl Todo {
             why: Some("You were interrupted.".into()) }
     }
 
-    pub fn command(name: &str, args: &str) -> Self {
-        Self { text: format!("/{name} {args}").trim_end().into(), info: json!({"command": {"name": name, "args": args}}), ..Self::default() }
+    pub fn command(name: &str, args: &str, typed: &str, user_id: i64) -> Self {
+        Self {
+            text: typed.into(),
+            info: json!({"command": {"name": name, "args": args}, "takes": user_id, "message": typed}),
+            ..Self::default()
+        }
     }
 }
 

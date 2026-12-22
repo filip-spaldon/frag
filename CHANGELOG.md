@@ -29,6 +29,11 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   the `.claude.json` inside it. `frag doctor` and the index say when frag's start date is in the future.
 
 ### Added
+- Crew slash commands and Coordinator skills: `/` lists frag's commands (`/mode`, `/roles`,
+  `/changes`, `/stop`) first and then the Coordinator agent's live skills (from its protocol or its
+  skill folders, read-only; shows `skills unavailable` with the reason on failure). Frag commands
+  win name clashes while clashing skills stay reachable as `/skill:NAME`, and skills run in the
+  Coordinator's session with the typed message kept verbatim in the log.
 - Team briefs for every agent: in a team-bound folder `project_brief` fetches the server's brief
   (at most 2 s wait, fixed 4 KiB limit, secrets filtered, quoted as data from teammates) or offline
   returns the last copy stored in frag's database with its age (`from 3 h ago`). A crew's

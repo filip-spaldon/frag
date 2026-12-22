@@ -485,7 +485,13 @@ pub enum Command {
     /// Brings back a file that a turn changed.
     Undo { turn: i64, path: PathBuf },
     /// A slash command of the Coordinator's agent.
-    RunCommand { name: String, args: String },
+    RunCommand {
+        name: String,
+        args: String,
+        /// Exact text the user typed (kept verbatim in the log, e.g. `/skill:stop`).
+        #[serde(default)]
+        typed: Option<String>,
+    },
     StopTask { role: String, task: TaskId },
     /// Changes a role, or turns it off.
     SetRole { name: String, role: Option<RoleDef> },

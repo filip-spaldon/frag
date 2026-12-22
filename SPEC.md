@@ -1258,6 +1258,15 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   in a team's folder belongs to the team like any other.
 - **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
   to the Coordinator.
+- **Slash commands and skills** (`src/crew/commands.rs`). `/` lists frag's own commands first (`/mode`, `/roles`,
+  `/changes`, `/stop`) and then the live skills of the Coordinator's agent, filtered by prefix, with one-line
+  descriptions. Live skills come from the Coordinator's protocol while it runs (Claude `initialize`/`init`, Codex
+  `skills/list`, Agy `available_commands_update`), else read-only from the folders that agent reads (`~/.agents/skills`,
+  the agent's own skill folder, Agy's `config/skills.json`, and project skill folders), with no cache file or built-in
+  list. A failed read reports `skills unavailable: <reason>` while frag's own commands stay usable. Frag's own command
+  wins any name clash, and a clashing skill stays reachable as `/skill:NAME`. A skill runs only in the Coordinator's
+  session (Claude and Agy: `/name args`; Codex: `turn/start` skill input + text) while the user's message stays in the
+  crew log (`Kind::User`) exactly as typed.
 
 `frag crew` leaves a command in the inbox of the crew's process, and starts that first when there is none. `new`, `say` and
 `open` then print what happens until the crew rests; Ctrl+C ends only the printing. `answer` and `stop` return when the crew

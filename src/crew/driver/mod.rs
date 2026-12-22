@@ -189,6 +189,16 @@ pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn start_with(command: std::process::Command, role: &RoleStart<'_>, paths: &Paths) -> Result<Box<dyn Driver>> {
+    let servers = RoleServers { program: "/stub/frag".into() };
+    match role.def.agent {
+        AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, role, servers, paths)?)),
+        AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, role, servers, paths.agent_root(AgentKind::Codex))?)),
+        AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, role, servers)?)),
+    }
+}
+
 /// Models are discovered by the existing live catalog, independently of any role turn.
 pub fn models(agent: AgentKind) -> Result<Vec<crate::live::ModelInfo>> {
     let paths = Paths::from_env()?;

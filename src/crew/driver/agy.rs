@@ -46,6 +46,7 @@ pub(super) struct AgyDriver {
     lost: usize,
     progress: String,
     commands: Vec<AgentCommand>,
+    commands_seen: bool,
     permissions: BTreeMap<RequestId, Permission>,
     seen_requests: BTreeSet<RequestId>,
     children: BTreeMap<String, String>,
@@ -101,14 +102,16 @@ impl AgyDriver {
             ensure!(current_option(&config, key, value), "Antigravity reset {key} during configuration");
         }
         let events = VecDeque::from([DriverEvent::Ready { native_id: session.clone() }]);
-        Ok(Self {
+        let mut driver = Self {
             rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
             preamble: role.prompt.into(),
             active: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
-            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), permissions: BTreeMap::new(),
+            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, permissions: BTreeMap::new(),
             seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
-        })
+        };
+        driver.drain_ready()?;
+        Ok(driver)
     }
 
     fn frame(&mut self, frame: Value) -> Result<()> {
@@ -247,6 +250,7 @@ impl AgyDriver {
                 }
             }
             Some("available_commands_update") => {
+                self.commands_seen = true;
                 self.commands = rows(&update["availableCommands"]).take(MAX_PENDING)
                     .filter_map(|row| nonempty(&row["name"]).filter(|name| name.len() <= 256)
                         .map(|name| AgentCommand { name: name.into(), about: clipped_tail(strings(&row["description"])).into() }))
@@ -386,6 +390,20 @@ impl AgyDriver {
         self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
     }
 
+    fn drain_ready(&mut self) -> Result<()> {
+        for _ in 0..MAX_PENDING {
+            match self.rpc.poll() {
+                Some(Item::Json(frame)) => self.frame(frame)?,
+                Some(other) => {
+                    self.events.extend(child_event(other));
+                    break;
+                }
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
     fn prompt(&mut self, text: &str, images: &[PathBuf]) -> Result<()> {
         ensure!(self.active.is_none(), "Antigravity turn is already active");
         ensure!(self.permissions.is_empty(), "Antigravity has pending permission requests");
@@ -491,11 +509,18 @@ impl Driver for AgyDriver {
         self.interrupt()
     }
 
-    fn commands(&mut self) -> Result<Vec<AgentCommand>> { Ok(self.commands.clone()) }
+    fn commands(&mut self) -> Result<Vec<AgentCommand>> {
+        self.drain_ready()?;
+        Ok(self.commands.clone())
+    }
 
     fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
-        let name = name.strip_prefix('/').unwrap_or(name);
-        ensure!(self.commands.iter().any(|command| command.name == name), "unknown Antigravity command");
+        self.drain_ready()?;
+        let name = name.trim_start_matches('/');
+        ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid Antigravity command");
+        if self.commands_seen || !self.commands.is_empty() {
+            ensure!(self.commands.iter().any(|command| command.name == name), "unknown Antigravity command");
+        }
         let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
         self.prompt(&text, &[])
     }

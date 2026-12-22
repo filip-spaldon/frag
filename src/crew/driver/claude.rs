@@ -79,6 +79,7 @@ pub(super) struct ClaudeDriver {
     agents: BTreeMap<String, String>,
     tasks: BTreeMap<String, Task>,
     commands: Vec<AgentCommand>,
+    commands_seen: bool,
 }
 
 impl ClaudeDriver {
@@ -92,6 +93,7 @@ impl ClaudeDriver {
         let init = driver.control(json!({"subtype":"initialize","hooks":{"PreToolUse":[
             {"matcher":null,"hookCallbackIds":["frag-permission"],"timeout":HOOK_TIMEOUT.as_secs()}
         ]}}), START_TIMEOUT)?;
+        if init.get("commands").is_some() { driver.commands_seen = true; }
         for entry in rows(&init["commands"]).take(MAX_PENDING) {
             driver.add_command(strings(&entry["name"]), strings(&entry["description"]));
         }
@@ -108,7 +110,7 @@ impl ClaudeDriver {
             pending: BTreeMap::new(), seen_requests: VecDeque::new(), seen_responses: VecDeque::new(),
             unanswered: VecDeque::new(),
             hooks: BTreeMap::new(), tools: BTreeMap::new(), refused: VecDeque::new(),
-            agents: BTreeMap::new(), tasks: BTreeMap::new(), commands: Vec::new(),
+            agents: BTreeMap::new(), tasks: BTreeMap::new(), commands: Vec::new(), commands_seen: false,
         }
     }
 
@@ -254,6 +256,7 @@ impl ClaudeDriver {
                     return;
                 }
                 self.begin_turn();
+                if frame.get("slash_commands").is_some() || frame.get("skills").is_some() { self.commands_seen = true; }
                 for command in rows(&frame["slash_commands"]).chain(rows(&frame["skills"])).take(MAX_PENDING) {
                     self.add_command(strings(command), "");
                 }
@@ -696,7 +699,10 @@ impl Driver for ClaudeDriver {
 
     fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
         let name = name.trim_start_matches('/');
-        ensure!(self.commands.iter().any(|command| command.name == name), "unknown Claude slash command");
+        ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid Claude slash command");
+        if self.commands_seen || !self.commands.is_empty() {
+            ensure!(self.commands.iter().any(|command| command.name == name), "unknown Claude slash command");
+        }
         let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
         self.write_turn(json!(text))
     }

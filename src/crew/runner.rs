@@ -213,6 +213,14 @@ impl Runner {
     /// The state after the last step.
     pub fn now(&self) -> State { self.state }
 
+    /// Live skills of the Coordinator's agent: from its protocol when running, else from its skill folders.
+    pub fn coordinator_skills(&mut self) -> super::commands::Skills {
+        if let Some(process) = self.roles.get_mut(COORDINATOR).and_then(|live| live.process.as_mut()) {
+            return super::commands::Skills::from_result(process.driver.commands());
+        }
+        super::commands::discover_skills(&self.paths, self.agent(COORDINATOR), self.recorder.cwd())
+    }
+
     /// Whether an agent works: it does not wait long for the next step.
     pub fn in_turn(&self) -> bool { self.roles.values().any(|live| live.turn.is_some()) }
 

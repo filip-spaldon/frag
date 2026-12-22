@@ -730,6 +730,15 @@ The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs on
 - Stop interrupts the running turn and drops jobs, checks, undelivered results and the messages
   still waiting. Messages sent after it are delivered once the interrupted turn has ended.
 
+Results (`src/crew/report.rs`, not wired yet). A role's report has a status (`done`, `partial`,
+`blocked`), what it did and did not, why, its checks and what it waits for; without one its last
+message is a `partial` report. frag adds what it saw: changed files, moved refs, commands whose last
+run failed (with the last 600 characters of output; a command that only reads is not listed),
+refused permissions and background tasks. Open items are a status other than `done`, work not done,
+failed commands, unsolved refusals (not those of the role's own `access`) and what the role still
+waits for; a job is finished only without any. The text for the Coordinator is cut to the room it has,
+never in the open items. Every list and string of a role is limited, and items are one line each.
+
 ### 16.6 Background processes
 
 Every running item is one host process of its own (`src/host/`), detached from the terminal with

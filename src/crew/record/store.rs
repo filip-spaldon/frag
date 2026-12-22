@@ -390,7 +390,11 @@ pub(super) fn restore(path: &Path, old: Option<(u32, Vec<u8>)>, mut verify: impl
         Ok(file)
     }).transpose()?;
     let install = || replacement.map(|file| file.persist_noclobber(path)).transpose();
-    if path.symlink_metadata().is_err() { return install().map(drop).map_err(Into::into); }
+    if path.symlink_metadata().is_err() {
+        // It may have gone while the replacement was written.
+        verify(path)?;
+        return install().map(drop).map_err(Into::into);
+    }
     let aside = tempfile::Builder::new().prefix(".frag-displaced-").tempdir_in(folder)?;
     let displaced = aside.path().join("original");
     fs::rename(path, &displaced)?;

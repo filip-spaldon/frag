@@ -1223,11 +1223,13 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - `Recorder` (`mod.rs`) follows a job: `begin`, `before` an allowed action and `after` it, `end` with the changed
   files and moved refs. `wrote` replaces `after` for an edit tool whose exact text is known. What it knows of the files
   is on disk for a restart (`seen.json`, replaced whole). If that cannot be read while a job runs, the job's files are
-  listed as not seen before, without undo. A file counts as new only where frag had looked before the job.
+  listed as not seen before, without undo. A file counts as new only where frag had looked before the job; else it
+  is changed, with its earlier text unknown.
 - **Project in git** (`project.rs`): the files that differ from HEAD, before and after, read with plumbing that
   never writes to `.git`. New contents go to `<data>/snapshots/<session>/project.git`, which reads the repository's
   objects as an alternate. If HEAD moved, the list holds what differs from the new HEAD and what commits made during
-  the job in this worktree changed; branch, tag and HEAD moves are listed as refs. No undo: that is git's job. A
+  the job in this worktree changed (on a new branch or a detached HEAD compared with the commit they started from);
+  branch, tag and HEAD moves are listed as refs. No undo: that is git's job. A
   submodule shows its commit; files inside it only when they are named. A repository that holds the whole home is
   treated as a folder.
 - **Folder outside git**: a snapshot of up to 20,000 files (without `.git`, `target`, `node_modules`, `.venv`, logins and
@@ -1237,6 +1239,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
   more than 1,000 files is only listed, one with more than 20,000 not looked at.
 - **Known places** (`places.rs`): `~/.config`, `~/.local/bin`, `~/.agents`, files directly in home, `/usr/local`, and what
   symlinks in them lead to inside home, under the real path; directly in home only links to files are followed.
+  A linked single file is taken before the places still waiting.
   Browsers, caches and logs are skipped. All places together hold at most 20,000 files; a place that does not fit is
   left out. `Recorder::left_out` names every folder where changes can be missed. For a crew opened
   outside git their content is kept up to 1 MB per file; from a git project only names, sizes and times are compared.
@@ -1247,8 +1250,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - **Undo** outside git restores content and mode of one file, only while it still is what the crew left, with the same
   permissions. It checks that before and after it moves the file aside. It never deletes a file older than the job. An
   edit between two actions of the job, after it or during the undo is a refusal. A file changed by a command can hold
-  someone else's text too, so frag asks first. Where frag cannot write (root) or never writes (`~/.agents`), it gives
-  the shell command that restores the file.
+  someone else's text too, so frag asks first. Where frag cannot write (root) or never writes (`~/.agents` and whatever
+  a link in it or below it names, under any path), it gives the shell command that restores the file.
 
 - **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one classifier and decision table
   for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`: `read`, `tests`,

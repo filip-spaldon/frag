@@ -31,7 +31,7 @@ pub(super) fn scan(home: &Path, max: usize, avoid: impl Fn(&Path) -> bool, priva
         if avoid(&root) || scan.roots.iter().chain(&scan.left_out).any(known) { continue; }
         let skip = |path: &Path| root == home || is_skipped(path) || avoid(path) || scan.roots.contains(path);
         let left = max.saturating_sub(scan.files.len());
-        let Some(found) = (if root.is_file() { Some(vec![root.clone()]) } else { walk(&root, left, skip) }) else {
+        let Some(found) = (if root.is_file() { (left > 0).then(|| vec![root.clone()]) } else { walk(&root, left, skip) }) else {
             scan.left_out.insert(root);
             continue;
         };
@@ -39,7 +39,8 @@ pub(super) fn scan(home: &Path, max: usize, avoid: impl Fn(&Path) -> bool, priva
             let Some(real) = link.canonicalize().ok().filter(|real| real.starts_with(home) && real != home && !private(real)) else { continue };
             if root == home && !real.is_file() { continue; }
             scan.links.push((link.clone(), real.clone()));
-            waiting.push_back(real);
+            // A linked settings file comes before the places that are still waiting.
+            if real.is_file() { waiting.push_front(real) } else { waiting.push_back(real) }
         }
         scan.files.extend(found);
         scan.roots.insert(root);

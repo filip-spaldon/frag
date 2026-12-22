@@ -1,8 +1,8 @@
 //! Which files a command may touch: the ones it names, and the ones a script it runs names.
 
+use crate::fs_safe::read_regular;
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_PATHS: usize = 200;
@@ -255,9 +255,10 @@ impl<'a> Found<'a> {
     }
 
     fn script(&mut self, file: &Path) {
-        let mut bytes = Vec::new();
-        let read = file.is_file() && fs::File::open(file).and_then(|file| file.take(MAX_TEXT as u64).read_to_end(&mut bytes)).is_ok();
-        if !read || bytes.contains(&0) { return; }
+        let Some(real) = resolved(file).pop() else { return };
+        let Ok((_, mut bytes)) = read_regular(&real, MAX_TEXT as u64) else { return };
+        bytes.truncate(MAX_TEXT);
+        if bytes.contains(&0) { return; }
         for line in String::from_utf8_lossy(&bytes).lines() { self.read(line, true); }
     }
 }

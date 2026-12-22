@@ -1212,16 +1212,21 @@ Every running item is one host process of its own (`src/host/`), detached from t
     an edit of that file. One outer `bash|sh|zsh -c|-lc` is taken off, `cd <folder> &&` counts only at
     the start (parts after `;`, newline, `||`, or `&` are judged in both folders and take the strictest
     class), a few harmless assignments (`LC_ALL=C`, `RUST_BACKTRACE=1`, …) or `env` with only
-    `LANG`/`LC_*` assignments may stand before a judged program. Globs are expanded on the file system,
-    at most 1,000 results, and every result is checked.
+    `LANG`/`LC_*` assignments (empty, `C`, `POSIX` or a UTF-8 locale) may stand before a judged
+    program. Globs are expanded on the file system, without regard to case and at most 1,000 results,
+    and every result is checked. What only an option of bash or zsh makes special is not plain when
+    unquoted: `#` inside a word, `**`, `~` beside a glob, `=` after `=` or `:`,
+    `''` inside single quotes. An unquoted `^` is plain only in a git revision (`HEAD^`, `main^2`,
+    `^dev`) before `--`, and the names it could match are checked as well.
   - **Table**: reading programs are `Read` (`git status|log|diff|show|stash list|stash show|…`, `ls`,
     `cat`, `grep`, `rg`, `find`, `command -v NAME`, bounded `sed` scripts with `p`/`q`/`d`/`=`/`s` and
     read-only flags, `jq` with field selectors, …), commands that run the project's code or change the
     git index `CommandInside` (`cargo`, `npm|pnpm|yarn`, `go`, `make`, `just`, `pytest`, `ruff check`,
     `git add`, `git restore --staged`), and `cargo fmt`, `--fix`, `mkdir`, `touch`, `cp`, `mv`, `rm`
     with fixed paths inside `EditInside`. An option or operand the table does not name makes the command
-    `Unclear`. An operand outside the project makes it `Outside`. Parsed `sed`/`jq` scripts are kept out
-    of path scanning while file operands and unknown-option forms are still scanned.
+    `Unclear`. An operand outside the project makes it `Outside`. Only a `sed`/`jq` script that its
+    small grammar accepts is kept out of the word scan. A command with a rejected script is
+    scanned whole and is at least `Outside`, so it is a card and never left to the agent in `auto`.
   - **Everything else** is at best `Unclear`. A deliberately crude word scan, blind to quoting, can only
     make it stricter: `Outside` for network programs, package installs, git commands that write and
     paths outside; `Sensitive` for publishing, `rm` and its relatives, `sudo`, `chmod` and

@@ -68,6 +68,7 @@ pub fn run() -> Result<()> {
         anyhow::bail!("the TUI needs an interactive terminal (try `frag ls`)");
     }
     let ctx = Ctx::open()?;
+    crate::private_start::end_orphans(&ctx.store, &ctx.paths)?;
     // Restore the terminal on panic, then let the previous hook print the message. Only for
     // the TUI's own thread: a worker's panic shows in its dialog, and restoring the terminal or
     // printing would break the screen the TUI keeps using.
@@ -157,7 +158,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
             if app.workspace == "personal" {
                 refresh_with_status(term, app, "re-indexing…")?;
             } else {
-                app.busy = Some("syncing workspace…".to_string());
+                app.busy = Some("re-indexing…".to_string());
                 draw(term, app)?;
                 app.refresh_with_workspace_sync();
                 app.busy = None;

@@ -372,8 +372,9 @@ summary), and when there are none the answer is one line.
   their escapes.
 - Failed commands: Claude's error flag, and Codex's results (§8.2). Whether a later success settles a
   prior failure uses the same rule as `src/crew/report.rs` (`settles_failure`, including sandbox
-  refusals); another line than the failed one settles it only in the same folder (the call's `workdir`,
-  else the session's); exit 1 with empty output never clears an earlier failure. Codex results go to the
+  refusals); a success settles a failure only in the same folder (the call's `workdir`, else the
+  session's), or for the same line when the folder is unknown on both sides; exit 1 with empty output
+  never clears an earlier failure. Codex results go to the
   `exec_command` / `write_stdin` calls of their script (ignoring strings/patches) in order when the
   numbers are equal; one command asked again until it ended counts with its last code; else, or when a
   command is not a whole string literal in the script, nothing is known. Background state
@@ -943,22 +944,35 @@ the non-invasive model:
 - **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
   `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
   `removed`, to `outbox`: one row per session, never a copy of the text. `rev` grows with every
-  change of the wish or the dialog and is never reused. A flush builds the text from the index at
-  that moment (the user's and the agent's text only, no tool output, through the secret filter and
+  change of the wish or the dialog (fingerprinted by hashing the ordered user/assistant content) and
+  is never reused. Before a `PUT` goes out, `put_sent` is stored in `sent_json` so an unanswered
+  upload still counts as a pending removal when made private. A flush builds the text from the index
+  at that moment (the user's and the agent's text only, no tool output, through the secret filter and
   the workspace's patterns) and sends it from the first turn that changed since the last upload
-  (a hash per turn), so turns taken back in the agent leave the server too. A turn is sent after
-  10 quiet seconds after the last record of the session. The home folder is written as `~`. A
-  session without dialog, or one the list hides (§Hidden sessions), is not sent by itself. A private
-  session is never queued as `shared`. `409` goes back to what the server has; `410` raises the local `rev`, or,
-  when someone else removed the session, keeps it removed and makes it private here. A failed send
-  is repeated after 1, 5, 15, then every 60 minutes; a user action tries at once. `401`/`403` stop
-  all uploads of the workspace until `frag workspace join` or a successful `frag workspace sync`.
-  A file lock (`workspaces/<ws>/sync.lock`) lets one process at a time upload for a workspace.
-  A background thread flushes every 10 seconds in the open TUI and in a running host of a session
-  of that workspace; every `auto_sync_mins` (5, `0` = off) it also indexes new transcripts and,
-  in the TUI, pulls from the server. The drawing thread never uploads, and nothing waits for the
-  thread on exit. `frag session share` flushes in the foreground; `frag workspace sync` and `R`
-  flush immediately, retrying waiting removals and shares without backoff or quiet delays.
+  (a hash per turn), so turns taken back in the agent — including rewinding an uploaded session to
+  empty — leave the server too. A turn is sent after 10 quiet seconds after the last record of the
+  session. The home folder is written as `~`. A session without dialog, a crew session (cleaned from
+  `outbox`), or one the list hides (§Hidden sessions), is not sent by itself. A private session is
+  never queued as `shared`, and a `422` reply never marks a private session `secret_blocked`. If a
+  pull sees a server copy owned by this actor whose local wish is private or `removed` (for instance
+  after a server backup restore), it skips caching it and re-queues a `DELETE` above the server's
+  `rev`. `DELETE` `200` and `410` adopt any higher server tombstone `rev` so a later explicit share
+  starts above it. `409` goes back to what the server has; `410` raises the local `rev`, or, when
+  someone else removed the session, keeps it removed and makes it private here. Any failed send or
+  malformed reply backs off for 1, 5, 15, then every 60 minutes (network failures back off all due
+  rows of that workspace without overwriting another row's `last_error`); a user action tries at
+  once. `401` on either upload or pull stops sync of the workspace (`auth_error`) until
+  `frag workspace join` or a successful `frag workspace sync`. A file lock
+  (`workspaces/<ws>/sync.lock`) lets one process at a time upload for a workspace. Request bodies
+  use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
+  never `/tmp`; dropping the sync worker cancels any in-flight `curl` promptly without recording a
+  failure. A background thread flushes every 10 seconds in the open TUI and in every running agent
+  host (including new sessions); every `auto_sync_mins` (5, `0` = off) it also indexes new
+  transcripts and pulls from the server. Before an agent opens, the host (or the window in herdr
+  mode) pulls due workspaces for at most 2 seconds, then opens with what is cached. The drawing
+  thread never talks to the network (including `R`, Settings sync and note publishing).
+  `frag session share` flushes in the foreground; `frag workspace sync` and `R` flush immediately,
+  retrying waiting removals and shares without backoff or quiet delays.
 - **A teammate's session** (`src/teammate.rs`) is continued as the user's own: a new session that
   begins with a copy of the cached dialog (`segments.author` names the teammate) and works offline.
   The plan stores nothing; the start stores the copy, and a start that fails takes it back. Every
@@ -969,12 +983,16 @@ the non-invasive model:
   `frag show` name them as a teammate's. `frag session pull` makes such a copy without opening it.
   Crew snapshots are skipped in listings and cannot be continued.
 - **Private before the start** (`src/private_start.rs`): `p` in the open dialog, or
-  `frag open --agent <agent> --private`. The start stores the wish in `private_starts` before the agent
-  runs, and the session is private from its first index run. Claude gets its id from frag; herdr reports
+  `frag open --agent <agent> --private`. The start stores the wish in `private_starts` (under a
+  short-lived lock until its host or tab is recorded) before the agent runs, and the session is
+  private from its first index run. Claude gets its id from frag, and any further Claude session
+  begun in the same folder while that run lasts (such as `/clear`) also stays private; herdr reports
   the id of the others. Until the id is known, every session of that agent that began in that folder
   while the agent ran is private (`sessions.held_by`), and Detail says why. Once it is known the
   others go to the team. In frag's own host nobody reports the id of a Codex or Agy session, so they
-  stay private until the user shares them with `p`. The user's own choice always wins.
+  stay private until the user shares them with `p`. On startup, any open wish with no running host,
+  start record or lock gets an end at that moment so it applies only to sessions begun earlier. The
+  user's own choice always wins.
 - **Idempotent team sessions, unified search & brief (`frag-server`)**:
   - `PUT /v1/workspaces/{ws}/sessions/by-source/{source}` (`{rev, title, summary, agent, projects,
     from_turn, turns, crew?}` → `{id, version, turns}`) upserts read-only sessions uniquely per

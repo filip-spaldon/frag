@@ -5,6 +5,17 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- Team sync and privacy hardening: private sessions re-delete copies restored from a server backup,
+  track unanswered uploads as pending removals, adopt higher server tombstone revisions, detect
+  equal-length and empty rewinds, back off failed/malformed uploads and workspace network outages,
+  stop polling on HTTP 401 pulls, never mark private sessions `secret_blocked`, keep request bodies
+  in the private runtime directory (never `/tmp`), and cancel in-flight `curl` on exit.
+- TUI `R`, Settings sync, and memory note publishing run off the drawing thread; hosted agents (also
+  for new sessions) run background sync and pull due workspaces for at most 2 s before opening (in
+  the window for herdr mode).
+- Private Claude runs keep `/clear` sessions in the same folder private while the run lasts,
+  orphaned private wishes end at startup, and handoff failure settlement requires the same folder
+  (or unknown on both sides).
 - Native files of an added Omarchy account (or of linked transcript folders) can be moved to the
   trash again; only transcript folders are accepted.
 - Settings → Instructions edits `~/.agents/AGENTS.md`, the rules agents read; `frag doctor` names an

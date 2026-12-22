@@ -33,10 +33,14 @@ fn seg(st: &Store, agent: AgentKind, id: &str, path: &str, cwd: &str, title: &st
 }
 
 fn fx() -> Fx {
+    fx_on_disk(false)
+}
+
+fn fx_on_disk(on_disk: bool) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::with_home(dir.path());
     paths.ensure().unwrap();
-    let store = Store::open_in_memory().unwrap();
+    let store = if on_disk { Store::open(&paths.db) } else { Store::open_in_memory() }.unwrap();
     let mut tool = item("3", ItemKind::Tool, "", false);
     tool.text = None;
     tool.tool = Some(ToolCall { call_id: "c1".into(), name: "Bash".into(), input: "{}".into(), marker: "Bash ls".into(), ..Default::default() });
@@ -1774,18 +1778,17 @@ impl Drop for TestMockServer {
 
 #[test]
 fn interface_never_waits_for_the_network() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::time::{Duration, Instant};
 
-    // A server that takes every connection and never answers.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let held = Arc::clone(&asked);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            held.lock().unwrap().push(stream);
-        }
+    let asked = Arc::new(AtomicBool::new(false));
+    let saw_request = asked.clone();
+    let srv = TestMockServer::spawn(move |_, _, _| {
+        saw_request.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(1300));
+        (500, "{}".into())
     });
+    let url = format!("http://{}", srv.addr);
     let mut f = fx();
     let paths = f.app.ctx.paths.clone();
     // The thread has its own connection: it needs a database on disk.
@@ -1798,10 +1801,10 @@ fn interface_never_waits_for_the_network() {
     crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
     f.app.reload();
     f.app.start_sync();
-    let waiting = std::time::Instant::now();
-    while asked.lock().unwrap().is_empty() {
-        assert!(waiting.elapsed() < std::time::Duration::from_secs(10), "the sync never asked the server");
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let waiting = Instant::now();
+    while !asked.load(Ordering::Acquire) {
+        assert!(waiting.elapsed() < Duration::from_secs(10), "the sync never asked the server");
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     let start = std::time::Instant::now();
@@ -1817,13 +1820,79 @@ fn interface_never_waits_for_the_network() {
     let list = render(&mut f.app, 120, 24);
     assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
     assert!(list.contains("Slow share"), "{list}");
+
+    let start = Instant::now();
+    f.app.on_key(ch('R'));
+    assert!(std::mem::take(&mut f.app.want_refresh));
+    f.app.refresh_with_workspace_sync();
+    render(&mut f.app, 120, 24);
+    let list_refresh = start.elapsed();
+
+    f.app.on_key(ch(','));
+    let mut settings_refresh = Vec::new();
+    for tab in [crate::settings::Tab::Memory, crate::settings::Tab::Workspaces] {
+        while !matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == tab) {
+            f.app.on_key(code(KeyCode::Right));
+        }
+        let start = Instant::now();
+        f.app.on_key(ch('R'));
+        render(&mut f.app, 120, 24);
+        settings_refresh.push((tab, start.elapsed()));
+    }
+    assert!(list_refresh < Duration::from_secs(1), "list R blocked for {list_refresh:?}");
+    for (tab, elapsed) in settings_refresh {
+        assert!(elapsed < Duration::from_secs(1), "{tab:?} R blocked for {elapsed:?}");
+    }
+}
+
+#[test]
+fn memory_publish_reports_server_error_without_blocking_redraw() {
+    use std::time::{Duration, Instant};
+
+    let mut f = fx_on_disk(true);
+    seed_memory_notes(&f);
+    let srv = TestMockServer::spawn(|method, path, _| {
+        assert_eq!((method, path), ("POST", "/v1/workspaces/frag-team/notes"));
+        std::thread::sleep(Duration::from_millis(1300));
+        (500, r#"{"error":"server down"}"#.into())
+    });
+    let paths = f.app.ctx.paths.clone();
+    add_remote_ws(&mut f.app, "frag-team", &format!("http://{}", srv.addr), "rw");
+    crate::config::save_remote_workspace(&paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
+    crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
+    open_memory_tab(&mut f.app);
+    f.app.on_key(ch('S'));
+    assert!(matches!(f.app.dialog, Some(Dialog::Publish(_))));
+
+    let start = Instant::now();
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 24);
+    assert!(start.elapsed() < Duration::from_secs(1), "Enter blocked for {:?}", start.elapsed());
+    assert!(out.contains("publishing note"), "{out}");
+    while !matches!(&f.app.dialog, Some(Dialog::Publish(form)) if form.error.as_ref().is_some_and(|e| e.contains("server down"))) {
+        assert!(start.elapsed() < Duration::from_secs(10), "publish failure never arrived");
+        f.app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_sync(app: &mut App, summary: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        app.tick();
+        if app.msg.as_ref().is_some_and(|m| m.text.contains(summary) && !m.err) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "waiting for {summary:?}, last message: {:?}", app.msg.as_ref().map(|m| &m.text));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[test]
 fn workspace_sync_and_share_submit_round_trip() {
     use serde_json::json;
 
-    let mut f = fx();
+    let mut f = fx_on_disk(true);
     let srv = TestMockServer::spawn(move |method, path, _body| {
         if method == "GET" && path == "/admin/api/workspaces" {
             (200, json!({"workspaces":[{"id":"frag-team","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string())
@@ -1895,6 +1964,8 @@ fn workspace_sync_and_share_submit_round_trip() {
 
     let ws_url = format!("http://{}", srv.addr);
     add_remote_ws(&mut f.app, "frag-team", &ws_url, "rw");
+    f.app.ctx.cfg.workspaces.remote[0].auto_sync_mins = 0;
+    crate::config::save_remote_workspace(&f.app.ctx.paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
     crate::config::save_workspace_token(&f.app.ctx.paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
 
     // 1. Settings -> Workspaces tab -> 'R' syncs workspace and updates counts + toast.
@@ -1906,7 +1977,7 @@ fn workspace_sync_and_share_submit_round_trip() {
         f.app.on_key(code(KeyCode::Right));
     }
     f.app.on_key(ch('R'));
-    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("synced frag-team: 1 note(s), 1 session(s)")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    wait_for_sync(&mut f.app, "synced frag-team: 1 note(s), 1 session(s)");
     f.app.on_key(code(KeyCode::Esc));
 
     // 2. Share a personal session via 'p' -> Share mode -> Enter moves it to frag-team and queues it.
@@ -1917,15 +1988,12 @@ fn workspace_sync_and_share_submit_round_trip() {
     let shared_row = f.app.ctx.store.session(&f.claude_sid).unwrap();
     assert_eq!(shared_row.workspace, "frag-team");
     assert_eq!(shared_row.share_mode, "ro");
-    assert_eq!(shared_row.remote_snap_id, None, "the keys never wait for the server");
-    let ctx = &f.app.ctx;
-    assert_eq!(crate::sync::flush(&ctx.store, &ctx.paths, &ctx.cfg, "frag-team").unwrap().sent, 1);
-    assert_eq!(ctx.store.session(&f.claude_sid).unwrap().remote_snap_id.as_deref(), Some("snap-new-1"));
 
     f.app.on_key(ch('w'));
     // 3. Main list workspace sync via refresh_with_workspace_sync flashes summary.
     f.app.refresh_with_workspace_sync();
-    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("synced frag-team:")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    wait_for_sync(&mut f.app, "synced frag-team:");
+    assert_eq!(f.app.ctx.store.session(&f.claude_sid).unwrap().remote_snap_id.as_deref(), Some("snap-new-1"));
 }
 
 #[test]
@@ -3962,7 +4030,7 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
     use std::net::TcpListener;
     use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
-    let mut f = fx();
+    let mut f = fx_on_disk(true);
     let fail_delete = Arc::new(AtomicBool::new(true));
     let deletes_ok = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
@@ -4056,6 +4124,7 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
     fail_delete.store(false, Ordering::SeqCst);
     assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, &f.app.ctx.cfg, "eng").unwrap().removed, 0);
     f.app.refresh_with_workspace_sync();
+    wait_for_sync(&mut f.app, "synced eng:");
     assert_eq!(deletes_ok.load(Ordering::SeqCst), 1, "explicit sync must retry backed-off removal at once");
     let list_done = render(&mut f.app, 120, 30);
     assert!(list_done.contains("private") && !list_done.contains("still shared") && !list_done.contains("removing…"), "{list_done}");

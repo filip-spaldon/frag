@@ -13,11 +13,13 @@ use frag_privacy::{CustomRule, Firewall, ScanOptions, ScanPolicy};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
@@ -183,6 +185,10 @@ pub struct RemoteSessionTurn {
 #[derive(Clone, Debug, Deserialize)]
 pub struct RemoteSessionSummary {
     pub id: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub rev: i64,
     pub title: String,
     #[serde(default)]
     pub summary: String,
@@ -537,15 +543,19 @@ struct PrivateTempFile {
 
 impl PrivateTempFile {
     fn write_json(bytes: &[u8]) -> Result<Self> {
-        let dir = std::env::temp_dir();
+        let dir = match REQUEST_CONTROL.with(|c| c.borrow().as_ref().and_then(|r| r.data_dir.clone())) {
+            Some(data) => crate::host::dir_of(&data)?,
+            None => crate::host::dir()?,
+        };
         for _ in 0..8 {
             let name = format!("frag-ws-{}-{}.json", std::process::id(), uuid::Uuid::new_v4());
             let path = dir.join(name);
             match adapters::create_private(&path) {
                 Ok(mut f) => {
+                    let payload = Self { path };
                     f.write_all(bytes)?;
                     f.flush()?;
-                    return Ok(Self { path });
+                    return Ok(payload);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e).with_context(|| format!("creating temp payload {}", path.display())),
@@ -559,6 +569,40 @@ impl Drop for PrivateTempFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+#[derive(Clone)]
+struct RequestControl {
+    cancelled: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    data_dir: Option<PathBuf>,
+}
+
+thread_local! {
+    static REQUEST_CONTROL: RefCell<Option<RequestControl>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn request_cancelled() -> bool {
+    REQUEST_CONTROL.with(|control| {
+        control.borrow().as_ref().is_some_and(|c| c.cancelled.load(Ordering::Acquire))
+    })
+}
+
+/// Apply the worker's cancellation, deadline, and runtime directory to every curl request in this operation.
+pub(crate) fn with_request_control<T>(
+    cancelled: &Arc<AtomicBool>, deadline: Option<Instant>, data_dir: Option<&Path>, f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<RequestControl>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST_CONTROL.with(|control| control.replace(self.0.take()));
+        }
+    }
+
+    let _restore = Restore(REQUEST_CONTROL.with(|control| control.replace(Some(RequestControl {
+        cancelled: cancelled.clone(), deadline, data_dir: data_dir.map(Path::to_path_buf),
+    }))));
+    f()
 }
 
 #[derive(Clone, Copy)]
@@ -658,7 +702,11 @@ fn curl_request_with_headers(
         "-",
     ]);
     let timeout = Duration::from_secs(timeout_secs) + Duration::from_secs(2);
-    let output = crate::query_child::QueryChild::output(&mut command, cfg_stdin.as_bytes(), Instant::now() + timeout)
+    let control = REQUEST_CONTROL.with(|control| control.borrow().clone());
+    let deadline = Instant::now() + timeout;
+    let end = control.as_ref().and_then(|c| c.deadline).map_or(deadline, |at| at.min(deadline));
+    let cancelled = control.as_ref().map(|c| c.cancelled.as_ref());
+    let output = crate::query_child::QueryChild::output_cancellable(&mut command, cfg_stdin.as_bytes(), end, cancelled)
         .context("failed to run curl")?;
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1212,12 +1260,38 @@ pub fn sync_all_workspaces(
     Ok(reports)
 }
 
+pub(crate) fn record_auth_failure(paths: &Paths, ws: &str) -> Result<String> {
+    let why = format!("workspace '{ws}' rejected the token (HTTP 401); run `frag workspace join` again");
+    let mut meta = load_workspace_state(paths, ws);
+    meta.auth_error = Some(why.clone());
+    save_workspace_state(paths, ws, meta)?;
+    Ok(why)
+}
+
+#[derive(Debug)]
+struct SyncUnauthorized;
+
+impl std::fmt::Display for SyncUnauthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("workspace rejected the token (HTTP 401)")
+    }
+}
+
+impl std::error::Error for SyncUnauthorized {}
+
 pub fn sync_workspace_with_token(
     store: &Store,
     paths: &Paths,
     ws: &RemoteWorkspaceCfg,
     token: &str,
 ) -> Result<SyncWorkspaceReport> {
+    match pull_workspace(store, paths, ws, token) {
+        Err(err) if err.is::<SyncUnauthorized>() => Err(anyhow::anyhow!(record_auth_failure(paths, &ws.name)?)),
+        result => result,
+    }
+}
+
+fn pull_workspace(store: &Store, paths: &Paths, ws: &RemoteWorkspaceCfg, token: &str) -> Result<SyncWorkspaceReport> {
     let ws_id = validate_path_segment("workspace", &ws.name)?;
     let target = target_for(ws, token, DEFAULT_HTTP_TIMEOUT_SECS);
     let mut runtime = load_workspace_state(paths, &ws_id);
@@ -1272,7 +1346,7 @@ pub fn sync_workspace_with_token(
                 path.push_str(&format!("&since={}", pct_encode(cur)));
             }
             let (st, body) = curl_request(target, "GET", &path, None)?;
-            ensure_success(st, &body)?;
+            ensure_pull_success(st, &body)?;
             let resp: Value =
                 serde_json::from_str(&body).context("parsing workspace notes response")?;
             let notes: Vec<RemoteNoteRecord> = resp
@@ -1317,7 +1391,7 @@ pub fn sync_workspace_with_token(
     // Fetch shared sessions metadata and refresh cached turns when version/updated_at advances.
     let sess_path = format!("/v1/workspaces/{}/sessions", pct_encode(&ws_id));
     let (st, s_body) = curl_request(target, "GET", &sess_path, None)?;
-    ensure_success(st, &s_body)?;
+    ensure_pull_success(st, &s_body)?;
     let s_val: Value = serde_json::from_str(&s_body).context("parsing workspace sessions response")?;
     let summaries: Vec<RemoteSessionSummary> = s_val
         .get("sessions")
@@ -1327,7 +1401,16 @@ pub fn sync_workspace_with_token(
         .unwrap_or_default();
 
     let mut sessions_synced = 0usize;
-    for sum in summaries.into_iter().filter(|sum| !sum.is_crew) {
+    for sum in summaries {
+        if runtime.actor.as_deref() == Some(sum.shared_by.as_str())
+            && let Some(source) = &sum.source_id
+            && sync::withdraw_restored(store, &ws_id, source, sum.rev, &sum.id)?
+        {
+            continue;
+        }
+        if sum.is_crew {
+            continue;
+        }
         let updated_ms = parse_rfc3339_ms(&sum.updated_at).unwrap_or_else(now_ms);
         let existing = store.get_shared_session_cache(&sum.id)?;
         let needs_full = match existing.as_ref() {
@@ -1347,7 +1430,7 @@ pub fn sync_workspace_with_token(
                 pct_encode(&sum.id)
             );
             let (dst, d_body) = curl_request(target, "GET", &detail_path, None)?;
-            ensure_success(dst, &d_body)?;
+            ensure_pull_success(dst, &d_body)?;
             let rec: RemoteSessionRecord =
                 serde_json::from_str(&d_body).context("parsing shared session detail")?;
             cache_remote_session_record(store, &ws_id, &rec)?;
@@ -1368,6 +1451,13 @@ pub fn sync_workspace_with_token(
         sessions_synced,
         assets_updated,
     })
+}
+
+fn ensure_pull_success(status: u16, body: &str) -> Result<()> {
+    if status == 401 {
+        return Err(SyncUnauthorized.into());
+    }
+    ensure_success(status, body)
 }
 
 pub fn remove_workspace(store: &Store, paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
@@ -2647,7 +2737,11 @@ fn sync_workspace_assets_inner(
         )?;
         return Ok(false);
     }
-    ensure_success(status, &body)?;
+    if allow_404 {
+        ensure_pull_success(status, &body)?;
+    } else {
+        ensure_success(status, &body)?;
+    }
 
     let bundle: RemoteWorkspaceAssets =
         serde_json::from_str(&body).context("parsing workspace assets response")?;
@@ -4623,5 +4717,20 @@ mod tests {
         assert_eq!(effective_auto_publish(&paths, &local_manual), AutoPublishMode::Manual);
         save_workspace_state(&paths, "eng", WorkspaceRuntimeMeta { auto_publish: "review".into(), ..Default::default() }).unwrap();
         assert_eq!(effective_auto_publish(&paths, &ws), AutoPublishMode::Review);
+    }
+
+    #[test]
+    fn private_temp_file_uses_runtime_dir_not_tmp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(tmp.path());
+        let expected_dir = crate::host::dir_of(&paths.data_dir).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let path = with_request_control(&cancelled, None, Some(&paths.data_dir), || {
+            let file = PrivateTempFile::write_json(b"{\"hello\":true}").unwrap();
+            assert_eq!(file.path.parent(), Some(expected_dir.as_path()));
+            assert_ne!(file.path.parent(), Some(std::env::temp_dir().as_path()));
+            file.path.clone()
+        });
+        assert!(!path.exists(), "payload file must be deleted on drop");
     }
 }

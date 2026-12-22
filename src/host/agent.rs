@@ -193,21 +193,29 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
         cmd.env_remove(key);
     }
     pty::attach_slave(cmd.args(args), slave.as_raw_fd());
+    let cwd = std::env::current_dir()?;
+    let scope = run.agent.map(|_| match &run.session {
+        Some(sid) => crate::sync::Scope::Session(sid.clone()),
+        None => crate::sync::Scope::Folder(cwd.clone()),
+    });
+    if let Some(scope) = scope.clone() {
+        crate::sync::before_open(paths, scope);
+    }
     let program = Program(cmd.spawn().with_context(|| format!("starting {}", program.display()))?);
     // Closed here, so that the master notices when the program closes its side.
     drop(slave);
     let (pid, start_ticks) = super::own_process()?;
     let mut info = HostInfo {
         id: id.into(), kind: HostKind::Agent, pid, start_ticks, session: run.session, link: run.link, agent: run.agent,
-        native: run.native, cwd: std::env::current_dir()?, title: run.title, started_at: crate::model::now_ms(),
+        native: run.native, cwd, title: run.title, started_at: crate::model::now_ms(),
         attached: false, schema, state: RunState::Works,
     };
     host.publish(&info)?;
-    // Uploads the session's turns while the agent works. Never waited for: a host ends without it.
-    let _sync = info.session.clone().map(|sid| crate::sync::spawn(paths.clone(), crate::sync::Scope::Session(sid)));
+    // Uploads the session's turns while the agent works. Dropping `_sync` cancels any in-flight curl.
+    let _sync = scope.map(|scope| crate::sync::spawn(paths.clone(), scope));
 
-    serve(&mut host, &mut info, &program, &master, &mut screen)?;
-    drop((program, master));
+    let ended_at = serve(&mut host, &mut info, &program, &master, &mut screen)?;
+    drop((program, master, _sync));
     // Nothing reads a Stop from here on: `SIGTERM` ends the host again.
     // SAFETY: plain syscall that restores the default action.
     unsafe {
@@ -215,21 +223,21 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     }
     drop((guard, lock));
     if info.agent.is_some() {
-        sync(paths).context("indexing the session")?;
+        sync(paths, id, ended_at).context("indexing the session")?;
     }
     host.close();
     Ok(())
 }
 
 /// Runs the terminal and socket together, including stop escalation and final delivery.
-fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &OwnedFd, screen: &mut Screen) -> Result<()> {
+fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &OwnedFd, screen: &mut Screen) -> Result<i64> {
     let fd = master.as_raw_fd();
     let mut activity = Activity::new(Instant::now());
     let mut input = WriteQueue::default();
     let mut buf = [0u8; 16 * 1024];
     let mut open = true;
     let mut stopped_at: Option<Instant> = None;
-    let mut finished: Option<(Instant, HostMsg)> = None;
+    let mut finished: Option<(Instant, HostMsg, i64)> = None;
     let mut collected = false;
     loop {
         let events = libc::POLLIN | if input.is_empty() { 0 } else { libc::POLLOUT };
@@ -247,7 +255,7 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
             match want {
                 ClientMsg::Attach { rows, cols } => {
                     activity.attach();
-                    if let Some((_, exit)) = &finished {
+                    if let Some((_, exit, _)) = &finished {
                         host.send(exit);
                     } else {
                         let (rows, cols) = screen.resize(rows, cols);
@@ -284,11 +292,12 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
         } else {
             false
         };
-        if let Some((ended, _)) = &finished {
+        if let Some((ended, _, ended_at)) = &finished {
             if !stopping && (collected || (stopped_at.is_some() && !host.attached()) || now.duration_since(*ended) >= super::LAST_WORDS) {
-                return Ok(());
+                return Ok(*ended_at);
             }
         } else if let Some(code) = program.exited()? {
+            let ended_at = crate::model::now_ms();
             // A background job may still hold the PTY open. Drain a bounded amount.
             for _ in 0..64 {
                 let Ok(ReadOnce::Data(n)) = pty::read_once(fd, &mut buf) else { break };
@@ -297,9 +306,9 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
             open = false;
             let exit = HostMsg::Exit(code, screen.last_text());
             host.send(&exit);
-            finished = Some((now, exit));
+            finished = Some((now, exit, ended_at));
             if !stopping && stopped_at.is_some() && !host.attached() {
-                return Ok(());
+                return Ok(ended_at);
             }
         } else if fds[0].revents & !libc::POLLOUT != 0 {
             match pty::read_once(fd, &mut buf).context("reading from the program")? {
@@ -342,17 +351,20 @@ fn show(host: &mut Host, screen: &mut Screen, chunk: &[u8], input: &mut WriteQue
 }
 
 /// Brings the session the agent just ended into frag's index.
-fn sync(paths: &Paths) -> Result<()> {
-    ingest::run(&Store::open(&paths.db)?, paths, &Config::load(paths)?, false)?;
+fn sync(paths: &Paths, id: &str, ended_at: i64) -> Result<()> {
+    let store = Store::open(&paths.db)?;
+    crate::private_start::ended(&store, id, ended_at)?;
+    ingest::run(&store, paths, &Config::load(paths)?, false)?;
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::host::attach::{AttachEnd, DetachKey, forward};
     use crate::host::{file, list};
-    use std::io::{Write, pipe};
+    use std::io::{BufRead, BufReader, Write, pipe};
+    use std::net::TcpListener;
     use std::os::unix::net::UnixStream;
     use std::thread::JoinHandle;
 
@@ -374,7 +386,10 @@ mod tests {
 
     impl Running {
         fn start(script: &str, agent: Option<AgentKind>) -> Self {
-            let home = tempfile::tempdir().unwrap();
+            Self::with_home(tempfile::tempdir().unwrap(), script, agent)
+        }
+
+        fn with_home(home: tempfile::TempDir, script: &str, agent: Option<AgentKind>) -> Self {
             let paths = Paths::with_home(home.path());
             std::fs::create_dir_all(&paths.data_dir).unwrap();
             drop(Store::open(&paths.db).unwrap()); // frag has made it before it starts a host
@@ -446,6 +461,72 @@ mod tests {
             });
             Terminal { master, resized: None, end, screen: Screen::new(rows, cols), raw: Vec::new() }
         }
+    }
+
+    pub(crate) fn workspace_server(paths: &Paths, folder: &Path, on_assets: impl Fn() + Send + 'static) -> JoinHandle<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = crate::config::RemoteWorkspaceCfg {
+            name: "eng".into(), url: format!("http://{}", listener.local_addr().unwrap()), role: "rw".into(),
+            projects: crate::memory::resolve_project(folder, &paths.home).keys, ..Default::default()
+        };
+        crate::config::save_remote_workspace(paths, &remote).unwrap();
+        crate::config::save_workspace_token(paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + PATIENCE;
+            while Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let assets = request.starts_with("GET /v1/workspaces/eng/assets ");
+                let status = if assets { "404 Not Found" } else { "200 OK" };
+                if assets {
+                    on_assets();
+                }
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                if assets {
+                    return;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_new_host_pulls_before_starting_and_indexes_while_open() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        Store::open(&paths.db).unwrap().set_index_since(0).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let server = workspace_server(&paths, &cwd, || {});
+        let project = paths.agent_root(AgentKind::Claude).join("projects/test-workspace");
+        std::fs::create_dir_all(&project).unwrap();
+        let transcript = project.join("00000000-0000-4000-8000-000000000001.jsonl");
+        let user = serde_json::json!({"type":"user","message":{"role":"user","content":"hello tern"},
+            "uuid":"u1","timestamp":"2026-10-02T14:57:31.694Z","cwd":cwd});
+        std::fs::write(transcript, format!("{user}\n{}",
+            r#"{"type":"assistant","message":{"model":"m","id":"m1","content":[{"type":"text","text":"hi"}]},"uuid":"a1","timestamp":"2026-10-02T14:57:33.000Z"}"#)).unwrap();
+        let host = Running::with_home(home, r#"
+            [ -s "$HERE/.local/share/frag/workspaces-state.json" ] && : > "$HERE/pulled"
+            : > "$HERE/started"
+            while :; do sleep 0.02; done
+        "#, Some(AgentKind::Claude));
+        until("the stub agent", || host.here().join("started").exists());
+        assert!(host.here().join("pulled").exists(), "agent started before the workspace pull finished");
+        let store = Store::open(&paths.db).unwrap();
+        until("the new host's background ingest", || !store.search("tern", None, 5, true).unwrap().is_empty());
+        server.join().unwrap();
     }
 
     impl Drop for Running {

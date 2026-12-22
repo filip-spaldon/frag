@@ -291,6 +291,19 @@ impl Server {
         self.team_of(dir).map_or_else(|| "personal".into(), |ws| ws.name.clone())
     }
 
+    /// Whether a private session worked in the project of `dir` in the last day. When that cannot be
+    /// told, yes.
+    fn private_today(&self, dir: &Path, team: &str) -> bool {
+        // The first key is the remote when there is one, so worktrees of a repository count as one.
+        let project = |dir: &Path| resolve_project(dir, &self.paths.home).keys.into_iter().next();
+        let since = crate::model::now_ms() - 24 * 60 * 60_000;
+        self.sessions(None, Some(team.into()), 500).map_or(true, |rows| {
+            rows.iter().any(|s| {
+                s.share_mode == "private" && s.last_activity_at.unwrap_or(s.updated_at) >= since && project(Path::new(&s.cwd)) == project(dir)
+            })
+        })
+    }
+
     /// Where to look for what teammates shared: the folder's own team, elsewhere every joined one.
     fn teams(&self, dir: &Path) -> Result<Vec<&str>> {
         let teams: Vec<&str> = match self.team_of(dir) {
@@ -832,6 +845,7 @@ impl Server {
         let pinned = args["pinned"].as_bool().unwrap_or(true);
         let supersedes = string_list(&args["supersedes"], "supersedes")?;
 
+        let mut kept = "";
         let remote_ws = match text_arg(args, "workspace").unwrap_or("auto") {
             w if w.eq_ignore_ascii_case("personal") => None,
             // The team of this folder, if notes may go to it by themselves.
@@ -841,7 +855,15 @@ impl Server {
                     w.auto_publish != AutoPublishMode::Manual
                         && matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin))
                 })
-                .map(|w| w.name.clone()),
+                .map(|w| w.name.clone())
+                // Which session calls is not known, so one private session of today keeps them all here.
+                .filter(|ws| {
+                    let private = self.private_today(&folder, ws);
+                    if private {
+                        kept = "\nkept on this machine: a session of this folder is private (workspace names the team to share it)";
+                    }
+                    !private
+                }),
             w => Some(w.to_string()),
         };
 
@@ -949,6 +971,7 @@ impl Server {
         if res.redacted > 0 {
             out.push_str(&format!("\nwarning: redacted {} secret(s)", res.redacted));
         }
+        out.push_str(kept);
         Ok(out)
     }
 }
@@ -1846,6 +1869,30 @@ mod tests {
         assert!(ro_txt.contains("ro") && ro_txt.contains("personal"), "{ro_txt}");
 
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_private_session_keeps_the_notes_of_its_project_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cwd = dir.path().join("Projects/misc");
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        std::fs::write(cwd.join(".git/config"), "[core]\n").unwrap();
+        let sid = store.create_session("team-a", &cwd.to_string_lossy(), "frag").unwrap();
+        store.set_session_workspace(&sid, "team-a", "private").unwrap();
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(team("team-a", &["misc"]));
+        let s = serving(store, paths, cfg, &cwd.join("src"));
+        let write = || text(&rpc_call(&s, "memory_write", json!({"title": "Pelican", "body": "It counts twice."})));
+        let kept = write();
+        assert!(kept.contains("saved memory note") && kept.contains("is private"), "{kept}");
+        // Yesterday's private session does not count: the note is for the team (nobody listens here).
+        let old = crate::model::now_ms() - 25 * 60 * 60_000;
+        s.store().unwrap().conn.execute("UPDATE sessions SET updated_at=?1, created_at=?1", [old]).unwrap();
+        assert!(!write().contains("saved memory note"));
     }
 
     #[test]

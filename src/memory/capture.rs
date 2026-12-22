@@ -1618,66 +1618,25 @@ Each element must have:
     )
 }
 
+fn origin_row(store: &Store, origin_session: Option<&str>) -> Option<SessionRow> {
+    origin_session.and_then(|sid| {
+        store
+            .session(sid)
+            .ok()
+            .or_else(|| store.resolve_session(sid).ok().and_then(|r| store.session(&r).ok()))
+    })
+}
+
+fn is_private_team_session(store: &Store, origin_session: Option<&str>) -> bool {
+    origin_row(store, origin_session)
+        .is_some_and(|s| s.share_mode == "private" && !s.workspace.eq_ignore_ascii_case("personal"))
+}
+
 fn lookup_session_workspace(store: &Store, origin_session: Option<&str>) -> String {
-    origin_session
-        .and_then(|sid| {
-            store
-                .session(sid)
-                .ok()
-                .or_else(|| store.resolve_session(sid).ok().and_then(|r| store.session(&r).ok()))
-        })
+    origin_row(store, origin_session)
         .map(|s| s.workspace)
         .filter(|w| !w.trim().is_empty())
         .unwrap_or_else(|| "personal".to_string())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn auto_publish_candidate_personal(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    cand: &ExtractCandidate,
-    scope: &str,
-    cwd: Option<&Path>,
-) -> Option<(String, Vec<String>)> {
-    let mut project_keys = cwd
-        .map(|d| resolve_project(d, &paths.home).keys)
-        .unwrap_or_default();
-    if let Some(proj) = scope.strip_prefix("project:")
-        && !project_keys.iter().any(|k| k.eq_ignore_ascii_case(proj))
-    {
-        project_keys.push(proj.to_string());
-    }
-
-    let matched = cfg.workspaces_for_project(&project_keys);
-    for ws in matched {
-        // Personal sessions only auto-publish when a workspace explicitly binds this project;
-        // workspaces with `projects = []` receive auto-publish strictly from workspace sessions.
-        if ws.projects.is_empty() || scope == "global" {
-            continue;
-        }
-        let projects = scope
-            .strip_prefix("project:")
-            .map(|p| vec![p.to_string()])
-            .unwrap_or_default();
-        let input = crate::workspace::PublishNoteInput {
-            title: cand.title.clone(),
-            description: cand.description.clone(),
-            body: cand.body.clone(),
-            kind: cand.kind.clone(),
-            topics: ws.topics.clone(),
-            tags: cand.tags.clone(),
-            projects,
-            supersedes: Vec::new(),
-            redact: false,
-        };
-        if let crate::workspace::AutoPublishDetail::QuarantinedSecrets(findings) =
-            crate::workspace::try_auto_publish_note_detailed(store, paths, cfg, ws, input)
-        {
-            return Some((ws.name.clone(), findings));
-        }
-    }
-    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1692,7 +1651,17 @@ fn apply_candidates(
     dry_run: bool,
     report: &mut CaptureReport,
 ) {
-    let session_workspace = lookup_session_workspace(store, origin_session);
+    let mut session_workspace = lookup_session_workspace(store, origin_session);
+    // A private session of a team workspace: its notes stay on this machine.
+    let local_only;
+    let mut cfg = cfg;
+    if is_private_team_session(store, origin_session) {
+        let mut without = cfg.clone();
+        without.workspaces = Default::default();
+        local_only = without;
+        cfg = &local_only;
+        session_workspace = "personal".into();
+    }
     let is_team_ws = !session_workspace.eq_ignore_ascii_case("personal");
 
     for cand in candidates {
@@ -1765,20 +1734,6 @@ fn apply_candidates(
                     report.notes_created += 1;
                     continue;
                 }
-                if let Some((ws_name, findings)) =
-                    auto_publish_candidate_personal(store, paths, cfg, cand, &scope, cwd)
-                {
-                    if let Err(err) = crate::workspace::write_quarantine_note(
-                        paths,
-                        &ws_name,
-                        &cand.title,
-                        &cand.body,
-                        &findings,
-                    ) {
-                        report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
-                    }
-                    continue;
-                }
                 let req = index::WriteNoteReq {
                     title: cand.title.clone(),
                     body: cand.body.clone(),
@@ -1808,20 +1763,6 @@ fn apply_candidates(
                         && !detail.hit.pinned
                     {
                         report.notes_superseded += 1;
-                    }
-                    continue;
-                }
-                if let Some((ws_name, findings)) =
-                    auto_publish_candidate_personal(store, paths, cfg, cand, &scope, cwd)
-                {
-                    if let Err(err) = crate::workspace::write_quarantine_note(
-                        paths,
-                        &ws_name,
-                        &cand.title,
-                        &cand.body,
-                        &findings,
-                    ) {
-                        report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
                     }
                     continue;
                 }
@@ -2841,6 +2782,7 @@ mod tests {
             allow_insecure_http: false,
         });
         crate::config::save_workspace_token(&paths, "team", "frag_ws_testtoken").unwrap();
+        let sid = store.create_session_in("CI", &repo.to_string_lossy(), "frag", "team", "ro").unwrap();
 
         let cand = ExtractCandidate {
             action: "create".into(),
@@ -2861,7 +2803,7 @@ mod tests {
             &[cand],
             "project:repo",
             Some(&repo),
-            Some("sess-1"),
+            Some(&sid),
             false,
             &mut report,
         );
@@ -3081,7 +3023,7 @@ mod tests {
     }
 
     #[test]
-    fn personal_session_never_auto_publishes_to_wildcard_workspace() {
+    fn personal_session_never_auto_publishes() {
         let (_dir, paths, mut cfg, store) = test_env();
         let repo = _dir.path().join("personal-repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
@@ -3094,7 +3036,7 @@ mod tests {
             name: "frag-team".into(),
             url: format!("http://127.0.0.1:{port}"),
             topics: vec![],
-            projects: vec![], // default from `frag workspace join`
+            projects: vec!["personal-repo".into()],
             auto_sync_mins: 5,
             role: "rw".into(),
             auto_publish: crate::config::AutoPublishMode::Live,
@@ -3133,7 +3075,7 @@ mod tests {
 
         assert_eq!(report.notes_created, 1);
         assert!(report.errors.is_empty());
-        // Must NEVER connect to the remote workspace server from a Personal session when projects=[].
+        // Must NEVER connect to the remote workspace server from a Personal session, also in a bound project.
         assert!(matches!(
             listener.accept(),
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -3141,5 +3083,39 @@ mod tests {
         let pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].workspace, "personal");
+    }
+
+    #[test]
+    fn private_team_session_publishes_no_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        hub.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "team-a".into(),
+            url: format!("http://{}", hub.local_addr().unwrap()),
+            projects: vec!["app".into()],
+            role: "rw".into(),
+            ..Default::default()
+        });
+        crate::config::save_workspace_token(&paths, "team-a", "frag_ws_team_a").unwrap();
+        let sid = store.create_session_in("Mine", "/w/app", "frag", "team-a", "private").unwrap();
+        let candidate = ExtractCandidate {
+            action: "create".into(),
+            target_id: None,
+            kind: "decision".into(),
+            scope: "project:app".into(),
+            title: "Use WAL mode".into(),
+            description: "SQLite WAL invariant".into(),
+            tags: Vec::new(),
+            body: "Always enable WAL mode for concurrent access.".into(),
+        };
+        let mut report = CaptureReport::default();
+        apply_candidates(&store, &paths, &cfg, &[candidate], "project:app", Some(Path::new("/w/app")), Some(&sid), false, &mut report);
+        assert_eq!(report.notes_created, 1, "{:?}", report.errors);
+        assert!(hub.accept().is_err(), "a private session reached the team");
     }
 }

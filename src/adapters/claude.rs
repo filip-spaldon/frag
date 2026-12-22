@@ -154,6 +154,9 @@ impl ClaudeAdapter {
             && rec.get("subtype").and_then(Value::as_str) == Some("local_command")
             && rec.get("content").and_then(Value::as_str)
                 .is_some_and(|s| s.starts_with("<local-command-stdout>Moved to "));
+        if m.start_cwd.is_none() && st.initial_parse {
+            m.start_cwd = cwd.map(str::to_string);
+        }
         if let Some(cwd) = cwd.filter(|_| moved || (m.cwd.is_none() && st.initial_parse)) {
             m.cwd = Some(cwd.to_string());
         }

@@ -1293,6 +1293,13 @@ impl Store {
         Ok(())
     }
 
+    /// True for a segment that was once removed from the store (trash purge).
+    pub fn was_purged(&self, segment_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM purged_side_parents WHERE segment_id=?1)",
+            [segment_id], |r| r.get(0))?)
+    }
+
     /// Resolves a full id or a unique prefix.
     pub fn resolve_session(&self, id_or_prefix: &str) -> Result<String> {
         let mut st = self.conn.prepare_cached("SELECT id FROM sessions WHERE id LIKE ?1 || '%' LIMIT 2")?;

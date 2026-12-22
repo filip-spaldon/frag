@@ -197,11 +197,15 @@ impl Adapter for AgyAdapter {
             let user = step_type == 14;
             let text = if user {
                 let step = field(payload, 19).unwrap_or_default();
+                let step_cwd = || field(step, 12)
+                    .and_then(|p| field(p, 12))
+                    .and_then(|p| std::str::from_utf8(p).ok())
+                    .and_then(file_uri);
+                if out.meta.start_cwd.is_none() {
+                    out.meta.start_cwd = step_cwd();
+                }
                 if out.meta.cwd.is_none() {
-                    out.meta.cwd = field(step, 12)
-                        .and_then(|p| field(p, 12))
-                        .and_then(|p| std::str::from_utf8(p).ok())
-                        .and_then(file_uri);
+                    out.meta.cwd = step_cwd();
                 }
                 user_text(step)
             } else {
@@ -250,6 +254,10 @@ impl Adapter for AgyAdapter {
                 None => out.meta.is_subagent = true,
             }
             return Ok(out);
+        }
+        // A conversation keeps its workspace, so without a folder on its first step that is the start.
+        if from == 0 && out.meta.start_cwd.is_none() {
+            out.meta.start_cwd = out.meta.cwd.clone();
         }
         if out.meta.title.is_none() {
             out.meta.title = crate::curation::title_source(&out.items)
@@ -439,6 +447,7 @@ mod tests {
         let adapter = AgyAdapter::new(dir.path().into());
         let output = adapter.parse(&db_path, 0).unwrap();
         assert_eq!(output.meta.cwd.as_deref(), Some("/tmp/frag test"));
+        assert_eq!(output.meta.start_cwd.as_deref(), Some("/tmp/frag test"));
         assert_eq!(output.meta.started_at, Some(24_000));
         let chat: Vec<_> = output
             .items

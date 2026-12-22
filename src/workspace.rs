@@ -341,6 +341,10 @@ pub struct WorkspaceRuntimeMeta {
     pub last_synced_at: Option<i64>,
     /// Why the server rejected the token; uploads stop until it is replaced.
     pub auth_error: Option<String>,
+    /// When this machine joined: sessions started before stay personal.
+    pub joined_at: Option<i64>,
+    /// The user read what a shared session sends.
+    pub share_notice_seen: bool,
 }
 
 pub fn lock_leases_file(paths: &Paths) -> PathBuf {
@@ -1196,11 +1200,19 @@ pub fn join_workspace(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let projects = normalize_list(&opts.projects, false);
+    // A project that two teams claim could reach the wrong one.
+    for other in cfg.workspaces.remote.iter().filter(|w| w.name != ws_id) {
+        if let Some(key) = projects.iter().find(|p| other.projects.iter().any(|o| o.trim().eq_ignore_ascii_case(p))) {
+            bail!("project '{key}' is already bound to workspace '{}'; a project belongs to one workspace", other.name);
+        }
+    }
+
     let tmp_cfg = RemoteWorkspaceCfg {
         name: ws_id.clone(),
         url: url.clone(),
         topics: normalize_list(&opts.topics, true),
-        projects: normalize_list(&opts.projects, false),
+        projects,
         auto_sync_mins: 5,
         role: AccessRole::Ro.as_str().to_string(),
         auto_publish: AutoPublishMode::Live,
@@ -1266,6 +1278,9 @@ pub fn join_workspace(
             actor: Some(actor.clone()),
             last_synced_at: None,
             auth_error: None,
+            // Only sessions started from now on are bound; see `workspace_of_new_session`.
+            joined_at: Some(now_ms()),
+            share_notice_seen: load_workspace_state(paths, &ws_id).share_notice_seen,
         },
     )?;
 
@@ -2135,6 +2150,39 @@ pub(crate) fn scan_local_snapshot_detailed(
     scan_session_gate1_detailed(fw, &title, &summary, &turns, opts.redact)
 }
 
+/// The team workspace of a session that starts in `cwd` at `started_at` (ms), or `None` for a
+/// personal one. Asked once, when the session is created: changing folders later binds nothing.
+/// The workspace must name the project, take sessions from this member, and have been joined
+/// before the session started.
+pub fn workspace_of_new_session(cfg: &Config, paths: &Paths, cwd: &Path, started_at: i64) -> Option<String> {
+    let ws = cfg.workspace_for(&crate::memory::resolve_project(cwd, &paths.home).keys)?;
+    let writes = matches!(AccessRole::parse(&ws.role), Some(AccessRole::Rw | AccessRole::Admin));
+    if !writes || ws.auto_publish == AutoPublishMode::Manual {
+        return None;
+    }
+    let joined = load_workspace_state(paths, &ws.name).joined_at?;
+    (started_at >= joined).then(|| ws.name.clone())
+}
+
+/// What the user is told once about a workspace's shared sessions; `key` makes one private.
+pub fn share_notice(ws: &str, key: &str) -> String {
+    format!(
+        "Sessions of this project now go to the team '{ws}': your messages and the agent's answers, \
+         after the secret filter, without tool output. Press {key} on a session to make it private; \
+         it is then removed from the server."
+    )
+}
+
+pub fn share_notice_seen(paths: &Paths, ws: &str) -> bool {
+    load_workspace_state(paths, ws).share_notice_seen
+}
+
+pub fn mark_share_notice_seen(paths: &Paths, ws: &str) -> Result<()> {
+    let mut meta = load_workspace_state(paths, ws);
+    meta.share_notice_seen = true;
+    save_workspace_state(paths, ws, meta)
+}
+
 /// Marks a session as the team's and queues its upload; a secret under the strict policy
 /// stops it before that.
 pub fn share_session(
@@ -2167,10 +2215,10 @@ pub fn share_session(
         return Ok(out);
     }
 
-    store.set_session_workspace(&sid, &ws.name, "ro")?;
     store.set_session_redact_on_push(&sid, opts.redact)?;
-    store.set_session_sync_status(&sid, "")?;
-    sync::want(store, &ws.name, sync::Kind::Session, &sid, sync::Want::Shared)?;
+    // Asked for by name: it goes even if the list hides it.
+    store.set_keep(&sid)?;
+    sync::share(store, &sid, &ws.name)?;
     out.flushed = Some(sync::flush(store, paths, cfg, &ws.name)?);
     Ok(out)
 }
@@ -3845,6 +3893,36 @@ mod tests {
         assert!(store.session_by_remote_snap("personal", "snap")?.is_none());
         drop(server.finish());
         Ok(())
+    }
+
+    #[test]
+    fn join_binds_each_project_to_one_workspace_and_records_the_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        config::save_remote_workspace(&paths, &RemoteWorkspaceCfg {
+            name: "ops".into(), url: "http://127.0.0.1:9".into(), projects: vec!["App".into()], ..Default::default()
+        }).unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        let server = MockHttpServer::spawn(|_, path| match path {
+            "/admin/api/me" => (200, json!({"authenticated":true,"role":"rw","username":"ann"}).to_string()),
+            "/admin/api/workspaces" => (200, json!({"workspaces":[{"id":"eng","name":"eng","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string()),
+            p if p.starts_with("/v1/workspaces/eng/notes") => (200, json!({"notes":[]}).to_string()),
+            p if p.starts_with("/v1/workspaces/eng/sessions") => (200, json!({"sessions":[]}).to_string()),
+            _ => (404, "{}".to_string()),
+        });
+        let opts = |project: &str| JoinOpts {
+            url: format!("http://{}", server.addr), workspace: "eng".into(), token: "frag_ws_testtoken1234567890".into(),
+            topics: Vec::new(), projects: vec![project.into()], ca_cert: None, allow_insecure_http: false,
+        };
+        let taken = join_workspace(&store, &paths, &cfg, opts("app")).unwrap_err().to_string();
+        assert!(taken.contains("already bound to workspace 'ops'"), "{taken}");
+        assert_eq!(load_workspace_state(&paths, "eng").joined_at, None);
+
+        let before = now_ms();
+        join_workspace(&store, &paths, &cfg, opts("web")).unwrap();
+        assert!(load_workspace_state(&paths, "eng").joined_at.is_some_and(|at| at >= before));
     }
 
     #[test]

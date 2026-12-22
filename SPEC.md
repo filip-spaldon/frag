@@ -283,7 +283,9 @@ sessions) unless the search names a session.
   every joined one) and falls back to the last sync, which it says. Messages of a shared session are
   numbered `#0`, `#1`, … as on the server.
 - `memory_write` without `workspace` goes to the folder's team when the role may write and
-  `auto_publish` is not `manual`, else to the personal memory.
+  `auto_publish` is not `manual`, else to the personal memory. While a private session of the
+  project was active in the last day, it stays personal and the reply says so: the server does not
+  know which session calls.
 - The brief passes the secret filter with the user's `redact_patterns` before it is cut, and calls
   itself context, not instructions.
 
@@ -438,7 +440,7 @@ shows a hidden session for good.
 | `↑↓` / `jk` | move |
 | `enter` | open session detail or open a remote snapshot |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
-| `p` | share private session / recover secret-blocked session sync |
+| `p` | make a team session private, share a session, or recover after a secret stop (list and detail) |
 | `e` | rename session |
 | `/` | live full-text search (isolated to active workspace; includes unpulled `[remote]` hits) |
 | `f` | filter: all / Claude / Codex / this folder |
@@ -455,16 +457,20 @@ and never written to `config.toml`, so concurrent terminals stay isolated. When 
 are configured, the top bar shows `[Personal]` `[<ws>]` pills after `◆ frag` (narrow terminals
 collapse unselected workspace pills first, keeping the active pill visible). Switching to a remote
 workspace `W` merges local sessions where `sessions.workspace = W` (with live lock state) and
-unpulled `shared_sessions_cache` snapshots under `SESSION` (with a `[secret blocked]`
-badge), `MODE` (`rw` / `ro` / `priv` / `rw·srv` / `ro·srv`), `LOCK` (`@actor` / `—`), `AGENT`, and
+unpulled `shared_sessions_cache` snapshots under `SESSION`, `STATE` (`team` / `private` /
+`not shared: secret` for local sessions, `rw·srv` / `ro·srv` for snapshots; never dropped on a
+narrow terminal), `LOCK` (`@actor` / `—`), `AGENT`, and
 `LAST ACTIVE`. Pressing `Enter` on a linked `rw` session runs
 `pull_or_fast_forward_session` (fast-forward if clean, read-only detail with `locked by @<actor>
 — read-only` if contended, or `Dialog::Divergence` offering `Pull latest remote & archive local` vs
 `Keep local as private fork`); `Enter` on an unpulled `rw` remote session opens `Dialog::PullRemote`
 (or a read-only preview with `f` private fork when `ro`, locked, or on an `ro` token). Pressing `p`
 on a `secret_blocked` session opens Decision 2A recovery (`Enable redact-on-push & retry sync` or
-`Downgrade session to private`), and `p` on a `private` session opens `Dialog::ShareSession` with
-live Gate 1 pre-flight scanning. `/` search obeys Decision 1A workspace isolation (`Personal` sees
+`Downgrade session to private`), `p` on a shared session makes it private at once, and `p` on a
+`private` session opens `Dialog::ShareSession` (its workspace preselected) with live Gate 1
+pre-flight scanning. The detail view takes `p` too and names the state above the overview, with
+the secret filter's finding for `not shared: secret`. The first shared session of a workspace
+opens a notice, once: what is sent and how to make it private (`frag session share` prints it). `/` search obeys Decision 1A workspace isolation (`Personal` sees
 only `Personal`; `W` searches `W` local sessions plus unpulled `shared_sessions_cache` hits marked
 `[remote]`). `R` inside `W` re-indexes local transcripts and runs workspace sync (`syncing workspace…`).
 
@@ -766,9 +772,17 @@ the non-invasive model:
   token, stores policy metadata, and runs initial sync (`frag workspace sync` refreshes
   incremental notes into `memory_pages`, session headers into `shared_sessions_cache`, and
   workspace assets). The name `personal` is reserved for local sessions: join refuses a remote
-  with that name (any case), and a pull never imports into it. When `auto_publish` is `live` or `review` on a writable project-matched
-  workspace, background extraction runs Gate 1 `Strict` before publishing, silently quarantining
-  notes with secrets.
+  with that name (any case), and a pull never imports into it. When `auto_publish` is `live` or `review`, notes
+  extracted from a shared session of that workspace run Gate 1 `Strict` before publishing, silently
+  quarantining notes with secrets. Notes of a personal session never go to a team by themselves.
+- **What belongs to the team**: everything is personal unless all of this holds when ingest
+  creates the session (`workspace::workspace_of_new_session`): exactly one workspace names a key of
+  the start folder's project in `projects` (git remote, folder name or path; an empty list binds
+  nothing; `join` refuses a project another workspace names), the member can write there, its
+  `auto_publish` is not `manual`, and no record of the session is older than the last `join`
+  (`joined_at` in `workspaces-state.json`). A later `cd`, an import, a continuation frag cannot
+  link and a session indexed again after a purge bind nothing. A private session of a team
+  workspace publishes no memory notes.
 - **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
   `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
   `removed`, to `outbox`: one row per session, never a copy of the text. `rev` grows with every
@@ -776,7 +790,9 @@ the non-invasive model:
   that moment (the user's and the agent's text only, no tool output, through the secret filter and
   the workspace's patterns) and sends it from the first turn that changed since the last upload
   (a hash per turn), so turns taken back in the agent leave the server too. A turn is sent after
-  10 quiet seconds. `409` goes back to what the server has; `410` raises the local `rev`, or,
+  10 quiet seconds after the last record of the session. The home folder is written as `~`. A
+  session without dialog, or one the list hides (§Hidden sessions), is not sent by itself. A private
+  session is never queued as `shared`. `409` goes back to what the server has; `410` raises the local `rev`, or,
   when someone else removed the session, keeps it removed and makes it private here. A failed send
   is repeated after 1, 5, 15, then every 60 minutes; a user action tries at once. `401`/`403` stop
   all uploads of the workspace until `frag workspace join` or a successful `frag workspace sync`.

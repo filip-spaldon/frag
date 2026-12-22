@@ -297,6 +297,7 @@ impl Adapter for CodexAdapter {
                     out.meta.native_id = p.get("id").and_then(Value::as_str).map(str::to_string);
                     if let Some(c) = p.get("cwd").and_then(Value::as_str) {
                         out.meta.cwd = Some(c.to_string());
+                        out.meta.start_cwd.get_or_insert_with(|| c.to_string());
                     }
                     out.meta.source = p.get("source").and_then(Value::as_str).map(str::to_string);
                     if p.get("thread_source").and_then(Value::as_str) == Some(SIDE_CHAT) {

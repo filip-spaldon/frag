@@ -691,6 +691,8 @@ pub enum Dialog {
     Delete(DeleteForm),
     Pick(PickForm),
     Help,
+    /// What a shared session sends, shown with a workspace's first one.
+    ShareNotice(String),
 }
 
 enum Outcome {
@@ -1145,6 +1147,11 @@ impl App {
             .is_some_and(|s| s.sync_status == "secret_blocked")
     }
 
+    pub fn selected_is_shared(&self) -> bool {
+        self.selected()
+            .is_some_and(|s| s.status != "trashed" && s.workspace != "personal" && s.share_mode != "private")
+    }
+
     pub fn selected_can_share(&self) -> bool {
         let has_rw = self.ctx.cfg.workspaces.remote.iter().any(|w| {
             matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin))
@@ -1190,6 +1197,12 @@ impl App {
         };
 
         self.refresh_active_sessions();
+        if let Screen::Detail(d) = &mut self.screen
+            && d.remote_snap.is_none()
+            && let Ok(session) = self.ctx.store.session(&d.session.id)
+        {
+            d.session = session;
+        }
         let filter = |v: View| SessionFilter {
             agent: if let Filter::Agent(a) = self.filter { Some(a) } else { None },
             cwd_prefix: (self.filter == Filter::Cwd).then(|| self.cwd.clone()),
@@ -1323,6 +1336,7 @@ impl App {
             Err(e) => self.error(format!("trash purge failed: {e:#}")),
         }
         self.reload();
+        self.offer_share_notice();
     }
 
     /// Refreshes local transcripts and syncs the active remote workspace (`R` in remote workspace).
@@ -1784,7 +1798,15 @@ impl App {
             return;
         }
         if s.share_mode != "private" {
-            self.info(format!("already shared in {} ({})", s.workspace, s.share_mode));
+            // Sharing less needs no question.
+            match sync::make_private(&self.ctx.store, &s.id) {
+                Ok(()) => {
+                    self.nudge_sync();
+                    self.reload();
+                    self.info(format!("session is private; {} removes its copy", s.workspace));
+                }
+                Err(e) => self.error(format!("making the session private: {e:#}")),
+            }
             return;
         }
         let workspaces: Vec<String> = self
@@ -1800,7 +1822,11 @@ impl App {
             self.error("no rw team workspace configured (run `frag workspace join`)");
             return;
         }
-        let ws_sel = workspaces.iter().position(|w| w == &self.workspace).unwrap_or(0);
+        // A private session of a team goes back to that team unless the user picks another.
+        let ws_sel = [&s.workspace, &self.workspace]
+            .into_iter()
+            .find_map(|name| workspaces.iter().position(|w| w == name))
+            .unwrap_or(0);
         let mut form = ShareSessionForm {
             sid: s.id,
             title: s.title,
@@ -2056,6 +2082,15 @@ impl App {
 
     fn detail_key(&mut self, k: KeyEvent) {
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return;
+        }
+        if self.ctx.cfg.keys.matches(KeyAction::Share, k)
+            && let Screen::Detail(d) = &self.screen
+            && d.remote_snap.is_none()
+        {
+            let id = d.session.id.clone();
+            self.select_session(&id);
+            self.open_share_session();
             return;
         }
         let Screen::Detail(d) = &mut self.screen else { return };
@@ -2324,6 +2359,16 @@ impl App {
                     Outcome::Keep
                 }
             }
+            Dialog::ShareNotice(ws) => {
+                if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+                    if let Err(e) = workspace::mark_share_notice_seen(&self.ctx.paths, ws) {
+                        self.error(format!("{e:#}"));
+                    }
+                    Outcome::Close
+                } else {
+                    Outcome::Keep
+                }
+            }
             Dialog::PullRemote(f) => pull_remote_key(f, k, &self.ctx),
             Dialog::Divergence(f) => divergence_key(f, k),
             Dialog::ShareSession(f) => share_session_key(f, k, &self.ctx),
@@ -2517,10 +2562,7 @@ impl App {
                             }
                             self.finish_share_sync(&f.sid, &f.workspace, true);
                         } else {
-                            if let Err(e) = sync::withdraw(&self.ctx.store, &f.sid)
-                                .and_then(|_| self.ctx.store.set_session_workspace_sync(&f.sid, "private", None, 0, 0))
-                                .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
-                            {
+                            if let Err(e) = sync::make_private(&self.ctx.store, &f.sid) {
                                 f.error = Some(format!("{e:#}"));
                                 self.dialog = Some(Dialog::ShareSession(f));
                                 return;
@@ -2551,6 +2593,8 @@ impl App {
                             .ctx
                             .store
                             .set_session_workspace(&f.sid, &ws_name, "ro")
+                            // Asked for by name: it goes even if the list hides it.
+                            .and_then(|_| self.ctx.store.set_keep(&f.sid))
                             .and_then(|_| self.ctx.store.set_session_redact_on_push(&f.sid, redact))
                             .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
                         {
@@ -2599,7 +2643,7 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::Help | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => {}
+            Dialog::Help | Dialog::ShareNotice(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => {}
         }
     }
 
@@ -3252,6 +3296,8 @@ impl App {
     pub fn tick(&mut self) -> bool {
         if self.active_sessions_checked.elapsed() >= Duration::from_secs(2) {
             self.refresh_active_sessions();
+            // Also after another dialog was in the way.
+            self.offer_share_notice();
         }
         self.tick_live(now_ms());
         self.take_sync_news();
@@ -3306,6 +3352,18 @@ impl App {
             Err(e) => self.error(format!("queueing the upload: {e:#}")),
         }
         self.reload();
+        self.offer_share_notice();
+    }
+
+    /// Opens the notice of a workspace that has its first shared session.
+    fn offer_share_notice(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let unseen = self.ctx.cfg.workspaces.remote.iter().map(|w| &w.name).find(|ws| {
+            sync::any_shared(&self.ctx.store, ws).unwrap_or(false) && !workspace::share_notice_seen(&self.ctx.paths, ws)
+        });
+        self.dialog = unseen.cloned().map(Dialog::ShareNotice);
     }
 
     /// Starts the automatic team sync. It runs on its own thread for as long as the app.
@@ -3324,6 +3382,7 @@ impl App {
         while let Some(news) = self.auto.as_ref().and_then(sync::Auto::news) {
             if news.changed {
                 self.reload();
+                self.offer_share_notice();
             }
             if let Some(problem) = news.problems.first() {
                 self.error(problem.clone());

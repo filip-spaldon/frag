@@ -327,17 +327,24 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 w,
             ))
         } else {
-            Line::from(fit_hints(
-                &[
-                    ("↑↓", "Scroll", 1),
-                    ("PgUp PgDn", "Page", 3),
-                    ("g G", "Start/End", 4),
-                    ("o", "Tool outputs", 2),
-                    ("e", "Rename", 3),
-                    ("esc", "Back", 0),
-                ],
-                w,
-            ))
+            let mut items = vec![
+                ("↑↓", "Scroll", 1),
+                ("PgUp PgDn", "Page", 3),
+                ("g G", "Start/End", 4),
+                ("o", "Tool outputs", 2),
+                ("e", "Rename", 3),
+            ];
+            let s = &d.session;
+            if s.workspace != "personal" {
+                let action = match s.sync_status.as_str() {
+                    "secret_blocked" => "Recover",
+                    _ if s.share_mode == "private" => "Share",
+                    _ => "Private",
+                };
+                items.push((app.ctx.cfg.keys.get(KeyAction::Share), action, 1));
+            }
+            items.push(("esc", "Back", 0));
+            Line::from(fit_hints(&items, w))
         }
     } else {
         let k = &app.ctx.cfg.keys;
@@ -353,6 +360,8 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
         if app.selected_has_secret_blocked() {
             items.push((k.get(KeyAction::Share), "Recover", 1));
+        } else if app.selected_is_shared() {
+            items.push((k.get(KeyAction::Share), "Private", 1));
         } else if app.selected_can_share() {
             items.push((k.get(KeyAction::Share), "Share", 3));
         }
@@ -547,7 +556,7 @@ impl WsCol {
     fn title(self) -> &'static str {
         match self {
             WsCol::Hidden => "Hidden because",
-            WsCol::Mode => "MODE",
+            WsCol::Mode => "STATE",
             WsCol::Lock => "LOCK",
             WsCol::Agent => "AGENT",
             WsCol::LastActive => "LAST ACTIVE",
@@ -556,7 +565,8 @@ impl WsCol {
     fn width(self) -> usize {
         match self {
             WsCol::Hidden => 16,
-            WsCol::Mode => 8,
+            // `not shared: secret`
+            WsCol::Mode => 18,
             WsCol::Lock => 14,
             WsCol::Agent => 12,
             WsCol::LastActive => 13,
@@ -591,7 +601,8 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
         .filter(|c| *c != WsCol::Hidden || hidden)
         .collect();
     let session_w_for = |cols: &[WsCol]| w.saturating_sub(cols.iter().map(|c| c.width() + 2).sum());
-    for drop in [WsCol::Hidden, WsCol::Lock, WsCol::Agent, WsCol::Mode, WsCol::LastActive] {
+    // The state stays: it says whether the team reads the session.
+    for drop in [WsCol::Hidden, WsCol::Lock, WsCol::Agent, WsCol::LastActive] {
         if drop.sort_col() == Some(app.sort.col) {
             continue;
         }
@@ -627,10 +638,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
             let (title_cell, cells_tail) = match row {
                 ListRow::Local { session: s, locked_by, lock_expires_at } => {
                     let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
-                    let badge = match s.sync_status.as_str() {
-                        "secret_blocked" => Some((" [secret blocked]", theme::err())),
-                        _ => session_badge(app, &s.id),
-                    };
+                    let badge = session_badge(app, &s.id);
                     let badge_w = badge.map_or(0, |(b, _)| b.chars().count());
                     let title_room = session_w.saturating_sub(2 + badge_w);
                     let mut spans = vec![
@@ -647,11 +655,11 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                                 theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_string(),
                                 theme::warn(),
                             )),
-                            WsCol::Mode => match s.share_mode.as_str() {
-                                "rw" => Cell::from(Span::styled("rw", theme::ok())),
-                                "ro" => Cell::from(Span::styled("ro", accent())),
-                                _ => Cell::from(Span::styled("priv", theme::dim())),
-                            },
+                            WsCol::Mode => Cell::from(match s.share_mode.as_str() {
+                                "private" => Span::styled("private", theme::dim()),
+                                _ if s.sync_status == "secret_blocked" => Span::styled("not shared: secret", theme::err()),
+                                _ => Span::styled("team", theme::ok()),
+                            }),
                             WsCol::Lock => {
                                 if let Some(actor) = active_lock_actor(locked_by.as_deref(), *lock_expires_at, now) {
                                     Cell::from(Span::styled(truncate(&format!("@{actor}"), 13), theme::warn()))
@@ -936,6 +944,22 @@ fn draw_detail(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     draw_detail_conv(f, conv, block, tight, &d.lines, d.scroll, d.view_h);
 }
 
+/// The state of a team workspace's session, with the reason when the filter keeps it here.
+fn sharing_line(app: &App, s: &SessionRow) -> Option<Line<'static>> {
+    if s.workspace == "personal" {
+        return None;
+    }
+    Some(match s.share_mode.as_str() {
+        "private" => Line::styled("private · this session stays on this machine", theme::dim()),
+        _ if s.sync_status == "secret_blocked" => {
+            let reason = crate::sync::blocked_reason(&app.ctx.store, &s.workspace, &s.id).ok().flatten();
+            let reason = reason.map(|r| format!(" · {r}")).unwrap_or_default();
+            Line::styled(format!("not shared: secret{reason}"), theme::err())
+        }
+        _ => Line::styled(format!("team · {}", s.workspace), theme::ok()),
+    })
+}
+
 fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detail) -> (Rect, Block<'static>, bool) {
     let now = now_ms();
     let view = app.view.title();
@@ -964,6 +988,18 @@ fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detai
         rest
     } else {
         body
+    };
+
+    // Whether the team reads this session, on every screen size.
+    let body = match sharing_line(app, s).filter(|_| d.remote_snap.is_none()) {
+        Some(line) => {
+            let lines = wrap_line(&line, (body.width as usize).saturating_sub(2));
+            let [state, rest] = Layout::vertical([Constraint::Length(lines.len().min(3) as u16), Constraint::Min(1)]).areas(body);
+            let lines: Vec<Line> = lines.into_iter().map(|mut l| { l.spans.insert(0, Span::raw("  ")); l }).collect();
+            f.render_widget(Paragraph::new(lines), state);
+            rest
+        }
+        None => body,
     };
 
     // Overview and segments give way to the conversation on short terminals.
@@ -1252,6 +1288,11 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Publish(p) => return draw_publish(f, p, area),
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
         Dialog::Setup(s) => return draw_setup(f, s, area),
+        Dialog::ShareNotice(ws) => {
+            let text = crate::workspace::share_notice(ws, app.ctx.cfg.keys.get(KeyAction::Share));
+            let lines = vec![Line::raw(text), Line::raw(""), Line::from(hints(&[("enter", "OK"), ("esc", "Close")]))];
+            ("Shared with the team", false, lines, 72, 10)
+        }
         Dialog::Help => {
             let k = &app.ctx.cfg.keys;
             let sort_pair = format!("{}  {}", k.get(KeyAction::Sort), k.get(KeyAction::SortDir));
@@ -1270,7 +1311,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 (sort_pair, "Sort by the next column / reverse the order"),
                 (k.get(KeyAction::Usage).into(), "Usage & live quotas for every agent"),
                 (k.get(KeyAction::Workspace).into(), "Switch active workspace (process-local)"),
-                (k.get(KeyAction::Share).into(), "Share private session / recover secret-blocked sync"),
+                (k.get(KeyAction::Share).into(), "Make a session private or share it / recover after a secret"),
                 (k.get(KeyAction::Settings).into(), "Settings: instructions, memory, workspaces, crews, keys, config"),
                 (view_pair, "Views: Active / Archived / Hidden / Trash"),
                 (k.get(KeyAction::Details).into(), "Details (o shows tool outputs)"),

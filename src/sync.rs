@@ -93,8 +93,17 @@ struct Row {
     next_at: i64,
 }
 
-/// Records what the server should hold. The newest wish wins and is tried at once.
+/// Records what the server should hold. The newest wish wins and is tried at once. A private
+/// session never enters the queue: `share` says otherwise first.
 pub fn want(store: &Store, ws: &str, kind: Kind, key: &str, want: Want) -> Result<()> {
+    let private: bool = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND share_mode='private')",
+        [key],
+        |r| r.get(0),
+    )?;
+    if want == Want::Shared && private {
+        return Ok(());
+    }
     store.conn.execute(
         "INSERT INTO outbox (workspace, kind, key, want, rev) VALUES (?1,?2,?3,?4,1)
          ON CONFLICT(workspace, kind, key) DO UPDATE SET
@@ -102,6 +111,21 @@ pub fn want(store: &Store, ws: &str, kind: Kind, key: &str, want: Want) -> Resul
         params![ws, kind.as_str(), key, want.as_str()],
     )?;
     Ok(())
+}
+
+/// Gives a session to a team and queues its upload.
+pub fn share(store: &Store, key: &str, ws: &str) -> Result<()> {
+    store.set_session_workspace(key, ws, "ro")?;
+    store.set_session_sync_status(key, "")?;
+    want(store, ws, Kind::Session, key, Want::Shared)
+}
+
+/// Stops sharing a session: the server's copy is removed and nothing queues it again. It stays
+/// in its workspace.
+pub fn make_private(store: &Store, key: &str) -> Result<()> {
+    withdraw(store, key)?;
+    store.set_session_workspace_sync(key, "private", None, 0, 0)?;
+    store.set_session_sync_status(key, "")
 }
 
 /// Queues the removal of a session from every workspace it was queued for.
@@ -112,6 +136,15 @@ pub fn withdraw(store: &Store, key: &str) -> Result<()> {
         want(store, &ws, Kind::Session, key, Want::Removed)?;
     }
     Ok(())
+}
+
+/// True when a session was ever queued for the team.
+pub fn any_shared(store: &Store, ws: &str) -> Result<bool> {
+    Ok(store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE workspace=?1 AND want='shared')",
+        [ws],
+        |r| r.get(0),
+    )?)
 }
 
 /// Why the server does not hold what was last asked for, or `None` when it does.
@@ -126,6 +159,19 @@ pub fn waiting(store: &Store, ws: &str, key: &str) -> Result<Option<String>> {
         |r| r.get(0),
     )?;
     Ok(Some(error.unwrap_or_else(|| "it is sent after 10 quiet seconds".into())))
+}
+
+/// What the secret filter found in a session it keeps local.
+pub fn blocked_reason(store: &Store, ws: &str, key: &str) -> Result<Option<String>> {
+    Ok(store
+        .conn
+        .query_row(
+            "SELECT last_error FROM outbox WHERE workspace=?1 AND kind='session' AND key=?2",
+            params![ws, key],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 /// True when the periodic sync of a workspace should run.
@@ -171,6 +217,23 @@ fn flush_at(store: &Store, paths: &Paths, cfg: &Config, ws: &str, now: i64) -> R
     // Explicitly: a child another thread is just starting may still hold the descriptor.
     lock.unlock()?;
     Ok(out)
+}
+
+/// `text` with every path under `home` written from `~`.
+fn shorten_home(text: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return text.to_string();
+    }
+    let mut parts = text.split(home);
+    let mut out = parts.next().unwrap_or("").to_string();
+    for part in parts {
+        // `/home/ann` is not part of `/home/anna`.
+        let longer = part.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_');
+        out.push_str(if longer { home } else { "~" });
+        out.push_str(part);
+    }
+    out
 }
 
 fn short(key: &str) -> &str {
@@ -279,8 +342,12 @@ impl Queue<'_> {
                     want(self.store, self.ws, Kind::Session, key, Want::Removed)?;
                     continue;
                 }
+                // Nothing of a session the list hides (a one-shot run, no reply) goes out by itself.
+                if session.hidden.is_some() && row.sent.rev == 0 {
+                    return Ok(Next::Row);
+                }
                 let redact = session.redact_on_push || self.meta.secret_policy.eq_ignore_ascii_case("redact");
-                let (print, last_turn) = self.print(&session, redact)?;
+                let Some((print, last_turn)) = self.print(&session, redact)? else { return Ok(Next::Row) };
                 if row.sent.print != print {
                     if last_turn.is_some_and(|at| self.now - at < QUIET_MS) {
                         return Ok(Next::Row);
@@ -357,7 +424,8 @@ impl Queue<'_> {
                     }
                     self.done(key, row.rev, &mut row.sent)?;
                 }
-                401 | 403 => {
+                // Not 403: a role that may not share can still read.
+                401 => {
                     let why = format!(
                         "workspace '{}' rejected the token (HTTP {status}); run `frag workspace join` again",
                         self.ws
@@ -408,6 +476,10 @@ impl Queue<'_> {
         sent.blocked = sent.print.clone();
         self.save(key, sent)?;
         self.store.set_session_sync_status(key, "secret_blocked")?;
+        self.store.conn.execute(
+            "UPDATE outbox SET last_error=?3 WHERE workspace=?1 AND kind='session' AND key=?2",
+            params![self.ws, key, findings.join(", ")],
+        )?;
         out.problems.push(format!("{}: secret_blocked: {}", short(key), findings.join(", ")));
         Ok(())
     }
@@ -422,24 +494,36 @@ impl Queue<'_> {
         Ok(())
     }
 
-    /// What the upload depends on, without reading the text, and when the last turn was.
-    fn print(&self, session: &SessionRow, redact: bool) -> Result<(String, Option<i64>)> {
+    /// What the upload depends on, without reading the text, and when the session last did
+    /// something (a running tool keeps a turn unfinished). `None` while there is no dialog.
+    fn print(&self, session: &SessionRow, redact: bool) -> Result<Option<(String, Option<i64>)>> {
         let (count, max, chars, last): (i64, i64, i64, Option<i64>) = self.store.conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(i.id),0), COALESCE(SUM(LENGTH(i.text)),0), MAX(i.ts)
+            "SELECT COUNT(*) FILTER (WHERE i.kind IN ('user','assistant')),
+                    COALESCE(MAX(i.id) FILTER (WHERE i.kind IN ('user','assistant')),0),
+                    COALESCE(SUM(LENGTH(i.text)) FILTER (WHERE i.kind IN ('user','assistant')),0),
+                    MAX(MAX(COALESCE(i.ts,0)), COALESCE(MAX(g.last_activity_at),0))
              FROM items i JOIN segments g ON g.id=i.segment_id
-             WHERE g.session_id=?1 AND i.kind IN ('user','assistant')",
+             WHERE g.session_id=?1",
             [&session.id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        if count == 0 {
+            return Ok(None);
+        }
         let patterns = serde_json::to_string(&(&self.meta.extra_patterns, &self.cfg.memory.redact_patterns))?;
         let state = format!("{count} {max} {chars} {redact} {} {patterns}", session.title);
-        Ok((workspace::fnv1a_128_hex(state.as_bytes()), last))
+        Ok(Some((workspace::fnv1a_128_hex(state.as_bytes()), last)))
     }
 
     /// The dialog through the secret filter, or what the filter refused.
     fn build(&self, session: &SessionRow, redact: bool) -> Result<std::result::Result<Upload, Vec<String>>> {
         let fw: Firewall = workspace::build_firewall(&self.meta.extra_patterns, &self.cfg.memory.redact_patterns);
-        let (title, summary, turns) = workspace::build_session_turns_from_store(self.store, &session.id)?;
+        let (mut title, mut summary, mut turns) = workspace::build_session_turns_from_store(self.store, &session.id)?;
+        // The home folder's path names the user.
+        let home = self.paths.home.to_string_lossy();
+        for text in [&mut title, &mut summary].into_iter().chain(turns.iter_mut().map(|t| &mut t.text)) {
+            *text = shorten_home(text, &home);
+        }
         let clean = match workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, redact)? {
             Ok(clean) => clean,
             Err(findings) => return Ok(Err(findings)),
@@ -589,7 +673,7 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, RemoteWorkspaceCfg};
+    use crate::config::{self, AutoPublishMode, RemoteWorkspaceCfg};
     use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta};
     use crate::store::SegmentUpsert;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -797,8 +881,12 @@ mod tests {
         }
 
         fn server_texts(&self) -> Option<Vec<String>> {
+            self.server_texts_of(&self.sid)
+        }
+
+        fn server_texts_of(&self, sid: &str) -> Option<Vec<String>> {
             let hub = self.hub.lock().unwrap();
-            let (_, turns) = hub.sessions.get(&self.sid)?;
+            let (_, turns) = hub.sessions.get(sid)?;
             Some(turns.iter().map(|t| t["text"].as_str().unwrap().to_string()).collect())
         }
 
@@ -1077,6 +1165,15 @@ mod tests {
     }
 
     #[test]
+    fn a_role_that_may_not_share_still_reads() {
+        let t = team();
+        t.hub.lock().unwrap().refuse = Some(403);
+        let done = t.flush();
+        assert!(done.stopped.is_none() && done.problems[0].contains("403"), "{done:?}");
+        assert!(due(&workspace::load_workspace_state(&t.paths, "eng"), 5, now_ms()));
+    }
+
+    #[test]
     fn periodic_sync_is_due_after_the_interval() {
         let mut meta = WorkspaceRuntimeMeta::default();
         assert!(due(&meta, 5, 1_000_000));
@@ -1180,5 +1277,214 @@ mod tests {
         let done = t.flush();
         assert_eq!(done.removed, 1, "{done:?}");
         assert_eq!(hits("pelican"), 0);
+    }
+
+    /// A temporary home joined to "eng" an hour ago with the project "app" bound.
+    fn bound() -> Team {
+        let mut t = team();
+        t.cfg.workspaces.remote[0].projects = vec!["app".into()];
+        config::save_remote_workspace(&t.paths, &t.cfg.workspaces.remote[0]).unwrap();
+        t.cfg = Config::load(&t.paths).unwrap();
+        let meta = WorkspaceRuntimeMeta { joined_at: Some(now_ms() - 3_600_000), ..Default::default() };
+        workspace::save_workspace_state(&t.paths, "eng", meta).unwrap();
+        t.store.set_index_since(0).unwrap();
+        // The session `team` made is not part of these tests.
+        t.store.conn.execute("DELETE FROM outbox", []).unwrap();
+        t
+    }
+
+    const NATIVE: &str = "0190b000-0000-7000-8000-000000000001";
+    /// Long enough that the session is not hidden as one without a reply.
+    const ANSWER: &str = "The pelican counts its fish twice; I changed the loop so that it counts them only once.";
+
+    fn iso(ms: i64) -> String {
+        chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    fn user(cwd: &Path, ts: i64, text: &str) -> Value {
+        json!({"type":"user","uuid":format!("u{ts}{}", text.len()),"timestamp":iso(ts),"cwd":cwd,"message":{"role":"user","content":text}})
+    }
+
+    fn assistant(cwd: &Path, ts: i64, content: Value) -> Value {
+        json!({"type":"assistant","uuid":format!("a{ts}"),"timestamp":iso(ts),"cwd":cwd,"message":{"role":"assistant","content":content}})
+    }
+
+    impl Team {
+        /// Writes (appends to) a Claude transcript and indexes it as frag does.
+        fn native(&self, id: &str, records: &[Value]) -> Option<SessionRow> {
+            let path = self.paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            for record in records {
+                writeln!(file, "{record}").unwrap();
+            }
+            let report = ingest::run(&self.store, &self.paths, &self.cfg, false).unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            let sid = self.store.segment(&format!("claude:{id}")).unwrap()?.session_id?;
+            Some(self.store.session(&sid).unwrap())
+        }
+
+        fn queued(&self) -> Vec<(String, String)> {
+            let mut st = self.store.conn.prepare("SELECT key, want FROM outbox").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+        }
+
+        fn folder(&self, name: &str) -> std::path::PathBuf {
+            self.dir.path().join(name)
+        }
+    }
+
+    #[test]
+    fn session_in_a_bound_folder_is_shared_after_ten_quiet_seconds() {
+        let t = bound();
+        let app = t.folder("app");
+        let now = now_ms();
+        let session = t.native(NATIVE, &[
+            user(&app, now, &format!("fix the pelican in {}/app/src", t.paths.home.display())),
+            assistant(&app, now, json!([
+                {"type":"thinking","thinking":"secret reasoning"},
+                {"type":"text","text":format!("Fixed. It lives under {}.", t.paths.home.display())},
+                {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}},
+            ])),
+            json!({"type":"user","uuid":"r1","timestamp":iso(now + 3_000),"cwd":&app,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"private tool output"}]}}),
+        ]).unwrap();
+        assert_eq!((session.workspace.as_str(), session.share_mode.as_str()), ("eng", "ro"));
+        assert_eq!(t.queued(), [(session.id.clone(), "shared".to_string())]);
+        // The tool result is the last thing that happened: half turns are not sent.
+        assert_eq!(t.flush_at(now + 11_000).sent, 0);
+        assert_eq!(t.flush_at(now + 13_000).sent, 1);
+        let sent = t.requests().pop().unwrap().2;
+        let text = sent.to_string();
+        for absent in ["secret reasoning", "private tool output", "cargo test", &t.paths.home.display().to_string()] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+        let turns: Vec<_> = sent["turns"].as_array().unwrap().iter().map(|turn| turn["text"].as_str().unwrap()).collect();
+        assert_eq!(turns, ["fix the pelican in ~/app/src", "Fixed. It lives under ~."]);
+    }
+
+    #[test]
+    fn cd_into_a_bound_folder_shares_nothing() {
+        let t = bound();
+        let (mine, app) = (t.folder("mine"), t.folder("app"));
+        let now = now_ms();
+        let moved = json!({"type":"system","subtype":"local_command","uuid":"m1","timestamp":iso(now),"cwd":&app,"content":"<local-command-stdout>Moved to app</local-command-stdout>"});
+        // Indexed only after the move, and again later.
+        let session = t.native(NATIVE, &[user(&mine, now, "a private question"), moved, user(&app, now, "now in the team folder")]).unwrap();
+        let session = t.native(NATIVE, &[user(&app, now, "one more question there")]).unwrap_or(session);
+        assert_eq!(session.cwd, app.to_string_lossy());
+        assert_eq!(session.workspace, "personal");
+        assert!(t.queued().is_empty());
+    }
+
+    #[test]
+    fn earlier_sessions_are_not_shared_by_joining() {
+        let t = bound();
+        let app = t.folder("app");
+        let now = now_ms();
+        let day = 86_400_000;
+        // Started before the join, continued after it.
+        let old = t.native(NATIVE, &[user(&app, now - day, "an old question"), user(&app, now, "still going on")]).unwrap();
+        assert_eq!(old.workspace, "personal");
+        // A new file that carries over an older history (a fork) is older too.
+        let fork = "0190b000-0000-7000-8000-000000000002";
+        let forked = t.native(fork, &[user(&app, now, "forked here"), user(&app, now - day, "copied history")]).unwrap();
+        assert_eq!(forked.workspace, "personal");
+        assert!(t.queued().is_empty());
+        // Without a join time nothing is bound.
+        workspace::save_workspace_state(&t.paths, "eng", WorkspaceRuntimeMeta::default()).unwrap();
+        let later = "0190b000-0000-7000-8000-000000000003";
+        assert_eq!(t.native(later, &[user(&app, now, "no join time")]).unwrap().workspace, "personal");
+    }
+
+    #[test]
+    fn a_workspace_that_may_not_take_sessions_binds_none() {
+        for (role, publish) in [("ro", AutoPublishMode::Live), ("rw", AutoPublishMode::Manual)] {
+            let mut t = bound();
+            t.cfg.workspaces.remote[0].role = role.into();
+            t.cfg.workspaces.remote[0].auto_publish = publish;
+            let session = t.native(NATIVE, &[user(&t.folder("app"), now_ms(), "hello there")]).unwrap();
+            assert_eq!(session.workspace, "personal", "{role}");
+            assert!(t.queued().is_empty());
+        }
+    }
+
+    #[test]
+    fn private_session_never_enters_the_queue() {
+        let t = bound();
+        let app = t.folder("app");
+        let now = now_ms();
+        let session = t.native(NATIVE, &[user(&app, now, "a question"), assistant(&app, now, json!([{"type":"text","text":ANSWER}]))]).unwrap();
+        assert_eq!(t.flush_at(now + 11_000).sent, 1);
+        t.requests();
+        make_private(&t.store, &session.id).unwrap();
+        let row = t.store.session(&session.id).unwrap();
+        assert_eq!((row.workspace.as_str(), row.share_mode.as_str(), row.remote_snap_id), ("eng", "private", None));
+        assert_eq!(t.queued(), [(session.id.clone(), "removed".to_string())]);
+        assert_eq!(t.flush_at(now + 12_000).removed, 1);
+        assert_eq!(t.server_texts_of(&session.id), None);
+        t.requests();
+        // New turns and a stray wish change nothing.
+        t.native(NATIVE, &[user(&app, now, "more, in private")]);
+        want(&t.store, "eng", Kind::Session, &session.id, Want::Shared).unwrap();
+        assert_eq!(t.queued(), [(session.id.clone(), "removed".to_string())]);
+        assert_eq!(t.flush_at(now + 60_000).sent, 0);
+        assert!(t.requests().is_empty());
+        // A session that was never shared gets no entry at all.
+        let other = t.store.create_session_in("Kept", "", "frag", "eng", "private").unwrap();
+        want(&t.store, "eng", Kind::Session, &other, Want::Shared).unwrap();
+        assert_eq!(t.queued().len(), 1);
+    }
+
+    #[test]
+    fn a_purged_session_that_is_indexed_again_stays_personal() {
+        let t = bound();
+        let app = t.folder("app");
+        let session = t.native(NATIVE, &[user(&app, now_ms(), "a question")]).unwrap();
+        make_private(&t.store, &session.id).unwrap();
+        t.store.purge_session(&session.id).unwrap();
+        let again = t.native(NATIVE, &[]).unwrap();
+        assert_ne!(again.id, session.id);
+        assert_eq!(again.workspace, "personal");
+        assert_eq!(t.queued(), [(session.id, "removed".to_string())]);
+    }
+
+    #[test]
+    fn a_continuation_frag_cannot_link_stays_personal() {
+        let t = bound();
+        let session = t.native(NATIVE, &[user(&t.folder("app"), now_ms(), "[frag:9c1e44d0] Call handoff first.\nGo on")]).unwrap();
+        assert_eq!(session.workspace, "personal");
+        assert!(t.queued().is_empty());
+    }
+
+    #[test]
+    fn hidden_and_empty_sessions_wait() {
+        let t = team();
+        t.store.conn.execute("UPDATE sessions SET hidden='one_shot' WHERE id=?1", [&t.sid]).unwrap();
+        assert_eq!(t.flush().sent, 0);
+        t.store.set_keep(&t.sid).unwrap();
+        assert_eq!(t.flush().sent, 1);
+        let empty = t.store.create_session_in("untitled", "", "frag", "eng", "ro").unwrap();
+        want(&t.store, "eng", Kind::Session, &empty, Want::Shared).unwrap();
+        t.requests();
+        assert_eq!(t.flush().sent, 0);
+        assert!(t.requests().is_empty());
+    }
+
+    #[test]
+    fn uncleanable_secret_stays_local() {
+        let t = bound();
+        let app = t.folder("app");
+        let now = now_ms();
+        let key = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0".repeat(2));
+        let session = t.native(NATIVE, &[
+            user(&app, now, &format!("use the token {key}")),
+            assistant(&app, now, json!([{"type":"text","text":ANSWER}])),
+        ]).unwrap();
+        let done = t.flush_at(now + 11_000);
+        assert_eq!(done.sent, 0, "{done:?}");
+        assert!(t.requests().is_empty());
+        assert_eq!(t.store.session(&session.id).unwrap().sync_status, "secret_blocked");
+        let reason = blocked_reason(&t.store, "eng", &session.id).unwrap().unwrap();
+        assert!(reason.contains("turn 1") && !reason.contains(&key), "{reason}");
     }
 }

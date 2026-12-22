@@ -320,7 +320,7 @@ sessions) unless the search names a session.
 |---|---|---|
 | `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
 | `project_brief` | `goal?`, `cwd?` | at most 6,000 characters, with short rules and names first. In a team-bound folder, fetches the server brief (≤ 2 s). Temporary availability failures can use a stored copy with its age. Local context includes project notes, goal hits and three newest sessions |
-| `skill_read` | `name`, `workspace?`, `cwd?` | Teammate-authored `SKILL.md`, quoted and named as team content to use only as far as it serves the user's request, and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes) |
+| `skill_read` | `name`, `workspace?`, `cwd?` | Teammate-authored `SKILL.md`, quoted and named as team content to use only as far as it serves the user's request, and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes). A text over the limit ends with `[truncated: true; …]` and names the file with the rest |
 | `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
 | `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `cwd?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `session`, `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
@@ -345,7 +345,9 @@ sessions) unless the search names a session.
   in this project during the last day. Automatic `memory_write` uses the same privacy check.
   A stored brief is scoped to the server URL, workspace ID and bound project key. Leaving clears
   that workspace's briefs. Only network failures and 5xx responses permit use of a stored copy
-  with its age (for example, `from 3 h ago`). The live brief, cached team content in a local brief
+  with its age (for example, `from 3 h ago`). Whatever fails without a copy to use (a refusal, an answer
+  that is no brief, a certificate) gives the local brief with one line on what failed, in frag's words
+  and never the server's. A brief that does not fit is cut by section, and each cut ends with `…`. The live brief, cached team content in a local brief
   and team skills share the same teammate attribution and quoting. Unbound folders use only local
   context. The local brief matches notes against all project keys, including git worktrees.
 
@@ -984,8 +986,14 @@ the non-invasive model:
   `outbox` rows and resets its sessions to `personal`/`private` in one transaction, noting that
   already shared sessions stay with the team. Leaving checks pending removals again in the
   transaction that removes the rows. A withdrawal belongs to its server URL and upload actor.
-  An identity mismatch keeps it queued and names the required actor and server. Leaving or
-  joining as a different actor reports withdrawals that still need that identity. A private
+  Leaving names withdrawals that wait, and joining as another identity is refused while the present
+  one still has some. After a rejoin under another URL or actor the outbox row starts anew for that
+  identity and is uploaded there; what the earlier one was sent stays noted in the row
+  (`sent_json.others`) and counts again when that identity comes back. Making the session private
+  withdraws the present identity's copy at once. The earlier copy waits for its own identity:
+  `frag workspace ls`, the session's share line and leaving name it. The same server under a new URL is
+  recognized by the snapshot ID it shows or returns to the same actor; then the copy moves along and
+  nothing is left behind. A private
   session of a team workspace publishes no memory notes.
 - **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
   `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
@@ -1022,14 +1030,16 @@ the non-invasive model:
   once. `401` on either upload or pull stops sync of the workspace (`auth_error`) until
   `frag workspace join` or a successful `frag workspace sync`. A file lock
   (`sync-locks/<workspace>` in frag's data directory) serializes pulls, uploads, joins and
-  departures. Request bodies use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
+  departures. A pull and an explicit sync wait up to 1 second for it, then say that a sync is already
+  running and go on with the next workspace; a skipped pull is tried again at the next round. Request bodies use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
   never `/tmp`; dropping the sync worker cancels any in-flight `curl` promptly without recording a
   failure. A background thread flushes every 10 seconds in the open TUI and in every running agent
   host (including new sessions); every `auto_sync_mins` (5, `0` = off) it also indexes new
   transcripts and pulls from the server. Before an agent opens, the host (or the window in herdr
   mode) pulls due workspaces for at most 2 seconds, then opens with what is cached. The drawing
   thread stays responsive during host startup and readiness waiting, `R`, Settings sync and note
-  publishing.
+  publishing. When an agent is ready while a dialog, a search or a crew window is open, frag only says
+  so: the agent takes no screen from them.
   `frag session share` flushes in the foreground; `frag workspace sync` and `R` flush immediately,
   retrying waiting removals and shares without backoff or quiet delays.
 - **A teammate's session** (`src/teammate.rs`) is continued as the user's own: a new session that

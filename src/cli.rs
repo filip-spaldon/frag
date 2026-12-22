@@ -1103,9 +1103,12 @@ pub fn usage(agent: Option<String>, json: bool) -> Result<()> {
 }
 
 pub fn workspace_ls() -> Result<()> {
-    let ctx = Ctx::open()?;
+    workspace_ls_io(&Ctx::open()?, &mut std::io::stdout().lock())
+}
+
+fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
     if ctx.cfg.workspaces.remote.is_empty() {
-        println!("no remote workspaces configured (run `frag workspace join <url> --workspace <id> --token <tok>`)");
+        writeln!(out, "no remote workspaces configured (run `frag workspace join <url> --workspace <id> --token <tok>`)")?;
         return Ok(());
     }
     let tokens = config::load_workspace_tokens(&ctx.paths);
@@ -1122,7 +1125,8 @@ pub fn workspace_ls() -> Result<()> {
         };
         let topics = if ws.topics.is_empty() { "-".to_string() } else { ws.topics.join(",") };
         let projects = if ws.projects.is_empty() { "-".to_string() } else { ws.projects.join(",") };
-        println!(
+        writeln!(
+            out,
             "{active} {:<16} role={:<5} publish={:<6} {tok_state:<13} topics={:<16} projects={:<16} {}",
             plain(&ws.name),
             plain(&ws.role),
@@ -1130,7 +1134,14 @@ pub fn workspace_ls() -> Result<()> {
             plain(&topics),
             plain(&projects),
             plain(&ws.url),
-        );
+        )?;
+        let left = sync::left_behind(&ctx.store.conn, &ws.name)?;
+        if !left.is_empty() {
+            let count = sync::withdrawn_sessions(&left);
+            let sessions = if count == 1 { "session is" } else { "sessions are" };
+            let accounts = sync::withdrawal_identities(&left);
+            writeln!(out, "    {count} private {sessions} still shared: only {} can remove it (join as that account)", plain(&accounts))?;
+        }
     }
     Ok(())
 }
@@ -1178,23 +1189,43 @@ pub fn workspace_join(
 }
 
 pub fn workspace_sync(name: Option<String>) -> Result<()> {
-    let ctx = Ctx::open()?;
-    let reports = workspace::sync_all_workspaces(&ctx.store, &ctx.paths, &ctx.cfg, name.as_deref())?;
-    if reports.is_empty() {
-        println!("no remote workspaces configured");
-        return Ok(());
+    workspace_sync_io(&Ctx::open()?, name, &mut std::io::stdout().lock())
+}
+
+fn workspace_sync_io(ctx: &Ctx, name: Option<String>, out: &mut impl std::io::Write) -> Result<()> {
+    let names = name.map_or_else(|| ctx.cfg.workspaces.remote.iter().map(|ws| ws.name.clone()).collect(), |name| vec![name]);
+    if names.is_empty() {
+        writeln!(out, "no remote workspaces configured")?;
     }
-    for r in reports {
-        println!(
-            "{:<16} notes_synced={}  sessions_synced={}",
-            plain(&r.workspace),
-            r.notes_synced,
-            r.sessions_synced,
-        );
-        let queue = sync::flush_now(&ctx.store, &ctx.paths, &ctx.cfg, &r.workspace)?;
-        for problem in queue.stopped.iter().chain(&queue.problems) {
-            println!("  {}", plain(problem));
+    let mut busy = Vec::new();
+    for ws in names {
+        let reports = match workspace::sync_all_workspaces(&ctx.store, &ctx.paths, &ctx.cfg, Some(&ws)) {
+            // Another process does it; the other workspaces still get their turn.
+            Err(e) if e.is::<workspace::SyncBusy>() => {
+                busy.push(ws);
+                continue;
+            }
+            reports => reports?,
+        };
+        for r in reports {
+            writeln!(
+                out,
+                "{:<16} notes_synced={}  sessions_synced={}",
+                plain(&r.workspace),
+                r.notes_synced,
+                r.sessions_synced,
+            )?;
+            let queue = sync::flush_now(&ctx.store, &ctx.paths, &ctx.cfg, &r.workspace)?;
+            if queue.busy {
+                busy.push(r.workspace);
+            }
+            for problem in queue.stopped.iter().chain(&queue.problems) {
+                writeln!(out, "  {}", plain(problem))?;
+            }
         }
+    }
+    if !busy.is_empty() {
+        bail!("{}: {}", plain(&busy.join(", ")), workspace::SyncBusy);
     }
     Ok(())
 }
@@ -1217,7 +1248,7 @@ fn workspace_rm_io(
 ) -> Result<()> {
     let trimmed = name.trim();
     let withdrawals = sync::pending_withdrawals(&ctx.store.conn, trimmed)?;
-    let pending = withdrawals.len();
+    let pending = sync::withdrawn_sessions(&withdrawals);
     if pending > 0 {
         let noun = if pending == 1 { "session" } else { "sessions" };
         let verb = if pending == 1 { "is" } else { "are" };
@@ -1899,6 +1930,32 @@ mod tests {
             [&sid],
         ).unwrap();
         let ctx = Ctx { paths: paths.clone(), cfg, store };
+
+        // A copy that only an earlier account can remove is named.
+        let mut out = Vec::new();
+        workspace_ls_io(&ctx, &mut out).unwrap();
+        assert!(!String::from_utf8(out).unwrap().contains("still shared"));
+        let saved = r#"{"rev":0,"others":[{"rev":1,"sent":{"rev":1,"destination":{"url":"http://old","actor":"alice"}}}]}"#;
+        let queue = |sent: &str| ctx.store.conn.execute("UPDATE outbox SET sent_json=?1", [sent]).unwrap();
+        queue(saved);
+        let mut out = Vec::new();
+        workspace_ls_io(&ctx, &mut out).unwrap();
+        let listed = String::from_utf8(out).unwrap();
+        assert!(listed.contains("1 private session is still shared: only alice at http://old can remove it"), "{listed}");
+        queue(r#"{"rev":1}"#);
+
+        // A sync elsewhere is said, and does not hold back the next workspace.
+        config::save_remote_workspace(&paths, &config::RemoteWorkspaceCfg { name: "ops".into(), ..ws.clone() }).unwrap();
+        config::save_workspace_token(&paths, "ops", "frag_ws_tok").unwrap();
+        let two = Ctx { paths: paths.clone(), cfg: Config::load(&paths).unwrap(), store: Store::open_in_memory().unwrap() };
+        let lock = sync::workspace_lock(&paths, "eng").unwrap();
+        lock.try_lock().unwrap();
+        let mut out = Vec::new();
+        let err = workspace_sync_io(&two, Some("eng".into()), &mut out).unwrap_err().to_string();
+        assert!(err.contains("eng: workspace sync is already running"), "{err}");
+        let err = workspace_sync_io(&two, None, &mut out).unwrap_err().to_string();
+        assert!(!err.contains("already running"), "ops was not asked: {err}");
+        drop(lock);
 
         // Non-interactive: refuses, names count + stays on server + what to do; leaves workspace untouched.
         let mut out = Vec::new();

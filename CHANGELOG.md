@@ -11,6 +11,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   A crew made from a shared session keeps the earlier dialog on the server.
 - `p` on the Crew row (or `frag crew new --session S --private`) goes on with a shared session in private and withdraws it.
 - `frag server init` writes `deploy/backup.sh` and `deploy/restore.sh`, and its README uses them.
+- After joining a team again with another address or account, shared sessions sync there. What only the earlier account
+  can remove is named in `frag workspace ls` and on the session.
+- A team server that refuses or answers nonsense no longer costs an agent its local brief; a brief that fits is never
+  cut, and cut briefs and skills say so.
+- A sync waits a moment for another one, and a busy workspace does not hold back the others. An agent that becomes ready
+  no longer takes the screen from an open dialog.
 - Team withdrawals stay pending until frag-server confirms them for the server and actor that
   uploaded the session. Leaving checks pending withdrawals before removing the workspace.
 - Starting an agent in a background host keeps keyboard input and redraws responsive during team sync.

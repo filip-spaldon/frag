@@ -821,11 +821,12 @@ agent hooks (N1):
   subdirectory `MEMORY.md` files are merged. Notes already in the target are a version of their own
   and stay byte for byte unless another version is picked. Without `--apply` frag only reports: every
   source folder with its number of notes or `not found`; all non-hidden symlinks (never followed),
-  folders deeper than 32 levels, non-UTF-8 notes, case-only path clashes, and notes holding a secret
+  folders deeper than 32 levels, non-UTF-8 notes, case-only clashes of notes or folders, and notes holding a secret
   (including `[memory] redact_patterns`) by name; counts, notes found in one place and conflicts side
   by side. Sources are never changed. `--apply` asks for each conflict and stops before the first
   write if any conflict is unpicked, any file changed in size or hash (or appeared in target) since
-  scan, a file/directory or case-only clash exists, or backup encounters a special file (FIFO/socket).
+  scan, a file/directory or case-only clash exists, a link or something else than a file stands where
+  a note would go (named as such), or backup encounters a special file (FIFO/socket).
   Picks are kept in `~/.local/state/frag/memory-picks.json` with a hash of each version, and a
   conflict is asked again only when a version changed. Before the first write, and before any later
   one that replaces a file, the folder is copied to `~/.local/state/frag/memory-backups/` (mode

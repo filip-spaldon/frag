@@ -28,7 +28,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   another `frag` binary is registered or `"disabled": true` disables the entry.
 - `frag memory merge [--apply]` respects custom `[memory] redact_patterns` in screening, index
   rebuilding, and commits; verifies source and target freshness (size and hash) before writing;
-  checks file/directory and case-only clashes; uses `0700` backups while refusing special files;
+  checks file/directory and case-only clashes (also of folders); uses `0700` backups while refusing special files;
   reports all symlinks and over-deep folders; merges subdirectory `MEMORY.md` and `.MD` notes; and
   writes without committing (with a notice) when the memory repo has staged changes or an open
   merge/rebase.

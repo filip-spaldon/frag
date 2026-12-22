@@ -5,6 +5,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Added
+- `enter` on a session asks which agent opens it (continue, or start with a handoff), with an
+  optional first message; `n` starts a new session the same way. The list shows each session's
+  agents after its title. The agent runs in the terminal and frag returns when it ends. History
+  stays on `v`.
 - `frag open [session] --agent claude|codex|agy [--message ...] [--no-news]` opens a session in any
   agent, in this terminal: the agent's own resume, or a new session with a handoff. A return after
   another agent's work gets what changed since.

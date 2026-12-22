@@ -412,9 +412,9 @@ and Delete removes the next grapheme. Bracketed paste inserts at the cursor. Sin
 fields scroll horizontally. Screen actions take precedence over editing keys.
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
-Hidden / Trash (`A`/`tab` cycles). Columns: Session (title), Agent (the agents the session lives
-in, each once: `CL` for Claude, `CX` for Codex, `AG` for Agy), Folder (up to 48 columns,
-shortened from the left), Turns (user prompts), Tokens (estimated size of dialog and tool
+Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title, then the agents with a linked
+session, the one used last first: `Claude, Codex`, shortened to `CL CX` or left out when the title
+needs the room), State, Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
 markers, shown as `22k` or `<1k`), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
@@ -426,7 +426,8 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | open session detail or open a remote snapshot |
+| `enter` | open dialog: choose the agent (see below), or open a remote snapshot |
+| `n` | new session: the open dialog with a folder field |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | share private session / recover secret-blocked session sync |
 | `e` | rename session |
@@ -439,6 +440,18 @@ shows a hidden session for good.
 | `m` | move a segment into another session |
 | `R` | re-index native transcripts (and sync active remote workspace) |
 | `?` / `q` | help / quit |
+
+**Open dialog** (`enter` on a session, in the list, the search or Detail; a shared `rw` session
+follows the workspace rules below). The title and, on the right, the folder and branch; one row per
+enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
+`· gets what changed since`, `· working`); an optional message. The agent used last is
+preselected. `↑↓` moves over the folder (new session only), the agents and the message; `x` on an
+agent leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
+needed the cursor goes to it. An agent that already runs the session (a frag window, or a host
+reporting work) cannot open it again; another agent then asks for a second `enter`.
+
+The agent runs in the foreground: frag leaves its screen, waits, restores the terminal, indexes the
+new transcript and shows the list again, with a message if the agent failed.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
 and never written to `config.toml`, so concurrent terminals stay isolated. When remote workspaces
@@ -473,7 +486,8 @@ replies only (not tool calls, their outputs, reasoning or injected context). Mat
 session: the most recently active session first, and inside a session the newest match first. A
 group header shows the title, the agents, the folder, the number of matches and the last
 activity; a match shows the prompt number, the time, who wrote it (You, Claude,
-Codex, `▸ tool`) and the snippet with the match highlighted. Enter and Tab open Detail at that prompt.
+Codex, `▸ tool`) and the snippet with the match highlighted. Enter opens the session (the open
+dialog), Tab opens Detail at that prompt.
 
 **Detail**: Overview (agents, folder, status, last active, prompts, start, dialog size, tool I/O),
 Segments (agent, model, effort, prompts, started as a native session or a transfer from another

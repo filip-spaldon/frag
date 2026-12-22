@@ -1311,6 +1311,27 @@ impl Store {
         rows.pop().context("session not found")
     }
 
+    /// The agents of every session, the one used last first.
+    pub fn agents_by_use(&self) -> Result<HashMap<String, Vec<AgentKind>>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT session_id, agent FROM segments WHERE session_id IS NOT NULL GROUP BY session_id, agent
+             ORDER BY MAX(COALESCE(last_activity_at, started_at, 0)) DESC, MAX(position) DESC")?;
+        let mut out: HashMap<String, Vec<AgentKind>> = HashMap::new();
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (session, agent) = row?;
+            out.entry(session).or_default().extend(AgentKind::parse(&agent));
+        }
+        Ok(out)
+    }
+
+    /// The agent used last, in any session.
+    pub fn last_agent(&self) -> Result<Option<AgentKind>> {
+        let agent: Option<String> = self.conn.query_row(
+            "SELECT agent FROM segments ORDER BY COALESCE(last_activity_at, started_at, 0) DESC LIMIT 1", [], |r| r.get(0),
+        ).optional()?;
+        Ok(agent.as_deref().and_then(AgentKind::parse))
+    }
+
     pub fn list_sessions(&self, f: &SessionFilter) -> Result<Vec<SessionRow>> {
         let (where_, params) = filter_sql(f);
         let args: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();

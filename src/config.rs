@@ -394,10 +394,11 @@ pub enum KeyAction {
     Quit,
     Workspace,
     Share,
+    New,
 }
 
 impl KeyAction {
-    pub const ALL: [KeyAction; 18] = [
+    pub const ALL: [KeyAction; 19] = [
         KeyAction::Rename,
         KeyAction::Search,
         KeyAction::Filter,
@@ -416,6 +417,7 @@ impl KeyAction {
         KeyAction::Quit,
         KeyAction::Workspace,
         KeyAction::Share,
+        KeyAction::New,
     ];
 
     pub fn toml_key(self) -> &'static str {
@@ -438,6 +440,7 @@ impl KeyAction {
             KeyAction::Quit => "quit",
             KeyAction::Workspace => "workspace",
             KeyAction::Share => "share",
+            KeyAction::New => "new",
         }
     }
 
@@ -461,6 +464,7 @@ impl KeyAction {
             KeyAction::Quit => "Quit",
             KeyAction::Workspace => "Switch workspace",
             KeyAction::Share => "Share / recovery",
+            KeyAction::New => "New session",
         }
     }
 
@@ -484,6 +488,7 @@ impl KeyAction {
             KeyAction::Quit => "q",
             KeyAction::Workspace => "w",
             KeyAction::Share => "p",
+            KeyAction::New => "n",
         }
     }
 }
@@ -509,6 +514,7 @@ pub struct KeysCfg {
     pub quit: String,
     pub workspace: String,
     pub share: String,
+    pub new: String,
 }
 
 impl Default for KeysCfg {
@@ -532,6 +538,7 @@ impl Default for KeysCfg {
             quit: KeyAction::Quit.default_key().into(),
             workspace: KeyAction::Workspace.default_key().into(),
             share: KeyAction::Share.default_key().into(),
+            new: KeyAction::New.default_key().into(),
         }
     }
 }
@@ -557,6 +564,7 @@ impl KeysCfg {
             KeyAction::Quit => &self.quit,
             KeyAction::Workspace => &self.workspace,
             KeyAction::Share => &self.share,
+            KeyAction::New => &self.new,
         }
     }
 
@@ -580,6 +588,7 @@ impl KeysCfg {
             KeyAction::Quit => &mut self.quit,
             KeyAction::Workspace => &mut self.workspace,
             KeyAction::Share => &mut self.share,
+            KeyAction::New => &mut self.new,
         };
         *slot = spec;
     }

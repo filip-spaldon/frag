@@ -267,6 +267,7 @@ impl App {
             }
             Target::Text(at) => {
                 if let Some(input) = match &mut self.dialog {
+                    Some(Dialog::Open(d)) => d.input(),
                     Some(Dialog::Rename(d)) => Some(&mut d.title),
                     Some(Dialog::Delete(d)) => Some(&mut d.typed),
                     Some(Dialog::PullRemote(d)) => { d.field = 1; Some(&mut d.cwd) }
@@ -278,6 +279,7 @@ impl App {
             Target::Row(i, _) => {
                 self.mouse.selection.offset = None;
                 match &mut self.dialog {
+                    Some(Dialog::Open(d)) => d.focus_row(i),
                     Some(Dialog::Settings(st)) => st.sel = i,
                     Some(Dialog::Pick(p)) if p.stage == super::app::PickStage::Segment => p.seg_sel = i,
                     Some(Dialog::Pick(p)) => p.sel = i,
@@ -291,7 +293,7 @@ impl App {
                     None => if let Some(s) = &mut self.search { s.sel = i; } else { self.sel = i; },
                     _ => return,
                 }
-                if double && matches!(self.dialog, None | Some(Dialog::Settings(_) | Dialog::Pick(_))) {
+                if double && matches!(self.dialog, None | Some(Dialog::Open(_) | Dialog::Settings(_) | Dialog::Pick(_))) {
                     self.on_key(KeyCode::Enter.into());
                 }
             }

@@ -37,6 +37,8 @@ pub struct OpenPlan {
 pub struct Native {
     pub native_id: String,
     pub cwd: String,
+    pub turns: i64,
+    pub last_activity_at: Option<i64>,
     /// Another agent worked since.
     pub news: bool,
 }
@@ -44,13 +46,13 @@ pub struct Native {
 /// The newest segment of the agent, when its native file is still there.
 pub fn current(store: &Store, session: &str, agent: AgentKind) -> Result<Option<Native>> {
     let row: Option<(String, String, Native)> = store.conn.query_row(
-        "SELECT g.transcript_path, g.id, g.native_id, g.cwd,
+        "SELECT g.transcript_path, g.id, g.native_id, g.cwd, g.turns, g.last_activity_at,
                 EXISTS (SELECT 1 FROM segments o WHERE o.session_id=g.session_id AND o.agent<>g.agent
                         AND COALESCE(o.last_activity_at, o.started_at, 0) > COALESCE(g.last_activity_at, g.started_at, 0))
          FROM segments g WHERE g.session_id=?1 AND g.agent=?2 ORDER BY g.position DESC LIMIT 1",
         [session, agent.as_str()],
         |r| Ok((r.get(0)?, r.get(1)?, Native {
-            native_id: r.get(2)?, cwd: r.get(3)?, news: r.get(4)?,
+            native_id: r.get(2)?, cwd: r.get(3)?, turns: r.get(4)?, last_activity_at: r.get(5)?, news: r.get(6)?,
         })),
     ).optional()?;
     Ok(row.filter(|(file, _, _)| Path::new(file).exists()).map(|(_, _, native)| native))

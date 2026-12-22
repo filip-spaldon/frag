@@ -1,6 +1,7 @@
 //! Rendering. Styles and text formats come from `theme` (ANSI palette only, `NO_COLOR` aware).
 
 use super::input::{self, Input};
+use super::open_dialog;
 use super::app::*;
 use super::role_form::{self, Ask, Field, RoleForm};
 use crate::crew::def::COORDINATOR;
@@ -176,7 +177,7 @@ fn row_line(spans: Vec<Span<'static>>, on: bool, w: usize) -> Line<'static> {
 }
 
 /// Shortens a path from the left: `…/Projects/menuland-bolt`.
-fn truncate_left(s: &str, max: usize) -> String {
+pub(super) fn truncate_left(s: &str, max: usize) -> String {
     let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let n = flat.chars().count();
     if n <= max {
@@ -189,7 +190,7 @@ fn truncate_left(s: &str, max: usize) -> String {
     format!("…{tail}")
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
+pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
@@ -332,6 +333,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                     ("↑↓", "Scroll", 1),
                     ("PgUp PgDn", "Page", 3),
                     ("g G", "Start/End", 4),
+                    ("enter", "Open", 1),
                     ("o", "Tool outputs", 2),
                     ("e", "Rename", 3),
                     ("esc", "Back", 0),
@@ -347,7 +349,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             View::Hidden => (k.get(KeyAction::Reopen), "Show again"),
             View::Trashed => (k.get(KeyAction::Reopen), "Restore"),
         };
-        let mut items = vec![("enter", "Open", 0u8)];
+        let mut items = vec![("enter", "Open", 0u8), (k.get(KeyAction::New), "New", 2)];
         if !app.ctx.cfg.workspaces.remote.is_empty() {
             items.push((k.get(KeyAction::Workspace), "Workspace", 2));
         }
@@ -416,12 +418,15 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .collect();
     let fixed = |c: SortCol| match c {
         SortCol::Hidden => 16,
-        SortCol::State => 20,
+        SortCol::State => 13,
         SortCol::Prompts => 7,
         SortCol::Size => 8,
         SortCol::LastActive => 13,
         _ => 0,
     };
+    let want = app.sessions.iter()
+        .map(|s| Line::raw(s.title.as_str()).width() + 4 + app.agents.get(&s.id).map_or(0, |a| width(&theme::agents(a))))
+        .max().unwrap_or(0).min(44);
     let layout = |cols: &[SortCol]| {
         let rest = w.saturating_sub(cols.iter().map(|c| fixed(*c) + 2).sum());
         let folder_w = if cols.contains(&SortCol::Folder) {
@@ -429,6 +434,8 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         } else {
             0
         };
+        // Titles and their agents come before the folder.
+        let folder_w = folder_w.min(rest.saturating_sub(want).max(min_folder));
         (rest - folder_w, folder_w)
     };
     for drop in [SortCol::Size, SortCol::Prompts, SortCol::Folder, SortCol::Hidden, SortCol::LastActive] {
@@ -475,11 +482,22 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .map(|(i, s)| {
             let on = i == app.sel;
             let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
-            let title_spans = vec![
+            let used = app.agents.get(&s.id).map_or(&[][..], Vec::as_slice);
+            // The names, or their codes where the title would get too short; a narrow list drops them.
+            let room = session_w.saturating_sub(2);
+            let agents = [theme::agents(used), theme::agent_codes(used)].into_iter()
+                .find(|spans| !spans.is_empty() && room.saturating_sub(width(spans) + 2) >= 14.min(Line::raw(s.title.as_str()).width()))
+                .unwrap_or_default();
+            let taken = if agents.is_empty() { 0 } else { width(&agents) + 2 };
+            let mut title_spans = vec![
                 if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
-                Span::styled(truncate(&s.title, session_w.saturating_sub(2)), if placeholder { theme::italic() } else { plain() }),
+                Span::styled(truncate(&s.title, room - taken), if placeholder { theme::italic() } else { plain() }),
             ];
             titles.push(2, &title_spans[1].content, false);
+            if !agents.is_empty() {
+                title_spans.push(Span::raw("  "));
+                title_spans.extend(agents);
+            }
             let mut cells = vec![Cell::from(Line::from(title_spans))];
             for c in &cols {
                 cells.push(match c {
@@ -1204,7 +1222,7 @@ fn input_field(label: &str, value: &Input, active: bool, width: usize, style: St
     value.layout_line(Line::from(prefix), width, if active { theme::selected().patch(style) } else { style }, active)
 }
 
-fn folder_field(value: &Input, state: FolderState, active: bool, width: usize) -> (Line<'static>, Option<usize>) {
+pub(super) fn folder_field(value: &Input, state: FolderState, active: bool, width: usize) -> (Line<'static>, Option<usize>) {
     let (color, note) = match state {
         FolderState::Exists => (theme::ok(), "✓"),
         FolderState::Missing => (theme::err(), "✗ does not exist"),
@@ -1247,7 +1265,13 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
     mouse::modal();
     let area = f.area();
     let mut cursor = None;
+    let heading;
     let (title, danger, lines, w, h): (&str, bool, Vec<Line>, u16, u16) = match d {
+        Dialog::Open(o) => {
+            let (title, lines, at) = open_dialog::view(app, o, area.width);
+            (heading, cursor) = (title, at);
+            (&heading, false, lines, open_dialog::WIDTH, 0)
+        }
         Dialog::Settings(st) => return draw_settings(f, st, app, area),
         Dialog::Publish(p) => return draw_publish(f, p, area),
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
@@ -1263,7 +1287,8 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("Shift+drag".into(), "Terminal selection if supported. Esc clears frag selection"),
                 ("↑↓  j k".into(), "Move"),
                 ("g  G".into(), "Top / bottom"),
-                ("enter".into(), "Open session"),
+                ("enter".into(), "Open session: choose the agent"),
+                (k.get(KeyAction::New).into(), "New session"),
                 (k.get(KeyAction::Rename).into(), "Rename session"),
                 (k.get(KeyAction::Search).into(), "Search, live: enter opens, tab shows details"),
                 (k.get(KeyAction::Filter).into(), "Filter: all / agent / this folder"),
@@ -1576,6 +1601,11 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
         let area = mouse::row(inner, y);
         let select = |i| mouse::hit(area, Target::Row(i, title.to_string()));
         match dialog {
+            Dialog::Open(d) => {
+                let first = usize::from(d.session.is_none());
+                if *source >= first && *source <= first + d.rows.len() { select(*source - first); }
+                if let Some(col) = col && let Some(input) = d.focused() { input.mouse_line(area, *col); }
+            }
             Dialog::Rename(d) => if let Some(col) = col { d.title.mouse_line(area, *col); },
             Dialog::Delete(d) => if let Some(col) = col { d.typed.mouse_line(area, *col); },
             Dialog::PullRemote(d) if !d.create && *source == 2 => select(0),

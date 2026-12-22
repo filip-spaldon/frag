@@ -1243,6 +1243,7 @@ pub fn join_workspace(
         state.actor = None;
         save_workspace_state(paths, &ws_id, state)?;
     }
+    sync::joined(&tx, &ws_id, previous_url, &sync::Destination::new(&url, &actor))?;
     config::save_workspace_token(paths, &ws_id, token)?;
     config::save_remote_workspace(paths, &final_cfg)?;
     save_workspace_state(
@@ -4088,13 +4089,19 @@ mod tests {
             url: format!("http://{}", server.addr), workspace: "eng".into(), token: "frag_ws_testtoken1234567890".into(),
             topics: Vec::new(), projects: vec![project.into()], ca_cert: None, allow_insecure_http: false,
         };
+        // Queued for the server this name stood for until now.
+        config::save_remote_workspace(&paths, &RemoteWorkspaceCfg { name: "eng".into(), url: "http://127.0.0.1:9".into(), ..Default::default() }).unwrap();
+        let sid = store.create_session("Earlier", "", "frag").unwrap();
+        sync::share(&store, &sid, "eng").unwrap();
         let taken = join_workspace(&store, &paths, &cfg, opts("app")).unwrap_err().to_string();
+        assert_eq!(store.session(&sid).unwrap().sync_status, "");
         assert!(taken.contains("already bound to workspace 'ops'"), "{taken}");
         assert_eq!(load_workspace_state(&paths, "eng").joined_at, None);
 
         let before = now_ms();
         join_workspace(&store, &paths, &cfg, opts("web")).unwrap();
         assert!(load_workspace_state(&paths, "eng").joined_at.is_some_and(|at| at >= before));
+        assert_eq!(store.session(&sid).unwrap().sync_status, "not_here");
     }
 
     #[test]

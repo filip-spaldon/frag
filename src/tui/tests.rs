@@ -3399,6 +3399,31 @@ fn share_key_makes_a_session_private_and_shares_it_again() {
 }
 
 #[test]
+fn a_session_shared_with_another_server_says_so_and_p_shares_it() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    let sid = team_session(&mut f.app, "t2", "Earlier task", "ro");
+    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &sid, crate::sync::Want::Shared).unwrap();
+    f.app.ctx.store.set_session_sync_status(&sid, crate::store::NOT_HERE).unwrap();
+    f.app.on_key(ch('w'));
+    select_team_row(&mut f.app, &sid);
+    for (w, h) in [(120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("not shared here"), "{out}");
+    }
+    f.app.on_key(ch('v'));
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("not shared here · was for another server · p shares it") && out.contains("p Share"), "{out}");
+    f.app.on_key(ch('p'));
+    assert!(matches!(&f.app.dialog, Some(Dialog::ShareSession(_))));
+    f.app.on_key(code(KeyCode::Enter));
+    close_share_notice(&mut f.app);
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().sync_status, "");
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("team · frag-team"), "{out}");
+}
+
+#[test]
 fn list_and_detail_name_the_state_and_the_reason() {
     let mut f = fx();
     add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");

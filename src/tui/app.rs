@@ -1202,7 +1202,7 @@ impl App {
 
     pub fn selected_is_shared(&self) -> bool {
         self.selected()
-            .is_some_and(|s| s.status != "trashed" && s.workspace != "personal" && s.share_mode != "private")
+            .is_some_and(|s| s.status != "trashed" && s.workspace != "personal" && !s.stays_here())
     }
 
     pub fn selected_can_share(&self) -> bool {
@@ -1210,7 +1210,7 @@ impl App {
             matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin))
         });
         self.selected()
-            .is_some_and(|s| s.status != "trashed" && s.share_mode == "private" && has_rw)
+            .is_some_and(|s| s.status != "trashed" && s.stays_here() && has_rw)
     }
 
     pub(super) fn info(&mut self, t: impl Into<String>) {
@@ -2137,7 +2137,7 @@ impl App {
             }));
             return;
         }
-        if s.share_mode != "private" {
+        if !s.stays_here() {
             // Sharing less needs no question.
             match sync::make_private(&self.ctx.store, &s.id) {
                 Ok(()) => {

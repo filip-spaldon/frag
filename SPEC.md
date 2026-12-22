@@ -987,8 +987,12 @@ the non-invasive model:
   already shared sessions stay with the team. Leaving checks pending removals again in the
   transaction that removes the rows. A withdrawal belongs to its server URL and upload actor.
   Leaving names withdrawals that wait, and joining as another identity is refused while the present
-  one still has some. After a rejoin under another URL or actor the outbox row starts anew for that
-  identity and is uploaded there; what the earlier one was sent stays noted in the row
+  one still has some. After a rejoin under another account of the same server the outbox row starts
+  anew for that identity and is uploaded there. A different server may belong to other people: sessions shared
+  before the join stay local (`sync_status = "not_here"`, shown as `not shared here`), count as private for
+  briefs and notes, and go up only when the user shares them again (`p` or `frag session share`). A new URL
+  counts as a different server until a snapshot ID proves it is the same one; then all sessions shared
+  there go on. Joining the earlier server again also lets its sessions go on. What an earlier identity was sent stays noted in the row
   (`sent_json.others`) and counts again when that identity comes back. Making the session private
   withdraws the present identity's copy at once. The earlier copy waits for its own identity:
   `frag workspace ls`, the session's share line and leaving name it. The same server under a new URL is

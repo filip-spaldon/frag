@@ -71,6 +71,9 @@ pub struct SegmentRow {
     pub author: Option<String>,
 }
 
+/// `sync_status` of a session that was shared with another server than the one its workspace is joined to now.
+pub const NOT_HERE: &str = "not_here";
+
 #[derive(Clone, Debug)]
 pub struct SessionRow {
     pub id: String,
@@ -96,6 +99,13 @@ pub struct SessionRow {
     pub redact_on_push: bool,
     /// Private until frag knows whether it came from a private start.
     pub held: bool,
+}
+
+impl SessionRow {
+    /// The team's server is to know nothing of it.
+    pub fn stays_here(&self) -> bool {
+        self.share_mode == "private" || self.sync_status == NOT_HERE
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1377,7 +1387,7 @@ impl Store {
             "SELECT DISTINCT {SESSION_CWD}
              FROM sessions s
              WHERE s.status IN ('active', 'archived')
-               AND (s.share_mode = 'private' OR s.workspace = 'personal')
+               AND (s.share_mode = 'private' OR s.workspace = 'personal' OR s.sync_status = '{NOT_HERE}')
                AND COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) >= ?1
              UNION SELECT cwd FROM private_starts WHERE started_at >= ?1 OR ended_at >= ?1 OR ended_at IS NULL"
         );

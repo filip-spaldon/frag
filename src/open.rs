@@ -258,6 +258,10 @@ pub fn start(paths: &Paths, store: &Store, cfg: &Config, plan: &OpenPlan, (rows,
         ("title", Some(title.as_str())),
     ];
     args.extend(options.into_iter().filter_map(|(name, value)| value.map(|v| format!("--{name}={v}").into())));
+    let colors = crate::host::colors::known();
+    if colors != Default::default() {
+        args.push(format!("--colors={}", colors.to_arg()).into());
+    }
     args.extend([format!("--rows={rows}"), format!("--cols={cols}"), "--".into()].map(OsString::from));
     args.push((&cfg.agent(plan.agent).binary).into());
     args.extend(plan.args.iter().cloned());

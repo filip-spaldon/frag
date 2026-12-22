@@ -5,7 +5,7 @@ use super::attach::MAX_PENDING_INPUT;
 use super::proto::{ClientMsg, HostMsg};
 use super::pty::{self, ReadOnce};
 use super::screen::Screen;
-use super::{Host, HostInfo, HostKind, RunState, WriteQueue};
+use super::{Colors, Host, HostInfo, HostKind, RunState, WriteQueue};
 use crate::config::{Config, Paths};
 use crate::ingest;
 use crate::model::AgentKind;
@@ -15,6 +15,7 @@ use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Output right after a detach (a repaint after the focus change) does not count as work.
@@ -35,6 +36,8 @@ pub struct AgentRun {
     /// The terminal size until a client attaches.
     pub rows: u16,
     pub cols: u16,
+    /// The colors of the terminal that starts it.
+    pub colors: Colors,
     /// The program and its arguments.
     pub command: Vec<OsString>,
 }
@@ -66,7 +69,7 @@ impl Activity {
     }
 
     fn detach(&mut self, now: Instant) {
-        (self.attached, self.detached_at, self.worked_at) = (false, Some(now), None);
+        (self.attached, self.detached_at) = (false, Some(now));
     }
 
     fn state(&self, now: Instant) -> RunState {
@@ -80,25 +83,91 @@ impl Activity {
     }
 }
 
-/// The hosted program. It leads its own session and process group, and does not outlive this.
+/// Installed only in the dedicated host process. The loop handles the signal like a Stop frame.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_term(_: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+pub fn handle_stop_signal() -> Result<()> {
+    // SAFETY: the handler only stores an atomic flag.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_term as *const () as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) != 0 {
+            return Err(std::io::Error::last_os_error()).context("watching for host stop");
+        }
+    }
+    Ok(())
+}
+
 struct Program(Child);
 
 impl Program {
-    /// Only before the program was waited for: its pid is its process group.
-    fn signal(&self, signal: libc::c_int) {
-        // SAFETY: plain syscall.
-        unsafe {
-            libc::kill(-(self.0.id() as i32), signal);
+    /// Leave the leader's PID reserved until the host is done supervising its session.
+    fn exited(&self) -> Result<Option<Option<i32>>> {
+        let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe {
+                libc::waitid(libc::P_PID, self.0.id(), &raw mut status, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+            };
+            if rc == 0 {
+                return Ok((unsafe { status.si_pid() } != 0).then(|| {
+                    (status.si_code == libc::CLD_EXITED).then(|| unsafe { status.si_status() })
+                }));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err).context("waiting for the program");
+            }
+        }
+    }
+
+    fn session_groups(&self) -> Vec<i32> {
+        let sid = self.0.id() as i32;
+        let mut groups: Vec<_> = process_ids().into_iter()
+            .filter_map(|pid| {
+                // Both checks refer to the current process with this pid. Keep the leader
+                // unreaped so a different session cannot acquire its id.
+                let group = unsafe { libc::getpgid(pid) };
+                (group > 0 && super::start_ticks(pid).is_some() && unsafe { libc::getsid(pid) } == sid).then_some(group)
+            })
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+        groups
+    }
+
+    fn signal(groups: &[i32], signal: libc::c_int) {
+        for &group in groups {
+            unsafe { libc::kill(-group, signal) };
         }
     }
 }
 
+#[cfg(target_os = "linux")]
+fn process_ids() -> Vec<i32> {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn process_ids() -> Vec<i32> {
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let mut pids = vec![0i32; count.max(0) as usize + 64];
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), std::mem::size_of_val(pids.as_slice()) as i32) };
+    pids.truncate(count.max(0) as usize);
+    pids.into_iter().filter(|pid| *pid > 0).collect()
+}
+
 impl Drop for Program {
     fn drop(&mut self) {
-        if let Ok(None) = self.0.try_wait() {
-            self.signal(libc::SIGKILL);
-            let _ = self.0.wait();
+        if matches!(self.exited(), Ok(None)) {
+            Program::signal(&self.session_groups(), libc::SIGKILL);
         }
+        let _ = self.0.wait();
     }
 }
 
@@ -114,6 +183,7 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     };
     let mut host = Host::bind(dir, id)?;
     let mut screen = Screen::new(run.rows, run.cols);
+    screen.set_colors(run.colors);
     let (rows, cols) = screen.resize(run.rows, run.cols);
     let (master, slave) = pty::open_pty(rows, cols)?;
     let (program, args) = run.command.split_first().context("no command to run")?;
@@ -123,7 +193,7 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
         cmd.env_remove(key);
     }
     pty::attach_slave(cmd.args(args), slave.as_raw_fd());
-    let mut program = Program(cmd.spawn().with_context(|| format!("starting {}", program.display()))?);
+    let program = Program(cmd.spawn().with_context(|| format!("starting {}", program.display()))?);
     // Closed here, so that the master notices when the program closes its side.
     drop(slave);
     let (pid, start_ticks) = super::own_process()?;
@@ -136,12 +206,13 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     // Uploads the session's turns while the agent works. Never waited for: a host ends without it.
     let _sync = info.session.clone().map(|sid| crate::sync::spawn(paths.clone(), crate::sync::Scope::Session(sid)));
 
-    let code = serve(&mut host, &mut info, &mut program, &master, &mut screen)?;
-    host.send(&HostMsg::Exit(code));
-    host.finish();
-    info.state = RunState::Done;
-    // Only the list shows it; the index matters more.
-    let _ = host.publish(&info);
+    serve(&mut host, &mut info, &program, &master, &mut screen)?;
+    drop((program, master));
+    // Nothing reads a Stop from here on: `SIGTERM` ends the host again.
+    // SAFETY: plain syscall that restores the default action.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+    }
     drop((guard, lock));
     if info.agent.is_some() {
         sync(paths).context("indexing the session")?;
@@ -150,86 +221,103 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     Ok(())
 }
 
-/// Until the program ends; returns its exit code.
-fn serve(host: &mut Host, info: &mut HostInfo, program: &mut Program, master: &OwnedFd, screen: &mut Screen) -> Result<Option<i32>> {
+/// Runs the terminal and socket together, including stop escalation and final delivery.
+fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &OwnedFd, screen: &mut Screen) -> Result<()> {
     let fd = master.as_raw_fd();
     let mut activity = Activity::new(Instant::now());
     let mut input = WriteQueue::default();
     let mut buf = [0u8; 16 * 1024];
     let mut open = true;
     let mut stopped_at: Option<Instant> = None;
+    let mut finished: Option<(Instant, HostMsg)> = None;
+    let mut collected = false;
     loop {
-        if let Some(status) = program.0.try_wait().context("waiting for the program")? {
-            // What it wrote last; a child it left behind could go on writing for ever.
-            for _ in 0..64 {
-                let Ok(ReadOnce::Data(n)) = pty::read_once(fd, &mut buf) else { break };
-                show(host, screen, &buf[..n]);
-            }
-            return Ok(status.code());
-        }
         let events = libc::POLLIN | if input.is_empty() { 0 } else { libc::POLLOUT };
         let mut fds = [libc::pollfd { fd: if open { fd } else { -1 }, events, revents: 0 }];
-        // The timeout notices the quiet, and an end the PTY does not show.
-        let wants = host.poll(&mut fds, input.remaining() >= MAX_PENDING_INPUT, if open { 500 } else { 50 })?;
+        let timeout = if stopped_at.is_some() || !open { 50 } else { 500 };
+        let wants = host.poll(&mut fds, input.remaining() >= MAX_PENDING_INPUT, timeout)?;
         let now = Instant::now();
+        if (wants.contains(&ClientMsg::Stop) || STOP_REQUESTED.swap(false, Ordering::Relaxed)) && stopped_at.is_none() {
+            stopped_at = Some(now);
+            let groups = program.session_groups();
+            Program::signal(&groups, libc::SIGTERM);
+            Program::signal(&groups, libc::SIGHUP);
+        }
         for want in wants {
             match want {
                 ClientMsg::Attach { rows, cols } => {
-                    let (rows, cols) = screen.resize(rows, cols);
-                    pty::set_size(master, rows, cols);
                     activity.attach();
-                    host.send(&HostMsg::Screen(screen.paint()));
-                    if screen.reports_focus() {
-                        input.push(b"\x1b[I");
+                    if let Some((_, exit)) = &finished {
+                        host.send(exit);
+                    } else {
+                        let (rows, cols) = screen.resize(rows, cols);
+                        pty::set_size(master, rows, cols);
+                        host.send(&HostMsg::Screen(screen.paint()));
+                        if screen.reports_focus() {
+                            input.push(b"\x1b[I");
+                        }
+                        pty::nudge(master);
                     }
-                    pty::nudge(master);
                 }
                 ClientMsg::Input(keys) => input.push(&keys),
-                ClientMsg::Resize { rows, cols } => {
+                ClientMsg::Colors(colors) => screen.set_colors(colors),
+                ClientMsg::Resize { rows, cols } if open => {
                     let (rows, cols) = screen.resize(rows, cols);
                     pty::set_size(master, rows, cols);
                 }
                 ClientMsg::Detach => {
                     activity.detach(now);
-                    // A program that knows it is not watched notifies when it is done.
-                    if screen.reports_focus() {
+                    if screen.reports_focus() && open {
                         input.push(b"\x1b[O");
                     }
                 }
-                ClientMsg::Stop => {
-                    if stopped_at.is_none() {
-                        stopped_at = Some(now);
-                        program.signal(libc::SIGTERM);
-                    }
-                }
+                ClientMsg::ExitSeen if finished.is_some() => collected = true,
+                _ => {}
             }
         }
-        if stopped_at.is_some_and(|t| now.duration_since(t) >= STOP_GRACE) {
-            program.signal(libc::SIGKILL);
-        }
-        if fds[0].revents & !libc::POLLOUT != 0 {
+        let stopping = if let Some(started) = stopped_at {
+            let groups = program.session_groups();
+            if now.duration_since(started) >= STOP_GRACE {
+                Program::signal(&groups, libc::SIGKILL);
+            }
+            !groups.is_empty() && now.duration_since(started) < STOP_GRACE + Duration::from_secs(1)
+        } else {
+            false
+        };
+        if let Some((ended, _)) = &finished {
+            if !stopping && (collected || (stopped_at.is_some() && !host.attached()) || now.duration_since(*ended) >= super::LAST_WORDS) {
+                return Ok(());
+            }
+        } else if let Some(code) = program.exited()? {
+            // A background job may still hold the PTY open. Drain a bounded amount.
+            for _ in 0..64 {
+                let Ok(ReadOnce::Data(n)) = pty::read_once(fd, &mut buf) else { break };
+                show(host, screen, &buf[..n], &mut input);
+            }
+            open = false;
+            let exit = HostMsg::Exit(code, screen.last_text());
+            host.send(&exit);
+            finished = Some((now, exit));
+            if !stopping && stopped_at.is_some() && !host.attached() {
+                return Ok(());
+            }
+        } else if fds[0].revents & !libc::POLLOUT != 0 {
             match pty::read_once(fd, &mut buf).context("reading from the program")? {
-                ReadOnce::Data(n) => {
-                    let (asks, replies) = show(host, screen, &buf[..n]);
-                    activity.output(now, asks);
-                    // The terminal of an attached client answers by itself.
-                    if !activity.attached {
-                        input.push(&replies);
-                    }
-                }
+                ReadOnce::Data(n) => activity.output(now, show(host, screen, &buf[..n], &mut input)),
                 ReadOnce::Closed => open = false,
                 ReadOnce::Again => {}
             }
         }
-        input.flush_to(fd).context("writing to the program")?;
-        if host.needs_screen() {
-            host.send(&HostMsg::Screen(screen.paint()));
+        if open {
+            input.flush_to(fd).context("writing to the program")?;
+            if host.needs_screen() {
+                host.send(&HostMsg::Screen(screen.paint()));
+            }
         }
-        let state = activity.state(now);
+        let state = if finished.is_some() { RunState::Done } else { activity.state(now) };
         if (state, activity.attached) != (info.state, info.attached) {
             let changed = state != info.state;
             (info.state, info.attached) = (state, activity.attached);
-            // A wrong state in the list is no reason to end the agent.
             if let Err(e) = host.publish(info) {
                 eprintln!("frag: {e:#}");
             }
@@ -240,9 +328,13 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &mut Program, master: &O
     }
 }
 
-fn show(host: &mut Host, screen: &mut Screen, chunk: &[u8]) -> (bool, Vec<u8>) {
-    let asked = screen.feed(chunk);
-    let shown = screen.forward(chunk);
+/// The answers to terminal queries share the queue with the keys, so neither splits the other.
+fn show(host: &mut Host, screen: &mut Screen, chunk: &[u8], input: &mut WriteQueue) -> bool {
+    let (asked, answers, shown) = screen.output(chunk);
+    // A program that asks and never reads must not fill the memory.
+    if input.remaining() < 4 * MAX_PENDING_INPUT {
+        input.push(&answers);
+    }
     if !shown.is_empty() {
         host.send(&HostMsg::Output(shown));
     }
@@ -288,7 +380,7 @@ mod tests {
             drop(Store::open(&paths.db).unwrap()); // frag has made it before it starts a host
             let script = script.replace("$HERE", home.path().to_str().unwrap());
             let run = AgentRun {
-                session: None, link: Some("9c1e44d0".into()), agent, native: None, title: "stub".into(), rows: 24, cols: 80,
+                session: None, link: Some("9c1e44d0".into()), agent, native: None, title: "stub".into(), rows: 24, cols: 80, colors: Colors::default(),
                 command: ["/bin/sh", "-c", &script].map(OsString::from).to_vec(),
             };
             let dir = home.path().join("frag");
@@ -334,7 +426,7 @@ mod tests {
             let (master, slave) = raw_terminal(rows, cols);
             let (winch, resized) = pipe().unwrap();
             let end = std::thread::spawn(move || {
-                forward(&stream, DetachKey::default(), slave.as_raw_fd(), slave.as_raw_fd(), winch.as_raw_fd())
+                forward(&stream, DetachKey::default(), slave.as_raw_fd(), slave.as_raw_fd(), winch.as_raw_fd(), false, Colors::default())
             });
             Terminal { master, resized: Some(resized), end, screen: Screen::new(rows, cols), raw: Vec::new() }
         }
@@ -447,11 +539,11 @@ mod tests {
         let term = host.attach(30, 100);
         term.keys(b"ping\r");
         let (end, screen) = term.ends();
-        assert_eq!(end, AttachEnd::Exited(Some(7)));
+        assert!(matches!(end, AttachEnd::Exited(Some(7), ref text) if text.contains("ECHO:ping")));
         assert!(screen.contains("ECHO:ping"), "{screen:?}");
         host.end().unwrap();
         assert!(host.info().is_none());
-        assert_eq!(std::fs::read_dir(host.dir()).unwrap().count(), 0);
+        assert!(std::fs::read_dir(host.dir()).unwrap().all(|e| e.unwrap().file_name() == "h1.lock"));
     }
 
     #[test]
@@ -460,7 +552,7 @@ mod tests {
         let paths = Paths::with_home(home.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let run = AgentRun {
-            session: None, link: None, agent: None, native: None, title: String::new(), rows: 24, cols: 80,
+            session: None, link: None, agent: None, native: None, title: String::new(), rows: 24, cols: 80, colors: Colors::default(),
             command: vec!["/nonexistent/agent".into()],
         };
         let err = super::run(&paths, home.path(), "h1", run).unwrap_err();
@@ -518,7 +610,8 @@ mod tests {
         let screen = term.screen.contents();
         assert!(!screen.contains("last row"), "the screen of the program stays: {screen:?}");
         assert_eq!(term.ends().0, AttachEnd::Detached);
-        assert_eq!(host.state(), Some(RunState::Idle), "the repaint is not work");
+        // What it wrote while attached counts as work for a while yet.
+        until("idle", || host.state() == Some(RunState::Idle));
     }
 
     #[test]
@@ -543,7 +636,7 @@ mod tests {
         term.read();
         let t = Instant::now();
         host.stop();
-        assert_eq!(term.ends().0, AttachEnd::Exited(None), "a signal has no exit code");
+        assert!(matches!(term.ends().0, AttachEnd::Exited(None, _)), "a signal has no exit code");
         host.end().unwrap();
         assert!(t.elapsed() < STOP_GRACE, "stop took {:?}", t.elapsed());
         until("the end of the child", || super::super::start_ticks(child).is_none());
@@ -551,12 +644,47 @@ mod tests {
 
     #[test]
     fn a_program_that_ignores_the_stop_is_killed() {
-        let mut host = Running::start("trap '' TERM; echo ready; while :; do sleep 1; done", None);
+        let mut host = Running::start("trap '' TERM HUP; echo ready; while :; do sleep 1; done", None);
         host.attach(24, 80).shows("ready");
         let t = Instant::now();
         host.stop();
         host.end().unwrap();
         assert!(t.elapsed() >= STOP_GRACE);
+    }
+
+    #[test]
+    fn a_program_that_ends_by_itself_leaves_its_jobs_running() {
+        let mut host = Running::start(r#"bash -mc 'sleep 60 </dev/null >/dev/null 2>&1 & echo $! > "$1"' bash "$HERE/job""#, None);
+        host.end().unwrap();
+        let pid: i32 = std::fs::read_to_string(host.here().join("job")).unwrap().trim().parse().unwrap();
+        let alive = super::super::start_ticks(pid).is_some();
+        // SAFETY: plain syscall on the job this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(alive, "the job was killed with the program");
+    }
+
+    #[test]
+    fn a_terminal_that_attaches_brings_its_colors() {
+        let host = Running::start(r#"
+            stty raw -echo
+            while [ ! -e "$HERE/go" ]; do sleep 0.02; done
+            printf '\033]11;?\007'
+            dd bs=1 count=25 of="$HERE/part" 2>/dev/null
+            mv "$HERE/part" "$HERE/answer"
+            sleep 60"#, None);
+        let (master, slave) = raw_terminal(24, 80);
+        let (winch, _resized) = pipe().unwrap();
+        let stream = UnixStream::connect(file(&host.dir(), "h1", "sock")).unwrap();
+        let colors = Colors([None, Some([0xef, 0xf1, 0xf5]), None]);
+        let client = std::thread::spawn(move || {
+            forward(&stream, DetachKey::default(), slave.as_raw_fd(), slave.as_raw_fd(), winch.as_raw_fd(), false, colors)
+        });
+        until("attached state", || host.info().is_some_and(|h| h.attached));
+        std::fs::write(host.here().join("go"), "").unwrap();
+        until("color answer", || host.here().join("answer").exists());
+        assert_eq!(std::fs::read(host.here().join("answer")).unwrap(), b"\x1b]11;rgb:efef/f1f1/f5f5\x1b\\");
+        pty::write_all(master.as_raw_fd(), b"\x1d").unwrap();
+        assert_eq!(client.join().unwrap().unwrap(), AttachEnd::Detached);
     }
 
     #[test]
@@ -581,7 +709,7 @@ mod tests {
         a.output(t, true);
         assert_eq!(a.state(t + QUIET_AFTER_WORK * 9), RunState::NeedsYou, "until somebody attaches");
         a.attach();
-        assert_eq!(a.state(t), RunState::Idle);
+        assert_eq!(a.state(t), RunState::Works);
     }
 
     #[test]
@@ -604,13 +732,14 @@ mod tests {
         a.output(t, false);
         a.detach(t);
         a.output(t + DETACH_GRACE / 2, false);
-        assert_eq!(a.state(t + DETACH_GRACE / 2), RunState::Idle);
+        assert_eq!(a.state(t + DETACH_GRACE / 2), RunState::Works);
+        assert_eq!(a.state(t + QUIET_AFTER_WORK), RunState::Idle);
         a.output(t + DETACH_GRACE, false);
         assert_eq!(a.state(t + DETACH_GRACE), RunState::Works);
     }
 
     #[test]
-    fn a_detached_program_gets_answers_an_attached_one_does_not() {
+    fn the_mirror_answers_queries_even_while_attached() {
         // Asks the terminal for its status once `go` exists; without an answer `dd` ends after 0.5 s.
         let script = r#"
             stty raw -echo min 0 time 5
@@ -625,7 +754,96 @@ mod tests {
         let host = Running::start(script, None);
         let mut term = host.attach(24, 80);
         until("the client", || { term.read(); !term.raw.is_empty() });
-        assert_eq!(answer(&host), b"", "the real terminal answers");
+        assert_eq!(answer(&host), b"\x1b[0n");
+        term.read();
+        assert!(!term.raw.windows(4).any(|w| w == b"\x1b[5n"));
+    }
+
+    #[test]
+    fn stop_kills_stubborn_jobs_after_the_leader_exits() {
+        let mut host = Running::start(r#"
+            trap 'exit 0' TERM
+            bash -mc '(trap "" TERM HUP; echo ready; exec sleep 60) & echo $! > "$1"; wait' bash "$HERE/child" &
+            wait"#, None);
+        let mut term = host.attach(24, 80);
+        term.shows("ready");
+        let path = host.here().join("child");
+        until("child pid", || std::fs::read_to_string(&path).is_ok_and(|s| s.ends_with('\n')));
+        let pid: i32 = std::fs::read_to_string(path).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid, "job must lead a separate group");
+        host.stop();
+        term.ends();
+        host.end().unwrap();
+        let survived = super::super::start_ticks(pid).is_some();
+        if survived {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(!survived, "job survived explicit stop");
+    }
+
+    #[test]
+    fn attach_during_split_output_keeps_escape_and_utf8_whole() {
+        let host = Running::start(r#"
+            printf 'ready\033[?10'
+            while [ ! -e "$HERE/one" ]; do sleep 0.02; done
+            printf '49hsecond\347'
+            while [ ! -e "$HERE/two" ]; do sleep 0.02; done
+            printf '\225\214DONE'
+            read -r line"#, None);
+        let mut first = host.attach(24, 80);
+        first.shows("ready");
+        let mut second = host.attach(24, 80);
+        second.shows("ready");
+        std::fs::write(host.here().join("one"), "").unwrap();
+        second.shows("second");
+        let leaked = second.raw.windows(3).any(|w| w == b"49h");
+        let mut third = host.attach(24, 80);
+        third.shows("second");
+        std::fs::write(host.here().join("two"), "").unwrap();
+        third.shows("DONE");
+        assert!(!leaked);
+        assert!(third.screen.contents().contains("second界DONE"));
+    }
+
+    #[test]
+    fn a_slow_client_gets_no_query_to_answer_and_the_pty_gets_one_reply() {
+        let host = Running::start(r#"
+            stty raw -echo min 0 time 20
+            while [ ! -e "$HERE/go" ]; do sleep 0.02; done
+            dd if=/dev/zero bs=16384 count=128 2>/dev/null | tr '\000' 'x'
+            printf '\033[5n'
+            dd bs=1 count=8 of="$HERE/part" 2>/dev/null
+            mv "$HERE/part" "$HERE/answer"
+            sleep 60"#, None);
+        let mut stream = UnixStream::connect(file(&host.dir(), "h1", "sock")).unwrap();
+        let mut frame = Vec::new();
+        ClientMsg::Attach { rows: 24, cols: 80 }.encode(&mut frame);
+        stream.write_all(&frame).unwrap();
+        until("attached state", || host.info().is_some_and(|h| h.attached));
+        std::fs::write(host.here().join("go"), "").unwrap();
+        until("query answer", || host.here().join("answer").exists());
+        assert_eq!(std::fs::read(host.here().join("answer")).unwrap(), b"\x1b[0n");
+    }
+
+    #[test]
+    fn blocked_terminal_still_reads_detach() {
+        let host = Running::start(r#"
+            while [ ! -e "$HERE/go" ]; do sleep 0.02; done
+            dd if=/dev/zero bs=16384 count=128 2>/dev/null | tr '\000' 'x'
+            echo > "$HERE/wrote"
+            sleep 60"#, None);
+        let mut term = host.attach(24, 80);
+        until("initial screen", || { term.read(); !term.raw.is_empty() });
+        std::fs::write(host.here().join("go"), "").unwrap();
+        until("output flood", || host.here().join("wrote").exists());
+        term.keys(b"\x1d");
+        let until = Instant::now() + Duration::from_secs(3);
+        while !term.end.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let detached_without_reading = term.end.is_finished();
+        assert_eq!(term.ends().0, AttachEnd::Detached);
+        assert!(detached_without_reading);
     }
 
     #[test]

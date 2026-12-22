@@ -14,6 +14,7 @@ pub mod ui;
 mod tests;
 
 use crate::cli::Ctx;
+use crate::host::colors;
 use anyhow::Result;
 use app::App;
 use crossterm::cursor::{SetCursorStyle, Show};
@@ -82,6 +83,8 @@ pub fn run() -> Result<()> {
     let previous = unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t) };
     let res = (|| -> Result<()> {
         enter(None)?;
+        // Before crossterm reads anything: the answers come in on the keyboard.
+        let startup = colors::probe();
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
         app.live = crate::live::Live::start(&app.ctx.paths);
@@ -90,7 +93,7 @@ pub fn run() -> Result<()> {
         app.herdr = crate::herdr::Herdr::current();
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         app.offer_setup();
-        let res = event_loop(&mut term, &mut app, previous);
+        let res = event_loop(&mut term, &mut app, startup, previous);
         app.shutdown();
         res
     })();
@@ -113,7 +116,10 @@ fn should_suspend(app: &App, key: event::KeyEvent) -> bool {
         && !crate::config::KeyAction::ALL.iter().any(|&a| app.ctx.cfg.keys.matches(a, key))
 }
 
-fn event_loop(term: &mut Term, app: &mut App, previous: libc::sighandler_t) -> Result<()> {
+fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous: libc::sighandler_t) -> Result<()> {
+    let colors::Startup { mut keys, mut late } = startup;
+    // Start the window after indexing, since replies may already be queued on stdin.
+    let expires = Instant::now() + Duration::from_secs(2);
     let mut captured = false;
     while !app.quit {
         if SUSPEND.swap(false, Ordering::Relaxed) {
@@ -176,22 +182,30 @@ fn event_loop(term: &mut Term, app: &mut App, previous: libc::sighandler_t) -> R
             enter(Some(term))?;
             continue;
         }
-        let wait = Duration::from_millis(if animating { 33 } else { 500 });
+        if late.is_some() && Instant::now() >= expires && let Some(filter) = late.take() {
+            filter.expire(&mut keys);
+        }
+        let mut wait = Duration::from_millis(if animating { 33 } else { 500 });
+        if late.is_some() {
+            wait = wait.min(expires.saturating_duration_since(Instant::now()));
+        }
         let tick = Instant::now() + wait;
-        if event::poll(wait)? {
+        if keys.is_empty() && event::poll(wait)? {
             // Process a burst of drag reports before drawing, without delaying a release.
             let until = Instant::now() + Duration::from_millis(8);
             let mut moved = false;
             loop {
                 match event::read()? {
                     Event::Key(key) => {
-                        app.mouse.cancel_press();
-                        if should_suspend(app, key) {
-                            SUSPEND.store(true, Ordering::Relaxed);
+                        if let Some(filter) = &mut late {
+                            if filter.feed(key, &mut keys) {
+                                late = None;
+                            }
                         } else {
-                            app.on_key(key);
+                            keys.push(key);
                         }
-                        break;
+                        // The parts of a late reply come in one burst.
+                        if late.is_none() || !keys.is_empty() || !event::poll(Duration::ZERO)? { break; }
                     }
                     Event::Mouse(mouse) if captured && matches!(mouse.kind,
                         event::MouseEventKind::Moved | event::MouseEventKind::Drag(_)) => {
@@ -210,6 +224,15 @@ fn event_loop(term: &mut Term, app: &mut App, previous: libc::sighandler_t) -> R
                     _ => break,
                 }
             }
+        }
+        for key in keys.drain(..) {
+            app.mouse.cancel_press();
+            if should_suspend(app, key) {
+                SUSPEND.store(true, Ordering::Relaxed);
+                continue;
+            }
+            app.on_key(key);
+            if app.quit { break; }
         }
     }
     Ok(())

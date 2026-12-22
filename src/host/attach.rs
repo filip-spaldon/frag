@@ -3,7 +3,7 @@
 
 use super::proto::{ClientMsg, FrameReader, HostMsg};
 use super::pty::{self, ReadOnce};
-use super::{HostInfo, WriteQueue};
+use super::{Colors, HostInfo, WriteQueue};
 use anyhow::{Context, Result, bail};
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::fd::{AsRawFd, RawFd};
@@ -15,43 +15,89 @@ use std::time::{Duration, Instant};
 const ESC_WAIT: Duration = Duration::from_millis(20);
 /// How long a host may take for the last keys before the detach key.
 const DETACH_WAIT: Duration = Duration::from_millis(500);
+const TERMINAL_QUEUE: usize = 2 * super::proto::MAX_PAYLOAD;
 /// Keys queued for a host that does not read; beyond it the terminal is not read either.
 pub(super) const MAX_PENDING_INPUT: usize = 64 * 1024;
 /// Takes back every terminal mode a program can have set (all kitty keyboard flags, cursor keys
 /// and shape, mouse, focus, paste, synchronized output, scroll region, colors) and clears. The
 /// alternate screen stays: it is frag's.
 const RESET: &[u8] = concat!(
-    "\x1b[<99u\x1b[=0;1u\x1b[?1l\x1b>\x1b[0 q",
+    "\x18\x1b[<99u\x1b[=0;1u\x1b[?1l\x1b>\x1b[0 q",
     "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l\x1b[?2026l",
     "\x1b[r\x1b[0m\x1b[?25h\x1b[2J\x1b[H",
 ).as_bytes();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachEnd {
     /// The detach key; the program goes on.
     Detached,
     /// The program ended; no code after a signal or when the host died.
-    Exited(Option<i32>),
+    Exited(Option<i32>, String),
     /// Another client attached.
     Replaced,
+}
+
+impl AttachEnd {
+    pub fn exit_message(agent: &str, code: Option<i32>, text: &str) -> String {
+        let status = match code {
+            Some(code) => format!("{agent} ended with exit code {code}"),
+            None => format!("{agent} ended without an exit code"),
+        };
+        let text = text.trim();
+        if text.is_empty() { status } else { format!("{status}\n{text}") }
+    }
+}
+
+struct Nonblocking {
+    fd: RawFd,
+    flags: libc::c_int,
+}
+
+impl Nonblocking {
+    fn new(fd: RawFd) -> io::Result<Self> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd, flags })
+    }
+}
+
+impl Drop for Nonblocking {
+    fn drop(&mut self) {
+        unsafe { libc::fcntl(self.fd, libc::F_SETFL, self.flags) };
+    }
+}
+
+fn flush_until(queue: &mut WriteQueue, fd: RawFd, until: Instant) {
+    while queue.flush_to(fd).is_ok() && !queue.is_empty() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut fds = [libc::pollfd { fd, events: libc::POLLOUT, revents: 0 }];
+        unsafe { libc::poll(fds.as_mut_ptr(), 1, left.as_millis().max(1) as i32) };
+    }
 }
 
 /// Shows a host on this terminal, which nobody else draws on or reads meanwhile. The terminal is
 /// in raw mode and on its alternate screen for that time, and as before afterwards.
 pub fn attach(host: &HostInfo, key: DetachKey) -> Result<AttachEnd> {
     let dir = super::dir()?;
-    let stream = match UnixStream::connect(super::file(&dir, &host.id, "sock")) {
+    let stream = match super::connect(&dir, host) {
         Ok(stream) => stream,
-        Err(_) if !host.alive() => return Ok(AttachEnd::Exited(None)),
+        Err(_) if !host.alive() => return Ok(AttachEnd::Exited(None, String::new())),
         Err(e) => return Err(e).with_context(|| format!("connecting to '{}'", host.name())),
     };
     let winch = SigwinchGuard::install()?;
     let raw = crossterm::terminal::is_raw_mode_enabled()?;
+    let _nonblocking = Nonblocking::new(libc::STDOUT_FILENO)?;
     crossterm::terminal::enable_raw_mode().context("setting the terminal up")?;
-    let end = pty::write_all(libc::STDOUT_FILENO, b"\x1b[?1049h").context("writing to the terminal")
-        .and_then(|()| forward(&stream, key, libc::STDIN_FILENO, libc::STDOUT_FILENO, winch.reader.as_raw_fd()));
-    let _ = pty::write_all(libc::STDOUT_FILENO, RESET);
-    let _ = pty::write_all(libc::STDOUT_FILENO, b"\x1b[?1049l");
+    let end = forward(&stream, key, libc::STDIN_FILENO, libc::STDOUT_FILENO, winch.reader.as_raw_fd(), true, super::colors::known());
+    let mut reset = WriteQueue::default();
+    reset.push(RESET);
+    reset.push(b"\x1b[?1049l");
+    flush_until(&mut reset, libc::STDOUT_FILENO, Instant::now() + DETACH_WAIT);
     // Replies to the program's last queries are not the user's keys.
     // SAFETY: plain syscall on the standard input.
     unsafe {
@@ -71,11 +117,16 @@ pub fn attach(host: &HostInfo, key: DetachKey) -> Result<AttachEnd> {
 }
 
 /// `winch` becomes readable when the terminal `output` changes its size.
-pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output: RawFd, winch: RawFd) -> Result<AttachEnd> {
+pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output: RawFd, winch: RawFd, alternate: bool, colors: Colors) -> Result<AttachEnd> {
     stream.set_nonblocking(true)?;
+    let _nonblocking = Nonblocking::new(output)?;
     let host = stream.as_raw_fd();
     let mut frames = FrameReader::default();
     let mut to_host = WriteQueue::default();
+    let mut to_terminal = WriteQueue::default();
+    if alternate {
+        to_terminal.push(b"\x1b[?1049h");
+    }
     let send = |queue: &mut WriteQueue, msg: ClientMsg| {
         let mut frame = Vec::new();
         msg.encode(&mut frame);
@@ -83,17 +134,34 @@ pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output:
     };
     let (rows, cols) = pty::size(output);
     send(&mut to_host, ClientMsg::Attach { rows, cols });
+    if colors != Colors::default() {
+        send(&mut to_host, ClientMsg::Colors(colors));
+    }
+    let mut resized = false;
+    let mut missed_output = false;
+    let mut repaint_requested = false;
     let mut scanner = DetachScanner::new(key);
     let mut typed_at = Instant::now();
     let mut buf = [0u8; 16 * 1024];
     loop {
         // An error here means the host is gone; reading from it tells.
         let _ = to_host.flush_to(host);
+        to_terminal.flush_to(output).context("writing to the terminal")?;
+        if resized && to_host.remaining() < MAX_PENDING_INPUT {
+            resized = false;
+            let (rows, cols) = pty::size(output);
+            send(&mut to_host, ClientMsg::Resize { rows, cols });
+        }
+        if missed_output && !repaint_requested && to_terminal.is_empty() && to_host.remaining() < MAX_PENDING_INPUT {
+            send(&mut to_host, ClientMsg::Repaint);
+            repaint_requested = true;
+        }
         let watch = |fd, events| libc::pollfd { fd, events, revents: 0 };
         let mut fds = [
             watch(host, libc::POLLIN | if to_host.is_empty() { 0 } else { libc::POLLOUT }),
             watch(winch, libc::POLLIN),
             watch(if to_host.remaining() < MAX_PENDING_INPUT { input } else { -1 }, libc::POLLIN),
+            watch(if to_terminal.is_empty() { -1 } else { output }, libc::POLLOUT),
         ];
         let timeout = if scanner.has_pending() { 10 } else { -1 };
         // SAFETY: `fds` is valid for its length.
@@ -107,13 +175,37 @@ pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output:
         if fds[0].revents & !libc::POLLOUT != 0 {
             match pty::read_once(host, &mut buf).context("reading from the background process")? {
                 ReadOnce::Data(n) => frames.push(&buf[..n]),
-                ReadOnce::Closed => return Ok(AttachEnd::Exited(None)),
+                ReadOnce::Closed => return Ok(AttachEnd::Exited(None, String::new())),
                 ReadOnce::Again => {}
             }
             while let Some((kind, payload)) = frames.frame()? {
                 match HostMsg::decode(kind, payload)? {
-                    HostMsg::Screen(bytes) | HostMsg::Output(bytes) => pty::write_all(output, &bytes).context("writing to the terminal")?,
-                    HostMsg::Exit(code) => return Ok(AttachEnd::Exited(code)),
+                    msg @ (HostMsg::Screen(_) | HostMsg::Output(_)) => {
+                        let bytes = match msg {
+                            HostMsg::Screen(bytes) => {
+                                // Cancel a partial sequence from a truncated multi-frame paint.
+                                if missed_output {
+                                    to_terminal.push(b"\x18");
+                                }
+                                missed_output = false;
+                                repaint_requested = false;
+                                bytes
+                            }
+                            HostMsg::Output(bytes) => bytes,
+                            _ => unreachable!(),
+                        };
+                        missed_output |= to_terminal.remaining() + bytes.len() > TERMINAL_QUEUE;
+                        if !missed_output {
+                            to_terminal.push(&bytes);
+                        }
+                    }
+                    HostMsg::Exit(code, text) => {
+                        let until = Instant::now() + DETACH_WAIT;
+                        send(&mut to_host, ClientMsg::ExitSeen);
+                        flush_until(&mut to_host, host, until);
+                        flush_until(&mut to_terminal, output, until);
+                        return Ok(AttachEnd::Exited(code, text));
+                    }
                     HostMsg::Replaced => return Ok(AttachEnd::Replaced),
                     HostMsg::State(_) => {}
                 }
@@ -121,8 +213,7 @@ pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output:
         }
         if fds[1].revents != 0 {
             pty::read_once(winch, &mut buf)?;
-            let (rows, cols) = pty::size(output);
-            send(&mut to_host, ClientMsg::Resize { rows, cols });
+            resized = true;
         }
         let mut detach = false;
         let mut keys = Vec::new();
@@ -145,9 +236,7 @@ pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output:
         }
         if detach {
             send(&mut to_host, ClientMsg::Detach);
-            stream.set_nonblocking(false)?;
-            stream.set_write_timeout(Some(DETACH_WAIT))?;
-            let _ = to_host.flush_to(host);
+            flush_until(&mut to_host, host, Instant::now() + DETACH_WAIT);
             return Ok(AttachEnd::Detached);
         }
     }
@@ -156,7 +245,7 @@ pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output:
 static WINCH_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_sigwinch(_: libc::c_int) {
-    // SAFETY: `write` is async-signal-safe; one byte into a pipe that is read at once.
+    // SAFETY: `write` is async-signal-safe. A full nonblocking pipe already signals a resize.
     unsafe {
         libc::write(WINCH_FD.load(Ordering::Relaxed), b"w".as_ptr().cast(), 1);
     }
@@ -172,6 +261,7 @@ struct SigwinchGuard {
 impl SigwinchGuard {
     fn install() -> Result<Self> {
         let (reader, writer) = io::pipe().context("creating a pipe for SIGWINCH")?;
+        std::mem::forget(Nonblocking::new(writer.as_raw_fd())?);
         WINCH_FD.store(writer.as_raw_fd(), Ordering::SeqCst);
         // SAFETY: all-zero is a valid `sigaction`, and the handler is async-signal-safe.
         unsafe {
@@ -190,6 +280,7 @@ impl SigwinchGuard {
 
 impl Drop for SigwinchGuard {
     fn drop(&mut self) {
+        WINCH_FD.store(-1, Ordering::Relaxed);
         // The handler goes before the pipe it writes to.
         // SAFETY: `former` came from `sigaction`.
         unsafe {

@@ -43,7 +43,7 @@ fn frag_host_agent_runs_a_command_line_in_a_terminal() {
     assert_eq!((info.kind, info.pid, info.cwd.as_path()), (HostKind::Agent, host.0.id() as i32, home.as_path()));
     assert_eq!((info.title.as_str(), info.link.as_deref(), info.session, info.agent), ("login flow", Some("9c1e44d0"), None, None));
 
-    let mut stream = UnixStream::connect(dir.join("h1.sock")).unwrap();
+    let stream = UnixStream::connect(dir.join("h1.sock")).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let send = |msg: ClientMsg| {
         let mut frame = Vec::new();
@@ -56,13 +56,16 @@ fn frag_host_agent_runs_a_command_line_in_a_terminal() {
     let mut shown = Vec::new();
     let mut buf = [0; 4096];
     let code = 'read: loop {
-        let n = stream.read(&mut buf).unwrap();
+        let n = (&stream).read(&mut buf).unwrap();
         assert!(n > 0, "closed without an exit code: {:?}", String::from_utf8_lossy(&shown));
         reader.push(&buf[..n]);
         while let Some((kind, payload)) = reader.frame().unwrap() {
             match HostMsg::decode(kind, payload).unwrap() {
                 HostMsg::Screen(bytes) | HostMsg::Output(bytes) => shown.extend(bytes),
-                HostMsg::Exit(code) => break 'read code,
+                HostMsg::Exit(code, _) => {
+                    send(ClientMsg::ExitSeen);
+                    break 'read code;
+                }
                 _ => {}
             }
         }
@@ -71,7 +74,7 @@ fn frag_host_agent_runs_a_command_line_in_a_terminal() {
     assert_eq!(code, Some(5));
     assert!(shown.contains("30 100") && shown.contains(home.to_str().unwrap()), "{shown:?}");
     assert!(host.0.wait().unwrap().success());
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "files are left behind");
+    assert!(std::fs::read_dir(&dir).unwrap().all(|e| e.unwrap().file_name() == "h1.lock"));
 }
 
 /// `frag` with a home of its own and a stub for Claude first on PATH.
@@ -174,4 +177,62 @@ fn frag_open_starts_the_agent_in_a_host_and_attaches_again() {
     // The stop of a host is what `x` in the list does.
     frag::host::stop(&dir, &host).unwrap();
     assert!(!host.alive() && list(&dir).is_empty());
+}
+
+#[test]
+fn frag_open_reports_an_immediate_agent_failure() {
+    let home = tempfile::tempdir().unwrap();
+    for folder in ["bin", "runtime", "data", "config"] {
+        std::fs::create_dir_all(home.path().join(folder)).unwrap();
+    }
+    let stub = home.path().join("bin/claude");
+    std::fs::write(&stub, "#!/bin/sh\nprintf '\\033[31mstub refused: missing credentials\\033[0m\\n'\nexit 37\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _stop = StopHosts(home.path().join("runtime/frag"));
+    let mut open = frag(home.path());
+    open.args(["open", "--agent", "claude"]);
+    let (mut term, mut child) = Pty::spawn(open);
+    term.shows("exit code 37");
+    assert!(!child.0.wait().unwrap().success());
+    let shown = String::from_utf8_lossy(&term.shown);
+    let status = shown.rsplit_once("exit code 37").unwrap().1;
+    assert!(status.contains("stub refused: missing credentials"), "{shown:?}");
+}
+
+#[test]
+fn the_agent_learns_the_colors_of_the_users_terminal_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap();
+    for folder in ["bin", "runtime", "data", "config"] {
+        std::fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    // Asks in its first moment, as agents do.
+    let stub = home.join("bin/claude");
+    std::fs::write(&stub, "#!/bin/sh\nstty raw -echo\nprintf '\\033]11;?\\007'\ndd bs=1 count=25 of=\"$HOME/part\" 2>/dev/null\nmv \"$HOME/part\" \"$HOME/answer\"\nprintf answered\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _stop = StopHosts(home.join("runtime/frag"));
+    let mut open = frag(&home);
+    open.env("TERM", "xterm-256color").args(["open", "--agent", "claude"]);
+    let (mut term, _child) = Pty::spawn(open);
+    term.shows("\x1b]11;?");
+    term.master.write_all(b"\x1b]11;rgb:efef/f1f1/f5f5\x1b\\\x1b[?62c").unwrap();
+    term.shows("answered");
+    assert_eq!(std::fs::read(home.join("answer")).unwrap(), b"\x1b]11;rgb:efef/f1f1/f5f5\x1b\\");
+}
+
+#[test]
+fn the_window_asks_for_the_colors_and_keeps_the_answer_off_its_keys() {
+    let home = tempfile::tempdir().unwrap();
+    for folder in ["bin", "runtime", "data", "config"] {
+        std::fs::create_dir_all(home.path().join(folder)).unwrap();
+    }
+    let mut cmd = frag(home.path());
+    cmd.env("TERM", "xterm-256color");
+    let (mut term, mut child) = Pty::spawn(cmd);
+    term.shows("\x1b]11;?");
+    term.master.write_all(b"\x1b]11;rgb:efef/f1f1/f5f5\x1b\\\x1b[?62c").unwrap();
+    term.shows("Quit");
+    term.master.write_all(b"q").unwrap();
+    term.shows("\x1b[?1049l");
+    assert!(child.0.wait().unwrap().success());
 }

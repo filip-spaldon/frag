@@ -2,11 +2,12 @@
 //! attaches gets the whole screen and the terminal modes the program set. The client shows it
 //! inside its own alternate screen, so switches of that screen are left out.
 
+use super::Colors;
 use std::num::NonZeroU16;
 
 /// More rows or columns than any terminal has; a client cannot make the mirror larger.
 const MAX_SIDE: NonZeroU16 = NonZeroU16::new(1000).unwrap();
-const MAX_SEQ_BUF: usize = 64;
+const MAX_SEQ_BUF: usize = 32 * 1024;
 const CLEAR_ALT_HOME: &[u8] = b"\x1b[2J\x1b[H";
 
 /// Terminal state `vt100` does not keep: the kitty keyboard flags and focus reporting, plus
@@ -18,11 +19,10 @@ struct Tracker {
     /// `CSI > n u` pushes, the last one is active.
     kitty_stack: Vec<u16>,
     focus: bool,
-    /// A bell, or a desktop notification (OSC 9, 777 `notify`, 99): agents send these instead when
-    /// a turn ends or they need input while their terminal looks unfocused.
     bell: bool,
-    /// What a terminal answers to the queries in the output; sent only while detached (an
-    /// attached agent gets the real terminal's answers).
+    /// What the user's terminal said; white on black where it said nothing.
+    colors: Colors,
+    /// Replies owned by the mirror. Those query sequences never reach the outer terminal.
     replies: Vec<u8>,
 }
 
@@ -53,12 +53,16 @@ impl vt100::Callbacks for Tracker {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
-        match params {
-            // OSC 9 ; 4 is a progress bar (ConEmu, Ghostty), not a notification.
-            [b"9", b"4", ..] => {}
-            [b"9", ..] | [b"99", ..] | [b"777", b"notify", ..] => self.bell = true,
-            _ => {}
-        }
+        let (slot, unknown) = match params {
+            [b"10", b"?"] => (0, [255; 3]),
+            [b"11", b"?"] => (1, [0; 3]),
+            [b"12", b"?"] => (2, [255; 3]),
+            _ => return,
+        };
+        let [r, g, b] = self.colors.0[slot].unwrap_or(unknown).map(|c| u16::from(c) * 0x101);
+        self.replies.extend_from_slice(b"\x1b]");
+        self.replies.extend_from_slice(params[0]);
+        self.replies.extend_from_slice(format!(";rgb:{r:04x}/{g:04x}/{b:04x}\x1b\\").as_bytes());
     }
 
     fn unhandled_csi(&mut self, screen: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, params: &[&[u16]], c: char) {
@@ -66,10 +70,16 @@ impl vt100::Callbacks for Tracker {
         match (i1, c) {
             // Primary device attributes: a VT220-class terminal with ANSI color.
             (None, 'c') if param(0).unwrap_or(0) == 0 => self.replies.extend_from_slice(b"\x1b[?62;22c"),
+            (Some(b'>'), 'c') if param(0).unwrap_or(0) == 0 => self.replies.extend_from_slice(b"\x1b[>0;0;0c"),
             (None, 'n') if param(0) == Some(5) => self.replies.extend_from_slice(b"\x1b[0n"),
-            (None, 'n') if param(0) == Some(6) => {
+            (prefix @ (None | Some(b'?')), 'n') if param(0) == Some(6) => {
                 let (row, col) = screen.cursor_position();
-                self.replies.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+                let prefix = if prefix.is_some() { "?" } else { "" };
+                self.replies.extend_from_slice(format!("\x1b[{prefix}{};{}R", row + 1, col + 1).as_bytes());
+            }
+            (None, 't') if param(0) == Some(18) => {
+                let (rows, cols) = screen.size();
+                self.replies.extend_from_slice(format!("\x1b[8;{rows};{cols}t").as_bytes());
             }
             (Some(b'?'), 'u') => self.replies.extend_from_slice(format!("\x1b[?{}u", self.kitty_flags()).as_bytes()),
             (Some(b'>'), 'u') => {
@@ -104,41 +114,113 @@ impl vt100::Callbacks for Tracker {
 
 pub(super) struct Screen {
     parser: vt100::Parser<Tracker>,
-    /// For the output on its way to the attached client.
-    filter: AltScreenFilter,
+    pending: Vec<u8>,
+    sequence: Sequence,
+    dropping: bool,
 }
 
 impl Screen {
     pub(super) fn new(rows: u16, cols: u16) -> Self {
         let (rows, cols) = usable_size(rows, cols);
-        Screen { parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Tracker::default()), filter: AltScreenFilter::new() }
+        Screen { parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Tracker::default()), pending: Vec::new(), sequence: Sequence::Ground, dropping: false }
     }
 
-    /// Mirrors output. Returns whether the program asked for attention, and what a terminal
-    /// answers to the queries in it.
+    /// Commits whole characters and sequences to both streams. A paint always represents the
+    /// committed prefix, even if a program stalls halfway through writing a sequence.
+    pub(super) fn output(&mut self, mut chunk: &[u8]) -> (bool, Vec<u8>, Vec<u8>) {
+        let mut shown = Vec::with_capacity(chunk.len());
+        let mut replies = Vec::new();
+        while let Some((&byte, rest)) = chunk.split_first() {
+            if self.sequence == Sequence::Ground && byte.is_ascii() && byte != 0x1b {
+                let end = chunk.iter().position(|&b| b == 0x1b || !b.is_ascii()).unwrap_or(chunk.len());
+                self.parser.process(&chunk[..end]);
+                shown.extend_from_slice(&chunk[..end]);
+                chunk = &chunk[end..];
+                continue;
+            }
+            if matches!(self.sequence, Sequence::Utf8(_)) && !(0x80..=0xbf).contains(&byte) {
+                self.commit("�".as_bytes(), &mut shown, &mut replies);
+                self.pending.clear();
+                self.sequence = Sequence::Ground;
+                continue;
+            }
+            chunk = rest;
+            // ESC restarts an unfinished escape, except as part of a string terminator.
+            if byte == 0x1b && !matches!(self.sequence, Sequence::String(_) | Sequence::StringEsc(_)) {
+                self.pending.clear();
+                self.dropping = false;
+                self.sequence = Sequence::Ground;
+            }
+            if self.sequence == Sequence::Ground && byte >= 0x80 && !(0xc2..=0xf4).contains(&byte) {
+                self.commit("�".as_bytes(), &mut shown, &mut replies);
+                continue;
+            }
+            let was_string_esc = matches!(self.sequence, Sequence::StringEsc(_));
+            self.sequence = self.sequence.next(byte);
+            if was_string_esc && byte != b'\\' {
+                self.pending.clear();
+                self.pending.push(0x1b);
+                self.dropping = false;
+            }
+            if !self.dropping {
+                self.pending.push(byte);
+                if self.pending.len() > MAX_SEQ_BUF {
+                    self.pending.clear();
+                    self.dropping = true;
+                }
+            }
+            if self.sequence == Sequence::Ground {
+                if !self.dropping {
+                    let mut unit = std::mem::take(&mut self.pending);
+                    let bytes = if unit.first().is_some_and(|b| *b >= 0x80) && std::str::from_utf8(&unit).is_err() {
+                        "�".as_bytes()
+                    } else {
+                        &unit
+                    };
+                    self.commit(bytes, &mut shown, &mut replies);
+                    unit.clear();
+                    self.pending = unit;
+                }
+                self.dropping = false;
+            }
+        }
+        (std::mem::take(&mut self.parser.callbacks_mut().bell), replies, shown)
+    }
+
+    fn commit(&mut self, bytes: &[u8], shown: &mut Vec<u8>, replies: &mut Vec<u8>) {
+        self.parser.process(bytes);
+        let answers = &mut self.parser.callbacks_mut().replies;
+        if answers.is_empty() {
+            filter_alt(bytes, shown);
+        } else {
+            replies.append(answers);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn feed(&mut self, chunk: &[u8]) -> (bool, Vec<u8>) {
-        self.parser.process(chunk);
-        let tracker = self.parser.callbacks_mut();
-        (std::mem::take(&mut tracker.bell), std::mem::take(&mut tracker.replies))
+        let (bell, replies, _) = self.output(chunk);
+        (bell, replies)
     }
 
-    /// The same output for the client that has the last `paint` and everything since.
-    pub(super) fn forward(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(chunk.len());
-        self.filter.feed(chunk, &mut out);
-        out
-    }
-
-    /// The bytes that paint the whole screen on a real terminal and restore the program's
-    /// terminal modes.
-    pub(super) fn paint(&mut self) -> Vec<u8> {
-        let mut raw = b"\x1b[r\x1b[0m\x1b[H\x1b[2J".to_vec();
-        raw.extend_from_slice(self.parser.screen().state_formatted().as_bytes());
-        self.filter = AltScreenFilter::new();
-        let mut out = self.forward(&raw);
-        self.filter.flush(&mut out);
+    /// The bytes that paint the committed screen and restore the program's terminal modes.
+    pub(super) fn paint(&self) -> Vec<u8> {
+        let mut out = b"\x1b[r\x1b[0m\x1b[H\x1b[2J".to_vec();
+        // vt100 formats screen contents and modes, but does not emit alternate-screen switches.
+        out.extend_from_slice(self.parser.screen().state_formatted().as_bytes());
         out.extend(self.parser.callbacks().restore());
         out
+    }
+
+    pub(super) fn last_text(&self) -> String {
+        let mut text = self.parser.screen().contents();
+        let start = text.ceil_char_boundary(text.len().saturating_sub(4096));
+        text.drain(..start);
+        text
+    }
+
+    pub(super) fn set_colors(&mut self, colors: super::Colors) {
+        self.parser.callbacks_mut().colors.update(colors);
     }
 
     /// Returns the size that applies now.
@@ -164,149 +246,61 @@ fn usable_size(rows: u16, cols: u16) -> (NonZeroU16, NonZeroU16) {
     (usable(rows, vt100::Parser::DEFAULT_ROWS), usable(cols, vt100::Parser::DEFAULT_COLS))
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum FilterState {
-    #[default]
-    Normal,
-    /// Buffered `\x1b`.
-    Esc,
-    /// Buffered `\x1b[`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sequence {
+    Ground,
+    Escape,
+    Intermediate,
     Csi,
-    /// Buffered `\x1b[?` plus zero or more ASCII digits or `;`.
-    DecPrivate,
+    String(bool), // OSC also accepts BEL as a terminator.
+    StringEsc(bool),
+    Utf8(u8),
 }
 
-/// Byte-stream filter that neutralizes DEC private alternate-screen mode sequences
-/// (`\x1b[?...h` / `\x1b[?...l` containing `1049`, `1047`, or `47`).
-#[derive(Default)]
-struct AltScreenFilter {
-    state: FilterState,
-    buf: Vec<u8>,
+impl Sequence {
+    fn next(self, b: u8) -> Self {
+        use Sequence::*;
+        match (self, b) {
+            (Ground, 0x1b) => Escape,
+            (Ground, 0xc2..=0xdf) => Utf8(1),
+            (Ground, 0xe0..=0xef) => Utf8(2),
+            (Ground, 0xf0..=0xf4) => Utf8(3),
+            (Utf8(n), _) if n > 1 => Utf8(n - 1),
+            (Escape | StringEsc(_), b'[') => Csi,
+            (Escape | StringEsc(_), b']') => String(true),
+            (Escape | StringEsc(_), b'P' | b'X' | b'^' | b'_') => String(false),
+            (Escape | Intermediate | StringEsc(_), 0x20..=0x2f) => Intermediate,
+            (StringEsc(_), 0x1b) => Escape,
+            (String(osc), 0x1b) => StringEsc(osc),
+            (String(true), 7) | (_, 0x18 | 0x1a) => Ground,
+            (String(_), _) => self,
+            (Escape | Intermediate, 0..=0x1f | 0x7f) => self,
+            (Csi, 0..=0x3f | 0x7f) => Csi,
+            _ => Ground,
+        }
+    }
 }
 
-impl AltScreenFilter {
-    fn new() -> Self {
-        Self::default()
+fn filter_alt(bytes: &[u8], out: &mut Vec<u8>) {
+    let Some((final_byte @ (b'h' | b'l'), params)) = bytes.strip_prefix(b"\x1b[?").and_then(|b| b.split_last()) else {
+        out.extend_from_slice(bytes);
+        return;
+    };
+    if !params.split(|&c| c == b';').any(is_alt_screen_param) {
+        out.extend_from_slice(bytes);
+        return;
     }
-
-    fn feed(&mut self, chunk: &[u8], out: &mut Vec<u8>) {
-        let mut i = 0;
-        while i < chunk.len() {
-            if self.state == FilterState::Normal {
-                let rest = &chunk[i..];
-                match rest.iter().position(|&b| b == 0x1b) {
-                    Some(pos) => {
-                        out.extend_from_slice(&rest[..pos]);
-                        self.buf.clear();
-                        self.buf.push(0x1b);
-                        self.state = FilterState::Esc;
-                        i += pos + 1;
-                    }
-                    None => {
-                        out.extend_from_slice(rest);
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            let b = chunk[i];
-            i += 1;
-            match self.state {
-                FilterState::Normal => unreachable!(),
-                FilterState::Esc => {
-                    if b == b'[' {
-                        self.buf.push(b);
-                        self.state = FilterState::Csi;
-                    } else if b == 0x1b {
-                        out.extend_from_slice(&self.buf);
-                        self.buf.clear();
-                        self.buf.push(b);
-                    } else {
-                        out.extend_from_slice(&self.buf);
-                        self.buf.clear();
-                        out.push(b);
-                        self.state = FilterState::Normal;
-                    }
-                }
-                FilterState::Csi => {
-                    if b == b'?' {
-                        self.buf.push(b);
-                        self.state = FilterState::DecPrivate;
-                    } else if b == 0x1b {
-                        out.extend_from_slice(&self.buf);
-                        self.buf.clear();
-                        self.buf.push(b);
-                        self.state = FilterState::Esc;
-                    } else {
-                        out.extend_from_slice(&self.buf);
-                        self.buf.clear();
-                        out.push(b);
-                        self.state = FilterState::Normal;
-                    }
-                }
-                FilterState::DecPrivate => {
-                    if b.is_ascii_digit() || b == b';' {
-                        self.buf.push(b);
-                        if self.buf.len() >= MAX_SEQ_BUF {
-                            out.extend_from_slice(&self.buf);
-                            self.buf.clear();
-                            self.state = FilterState::Normal;
-                        }
-                    } else if b == b'h' || b == b'l' {
-                        self.emit_dec_private(b, out);
-                        self.buf.clear();
-                        self.state = FilterState::Normal;
-                    } else if b == 0x1b {
-                        out.extend_from_slice(&self.buf);
-                        self.buf.clear();
-                        self.buf.push(b);
-                        self.state = FilterState::Esc;
-                    } else {
-                        out.extend_from_slice(&self.buf);
-                        self.buf.clear();
-                        out.push(b);
-                        self.state = FilterState::Normal;
-                    }
-                }
-            }
-        }
+    let mut wrote = false;
+    for part in params.split(|&c| c == b';').filter(|part| !is_alt_screen_param(part)) {
+        out.extend_from_slice(if wrote { b";" } else { b"\x1b[?" });
+        out.extend_from_slice(part);
+        wrote = true;
     }
-
-    fn flush(&mut self, out: &mut Vec<u8>) {
-        if !self.buf.is_empty() {
-            out.extend_from_slice(&self.buf);
-            self.buf.clear();
-        }
-        self.state = FilterState::Normal;
+    if wrote {
+        out.push(*final_byte);
     }
-
-    fn emit_dec_private(&self, final_byte: u8, out: &mut Vec<u8>) {
-        let params = &self.buf[3..];
-        if params.is_empty() || !params.split(|&c| c == b';').any(is_alt_screen_param) {
-            out.extend_from_slice(&self.buf);
-            out.push(final_byte);
-            return;
-        }
-        let mut wrote_any = false;
-        for part in params.split(|&c| c == b';') {
-            if is_alt_screen_param(part) {
-                continue;
-            }
-            if !wrote_any {
-                out.extend_from_slice(b"\x1b[?");
-                wrote_any = true;
-            } else {
-                out.push(b';');
-            }
-            out.extend_from_slice(part);
-        }
-        if wrote_any {
-            out.push(final_byte);
-        }
-        if final_byte == b'h' {
-            out.extend_from_slice(CLEAR_ALT_HOME);
-        }
+    if *final_byte == b'h' {
+        out.extend_from_slice(CLEAR_ALT_HOME);
     }
 }
 
@@ -320,15 +314,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bell_and_a_desktop_notification_ask_for_attention_but_progress_does_not() {
+    fn only_an_audible_bell_asks_for_attention() {
         let mut screen = Screen::new(24, 80);
         for (output, asks) in [
             (&b"a\x07b"[..], true),
             (b"plain", false),
             (b"\x1b]9;4;1;50\x07", false), // OSC 9;4 is a progress bar
-            (b"\x1b]9;Codex: turn complete\x07", true),
-            (b"\x1b]777;notify;Claude;done\x1b\\", true),
-            (b"\x1b]99;;hello\x1b\\", true),
+            (b"\x1b]9;Codex: turn complete\x07", false),
+            (b"\x1b]777;notify;Claude;done\x1b\\", false),
+            (b"\x1b]99;;hello\x1b\\", false),
         ] {
             assert_eq!(screen.feed(output).0, asks, "{:?}", String::from_utf8_lossy(output));
         }
@@ -362,7 +356,21 @@ mod tests {
     fn answers_terminal_queries() {
         let mut screen = Screen::new(24, 80);
         let (_, replies) = screen.feed(b"\x1b[c\x1b[0c\x1b[5n\x1b[3;7H\x1b[6n\x1b[?u\x1b[>5u\x1b[?u\x1b[>c\x1b]11;?\x07");
-        assert_eq!(String::from_utf8(replies).unwrap(), "\x1b[?62;22c\x1b[?62;22c\x1b[0n\x1b[3;7R\x1b[?0u\x1b[?5u");
+        assert_eq!(String::from_utf8(replies).unwrap(), "\x1b[?62;22c\x1b[?62;22c\x1b[0n\x1b[3;7R\x1b[?0u\x1b[?5u\x1b[>0;0;0c\x1b]11;rgb:0000/0000/0000\x1b\\");
+    }
+
+    #[test]
+    fn color_queries_get_the_users_colors() {
+        let mut screen = Screen::new(24, 80);
+        let ask = |screen: &mut Screen| String::from_utf8(screen.feed(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07").1).unwrap();
+        let answers = |fg: &str, bg: &str, cursor: &str| {
+            format!("\x1b]10;rgb:{fg}\x1b\\\x1b]11;rgb:{bg}\x1b\\\x1b]12;rgb:{cursor}\x1b\\")
+        };
+        screen.set_colors(Colors([None, Some([0xef, 0xf1, 0xf5]), None]));
+        assert_eq!(ask(&mut screen), answers("ffff/ffff/ffff", "efef/f1f1/f5f5", "ffff/ffff/ffff"));
+        // Another terminal attaches: what it does not know stays.
+        screen.set_colors(Colors([Some([1, 2, 3]), None, None]));
+        assert_eq!(ask(&mut screen), answers("0101/0202/0303", "efef/f1f1/f5f5", "ffff/ffff/ffff"));
     }
 
     #[test]
@@ -373,11 +381,7 @@ mod tests {
     }
 
     fn run_filter(input: &[u8]) -> Vec<u8> {
-        let mut f = AltScreenFilter::new();
-        let mut out = Vec::new();
-        f.feed(input, &mut out);
-        f.flush(&mut out);
-        out
+        Screen::new(24, 80).output(input).2
     }
 
     #[test]
@@ -411,12 +415,8 @@ mod tests {
     #[test]
     fn filter_split_across_one_byte_chunks() {
         let input = b"hi\x1b[?1049h\x1b[31mred\x1b[?1049;2004l\x1b[?1049lbye";
-        let mut f = AltScreenFilter::new();
-        let mut out = Vec::new();
-        for b in input {
-            f.feed(std::slice::from_ref(b), &mut out);
-        }
-        f.flush(&mut out);
+        let mut screen = Screen::new(24, 80);
+        let out: Vec<_> = input.iter().flat_map(|b| screen.output(std::slice::from_ref(b)).2).collect();
         assert_eq!(out, b"hi\x1b[2J\x1b[H\x1b[31mred\x1b[?2004lbye");
     }
 
@@ -424,26 +424,15 @@ mod tests {
     fn filter_unrelated_csi_and_other_sequences_untouched() {
         let input = b"\x1b[31m\x1b[?25l\x1b[?2004h\x1b[>1u\x1b]0;title\x07\x1bOP";
         assert_eq!(run_filter(input), input);
-        // Back-to-back ESC followed by alt-screen leave still filters the second sequence.
-        assert_eq!(run_filter(b"\x1b\x1b[?1049l"), b"\x1b");
+        assert!(run_filter(b"\x1b\x1b[?1049l").is_empty());
     }
 
     #[test]
-    fn filter_long_and_invalid_sequences_flushed_verbatim() {
-        let mut long = b"\x1b[?".to_vec();
-        long.extend_from_slice(&[b'1'; 80]);
-        long.push(b'l');
-        assert_eq!(run_filter(&long), long);
-
-        let query = b"\x1b[?1049$p";
-        assert_eq!(run_filter(query), query);
-
-        let truncated = b"abc\x1b[?104";
-        let mut f = AltScreenFilter::new();
-        let mut out = Vec::new();
-        f.feed(truncated, &mut out);
-        assert_eq!(out, b"abc");
-        f.flush(&mut out);
-        assert_eq!(out, truncated);
+    fn oversized_unfinished_string_does_not_hold_back_a_paint_or_leak() {
+        let mut screen = Screen::new(24, 80);
+        screen.output(b"ready\x1b]0;");
+        assert!(screen.output(&vec![b'x'; MAX_SEQ_BUF]).2.is_empty());
+        assert!(String::from_utf8_lossy(&screen.paint()).contains("ready"));
+        assert_eq!(screen.output(b"tail\x1b\\done").2, b"done");
     }
 }

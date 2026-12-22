@@ -1097,34 +1097,53 @@ Every running item is one host process of its own (`src/host/`), detached from t
   (§7). The state file counts only while the process with its pid and start time lives. Listing the
   hosts removes the files of dead ones; a log with something in it stays, because it says why the
   host died. A state file frag cannot read belongs to another version and is left alone.
+- A host holds `<id>.lock` while it runs; binding and cleaning up happen under it, so the socket of
+  a dead host is taken over. A record is acted on only while the process with its pid and start time
+  is the one that wrote it and answers on the socket.
 - frag starts a host and waits at most 5 s for its state file; a start that fails reports the log.
 - Frames on the socket are `u8 kind, u32 little-endian length, payload` with at most 1 MiB. The
-  client sends Attach, Input, Resize, Detach and Stop; the host sends Screen, Output, State, Exit
-  and Replaced. A second client that attaches replaces the first. A broken or oversized frame closes
-  only that client. A client that does not read misses output and then gets the whole screen again,
-  so it never holds up the program.
+  client sends Attach, Colors, Input, Resize, Detach, Repaint, ExitSeen and Stop; the host sends Screen,
+  Output, State, Exit and Replaced. A second client that attaches replaces the first. A broken or
+  oversized frame closes only that client. A client that does not read misses output and then gets
+  the whole screen again, so it never holds up the program; a client whose terminal is blocked keeps
+  reading the keys and asks for that screen itself (Repaint).
+- A host serves at most 16 connections. It drops one that does not attach, or does not take what is
+  queued for it, for 5 s. A failing `accept` is tried again, it never ends the program.
 - A host accepts only peers with its own uid, checked before the first byte is read.
 - Every host holds `<data>/upgrade.lock` shared and records the database version it runs on. A
   schema change needs that lock exclusively (`host::upgrade_lock`): while hosts run it fails with
   their titles. A host that starts during an upgrade waits and gets the new version.
-- Stop asks the host over the socket. One that does not end within 10 s gets `SIGTERM`.
+- Stop asks the host over the socket. One that does not end within 10 s gets `SIGTERM`, which the
+  host of an agent treats as the same stop.
 
 `frag host … agent -- <command>` (hidden; `host::spawn` starts it) is the host of an agent:
 
 - It runs the command in a PTY and mirrors its screen in a virtual terminal (`vt100`), together with
-  the kitty keyboard flags and focus reporting. While nobody is attached it answers the terminal
-  queries of the program. A stop is `SIGTERM` to the process group of the program, `SIGKILL` after 3 s.
+  the kitty keyboard flags and focus reporting. Screen and output advance by whole characters and
+  escape sequences only; a sequence longer than 32 KiB is left out.
+- The window and `frag open` ask their terminal once for the foreground, background and cursor color
+  (OSC 10, 11, 12, ended by the device query, at most 100 ms). The host gets them with its start, so
+  the first query of an agent is answered with them; a terminal that attaches updates the ones it
+  knows. A color nobody told is white text, black background, white cursor.
+- Terminal queries it knows (device attributes, status, cursor position, size, kitty flags, default
+  colors) the host always answers itself and does not pass on, so there is exactly one answer,
+  attached or not. Other queries reach the attached terminal.
+- A stop sends `SIGTERM` and `SIGHUP` to every process group of the program's terminal session, and
+  `SIGKILL` after 3 s to what is left, also when the program itself has already gone. When the
+  program ends by itself, what it started is left running.
 - `host::attach` gives the user's terminal to the program: the size of that terminal, the whole
   screen painted again (raw mode and the alternate screen for that time), then its output without switches of the alternate screen, which is frag's.
   It ends with the detach key (default `ctrl+]`, recognized as control byte, in the kitty protocol
   and as modifyOtherKeys, never inside a paste), with the end of the program or when another window
   attaches; then the terminal modes of the program are taken back.
-- State from the output alone: `works`, `idle` after 5 quiet seconds, `needs you` after a bell or
-  a desktop notification (OSC 9, 99, 777) while nobody is attached, until somebody attaches. Output
-  in the first 1.5 s after a detach is a repaint, not work.
+- State from the output alone: `works`, `idle` after 5 quiet seconds, `needs you` after a terminal
+  bell while nobody is attached, until somebody attaches. Output in the first 1.5 s after a detach is
+  a repaint, not work; the time of the work before it is kept.
 - The program gets no `HERDR_*` variable: its terminal is no pane, also when frag runs in herdr.
-- When the program ends, the client gets its exit code, the state is `done` while the session of an
-  agent is indexed, and then the files of the host go.
+- When the program ends, the client gets its exit code and the last screen text (at most 4 KiB),
+  which `frag open` prints and the list shows the last line of when the code is not 0. The host keeps
+  both until a client has taken them, at most 5 s. Then the state is `done` while the session of an
+  agent is indexed, and the files of the host go.
 
 **Change recorder** (`src/crew/record/`), under construction and not connected yet:
 - `paths.rs` finds the files a command may touch: up to 200 paths it names, or that a script it runs names

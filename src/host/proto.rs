@@ -1,6 +1,7 @@
 //! Frames between a host and its client: `u8 kind, u32 little-endian length, payload`.
 
 use super::RunState;
+use super::Colors;
 use anyhow::{Result, bail, ensure};
 
 /// The longest payload; a longer output goes out in several frames.
@@ -14,6 +15,10 @@ pub enum ClientMsg {
     Input(Vec<u8>),
     Resize { rows: u16, cols: u16 },
     Detach,
+    Repaint,
+    ExitSeen,
+    /// The colors of the attached client's terminal.
+    Colors(Colors),
     /// Ends the item, attached or not.
     Stop,
 }
@@ -25,7 +30,7 @@ pub enum HostMsg {
     Output(Vec<u8>),
     State(RunState),
     /// The item ended; no code after a signal.
-    Exit(Option<i32>),
+    Exit(Option<i32>, String),
     /// Another client attached.
     Replaced,
 }
@@ -38,6 +43,9 @@ impl ClientMsg {
             ClientMsg::Resize { rows, cols } => frame(out, 3, &size(*rows, *cols)),
             ClientMsg::Detach => frame(out, 4, &[]),
             ClientMsg::Stop => frame(out, 5, &[]),
+            ClientMsg::Repaint => frame(out, 6, &[]),
+            ClientMsg::ExitSeen => frame(out, 7, &[]),
+            ClientMsg::Colors(colors) => frame(out, 8, colors.to_arg().as_bytes()),
         }
     }
 
@@ -48,6 +56,9 @@ impl ClientMsg {
             (3, &[a, b, c, d]) => ClientMsg::Resize { rows: u16::from_le_bytes([a, b]), cols: u16::from_le_bytes([c, d]) },
             (4, []) => ClientMsg::Detach,
             (5, []) => ClientMsg::Stop,
+            (6, []) => ClientMsg::Repaint,
+            (7, []) => ClientMsg::ExitSeen,
+            (8, arg) => ClientMsg::Colors(Colors::from_arg(&String::from_utf8_lossy(arg))),
             _ => bail!("not a client message: kind {kind}, {} bytes", payload.len()),
         })
     }
@@ -62,7 +73,14 @@ impl HostMsg {
                 let state = RunState::ALL.iter().position(|s| s == state).unwrap_or_default();
                 frame(out, 18, &[state as u8]);
             }
-            HostMsg::Exit(code) => frame(out, 19, code.map(i32::to_le_bytes).as_ref().map_or(&[], |c| c.as_slice())),
+            HostMsg::Exit(code, text) => {
+                let mut payload = vec![u8::from(code.is_some())];
+                if let Some(code) = code {
+                    payload.extend_from_slice(&code.to_le_bytes());
+                }
+                payload.extend_from_slice(text.as_bytes());
+                frame(out, 19, &payload);
+            }
             HostMsg::Replaced => frame(out, 20, &[]),
         }
     }
@@ -72,8 +90,9 @@ impl HostMsg {
             (16, _) => HostMsg::Screen(payload),
             (17, _) => HostMsg::Output(payload),
             (18, &[state]) if usize::from(state) < RunState::ALL.len() => HostMsg::State(RunState::ALL[usize::from(state)]),
-            (19, []) => HostMsg::Exit(None),
-            (19, &[a, b, c, d]) => HostMsg::Exit(Some(i32::from_le_bytes([a, b, c, d]))),
+            (19, [0, text @ ..]) => HostMsg::Exit(None, String::from_utf8_lossy(text).into_owned()),
+            (19, &[1, a, b, c, d, ref text @ ..]) => HostMsg::Exit(Some(i32::from_le_bytes([a, b, c, d])),
+                String::from_utf8_lossy(text).into_owned()),
             (20, []) => HostMsg::Replaced,
             _ => bail!("not a host message: kind {kind}, {} bytes", payload.len()),
         })
@@ -129,12 +148,13 @@ mod tests {
     #[test]
     fn messages_survive_any_split() {
         let client = [
+            ClientMsg::Colors(crate::host::Colors([Some([1, 2, 3]), None, Some([255, 0, 9])])),
             ClientMsg::Attach { rows: 40, cols: 300 }, ClientMsg::Input(b"ls\n".to_vec()), ClientMsg::Input(Vec::new()),
             ClientMsg::Resize { rows: 1, cols: 2 }, ClientMsg::Detach, ClientMsg::Stop,
         ];
         let host = [
             HostMsg::Screen(b"\x1b[2J".to_vec()), HostMsg::Output(b"hi".to_vec()), HostMsg::State(RunState::NeedsYou),
-            HostMsg::State(RunState::Done), HostMsg::Exit(Some(-3)), HostMsg::Exit(None), HostMsg::Replaced,
+            HostMsg::State(RunState::Done), HostMsg::Exit(Some(-3), "last line".into()), HostMsg::Exit(None, String::new()), HostMsg::Replaced,
         ];
         let mut bytes = Vec::new();
         client.iter().for_each(|m| m.encode(&mut bytes));
@@ -180,7 +200,7 @@ mod tests {
         let mut reader = FrameReader::default();
         reader.push(&[2, 1, 0, 16, 0]); // 1 MiB + 1, refused before the payload comes
         assert!(reader.frame().is_err());
-        for (kind, len) in [(0, 0), (1, 3), (3, 5), (4, 1), (5, 1), (6, 0), (17, 0)] {
+        for (kind, len) in [(0, 0), (1, 3), (3, 5), (4, 1), (5, 1), (6, 1), (17, 0)] {
             assert!(ClientMsg::decode(kind, vec![0; len]).is_err(), "client {kind} {len}");
         }
         for (kind, payload) in [(2, vec![]), (18, vec![]), (18, vec![4]), (19, vec![1]), (20, vec![1])] {

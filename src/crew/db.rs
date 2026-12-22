@@ -248,11 +248,14 @@ pub struct Task {
     pub ended: Option<i64>,
     pub state: TaskState,
     pub tail: String,
+    /// It ended in the turn that started it.
+    in_turn: bool,
 }
 
-pub(crate) fn update_task_line(conn: &Connection, session: &str, start: i64, line: &str) -> Result<()> {
-    conn.execute("UPDATE crew_events SET payload_json=json_set(payload_json,'$.task_line',?3) WHERE session_id=?1 AND id=?2",
-        params![session, start, line])?;
+/// The name of a task that its agent tells later, with what is known of its command since.
+pub(crate) fn update_task_line(conn: &Connection, session: &str, start: i64, line: &str, command: &Value) -> Result<()> {
+    conn.execute("UPDATE crew_events SET payload_json=json_set(payload_json,'$.task_line',?3,'$.background_task.command',json(?4))
+        WHERE session_id=?1 AND id=?2", params![session, start, line, command.to_string()])?;
     Ok(())
 }
 
@@ -268,12 +271,17 @@ pub(crate) fn task_tail(text: &str) -> &str {
     &text[start..]
 }
 
+/// The background tasks of the crew for the user, oldest first. A command that ended in the turn that started it was none.
+pub fn tasks(conn: &Connection, session: &str) -> Result<Vec<Task>> {
+    Ok(all_tasks(conn, session)?.into_iter().filter(|task| !task.in_turn).collect())
+}
+
 /// One list for the crew, oldest first. Times are Unix milliseconds. The runner writes its
 /// starts, output and ends to the same log transaction as the job to which they belong.
-pub fn tasks(conn: &Connection, session: &str) -> Result<Vec<Task>> {
+pub(crate) fn all_tasks(conn: &Connection, session: &str) -> Result<Vec<Task>> {
     let mut query = conn.prepare_cached(&format!("{EVENT} WHERE session_id=?1 AND kind IN ('tool','tool_end','command')
         AND (json_type(payload_json,'$.background_task') IS NOT NULL OR json_type(payload_json,'$.background_ended') IS NOT NULL
-            OR json_type(payload_json,'$.background_output') IS NOT NULL) ORDER BY id"))?;
+            OR json_type(payload_json,'$.background_start') IS NOT NULL) ORDER BY id"))?;
     let mut tasks: Vec<Task> = Vec::new();
     let mut by_native = HashMap::new();
     let mut by_event = HashMap::new();
@@ -287,7 +295,7 @@ pub fn tasks(conn: &Connection, session: &str) -> Result<Vec<Task>> {
                 .unwrap_or(&event.text);
             tasks.push(Task { role, native_id: id.into(), job: event.job, line: line.into(),
                 started: event.at, ended: None, state: TaskState::Works,
-                tail: task_tail(event.payload["task_tail"].as_str().unwrap_or_default()).into() });
+                tail: task_tail(event.payload["task_tail"].as_str().unwrap_or_default()).into(), in_turn: false });
         } else {
             let at = event.payload["background_start"].as_i64().and_then(|start| by_event.get(&start))
                 .or_else(|| event.payload["background_ended"].as_str().and_then(|id| by_native.get(&(role, id.to_owned()))));
@@ -297,9 +305,14 @@ pub fn tasks(conn: &Connection, session: &str) -> Result<Vec<Task>> {
             }
             if event.payload["background_ended"].is_string() {
                 task.ended = Some(event.at);
+                task.in_turn = event.payload["in_turn"] == true;
                 task.state = match event.payload["ok"].as_bool() {
                     Some(true) => TaskState::Done, Some(false) => TaskState::Failed, None => TaskState::Unknown,
                 };
+            }
+            // The result of its command can come after its end.
+            if task.state == TaskState::Unknown && let Some(exit) = event.payload["exit"].as_i64() {
+                task.state = if exit == 0 { TaskState::Done } else { TaskState::Failed };
             }
         }
     }
@@ -317,6 +330,12 @@ pub fn last_is(conn: &Connection, session: &str, kind: Kind) -> Result<bool> {
 pub fn last_turn(conn: &Connection, session: &str, role: &str, job: Option<JobId>) -> Result<Option<Event>> {
     Ok(conn.query_row(&format!("{EVENT} WHERE session_id=?1 AND kind='turn' AND role=?2 AND (?3 IS NULL OR task_id=?3) ORDER BY id DESC LIMIT 1"),
         params![session, role, job], read_event).optional()?)
+}
+
+/// The job a role worked on last.
+pub(crate) fn last_job(conn: &Connection, session: &str, role: &str) -> Result<Option<JobId>> {
+    Ok(conn.query_row("SELECT task_id FROM crew_events WHERE session_id=?1 AND kind='turn' AND role=?2 AND task_id IS NOT NULL
+        ORDER BY id DESC LIMIT 1", [session, role], |row| row.get(0)).optional()?)
 }
 
 /// The turns that have no end: frag was killed in them.
@@ -538,9 +557,21 @@ pub fn cards(conn: &Connection, session: &str) -> Result<Vec<(i64, String, Card)
     Ok(query.query_map([session], |row| Ok((row.get(0)?, row.get(1)?, from_json(row.get(2)?)?)))?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The agent is told the answer to a card now. Until it confirms that, nobody knows what came of it.
+pub fn answering(conn: &Connection, card: i64) -> Result<()> {
+    conn.execute("UPDATE crew_inbox SET status='answering' WHERE id=?1 AND kind='card' AND status='open'", [card])?;
+    Ok(())
+}
+
+/// The cards whose answer no agent has confirmed.
+pub fn unconfirmed(conn: &Connection, session: &str) -> Result<Vec<i64>> {
+    let mut query = conn.prepare_cached("SELECT id FROM crew_inbox WHERE session_id=?1 AND kind='card' AND status='answering' ORDER BY id")?;
+    Ok(query.query_map([session], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Ends a card with the answer it got, or with none.
 pub fn settle(conn: &Connection, card: i64, answer: Option<&Decision>) -> Result<()> {
-    conn.execute("UPDATE crew_inbox SET status=?2, answer_json=?3, answered_by=?4, answered_at=?5 WHERE id=?1 AND kind='card' AND status='open'",
+    conn.execute("UPDATE crew_inbox SET status=?2, answer_json=?3, answered_by=?4, answered_at=?5 WHERE id=?1 AND kind='card' AND status IN ('open','answering')",
         params![card, if answer.is_some() { "answered" } else { "withdrawn" }, answer.map(serde_json::to_string).transpose()?,
         answer.map(|_| "user"), now_ms()])?;
     Ok(())

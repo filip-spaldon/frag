@@ -52,6 +52,8 @@ pub enum Decided {
     Answered,
     /// It waits for the user; the next decision answers it.
     Card,
+    /// The agent has no way to take a yes to this request, so it got a no.
+    Refused,
 }
 
 pub struct RoleStart<'a> {
@@ -120,8 +122,11 @@ pub trait Driver: Send {
     fn decide(&mut self, request: &RequestId, decision: Decision) -> Result<Decided>;
     fn set_mode(&mut self, mode: Mode) -> Result<Applied>;
     fn background(&mut self) -> Result<Vec<BackgroundTask>>;
-    fn stop_background(&mut self, id: &str) -> Result<()>;
+    /// Stops a task within this time. One that has ended already is stopped.
+    fn stop_background(&mut self, id: &str, limit: Duration) -> Result<()>;
     fn commands(&mut self) -> Result<Vec<AgentCommand>>;
+    /// Whether the agent takes this slash command. Nothing is sent as a turn.
+    fn check_command(&mut self, name: &str) -> Result<()>;
     fn run_command(&mut self, name: &str, args: &str) -> Result<()>;
     fn native_id(&self) -> Option<&str>;
     /// Has to be called often: Claude refuses a tool when its hook gets no answer for four seconds.
@@ -151,6 +156,8 @@ pub enum DriverEvent {
     TaskOutput { id: String, delta: String },
     /// An end that names its exact command even when two tasks have the same command line.
     TaskFinished { id: String, line: String, ok: Option<bool>, exit: Option<i32>, tail: String },
+    /// The turn that ends now began with the news of a task, not with a text of frag.
+    WokenByTask,
     /// What the agent runs in this folder without a request, by the settings of the user or the project.
     Unasked(Vec<String>),
     /// The turn ended because the quota is used up, until then (seconds since 1970) if the agent says so.
@@ -227,6 +234,11 @@ fn rows(value: &Value) -> impl Iterator<Item = &Value> { value.as_array().into_i
 
 /// The name of an MCP tool, as Claude writes it.
 fn mcp_tool(server: &str, tool: &str) -> String { format!("mcp__{server}__{tool}") }
+
+/// Whether the runner has still to hear of the end of this task. Until then it counts as running.
+fn ending(events: &VecDeque<DriverEvent>, task: &str) -> bool {
+    events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { id, .. } if id == task))
+}
 
 fn clipped_tail(text: &str) -> &str {
     let mut start = text.len().saturating_sub(MAX_TAIL);

@@ -251,3 +251,68 @@ fn other_task_only_shows_a_notice() {
     assert_eq!(rows[0].state, db::TaskState::Done);
     assert_eq!(rows[0].tail, "Finished");
 }
+
+#[test]
+fn review26b_an_ambiguous_command_failure_is_open_on_both_jobs() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Ask));
+    let line = "cargo test";
+    crew.agents.turn(COORDINATOR, [give("executor", "start tests"), give("executor", "run tests again")]);
+    crew.agents.turn("executor", [
+        Step::Ask(command(line), vec![tasks(&crew, "executor", vec![task("b1", line, true)]), changed_tasks()]),
+        report("done", "Started tests."), done(""),
+    ]);
+    crew.agents.turn("executor", [
+        Step::Ask(command(line), vec![ended(line, 101, "failed")]),
+        report("done", "Ran tests."), done(""),
+    ]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    assert_eq!(crew.allow(Scope::Once), State::NeedsYou);
+    crew.allow(Scope::Once);
+    let items = db::open_items(&crew.store.conn, &crew.session).unwrap();
+    for job in [1, 2] {
+        assert_eq!(crew.job(job).state, JobState::Partial, "job {job}");
+        assert!(items.iter().any(|(id, items)| *id == job && items.iter().any(|item|
+            item.contains(line) && item.contains("101") && item.contains("unclear"))), "{items:?}");
+    }
+    assert_eq!(crew.events(Kind::Command).last().unwrap().job, None);
+}
+
+/// When the background task then says that it succeeded, only the other job can have failed.
+#[test]
+fn review26b_a_clear_success_settles_an_unclear_failure() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
+    let line = "cargo test";
+    crew.agents.turn(COORDINATOR, [give("executor", "start tests"), give("executor", "run tests again")]);
+    crew.agents.turn("executor", [
+        Step::Ask(command(line), vec![tasks(&crew, "executor", vec![task("b1", line, true)]), changed_tasks()]),
+        report("done", "Started tests."), done(""),
+    ]);
+    crew.agents.turn("executor", [
+        Step::Ask(command(line), vec![ended(line, 101, "failed"), Step::Event(DriverEvent::TaskFinished {
+            id: "b1".into(), line: line.into(), ok: Some(true), exit: Some(0), tail: String::new() })]),
+        report("done", "Ran tests."), done(""),
+    ]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+    crew.say("go");
+    assert_eq!([crew.job(1).state, crew.job(2).state], [JobState::Done, JobState::Partial]);
+    assert!(crew.job(1).seen.background_failures.is_empty());
+}
+
+/// A search that finds nothing is no failure.
+#[test]
+fn review26b_an_unclear_end_of_a_reading_command_is_not_open() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
+    let line = "grep -r nothing .";
+    crew.agents.turn(COORDINATOR, [give("executor", "search"), give("executor", "search again")]);
+    crew.agents.turn("executor", [
+        Step::Ask(command(line), vec![tasks(&crew, "executor", vec![task("b1", line, true)]), changed_tasks()]),
+        report("done", "Started."), done(""),
+    ]);
+    crew.agents.turn("executor", [Step::Ask(command(line), vec![ended(line, 1, "")]), report("done", "Nothing."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+    crew.say("go");
+    assert_eq!(crew.job(2).state, JobState::Done);
+    assert!(crew.job(1).seen.background_failures.is_empty());
+}

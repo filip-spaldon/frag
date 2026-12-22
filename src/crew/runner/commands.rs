@@ -1,5 +1,6 @@
 //! What the user tells the crew, from the inbox.
 
+use super::events::{STOP_LIMIT, still_run};
 use super::turns::End;
 use super::*;
 use crate::crew::db::{Card, Command};
@@ -8,8 +9,9 @@ use crate::crew::driver::Applied;
 use crate::crew::flow::Input;
 use crate::crew::images;
 use crate::crew::report::{clip, flat};
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use serde_json::json;
+use std::time::Instant;
 
 /// Characters of a new session's title, until its agent gives it one.
 const TITLE: usize = 80;
@@ -19,11 +21,15 @@ impl Runner {
     pub(super) fn obey(&mut self) -> Result<bool> {
         let mut moved = false;
         while let Some((id, command)) = db::take(&self.store.conn, &self.session)? {
+            // The agent may have taken back what the user answers. It is not read within the transaction.
+            if matches!(command, Command::Decide { .. }) { read_ahead(&mut self.roles); }
             // Taken stays taken when the rest is not written: nobody does a command twice.
             self.atomic(|this| {
                 this.store.conn.execute_batch("SAVEPOINT command")?;
                 let before = (this.def.clone(), this.flow.clone(), this.runtime.clone(), this.halted);
+                this.command = Some(id);
                 let outcome = this.apply(command);
+                let ended = this.command.take().is_some();
                 if let Err(error) = &outcome {
                     if is_lost(error) { return outcome; }
                     this.store.conn.execute_batch("ROLLBACK TO command")?;
@@ -31,6 +37,8 @@ impl Runner {
                     this.effects.clear();
                 }
                 this.store.conn.execute_batch("RELEASE command")?;
+                // An answer to an agent ends when the agent has it.
+                if outcome.is_ok() && !ended { return Ok(()); }
                 db::finish(&this.store.conn, id, &outcome)
             })?;
             moved = true;
@@ -59,14 +67,20 @@ impl Runner {
                 if !tasks.is_empty() && stop_tasks.is_none() {
                     anyhow::bail!("running tasks: {}. Choose --stop-tasks or --leave-tasks", Self::task_names(&tasks));
                 }
-                if stop_tasks == Some(true) {
-                    for (role, id, _) in &tasks {
-                        // Interrupting the Agy turn below stops its commands together.
-                        if self.agent(role) != AgentKind::Agy { self.stop_task(role, id)?; }
-                    }
-                }
+                let (of_agy, others): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|(role, ..)| self.agent(role) == AgentKind::Agy);
+                ensure!(stop_tasks != Some(false) || of_agy.is_empty(),
+                    "Antigravity cannot leave its running commands: {}. Choose --stop-tasks", Self::task_names(&of_agy));
                 self.stop()?;
-                self.after_commit(move |this| this.interrupt_turns(stop_tasks == Some(false)))
+                if stop_tasks != Some(true) || others.is_empty() { return self.after_commit(Self::interrupt); }
+                // Interrupting the Agy turn stops its commands. The others are known to be stopped when their agents say so.
+                let command = self.command.take();
+                self.after_commit(move |this| {
+                    let left = this.stop_tasks(&others, Instant::now() + STOP_LIMIT);
+                    this.interrupt()?;
+                    this.end_command(command, if left.is_empty() { Ok(()) } else {
+                        Err(anyhow!("the crew stopped, but not these background tasks: {}", still_run(&left)))
+                    })
+                })
             }
             Command::Pause(true) => {
                 ensure!(self.halted.is_none(), "the crew does not run");
@@ -94,22 +108,11 @@ impl Runner {
             Command::RunCommand { name, args, typed } => {
                 let name = name.trim_start_matches('/');
                 ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid skill or command name");
-                ensure!(self.flow.running().is_none() && !self.works(COORDINATOR), "the crew works; a command needs a crew that rests");
-                ensure!(self.live(COORDINATOR).turn.is_none(), "the Coordinator works; a command needs a crew that rests");
-                ensure!(self.runtime.todo.is_none() && !self.flow.goes_on(), "the crew works; a command needs a crew that rests");
-                self.flow.apply(Input::Woke(None))?;
-                self.halted = None;
+                self.can_run_command()?;
                 let typed = typed.filter(|text| !text.trim().is_empty())
                     .unwrap_or_else(|| if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") });
-                let user_id = self.event(Entry::new(Kind::User, &typed).with(json!({"images": []})))?;
-                for (id, _, card) in db::cards(&self.store.conn, &self.session)? {
-                    if matches!(card, Card::Rounds) { self.settle(id, None, "withdrawn")?; }
-                }
-                if self.store.session(&self.session)?.title == PLACEHOLDER_TITLE {
-                    self.store.sync_title(&self.session, &clip(&flat(&typed), TITLE))?;
-                }
-                self.store.touch_session(&self.session)?;
-                self.begin(COORDINATOR, Todo::command(name, &args, &typed, user_id))
+                let (name, command) = (name.to_owned(), self.command.take());
+                self.after_commit(move |this| this.run_command(command, &name, &args, &typed))
             }
             Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),
@@ -128,10 +131,46 @@ impl Runner {
         }
     }
 
+    /// A slash command is a turn of its own. Unlike a message it does not wait.
+    fn can_run_command(&self) -> Result<()> {
+        const RESTS: &str = "a command needs a crew that rests";
+        if let Some((role, _)) = self.roles.iter().find(|(_, live)| live.turn.is_some()) { bail!("{role} works; {RESTS}"); }
+        ensure!(!self.limits.contains_key(COORDINATOR), "the quota of the Coordinator is used up; a command would have to wait for it");
+        let now = if self.halted == Some(State::Paused) { "was paused in its work" } else { "works" };
+        ensure!(self.flow.running().is_none() && self.runtime.todo.is_none() && !self.flow.goes_on(), "the crew {now}; {RESTS}");
+        ensure!(self.flow.waits().is_empty(), "a job waits for a background task or a quota; {RESTS}");
+        let tasks: Vec<_> = self.running_tasks().into_iter().filter(|(role, ..)| role == COORDINATOR).collect();
+        ensure!(tasks.is_empty() || !self.roles.get(COORDINATOR).is_some_and(|live| live.restart),
+            "the Coordinator has to start again, and that would end its background tasks: {}. Stop them first", Self::task_names(&tasks));
+        Ok(())
+    }
+
+    /// Only the agent knows its commands. Nothing is written before it has taken this one, and a refusal ends nothing.
+    fn run_command(&mut self, command: Option<i64>, name: &str, args: &str, typed: &str) -> Result<()> {
+        let taken = self.start_process(COORDINATOR, i64::MAX).and_then(|()| {
+            self.live(COORDINATOR).process.as_mut().context("the agent does not run")?.driver.check_command(name)
+        });
+        if taken.as_ref().is_err_and(is_lost) { return taken; }
+        self.atomic(|this| {
+            if taken.is_ok() {
+                this.flow.apply(Input::Woke(None))?;
+                let user_id = this.event(Entry::new(Kind::User, typed).with(json!({"images": []})))?;
+                this.goes_on_with(typed)?;
+                this.begin(COORDINATOR, Todo::command(name, args, typed, user_id))?;
+            }
+            command.map_or(Ok(()), |command| db::finish(&this.store.conn, command, &taken))
+        })
+    }
+
     fn message(&mut self, text: &str, images: Vec<PathBuf>) -> Result<()> {
         self.event(Entry::new(Kind::User, text).with(json!({"images": images})))?;
         if self.halted == Some(State::Paused) { self.set_aside()?; }
         self.flow.apply(Input::User(text.into()))?;
+        self.goes_on_with(text)
+    }
+
+    /// What the user writes opens a paused or finished crew again.
+    fn goes_on_with(&mut self, text: &str) -> Result<()> {
         self.halted = None;
         for (id, _, card) in db::cards(&self.store.conn, &self.session)? {
             if matches!(card, Card::Rounds) { self.settle(id, None, "withdrawn")?; }

@@ -87,7 +87,7 @@ fn an_unknown_request_is_never_accepted() {
     let mut driver = parser();
     driver.child = JsonChild::spawn(&mut Command::new("cat")).unwrap();
     driver.frame(&json!({"type":"control_request","request_id":"new","request":{"subtype":"future"}})).unwrap();
-    driver.decide(&"new".into(), Decision::Allow).unwrap();
+    assert_eq!(driver.decide(&"new".into(), Decision::Allow).unwrap(), Decided::Refused);
     let Some(Item::Json(reply)) = driver.child.read_until(Instant::now() + CONTROL_TIMEOUT) else { panic!("no reply") };
     assert_eq!((&reply["response"]["request_id"], &reply["response"]["subtype"]), (&json!("new"), &json!("error")));
     assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { .. })));
@@ -138,6 +138,8 @@ fn claude_turn_started_by_itself() {
         DriverEvent::Usage { new, cached, out } => Some((*new, *cached, *out)), _ => None,
     }).collect();
     assert_eq!(counts, vec![(22059, 43141, 275), (435, 35379, 68)]);
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::WokenByTask)));
+    driver.events.clear();
     assert!(driver.background().unwrap().iter().any(|task| !task.running && task.ok == Some(true)));
 }
 
@@ -671,6 +673,20 @@ fn an_edit_tells_what_it_wrote() {
     }
 }
 
+/// Claude ended a turn of its own while frag's text waited, and then says nothing more.
+#[test]
+fn a_turn_that_never_begins_ends_as_an_error() {
+    let mut driver = parser();
+    driver.send("go".into()).unwrap();
+    driver.frame(&json!({"type":"result","subtype":"success","result":"The build passed.","origin":{"kind":"task-notification"}})).unwrap();
+    assert!(driver.active && !driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { .. })));
+    driver.events.clear();
+    driver.begins = Some(Instant::now());
+    assert!(matches!(driver.poll().unwrap(), Some(DriverEvent::ProtocolError(_))));
+    assert!(matches!(driver.poll().unwrap(), Some(DriverEvent::TurnDone { cut: true, text, .. }) if text.is_empty()));
+    driver.send("again".into()).unwrap();
+}
+
 #[test]
 fn task_line_lives_and_ends() -> Result<()> {
     let mut driver = parser();
@@ -683,6 +699,7 @@ fn task_line_lives_and_ends() -> Result<()> {
     for frame in recorded { driver.frame(&frame)?; }
     assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { id, ok: Some(true), exit: Some(0), .. }
         if id == "id-3")));
+    driver.events.clear();
     let tasks = driver.background()?;
     assert!(tasks.iter().any(|task| task.id == "id-4" && task.running));
     assert!(tasks.iter().any(|task| task.id == "id-3" && !task.running && task.ok == Some(true)));

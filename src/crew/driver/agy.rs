@@ -476,6 +476,7 @@ impl Driver for AgyDriver {
             // Antigravity has neither a sandbox nor a check of its own.
             Decision::Ask | Decision::Agent => return Ok(Decided::Card),
         };
+        let impossible = denial.is_none() && (permission.raw_id.is_null() || !permission.native_permission || permission.allow.is_none());
         let reply = if permission.raw_id.is_null() {
             self.events.push_back(DriverEvent::ProtocolError("cannot reply to ACP request without a valid id".into()));
             Ok(())
@@ -506,20 +507,21 @@ impl Driver for AgyDriver {
             }
             self.events.push_back(DriverEvent::Refused { what, reason });
         }
-        Ok(Decided::Answered)
+        Ok(if impossible { Decided::Refused } else { Decided::Answered })
     }
 
     fn set_mode(&mut self, _: Mode) -> Result<Applied> { Ok(Applied::Now) }
 
     fn background(&mut self) -> Result<Vec<BackgroundTask>> {
-        Ok(self.tools.iter().filter(|(_, tool)| tool.running).filter_map(|(id, tool)| {
+        Ok(self.tools.iter().filter(|(id, tool)| tool.running || ending(&self.events, id)).filter_map(|(id, tool)| {
             Some(BackgroundTask { id: id.clone(), title: tool.line.clone()?, running: true, ok: None })
         }).collect())
     }
 
-    fn stop_background(&mut self, id: &str) -> Result<()> {
-        ensure!(self.active.is_some() && self.tools.get(id).is_some_and(|tool| tool.running),
-            "unknown running Antigravity command");
+    fn stop_background(&mut self, id: &str, _: Duration) -> Result<()> {
+        let tool = self.tools.get(id).context("unknown Antigravity command")?;
+        // Nothing of a turn is left when it has ended.
+        if !tool.running || self.active.is_none() { return Ok(()); }
         self.interrupt()
     }
 
@@ -528,13 +530,19 @@ impl Driver for AgyDriver {
         Ok(self.commands.clone())
     }
 
-    fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
+    fn check_command(&mut self, name: &str) -> Result<()> {
         self.drain_ready()?;
         let name = name.trim_start_matches('/');
         ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid Antigravity command");
         if self.commands_seen || !self.commands.is_empty() {
             ensure!(self.commands.iter().any(|command| command.name == name), "unknown Antigravity command");
         }
+        Ok(())
+    }
+
+    fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
+        self.check_command(name)?;
+        let name = name.trim_start_matches('/');
         let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
         self.prompt(&text, &[])
     }

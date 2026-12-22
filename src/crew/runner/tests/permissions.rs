@@ -409,3 +409,201 @@ fn only_a_whole_turn_goes_on_after_a_refusal() {
         assert_eq!(crew.agents.sent("executor").len(), sent, "{what}");
     }
 }
+
+#[test]
+fn review_26b_stop_withdraws_permission_before_a_queued_answer() {
+    let line = || command("cargo install x");
+    let mut crew = Crew::new();
+    assert!(asks(&mut crew, line()));
+    let (request, ..) = crew.card();
+    db::send(&crew.store.conn, &crew.session, &Command::Stop).unwrap();
+    let answer = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
+    let id = db::send(&crew.store.conn, &crew.session, &answer).unwrap();
+    crew.run();
+    assert!(matches!(db::fate(&crew.store.conn, id).unwrap(), Fate::Refused(why) if why.contains("no open question")));
+    assert!(asks(&mut crew, line()), "the stopped request left a grant");
+}
+
+#[test]
+fn review_26b_uncommitted_permission_outcome_stays_unknown() {
+    let line = || command("cargo install x");
+    let mut crew = Crew::new();
+    assert!(asks(&mut crew, line()));
+    crew.deny("wait");
+    assert!(asks(&mut crew, line()));
+    let (request, ..) = crew.card();
+    let answer = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
+    let id = db::send(&crew.store.conn, &crew.session, &answer).unwrap();
+    let runner = crew.runner.as_mut().unwrap();
+    runner.cut_after = Some(3);
+    assert!(runner.step().is_err());
+    assert_eq!(crew.agents.world().decisions.last(), Some(&agents::Decision::Allow));
+    crew.restore();
+    assert!(crew.texts(Kind::Settled).iter().any(|text| text.contains("unknown")));
+    assert!(matches!(db::fate(&crew.store.conn, id).unwrap(), Fate::Refused(why) if why.contains("unknown outcome")));
+    assert!(!db::open_items(&crew.store.conn, &crew.session).unwrap().is_empty());
+}
+
+#[test]
+fn review_26b_agent_card_only_attributes_paths_after_confirmation() {
+    let mut crew = Crew::new();
+    crew.agents.world().agent_card = true;
+    let line = "vendor-tool ./probe.txt";
+    crew.agents.turn(COORDINATOR, [Step::Ask(command(line), vec![Step::Wait])]);
+    assert_eq!(crew.say("try it"), State::NeedsYou);
+    let live = &crew.runner.as_ref().unwrap().roles[COORDINATOR];
+    assert!(live.commands.is_empty());
+    assert!(live.turn.as_ref().unwrap().named.is_empty());
+    crew.allow(Scope::Once);
+    assert_eq!(crew.runner.as_ref().unwrap().roles[COORDINATOR].commands.len(), 1);
+}
+
+#[test]
+fn review_26b_duplicate_request_withdraws_the_displaced_card() {
+    let mut crew = Crew::new();
+    assert!(asks(&mut crew, command("cargo install x")));
+    let original = crew.card().0;
+    let request = crate::crew::policy::OwnedRequest { kind: command("cargo install x"), cwd: crew.project.clone(), agent_note: None };
+    let runner = crew.runner.as_mut().unwrap();
+    runner.atomic(|this| this.request(COORDINATOR, "request 1".into(), request, false)).unwrap();
+    assert_eq!(crew.cards().len(), 1);
+    assert_ne!(crew.card().0, original);
+}
+
+#[test]
+fn review_26b_a_request_without_a_turn_cannot_open_a_card() {
+    let mut crew = Crew::new();
+    let request = crate::crew::policy::OwnedRequest { kind: command("cargo install x"), cwd: crew.project.clone(), agent_note: None };
+    crew.runner.as_mut().unwrap().atomic(|this| this.request(COORDINATOR, "orphan".into(), request, false)).unwrap();
+    assert!(crew.cards().is_empty());
+}
+
+/// The earlier refusal of an action that was asked for again, unless it is solved.
+fn still_refused(crew: &Crew) -> bool { crew.open_items().iter().any(|item| item.contains("cargo install x")) }
+
+/// The agent takes its request back, and frag has not looked at that yet when the user answers.
+#[test]
+fn review_26b_an_answer_to_a_request_that_is_gone_changes_nothing() {
+    let line = || command("cargo install x");
+    for decision in [Decision::Allow, Decision::Deny { reason: "never".into() }] {
+        let mut crew = Crew::new();
+        assert!(asks(&mut crew, line()));
+        crew.deny("wait");
+        assert!(asks(&mut crew, line()));
+        let (request, ..) = crew.card();
+        crew.runner.as_mut().unwrap().live(COORDINATOR).process.as_mut().unwrap().driver.interrupt().unwrap();
+        let scope = if decision == Decision::Allow { Scope::Crew } else { Scope::Once };
+        assert!(crew.refused(Command::Decide { request, decision, scope }).contains("no open question"));
+        assert!(still_refused(&crew) && !crew.open_items().iter().any(|item| item.contains("never")), "{:?}", crew.open_items());
+        assert_eq!(crew.texts(Kind::Settled).last().unwrap(), "withdrawn");
+        assert!(crew.texts(Kind::Error).is_empty(), "the agent was not asked: {:?}", crew.texts(Kind::Error));
+        assert!(asks(&mut crew, line()), "the answer left a grant");
+    }
+}
+
+/// It can also be taken back while frag keeps the files. The agent is then not asked: that would break its turn.
+#[test]
+fn review_26b_an_agent_that_took_its_request_back_gets_no_answer() {
+    let mut crew = Crew::new();
+    assert!(asks(&mut crew, command("cargo install x")));
+    let runner = crew.runner.as_mut().unwrap();
+    let id = runner.live(COORDINATOR).turn.as_ref().unwrap().requests.keys().next().unwrap().clone();
+    runner.live(COORDINATOR).events.push_back(DriverEvent::PermissionCancelled { id: id.clone() });
+    assert!(runner.decide(COORDINATOR, &id, agents::Decision::Allow).is_err());
+    assert_eq!(crew.agents.world().decisions, [agents::Decision::Ask]);
+}
+
+/// The request ends without a word, so only the agent's process knows it.
+#[test]
+fn review_26b_an_answer_that_the_agent_does_not_take_is_none() {
+    for decision in [Decision::Allow, Decision::Deny { reason: "never".into() }] {
+        let mut crew = Crew::new();
+        assert!(asks(&mut crew, command("cargo install x")));
+        crew.deny("wait");
+        assert!(asks(&mut crew, command("cargo install x")));
+        let (request, ..) = crew.card();
+        let turn = crew.runner.as_mut().unwrap().live(COORDINATOR).turn.as_mut().unwrap();
+        let (_, open) = turn.requests.pop_first().unwrap();
+        turn.requests.insert("another".into(), open);
+        let scope = if decision == Decision::Allow { Scope::Crew } else { Scope::Once };
+        assert!(crew.refused(Command::Decide { request, decision, scope }).contains("no answer was possible"));
+        assert!(crew.cards().is_empty());
+        assert!(crew.runner.as_mut().unwrap().live(COORDINATOR).grants.is_empty());
+        assert!(still_refused(&crew) && !crew.open_items().iter().any(|item| item.contains("never")), "{:?}", crew.open_items());
+        assert_eq!(crew.texts(Kind::Settled).last().unwrap(), "withdrawn");
+    }
+}
+
+#[test]
+fn review_26b_a_yes_the_agent_cannot_take_is_no_permission() {
+    let mut crew = Crew::new();
+    assert!(asks(&mut crew, command("cargo install x")));
+    crew.agents.world().no_yes = true;
+    let (request, ..) = crew.card();
+    let answer = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
+    assert!(crew.refused(answer).contains("cannot take a yes"));
+    assert!(crew.runner.as_mut().unwrap().live(COORDINATOR).grants.is_empty());
+    assert!(crew.texts(Kind::Settled).last().unwrap().starts_with("refused"));
+}
+
+#[test]
+fn review_26b_what_cannot_be_recorded_is_not_allowed_for_the_crew() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Ask));
+    let file = crew.paths.home.join(".profile");
+    fs::write(&file, "old\n").unwrap();
+    assert!(asks(&mut crew, OwnedKind::Edit(vec![file])));
+    let snapshots = crew.paths.data_dir.join("snapshots");
+    fs::remove_dir_all(&snapshots).unwrap();
+    fs::write(&snapshots, "").unwrap();
+    let (request, ..) = crew.card();
+    let answer = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
+    assert!(crew.refused(answer).contains("could not record"));
+    assert!(crew.runner.as_mut().unwrap().live(COORDINATOR).grants.is_empty());
+    assert!(!crew.texts(Kind::Settled).iter().any(|text| text.contains("allowed")), "{:?}", crew.texts(Kind::Settled));
+    assert!(matches!(crew.agents.world().decisions.last(), Some(agents::Decision::Deny { .. })));
+}
+
+/// Also without a card nothing counts as solved before the agent has its answer.
+#[test]
+fn review_26b_a_kill_before_the_agent_confirms_solves_no_refusal() {
+    let mut crew = Crew::new();
+    assert!(asks(&mut crew, command("cargo install x")));
+    crew.deny("wait");
+    crew.tell(Command::Mode(Mode::Bypass));
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![]), done("ok")]);
+    db::send(&crew.store.conn, &crew.session, &Command::Message("again".into())).unwrap();
+    let agents = crew.agents.clone();
+    let allowed = || agents.world().decisions.last() == Some(&agents::Decision::Allow);
+    // Dies at the first write after the agent got its answer.
+    let runner = crew.runner.as_mut().unwrap();
+    while !runner.live(COORDINATOR).events.iter().any(|event| matches!(event, DriverEvent::Request { .. })) {
+        runner.obey().unwrap();
+        if runner.live(COORDINATOR).turn.is_none() { runner.atomic(Runner::go_on).unwrap(); }
+        read_ahead(&mut runner.roles);
+    }
+    let live = runner.live(COORDINATOR);
+    let at = live.events.iter().position(|event| matches!(event, DriverEvent::Request { .. })).unwrap();
+    let Some(DriverEvent::Request { id, request, escalated }) = live.events.remove(at) else { panic!("no request") };
+    runner.cut_after = Some(3);
+    let _ = runner.atomic(|this| this.request(COORDINATOR, id, request, escalated));
+    assert!(allowed());
+    crew.restore();
+    assert!(still_refused(&crew), "{:?}", crew.open_items());
+}
+
+/// Its command cannot go on without its turn, so nothing is stopped and the question stays.
+#[test]
+fn review_26b_a_stop_that_cannot_leave_the_tasks_keeps_the_question() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Agy;
+    let mut crew = Crew::with(def);
+    let task = BackgroundTask { id: "b1".into(), title: "server".into(), running: true, ok: None };
+    crew.agents.world().tasks.insert(COORDINATOR.into(), vec![task]);
+    crew.agents.turn(COORDINATOR, [Step::Event(DriverEvent::BackgroundChanged), Step::Ask(command("cargo install x"), vec![])]);
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    assert!(crew.refused(Command::StopWithTasks { stop_tasks: Some(false) }).contains("server"));
+    assert_eq!(crew.cards().len(), 1);
+    crew.tell(Command::StopWithTasks { stop_tasks: Some(true) });
+    assert!(crew.cards().is_empty());
+    assert!(!crew.runner.as_ref().unwrap().in_turn());
+}

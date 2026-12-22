@@ -27,7 +27,7 @@ use requests::Grant;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use turns::{Todo, Turn};
+use turns::{End, Todo, Turn};
 use waits::Limit;
 
 #[cfg(test)]
@@ -76,6 +76,8 @@ pub struct Runner {
     runtime: Runtime,
     /// What is to be done outside the database once the open transaction is written.
     effects: Vec<Effect>,
+    /// The user's command that is carried out now. What only an agent can confirm takes it along and ends it later.
+    command: Option<i64>,
     /// The recorder knows more than the database.
     recorder_dirty: bool,
     /// The transaction before which a test stops frag.
@@ -131,6 +133,16 @@ impl Live {
         if matches!(self.events.back(), Some(DriverEvent::Exited { .. })) { return None; }
         let read = self.process.as_mut()?.driver.poll();
         read.unwrap_or_else(|error| Some(DriverEvent::Exited { code: None, error: Some(format!("{error:#}")) }))
+    }
+}
+
+/// Reads what the agents have said meanwhile, for `listen` to look at.
+fn read_ahead(roles: &mut BTreeMap<String, Live>) {
+    for live in roles.values_mut() {
+        for _ in 0..EVENTS {
+            let Some(event) = live.read() else { break };
+            live.events.push_back(event);
+        }
     }
 }
 
@@ -208,7 +220,7 @@ impl Runner {
     fn build(store: Store, paths: &Paths, cfg: &Config, session: String, saved: db::Saved, locks: [ActiveSessionLock; 2]) -> Result<Self> {
         let db::Saved { state, def, flow, recorder, runtime } = saved;
         Ok(Self { store, paths: paths.clone(), session, def, flow, recorder, roles: BTreeMap::new(),
-            runtime: serde_json::from_value(runtime)?, effects: Vec::new(), recorder_dirty: false,
+            runtime: serde_json::from_value(runtime)?, effects: Vec::new(), command: None, recorder_dirty: false,
             #[cfg(test)]
             cut_after: None,
             limits: BTreeMap::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, unasked: BTreeSet::new(), looked: 0, last_call: 0,
@@ -248,9 +260,8 @@ impl Runner {
     /// Ends the agents, because their process ends. A crew that works is paused, so its job can go on later.
     pub fn leave(&mut self) -> Result<()> {
         self.atomic(|this| {
-            if this.in_turn() || matches!(this.state, State::Works | State::Waits) { return this.pause(); }
-            for role in this.roles.keys().cloned().collect::<Vec<_>>() { this.close(&role)?; }
-            Ok(())
+            if this.in_turn() || matches!(this.state, State::Works | State::Waits) { return this.leave_all(); }
+            this.after_commit(|this| this.close_all(|| End::Later("frag ended.".into())))
         })
     }
 
@@ -346,12 +357,7 @@ impl Runner {
         std::thread::scope(|scope| {
             let job = scope.spawn(move || work(recorder));
             while !job.is_finished() {
-                for live in roles.values_mut() {
-                    for _ in 0..EVENTS {
-                        let Some(event) = live.read() else { break };
-                        live.events.push_back(event);
-                    }
-                }
+                read_ahead(roles);
                 std::thread::sleep(Duration::from_millis(5));
             }
             job.join().unwrap_or_else(|_| bail!("the recorder failed"))

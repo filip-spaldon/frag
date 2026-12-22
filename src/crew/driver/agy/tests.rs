@@ -117,7 +117,7 @@ fn unknown_request_method_becomes_a_request_of_kind_unknown() -> Result<()> {
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Request { request, .. }
         if request.kind == OwnedKind::Unknown && request.cwd == Path::new("/fixture")
         && request.agent_note.as_deref() == Some("session/future_tool"))));
-    driver.decide(&"43".into(), Decision::Allow)?;
+    assert_eq!(driver.decide(&"43".into(), Decision::Allow)?, Decided::Refused);
     let reply = &echo(&mut driver)["reply"];
     assert_eq!((&reply["id"], &reply["error"]["code"]), (&json!(43), &json!(-32601)));
     assert!(reply.get("result").is_none(), "an unknown method is never accepted");
@@ -166,15 +166,16 @@ fn stopping_a_task_cancels_the_turn() -> Result<()> {
     driver.frame(records[0].clone())?;
     assert!(driver.background()?.iter().any(|task| task.running && task.title == "sleep 613"));
     assert!(driver.active.is_some());
-    driver.stop_background("call_1")?;
+    driver.stop_background("call_1", CONTROL_TIMEOUT)?;
     assert!(driver.cancelling);
     for frame in &records[1..] { driver.frame(frame.clone())?; }
     driver.frame(json!({"id":driver.active,"result":{"stopReason":"cancelled"}}))?;
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::TaskFinished { line, ok: None, exit: None, tail, .. }
         if line == "sleep 613" && tail.contains("canceled"))));
-    assert!(driver.background()?.is_empty());
     assert!(matches!(driver.events.back(), Some(DriverEvent::TurnDone { cut: true, .. })));
     assert_eq!(driver.events.iter().filter(|e| matches!(e, DriverEvent::ToolEnd { .. })).count(), 1);
+    driver.events.clear();
+    assert!(driver.background()?.is_empty());
     Ok(())
 }
 
@@ -360,6 +361,8 @@ fn a_command_that_waits_or_was_left_is_not_running() -> Result<()> {
         assert_eq!(driver.background()?.len(), running, "{status}");
     }
     end_turn(&mut driver)?;
+    assert_eq!(driver.background()?.len(), 1, "the runner has not heard of the end");
+    driver.events.clear();
     assert!(driver.background()?.is_empty());
     Ok(())
 }
@@ -425,7 +428,7 @@ fn malformed_permission_and_repeated_reply_raise_events() -> Result<()> {
         DriverEvent::Request { id, request, .. } if request.kind == OwnedKind::Unknown => Some(id.clone()),
         _ => None,
     }).unwrap();
-    driver.decide(&request_id, Decision::Allow)?;
+    assert_eq!(driver.decide(&request_id, Decision::Allow)?, Decided::Refused);
     assert!(!driver.permissions.contains_key(&request_id));
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::ProtocolError(message)
         if message.contains("one-time approval"))));

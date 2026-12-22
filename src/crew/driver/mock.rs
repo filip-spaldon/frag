@@ -18,6 +18,8 @@ pub enum Step {
     Do(Box<dyn FnOnce() + Send>),
     /// Nothing more, until the turn is interrupted.
     Wait,
+    /// Nothing more, until this is true.
+    Until(Box<dyn Fn() -> bool + Send>),
 }
 
 pub fn say(text: &str) -> Step { Step::Event(DriverEvent::Message(text.into())) }
@@ -51,6 +53,10 @@ pub struct World {
     pub started: Vec<Started>,
     pub sent: Vec<(String, TurnInput)>,
     pub decisions: Vec<Decision>,
+    /// Nothing of the agent's own stands behind its requests, so it asks the user.
+    pub agent_card: bool,
+    /// The agent has no way to take a yes.
+    pub no_yes: bool,
     /// What the tools of the crew answered.
     pub replies: Vec<Result<String, String>>,
     /// The roles whose process runs.
@@ -58,6 +64,11 @@ pub struct World {
     /// Native sessions that cannot be resumed.
     pub gone: BTreeSet<String>,
     pub tasks: BTreeMap<String, Vec<BackgroundTask>>,
+    /// The tasks an agent was told to stop, and those that go on all the same.
+    pub stopped: Vec<(String, Duration)>,
+    pub stuck: BTreeSet<String>,
+    /// The slash commands of every agent. Without one it takes any.
+    pub commands: Vec<String>,
     sessions: usize,
 }
 
@@ -130,6 +141,7 @@ impl MockDriver {
     }
 
     fn event(&mut self, event: DriverEvent) -> DriverEvent {
+        if matches!(event, DriverEvent::TurnStarted) { self.active = true; }
         if matches!(event, DriverEvent::TurnDone { .. } | DriverEvent::Exited { .. }) { self.active = false; }
         event
     }
@@ -148,9 +160,14 @@ impl Driver for MockDriver {
 
     fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
         ensure!(self.pending.as_ref().is_some_and(|(pending, _)| pending == id), "no open request {id}");
-        self.agents.world().decisions.push(decision.clone());
-        if decision == Decision::Ask || decision == Decision::Agent && self.agent == AgentKind::Agy { return Ok(Decided::Card); }
+        let (agent_card, no_yes) = {
+            let mut world = self.agents.world();
+            world.decisions.push(decision.clone());
+            (world.agent_card, world.no_yes)
+        };
+        if decision == Decision::Ask || decision == Decision::Agent && (self.agent == AgentKind::Agy || agent_card) { return Ok(Decided::Card); }
         let (_, then) = self.pending.take().context("mock request disappeared")?;
+        if decision == Decision::Allow && no_yes { return Ok(Decided::Refused); }
         if let Decision::Deny { reason } = decision {
             // A refusal ends Antigravity's turn.
             if self.agent == AgentKind::Agy {
@@ -171,17 +188,30 @@ impl Driver for MockDriver {
         Ok(self.agents.world().tasks.get(&self.caller.role).cloned().unwrap_or_default())
     }
 
-    fn stop_background(&mut self, id: &str) -> Result<()> {
+    fn stop_background(&mut self, id: &str, limit: Duration) -> Result<()> {
         let mut world = self.agents.world();
+        world.stopped.push((id.into(), limit));
+        ensure!(!world.stuck.contains(id), "it does not stop");
         let task = world.tasks.get_mut(&self.caller.role).and_then(|tasks| tasks.iter_mut().find(|task| task.id == id));
         task.context("unknown mock task")?.running = false;
         self.steps.push_back(Step::Event(DriverEvent::BackgroundChanged));
         Ok(())
     }
 
-    fn commands(&mut self) -> Result<Vec<AgentCommand>> { Ok(Vec::new()) }
+    fn commands(&mut self) -> Result<Vec<AgentCommand>> {
+        Ok(self.agents.world().commands.iter().map(|name| AgentCommand { name: name.clone(), about: String::new() }).collect())
+    }
 
-    fn run_command(&mut self, name: &str, args: &str) -> Result<()> { self.begin(format!("/{name} {args}").into()) }
+    fn check_command(&mut self, name: &str) -> Result<()> {
+        let world = self.agents.world();
+        ensure!(world.commands.is_empty() || world.commands.iter().any(|known| known == name), "unknown mock command");
+        Ok(())
+    }
+
+    fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
+        self.check_command(name)?;
+        self.begin(format!("/{name} {args}").into())
+    }
 
     fn native_id(&self) -> Option<&str> { Some(&self.native_id) }
 
@@ -200,6 +230,10 @@ impl Driver for MockDriver {
                     self.steps.push_front(Step::Wait);
                     return Ok(None);
                 }
+                Some(Step::Until(ready)) => if !ready() {
+                    self.steps.push_front(Step::Until(ready));
+                    return Ok(None);
+                },
                 None if self.active => return Ok(Some(self.event(DriverEvent::TurnDone { text: String::new(), refused: false, cut: false }))),
                 None => return Ok(None),
             }

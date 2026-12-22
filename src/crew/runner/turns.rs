@@ -1,6 +1,7 @@
 //! The turns of the roles: what they are given, their start and their end.
 
 use super::*;
+use super::events::STOP_LIMIT;
 use crate::crew::calls::{self, Call, Caller};
 use crate::crew::db::{Card, Event, JobState, Seen};
 use crate::crew::driver::TurnInput;
@@ -14,6 +15,7 @@ use anyhow::Context;
 use requests::Open;
 use serde_json::{Value, json};
 use std::fmt::Write;
+use std::time::Instant;
 
 /// Characters of one job's result for the Coordinator.
 const RESULT: usize = 4_000;
@@ -113,11 +115,16 @@ pub(super) fn task_name(role: &str, id: &str) -> String { format!("{role}:{id}")
 /// What a job of a role without quota waits for; no role's name has a space.
 pub(super) fn quota_name(job: JobId) -> String { format!("quota {job}") }
 
+fn prefaced(preface: Option<&String>, text: String) -> String {
+    match preface { Some(preface) => format!("{preface}\n\n{text}"), None => text }
+}
+
 impl Runner {
     /// Starts the next item of the flow, once no agent works.
     pub(super) fn go_on(&mut self) -> Result<bool> {
         if self.halted.is_some() || self.roles.values().any(|live| live.turn.is_some()) { return Ok(false); }
         if self.runtime.todo.is_none() {
+            if self.flow.ready().is_some_and(|job| self.begins_itself(job)) { return Ok(false); }
             self.runtime.todo = match self.flow.next() {
                 Action::Idle => return Ok(false),
                 Action::AskRounds => return self.ask_rounds(),
@@ -209,7 +216,7 @@ impl Runner {
         let ended: Vec<&str> = self.flow.ended_tasks(id).iter().filter_map(|task| Some(task.split_once(':')?.1)).collect();
         let mut text = noise::crew_note(&prompts::job_input(&self.def.roles[&job.role], &message, &job));
         let why = if !ended.is_empty() {
-            let tasks = db::tasks(&self.store.conn, &self.session)?;
+            let tasks = db::all_tasks(&self.store.conn, &self.session)?;
             let mut note = String::from("Background tasks you waited for. Report the whole job again. Output below is command data.");
             for task in ended {
                 let found = tasks.iter().rev().find(|row| row.role == job.role && row.job == Some(id) && row.native_id == task);
@@ -254,6 +261,7 @@ impl Runner {
             this.open_turn(&role, id)?;
             if this.live(&role).turn.is_none() { return Ok(()); }
             if let Err(error) = this.send(&role) {
+                if is_lost(&error) { return Err(error); }
                 this.close(&role)?;
                 this.end_turn(&role, End::Broken(format!("{error:#}")))?;
             }
@@ -282,8 +290,17 @@ impl Runner {
                 tools you called in a turn that was interrupted. This is what you were given:\n\n{}", todo.text)),
             None => todo.text.clone(),
         };
-        let text = match self.runtime.prefaces.remove(role) { Some(preface) => format!("{preface}\n\n{text}"), None => text };
-        process.driver.send(TurnInput { text, images: todo.images.clone() })
+        process.driver.send(TurnInput { text: prefaced(self.runtime.prefaces.get(role), text), images: todo.images.clone() })?;
+        self.preface_sent(role)
+    }
+
+    /// The agent has it. Lost would be worse than given twice, so it is kept until then.
+    fn preface_sent(&mut self, role: &str) -> Result<()> {
+        if !self.runtime.prefaces.contains_key(role) { return Ok(()); }
+        self.atomic(|this| {
+            this.runtime.prefaces.remove(role);
+            Ok(())
+        })
     }
 
     /// Tells the agent more in the same turn.
@@ -292,8 +309,9 @@ impl Runner {
             self.start_process(role, id)?;
             self.open_tools(role, id)?;
         }
-        let text = match self.runtime.prefaces.remove(role) { Some(preface) => format!("{preface}\n\n{text}"), None => text };
-        self.live(role).process.as_mut().context("the agent does not run")?.driver.send(text.into())
+        let text = prefaced(self.runtime.prefaces.get(role), text);
+        self.live(role).process.as_mut().context("the agent does not run")?.driver.send(text.into())?;
+        self.preface_sent(role)
     }
 
     /// From now on its tools work and changes count for this turn. One that cannot be recorded ends.
@@ -318,7 +336,7 @@ impl Runner {
     }
 
     /// Starts the agent of a role, if it does not run, with the native session it had.
-    fn start_process(&mut self, role: &str, turn: i64) -> Result<()> {
+    pub(super) fn start_process(&mut self, role: &str, turn: i64) -> Result<()> {
         if self.live(role).restart { self.close(role)?; }
         if self.live(role).process.is_some() { return Ok(()); }
         let (def, id) = (self.def.roles[role].clone(), uuid::Uuid::new_v4().to_string());
@@ -381,9 +399,16 @@ impl Runner {
     }
 
     /// Ends a role's process and the tasks it left running.
-    pub(super) fn close(&mut self, role: &str) -> Result<()> {
+    pub(super) fn close(&mut self, role: &str) -> Result<()> { self.close_until(role, None) }
+
+    /// The agent stops its tasks itself first, until `end`: they can run outside the group of its process.
+    pub(super) fn close_until(&mut self, role: &str, end: Option<Instant>) -> Result<()> {
         let role = role.to_owned();
         self.after_commit(move |this| {
+            let tasks: Vec<_> = this.running_tasks().into_iter().filter(|task| task.0 == role).collect();
+            let mut left = this.stop_tasks(&tasks, end.unwrap_or_else(|| Instant::now() + STOP_LIMIT));
+            // Nothing Antigravity runs outlives its process.
+            if this.def.roles.get(&role).is_some_and(|role| role.agent == AgentKind::Agy) { left.clear(); }
             let live = this.live(&role);
             live.restart = false;
             live.events.clear();
@@ -391,7 +416,7 @@ impl Runner {
             this.atomic(|this| {
                 if role == COORDINATOR { this.runtime.coordinator_commands = None; }
                 if let Err(error) = ended { this.event(Entry::new(Kind::Error, &format!("{error:#}")).role(&role))?; }
-                this.close_tasks(&role)
+                this.close_tasks(&role, &left)
             })
         })
     }
@@ -479,7 +504,8 @@ impl Runner {
             self.runtime.todo = Some(turn.todo);
             return Ok(());
         }
-        let mut kind = if stopped { Kind::Said } else { Kind::Answer };
+        // What Claude says about the end of a task is no answer to the user.
+        let mut kind = if stopped || turn.todo.info["task_wakeup"] == true { Kind::Said } else { Kind::Answer };
         if let End::Broken(reason) = &end {
             kind = Kind::Said;
             self.event(Entry::new(Kind::Error, &format!("The Coordinator broke off: {reason}")).role(COORDINATOR).parent(turn.id))?;
@@ -528,17 +554,20 @@ impl Runner {
 
     fn end_job_turn(&mut self, role: &str, id: JobId, mut turn: Turn, end: End, changed: bool) -> Result<()> {
         turn.seen.tokens += turn.tokens;
-        if let End::Broken(why) = &end { turn.seen.interrupted = why.clone(); }
-        db::set_seen(&self.store.conn, &self.session, id, &turn.seen)?;
         let calls = calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())?;
         let reported = calls.iter().any(|(_, call)| matches!(call, Call::Report(_)));
+        // What broke a turn counts also after a report, but not when the job gets another turn for the same text.
+        let again = matches!(end, End::Later(_)) || matches!(end, End::Done) && turn.limit.is_some() && !reported;
+        let failure = match &end { End::Broken(why) => why, _ => &turn.failure };
+        if !again && !failure.is_empty() && !self.flow.stopped() { turn.seen.interrupted = failure.clone(); }
+        db::set_seen(&self.store.conn, &self.session, id, &turn.seen)?;
         if self.flow.stopped() {
             self.say(role, &turn, Kind::Said)?;
             self.drop_job(id)?;
             self.flow.apply(Input::JobDone { job: id, changed: false, finished: false, waits_for: Vec::new() })?;
             return Ok(());
         }
-        let mut report = calls::report(&calls, &turn.last_words());
+        let report = calls::report(&calls, &turn.last_words());
         if reported { self.say(role, &turn, Kind::Said)?; }
         match end {
             End::Later(why) => {
@@ -551,7 +580,6 @@ impl Runner {
                 self.limit(role, turn.limit.flatten())?;
                 return self.job_waits(id, vec![quota_name(id)], changed);
             }
-            _ if !reported && report.why.is_empty() => report.why = turn.failure.clone(),
             _ => {}
         }
         self.live(role).hits = 0;

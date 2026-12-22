@@ -1,0 +1,559 @@
+//! Background tasks and slash commands where the agent, the user and frag meet: what comes late, twice or not at all.
+
+use super::*;
+use crate::crew::calls::{self, Caller};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+fn task(id: &str, title: &str) -> BackgroundTask { BackgroundTask { id: id.into(), title: title.into(), running: true, ok: None } }
+
+fn starts(crew: &Crew, role: &'static str, tasks: Vec<BackgroundTask>) -> [Step; 2] {
+    let agents = crew.agents.clone();
+    [Step::Do(Box::new(move || { agents.world().tasks.insert(role.into(), tasks); })), Step::Event(DriverEvent::BackgroundChanged)]
+}
+
+fn finished(id: &str, line: &str, ok: Option<bool>, exit: Option<i32>, tail: &str) -> Step {
+    Step::Event(DriverEvent::TaskFinished { id: id.into(), line: line.into(), ok, exit, tail: tail.into() })
+}
+
+/// A step that holds the agent until the test says so.
+fn gate() -> (Step, impl Fn()) {
+    let open = Arc::new(AtomicBool::new(false));
+    let seen = open.clone();
+    (Step::Until(Box::new(move || seen.load(Ordering::Relaxed))), move || open.store(true, Ordering::Relaxed))
+}
+
+fn waits_for(id: &str) -> Step {
+    Step::Call("crew_report", json!({"status":"partial","did":"Started it.","why":"It still runs.","waits_for":[id]}))
+}
+
+/// Only Claude goes on by itself when a task has ended.
+fn with_claude() -> Crew {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut("executor").unwrap().agent = AgentKind::Claude;
+    Crew::with(def)
+}
+
+fn slash(name: &str) -> Command { Command::RunCommand { name: name.into(), args: String::new(), typed: Some(format!("/{name}")) } }
+
+impl Crew {
+    /// The role's agent is a stub program behind the real driver. The other roles are scripted.
+    fn with_stub(role: &'static str, agent: AgentKind, script: String) -> Self {
+        let mut def = crew_without_checks(Mode::Bypass);
+        def.roles.get_mut(role).unwrap().agent = agent;
+        let mut crew = Self::with(def);
+        let (mocks, paths, wire) = (crew.agents.clone(), crew.paths.clone(), crew.wire());
+        crew.runner.as_mut().unwrap().start = Box::new(move |start| {
+            if start.role != role { return mocks.start(start); }
+            let mut stub = Program::new("python3");
+            stub.current_dir(start.cwd).args(["-u", "-c", &script]).env("WIRE", &wire);
+            agents::start_with(stub, &start, &paths)
+        });
+        crew
+    }
+
+    /// Where a stub writes the texts of its turns.
+    fn wire(&self) -> PathBuf { self.paths.data_dir.join("wire") }
+
+    /// Steps until then: a program answers when it wants.
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !done(self) {
+            assert!(Instant::now() < end, "never came: {what}; {:?}", self.events(Kind::Error));
+            self.runner.as_mut().unwrap().step().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn fate(&self, id: i64) -> Fate { db::fate(&self.store.conn, id).unwrap() }
+
+    fn rows(&self) -> Vec<db::Task> { db::tasks(&self.store.conn, &self.session).unwrap() }
+
+    fn title(&self) -> String { self.store.session(&self.session).unwrap().title }
+
+    fn alive(&self) -> Vec<String> { self.agents.world().alive.clone() }
+}
+
+/// Speaks Claude's protocol. `turn(n, text)` of the body is called for each message, `stop(id)` for a task that is to stop.
+fn claude(body: &str) -> String {
+    format!(r#"
+import json, sys, time
+sid = sys.argv[sys.argv.index("--session-id") + 1]
+def out(**frame): print(json.dumps(dict(frame, session_id=sid)), flush=True)
+def system(kind, **rest): out(type="system", subtype=kind, **rest)
+def say(text): out(type="assistant", message=dict(content=[dict(type="text", text=text)]))
+def bash(id, line): out(type="assistant", message=dict(content=[dict(type="tool_use", id=id, name="Bash", input=dict(command=line))]))
+def result(text, **rest): out(type="result", subtype="success", is_error=False, result=text, **rest)
+def listed(*ids): system("background_tasks_changed", tasks=[dict(task_id=id, task_type="local_bash", description="a task") for id in ids])
+def started(id, tool): system("task_started", task_id=id, tool_use_id=tool, task_type="local_bash", description="a task")
+OWN = dict(kind="task-notification", producer="session-task")
+def stop(id): pass
+{body}
+n = 0
+for raw in sys.stdin:
+    call = json.loads(raw)
+    if call["type"] == "control_request":
+        request = call["request"]
+        if request["subtype"] == "stop_task": stop(request["task_id"])
+        out(type="control_response", response=dict(request_id=call["request_id"], subtype="success", response=dict(commands=[dict(name="review", description="")])))
+    elif call["type"] == "user":
+        n += 1
+        system("init")
+        turn(n, call["message"]["content"])
+"#)
+}
+
+#[test]
+fn review28_1_a_failed_command_without_a_known_task_counts_for_the_turn() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
+    let line = "cargo test";
+    crew.agents.turn(COORDINATOR, [give("executor", "test it")]);
+    crew.agents.turn("executor", [Step::Ask(command(line), vec![finished("c1", line, Some(false), Some(101), "one failed")]),
+        report("done", "Tested."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+    crew.say("go");
+    assert_eq!(crew.job(1).state, JobState::Partial);
+    assert_eq!(crew.open_items().iter().filter(|item| item.contains(line) && item.contains("101")).count(), 1, "{:?}", crew.open_items());
+    assert_eq!(crew.events(Kind::Command)[0].job, Some(1));
+}
+
+#[test]
+fn review28_1_a_failed_command_between_turns_is_open_on_the_last_job() {
+    for exit in [Some(101), None] {
+        let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
+        crew.agents.turn(COORDINATOR, [give("executor", "test it"), give("planner", "plan it")]);
+        crew.agents.turn("executor", [report("done", "Started."), done(""), finished("c1", "cargo test", Some(false), exit, "one failed")]);
+        crew.agents.turn("planner", [report("done", "Planned."), done("")]);
+        crew.agents.turn(COORDINATOR, [done("")]);
+        crew.say("go");
+        let items = db::open_items(&crew.store.conn, &crew.session).unwrap();
+        assert!(matches!(&items[..], [(1, items)] if items.iter().any(|item| item.contains("cargo test"))), "{exit:?}: {items:?}");
+    }
+}
+
+/// The task was given up as lost before its agent told how it ended.
+#[test]
+fn review28_1_a_failure_that_comes_after_the_end_is_open_on_its_job() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "test it")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "cargo test")]).into_iter().chain([report("done", "Started."), done(""),
+        finished("b1", "cargo test", None, None, ""), finished("b1", "cargo test", Some(false), None, "")]));
+    crew.agents.turn(COORDINATOR, [done("")]);
+    crew.say("go");
+    assert_eq!(crew.open_items(), ["executor: not done: background task 'cargo test' failed"]);
+}
+
+/// The turn of Claude comes after its notification, not with it.
+#[test]
+fn review28_2_a_job_waits_for_the_turn_claude_begins_itself() {
+    let mut crew = with_claude();
+    let (hold, open) = gate();
+    crew.agents.turn(COORDINATOR, [give("executor", "build")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "build")]).into_iter().chain([waits_for("b1"), done(""),
+        finished("b1", "build", Some(true), Some(0), "Built"), hold,
+        Step::Event(DriverEvent::TurnStarted), report("done", "Built."), done("")]));
+    crew.agents.turn(COORDINATOR, [done("Built.")]);
+    assert_eq!(crew.say("build"), State::Works);
+    crew.pass(9_000);
+    assert_eq!(crew.run(), State::Works);
+    assert_eq!(crew.agents.sent("executor").len(), 1, "Claude goes on by itself");
+    open();
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!((crew.job(1).state, crew.agents.sent("executor").len()), (JobState::Done, 1));
+}
+
+#[test]
+fn review28_2_a_job_is_sent_when_claude_does_not_begin() {
+    let mut crew = with_claude();
+    crew.agents.turn(COORDINATOR, [give("executor", "build")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "build")]).into_iter()
+        .chain([waits_for("b1"), done(""), finished("b1", "build", Some(true), Some(0), "Built")]));
+    crew.agents.turn("executor", [report("done", "Built."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Built.")]);
+    crew.say("build");
+    assert_eq!(crew.agents.sent("executor").len(), 1);
+    crew.pass(10_000);
+    assert_eq!(crew.run(), State::Idle);
+    assert!(crew.agents.sent("executor")[1].contains("Built"));
+}
+
+/// The output of a task that has ended can come later than frag waits for it.
+#[test]
+fn review28_2_a_late_notification_makes_no_answer() {
+    let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Claude, claude(r#"
+def turn(n, text):
+    bash("t1", "cargo build")
+    listed("b1")
+    started("b1", "t1")
+    result("Started.")
+    system("task_updated", task_id="b1", patch=dict(status="completed"))
+    time.sleep(1.4)
+    system("task_notification", task_id="b1", status="completed", summary="Background command \"a task\" completed (exit code 0)")
+    listed()
+    system("init")
+    say("The build passed.")
+    result("The build passed.", origin=OWN)
+"#));
+    crew.say("build");
+    crew.until("Claude's own turn", |crew| crew.texts(Kind::Said).contains(&"The build passed.".into()) || crew.answers().len() > 1);
+    assert_eq!(crew.answers(), ["Started."]);
+    let row = &crew.rows()[0];
+    assert_eq!((row.state, row.tail.contains("exit code 0")), (db::TaskState::Done, true));
+}
+
+/// A task that ended in the user's turn can wake Claude after it.
+#[test]
+fn review28_2_a_turn_for_a_task_of_the_turn_before_makes_no_answer() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "cargo check")]).into_iter()
+        .chain([finished("b1", "cargo check", Some(true), Some(0), ""), done("Checked."),
+            Step::Event(DriverEvent::TurnStarted), done("The task has ended.")]));
+    crew.say("check it");
+    assert_eq!((crew.answers(), crew.texts(Kind::Said)), (vec!["Checked.".to_owned()], vec!["The task has ended.".to_owned()]));
+}
+
+/// Claude tells only at the end of its turn that a task woke it, for example one of a subagent.
+#[test]
+fn review28_2_a_turn_for_a_notification_is_known_by_its_origin() {
+    let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Claude, claude(r#"
+def turn(n, text):
+    result("Started.")
+    system("init")
+    say("The subagent is done.")
+    result("The subagent is done.", origin=OWN)
+"#));
+    crew.say("go");
+    crew.until("Claude's own turn", |crew| crew.texts(Kind::Said).len() + crew.answers().len() > 1);
+    assert_eq!((crew.answers(), crew.texts(Kind::Said)), (vec!["Started.".to_owned()], vec!["The subagent is done.".to_owned()]));
+}
+
+#[test]
+fn review28_2_claudes_own_turn_does_not_end_the_users() {
+    let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Claude, claude(r#"
+def turn(n, text):
+    if n == 2:
+        say("The build passed.")
+        result("The build passed.", origin=OWN)
+        time.sleep(0.3)
+        system("init")
+    say("Yes." if n == 2 else "Started.")
+    result("Yes." if n == 2 else "Started.")
+"#));
+    crew.say("build");
+    crew.until("the first answer", |crew| crew.answers().len() == 1);
+    crew.say("are you there?");
+    crew.until("the second answer", |crew| crew.answers().len() == 2);
+    assert_eq!(crew.answers(), ["Started.", "Yes."]);
+    assert!(crew.texts(Kind::Error).is_empty(), "{:?}", crew.texts(Kind::Error));
+}
+
+/// Codex tells of the end while it answers that the terminal is gone.
+#[test]
+fn review28_3_the_end_of_a_vanished_terminal_is_read_first() {
+    let mut crew = Crew::with_stub("executor", AgentKind::Codex, r#"
+import json, os, sys, time
+def out(**frame): print(json.dumps(frame), flush=True)
+terminal = dict(itemId="item-9", processId="31770", command="cargo test")
+turns = lists = 0
+wire = os.environ["WIRE"]
+for raw in sys.stdin:
+    call = json.loads(raw)
+    method, result = call["method"], {}
+    if method == "config/read": result = dict(config={})
+    if method == "thread/start": result = dict(thread=dict(id="codex"))
+    if method == "thread/backgroundTerminals/list":
+        lists += 1
+        # The first two calls belong to the turn that started it.
+        if lists == 2:
+            out(method="item/completed", params=dict(threadId="codex", item=dict(type="commandExecution", id="item-9", command="cargo test",
+                processId="31770", status="completed", exitCode=0, aggregatedOutput="x" * 20000 + "END")))
+        result = dict(data=[terminal] if lists == 1 else [])
+    if method == "turn/start":
+        turns += 1
+        with open(wire, "a") as file: file.write(json.dumps(call["params"]["input"][-1]["text"]) + "\n")
+        out(id=call["id"], result=dict(turn=dict(id=f"turn-{turns}")))
+        out(method="turn/started", params=dict(threadId="codex", turn=dict(id=f"turn-{turns}")))
+        while turns == 1 and not os.path.exists(wire + ".go"): time.sleep(0.01)
+        out(method="turn/completed", params=dict(threadId="codex", turn=dict(id=f"turn-{turns}", status="completed", items=[])))
+    elif "id" in call: out(id=call["id"], result=result)
+"#.into());
+    crew.agents.turn(COORDINATOR, [give("executor", "test it")]);
+    crew.agents.turn(COORDINATOR, [done("Tested.")]);
+    crew.say("test it");
+    let wire = crew.wire();
+    crew.until("the turn", |_| wire.exists());
+    let caller = Caller { session: crew.session.clone(), role: "executor".into(),
+        driver: crew.runner.as_ref().unwrap().roles["executor"].process.as_ref().unwrap().id.clone() };
+    let waits = json!({"status":"partial","did":"Started.","why":"It runs.","waits_for":["codex/31770"]});
+    calls::call(&crew.store, &caller, "crew_report", &waits).unwrap();
+    fs::write(wire.with_extension("go"), "").unwrap();
+    crew.until("the answer", |crew| crew.answers().len() == 1);
+    let row = &crew.rows()[0];
+    assert_eq!((row.state, row.tail.len()), (db::TaskState::Done, 16 * 1024));
+    let second: String = serde_json::from_str(fs::read_to_string(&wire).unwrap().lines().nth(1).unwrap()).unwrap();
+    assert!(second.contains("codex/31770: done") && second.contains("xEND"), "{second}");
+}
+
+/// frag reads ahead while it records files. The list is newer then than what it looks at.
+#[test]
+fn review28_3_an_end_that_is_read_already_beats_the_list() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "cargo check")]).into_iter().chain([done("It runs.")]));
+    crew.say("check it");
+    crew.agents.world().tasks.clear();
+    let end = DriverEvent::TaskFinished { id: "b1".into(), line: "cargo check".into(), ok: Some(true), exit: None, tail: String::new() };
+    crew.runner.as_mut().unwrap().live(COORDINATOR).events.extend([DriverEvent::BackgroundChanged, end]);
+    crew.run();
+    assert_eq!(crew.rows()[0].state, db::TaskState::Done);
+}
+
+#[test]
+fn review28_5_a_refused_command_leaves_the_process_and_its_tasks() {
+    let mut crew = Crew::new();
+    crew.agents.world().commands = vec!["review".into()];
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "npm run dev")]).into_iter().chain([done("It runs.")]));
+    crew.say("start it");
+    assert!(crew.refused(slash("typo")).contains("unknown mock command"));
+    assert_eq!(crew.alive(), [COORDINATOR]);
+    assert_eq!(crew.rows()[0].state, db::TaskState::Works);
+    assert_eq!((crew.texts(Kind::User), crew.open_items()), (vec!["start it".to_owned()], Vec::<String>::new()));
+}
+
+#[test]
+fn review28_5_a_command_refused_by_a_new_process_leaves_no_trace() {
+    let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Claude, claude("def turn(n, text): result('Reviewed.')"));
+    let title = crew.title();
+    assert!(crew.refused(slash("typo")).contains("unknown Claude slash command"));
+    assert_eq!((crew.title(), crew.texts(Kind::User), crew.open_items()), (title, vec![], vec![]));
+    assert!(crew.runner.as_ref().unwrap().roles[COORDINATOR].process.is_some(), "it is there for the next one");
+    let runtime = db::load(&crew.store.conn, &crew.session).unwrap().runtime;
+    assert_eq!(runtime["coordinator_commands"][0]["name"], "review");
+    let id = db::send(&crew.store.conn, &crew.session, &slash("review")).unwrap();
+    crew.until("the answer", |crew| crew.answers() == ["Reviewed."]);
+    assert_eq!((crew.fate(id), crew.title()), (Fate::Applied, "/review".to_owned()));
+}
+
+#[test]
+fn review28_5_an_agent_that_does_not_start_refuses_the_command() {
+    let mut crew = Crew::new();
+    crew.runner.as_mut().unwrap().start = Box::new(|_| bail!("no such program"));
+    assert!(crew.refused(slash("review")).contains("no such program"));
+    assert!(crew.texts(Kind::User).is_empty() && crew.open_items().is_empty());
+}
+
+/// Antigravity reports every command as a task.
+#[test]
+fn review28_6_a_command_that_ends_in_its_turn_is_no_background_task() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("c1", "ls")]).into_iter()
+        .chain([finished("c1", "ls", Some(true), Some(0), "lib.rs"), done("One file.")]));
+    crew.agents.turn(COORDINATOR, [done("Yes.")]);
+    crew.say("how many files?");
+    assert_eq!((crew.texts(Kind::Notice), crew.rows().len()), (vec![], 0));
+    crew.say("sure?");
+    assert_eq!(crew.agents.sent(COORDINATOR)[1], "sure?");
+}
+
+#[test]
+fn review28_7_a_role_that_closes_stops_its_tasks_first() {
+    let mut crew = Crew::new();
+    crew.agents.world().stuck.insert("b2".into());
+    let tasks = vec![task("b1", "npm run dev"), task("b2", "npm run watch")];
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, tasks).into_iter().chain([done("They run.")]));
+    crew.say("start them");
+    crew.runner.as_mut().unwrap().leave().unwrap();
+    assert!(crew.alive().is_empty());
+    let stopped = crew.agents.world().stopped.clone();
+    assert_eq!(stopped.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["b1", "b2"]);
+    assert!(stopped[1].1 <= stopped[0].1 && stopped[0].1 <= Duration::from_secs(5), "one limit for all: {stopped:?}");
+    let items = crew.open_items();
+    assert!(matches!(&items[..], [item] if item.contains("npm run watch") && item.contains("it does not stop")), "{items:?}");
+}
+
+/// What Claude runs in the background is not in the group of its process.
+#[test]
+fn review28_7_claude_is_told_to_stop_its_task_before_it_is_ended() {
+    let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Claude, claude(r#"
+import os
+def turn(n, text):
+    bash("t1", "npm run dev")
+    started("b1", "t1")
+    result("It runs.")
+def stop(id):
+    with open(os.environ["WIRE"], "w") as file: file.write(id)
+"#));
+    crew.say("start it");
+    crew.until("the task", |crew| !crew.rows().is_empty() && crew.answers().len() == 1);
+    crew.runner.as_mut().unwrap().leave().unwrap();
+    assert_eq!(fs::read_to_string(crew.wire()).unwrap(), "b1");
+    assert!(crew.open_items().is_empty(), "{:?}", crew.open_items());
+}
+
+#[test]
+fn review28_7_a_pause_leaves_the_tasks_and_says_so() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "add it"), give("planner", "plan it")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "npm run dev")]).into_iter().chain([Step::Wait]));
+    crew.say("go");
+    assert_eq!(crew.tell(Command::Pause(true)), State::Paused);
+    assert_eq!(crew.alive(), ["executor"]);
+    assert_eq!((crew.rows()[0].state, crew.agents.world().stopped.len()), (db::TaskState::Works, 0));
+    assert!(crew.texts(Kind::Notice).iter().any(|text| text.contains("npm run dev") && text.contains("executor")), "{:?}", crew.texts(Kind::Notice));
+    assert!(crew.runner.as_ref().unwrap().busy());
+
+    // The role gets a new process, so it waits for its task.
+    assert_eq!(crew.tell(Command::Pause(false)), State::Works);
+    assert_eq!(crew.agents.sent("executor").len(), 1);
+    crew.agents.turn("executor", [report("done", "Added."), done("")]);
+    crew.agents.turn("planner", [report("done", "Planned."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Both.")]);
+    crew.tell(Command::StopTask { role: "executor".into(), task: "b1".into() });
+    assert_eq!((crew.answers(), crew.job(1).state), (vec!["Both.".to_owned()], JobState::Done));
+}
+
+/// A paused crew does not work, also when Claude begins by itself.
+#[test]
+fn review28_7_a_turn_that_begins_in_a_pause_is_interrupted() {
+    let mut crew = Crew::new();
+    let (hold, open) = gate();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "npm test")]).into_iter()
+        .chain([done("It runs."), hold, finished("b1", "npm test", Some(true), Some(0), ""),
+            Step::Event(DriverEvent::TurnStarted), Step::Wait]));
+    crew.say("test it");
+    crew.tell(Command::Pause(true));
+    open();
+    assert_eq!(crew.run(), State::Paused);
+    assert!(!crew.runner.as_ref().unwrap().in_turn());
+}
+
+#[test]
+fn review28_8_antigravity_cannot_leave_its_command() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut("executor").unwrap().agent = AgentKind::Agy;
+    let mut crew = Crew::with(def);
+    crew.agents.turn(COORDINATOR, [give("executor", "serve it")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("c1", "npm run dev")]).into_iter().chain([Step::Wait]));
+    crew.say("go");
+    let why = crew.refused(Command::StopWithTasks { stop_tasks: Some(false) });
+    assert!(why.contains("npm run dev") && why.contains("--stop-tasks"), "{why}");
+    assert_eq!(crew.job(1).state, JobState::Runs);
+    assert_eq!(crew.tell(Command::StopWithTasks { stop_tasks: Some(true) }), State::Idle);
+}
+
+#[test]
+fn review28_8_a_task_that_does_not_stop_is_told_to_the_caller() {
+    let mut crew = Crew::new();
+    crew.agents.world().stuck.insert("b1".into());
+    crew.agents.turn(COORDINATOR, [give("executor", "serve it")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "npm run dev")]).into_iter().chain([Step::Wait]));
+    crew.say("go");
+    let why = crew.refused(Command::StopTask { role: "executor".into(), task: "b1".into() });
+    assert!(why.contains("b1") && why.contains("it does not stop"), "{why}");
+    let why = crew.refused(Command::StopWithTasks { stop_tasks: Some(true) });
+    assert!(why.contains("npm run dev") && why.contains("it does not stop"), "{why}");
+    assert_eq!((crew.job(1).state, crew.runner.as_ref().unwrap().in_turn()), (JobState::Stopped, false), "the rest is stopped");
+}
+
+#[test]
+fn review28_9_a_command_does_not_end_the_tasks_of_a_cut_turn() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "npm run dev")]).into_iter().chain([Step::Wait]));
+    crew.say("start it");
+    crew.tell(Command::Stop);
+    assert!(crew.refused(slash("review")).contains("npm run dev"));
+    assert_eq!((crew.alive(), crew.rows()[0].state), (vec![COORDINATOR.to_owned()], db::TaskState::Works));
+}
+
+#[test]
+fn review28_9_a_command_waits_for_no_job_quota_or_other_role() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "build")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "build")]).into_iter().chain([waits_for("b1"), done("")]));
+    crew.say("build");
+    assert!(crew.refused(slash("review")).contains("wait"));
+    assert_eq!(crew.agents.sent(COORDINATOR).len(), 1);
+
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [Step::Event(DriverEvent::RateLimited { resets_at: None }), done("limit")]);
+    crew.say("hello");
+    assert!(crew.refused(slash("review")).contains("quota"));
+
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "build")]);
+    crew.agents.turn("executor", [report("done", "Built."), done(""), Step::Event(DriverEvent::TurnStarted), Step::Wait]);
+    crew.agents.turn(COORDINATOR, [done("Built.")]);
+    crew.say("build");
+    assert!(crew.runner.as_ref().unwrap().in_turn(), "the executor began by itself");
+    assert!(crew.refused(slash("review")).contains("executor"));
+}
+
+#[test]
+fn review28_9_a_command_opens_a_finished_crew_only_when_it_runs() {
+    let mut crew = Crew::new();
+    crew.agents.world().commands = vec!["review".into()];
+    assert_eq!(crew.tell(Command::Finish), State::Done);
+    crew.refused(slash("typo"));
+    assert_eq!(crew.runner.as_ref().unwrap().now(), State::Done);
+    crew.agents.turn(COORDINATOR, [done("Reviewed.")]);
+    assert_eq!(crew.tell(slash("review")), State::Idle);
+    assert_eq!(crew.answers(), ["Reviewed."]);
+}
+
+/// Claude names a task by its description first, and by its command a little later.
+#[test]
+fn review28_10_a_task_finds_its_command_when_its_name_comes() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
+    let line = "sleep 6; touch ./made.txt";
+    let (hold, open) = gate();
+    let mut steps = vec![Step::Ask(command("cargo check"), vec![]), Step::Ask(command(line), vec![])];
+    steps.extend(starts(&crew, "executor", vec![task("b1", "makes a file")]));
+    steps.extend(starts(&crew, "executor", vec![task("b1", line)]));
+    steps.extend([report("done", "Started."), done(""), hold, crew.writes("made.txt", "late\n"), finished("b1", line, Some(true), Some(0), "")]);
+    crew.agents.turn(COORDINATOR, [give("executor", "make it")]);
+    crew.agents.turn("executor", steps);
+    crew.agents.turn(COORDINATOR, [done("Made.")]);
+    crew.say("go");
+    open();
+    crew.run();
+    let changed: Vec<PathBuf> = crew.job(1).seen.facts.changed.iter().map(|file| file.path.clone()).collect();
+    assert_eq!(changed, [crew.project.join("made.txt")]);
+}
+
+#[test]
+fn review28_10_a_task_that_left_the_list_keeps_its_result() {
+    let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Claude, claude(r#"
+def turn(n, text):
+    bash("t1", "cargo test")
+    started("b1", "t1")
+    result("Started.")
+    time.sleep(0.2)
+    listed()
+    time.sleep(0.2)
+    system("task_updated", task_id="b1", patch=dict(status="failed"))
+    system("task_notification", task_id="b1", status="failed", summary="Background command \"a task\" failed (exit code 3)")
+"#));
+    crew.say("test it");
+    crew.until("the end", |crew| crew.rows().first().is_some_and(|row| row.state != db::TaskState::Works));
+    let row = &crew.rows()[0];
+    assert_eq!((row.state, row.tail.contains("exit code 3")), (db::TaskState::Failed, true));
+    assert!(crew.open_items().iter().any(|item| item.contains("cargo test")), "{:?}", crew.open_items());
+}
+
+#[test]
+fn review28_11_a_stopped_task_keeps_what_it_said() {
+    let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Claude, claude(r#"
+def turn(n, text):
+    bash("t1", "npm run dev")
+    started("b1", "t1")
+    result("It runs.")
+def stop(id):
+    system("task_updated", task_id=id, patch=dict(status="killed"))
+    system("task_notification", task_id=id, status="stopped", summary="listening on 3000")
+    listed()
+"#));
+    crew.say("start it");
+    crew.until("the task", |crew| !crew.rows().is_empty() && crew.answers().len() == 1);
+    crew.tell(Command::StopTask { role: COORDINATOR.into(), task: "b1".into() });
+    crew.until("the end", |crew| crew.rows()[0].state != db::TaskState::Works);
+    assert_eq!((crew.rows()[0].state, crew.rows()[0].tail.as_str()), (db::TaskState::Unknown, "listening on 3000"));
+}

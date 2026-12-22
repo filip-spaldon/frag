@@ -1826,7 +1826,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     // The keys, the capture prompt and the preview take the bottom.
     let preview_h = if ih > 22 { 8 } else { 0 };
     // A name takes a second row for what is wrong with it.
-    let ask = usize::from(st.capturing_key.is_some() || st.ask.is_some()) + 2 * usize::from(st.name.is_some());
+    let account_line = matches!(&st.ask, Some(Ask::RemoveWorkspace { pending, .. }) if !pending.is_empty());
+    let ask = usize::from(st.capturing_key.is_some() || st.ask.is_some())
+        + usize::from(account_line) + 2 * usize::from(st.name.is_some());
     let bot_gap = usize::from(ih > 6);
     let hints_h = usize::from(ih >= 2);
     let bottom_h = preview_h + ask + bot_gap + hints_h;
@@ -1968,14 +1970,17 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             Ask::RemoveRole { crew, role } => format!("Remove role {role} from {crew}? y · esc"),
             Ask::RemoveCrew(crew) if crew == "default" => "default: back to the built-in crew? y · esc".into(),
             Ask::RemoveCrew(crew) => format!("Remove crew {crew}? y · esc"),
-            Ask::RemoveWorkspace { name, pending_removals: 0 } => {
-                format!("Leave {name}? Already shared sessions stay with the team. y · esc")
+            Ask::RemoveWorkspace { name, pending } if pending.is_empty() => {
+                format!("Leave {name}? Shared sessions stay with the team. y · esc")
             }
-            Ask::RemoveWorkspace { name, pending_removals: 1 } => {
-                format!("Leave {name}? 1 session not removed yet; stays on server. y · esc")
-            }
-            Ask::RemoveWorkspace { name, pending_removals } => {
-                format!("Leave {name}? {pending_removals} sessions not removed yet; stay on server. y · esc")
+            Ask::RemoveWorkspace { name, pending } => {
+                let actors = crate::sync::withdrawal_actors(pending);
+                v.push(Line::styled(truncate(&format!("Required account: {actors}"), w), theme::warn()));
+                if pending.len() == 1 {
+                    format!("Leave {name}? 1 session stays on server. y · esc")
+                } else {
+                    format!("Leave {name}? {} sessions stay on server. y · esc", pending.len())
+                }
             }
         };
         v.push(Line::styled(truncate(&question, w), theme::warn().add_modifier(Modifier::BOLD)));

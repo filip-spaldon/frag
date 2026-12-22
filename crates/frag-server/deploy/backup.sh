@@ -15,19 +15,19 @@ if [[ $# -ne 1 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 
 out="$1"
-if [[ -e "$out" ]]; then
+if [[ -e "$out" || -L "$out" ]]; then
     echo "error: refusing to overwrite existing file: $out" >&2
     exit 1
 fi
 
-out_dir="$(dirname "$out")"
+out_dir="$(dirname -- "$out")"
 if [[ ! -d "$out_dir" ]]; then
     echo "error: output directory does not exist: $out_dir" >&2
     exit 1
 fi
 
 umask 077
-tmp="${out}.tmp.$$"
+tmp="$(mktemp -- "$out_dir/.frag-backup.XXXXXXXXXX")"
 trap 'rm -f -- "$tmp"' EXIT
 
 if [[ -n "${FRAG_DATABASE_URL:-}" ]]; then
@@ -46,9 +46,6 @@ else
     fi
 fi
 
-mv -n -- "$tmp" "$out"
-if [[ -e "$tmp" ]]; then
-    echo "error: refusing to overwrite existing file: $out" >&2
-    exit 1
-fi
+ln -T -- "$tmp" "$out"
+rm -- "$tmp"
 trap - EXIT

@@ -51,6 +51,7 @@ pub struct NewCrew {
     pub mode: Mode,
     pub cwd: PathBuf,
     pub command: Option<Command>,
+    pub private: bool,
 }
 
 /// A command for the crew, or none when it only needs its process.
@@ -348,7 +349,9 @@ impl App {
         let paths = self.ctx.paths.clone();
         self.crew_calls.under_way += 1;
         self.crew_thread(move || {
-            let made = Store::open(&paths.db).and_then(|store| Runner::create(store, &paths, def, &new.name, new.session.as_deref(), &new.cwd));
+            let made = Store::open(&paths.db).and_then(|store| {
+                Runner::create_with_privacy(store, &paths, def, &new.name, new.session.as_deref(), &new.cwd, new.private)
+            });
             CrewNews::Made(made.map(|runner| runner.session().to_owned()), new.command)
         });
     }

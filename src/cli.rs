@@ -1216,21 +1216,24 @@ fn workspace_rm_io(
     out: &mut impl std::io::Write,
 ) -> Result<()> {
     let trimmed = name.trim();
-    let pending = sync::pending_removals(&ctx.store, trimmed)?;
+    let withdrawals = sync::pending_withdrawals(&ctx.store.conn, trimmed)?;
+    let pending = withdrawals.len();
     if pending > 0 {
         let noun = if pending == 1 { "session" } else { "sessions" };
         let verb = if pending == 1 { "is" } else { "are" };
         let stays = if pending == 1 { "it stays" } else { "they stay" };
+        let identities = sync::withdrawal_identities(&withdrawals);
+        let accounts = plain(&identities);
         if !interactive {
             bail!(
-                "{pending} private {noun} still {verb} waiting to be removed from '{}'; leaving now means {stays} on the server. Run `frag workspace sync {}` first, or run this in a terminal to confirm.",
+                "{pending} private {noun} still {verb} waiting to be removed from '{}'; leaving now means {stays} on the server. Run `frag workspace sync {}` first, or run this in a terminal to confirm. Required {accounts}.",
                 plain(trimmed),
                 plain(trimmed),
             );
         }
         writeln!(
             out,
-            "{pending} private {noun} still {verb} waiting to be removed from '{}'; if you leave now, {stays} on the server.",
+            "{pending} private {noun} still {verb} waiting to be removed from '{}'; if you leave now, {stays} on the server. Required {accounts}.",
             plain(trimmed),
         )?;
         write!(out, "Leave anyway? [y/N] ")?;
@@ -1242,7 +1245,7 @@ fn workspace_rm_io(
             bail!("aborted; nothing was changed");
         }
     }
-    workspace::remove_workspace(&ctx.store, &ctx.paths, &ctx.cfg, trimmed)?;
+    workspace::remove_workspace_confirmed(&ctx.store, &ctx.paths, &ctx.cfg, trimmed, &withdrawals)?;
     writeln!(
         out,
         "left workspace '{}'; sessions already shared stay with the team",
@@ -1695,8 +1698,9 @@ pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
         return Ok(());
     }
     for r in rows {
+        let kind = if r.is_crew { " [crew]" } else { "" };
         println!(
-            "{:<16} v{:<3} {:>3}t  @{:<12} {}",
+            "{:<16} v{:<3} {:>3}t  @{:<12} {}{kind}",
             plain(&r.id),
             r.version,
             r.turn_count,

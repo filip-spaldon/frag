@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 pub struct Message {
     pub id: i64,
+    pub at: i64,
     pub text: String,
     /// Stop dropped it before anybody read it.
     pub dropped: bool,
@@ -89,7 +90,7 @@ impl View {
     /// Puts an event into the turn it belongs to. The user can write while the crew still works on an earlier message.
     fn add(&mut self, event: Event) {
         if event.kind == Kind::User {
-            let messages = vec![Message { id: event.id, text: event.text, dropped: false }];
+            let messages = vec![Message { id: event.id, at: event.at, text: event.text, dropped: false }];
             return self.turns.push(Turn { messages, ..Turn::default() });
         }
         if event.kind == Kind::NotSent {
@@ -105,7 +106,7 @@ impl View {
                 self.take(last);
             } else if event.payload["own"] == true || event.payload["command"].is_object() {
                 let command = event.payload["command"].is_object();
-                let messages = command.then(|| Message { id: event.id, text: event.text.clone(), dropped: false }).into_iter().collect();
+                let messages = command.then(|| Message { id: event.id, at: event.at, text: event.text.clone(), dropped: false }).into_iter().collect();
                 self.now = self.turns.len();
                 self.turns.push(Turn { messages, taken: true, ..Turn::default() });
             }

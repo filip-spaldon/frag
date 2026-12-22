@@ -386,6 +386,11 @@ impl Seen {
         self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") }).open_items()
     }
 
+    pub(crate) fn coordinator_items_without_output(&self) -> Vec<String> {
+        self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") })
+            .open_items_without_output()
+    }
+
     fn result(&self, role: &str, declared: &Report) -> JobResult {
         let mut result = JobResult { role: role.to_owned(), report: declared.clone(), facts: self.facts.clone(), tokens: self.tokens };
         result.report.not_done.extend(self.background_failures.values().cloned());
@@ -408,6 +413,10 @@ impl Job {
 
     fn open_items(&self) -> Option<Vec<String>> {
         Some(self.seen.result(&self.role, self.report.as_ref()?).open_items())
+    }
+
+    pub(crate) fn open_items_without_output(&self) -> Option<Vec<String>> {
+        Some(self.seen.result(&self.role, self.report.as_ref()?).open_items_without_output())
     }
 
     pub fn result_payload(&self) -> Option<Value> {
@@ -482,6 +491,12 @@ pub fn dismiss(conn: &Connection, session: &str, id: JobId) -> Result<()> {
 }
 
 /// What the jobs and Coordinator left open. Zero identifies the Coordinator.
+pub(crate) fn coordinator_seen(conn: &Connection, session: &str) -> Result<Option<Seen>> {
+    let lead: Option<String> = conn.query_row("SELECT json_extract(runtime_json,'$.coordinator') FROM crews WHERE session_id=?1",
+        [session], |row| row.get(0))?;
+    lead.map(|json| serde_json::from_str::<Seen>(&json).map_err(anyhow::Error::from)).transpose()
+}
+
 pub fn open_items(conn: &Connection, session: &str) -> Result<Vec<(JobId, Vec<String>)>> {
     let lead: Option<String> = conn.query_row("SELECT json_extract(runtime_json,'$.coordinator') FROM crews WHERE session_id=?1",
         [session], |row| row.get(0))?;

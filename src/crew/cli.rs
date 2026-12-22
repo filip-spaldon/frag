@@ -58,7 +58,15 @@ pub enum CrewCmd {
     /// Show what happened in a crew
     Log { session: String },
     /// Stop what a crew does and drop what waits
-    Stop { session: String },
+    Stop {
+        session: String,
+        /// Stop the running tasks too
+        #[arg(long, conflicts_with = "leave_tasks")]
+        stop_tasks: bool,
+        /// Keep background tasks running when their agent supports it
+        #[arg(long)]
+        leave_tasks: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -107,12 +115,15 @@ pub fn run(command: CrewCmd) -> Result<()> {
             ensure!(reason.is_none() || matches!(answer, Answer::No), "a reason goes only with 'no'");
             (crew(&ctx.store, &session)?, Some(Command::Decide { request: question, decision, scope }))
         }
-        CrewCmd::Stop { session } => (crew(&ctx.store, &session)?, Some(Command::Stop)),
+        CrewCmd::Stop { session, stop_tasks, leave_tasks } => {
+            let stop_tasks = (stop_tasks || leave_tasks).then_some(stop_tasks);
+            (crew(&ctx.store, &session)?, Some(Command::StopWithTasks { stop_tasks }))
+        }
     };
     let dir = host::dir_of(&ctx.paths.data_dir)?;
     let crews = Crews::new(&ctx.store, &ctx.paths, &dir);
     match command {
-        Some(command @ (Command::Decide { .. } | Command::Stop)) => {
+        Some(command @ (Command::Decide { .. } | Command::StopWithTasks { .. })) => {
             taken(&ctx.store, &crews, &session, &command)?;
             show(&format!("done; frag crew log {} shows what the crew does\n", short(&session)))
         }

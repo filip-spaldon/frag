@@ -687,3 +687,42 @@ fn a_new_file_comes_with_its_content() -> Result<()> {
     assert_eq!(changes, [("/project/new", Some("hi\n")), ("/project/old", None)]);
     Ok(())
 }
+
+#[test]
+fn task_line_lives_and_ends() -> Result<()> {
+    let mut driver = replay()?;
+    // S6 list, with the same sanitized identifiers as the completion fixture.
+    let mut stub = Command::new("python3");
+    stub.args(["-u", "-c", r#"
+import json, sys
+tasks = [
+    dict(itemId="exec-fixture-id-9", processId="31770", command="sleep 20; echo BG-ONE"),
+    dict(itemId="exec-fixture-id-10", processId="34017", command="sleep 300"),
+]
+for raw in sys.stdin:
+    call = json.loads(raw)
+    assert call["params"]["threadId"] == "role-thread"
+    if call["method"] == "thread/backgroundTerminals/list":
+        result = dict(data=tasks, nextCursor=None)
+    else:
+        assert call["method"] == "thread/backgroundTerminals/terminate"
+        assert call["params"]["processId"] == "34017"
+        tasks = [task for task in tasks if task["processId"] != "34017"]
+        result = dict(terminated=True)
+    print(json.dumps(dict(id=call["id"], result=result)), flush=True)
+"#]);
+    driver.rpc = Rpc::spawn(&mut stub, false)?;
+    let running = driver.background()?;
+    assert_eq!(running.len(), 2);
+    assert!(running.iter().all(|task| task.running));
+    driver.stop_background("role-thread/34017")?;
+    let running = driver.background()?;
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].title, "sleep 20; echo BG-ONE");
+
+    let done = include_str!("../../../../tests/fixtures/crew/task23-codex-background.jsonl");
+    driver.frame(serde_json::from_str(done)?)?;
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { id, ok: Some(true), tail, .. }
+        if id == "role-thread/31770" && tail == "BG-ONE\n")));
+    Ok(())
+}

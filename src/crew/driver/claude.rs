@@ -46,9 +46,49 @@ enum Reply {
     Unsupported,
 }
 
+/// Claude's task notification points to its per-session scratch output.
+fn task_output(frame: &Value, session: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = Path::new(frame["output_file"].as_str()?);
+    let name = format!("{}.output", frame["task_id"].as_str()?);
+    let root = std::env::temp_dir().join(format!("claude-{}", unsafe { libc::geteuid() }));
+    let relative = path.strip_prefix(&root).ok()?;
+    let parts: Vec<_> = relative.components().collect();
+    use std::path::Component::Normal;
+    if !matches!(parts.as_slice(), [Normal(_), Normal(native), Normal(dir), Normal(file)]
+        if *native == session && *dir == "tasks" && *file == name.as_str())
+    {
+        return None;
+    }
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let mut file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(root).ok()?;
+    for (at, component) in parts.iter().enumerate() {
+        let name = CString::new(component.as_os_str().as_bytes()).ok()?;
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+            | if at + 1 == parts.len() { 0 } else { libc::O_DIRECTORY };
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 { return None; }
+        file = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 { return None; }
+    const LIMIT: u64 = 16 * 1024;
+    file.seek(SeekFrom::Start(meta.len().saturating_sub(LIMIT))).ok()?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes).ok()?;
+    Some(crate::crew::db::task_tail(&String::from_utf8_lossy(&bytes)).into())
+}
+
 struct Task {
     info: BackgroundTask,
     command: Option<String>,
+    notified: bool,
+    wait_for_output: Option<Instant>,
 }
 
 pub(super) struct ClaudeDriver {
@@ -269,6 +309,9 @@ impl ClaudeDriver {
                 self.events.push_back(DriverEvent::BackgroundChanged);
             }
             Some("background_tasks_changed") => {
+                let listed = |id: &str| rows(&frame["tasks"]).any(|task|
+                    task["task_type"] == "local_bash" && task["task_id"] == id);
+                self.tasks.retain(|id, task| !task.info.running || listed(id));
                 for task in rows(&frame["tasks"]).filter(|task| task["task_type"] == "local_bash") {
                     self.task_started(task, None);
                     if self.tasks.len() >= MAX_PENDING { break; }
@@ -301,20 +344,23 @@ impl ClaudeDriver {
         let id = strings(&frame["task_id"]);
         if id.is_empty() { return; }
         if let Some(task) = self.tasks.get_mut(id) {
-            if command.is_some() { task.command = command; }
+            if let Some(line) = command {
+                task.info.title.clone_from(&line);
+                task.command = Some(line);
+            }
             return;
         }
         if self.tasks.len() >= MAX_PENDING {
-            if let Some(done) = self.tasks.values().find(|task| !task.info.running).map(|task| task.info.id.clone()) {
+            if let Some(done) = self.tasks.values().find(|task| !task.info.running && task.wait_for_output.is_none()).map(|task| task.info.id.clone()) {
                 self.tasks.remove(&done);
             } else {
                 self.protocol("too many Claude background tasks");
                 return;
             }
         }
-        let title = clipped_tail(strings(&frame["description"])).to_owned();
+        let title = command.clone().unwrap_or_else(|| clipped_tail(strings(&frame["description"])).into());
         let info = BackgroundTask { id: id.into(), title, running: true, ok: None };
-        self.tasks.insert(id.into(), Task { info, command });
+        self.tasks.insert(id.into(), Task { info, command, notified: false, wait_for_output: None });
     }
 
     fn task_done(&mut self, frame: &Value) {
@@ -326,14 +372,22 @@ impl ClaudeDriver {
             "killed" | "stopped" => None,
             _ => return,
         };
+        let notification = frame["subtype"] == "task_notification";
+        // The notification follows the status patch and carries the output.
+        if task.notified { return; }
         task.info.running = false;
         task.info.ok = ok;
-        if frame["subtype"] == "task_notification" && let Some(line) = task.command.take() {
-            let tail = strings(&frame["summary"]);
-            if ok.is_some() && let Some(exit) = exit_code(tail) {
-                self.events.push_back(DriverEvent::CommandEnd { line, exit, tail: clipped_tail(tail).into() });
-            }
+        if !notification && ok.is_some() {
+            task.wait_for_output.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+            return;
         }
+        task.wait_for_output = None;
+        task.notified = true;
+        let summary = strings(&frame["summary"]);
+        let tail = if notification { task_output(frame, &self.native_id).unwrap_or_else(|| summary.into()) } else { String::new() };
+        self.events.push_back(DriverEvent::TaskFinished { id: task.info.id.clone(),
+            line: task.command.clone().unwrap_or_else(|| task.info.title.clone()), ok,
+            exit: ok.and_then(|_| exit_code(summary)), tail });
         self.events.push_back(DriverEvent::BackgroundChanged);
     }
 
@@ -683,7 +737,9 @@ impl Driver for ClaudeDriver {
     }
 
     fn background(&mut self) -> Result<Vec<BackgroundTask>> {
-        Ok(self.tasks.values().map(|task| task.info.clone()).collect())
+        Ok(self.tasks.values().map(|task| BackgroundTask {
+            running: task.info.running || task.wait_for_output.is_some(), ..task.info.clone()
+        }).collect())
     }
 
     fn stop_background(&mut self, id: &str) -> Result<()> {
@@ -713,6 +769,12 @@ impl Driver for ClaudeDriver {
                 None => break,
             }
         }
+        let now = Instant::now();
+        let mut ended = false;
+        for task in self.tasks.values_mut() {
+            ended |= task.wait_for_output.take_if(|until| *until <= now).is_some();
+        }
+        if ended { self.events.push_back(DriverEvent::BackgroundChanged); }
         Ok(self.events.pop_front())
     }
 

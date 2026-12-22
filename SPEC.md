@@ -1109,9 +1109,9 @@ turn. Codex gets the trust the user gave the folder or the main folder of its re
 per-thread setting, else `untrusted`, and so writes none into the user's config.
 
 A call of the crew's tools names the process that made it, not the turn. After a turn that was interrupted, failed
-or left such a call without its end, the role therefore gets a new process, which resumes its session, before its
-next turn; what it ran in the background ends with the old one. If the old process goes on by itself before that,
-the tools of the crew refuse it.
+or left such a call without its end, the role gets a new process before its next requested turn. Its session
+resumes once the old process has no running tasks. If the old process goes on by itself before then, the tools
+of the crew refuse it.
 
 Drivers keep polling between turns for command results and background tasks. Claude can start a role
 turn when a background task finishes. Subagent requests carry the subagent's identity and belong to
@@ -1164,10 +1164,18 @@ The flow (`src/crew/flow.rs`) runs one item at a time:
 - All results reach the Coordinator in one message, when no job is open. After three such rounds
   for one user message frag asks whether to go on before it starts a job of a fourth; "no" drops
   the queued jobs.
-- A job that waits for background tasks stays open; it runs again when the last of them ended.
-  Other background tasks start no turn; their notices go with the next Coordinator message.
-- Stop interrupts the running turn and drops jobs, checks, undelivered results and the messages
-  still waiting. Messages sent after it are delivered once the interrupted turn has ended.
+- The runner keeps a crew-wide task list in its database log. Each row gives the role, native task ID,
+  originating job, command line, start and end times, state (`works`, `done`, `failed` or `unknown`),
+  and up to 16 KiB of output tail. The original job keeps the task's results and file changes.
+- A job that waits for tasks stays open until every requested task finishes or disappears. The role
+  receives the results and available output when it resumes. A missing end resolves to `unknown` and
+  releases the wait. Other task outcomes go to the log and the Coordinator's next message.
+- A role's driver stays open while a task runs, including between turns. Stop drops queued work
+  and interrupts running turns. `frag crew stop` lists running tasks and requires `--stop-tasks`
+  or `--leave-tasks` when the list is nonempty. Ending the crew requires resolving its active tasks.
+- An Antigravity command stays inside the running turn. Its job remains working and stopping the task
+  cancels the turn. `--leave-tasks` lets such a turn finish. Antigravity roles are told to stop their
+  programs before finishing.
 
 Results (`src/crew/report.rs`). A role's report has a status (`done`, `partial`,
 `blocked`), what it did and did not, why, its checks and what it waits for; without one its last

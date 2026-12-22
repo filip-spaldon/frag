@@ -22,7 +22,11 @@ const SUBAGENTS: &str = "You may use your own subagents when it helps: independe
 
 /// The text a role starts with, from the definition of its crew.
 pub fn prompt(crew: &CrewDef, name: &str, role: &RoleDef) -> String {
-    if name == COORDINATOR { coordinator(crew, role) } else { member(name, role) }
+    let mut text = if name == COORDINATOR { coordinator(crew, role) } else { member(name, role) };
+    if role.agent == crate::model::AgentKind::Agy {
+        text.push_str("\nDo not leave programs running. Stop commands and servers before you finish the turn.");
+    }
+    text
 }
 
 fn coordinator(crew: &CrewDef, role: &RoleDef) -> String {

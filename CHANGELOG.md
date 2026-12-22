@@ -29,6 +29,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   the `.claude.json` inside it. `frag doctor` and the index say when frag's start date is in the future.
 
 ### Added
+- Crew background tasks keep their outcome and last 16 KiB of output. Awaited tasks feed their results
+  back to the role. `frag crew stop` asks for `--stop-tasks` or `--leave-tasks` when tasks are running.
 - Team briefs for every agent: in a team-bound folder `project_brief` fetches the server's brief
   (at most 2 s wait, fixed 4 KiB limit, secrets filtered, quoted as data from teammates) or offline
   returns the last copy stored in frag's database with its age (`from 3 h ago`). A crew's

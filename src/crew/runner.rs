@@ -109,6 +109,8 @@ struct Live {
     tasks: BTreeMap<String, events::RunningTask>,
     /// Those that ended before their command's result came.
     finished_tasks: VecDeque<events::RunningTask>,
+    /// Claude may start its own turn after a task notification.
+    task_wakeup: Option<events::TaskWakeup>,
     /// The commands of the turn that may run and have not ended.
     commands: Vec<events::AllowedCommand>,
     /// How often in a row the quota was used up.

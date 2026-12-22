@@ -148,6 +148,9 @@ pub enum DriverEvent {
     Refused { what: String, reason: String },
     CommandEnd { line: String, exit: i32, tail: String },
     BackgroundChanged,
+    TaskOutput { id: String, delta: String },
+    /// An end that names its exact command even when two tasks have the same command line.
+    TaskFinished { id: String, line: String, ok: Option<bool>, exit: Option<i32>, tail: String },
     /// What the agent runs in this folder without a request, by the settings of the user or the project.
     Unasked(Vec<String>),
     /// The turn ended because the quota is used up, until then (seconds since 1970) if the agent says so.

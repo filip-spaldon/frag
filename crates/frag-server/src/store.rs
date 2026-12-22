@@ -3,7 +3,7 @@
 use crate::auth::constant_time_eq;
 use crate::embed::cosine_similarity;
 use crate::model::{
-    AdminUser, AuditEvent, LockGrant, NoteRecord, Role, SearchHit, SessionDeleteResult,
+    AdminUser, AuditEvent, NoteRecord, Role, SearchHit, SessionDeleteResult,
     SessionSearchHit, SessionTurn, SessionUpsertResult, SharedSessionRecord, SharedSessionSummary,
     StoredNote, StoredSharedSession, SystemCounts, TokenRecord, TokenSummary, TopicBrief,
     TopicSummary, WebSession, Workspace, WorkspaceAssetsBundle, WorkspaceInstructions,
@@ -30,10 +30,6 @@ pub enum StoreError {
     VersionConflict {
         current_version: i64,
     },
-    SessionLocked {
-        locked_by: String,
-        lock_expires_at: DateTime<Utc>,
-    },
     TurnGap {
         have: usize,
     },
@@ -53,9 +49,6 @@ impl fmt::Display for StoreError {
             StoreError::Forbidden(msg) => write!(f, "forbidden: {msg}"),
             StoreError::VersionConflict { current_version } => {
                 write!(f, "version conflict (current version: {current_version})")
-            }
-            StoreError::SessionLocked { locked_by, .. } => {
-                write!(f, "session is locked by {locked_by}")
             }
             StoreError::TurnGap { have } => {
                 write!(f, "from_turn exceeds stored turn count (have: {have})")
@@ -141,7 +134,6 @@ pub struct SearchQuery {
 
 #[derive(Clone, Debug)]
 pub struct SessionUpdateInput {
-    pub lock_token: Option<String>,
     pub expected_version: Option<i64>,
     pub caller_role: Role,
     pub title: Option<String>,
@@ -338,23 +330,6 @@ pub trait HubStore: Send + Sync {
         &self,
         session: StoredSharedSession,
     ) -> Result<SharedSessionRecord, StoreError>;
-    async fn acquire_session_lock(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        provided_lock_token: Option<&str>,
-        new_lock_token: &str,
-        ttl_secs: u64,
-    ) -> Result<LockGrant, StoreError>;
-    async fn unlock_session(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        lock_token: Option<&str>,
-        force: bool,
-    ) -> Result<(), StoreError>;
     async fn update_session(
         &self,
         ws_id: &str,
@@ -1465,7 +1440,6 @@ impl HubStore for InMemoryStore {
         topic: Option<&str>,
     ) -> Result<Vec<SharedSessionSummary>, StoreError> {
         let state = self.inner.read().await;
-        let now = Utc::now();
         let topic_filter = topic.map(str::trim).filter(|s| !s.is_empty());
 
         let mut list: Vec<&StoredSharedSession> = state
@@ -1477,7 +1451,7 @@ impl HubStore for InMemoryStore {
             })
             .collect();
         list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-        Ok(list.into_iter().map(|s| s.to_summary(now)).collect())
+        Ok(list.into_iter().map(|s| s.to_summary()).collect())
     }
 
     async fn get_session(
@@ -1486,21 +1460,17 @@ impl HubStore for InMemoryStore {
         session_id: &str,
     ) -> Result<Option<SharedSessionRecord>, StoreError> {
         let state = self.inner.read().await;
-        let now = Utc::now();
         Ok(state
             .sessions
             .get(session_id)
             .filter(|s| s.workspace_id == ws_id)
-            .map(|s| s.to_record(now)))
+            .map(|s| s.to_record()))
     }
 
     async fn create_session(
         &self,
         session: StoredSharedSession,
     ) -> Result<SharedSessionRecord, StoreError> {
-        if session.crew.is_some() && session.access_mode != "ro" {
-            return Err(StoreError::Forbidden("crew snapshots are read-only".into()));
-        }
         let mut state = self.inner.write().await;
         if !state.workspaces.contains_key(&session.workspace_id) {
             return Err(StoreError::NotFound(format!(
@@ -1514,8 +1484,7 @@ impl HubStore for InMemoryStore {
                 session.id
             )));
         }
-        let now = Utc::now();
-        let rec = session.to_record(now);
+        let rec = session.to_record();
         let chunks: Vec<StoredSessionChunk> = session
             .turns
             .iter()
@@ -1528,116 +1497,6 @@ impl HubStore for InMemoryStore {
         state.session_chunks.insert(session.id.clone(), chunks);
         state.sessions.insert(session.id.clone(), session);
         Ok(rec)
-    }
-
-    async fn acquire_session_lock(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        provided_lock_token: Option<&str>,
-        new_lock_token: &str,
-        ttl_secs: u64,
-    ) -> Result<LockGrant, StoreError> {
-        let mut state = self.inner.write().await;
-        let sess = state
-            .sessions
-            .get_mut(session_id)
-            .filter(|s| s.workspace_id == ws_id)
-            .ok_or_else(|| StoreError::NotFound(format!("session '{session_id}' not found")))?;
-
-        if sess.access_mode != "rw" {
-            return Err(StoreError::Forbidden("session is read-only".into()));
-        }
-
-        let now = Utc::now();
-        let expires_at = now + Duration::seconds(ttl_secs as i64);
-
-        let is_actively_locked = matches!(
-            (&sess.locked_by, sess.lock_expires_at),
-            (Some(_), Some(exp)) if exp > now
-        );
-
-        if is_actively_locked {
-            let holder = sess.locked_by.as_deref().unwrap_or("");
-            let current_token = sess.lock_token.as_deref().unwrap_or("");
-            let is_same_holder_with_valid_token = holder == actor
-                && provided_lock_token.is_some_and(|tok| constant_time_eq(tok, current_token));
-
-            if is_same_holder_with_valid_token {
-                sess.lock_expires_at = Some(expires_at);
-                return Ok(LockGrant {
-                    lock_token: current_token.to_string(),
-                    locked_by: actor.to_string(),
-                    lock_expires_at: expires_at,
-                    version: sess.version,
-                });
-            }
-
-            return Err(StoreError::SessionLocked {
-                locked_by: holder.to_string(),
-                lock_expires_at: sess.lock_expires_at.unwrap_or(now),
-            });
-        }
-
-        sess.locked_by = Some(actor.to_string());
-        sess.lock_token = Some(new_lock_token.to_string());
-        sess.lock_expires_at = Some(expires_at);
-
-        Ok(LockGrant {
-            lock_token: new_lock_token.to_string(),
-            locked_by: actor.to_string(),
-            lock_expires_at: expires_at,
-            version: sess.version,
-        })
-    }
-
-    async fn unlock_session(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        lock_token: Option<&str>,
-        force: bool,
-    ) -> Result<(), StoreError> {
-        let mut state = self.inner.write().await;
-        let sess = state
-            .sessions
-            .get_mut(session_id)
-            .filter(|s| s.workspace_id == ws_id)
-            .ok_or_else(|| StoreError::NotFound(format!("session '{session_id}' not found")))?;
-
-        let now = Utc::now();
-        if force {
-            sess.locked_by = None;
-            sess.lock_token = None;
-            sess.lock_expires_at = None;
-            return Ok(());
-        }
-
-        let is_actively_locked = matches!(
-            (&sess.locked_by, sess.lock_expires_at),
-            (Some(_), Some(exp)) if exp > now
-        );
-        if !is_actively_locked {
-            sess.locked_by = None;
-            sess.lock_token = None;
-            sess.lock_expires_at = None;
-            return Ok(());
-        }
-
-        let holder = sess.locked_by.as_deref().unwrap_or("");
-        let current_token = sess.lock_token.as_deref().unwrap_or("");
-        let valid = holder == actor
-            && lock_token.is_some_and(|tok| constant_time_eq(tok, current_token));
-        if !valid {
-            return Err(StoreError::Forbidden("invalid or mismatched lock_token".into()));
-        }
-
-        sess.locked_by = None;
-        sess.lock_token = None;
-        sess.lock_expires_at = None;
-        Ok(())
     }
 
     async fn update_session(
@@ -1658,66 +1517,19 @@ impl HubStore for InMemoryStore {
             return Err(StoreError::Forbidden("session snapshot kind cannot be changed".into()));
         }
         let now = update.now;
-        if sess.access_mode == "ro" {
-            let allowed = update.caller_role.is_admin()
-                || (update.caller_role == Role::Rw && sess.shared_by == actor);
-            if !allowed {
-                return Err(StoreError::Forbidden(
-                    "only the session owner or an admin can update a read-only session".into(),
-                ));
-            }
-            if let Some(expected) = update.expected_version
-                && sess.version != expected
-            {
-                return Err(StoreError::VersionConflict {
-                    current_version: sess.version,
-                });
-            }
-        } else if sess.access_mode == "rw" {
-            if !update.caller_role.can_write() {
-                return Err(StoreError::Forbidden(
-                    "write role (rw or admin) required".into(),
-                ));
-            }
-            let active_holder = match (&sess.locked_by, sess.lock_expires_at) {
-                (Some(holder), Some(exp)) if exp > now => Some((holder.as_str(), exp)),
-                _ => None,
-            };
-
-            let Some((holder, exp)) = active_holder else {
-                return Err(StoreError::Forbidden(
-                    "active session lock required before editing".into(),
-                ));
-            };
-
-            if holder != actor {
-                return Err(StoreError::SessionLocked {
-                    locked_by: holder.to_string(),
-                    lock_expires_at: exp,
-                });
-            }
-
-            let token_matches = matches!(
-                (update.lock_token.as_deref(), sess.lock_token.as_deref()),
-                (Some(provided), Some(stored))
-                    if !stored.is_empty() && constant_time_eq(provided, stored)
-            );
-            if !token_matches {
-                return Err(StoreError::Forbidden("invalid lock_token".into()));
-            }
-
-            let Some(expected) = update.expected_version else {
-                return Err(StoreError::VersionConflict {
-                    current_version: sess.version,
-                });
-            };
-            if sess.version != expected {
-                return Err(StoreError::VersionConflict {
-                    current_version: sess.version,
-                });
-            }
-        } else {
-            return Err(StoreError::Forbidden("session is read-only".into()));
+        let allowed = update.caller_role.is_admin()
+            || (update.caller_role == Role::Rw && sess.shared_by == actor);
+        if !allowed {
+            return Err(StoreError::Forbidden(
+                "only the session owner or an admin can update a session".into(),
+            ));
+        }
+        if let Some(expected) = update.expected_version
+            && sess.version != expected
+        {
+            return Err(StoreError::VersionConflict {
+                current_version: sess.version,
+            });
         }
 
         if let Some(title) = update.title {
@@ -1749,7 +1561,7 @@ impl HubStore for InMemoryStore {
             }
             sess.version += 1;
             sess.updated_at = now;
-            let rec = sess.to_record(now);
+            let rec = sess.to_record();
             state.session_chunks.insert(sid, new_chunks);
             return Ok(rec);
         }
@@ -1759,7 +1571,7 @@ impl HubStore for InMemoryStore {
         sess.version += 1;
         sess.updated_at = now;
 
-        Ok(sess.to_record(now))
+        Ok(sess.to_record())
     }
 
     async fn upsert_session_by_source(
@@ -1881,10 +1693,6 @@ impl HubStore for InMemoryStore {
             projects: input.projects,
             topics: Vec::new(),
             shared_by: input.actor,
-            access_mode: "ro".to_string(),
-            locked_by: None,
-            lock_token: None,
-            lock_expires_at: None,
             version: 1,
             rev: input.rev,
             turns: input.turns,

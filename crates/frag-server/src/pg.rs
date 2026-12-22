@@ -1,9 +1,8 @@
 //! PostgreSQL 19 + `pgvector` implementation of [`HubStore`].
 
-use crate::auth::constant_time_eq;
 use crate::embed::cosine_similarity;
 use crate::model::{
-    AdminUser, AuditEvent, LockGrant, NoteRecord, Role, SearchHit, SessionDeleteResult,
+    AdminUser, AuditEvent, NoteRecord, Role, SearchHit, SessionDeleteResult,
     SessionSearchHit, SessionTurn, SessionUpsertResult, SharedSessionRecord, SharedSessionSummary,
     StoredSharedSession, SystemCounts, TokenRecord, TokenSummary, TopicBrief, TopicSummary,
     WebSession, Workspace, WorkspaceAssetsBundle, WorkspaceInstructions, WorkspaceSkill,
@@ -381,10 +380,6 @@ impl PgStore {
             projects: row.get("projects"),
             topics: row.get("topics"),
             shared_by: row.get("shared_by"),
-            access_mode: row.get("access_mode"),
-            locked_by: row.get("locked_by"),
-            lock_token: row.get("lock_token"),
-            lock_expires_at: row.get("lock_expires_at"),
             version: row.get("version"),
             rev: row.get("rev"),
             turns,
@@ -1699,11 +1694,10 @@ impl HubStore for PgStore {
         let rows = client
             .query(
                 "SELECT id, workspace_id, source_id, title, summary, agent, projects,
-                        topics, shared_by, access_mode,
-                        locked_by, lock_expires_at, version, rev, tools_included,
+                        topics, shared_by, version, rev, tools_included,
                         jsonb_array_length(turns)::bigint AS turn_count,
                         (crew IS NOT NULL) AS is_crew,
-                        created_at, updated_at, now() AS db_now
+                        created_at, updated_at
                  FROM shared_sessions
                  WHERE workspace_id = $1
                    AND ($2::text IS NULL OR $2 = ANY(topics))
@@ -1714,13 +1708,6 @@ impl HubStore for PgStore {
             .map_err(Self::map_pg_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            let db_now: DateTime<Utc> = row.get("db_now");
-            let locked_by: Option<String> = row.get("locked_by");
-            let lock_expires_at: Option<DateTime<Utc>> = row.get("lock_expires_at");
-            let (locked_by, lock_expires_at) = match (locked_by, lock_expires_at) {
-                (Some(holder), Some(exp)) if exp > db_now => (Some(holder), Some(exp)),
-                _ => (None, None),
-            };
             let turn_count: i64 = row.get("turn_count");
             out.push(SharedSessionSummary {
                 id: row.get("id"),
@@ -1732,9 +1719,6 @@ impl HubStore for PgStore {
                 projects: row.get("projects"),
                 topics: row.get("topics"),
                 shared_by: row.get("shared_by"),
-                access_mode: row.get("access_mode"),
-                locked_by,
-                lock_expires_at,
                 version: row.get("version"),
                 rev: row.get("rev"),
                 turn_count: usize::try_from(turn_count).unwrap_or(0),
@@ -1756,9 +1740,8 @@ impl HubStore for PgStore {
         let row = client
             .query_opt(
                 "SELECT id, workspace_id, source_id, title, summary, agent, projects,
-                        topics, shared_by, access_mode,
-                        locked_by, lock_token, lock_expires_at, version, rev, turns, tools_included, crew,
-                        created_at, updated_at, now() AS db_now
+                        topics, shared_by, version, rev, turns, tools_included, crew,
+                        created_at, updated_at
                  FROM shared_sessions
                  WHERE workspace_id = $1 AND id = $2",
                 &[&ws_id, &session_id],
@@ -1768,8 +1751,7 @@ impl HubStore for PgStore {
         match row {
             None => Ok(None),
             Some(r) => {
-                let db_now: DateTime<Utc> = r.get("db_now");
-                Ok(Some(Self::row_to_session(&r)?.to_record(db_now)))
+                Ok(Some(Self::row_to_session(&r)?.to_record()))
             }
         }
     }
@@ -1786,189 +1768,39 @@ impl HubStore for PgStore {
             .query_one(
                 "INSERT INTO shared_sessions (
                     id, workspace_id, source_id, title, summary, agent, projects,
-                    topics, shared_by, access_mode,
-                    locked_by, lock_token, lock_expires_at, version, rev, turns, tools_included, crew,
+                    topics, shared_by, version, rev, turns, tools_included, crew,
                     created_at, updated_at
                  ) VALUES (
-                    $1, $2, $13, $3, $4, $14, $15,
-                    $5, $6, $7,
-                    NULL, NULL, NULL, 1, $16, $8, $9, $12,
-                    $10, $11
+                    $1, $2, $3, $4, $5, $6, $7,
+                    $8, $9, 1, $10, $11, $12, $13,
+                    $14, $15
                  )
                  RETURNING id, workspace_id, source_id, title, summary, agent, projects,
-                           topics, shared_by, access_mode,
-                           locked_by, lock_token, lock_expires_at, version, rev, turns, tools_included, crew,
-                           created_at, updated_at, now() AS db_now",
+                           topics, shared_by, version, rev, turns, tools_included, crew,
+                           created_at, updated_at",
                 &[
                     &session.id,
                     &session.workspace_id,
+                    &session.source_id,
                     &session.title,
                     &session.summary,
-                    &session.topics,
-                    &session.shared_by,
-                    &session.access_mode,
-                    &turns_val,
-                    &session.tools_included,
-                    &session.created_at,
-                    &session.updated_at,
-                    &session.crew,
-                    &session.source_id,
                     &session.agent,
                     &session.projects,
+                    &session.topics,
+                    &session.shared_by,
                     &session.rev,
+                    &turns_val,
+                    &session.tools_included,
+                    &session.crew,
+                    &session.created_at,
+                    &session.updated_at,
                 ],
             )
             .await
             .map_err(Self::map_pg_err)?;
         Self::replace_session_chunks_tx(&tx, &session.id, 0, &session.turns).await?;
         tx.commit().await.map_err(Self::map_pg_err)?;
-        let db_now: DateTime<Utc> = row.get("db_now");
-        Ok(Self::row_to_session(&row)?.to_record(db_now))
-    }
-
-    async fn acquire_session_lock(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        provided_lock_token: Option<&str>,
-        new_lock_token: &str,
-        ttl_secs: u64,
-    ) -> Result<LockGrant, StoreError> {
-        let client = self.client().await?;
-        let ttl_secs_f64 = ttl_secs as f64;
-
-        // Atomic single-statement exclusive lease acquisition / renewal using PostgreSQL clock.
-        let row = client
-            .query_opt(
-                "UPDATE shared_sessions
-                 SET locked_by = $1,
-                     lock_token = CASE
-                         WHEN locked_by = $1 AND lock_token = $6 THEN lock_token
-                         ELSE $2
-                     END,
-                     lock_expires_at = now() + make_interval(secs => $3::double precision)
-                 WHERE id = $4
-                   AND workspace_id = $5
-                   AND access_mode = 'rw'
-                   AND (
-                       locked_by IS NULL
-                       OR lock_expires_at <= now()
-                       OR (locked_by = $1 AND lock_token = $6)
-                   )
-                 RETURNING locked_by, lock_token, lock_expires_at, version",
-                &[
-                    &actor,
-                    &new_lock_token,
-                    &ttl_secs_f64,
-                    &session_id,
-                    &ws_id,
-                    &provided_lock_token,
-                ],
-            )
-            .await
-            .map_err(Self::map_pg_err)?;
-
-        if let Some(r) = row {
-            return Ok(LockGrant {
-                locked_by: r.get("locked_by"),
-                lock_token: r.get("lock_token"),
-                lock_expires_at: r.get("lock_expires_at"),
-                version: r.get("version"),
-            });
-        }
-
-        let current = client
-            .query_opt(
-                "SELECT access_mode, locked_by, lock_expires_at, now() AS db_now
-                 FROM shared_sessions
-                 WHERE id = $1 AND workspace_id = $2",
-                &[&session_id, &ws_id],
-            )
-            .await
-            .map_err(Self::map_pg_err)?;
-        let Some(r) = current else {
-            return Err(StoreError::NotFound(format!(
-                "session '{session_id}' not found"
-            )));
-        };
-        let mode: String = r.get("access_mode");
-        if mode != "rw" {
-            return Err(StoreError::Forbidden("session is read-only".into()));
-        }
-        let holder: String = r.get::<_, Option<String>>("locked_by").unwrap_or_default();
-        let db_now: DateTime<Utc> = r.get("db_now");
-        let exp: DateTime<Utc> = r
-            .get::<_, Option<DateTime<Utc>>>("lock_expires_at")
-            .unwrap_or(db_now);
-        Err(StoreError::SessionLocked {
-            locked_by: holder,
-            lock_expires_at: exp,
-        })
-    }
-
-    async fn unlock_session(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        lock_token: Option<&str>,
-        force: bool,
-    ) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        if force {
-            let affected = client
-                .execute(
-                    "UPDATE shared_sessions
-                     SET locked_by = NULL, lock_token = NULL, lock_expires_at = NULL
-                     WHERE id = $1 AND workspace_id = $2",
-                    &[&session_id, &ws_id],
-                )
-                .await
-                .map_err(Self::map_pg_err)?;
-            if affected == 0 {
-                return Err(StoreError::NotFound(format!(
-                    "session '{session_id}' not found"
-                )));
-            }
-            return Ok(());
-        }
-
-        let affected = client
-            .execute(
-                "UPDATE shared_sessions
-                 SET locked_by = NULL, lock_token = NULL, lock_expires_at = NULL
-                 WHERE id = $1
-                   AND workspace_id = $2
-                   AND (
-                       locked_by IS NULL
-                       OR lock_expires_at <= now()
-                       OR (locked_by = $3 AND lock_token = $4)
-                   )",
-                &[&session_id, &ws_id, &actor, &lock_token],
-            )
-            .await
-            .map_err(Self::map_pg_err)?;
-        if affected > 0 {
-            return Ok(());
-        }
-
-        let exists = client
-            .query_opt(
-                "SELECT 1 FROM shared_sessions WHERE id = $1 AND workspace_id = $2",
-                &[&session_id, &ws_id],
-            )
-            .await
-            .map_err(Self::map_pg_err)?;
-        if exists.is_none() {
-            Err(StoreError::NotFound(format!(
-                "session '{session_id}' not found"
-            )))
-        } else {
-            Err(StoreError::Forbidden(
-                "invalid or mismatched lock_token".into(),
-            ))
-        }
+        Ok(Self::row_to_session(&row)?.to_record())
     }
 
     async fn update_session(
@@ -1999,32 +1831,17 @@ impl HubStore for PgStore {
                      topics = COALESCE($3, topics),
                      turns = COALESCE($4, turns),
                      tools_included = COALESCE($5, tools_included),
-                     crew = $13::jsonb,
+                     crew = $12::jsonb,
                      version = version + 1,
                      updated_at = now()
                  WHERE id = $6
                    AND workspace_id = $7
-                   AND (crew IS NULL) = ($13::jsonb IS NULL)
-                   AND (
-                       (
-                           access_mode = 'rw'
-                           AND $11::boolean = TRUE
-                           AND locked_by = $8
-                           AND lock_token = $9
-                           AND lock_expires_at > now()
-                           AND $10::bigint IS NOT NULL
-                           AND version = $10
-                       )
-                       OR (
-                           access_mode = 'ro'
-                           AND ($12::boolean = TRUE OR ($11::boolean = TRUE AND shared_by = $8))
-                           AND ($10::bigint IS NULL OR version = $10)
-                       )
-                   )
+                   AND (crew IS NULL) = ($12::jsonb IS NULL)
+                   AND ($11::boolean = TRUE OR ($10::boolean = TRUE AND shared_by = $8))
+                   AND ($9::bigint IS NULL OR version = $9)
                  RETURNING id, workspace_id, source_id, title, summary, agent, projects,
-                           topics, shared_by, access_mode,
-                           locked_by, lock_token, lock_expires_at, version, rev, turns, tools_included, crew,
-                           created_at, updated_at, now() AS db_now",
+                           topics, shared_by, version, rev, turns, tools_included, crew,
+                           created_at, updated_at",
                 &[
                     &update.title,
                     &update.summary,
@@ -2034,7 +1851,6 @@ impl HubStore for PgStore {
                     &session_id,
                     &ws_id,
                     &actor,
-                    &update.lock_token,
                     &update.expected_version,
                     &can_write,
                     &is_admin,
@@ -2049,14 +1865,12 @@ impl HubStore for PgStore {
                 Self::replace_session_chunks_tx(&tx, session_id, 0, turns).await?;
             }
             tx.commit().await.map_err(Self::map_pg_err)?;
-            let db_now: DateTime<Utc> = r.get("db_now");
-            return Ok(Self::row_to_session(&r)?.to_record(db_now));
+            return Ok(Self::row_to_session(&r)?.to_record());
         }
 
         let current = tx
             .query_opt(
-                "SELECT access_mode, shared_by, locked_by, lock_token, lock_expires_at, version,
-                        (lock_expires_at IS NOT NULL AND lock_expires_at > now()) AS lock_active
+                "SELECT shared_by, version
                  FROM shared_sessions
                  WHERE id = $1 AND workspace_id = $2",
                 &[&session_id, &ws_id],
@@ -2069,59 +1883,15 @@ impl HubStore for PgStore {
             )));
         };
 
-        let mode: String = r.get("access_mode");
         let shared_by: String = r.get("shared_by");
-        let version: i64 = r.get("version");
-
-        if mode == "ro" {
-            let allowed = is_admin || (can_write && shared_by == actor);
-            if !allowed {
-                return Err(StoreError::Forbidden(
-                    "only the session owner or an admin can update a read-only session".into(),
-                ));
-            }
-            return Err(StoreError::VersionConflict {
-                current_version: version,
-            });
-        }
-        if mode != "rw" {
-            return Err(StoreError::Forbidden("session is read-only".into()));
-        }
-        if !can_write {
+        if !is_admin && !(can_write && shared_by == actor) {
             return Err(StoreError::Forbidden(
-                "write role (rw or admin) required".into(),
+                "only the session owner or an admin can update a session".into(),
             ));
         }
-
-        let locked_by: Option<String> = r.get("locked_by");
-        let lock_token: Option<String> = r.get("lock_token");
-        let lock_expires_at: Option<DateTime<Utc>> = r.get("lock_expires_at");
-        let lock_active: bool = r.get("lock_active");
-
-        match (locked_by, lock_expires_at) {
-            (Some(holder), Some(exp)) if lock_active => {
-                let token_matches = matches!(
-                    (update.lock_token.as_deref(), lock_token.as_deref()),
-                    (Some(provided), Some(stored))
-                        if !stored.is_empty() && constant_time_eq(provided, stored)
-                );
-                if holder != actor {
-                    Err(StoreError::SessionLocked {
-                        locked_by: holder,
-                        lock_expires_at: exp,
-                    })
-                } else if !token_matches {
-                    Err(StoreError::Forbidden("invalid lock_token".into()))
-                } else {
-                    Err(StoreError::VersionConflict {
-                        current_version: version,
-                    })
-                }
-            }
-            _ => Err(StoreError::Forbidden(
-                "active session lock required before editing".into(),
-            )),
-        }
+        Err(StoreError::VersionConflict {
+            current_version: r.get("version"),
+        })
     }
 
     async fn upsert_session_by_source(
@@ -2278,13 +2048,11 @@ impl HubStore for PgStore {
         tx.execute(
             "INSERT INTO shared_sessions (
                 id, workspace_id, source_id, title, summary, agent, projects,
-                topics, shared_by, access_mode,
-                locked_by, lock_token, lock_expires_at, version, rev, turns,
+                topics, shared_by, version, rev, turns,
                 tools_included, crew, created_at, updated_at
              ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
-                $8, $9, 'ro',
-                NULL, NULL, NULL, 1, $10, $11,
+                $8, $9, 1, $10, $11,
                 FALSE, $12::jsonb, $13, $13
              )",
             &[

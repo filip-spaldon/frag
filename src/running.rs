@@ -3,6 +3,7 @@
 use crate::herdr::PaneAgent;
 use crate::host::{self, HostInfo, HostKind, RunState};
 use crate::model::{AgentKind, now_ms};
+use crate::private_start;
 use crate::store::Store;
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, params};
@@ -10,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A native session may carry a start a little before the one of its host.
-const CLOCK_SLACK_MS: i64 = 1000;
+pub(crate) const CLOCK_SLACK_MS: i64 = 1000;
 
 /// Where an agent runs, and so how to get to it.
 #[derive(Clone, Debug, PartialEq)]
@@ -234,6 +235,7 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
         there
     });
     for id in gone {
+        private_start::ended(store, &id, now_ms())?;
         forget(store, &id)?;
     }
     let record = |id: &str, tab: bool| records.iter().map(|(s, _)| s).find(|s| s.id == id && s.tab.is_some() == tab);
@@ -250,6 +252,10 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
             r.native = r.native.take().or_else(|| start.native.clone());
             r.started_at = Some(start.started_at);
             r.workspace = Some(start.workspace.clone());
+            // Only herdr sees which session a pane runs; `link` below guesses.
+            if let Place::Tab(PaneAgent { native_id: Some(native), .. }) = &r.place {
+                private_start::found(store, &start.id, native)?;
+            }
         }
     }
     let taken: HashSet<String> = records.iter().filter_map(|(s, _)| s.native.clone())
@@ -313,7 +319,7 @@ fn link(store: &Store, running: &mut [Running], mine: &[Option<&Start>], taken: 
     Ok(())
 }
 
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 

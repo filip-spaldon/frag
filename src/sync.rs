@@ -124,7 +124,7 @@ pub fn share(store: &Store, key: &str, ws: &str) -> Result<()> {
 /// in its workspace.
 pub fn make_private(store: &Store, key: &str) -> Result<()> {
     withdraw(store, key)?;
-    store.set_session_workspace_sync(key, "private", None, 0, 0)?;
+    store.set_session_private(key)?;
     store.set_session_sync_status(key, "")
 }
 
@@ -477,7 +477,7 @@ impl Queue<'_> {
                         None => {
                             // A removed session has nothing to stand for; `print` stays empty.
                             self.store.conn.execute(
-                                "UPDATE sessions SET remote_snap_id=NULL, remote_version=0, last_synced_item_id=0, sync_status=''
+                                "UPDATE sessions SET remote_snap_id=NULL, sync_status=''
                                  WHERE id=?1 AND share_mode='private'",
                                 [key],
                             )?;
@@ -551,9 +551,9 @@ impl Queue<'_> {
     fn uploaded(&self, key: &str, reply: &Value) -> Result<()> {
         let id = reply["id"].as_str().context("the server answered without a session id")?;
         self.store.conn.execute(
-            "UPDATE sessions SET remote_snap_id=?2, remote_version=?3, last_synced_item_id=?4, sync_status=''
+            "UPDATE sessions SET remote_snap_id=?2, sync_status=''
              WHERE id=?1 AND share_mode!='private'",
-            params![key, id, reply["version"].as_i64().unwrap_or(0), self.store.session_max_item_id(key)?],
+            params![key, id],
         )?;
         Ok(())
     }
@@ -567,7 +567,7 @@ impl Queue<'_> {
                     COALESCE(SUM(LENGTH(i.text)) FILTER (WHERE i.kind IN ('user','assistant')),0),
                     MAX(MAX(COALESCE(i.ts,0)), COALESCE(MAX(g.last_activity_at),0))
              FROM items i JOIN segments g ON g.id=i.segment_id
-             WHERE g.session_id=?1",
+             WHERE g.session_id=?1 AND g.author IS NULL",
             [&session.id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
@@ -740,6 +740,7 @@ mod tests {
     use crate::config::{self, AutoPublishMode, RemoteWorkspaceCfg};
     use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta};
     use crate::store::SegmentUpsert;
+    use crate::{noise, open};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -929,7 +930,7 @@ mod tests {
 
         fn private(&self) {
             withdraw(&self.store, &self.sid).unwrap();
-            self.store.set_session_workspace_sync(&self.sid, "private", None, 0, 0).unwrap();
+            self.store.set_session_private(&self.sid).unwrap();
         }
 
         fn flush(&self) -> Flushed {
@@ -1044,7 +1045,7 @@ mod tests {
             if method == "PUT" {
                 let store = Store::open(&db).unwrap();
                 withdraw(&store, &sid).unwrap();
-                store.set_session_workspace_sync(&sid, "private", None, 0, 0).unwrap();
+                store.set_session_private(&sid).unwrap();
             }
         }));
         let done = t.flush();
@@ -1086,7 +1087,7 @@ mod tests {
     fn a_session_made_private_without_a_wish_is_still_removed() {
         let t = team();
         t.flush();
-        t.store.set_session_workspace_sync(&t.sid, "private", None, 0, 0).unwrap();
+        t.store.set_session_private(&t.sid).unwrap();
         assert_eq!(t.flush().removed, 1);
         assert_eq!(t.server_texts(), None);
     }
@@ -1522,6 +1523,199 @@ mod tests {
         let session = t.native(NATIVE, &[user(&t.folder("app"), now_ms(), "[frag:9c1e44d0] Call handoff first.\nGo on")]).unwrap();
         assert_eq!(session.workspace, "personal");
         assert!(t.queued().is_empty());
+    }
+
+    fn cached(t: &Team, texts: &[(&str, &str)]) -> crate::store::SharedSessionCacheRow {
+        let turns: Vec<Value> = texts.iter().map(|(role, text)| json!({"role":role,"text":text,"ts":"2026-12-01T10:00:00Z"})).collect();
+        let row = crate::store::SharedSessionCacheRow {
+            id: "snap-anna".into(), workspace: "eng".into(), title: "Fix the login".into(), summary: "Login".into(),
+            topics_json: "[]".into(), shared_by: "anna".into(), agent: "codex".into(), version: 3,
+            turns_json: Value::from(turns).to_string(), tools_included: false, updated_at: 1_800_000_000_000,
+        };
+        t.store.upsert_shared_session_cache(&row).unwrap();
+        row
+    }
+
+    fn set_up(t: &Team) {
+        for agent in AgentKind::ALL {
+            fs::create_dir_all(t.paths.agent_root(agent)).unwrap();
+        }
+        crate::setup::apply(&t.paths, &crate::setup::plan(&t.paths, &AgentKind::ALL, false).unwrap()).unwrap();
+        fs::create_dir_all(t.folder("app")).unwrap();
+        fs::create_dir_all(t.folder("other")).unwrap();
+    }
+
+    /// Runs the plan with a host that only says it started; `meanwhile` is what the agent does first.
+    fn start(t: &Team, plan: &open::OpenPlan, meanwhile: impl FnOnce()) -> Result<crate::host::HostInfo> {
+        open::start(&t.paths, &t.store, &t.cfg, plan, (24, 80), |_, cwd| {
+            meanwhile();
+            Ok(crate::running::tests::info("h1", None, plan.agent, cwd))
+        })
+    }
+
+    #[test]
+    fn own_copy_does_not_change_the_original() {
+        let t = bound();
+        set_up(&t);
+        let theirs = cached(&t, &[("user", "why does the login fail?"), ("assistant", "The cookie is dropped.")]);
+        let sessions = || t.store.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = sessions();
+        let plan = |folder: &str| open::plan_teammate(&t.paths, &t.cfg, &theirs, AgentKind::Claude, &t.folder(folder), Some("go on")).unwrap();
+
+        // A plan and a start that fails leave nothing.
+        let first = plan("app");
+        assert_eq!(sessions(), before);
+        open::start(&t.paths, &t.store, &t.cfg, &first, (24, 80), |_, _| anyhow::bail!("no program")).unwrap_err();
+        assert_eq!(sessions(), before);
+        assert_eq!(t.store.conn.query_row("SELECT COUNT(*) FROM agent_links", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(t.queued().is_empty());
+
+        start(&t, &first, || ()).unwrap();
+        let own = t.store.session(first.session.as_deref().unwrap()).unwrap();
+        assert_eq!((own.title.as_str(), own.workspace.as_str(), own.share_mode.as_str(), own.remote_snap_id.as_deref()),
+            ("Fix the login", "eng", "ro", None));
+        let segments = t.store.session_segments(&own.id).unwrap();
+        assert_eq!((segments.len(), segments[0].agent, segments[0].author.as_deref()), (1, AgentKind::Codex, Some("anna")));
+        assert_eq!(t.store.get_shared_session_cache("snap-anna").unwrap(), Some(theirs.clone()));
+        // Nothing of anna's goes back to the server, neither as hers nor as mine.
+        assert_eq!(t.flush_at(now_ms() + 60_000).sent, 0);
+        assert!(t.requests().is_empty());
+
+        // My turns go, under my own session.
+        let now = now_ms();
+        let line = noise::handoff_line(first.link.as_deref().unwrap());
+        t.native(first.native_id().unwrap(), &[
+            user(&t.folder("app"), now, &format!("{line}\n\ngo on")),
+            assistant(&t.folder("app"), now, json!([{"type":"text","text":ANSWER}])),
+        ]).unwrap();
+        assert_eq!(t.store.session_segments(&own.id).unwrap().len(), 2);
+        assert_eq!(t.flush_at(now + 60_000).sent, 1);
+        assert_eq!(t.server_texts_of(&own.id).unwrap(), ["go on", ANSWER]);
+        let sent = t.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].2["summary"], "continues Fix the login by anna (1 turns)");
+        assert_eq!(t.store.get_shared_session_cache("snap-anna").unwrap(), Some(theirs.clone()));
+
+        // Another opening is another session; outside the team's folders, or by choice, it stays here.
+        let second = plan("other");
+        start(&t, &second, || ()).unwrap();
+        let mut third = plan("app");
+        third.private = true;
+        start(&t, &third, || ()).unwrap();
+        for plan in [&second, &third] {
+            let own = t.store.session(plan.session.as_deref().unwrap()).unwrap();
+            assert_eq!((own.workspace.as_str(), own.share_mode.as_str()), ("eng", "private"));
+        }
+        assert_eq!(t.queued(), [(own.id, "shared".to_string())]);
+    }
+
+    fn new_plan(t: &Team, agent: AgentKind) -> open::OpenPlan {
+        let mut plan = open::plan(&t.paths, &t.store, None, agent, &t.folder("app"), None, false).unwrap();
+        plan.private = true;
+        plan
+    }
+
+    fn state(row: &SessionRow) -> (&str, &str) {
+        (&row.workspace, &row.share_mode)
+    }
+
+    #[test]
+    fn a_private_start_is_private_from_the_first_index_run() {
+        let t = bound();
+        set_up(&t);
+        let app = t.folder("app");
+        let plan = new_plan(&t, AgentKind::Claude);
+        let id = plan.native_id().unwrap().to_string();
+        // The agent writes and frag reads it before the start is even recorded.
+        start(&t, &plan, || {
+            let row = t.native(&id, &[user(&app, now_ms(), "a private question")]).unwrap();
+            assert_eq!(state(&row), ("eng", "private"));
+            assert!(t.queued().is_empty());
+        }).unwrap();
+        t.native(&id, &[assistant(&app, now_ms(), json!([{"type":"text","text":ANSWER}]))]).unwrap();
+        assert!(t.queued().is_empty());
+        // Its id is known, so another session in the folder is not in doubt.
+        let other = t.native(NATIVE, &[user(&app, now_ms(), "for the team")]).unwrap();
+        assert_eq!(state(&other), ("eng", "ro"));
+        assert_eq!(t.queued(), [(other.id, "shared".to_string())]);
+    }
+
+    #[test]
+    fn a_private_start_that_fails_leaves_nothing() {
+        let t = bound();
+        set_up(&t);
+        open::start(&t.paths, &t.store, &t.cfg, &new_plan(&t, AgentKind::Codex), (24, 80), |_, _| anyhow::bail!("no program")).unwrap_err();
+        assert_eq!(state(&codex(&t, 1, "app", now_ms())), ("eng", "ro"));
+    }
+
+    /// A Codex session that starts at `at` in `folder`, indexed as frag does.
+    fn codex(t: &Team, n: u8, folder: &str, at: i64) -> SessionRow {
+        let id = format!("0190b000-0000-7000-8000-0000000000{n:02}");
+        let file = t.paths.agent_root(AgentKind::Codex).join(format!("sessions/2026/12/22/rollout-2026-12-22T10-00-00-{id}.jsonl"));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let meta = json!({"timestamp":iso(at),"ordinal":0,"type":"session_meta","payload":{"id":id,"cwd":t.folder(folder),"source":"cli"}});
+        let ask = json!({"timestamp":iso(at),"ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix the pelican"}]}});
+        fs::write(&file, format!("{meta}\n{ask}\n")).unwrap();
+        let report = ingest::run(&t.store, &t.paths, &t.cfg, false).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let sid = t.store.segment(&crate::store::segment_id(AgentKind::Codex, &id)).unwrap().unwrap().session_id.unwrap();
+        t.store.session(&sid).unwrap()
+    }
+
+    #[test]
+    fn nothing_that_may_be_the_private_session_is_shared_until_frag_knows() {
+        let t = bound();
+        set_up(&t);
+        let earlier = codex(&t, 1, "app", now_ms() - 60_000);
+        assert_eq!(state(&earlier), ("eng", "ro"));
+        let plan = new_plan(&t, AgentKind::Codex);
+        let prepared = open::prepare(&t.paths, &t.store, &plan, true).unwrap();
+        let pane = |native: Option<&str>| crate::herdr::PaneAgent {
+            pane: "p1".into(), tab: "t1".into(), name: String::new(), agent: Some(AgentKind::Codex), cwd: t.folder("app"),
+            native_id: native.map(str::to_string), state: None,
+        };
+        let started = open::Found::Started(crate::herdr::Started::Tab(pane(None)));
+        open::finish(&t.paths, &t.store, &t.cfg, prepared, Some(Ok(started)), (24, 80), |_, _| unreachable!()).unwrap();
+        let running = |native: Option<&str>| {
+            let tabs = crate::running::Tabs { list: vec![pane(native)], asked_at: i64::MAX };
+            crate::running::collect(&t.store, None, Some(&tabs)).unwrap()
+        };
+        let after = |row: &SessionRow| t.store.session(&row.id).unwrap();
+
+        let one = codex(&t, 2, "app", now_ms());
+        assert_eq!(state(&one), ("eng", "private"));
+        // frag takes the only one for it, but another may still come.
+        assert_eq!(running(None)[0].session.as_deref(), Some(one.id.as_str()));
+        let two = codex(&t, 3, "app", now_ms());
+        let three = codex(&t, 4, "app", now_ms());
+        for row in [&one, &two, &three] {
+            assert_eq!(state(&after(row)), ("eng", "private"));
+        }
+        // The user's own word counts, whatever frag finds out.
+        make_private(&t.store, &three.id).unwrap();
+        assert_eq!(t.queued(), [(earlier.id.clone(), "shared".to_string())]);
+
+        running(Some("0190b000-0000-7000-8000-000000000003"));
+        assert_eq!(state(&after(&one)), ("eng", "ro"));
+        assert_eq!(state(&after(&two)), ("eng", "private"));
+        assert_eq!(state(&after(&three)), ("eng", "private"));
+        let queued: Vec<String> = t.queued().into_iter().map(|(key, _)| key).collect();
+        assert_eq!(queued, [earlier.id, one.id]);
+        // Known now: a new one is not in doubt.
+        assert_eq!(state(&codex(&t, 5, "app", now_ms())), ("eng", "ro"));
+    }
+
+    #[test]
+    fn a_private_start_holds_nothing_after_its_agent_ended() {
+        let t = bound();
+        set_up(&t);
+        start(&t, &new_plan(&t, AgentKind::Codex), || ()).unwrap();
+        assert_eq!(state(&codex(&t, 1, "app", now_ms())), ("eng", "private"));
+        // Its host is gone.
+        crate::running::collect(&t.store, Some(&t.folder("hosts")), None).unwrap();
+        assert_eq!(state(&codex(&t, 2, "app", now_ms() + 5_000)), ("eng", "ro"));
+        // One from before that is found only now may still be it.
+        assert_eq!(state(&codex(&t, 3, "app", now_ms() - 10)), ("eng", "private"));
     }
 
     #[test]

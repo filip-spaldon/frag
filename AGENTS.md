@@ -22,7 +22,7 @@ settings) and keeps one session history across agents.
   the shared layer puts in them.
 - `src/store.rs` (SQLite, migrations), `src/ingest.rs`, `src/curation.rs` (hidden sessions).
 - `src/llm.rs` (prompt runner for LLM memory capture and consolidation).
-- `src/launch.rs` (session and workspace locks, shared-layer injection, private config files),
+- `src/launch.rs` (session locks, shared-layer injection, private config files),
   `src/cli.rs`, `src/main.rs`, `src/setup.rs` (wizard, `frag login`, copies),
   `src/settings.rs` (Settings modal backend), `src/mcp.rs` (`frag mcp` history and crew server),
   `src/doctor.rs`, `src/trash.rs`, `src/usage.rs` (quotas).

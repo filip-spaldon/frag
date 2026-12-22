@@ -179,13 +179,13 @@ similarity (silently falling back to FTS5 if the server is stopped):
 
 Team workspaces are optional. A self-hosted `frag-server` (PostgreSQL with pgvector) shares
 memory notes, workspace instructions and skills, session snapshots and read-only crew snapshots.
-Sessions you share read-write take an exclusive lock lease. Your personal store stays local.
+You continue a teammate's session as your own; theirs does not change. Your personal store stays local.
 
 ```sh
 frag server init                       # docker-compose.yml and a 0600 .env for frag-server
 frag workspace join <url> --workspace <id> --token <token>
 frag workspace sync
-frag session share|pull|push ...
+frag session share|ls|pull ...
 ```
 
 Before anything leaves your machine, frag scans it for secrets and refuses to send it (or

@@ -3,7 +3,6 @@
 use crate::config::{self, Config, Paths};
 use crate::adapters;
 use crate::ingest;
-use crate::launch;
 use crate::memory::{self, MemoryTier, QueryOpts};
 use crate::open::{self, Launched};
 use crate::herdr::Herdr;
@@ -11,6 +10,7 @@ use crate::host::{self, AttachEnd, DetachKey};
 use crate::running::{self, Place};
 use crate::trash;
 use crate::sync;
+use crate::teammate;
 use crate::workspace::{self, JoinOpts, PublishNoteInput, ShareSessionOpts};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{SessionFilter, SessionRow, Store, Visibility};
@@ -226,13 +226,13 @@ pub fn search(query: Vec<String>, session: Option<String>, all: bool, json: bool
     if json {
         let v: Vec<_> = hits
             .iter()
-            .map(|h| json!({"session": h.session_id, "title": h.session_title, "turn": h.turn, "kind": h.kind.as_str(), "snippet": h.snippet}))
+            .map(|h| json!({"session": h.session_id, "title": h.session_title, "turn": h.turn, "kind": h.label(), "snippet": h.snippet}))
             .collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
     for h in &hits {
-        println!("{:<8}  t{:<4} {:<9} {}", short(&h.session_id), h.turn, h.kind.as_str(), truncate(&h.snippet, 160));
+        println!("{:<8}  t{:<4} {:<9} {}", short(&h.session_id), h.turn, h.label(), truncate(&h.snippet, 160));
     }
     Ok(())
 }
@@ -268,7 +268,7 @@ pub fn show(session: String, turns: Option<String>, tools: bool) -> Result<()> {
         }
         let text = plain(it.text.as_deref().unwrap_or(""));
         match it.kind {
-            ItemKind::User => println!("t{} user: {}", it.turn, text),
+            ItemKind::User => println!("t{} {}: {}", it.turn, plain(it.author.as_deref().unwrap_or("user")), text),
             ItemKind::Assistant => println!("t{} {}: {}", it.turn, it.agent.as_str(), text),
             ItemKind::CompactSummary if tools => println!("[t{} compact summary, {} chars]", it.turn, text.chars().count()),
             ItemKind::Tool if tools => {
@@ -295,7 +295,7 @@ fn tabs(herdr: Option<&Herdr>) -> Result<Option<running::Tabs>> {
     }).transpose()
 }
 
-pub fn open(session: Option<String>, agent: String, message: Option<String>, news: bool) -> Result<()> {
+pub fn open(session: Option<String>, agent: String, message: Option<String>, news: bool, private: bool) -> Result<()> {
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
     use std::io::IsTerminal;
     let agent = AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}' (claude|codex|agy)"))?;
@@ -322,7 +322,8 @@ pub fn open(session: Option<String>, agent: String, message: Option<String>, new
         Some(Place::Tab(tab)) => return herdr.context("not in herdr")?.focus(&tab.tab),
         None => {
             let cwd = std::env::current_dir()?;
-            let plan = open::plan(&ctx.paths, &ctx.store, session.as_deref(), agent, &cwd, message.as_deref(), news)?;
+            let mut plan = open::plan(&ctx.paths, &ctx.store, session.as_deref(), agent, &cwd, message.as_deref(), news)?;
+            plan.private = private;
             // Outside herdr nobody can ask it whether a tab of this session is still there.
             if herdr.is_none() && let Some(sid) = &session && let Some(warning) = running::tab_warning(&ctx.store, sid, agent)? {
                 eprint!("frag: {warning}. Press enter to open it here too, ctrl-c to stop: ");
@@ -1657,19 +1658,11 @@ pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
         return Ok(());
     }
     for r in rows {
-        let lock = r
-            .locked_by
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|u| format!("locked:@{u}"))
-            .unwrap_or_else(|| "unlocked".to_string());
         println!(
-            "{:<16} {:<3} v{:<3} {:>3}t  {:<18} @{:<12} {}",
+            "{:<16} v{:<3} {:>3}t  @{:<12} {}",
             plain(&r.id),
-            plain(&r.access_mode),
             r.version,
             r.turn_count,
-            plain(&lock),
             plain(if r.shared_by.is_empty() { "member" } else { &r.shared_by }),
             plain(&truncate(&r.title, 48)),
         );
@@ -1677,47 +1670,11 @@ pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn reserve_workspace_snapshot(ctx: &Ctx, ws: &str, snap_id: &str) -> Result<launch::ActiveSessionLock> {
-    let lock = launch::ActiveSessionLock::try_acquire_workspace(&ctx.paths, ws, snap_id)?;
-    launch::check_workspace_links(&ctx.store, &ctx.paths, ws, snap_id, None)?;
-    Ok(lock)
-}
-
 pub fn session_pull(snap_id: String, ws_name: String) -> Result<()> {
     let ctx = Ctx::open()?;
-    let _reservation = reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?;
-    let res = workspace::pull_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id)?;
-    println!(
-        "pulled {} (v{}, mode={}) from workspace '{}' -> local session {}",
-        plain(&res.record.id),
-        res.record.version,
-        plain(&res.record.access_mode),
-        plain(&ws_name),
-        short(&res.local_session_id),
-    );
-    Ok(())
-}
-
-pub fn session_lock(snap_id: String, ws_name: String, ttl_secs: u64) -> Result<()> {
-    let ctx = Ctx::open()?;
-    let _reservation = reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?;
-    let grant = workspace::lock_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id, ttl_secs)?;
-    println!(
-        "locked {} in workspace '{}' by @{} (v{}, expires {})",
-        plain(&snap_id),
-        plain(&ws_name),
-        plain(&grant.locked_by),
-        grant.version,
-        plain(&grant.lock_expires_at),
-    );
-    Ok(())
-}
-
-pub fn session_unlock(snap_id: String, ws_name: String, force: bool) -> Result<()> {
-    let ctx = Ctx::open()?;
-    let _reservation = if force { None } else { Some(reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?) };
-    workspace::unlock_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id, force)?;
-    println!("unlocked {} in workspace '{}'", plain(&snap_id), plain(&ws_name));
+    let sid = workspace::pull_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id, &std::env::current_dir()?)?;
+    let from = teammate::line_of(&ctx.store.session_segments(&sid)?).unwrap_or_default();
+    println!("{} {}, private; frag open {0} --agent <agent> goes on with it", short(&sid), plain(&from));
     Ok(())
 }
 

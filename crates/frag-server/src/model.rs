@@ -444,7 +444,7 @@ pub struct SessionTurn {
     pub ts: Option<TurnTimestamp>,
 }
 
-/// List summary of a shared session (never exposes `lock_token`).
+/// List summary of a shared session.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SharedSessionSummary {
     pub id: String,
@@ -459,9 +459,6 @@ pub struct SharedSessionSummary {
     pub projects: Vec<String>,
     pub topics: Vec<String>,
     pub shared_by: String,
-    pub access_mode: String,
-    pub locked_by: Option<String>,
-    pub lock_expires_at: Option<DateTime<Utc>>,
     pub version: i64,
     #[serde(default)]
     pub rev: i64,
@@ -473,7 +470,7 @@ pub struct SharedSessionSummary {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Full shared session record returned by API (never exposes `lock_token`).
+/// Full shared session record returned by API.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SharedSessionRecord {
     pub id: String,
@@ -488,9 +485,6 @@ pub struct SharedSessionRecord {
     pub projects: Vec<String>,
     pub topics: Vec<String>,
     pub shared_by: String,
-    pub access_mode: String,
-    pub locked_by: Option<String>,
-    pub lock_expires_at: Option<DateTime<Utc>>,
     pub version: i64,
     #[serde(default)]
     pub rev: i64,
@@ -502,7 +496,7 @@ pub struct SharedSessionRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Internal shared session record including the private `lock_token`.
+/// Shared session record as the store keeps it.
 #[derive(Clone, Debug)]
 pub struct StoredSharedSession {
     pub id: String,
@@ -514,10 +508,6 @@ pub struct StoredSharedSession {
     pub projects: Vec<String>,
     pub topics: Vec<String>,
     pub shared_by: String,
-    pub access_mode: String,
-    pub locked_by: Option<String>,
-    pub lock_token: Option<String>,
-    pub lock_expires_at: Option<DateTime<Utc>>,
     pub version: i64,
     pub rev: i64,
     pub turns: Vec<SessionTurn>,
@@ -528,16 +518,7 @@ pub struct StoredSharedSession {
 }
 
 impl StoredSharedSession {
-    /// Active lock metadata visible to callers (clears expired leases).
-    pub fn active_lock(&self, now: DateTime<Utc>) -> (Option<String>, Option<DateTime<Utc>>) {
-        match (&self.locked_by, self.lock_expires_at) {
-            (Some(holder), Some(exp)) if exp > now => (Some(holder.clone()), Some(exp)),
-            _ => (None, None),
-        }
-    }
-
-    pub fn to_summary(&self, now: DateTime<Utc>) -> SharedSessionSummary {
-        let (locked_by, lock_expires_at) = self.active_lock(now);
+    pub fn to_summary(&self) -> SharedSessionSummary {
         SharedSessionSummary {
             id: self.id.clone(),
             workspace_id: self.workspace_id.clone(),
@@ -548,9 +529,6 @@ impl StoredSharedSession {
             projects: self.projects.clone(),
             topics: self.topics.clone(),
             shared_by: self.shared_by.clone(),
-            access_mode: self.access_mode.clone(),
-            locked_by,
-            lock_expires_at,
             version: self.version,
             rev: self.rev,
             turn_count: self.turns.len(),
@@ -561,8 +539,7 @@ impl StoredSharedSession {
         }
     }
 
-    pub fn to_record(&self, now: DateTime<Utc>) -> SharedSessionRecord {
-        let (locked_by, lock_expires_at) = self.active_lock(now);
+    pub fn to_record(&self) -> SharedSessionRecord {
         SharedSessionRecord {
             id: self.id.clone(),
             workspace_id: self.workspace_id.clone(),
@@ -573,9 +550,6 @@ impl StoredSharedSession {
             projects: self.projects.clone(),
             topics: self.topics.clone(),
             shared_by: self.shared_by.clone(),
-            access_mode: self.access_mode.clone(),
-            locked_by,
-            lock_expires_at,
             version: self.version,
             rev: self.rev,
             turns: self.turns.clone(),
@@ -585,15 +559,6 @@ impl StoredSharedSession {
             updated_at: self.updated_at,
         }
     }
-}
-
-/// Result of acquiring or renewing an exclusive session edit lock.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LockGrant {
-    pub lock_token: String,
-    pub locked_by: String,
-    pub lock_expires_at: DateTime<Utc>,
-    pub version: i64,
 }
 
 /// Audit trail entry. `detail` must never contain raw secrets, passwords, or tokens.

@@ -270,7 +270,6 @@ impl App {
                     Some(Dialog::Open(d)) => d.input(),
                     Some(Dialog::Rename(d)) => Some(&mut d.title),
                     Some(Dialog::Delete(d)) => Some(&mut d.typed),
-                    Some(Dialog::PullRemote(d)) => { d.field = 1; Some(&mut d.cwd) }
                     Some(Dialog::Publish(d)) => { d.field = 1; Some(&mut d.topics_input) }
                     None => self.search.as_mut().map(|s| &mut s.query),
                     _ => None,
@@ -283,12 +282,10 @@ impl App {
                     Some(Dialog::Settings(st)) => st.sel = i,
                     Some(Dialog::Pick(p)) if p.stage == super::app::PickStage::Segment => p.seg_sel = i,
                     Some(Dialog::Pick(p)) => p.sel = i,
-                    Some(Dialog::Divergence(d)) => d.sel = i,
                     Some(Dialog::ShareSession(s)) => match &mut s.kind {
                         super::app::ShareSessionMode::Share { field, .. } => *field = i,
                         super::app::ShareSessionMode::Recovery { sel, .. } => *sel = i,
                     }
-                    Some(Dialog::PullRemote(p)) => p.field = i,
                     Some(Dialog::Publish(p)) => p.field = i,
                     None => if let Some(s) = &mut self.search { s.sel = i; } else { self.sel = i; },
                     _ => return,

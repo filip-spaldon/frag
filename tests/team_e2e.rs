@@ -291,6 +291,8 @@ fn two_members_share_via_server_and_mcp() {
 
     // Timestamps strictly after join so automatic team binding applies to the shared session.
     let now_ms = Utc::now().timestamp_millis() + 2_000;
+    // The private run is over when the shared session begins: while it lasts, all of its sessions are private.
+    let (private_end, shared_ms) = (now_ms + 1_000, now_ms + 5_000);
     let shared_native = "0190b000-0000-7000-8000-000000000101";
     let private_personal_native = "0190b000-0000-7000-8000-000000000102";
     let private_in_app_native = "0190b000-0000-7000-8000-000000000103";
@@ -300,13 +302,14 @@ fn two_members_share_via_server_and_mcp() {
         let db_path = alice_dir.path().join("data/frag/frag.db");
         let conn = rusqlite::Connection::open(&db_path).expect("open alice frag.db");
         conn.execute(
-            "INSERT INTO private_starts(agent, native_id, cwd, before, started_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO private_starts(agent, native_id, cwd, before, started_at, ended_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
                 "claude",
                 private_in_app_native,
                 alice_app.to_string_lossy(),
                 "[]",
                 now_ms,
+                private_end,
             ],
         )
         .expect("record private_starts row");
@@ -316,7 +319,7 @@ fn two_members_share_via_server_and_mcp() {
         &alice_home,
         shared_native,
         &alice_app,
-        now_ms,
+        shared_ms,
         "How do we fix the osprey cache deadlock in app?",
         "Fixed the osprey cache deadlock by releasing the write lock before flushing the WAL in cache_flush.",
     );

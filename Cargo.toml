@@ -31,5 +31,6 @@ toml_edit = "0.25.17"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
 uuid = { version = "1.29.3", features = ["v4", "v7"] }
+vt100 = "0.18.1"
 
 tempfile = "3.27.0"

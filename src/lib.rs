@@ -30,7 +30,7 @@ mod tui;
 mod usage;
 mod workspace;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -161,6 +161,38 @@ enum Cmd {
     /// Log in to frag's home of an agent (its own login; yours stays as it is); without an agent,
     /// choose from a list
     Login { agent: Option<String> },
+    /// One running agent or crew; started by frag itself (`host::spawn`)
+    #[command(hide = true)]
+    Host {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[command(subcommand)]
+        cmd: HostCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostCmd {
+    /// Runs a command line in a terminal of its own
+    Agent {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        link: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        rows: u16,
+        #[arg(long)]
+        cols: u16,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    Crew,
 }
 
 #[derive(Subcommand)]
@@ -506,6 +538,14 @@ pub fn run() -> Result<()> {
             setup::login(&paths, model::AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}'"))?)
         }
         Some(Cmd::Login { agent: None }) => setup::login_menu(),
+        Some(Cmd::Host { dir, id, cmd }) => match cmd {
+            HostCmd::Agent { session, link, agent, title, rows, cols, command } => {
+                let agent = agent.map(|a| model::AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}'"))).transpose()?;
+                let run = host::agent::AgentRun { session, link, agent, title, rows, cols, command };
+                host::agent::run(&config::Paths::from_env()?, &dir, &id, run)
+            }
+            HostCmd::Crew => bail!("the crew is being rebuilt"),
+        },
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         None => tui::run().context("the agents still work: frag claude, frag codex, or frag agy"),
         Some(Cmd::Mcp { session, workspace }) => mcp::serve(session, workspace),

@@ -3,7 +3,13 @@
 //! state file, a socket and a log in one private directory. The state file counts only while its
 //! process lives.
 
+pub mod agent;
+mod attach;
 pub mod proto;
+mod pty;
+mod screen;
+
+pub use attach::{AttachEnd, DetachKey, attach};
 
 use crate::config::Paths;
 use crate::model::AgentKind;
@@ -903,9 +909,9 @@ mod tests {
         assert_eq!(list(&dir)[0].schema, 10);
 
         // Both hosts have to go.
-        drop(guard);
+        guard.unlock().unwrap();
         assert!(upgrade_lock(data, &dir).is_err());
-        drop(second);
+        second.unlock().unwrap();
         let upgrade = upgrade_lock(data, &dir).unwrap();
 
         // The upgrade came first: a host that starts now waits and gets the new schema.

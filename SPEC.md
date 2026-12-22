@@ -924,6 +924,22 @@ not start hosts yet.
   their titles. A host that starts during an upgrade waits and gets the new version.
 - Stop asks the host over the socket. One that does not end within 10 s gets `SIGTERM`.
 
+`frag host … agent -- <command>` (hidden; `host::spawn` starts it) is the host of an agent:
+
+- It runs the command in a PTY and mirrors its screen in a virtual terminal (`vt100`), together with
+  the kitty keyboard flags and focus reporting. While nobody is attached it answers the terminal
+  queries of the program. A stop is `SIGTERM` to the process group of the program, `SIGKILL` after 3 s.
+- `host::attach` gives the user's terminal to the program: the size of that terminal, the whole
+  screen painted again, then its output without switches of the alternate screen, which is frag's.
+  It ends with the detach key (default `ctrl+]`, recognized as control byte, in the kitty protocol
+  and as modifyOtherKeys, never inside a paste), with the end of the program or when another window
+  attaches; then the terminal modes of the program are taken back.
+- State from the output alone: `works`, `idle` after 5 quiet seconds, `needs you` after a bell or
+  a desktop notification (OSC 9, 99, 777) while nobody is attached, until somebody attaches. Output
+  in the first 1.5 s after a detach is a repaint, not work.
+- When the program ends, the client gets its exit code, the state is `done` while the session of an
+  agent is indexed, and then the files of the host go.
+
 ## 17. Initial content (seed)
 
 Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `caveman*` and
@@ -985,10 +1001,10 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 
 `Cargo.lock` records the dependency versions tested for offline builds across the workspace.
 
-Rust (edition 2024), ratatui + crossterm, clap, rusqlite (bundled, with FTS5), notify,
-serde / serde_json, toml, uuid (v4 for Claude ids, v7 for Codex ids), ulid (frag ids), rmcp (MCP
-over stdio), directories, anyhow / thiserror. One binary, installed with `cargo install --path .`
-first and a PKGBUILD later.
+Rust (edition 2024), ratatui + crossterm, vt100 (screens of hosted agents), clap, rusqlite
+(bundled, with FTS5), notify, serde / serde_json, toml, uuid (v4 for Claude ids, v7 for Codex ids),
+ulid (frag ids), rmcp (MCP over stdio), directories, anyhow / thiserror. One binary, installed with
+`cargo install --path .` first and a PKGBUILD later.
 
 ```toml
 # ~/.config/frag/config.toml

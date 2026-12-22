@@ -3996,9 +3996,9 @@ fn back_from_an_agent_the_list_says_how_it_ended() {
     assert!(f.app.msg.is_none());
     assert_eq!(f.app.selected().unwrap().id, sid);
     // The host may still be indexing: it is gone for the list, which saw the end.
-    f.app.came_back(&host, Ok(AttachEnd::Exited(Some(7))));
+    f.app.came_back(&host, Ok(AttachEnd::Exited(Some(7), "banner\nno credentials\n\n".into())));
     let msg = f.app.msg.as_ref().unwrap();
-    assert!(msg.err && msg.text == "Claude ended with exit code 7", "{}", msg.text);
+    assert!(msg.err && msg.text == "Claude ended with exit code 7: no credentials", "{}", msg.text);
     assert_eq!(f.app.state_word(&sid), "");
 }
 

@@ -6,6 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::ptr;
+#[cfg(test)]
 use std::time::Duration;
 
 /// A PTY of this size: the master, which does not block, and the slave. No child inherits them.
@@ -119,7 +120,8 @@ pub(super) fn read_once(fd: RawFd, buf: &mut [u8]) -> io::Result<ReadOnce> {
     }
 }
 
-/// Writes everything to a terminal, also to one that is set not to block.
+/// Writes everything to a test terminal, also to one that is set not to block.
+#[cfg(test)]
 pub(super) fn write_all(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
         // SAFETY: `bytes` is valid for `bytes.len()` bytes.

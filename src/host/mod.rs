@@ -5,11 +5,13 @@
 
 pub mod agent;
 mod attach;
+pub mod colors;
 pub mod proto;
 mod pty;
 mod screen;
 
 pub use attach::{AttachEnd, DetachKey, attach};
+pub use colors::Colors;
 
 use crate::config::Paths;
 use crate::model::AgentKind;
@@ -34,9 +36,12 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How long a schema change waits for a lock no listed host explains (a host that is starting).
 const UPGRADE_WAIT: Duration = Duration::from_secs(2);
 /// How long a host that ends waits for a client to take the last output.
-const LAST_WORDS: Duration = Duration::from_secs(2);
+const LAST_WORDS: Duration = Duration::from_secs(5);
 /// Output queued for a client that does not read; beyond it the client gets a new screen instead.
 const MAX_PENDING_OUTPUT: usize = 1024 * 1024;
+const MAX_CLIENT_QUEUE: usize = 16 * MAX_PENDING_OUTPUT;
+const MAX_CLIENTS: usize = 16;
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,8 +135,7 @@ pub fn list(dir: &Path) -> Vec<HostInfo> {
         if host.alive() {
             hosts.push(host);
         } else {
-            remove_state(dir, id);
-            remove_empty_log(dir, id);
+            clean_stale(dir, &host);
         }
     }
     hosts.sort_by(|a, b| (a.start_ticks, &a.id).cmp(&(b.start_ticks, &b.id)));
@@ -161,7 +165,7 @@ fn start(mut cmd: Command, dir: &Path, id: &str, cwd: &Path) -> Result<HostInfo>
         Ok(mut child) => {
             let end = Instant::now() + START_WAIT;
             let why = loop {
-                if let Some(host) = read_state(dir, id) {
+                if let Some(host) = read_state(dir, id).filter(|h| h.pid == child.id() as i32 && h.alive()) {
                     // Somebody has to wait for it, or it stays a zombie while this frag runs.
                     std::thread::spawn(move || child.wait());
                     return Ok(host);
@@ -183,8 +187,16 @@ fn start(mut cmd: Command, dir: &Path, id: &str, cwd: &Path) -> Result<HostInfo>
             format!("the background process {why}: {}", said.trim())
         }
     };
-    remove_state(dir, id);
-    let _ = fs::remove_file(&log_path);
+    if let Ok(lock) = id_lock(dir, id)
+        && lock.try_lock().is_ok()
+    {
+        // Also the socket of one that died before it wrote its state.
+        if !read_state(dir, id).is_some_and(|h| h.alive()) {
+            remove_state(dir, id);
+        }
+        let _ = fs::remove_file(&log_path);
+        let _ = lock.unlock();
+    }
     bail!("{why}")
 }
 
@@ -200,20 +212,23 @@ pub fn stop(dir: &Path, host: &HostInfo) -> Result<()> {
         }
         true
     };
-    let asked = UnixStream::connect(file(dir, &host.id, "sock")).and_then(|mut stream| {
+    if !host.alive() || !same_record(dir, host) {
+        clean_stale(dir, host);
+        return Ok(());
+    }
+    let asked = connect(dir, host).and_then(|mut stream| {
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
         let mut frame = Vec::new();
         ClientMsg::Stop.encode(&mut frame);
-        stream.write_all(&frame)
+        stream.write_all(&frame)?;
+        Ok(())
     });
-    if (asked.is_err() || !gone_within(STOP_WAIT)) && host.alive() {
-        // It does not listen. Its program gets a hangup when the terminal it runs in closes.
-        // SAFETY: plain syscall; the pid was checked to be the host's just now.
-        unsafe {
-            libc::kill(host.pid, libc::SIGTERM);
-        }
-        ensure!(gone_within(LAST_WORDS), "'{}' does not stop (process {})", host.name(), host.pid);
+    if (asked.is_err() || !gone_within(STOP_WAIT)) && host.alive() && same_record(dir, host) {
+        // The agent host routes SIGTERM through the same session stop as the socket.
+        unsafe { libc::kill(host.pid, libc::SIGTERM) };
+        ensure!(gone_within(STOP_WAIT), "'{}' does not stop (process {})", host.name(), host.pid);
     }
-    remove_state(dir, &host.id);
+    clean_stale(dir, host);
     Ok(())
 }
 
@@ -253,6 +268,40 @@ fn start_ticks(pid: i32) -> Option<u64> {
 
 fn file(dir: &Path, id: &str, ext: &str) -> PathBuf {
     dir.join(format!("{id}.{ext}"))
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn id_lock(dir: &Path, id: &str) -> Result<File> {
+    ensure!(valid_id(id), "invalid host id {id:?}");
+    Ok(OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(file(dir, id, "lock"))?)
+}
+
+fn same_record(dir: &Path, host: &HostInfo) -> bool {
+    read_state(dir, &host.id).is_some_and(|h| (h.pid, h.start_ticks) == (host.pid, host.start_ticks))
+}
+
+fn clean_stale(dir: &Path, host: &HostInfo) {
+    if !host.alive()
+        && let Ok(lock) = id_lock(dir, &host.id)
+        && lock.try_lock().is_ok()
+    {
+        if same_record(dir, host) && !host.alive() {
+            remove_state(dir, &host.id);
+            remove_empty_log(dir, &host.id);
+        }
+        let _ = lock.unlock();
+    }
+}
+
+fn connect(dir: &Path, host: &HostInfo) -> Result<UnixStream> {
+    ensure!(valid_id(&host.id) && host.alive() && same_record(dir, host), "host has ended");
+    let stream = UnixStream::connect(file(dir, &host.id, "sock"))?;
+    ensure!(peer_pid(&stream)? == host.pid && host.alive() && same_record(dir, host), "host has ended");
+    Ok(stream)
 }
 
 fn read_state(dir: &Path, id: &str) -> Option<HostInfo> {
@@ -330,28 +379,42 @@ pub fn schema(db: &Path) -> Result<i64> {
 
 /// The next waiting connection. One of another user is closed before anything is read from it.
 fn accept(listener: &UnixListener, uid: u32) -> io::Result<Option<UnixStream>> {
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if peer_uid(&stream).is_ok_and(|peer| peer == uid) {
-                    stream.set_nonblocking(true)?;
-                    return Ok(Some(stream));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {}
-            Err(e) => return Err(e),
+    match listener.accept() {
+        Ok((stream, _)) if peer_uid(&stream).is_ok_and(|peer| peer == uid) => {
+            stream.set_nonblocking(true)?;
+            Ok(Some(stream))
         }
+        Ok(_) => Ok(None),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: the kernel writes at most `len` bytes to `cred`.
     let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
-    if rc == 0 { Ok(cred.uid) } else { Err(io::Error::last_os_error()) }
+    if rc == 0 { Ok(cred) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    Ok(peer_credentials(stream)?.uid)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
+    Ok(peer_credentials(stream)?.pid)
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
+    let mut pid = 0i32;
+    let mut len = size_of::<i32>() as libc::socklen_t;
+    let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+    if rc == 0 { Ok(pid) } else { Err(io::Error::last_os_error()) }
 }
 
 #[cfg(target_os = "macos")]
@@ -417,37 +480,47 @@ struct Client {
     /// Another client took over: it gets what is queued, and nothing is read from it.
     replaced: bool,
     gone: bool,
+    progress: Instant,
 }
 
 impl Client {
     fn new(stream: UnixStream) -> Self {
-        Client { stream, frames: FrameReader::default(), out: WriteQueue::default(), attached: false, lagging: false, replaced: false, gone: false }
+        Client { stream, frames: FrameReader::default(), out: WriteQueue::default(), attached: false, lagging: false, replaced: false, gone: false, progress: Instant::now() }
     }
 
     fn send(&mut self, msg: &HostMsg) {
         let mut frame = Vec::new();
         msg.encode(&mut frame);
+        if self.out.remaining() + frame.len() > MAX_CLIENT_QUEUE {
+            self.gone = true;
+            return;
+        }
+        if self.out.is_empty() {
+            self.progress = Instant::now();
+        }
         self.out.push(&frame);
         self.flush();
     }
 
     fn flush(&mut self) {
+        let before = self.out.remaining();
         self.gone |= self.out.flush_to(self.stream.as_raw_fd()).is_err();
+        if self.out.remaining() < before {
+            self.progress = Instant::now();
+        }
     }
 
-    /// Takes in what has arrived, all of it when the peer hung up. True at the end of the stream.
-    fn read(&mut self, all: bool) -> bool {
+    /// One bounded read even when the peer hung up. EOF follows any final frames.
+    fn read(&mut self, hung_up: bool) -> bool {
         let mut buf = [0u8; 16 * 1024];
-        loop {
-            match self.stream.read(&mut buf) {
-                Ok(0) => return true,
-                Ok(n) => self.frames.push(&buf[..n]),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return all || e.kind() != io::ErrorKind::WouldBlock,
+        match self.stream.read(&mut buf) {
+            Ok(0) => true,
+            Ok(n) => {
+                self.frames.push(&buf[..n]);
+                false
             }
-            if !all {
-                return false;
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => false,
+            Err(e) => hung_up || e.kind() != io::ErrorKind::WouldBlock,
         }
     }
 }
@@ -459,21 +532,27 @@ pub struct Host {
     id: String,
     listener: UnixListener,
     clients: Vec<Client>,
+    lock: File,
+    accept_after: Instant,
 }
 
 impl Host {
     pub fn bind(dir: &Path, id: &str) -> Result<Self> {
-        ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()), "invalid host id {id:?}");
+        let lock = id_lock(dir, id)?;
+        lock.try_lock().map_err(|e| anyhow::anyhow!("host {id} is already starting or running: {e}"))?;
+        ensure!(!read_state(dir, id).is_some_and(|h| h.alive()), "host {id} is already running");
+        remove_state(dir, id);
         let sock = file(dir, id, "sock");
         let listener = UnixListener::bind(&sock).with_context(|| format!("listening on {}", sock.display()))?;
-        listener.set_nonblocking(true)?;
-        let host = Host { dir: dir.into(), id: id.into(), listener, clients: Vec::new() };
+        let host = Host { dir: dir.into(), id: id.into(), listener, clients: Vec::new(), lock, accept_after: Instant::now() };
+        host.listener.set_nonblocking(true)?;
         fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
         Ok(host)
     }
 
     /// Writes the state file; from the first time on the host is listed.
     pub fn publish(&self, info: &HostInfo) -> Result<()> {
+        ensure!(info.id == self.id && (info.pid, info.start_ticks) == own_process()?, "invalid host identity");
         write_state(&self.dir, info).with_context(|| format!("writing the state of host {}", self.id))
     }
 
@@ -482,7 +561,10 @@ impl Host {
     /// is read from the attached client.
     pub fn poll(&mut self, extra: &mut [libc::pollfd], hold_input: bool, timeout_ms: i32) -> Result<Vec<ClientMsg>> {
         let mut fds = extra.to_vec();
-        fds.push(libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let cooldown = self.accept_after.saturating_duration_since(Instant::now());
+        let listener = if cooldown.is_zero() { self.listener.as_raw_fd() } else { -1 };
+        let timeout_ms = if listener < 0 { timeout_ms.min(100) } else { timeout_ms };
+        fds.push(libc::pollfd { fd: listener, events: libc::POLLIN, revents: 0 });
         fds.extend(self.clients.iter().map(|c| {
             let read = if c.replaced || (hold_input && c.attached) { 0 } else { libc::POLLIN };
             let write = if c.out.is_empty() { 0 } else { libc::POLLOUT };
@@ -500,10 +582,25 @@ impl Host {
                 self.serve(i, fd.revents, &mut wants);
             }
         }
-        self.clients.retain(|c| !c.gone && !(c.replaced && c.out.is_empty()));
+        self.clients.retain(|c| {
+            let stalled = (!c.attached || !c.out.is_empty()) && c.progress.elapsed() >= CLIENT_TIMEOUT;
+            let keep = !c.gone && !stalled && !(c.replaced && c.out.is_empty());
+            if !keep && c.attached {
+                wants.push(ClientMsg::Detach);
+            }
+            keep
+        });
         if fds[extra.len()].revents != 0 {
-            while let Some(stream) = accept(&self.listener, own_uid()).context("accepting a client")? {
-                self.clients.push(Client::new(stream));
+            for _ in 0..MAX_CLIENTS {
+                match accept(&self.listener, own_uid()) {
+                    Ok(Some(stream)) if self.clients.len() < MAX_CLIENTS => self.clients.push(Client::new(stream)),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        self.accept_after = Instant::now() + Duration::from_millis(250);
+                        break;
+                    }
+                }
             }
         }
         Ok(wants)
@@ -531,6 +628,8 @@ impl Host {
             match msg {
                 Ok(ClientMsg::Attach { rows, cols }) => {
                     (client.attached, client.lagging) = (true, false);
+                    // Replies and sizes belong to the winner of this poll.
+                    wants.retain(|msg| matches!(msg, ClientMsg::Stop));
                     for (_, other) in self.clients.iter_mut().enumerate().filter(|(j, c)| *j != i && c.attached) {
                         other.send(&HostMsg::Replaced);
                         (other.attached, other.replaced) = (false, true);
@@ -538,7 +637,9 @@ impl Host {
                     wants.push(ClientMsg::Attach { rows, cols });
                 }
                 Ok(ClientMsg::Stop) => wants.push(ClientMsg::Stop),
-                Ok(msg @ (ClientMsg::Input(_) | ClientMsg::Resize { .. })) if client.attached => wants.push(msg),
+                Ok(ClientMsg::Repaint) if client.attached => client.lagging = true,
+                Ok(ClientMsg::ExitSeen) if client.attached => wants.push(ClientMsg::ExitSeen),
+                Ok(msg @ (ClientMsg::Input(_) | ClientMsg::Resize { .. } | ClientMsg::Colors(_))) if client.attached => wants.push(msg),
                 // It says goodbye, breaks the protocol or types without a screen.
                 _ => {
                     ended = true;
@@ -576,18 +677,8 @@ impl Host {
         self.clients.iter().any(|c| c.attached && c.lagging && c.out.is_empty())
     }
 
-    /// Hands out what is still queued and lets the clients go.
-    pub fn finish(&mut self) {
-        let end = Instant::now() + LAST_WORDS;
-        loop {
-            self.clients.iter_mut().for_each(Client::flush);
-            self.clients.retain(|c| !c.gone && !c.out.is_empty());
-            if self.clients.is_empty() || Instant::now() >= end {
-                self.clients.clear();
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    fn attached(&self) -> bool {
+        self.clients.iter().any(|c| c.attached)
     }
 
     /// An end without an error: the log goes too, unless something was written to it.
@@ -599,6 +690,7 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         remove_state(&self.dir, &self.id);
+        let _ = self.lock.unlock();
     }
 }
 
@@ -619,6 +711,7 @@ mod tests {
 
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.retain(|name| !name.ends_with(".lock"));
         names.sort();
         names
     }
@@ -784,6 +877,48 @@ mod tests {
     const ATTACH: ClientMsg = ClientMsg::Attach { rows: 24, cols: 80 };
 
     #[test]
+    fn only_the_winning_attach_is_processed_in_a_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, connect) = host(dir.path());
+        let mut first = connect();
+        let mut last = connect();
+        assert!(host.poll(&mut [], false, 1000).unwrap().is_empty());
+        say(&mut first, &ATTACH);
+        let winner = ClientMsg::Attach { rows: 50, cols: 60 };
+        say(&mut last, &winner);
+        assert_eq!(host.poll(&mut [], false, 1000).unwrap(), [winner]);
+        assert_eq!(hear(&mut first, 1), [HostMsg::Replaced]);
+    }
+
+    #[test]
+    fn stale_socket_and_stale_stop_do_not_affect_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(UnixListener::bind(file(dir.path(), "h1", "sock")).unwrap());
+        let mut host = Host::bind(dir.path(), "h1").unwrap();
+        let current = info("h1", "replacement");
+        host.publish(&current).unwrap();
+        let stale = HostInfo { start_ticks: current.start_ticks + 1, ..current.clone() };
+        stop(dir.path(), &stale).unwrap();
+        assert_eq!(read_state(dir.path(), "h1"), Some(current));
+        assert!(host.poll(&mut [], false, 0).unwrap().is_empty());
+        assert!(host.poll(&mut [], false, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn idle_clients_are_bounded_and_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, connect) = host(dir.path());
+        let _idle: Vec<_> = (0..32).map(|_| connect()).collect();
+        host.poll(&mut [], false, 0).unwrap();
+        assert!(host.clients.len() <= 16);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !host.clients.is_empty() && Instant::now() < deadline {
+            host.poll(&mut [], false, 100).unwrap();
+        }
+        assert!(host.clients.is_empty());
+    }
+
+    #[test]
     fn second_client_replaces_the_first() {
         let dir = tempfile::tempdir().unwrap();
         let (mut host, connect) = host(dir.path());
@@ -872,7 +1007,7 @@ mod tests {
         }
         host.send(&HostMsg::Screen(b"now".to_vec()));
         assert!(!host.needs_screen());
-        host.finish();
+        drop(host);
         let (count, last) = reader.join().unwrap();
         assert!(count < 200, "{count}");
         assert_eq!(last, Some(HostMsg::Screen(b"now".to_vec())));

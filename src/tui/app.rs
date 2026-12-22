@@ -1524,7 +1524,7 @@ impl App {
     }
 
     pub(super) fn came_back(&mut self, host: &HostInfo, ended: anyhow::Result<AttachEnd>) {
-        if matches!(ended, Ok(AttachEnd::Exited(_))) {
+        if matches!(ended, Ok(AttachEnd::Exited(..))) {
             self.forget(&host.id);
         }
         self.refresh();
@@ -1535,10 +1535,13 @@ impl App {
         }
         let agent = host.agent.map_or("the program", |a| a.name());
         match ended {
-            Ok(AttachEnd::Detached | AttachEnd::Exited(Some(0))) => {}
+            Ok(AttachEnd::Detached | AttachEnd::Exited(Some(0), _)) => {}
             Ok(AttachEnd::Replaced) => self.info(format!("another window took {agent} over")),
-            Ok(AttachEnd::Exited(Some(code))) => self.error(format!("{agent} ended with exit code {code}")),
-            Ok(AttachEnd::Exited(None)) => self.error(format!("{agent} ended without an exit code")),
+            // One line: the last one the agent wrote is its reason.
+            Ok(AttachEnd::Exited(code, text)) => {
+                let last = text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+                self.error(AttachEnd::exit_message(agent, code, last).replace('\n', ": "));
+            }
             Err(e) => self.error(format!("{e:#}")),
         }
     }

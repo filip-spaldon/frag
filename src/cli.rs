@@ -288,11 +288,16 @@ pub fn show(session: String, turns: Option<String>, tools: bool) -> Result<()> {
 }
 
 pub fn open(session: Option<String>, agent: String, message: Option<String>, news: bool) -> Result<()> {
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
     use std::io::IsTerminal;
     let agent = AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}' (claude|codex|agy)"))?;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("frag open needs an interactive terminal");
     }
+    // The agent asks for them as soon as it runs. What is typed meanwhile is dropped.
+    enable_raw_mode()?;
+    host::colors::probe();
+    disable_raw_mode()?;
     let mut ctx = Ctx::open()?;
     ctx.refresh()?;
     let key = DetachKey::of(&ctx.cfg)?;
@@ -333,9 +338,8 @@ pub fn open(session: Option<String>, agent: String, message: Option<String>, new
     match end {
         AttachEnd::Detached => println!("{} goes on in the background; frag lists it", agent.name()),
         AttachEnd::Replaced => println!("another window took {} over", agent.name()),
-        AttachEnd::Exited(Some(0)) => {}
-        AttachEnd::Exited(Some(code)) => bail!("{} ended with exit code {code}", agent.name()),
-        AttachEnd::Exited(None) => bail!("{} ended without an exit code", agent.name()),
+        AttachEnd::Exited(Some(0), _) => {}
+        AttachEnd::Exited(code, text) => bail!("{}", AttachEnd::exit_message(agent.name(), code, &text)),
     }
     Ok(())
 }

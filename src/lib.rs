@@ -202,6 +202,9 @@ enum HostCmd {
         rows: u16,
         #[arg(long)]
         cols: u16,
+        /// Of the terminal that starts it: foreground, background, cursor
+        #[arg(long, default_value = "")]
+        colors: String,
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
@@ -536,9 +539,11 @@ pub fn run() -> Result<()> {
         Some(Cmd::Watch) => cli::watch(),
         Some(Cmd::Setup { undo }) => setup::cmd(undo),
         Some(Cmd::Host { dir, id, cmd }) => match cmd {
-            HostCmd::Agent { session, link, agent, native, title, rows, cols, command } => {
+            HostCmd::Agent { session, link, agent, native, title, rows, cols, colors, command } => {
                 let agent = agent.map(|a| model::AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}'"))).transpose()?;
-                let run = host::agent::AgentRun { session, link, agent, native, title, rows, cols, command };
+                let colors = host::Colors::from_arg(&colors);
+                let run = host::agent::AgentRun { session, link, agent, native, title, rows, cols, colors, command };
+                host::agent::handle_stop_signal()?;
                 host::agent::run(&config::Paths::from_env()?, &dir, &id, run)
             }
             HostCmd::Crew => bail!("the crew is being rebuilt"),

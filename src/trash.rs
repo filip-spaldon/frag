@@ -37,9 +37,12 @@ fn inside_agent_roots(paths: &Paths, p: &Path) -> Result<()> {
         bail!("refusing to move non-regular file {}", p.display());
     }
     let canon = fs::canonicalize(p).with_context(|| format!("resolving {}", p.display()))?;
-    let roots = [paths.agent_root(AgentKind::Claude), paths.agent_root(AgentKind::Codex)];
-    if !roots.iter().filter_map(|r| fs::canonicalize(r).ok()).any(|r| canon.starts_with(&r)) {
-        bail!("refusing to move file outside the agent roots: {}", p.display());
+    // Each transcript folder may itself be a link (Omarchy shares them between accounts).
+    let claude = paths.agent_root(AgentKind::Claude);
+    let codex = paths.agent_root(AgentKind::Codex);
+    let folders = [claude.join("projects"), codex.join("sessions"), codex.join("archived_sessions")];
+    if !folders.iter().filter_map(|f| fs::canonicalize(f).ok()).any(|f| canon.starts_with(&f)) {
+        bail!("refusing to move file outside the agents' transcript folders: {}", p.display());
     }
     Ok(())
 }
@@ -387,8 +390,8 @@ mod tests {
         let paths = Paths::with_home(d.path());
         paths.ensure().unwrap();
         let store = Store::open_in_memory().unwrap();
-        fs::create_dir_all(paths.agent_root(AgentKind::Claude)).unwrap();
-        let f = paths.agent_root(AgentKind::Claude).join("a.jsonl");
+        fs::create_dir_all(paths.agent_root(AgentKind::Claude).join("projects")).unwrap();
+        let f = paths.agent_root(AgentKind::Claude).join("projects/a.jsonl");
         fs::write(&f, "x").unwrap();
         let meta = SegmentMeta::default();
         let path = f.to_string_lossy().into_owned();
@@ -411,8 +414,8 @@ mod tests {
         let paths = Paths::with_home(d.path());
         paths.ensure().unwrap();
         let store = Store::open_in_memory().unwrap();
-        fs::create_dir_all(paths.agent_root(AgentKind::Claude)).unwrap();
-        let f = paths.agent_root(AgentKind::Claude).join("a.jsonl");
+        fs::create_dir_all(paths.agent_root(AgentKind::Claude).join("projects")).unwrap();
+        let f = paths.agent_root(AgentKind::Claude).join("projects/a.jsonl");
         fs::write(&f, "x").unwrap();
         let meta = SegmentMeta::default();
         let path = f.to_string_lossy().into_owned();
@@ -470,6 +473,37 @@ mod tests {
     }
 
     #[test]
+    fn linked_transcript_folders_are_allowed_and_other_links_refused() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let claude = paths.agent_root(AgentKind::Claude).to_path_buf();
+        let codex = paths.agent_root(AgentKind::Codex).to_path_buf();
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        // As Omarchy links an added account into the primary home.
+        for (root, name) in [(&claude, "projects"), (&codex, "sessions"), (&codex, "archived_sessions")] {
+            let shared = d.path().join("primary").join(name);
+            fs::create_dir_all(&shared).unwrap();
+            symlink(&shared, root.join(name)).unwrap();
+            let file = root.join(name).join("a.jsonl");
+            fs::write(&file, "x").unwrap();
+            inside_agent_roots(&paths, &file).unwrap();
+        }
+        // A link to a folder which is no transcript folder of an agent, beside or inside one.
+        let other = d.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("a.jsonl"), "x").unwrap();
+        for link in [claude.join("escape"), claude.join("projects/escape"), codex.join("sessions/escape")] {
+            symlink(&other, &link).unwrap();
+            assert!(inside_agent_roots(&paths, &link.join("a.jsonl")).is_err(), "{}", link.display());
+        }
+        // A file of the agent home outside its transcript folders.
+        fs::write(codex.join("auth.json"), "x").unwrap();
+        assert!(inside_agent_roots(&paths, &codex.join("auth.json")).is_err());
+    }
+
+    #[test]
     fn native_removal_stays_inside_agent_roots() {
         use crate::model::SegmentMeta;
         use crate::store::SegmentUpsert;
@@ -477,7 +511,7 @@ mod tests {
         let paths = Paths::with_home(d.path());
         paths.ensure().unwrap();
         let store = Store::open_in_memory().unwrap();
-        let claude_root = d.path().join(".claude");
+        let claude_root = d.path().join(".claude/projects");
         fs::create_dir_all(&claude_root).unwrap();
 
         // 1. A path outside agent_root is refused.

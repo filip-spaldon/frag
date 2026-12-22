@@ -26,6 +26,8 @@ pub struct Paths {
     pub trash: PathBuf,
     /// Asked for once and only when needed: the account helper may take seconds.
     agent_roots: Arc<[OnceLock<PathBuf>; 3]>,
+    /// `CLAUDE_CONFIG_DIR` names the Claude home: Claude then keeps `.claude.json` inside it.
+    claude_dir_set: bool,
 }
 
 fn xdg(var: &str, home: &Path, fallback: &str) -> PathBuf {
@@ -45,7 +47,8 @@ impl Paths {
             xdg("XDG_DATA_HOME", &home, ".local/share"),
             xdg("XDG_STATE_HOME", &home, ".local/state"),
             Default::default(),
-        ))
+        )
+        .claude_variable(std::env::var_os("CLAUDE_CONFIG_DIR").as_deref()))
     }
 
     /// Paths relative to a home directory only, ignoring the environment and running no helper
@@ -60,6 +63,11 @@ impl Paths {
             home.join(".local/state"),
             agent_roots,
         )
+    }
+
+    fn claude_variable(mut self, value: Option<&std::ffi::OsStr>) -> Self {
+        self.claude_dir_set = value.is_some_and(crate::homes::usable);
+        self
     }
 
     #[cfg(test)]
@@ -89,6 +97,7 @@ impl Paths {
             data_dir,
             state_dir,
             agent_roots: Arc::new(agent_roots),
+            claude_dir_set: false,
         }
     }
 
@@ -140,10 +149,11 @@ impl Paths {
         self.agent_roots[agent.index()].get_or_init(|| crate::homes::resolve_from_env(&self.home, agent))
     }
 
-    /// `~/.claude.json` for the default Claude home (`~/.claude`), else `<root>/.claude.json`.
+    /// `~/.claude.json` for the default Claude home without `CLAUDE_CONFIG_DIR`, else
+    /// `<root>/.claude.json`.
     pub fn claude_json(&self) -> PathBuf {
         let root = self.agent_root(AgentKind::Claude);
-        if root == self.home.join(".claude") {
+        if !self.claude_dir_set && root == self.home.join(".claude") {
             self.home.join(".claude.json")
         } else {
             root.join(".claude.json")
@@ -1493,6 +1503,15 @@ mod tests {
         let alt = dir.path().join("work-claude");
         let switched = paths.clone().with_agent_root(AgentKind::Claude, alt.clone());
         assert_eq!(switched.claude_json(), alt.join(".claude.json"));
+
+        // The variable moves the file even when it names the default home.
+        let root = dir.path().join(".claude");
+        let set = paths.clone().claude_variable(Some(root.as_os_str()));
+        assert_eq!(set.claude_json(), root.join(".claude.json"));
+        for unusable in ["", "rel"] {
+            let paths = paths.clone().claude_variable(Some(std::ffi::OsStr::new(unusable)));
+            assert_eq!(paths.claude_json(), dir.path().join(".claude.json"));
+        }
 
         let keys = KeysCfg::default();
         assert_eq!(KeyAction::Workspace.toml_key(), "workspace");

@@ -10,16 +10,21 @@ use std::time::{Duration, Instant};
 const ACCOUNT_HELPER: &str = "omarchy-agent-account-home";
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// A home is an absolute path: a relative one would follow frag's current folder.
+pub(crate) fn usable(value: impl AsRef<Path>) -> bool {
+    value.as_ref().is_absolute()
+}
+
 /// Pure home resolution: environment wins over Omarchy account, account over default;
-/// an empty value counts as unset; Agy ignores both.
+/// an empty or relative value counts as unset; Agy ignores both.
 pub fn resolve(home: &Path, agent: AgentKind, env: Option<&OsStr>, account: Option<&str>) -> PathBuf {
     match agent {
         AgentKind::Agy => home.join(".gemini"),
         AgentKind::Claude | AgentKind::Codex => {
-            if let Some(value) = env.filter(|v| !v.is_empty()) {
+            if let Some(value) = env.filter(|v| usable(v)) {
                 return PathBuf::from(value);
             }
-            if let Some(value) = account.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(value) = account.map(str::trim).filter(|s| usable(s)) {
                 return PathBuf::from(value);
             }
             default_root(home, agent)
@@ -27,11 +32,34 @@ pub fn resolve(home: &Path, agent: AgentKind, env: Option<&OsStr>, account: Opti
     }
 }
 
+/// The set values that resolution passes over because they are relative.
+fn ignored(agent: AgentKind, env: Option<&OsStr>, account: Option<&str>) -> Vec<String> {
+    let Some(variable) = env_var(agent) else { return Vec::new() };
+    let account = account.map(str::trim).map(OsStr::new);
+    [(variable, env), (ACCOUNT_HELPER, account)].into_iter()
+        .filter_map(|(source, value)| {
+            let value = value.filter(|v| !v.is_empty() && !usable(v))?;
+            Some(format!("{agent}: {source} gives the relative path {}, ignored", value.to_string_lossy()))
+        })
+        .collect()
+}
+
+/// `ignored` for the values resolution reads now.
+pub(crate) fn ignored_from_env(agent: AgentKind) -> Vec<String> {
+    let Some(variable) = env_var(agent) else { return Vec::new() };
+    let env = std::env::var_os(variable);
+    // As in resolution, the helper is asked only when the variable gives no home.
+    let account = (!env.as_deref().is_some_and(usable))
+        .then(|| query_account_home(ACCOUNT_HELPER, agent.as_str(), ACCOUNT_TIMEOUT))
+        .flatten();
+    ignored(agent, env.as_deref(), account.as_deref())
+}
+
 /// Resolves an agent's active native home from the process environment and Omarchy's account
 /// switcher (with a 2 s limit; any failure falls back to the default).
 pub(crate) fn resolve_from_env(home: &Path, agent: AgentKind) -> PathBuf {
     let env = env_var(agent).and_then(std::env::var_os);
-    if env.as_deref().is_some_and(|v| !v.is_empty()) {
+    if env.as_deref().is_some_and(usable) {
         return resolve(home, agent, env.as_deref(), None);
     }
     let account = match agent {
@@ -73,6 +101,21 @@ fn query_account_home(helper: &str, agent: &str, limit: Duration) -> Option<Stri
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_relative_value_is_ignored_and_named() {
+        let home = Path::new("/home/alice");
+        let os = OsStr::new;
+        assert_eq!(resolve(home, AgentKind::Claude, Some(os("rel/c")), Some("/acct/c")), PathBuf::from("/acct/c"));
+        assert_eq!(resolve(home, AgentKind::Codex, Some(os("rel")), Some("also/rel")), home.join(".codex"));
+        let said = ignored(AgentKind::Codex, Some(os("rel")), Some("also/rel\n"));
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("CODEX_HOME") && said[0].contains("rel"), "{said:?}");
+        assert!(said[1].contains(ACCOUNT_HELPER) && said[1].contains("also/rel"), "{said:?}");
+        assert!(ignored(AgentKind::Claude, Some(os("")), Some("  ")).is_empty());
+        assert!(ignored(AgentKind::Claude, Some(os("/abs")), None).is_empty());
+        assert!(ignored(AgentKind::Agy, Some(os("rel")), Some("rel")).is_empty());
+    }
 
     #[test]
     fn resolve_order() {

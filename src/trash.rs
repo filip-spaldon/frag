@@ -212,7 +212,7 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
     let ids: Vec<String> = {
         let mut st = store
             .conn
-            .prepare("SELECT id FROM sessions WHERE kind='chat' AND status='trashed' AND trashed_at IS NOT NULL AND trashed_at < ?1")?;
+            .prepare("SELECT id FROM sessions WHERE status='trashed' AND trashed_at IS NOT NULL AND trashed_at < ?1")?;
         st.query_map([cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     for id in &ids {

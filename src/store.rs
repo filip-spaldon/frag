@@ -14,502 +14,16 @@ pub type TurnNumbers = HashMap<(String, i64), (i64, usize)>;
 /// Every session not named in frag takes the title of its most recently active titled segment.
 const SYNC_ALL_TITLES: &str = "UPDATE sessions SET title = (SELECT g.title FROM segments g
      WHERE g.session_id = sessions.id AND g.title IS NOT NULL AND trim(g.title) != ''
+       AND NOT EXISTS (SELECT 1 FROM agent_links l WHERE l.session_id=sessions.id AND l.agent=g.agent AND l.native_id=g.native_id)
        AND g.title NOT LIKE 'This is a continuation of frag session%'
      ORDER BY COALESCE(g.last_activity_at, g.started_at, 0) DESC, g.position DESC LIMIT 1)
    WHERE named = 0 AND EXISTS (SELECT 1 FROM segments g WHERE g.session_id = sessions.id
      AND g.title IS NOT NULL AND trim(g.title) != ''
+     AND NOT EXISTS (SELECT 1 FROM agent_links l WHERE l.session_id=sessions.id AND l.agent=g.agent AND l.native_id=g.native_id)
        AND g.title NOT LIKE 'This is a continuation of frag session%');";
 
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS sessions (
-  id          TEXT PRIMARY KEY,
-  title       TEXT NOT NULL,
-  cwd         TEXT NOT NULL,
-  origin      TEXT NOT NULL DEFAULT 'external' CHECK (origin IN ('frag','external')),
-  status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived','trashed')),
-  created_at  INTEGER NOT NULL,
-  updated_at  INTEGER NOT NULL,
-  trashed_at  INTEGER,
-  hidden              TEXT,
-  keep                INTEGER NOT NULL DEFAULT 0,
-  named               INTEGER NOT NULL DEFAULT 0,
-  workspace           TEXT NOT NULL DEFAULT 'personal',
-  share_mode          TEXT NOT NULL DEFAULT 'private',
-  remote_snap_id      TEXT,
-  remote_version      INTEGER NOT NULL DEFAULT 0,
-  last_synced_item_id INTEGER NOT NULL DEFAULT 0,
-  sync_status         TEXT NOT NULL DEFAULT '',
-  redact_on_push      INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS segments (
-  id               TEXT PRIMARY KEY,
-  session_id       TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-  position         INTEGER,
-  agent            TEXT NOT NULL,
-  native_id        TEXT NOT NULL,
-  transcript_path  TEXT NOT NULL,
-  cwd              TEXT NOT NULL,
-  origin           TEXT NOT NULL DEFAULT 'native' CHECK (origin IN ('native','transferred')),
-  transferred_from TEXT,
-  import_bytes     INTEGER NOT NULL DEFAULT 0,
-  title            TEXT,
-  model            TEXT,
-  effort           TEXT,
-  git_branch       TEXT,
-  started_at       INTEGER,
-  last_activity_at INTEGER,
-  context_tokens   INTEGER,
-  dialog_chars     INTEGER NOT NULL DEFAULT 0,
-  marker_chars     INTEGER NOT NULL DEFAULT 0,
-  io_chars         INTEGER NOT NULL DEFAULT 0,
-  items_count      INTEGER NOT NULL DEFAULT 0,
-  turns            INTEGER NOT NULL DEFAULT 0,
-  source           TEXT,
-  covers           TEXT,
-  UNIQUE (agent, native_id)
-);
-CREATE INDEX IF NOT EXISTS segments_session ON segments(session_id, position);
-CREATE TABLE IF NOT EXISTS items (
-  id           INTEGER PRIMARY KEY,
-  segment_id   TEXT NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
-  ord          INTEGER NOT NULL,
-  turn         INTEGER NOT NULL,
-  kind         TEXT NOT NULL,
-  text         TEXT,
-  tool_name    TEXT,
-  tool_call_id TEXT,
-  marker       TEXT,
-  tool_input   TEXT,
-  tool_output  TEXT,
-  tool_error   INTEGER,
-  chars        INTEGER NOT NULL,
-  io_chars     INTEGER NOT NULL DEFAULT 0,
-  ts           INTEGER,
-  source_ref   TEXT NOT NULL,
-  UNIQUE (segment_id, source_ref)
-);
-CREATE INDEX IF NOT EXISTS items_seg_ord ON items(segment_id, ord);
-CREATE INDEX IF NOT EXISTS items_seg_call ON items(segment_id, tool_call_id);
-CREATE TABLE IF NOT EXISTS summaries (
-  id          INTEGER PRIMARY KEY,
-  session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  upto_item   INTEGER NOT NULL,
-  method      TEXT NOT NULL CHECK (method IN ('claude_compact','llm','digest')),
-  model       TEXT,
-  text        TEXT NOT NULL,
-  chars       INTEGER NOT NULL,
-  created_at  INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS launches (
-  id          INTEGER PRIMARY KEY,
-  session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  agent       TEXT NOT NULL,
-  cwd         TEXT NOT NULL,
-  started_at  INTEGER NOT NULL,
-  native_id   TEXT
-);
-CREATE TABLE IF NOT EXISTS ingest_state (
-  path    TEXT PRIMARY KEY,
-  agent   TEXT NOT NULL,
-  inode   INTEGER NOT NULL,
-  size    INTEGER NOT NULL,
-  offset  INTEGER NOT NULL,
-  mtime   INTEGER NOT NULL
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
-  text, marker, tool_output, content='items', content_rowid='id'
-);
-CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
-  INSERT INTO items_fts(rowid, text, marker, tool_output)
-  VALUES (new.id, new.text, new.marker, substr(new.tool_output, 1, 4000));
-END;
-CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
-  INSERT INTO items_fts(items_fts, rowid, text, marker, tool_output)
-  VALUES ('delete', old.id, old.text, old.marker, substr(old.tool_output, 1, 4000));
-END;
-CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF text, marker, tool_output ON items BEGIN
-  INSERT INTO items_fts(items_fts, rowid, text, marker, tool_output)
-  VALUES ('delete', old.id, old.text, old.marker, substr(old.tool_output, 1, 4000));
-  INSERT INTO items_fts(rowid, text, marker, tool_output)
-  VALUES (new.id, new.text, new.marker, substr(new.tool_output, 1, 4000));
-END;
-"#;
-
-const MEMORY_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS memory_pages (
-  path             TEXT PRIMARY KEY,
-  id               TEXT NOT NULL,
-  tier             TEXT NOT NULL CHECK (tier IN ('curated','episode')),
-  title            TEXT NOT NULL,
-  description      TEXT NOT NULL DEFAULT '',
-  kind             TEXT NOT NULL DEFAULT 'fact',
-  scope            TEXT NOT NULL DEFAULT 'global',
-  agent            TEXT NOT NULL DEFAULT 'any',
-  status           TEXT NOT NULL DEFAULT 'active',
-  pinned           INTEGER NOT NULL DEFAULT 1,
-  is_index         INTEGER NOT NULL DEFAULT 0,
-  salience         REAL NOT NULL DEFAULT 1.0,
-  access_count     INTEGER NOT NULL DEFAULT 0,
-  last_accessed_at INTEGER,
-  created_at       INTEGER NOT NULL,
-  modified_at      INTEGER NOT NULL,
-  expires_at       INTEGER,
-  mtime            INTEGER NOT NULL,
-  size             INTEGER NOT NULL,
-  content_hash     TEXT NOT NULL,
-  origin_session   TEXT,
-  tags_text        TEXT NOT NULL DEFAULT '',
-  body             TEXT NOT NULL,
-  folded_text      TEXT NOT NULL,
-  embedding        BLOB,
-  embedding_model  TEXT,
-  workspace        TEXT NOT NULL DEFAULT 'personal',
-  author           TEXT NOT NULL DEFAULT '',
-  confirmations    INTEGER NOT NULL DEFAULT 1,
-  remote_version   INTEGER NOT NULL DEFAULT 0,
-  verified_at      INTEGER
-);
-CREATE INDEX IF NOT EXISTS memory_pages_id ON memory_pages(id);
-CREATE INDEX IF NOT EXISTS memory_pages_scope ON memory_pages(scope, status);
-CREATE TABLE IF NOT EXISTS memory_file_hashes (
-  page_path TEXT PRIMARY KEY REFERENCES memory_pages(path) ON DELETE CASCADE,
-  file_hash TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS memory_tags (
-  page_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
-  tag       TEXT NOT NULL,
-  PRIMARY KEY (page_path, tag)
-);
-CREATE INDEX IF NOT EXISTS memory_tags_tag ON memory_tags(tag);
-CREATE TABLE IF NOT EXISTS memory_projects (
-  page_path   TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
-  project_key TEXT NOT NULL,
-  PRIMARY KEY (page_path, project_key)
-);
-CREATE INDEX IF NOT EXISTS memory_projects_key ON memory_projects(project_key);
-CREATE TABLE IF NOT EXISTS memory_links (
-  from_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
-  to_target TEXT NOT NULL,
-  to_path   TEXT,
-  PRIMARY KEY (from_path, to_target)
-);
-CREATE INDEX IF NOT EXISTS memory_links_to ON memory_links(to_path);
-CREATE TABLE IF NOT EXISTS memory_access_log (
-  id        INTEGER PRIMARY KEY,
-  page_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
-  ts        INTEGER NOT NULL,
-  signal    TEXT NOT NULL CHECK (signal IN ('query_hit','read','helpful','not_helpful','link_hop'))
-);
-CREATE INDEX IF NOT EXISTS memory_access_log_page_ts ON memory_access_log(page_path, ts);
-CREATE TABLE IF NOT EXISTS memory_capture (
-  session_id       TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-  last_item_id     INTEGER NOT NULL DEFAULT 0,
-  last_turns       INTEGER NOT NULL DEFAULT 0,
-  llm_last_item_id INTEGER NOT NULL DEFAULT 0,
-  llm_last_turns   INTEGER NOT NULL DEFAULT 0,
-  captured_at      INTEGER NOT NULL,
-  method           TEXT NOT NULL CHECK (method IN ('zero_llm','llm')),
-  episode_path     TEXT
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-  title, description, tags_text, folded_text,
-  content='memory_pages', content_rowid='rowid',
-  tokenize='porter unicode61'
-);
-CREATE TRIGGER IF NOT EXISTS memory_ai AFTER INSERT ON memory_pages BEGIN
-  INSERT INTO memory_fts(rowid, title, description, tags_text, folded_text)
-  VALUES (new.rowid, new.title, new.description, new.tags_text, new.folded_text);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_ad AFTER DELETE ON memory_pages BEGIN
-  INSERT INTO memory_fts(memory_fts, rowid, title, description, tags_text, folded_text)
-  VALUES ('delete', old.rowid, old.title, old.description, old.tags_text, old.folded_text);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE OF title, description, tags_text, folded_text ON memory_pages BEGIN
-  INSERT INTO memory_fts(memory_fts, rowid, title, description, tags_text, folded_text)
-  VALUES ('delete', old.rowid, old.title, old.description, old.tags_text, old.folded_text);
-  INSERT INTO memory_fts(rowid, title, description, tags_text, folded_text)
-  VALUES (new.rowid, new.title, new.description, new.tags_text, new.folded_text);
-END;
-"#;
-
-const WORKSPACE_SCHEMA: &str = r#"
-CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_memory_pages_workspace ON memory_pages(workspace, status);
-CREATE TABLE IF NOT EXISTS memory_topics (
-  page_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
-  topic     TEXT NOT NULL,
-  PRIMARY KEY (page_path, topic)
-);
-CREATE INDEX IF NOT EXISTS idx_memory_topics_topic ON memory_topics(topic);
-CREATE TABLE IF NOT EXISTS shared_sessions_cache (
-  id              TEXT PRIMARY KEY,
-  workspace       TEXT NOT NULL,
-  title           TEXT NOT NULL,
-  summary         TEXT NOT NULL DEFAULT '',
-  topics_json     TEXT NOT NULL DEFAULT '[]',
-  shared_by       TEXT NOT NULL DEFAULT '',
-  access_mode     TEXT NOT NULL DEFAULT 'ro' CHECK (access_mode IN ('ro','rw')),
-  locked_by       TEXT,
-  lock_expires_at INTEGER,
-  version         INTEGER NOT NULL DEFAULT 1,
-  turns_json      TEXT NOT NULL DEFAULT '[]',
-  tools_included  INTEGER NOT NULL DEFAULT 0,
-  updated_at      INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_shared_sessions_cache_ws ON shared_sessions_cache(workspace, updated_at DESC);
-"#;
-
-/// Side questions (`/btw`, `/side`) asked inside a session, outside its main dialog. `segment_id`
-/// is the parent segment, without a foreign key: a side thread can be read before its parent.
-/// Rows stay when the native file is gone (Agy deletes its side databases).
-const SIDE_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS side_questions (
-  id         TEXT PRIMARY KEY,
-  segment_id TEXT NOT NULL,
-  agent      TEXT NOT NULL,
-  asked_at   INTEGER,
-  question   TEXT NOT NULL,
-  answer     TEXT,
-  source     TEXT NOT NULL,
-  source_mtime INTEGER
-);
-CREATE TABLE IF NOT EXISTS purged_side_parents (segment_id TEXT PRIMARY KEY);
-CREATE INDEX IF NOT EXISTS side_questions_segment ON side_questions(segment_id, asked_at);
-CREATE VIRTUAL TABLE IF NOT EXISTS side_fts USING fts5(
-  question, answer, content='side_questions', content_rowid='rowid'
-);
-CREATE TRIGGER IF NOT EXISTS side_ai AFTER INSERT ON side_questions BEGIN
-  INSERT INTO side_fts(rowid, question, answer) VALUES (new.rowid, new.question, new.answer);
-END;
-CREATE TRIGGER IF NOT EXISTS side_ad AFTER DELETE ON side_questions BEGIN
-  INSERT INTO side_fts(side_fts, rowid, question, answer) VALUES ('delete', old.rowid, old.question, old.answer);
-END;
-CREATE TRIGGER IF NOT EXISTS side_au AFTER UPDATE OF question, answer ON side_questions BEGIN
-  INSERT INTO side_fts(side_fts, rowid, question, answer) VALUES ('delete', old.rowid, old.question, old.answer);
-  INSERT INTO side_fts(rowid, question, answer) VALUES (new.rowid, new.question, new.answer);
-END;
-CREATE TRIGGER IF NOT EXISTS segment_side_ad AFTER DELETE ON segments BEGIN
-  INSERT OR IGNORE INTO purged_side_parents(segment_id) VALUES (old.id);
-  DELETE FROM side_questions WHERE segment_id=old.id;
-END;
-"#;
-
-/// `PRAGMA user_version` of the current schema. 0 = a store created before versioning (v1).
-const SCHEMA_VERSION: i64 = 9;
-
-fn migrate_v9(conn: &Connection) -> Result<()> {
-    add_column(conn, "sessions", "kind", "TEXT NOT NULL DEFAULT 'chat' CHECK(kind IN ('chat','crew','role'))")?;
-    add_column(conn, "sessions", "parent_id", "TEXT REFERENCES sessions(id) ON DELETE CASCADE")?;
-    add_column(conn, "sessions", "role", "TEXT")?;
-    conn.execute_batch(include_str!("legacy_crew_schema.sql"))?;
-    Ok(())
-}
-
-/// v1 -> v2: session visibility (`hidden`, `keep`), segment `source`, and the fixed user/injected
-/// classification. Items of segments whose transcript still exists are dropped, so the next
-/// ingest rebuilds them from offset 0. Segments whose transcript is gone keep their items: the
-/// store may hold the only copy. Summaries of rebuilt sessions refer to old item ids and are
-/// dropped. The caller holds the transaction.
-fn migrate_v2(conn: &Connection) -> Result<()> {
-    add_column(conn, "sessions", "hidden", "TEXT")?;
-    add_column(conn, "sessions", "keep", "INTEGER NOT NULL DEFAULT 0")?;
-    add_column(conn, "segments", "source", "TEXT")?;
-    let segs: Vec<(String, String)> = {
-        let mut st = conn.prepare("SELECT id, transcript_path FROM segments")?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-    };
-    for (id, path) in segs.iter().filter(|(_, p)| Path::new(p).exists()) {
-        conn.execute("DELETE FROM summaries WHERE session_id = (SELECT session_id FROM segments WHERE id=?1)", [id])?;
-        conn.execute("DELETE FROM items WHERE segment_id=?1", [id])?;
-        conn.execute(
-            "UPDATE segments SET dialog_chars=0, marker_chars=0, io_chars=0, items_count=0, turns=0 WHERE id=?1",
-            [id],
-        )?;
-        conn.execute("DELETE FROM ingest_state WHERE path=?1", [path])?;
-    }
-    Ok(())
-}
-
-/// v2 -> v3: `segments.covers`, what a frag transfer gave its segment (the last item of each
-/// segment it held). Transfers made before v3 recorded nothing; they are taken to have held what
-/// the other segments of their session wrote up to the transfer. Coming from v1 (`backfill`
-/// false), the items are gone until the next ingest rebuilds them: those transfers keep no record
-/// of coverage. The caller holds the transaction.
-fn migrate_v3(conn: &Connection, backfill: bool) -> Result<()> {
-    add_column(conn, "segments", "covers", "TEXT")?;
-    if !backfill {
-        return Ok(());
-    }
-    let transfers: Vec<(String, String, i64)> = {
-        let mut st = conn.prepare(
-            "SELECT id, session_id, started_at FROM segments
-             WHERE origin='transferred' AND covers IS NULL AND session_id IS NOT NULL AND started_at IS NOT NULL",
-        )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
-    };
-    let mut marks = conn.prepare(
-        "SELECT g.id, MAX(i.ord) FROM segments g JOIN items i ON i.segment_id = g.id
-         WHERE g.session_id=?1 AND g.id != ?2 AND i.ts <= ?3 GROUP BY g.id",
-    )?;
-    for (id, sid, at) in transfers {
-        let covers: HashMap<String, i64> =
-            marks.query_map(params![sid, id, at], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        conn.execute("UPDATE segments SET covers=?2 WHERE id=?1", params![id, serde_json::to_string(&covers)?])?;
-    }
-    Ok(())
-}
-
-/// Upgrades an existing store to `SCHEMA_VERSION`, once even when several frag processes start
-/// together: the version is read again under an IMMEDIATE transaction.
-fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
-    // VACUUM INTO cannot run inside a transaction, so the copy is taken first and dropped again
-    // when another process has migrated meanwhile.
-    let bak = match path {
-        Some(p) => Some(backup(conn, p, version)?),
-        None => None,
-    };
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let now: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if now >= SCHEMA_VERSION {
-        drop(tx);
-        if let Some(b) = bak {
-            let _ = std::fs::remove_file(b);
-        }
-        return Ok(());
-    }
-    if now < 2 {
-        migrate_v2(&tx)?;
-    }
-    if now < 3 {
-        migrate_v3(&tx, now >= 2)?;
-    }
-    if now < 4 {
-        // v4: `sessions.named`, a title the user gave in frag (`frag new --title`, the New
-        // dialog). Earlier sessions follow their segments' titles.
-        add_column(&tx, "sessions", "named", "INTEGER NOT NULL DEFAULT 0")?;
-        tx.execute_batch(SYNC_ALL_TITLES)?;
-    }
-    if now < 5 {
-        // Read Claude folder changes already present in cached transcripts. Keep the
-        // indexed items and each transfer's import offset.
-        tx.execute("DELETE FROM ingest_state WHERE agent='claude'", [])?;
-    }
-    if now < 6 {
-        // v6: purely additive memory index, links, access log, capture state, and FTS5.
-        tx.execute_batch(MEMORY_SCHEMA)?;
-    }
-    // A pre-consolidation v7 store (`consolidate_v7`) gets the missing v7 columns too.
-    if now < 7 || !v7_complete(&tx)? {
-        migrate_v7(&tx)?;
-    }
-    if now < 8 {
-        // Re-read Codex headers so a side rollout indexed by v7 can be reclassified.
-        tx.execute_batch(SIDE_SCHEMA)?;
-        tx.execute("UPDATE ingest_state SET offset=0, mtime=-1 WHERE agent='codex'", [])?;
-    }
-    if now < 9 {
-        migrate_v9(&tx)?;
-    }
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// v6 -> v7: workspace attribution columns on `sessions` and `memory_pages`, `memory_topics`,
-/// and local `shared_sessions_cache`.
-fn migrate_v7(conn: &Connection) -> Result<()> {
-    add_column(conn, "sessions", "workspace", "TEXT NOT NULL DEFAULT 'personal'")?;
-    add_column(conn, "sessions", "share_mode", "TEXT NOT NULL DEFAULT 'private'")?;
-    add_column(conn, "sessions", "remote_snap_id", "TEXT")?;
-    add_column(conn, "sessions", "remote_version", "INTEGER NOT NULL DEFAULT 0")?;
-    add_column(conn, "sessions", "last_synced_item_id", "INTEGER NOT NULL DEFAULT 0")?;
-    add_column(conn, "sessions", "sync_status", "TEXT NOT NULL DEFAULT ''")?;
-    add_column(conn, "sessions", "redact_on_push", "INTEGER NOT NULL DEFAULT 0")?;
-    add_column(conn, "memory_pages", "workspace", "TEXT NOT NULL DEFAULT 'personal'")?;
-    add_column(conn, "memory_pages", "author", "TEXT NOT NULL DEFAULT ''")?;
-    add_column(conn, "memory_pages", "confirmations", "INTEGER NOT NULL DEFAULT 1")?;
-    add_column(conn, "memory_pages", "remote_version", "INTEGER NOT NULL DEFAULT 0")?;
-    add_column(conn, "memory_pages", "verified_at", "INTEGER")?;
-    add_column(conn, "memory_capture", "llm_last_item_id", "INTEGER NOT NULL DEFAULT 0")?;
-    add_column(conn, "memory_capture", "llm_last_turns", "INTEGER NOT NULL DEFAULT 0")?;
-    conn.execute(
-        "UPDATE memory_capture
-         SET llm_last_item_id = last_item_id, llm_last_turns = last_turns
-         WHERE method = 'llm' AND llm_last_item_id = 0 AND llm_last_turns = 0",
-        [],
-    )?;
-    conn.execute_batch(WORKSPACE_SCHEMA)?;
-    Ok(())
-}
-
-/// Consolidates pre-consolidation `v7` stores that already bumped `user_version = 7` before the
-/// 7 workspace/sync columns on `sessions` or `memory_capture.llm_last_*` watermarks were added.
-fn consolidate_v7(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
-    if v7_complete(conn)? {
-        return Ok(());
-    }
-    let bak = match path {
-        Some(p) => Some(backup(conn, p, version)?),
-        None => None,
-    };
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let still_missing: bool = tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='workspace')
-             OR NOT EXISTS(SELECT 1 FROM pragma_table_info('memory_capture') WHERE name='llm_last_turns')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !still_missing {
-        drop(tx);
-        if let Some(b) = bak {
-            let _ = std::fs::remove_file(b);
-        }
-        return Ok(());
-    }
-    migrate_v7(&tx)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Whether the store has the consolidated v7 columns (`sessions.workspace`,
-/// `memory_capture.llm_last_turns`).
-fn v7_complete(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='workspace')
-            AND EXISTS(SELECT 1 FROM pragma_table_info('memory_capture') WHERE name='llm_last_turns')",
-        [],
-        |r| r.get(0),
-    )?)
-}
-
-/// Copies the store to `<db>.v<version>-<epoch>-<pid>[-n].bak`, readable by the owner only (it
-/// holds full transcripts, like the store).
-fn backup(conn: &Connection, db: &Path, version: i64) -> Result<String> {
-    let stem = format!("{}.v{}-{}-{}", db.display(), version.max(1), now_ms() / 1000, std::process::id());
-    let bak = (0..)
-        .map(|n| if n == 0 { format!("{stem}.bak") } else { format!("{stem}-{n}.bak") })
-        .find(|b| !Path::new(b).exists())
-        .expect("unbounded range");
-    conn.execute("VACUUM INTO ?1", [&bak]).with_context(|| format!("backing up the store to {bak}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(bak)
-}
-
-fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
-    let has: bool = conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
-        [column],
-        |r| r.get(0),
-    )?;
-    if !has {
-        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
-    }
-    Ok(())
-}
+const SCHEMA_VERSION: i64 = 10;
+const SCHEMA: &str = include_str!("schema.sql");
 
 /// Model, effort and when it was last in use (ms).
 pub type LastChoice = (Option<String>, Option<String>, i64);
@@ -521,7 +35,6 @@ pub struct Store {
 #[derive(Clone, Debug)]
 pub struct IngestState {
     pub path: String,
-    pub agent: AgentKind,
     pub inode: i64,
     pub size: i64,
     pub offset: i64,
@@ -553,11 +66,7 @@ pub struct SegmentRow {
     pub git_branch: Option<String>,
     pub started_at: Option<i64>,
     pub last_activity_at: Option<i64>,
-    #[cfg(test)]
-    pub items_count: i64,
     pub turns: i64,
-    /// Legacy transfers with coverage metadata keep the logical session's title.
-    pub legacy_coverage: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -747,7 +256,7 @@ impl DatabaseFile {
     }
 
     fn resolve(path: &Path, create: bool) -> Result<Self> {
-        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        use std::os::unix::fs::MetadataExt;
         let name = path.file_name().context("missing database file name")?;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         if create && !parent.exists() { std::fs::create_dir_all(parent)?; }
@@ -768,20 +277,73 @@ impl DatabaseFile {
         ensure!(!meta.is_symlink(), "database file must not be a symlink: {}", path.display());
         ensure!(meta.is_file(), "expected a regular database file at {}", path.display());
         ensure!(meta.nlink() == 1, "database file must have no other hard links: {}", path.display());
-        if create && meta.mode() & 0o7777 != 0o600 {
-            let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-            if unsafe { libc::fchmodat(libc::AT_FDCWD, name.as_ptr(), 0o600, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-                return Err(std::io::Error::last_os_error()).with_context(|| format!("setting permissions on {}", path.display()));
-            }
-        }
         Ok(Self { path, meta })
     }
 
-    pub(crate) fn path(&self) -> &Path { &self.path }
+    fn needs_schema(&self) -> Result<bool> {
+        use rusqlite::OpenFlags;
+        let sidecar = |suffix: &str| {
+            let mut path = self.path.clone().into_os_string();
+            path.push(suffix);
+            std::path::PathBuf::from(path)
+        };
+        let wal = sidecar("-wal");
+        if !wal.try_exists()? {
+            // A plain read-only SQLite connection can create WAL sidecars even for a
+            // checkpointed database. In immutable mode SQLite only reads the main file.
+            return needs_schema(&self.connect_uri("immutable=1")?);
+        }
+        if sidecar("-shm").try_exists()? {
+            let result = self.connect_uri("readonly_shm=1").and_then(|conn| needs_schema(&conn));
+            match result {
+                Err(ref err) if err.is::<rusqlite::Error>() => {}
+                result => return result,
+            }
+        }
+        // An orphaned WAL can contain the committed version and schema. Let SQLite
+        // recover its index in a private snapshot so it cannot create a live -shm.
+        let temp = tempfile::tempdir()?;
+        let copy = temp.path().join("probe.db");
+        std::fs::copy(&self.path, &copy)?;
+        std::fs::copy(wal, temp.path().join("probe.db-wal"))?;
+        needs_schema(&Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?)
+    }
+
+    fn connect_uri(&self, query: &str) -> Result<Connection> {
+        use std::fmt::Write as _;
+        use std::os::unix::ffi::OsStrExt;
+        use rusqlite::OpenFlags;
+        let mut uri = String::from("file:");
+        for &b in self.path.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+                uri.push(char::from(b));
+            } else {
+                write!(uri, "%{b:02X}").expect("writing to a String");
+            }
+        }
+        uri.push('?');
+        uri.push_str(query);
+        self.connect_at(Path::new(&uri), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
+    }
+
+    fn set_private_permissions(&self) -> Result<()> {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        if self.meta.mode() & 0o7777 != 0o600 {
+            let name = std::ffi::CString::new(self.path.as_os_str().as_bytes())?;
+            if unsafe { libc::fchmodat(libc::AT_FDCWD, name.as_ptr(), 0o600, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| format!("setting permissions on {}", self.path.display()));
+            }
+        }
+        Ok(())
+    }
 
     pub(crate) fn connect(&self, flags: rusqlite::OpenFlags) -> Result<Connection> {
+        self.connect_at(&self.path, flags)
+    }
+
+    fn connect_at(&self, path: &Path, flags: rusqlite::OpenFlags) -> Result<Connection> {
         use std::os::unix::fs::MetadataExt;
-        let conn = Connection::open_with_flags(&self.path, flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        let conn = Connection::open_with_flags(path, flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)
             .with_context(|| format!("opening {}", self.path.display()))?;
         let opened = std::fs::symlink_metadata(&self.path)?;
         ensure!((opened.dev(), opened.ino(), opened.nlink()) == (self.meta.dev(), self.meta.ino(), 1),
@@ -790,11 +352,30 @@ impl DatabaseFile {
     }
 }
 
+fn needs_schema(conn: &Connection) -> Result<bool> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(false);
+    }
+    if version > SCHEMA_VERSION {
+        bail!("database version {version} is newer than supported version {SCHEMA_VERSION}");
+    }
+    if version == 0 && !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table')", [], |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(true);
+    }
+    bail!("old database version {version}. Your history stays where it is. Run \"frag reset\" to set it aside and start a new one.")
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
         let db = DatabaseFile::resolve(path, true)?;
-        let conn = db.connect(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        Self::init(conn, Some(db.path()))
+        let new = db.needs_schema()?;
+        let conn = db.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.set_private_permissions()?;
+        Self::init(conn, new)
     }
 
     pub fn immediate_tx(&self) -> Result<Transaction<'_>> {
@@ -803,41 +384,42 @@ impl Store {
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?, None)
+        Self::init(Connection::open_in_memory()?, true)
     }
 
-    fn init(conn: Connection, path: Option<&Path>) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let existed: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !existed {
-            conn.execute_batch(SCHEMA)?;
-            conn.execute_batch(MEMORY_SCHEMA)?;
-            conn.execute_batch(WORKSPACE_SCHEMA)?;
-            conn.execute_batch(SIDE_SCHEMA)?;
-            migrate_v9(&conn)?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else {
-            conn.execute_batch(SCHEMA)?;
-            if version < SCHEMA_VERSION {
-                upgrade(&conn, path, version)?;
-            } else {
-                consolidate_v7(&conn, path, version)?;
-                conn.execute_batch(WORKSPACE_SCHEMA)?;
-                conn.execute_batch(SIDE_SCHEMA)?;
+    fn init(conn: Connection, new: bool) -> Result<Self> {
+        let store = Store { conn };
+        store.conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        store.conn.pragma_update(None, "foreign_keys", "ON")?;
+        if new {
+            let tx = store.immediate_tx()?;
+            if needs_schema(&tx)? {
+                tx.execute_batch(SCHEMA)?;
+                store.set_index_since(now_ms())?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
-            // Also install additive memory and crew tables on the first open after an upgrade.
-            conn.execute_batch(MEMORY_SCHEMA)?;
-            conn.execute_batch(include_str!("legacy_crew_schema.sql"))?;
+            tx.commit()?;
         }
-        Ok(Store { conn })
+        store.conn.pragma_update(None, "journal_mode", "WAL")?;
+        store.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Enter WAL read mode before returning so SQLite keeps the inode's shared lock.
+        // Subsequent probes of the same inode then defer closing their descriptors.
+        store.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+        Ok(store)
+    }
+
+    pub fn index_since(&self) -> Result<i64> {
+        let value: String = self.conn.query_row("SELECT value FROM meta WHERE key='index_since'", [], |r| r.get(0))?;
+        value.parse().context("invalid index_since in frag database")
+    }
+
+    pub fn set_index_since(&self, ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('index_since', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [ms.to_string()],
+        )?;
+        Ok(())
     }
 
     // ---------- ingest state ----------
@@ -846,16 +428,15 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT path, agent, inode, size, offset, mtime FROM ingest_state WHERE path=?1",
+                "SELECT path, inode, size, offset, mtime FROM ingest_state WHERE path=?1",
                 [path],
                 |r| {
                     Ok(IngestState {
                         path: r.get(0)?,
-                        agent: AgentKind::parse(&r.get::<_, String>(1)?).unwrap_or(AgentKind::Claude),
-                        inode: r.get(2)?,
-                        size: r.get(3)?,
-                        offset: r.get(4)?,
-                        mtime: r.get(5)?,
+                        inode: r.get(1)?,
+                        size: r.get(2)?,
+                        offset: r.get(3)?,
+                        mtime: r.get(4)?,
                     })
                 },
             )
@@ -864,10 +445,10 @@ impl Store {
 
     pub fn put_ingest_state(&self, s: &IngestState) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO ingest_state (path, agent, inode, size, offset, mtime) VALUES (?1,?2,?3,?4,?5,?6)
-             ON CONFLICT(path) DO UPDATE SET agent=excluded.agent, inode=excluded.inode, size=excluded.size,
+            "INSERT INTO ingest_state (path, inode, size, offset, mtime) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(path) DO UPDATE SET inode=excluded.inode, size=excluded.size,
              offset=excluded.offset, mtime=excluded.mtime",
-            params![s.path, s.agent.as_str(), s.inode, s.size, s.offset, s.mtime],
+            params![s.path, s.inode, s.size, s.offset, s.mtime],
         )?;
         Ok(())
     }
@@ -897,8 +478,7 @@ impl Store {
                git_branch = COALESCE(?6, git_branch),
                started_at = COALESCE(started_at, ?7),
                last_activity_at = MAX(COALESCE(last_activity_at, ?8), COALESCE(?8, last_activity_at)),
-               context_tokens = COALESCE(?9, context_tokens),
-               source = COALESCE(source, ?10)
+               source = COALESCE(source, ?9)
              WHERE id = ?1",
             params![
                 id,
@@ -909,7 +489,6 @@ impl Store {
                 m.git_branch,
                 m.started_at,
                 m.last_activity_at,
-                m.context_tokens,
                 m.source
             ],
         )?;
@@ -960,7 +539,6 @@ impl Store {
                dialog_chars = (SELECT COALESCE(SUM(chars),0) FROM items WHERE segment_id=?1 AND kind IN ('user','assistant')),
                marker_chars = (SELECT COALESCE(SUM(chars),0) FROM items WHERE segment_id=?1 AND kind='tool'),
                io_chars     = (SELECT COALESCE(SUM(io_chars),0) FROM items WHERE segment_id=?1),
-               items_count  = (SELECT COUNT(*) FROM items WHERE segment_id=?1),
                turns        = (SELECT COALESCE(MAX(turn),0) FROM items WHERE segment_id=?1)
              WHERE id=?1",
             [segment_id],
@@ -1152,16 +730,16 @@ impl Store {
     pub fn is_crew_native(&self, agent: AgentKind, native_id: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM crew_native_sessions WHERE agent=?1 AND native_id=?2)
-                 OR EXISTS(SELECT 1 FROM crew_roles WHERE agent=?1 AND native_id=?2)",
+",
             params![agent.as_str(), native_id],
             |r| r.get(0),
         )?)
     }
 
 
-    /// Stores the side questions asked in the conversation `parent_native_id` of `agent`, read
-    /// from `source`. Re-reading a question updates it; a known answer is never cleared.
-    pub fn upsert_side_questions(&self, agent: AgentKind, parent_native_id: &str, source: &str, source_mtime: Option<i64>, qas: &[SideQa]) -> Result<usize> {
+    /// Stores the side questions asked in the conversation `parent_native_id` of `agent`.
+    /// Re-reading a question updates it; a known answer is never cleared.
+    pub fn upsert_side_questions(&self, agent: AgentKind, parent_native_id: &str, source_mtime: Option<i64>, qas: &[SideQa]) -> Result<usize> {
         if qas.is_empty() {
             return Ok(0);
         }
@@ -1170,18 +748,18 @@ impl Store {
         let mut written = 0;
         {
             let mut st = tx.prepare_cached(
-                "INSERT INTO side_questions (id, segment_id, agent, asked_at, question, answer, source, source_mtime)
-                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8
+                "INSERT INTO side_questions (id, segment_id, agent, asked_at, question, answer, source_mtime)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7
                  WHERE NOT EXISTS (SELECT 1 FROM purged_side_parents WHERE segment_id=?2)
                  ON CONFLICT(id) DO UPDATE SET segment_id=excluded.segment_id,
                    asked_at=COALESCE(excluded.asked_at, asked_at), question=excluded.question,
-                   answer=COALESCE(excluded.answer, answer), source=excluded.source,
+                   answer=COALESCE(excluded.answer, answer),
                    source_mtime=COALESCE(excluded.source_mtime, source_mtime)
                  WHERE source_mtime IS NULL OR excluded.source_mtime >= source_mtime",
             )?;
             for qa in qas {
                 let id = format!("{}:{}", agent.as_str(), qa.key);
-                written += st.execute(params![id, seg, agent.as_str(), qa.asked_at, qa.question, qa.answer, source, source_mtime])?;
+                written += st.execute(params![id, seg, agent.as_str(), qa.asked_at, qa.question, qa.answer, source_mtime])?;
             }
         }
         tx.commit()?;
@@ -1265,7 +843,7 @@ impl Store {
              JOIN side_questions q ON q.rowid = side_fts.rowid
              JOIN segments g ON g.id = q.segment_id
              JOIN sessions s ON s.id = g.session_id
-             WHERE side_fts MATCH ?1 AND s.kind='chat' AND s.status != 'trashed'{extra_where} {}
+             WHERE side_fts MATCH ?1 AND s.status != 'trashed'{extra_where} {}
              ORDER BY rank LIMIT {limit}",
             if include_hidden { "" } else { "AND s.hidden IS NULL" },
         );
@@ -1377,7 +955,7 @@ impl Store {
 
     pub fn session_by_remote_snap(&self, workspace: &str, snap_id: &str) -> Result<Option<SessionRow>> {
         let mut rows = self.query_sessions(
-            "WHERE s.kind='chat' AND s.workspace = ?1 AND s.remote_snap_id = ?2 AND s.status != 'trashed'",
+            "WHERE s.workspace = ?1 AND s.remote_snap_id = ?2 AND s.status != 'trashed'",
             &[&workspace, &snap_id],
             Some(1),
         )?;
@@ -1397,7 +975,7 @@ impl Store {
         let mut counts = [0usize; 4];
         let mut st = self.conn.prepare(
             "SELECT status, hidden IS NOT NULL, COUNT(*) FROM sessions
-             WHERE (?1 IS NULL OR workspace = ?1) AND kind='chat'
+             WHERE (?1 IS NULL OR workspace = ?1)
              GROUP BY status, hidden IS NOT NULL",
         )?;
         let rows = st.query_map([workspace], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?)))?;
@@ -1418,8 +996,26 @@ impl Store {
     /// True for a crew or one of its role sessions.
     pub fn is_crew_session(&self, sid: &str) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND kind IN ('crew','role'))",
+            "SELECT EXISTS(SELECT 1 FROM crews WHERE session_id=?1)",
             [sid], |r| r.get(0))?)
+    }
+
+    /// Claims a link for this native id and moves the segment in the same transaction.
+    pub fn attach_agent_link(&self, agent: AgentKind, native_id: &str, marker: Option<&str>, segment: &str) -> Result<Option<String>> {
+        let tx = self.immediate_tx()?;
+        let matched: Option<(String, String)> = tx.query_row(
+            "SELECT link, session_id FROM agent_links WHERE agent=?1
+             AND (native_id=?2 OR (link=?3 AND native_id IS NULL))
+             ORDER BY native_id IS NOT NULL DESC, created_at DESC, link LIMIT 1",
+            params![agent.as_str(), native_id, marker], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        let Some((link, session)) = matched else { return Ok(None) };
+        tx.execute("UPDATE agent_links SET native_id=?2 WHERE link=?1 AND native_id IS NULL", params![link, native_id])?;
+        if !tx.query_row("SELECT session_id IS ?2 FROM segments WHERE id=?1", params![segment, session], |r| r.get::<_, bool>(0))? {
+            self.attach_segment(segment, &session)?;
+        }
+        tx.commit()?;
+        Ok(Some(session))
     }
 
     /// Moves a segment to the end of a session. An external session left empty is deleted.
@@ -1498,7 +1094,7 @@ impl Store {
         let mut st = self.conn.prepare(
             "SELECT g.id, g.session_id FROM segments g
              WHERE g.session_id IS NOT NULL AND (g.title IS NULL OR trim(g.title) = '')
-               AND g.origin = 'native' AND g.import_bytes = 0 AND g.transferred_from IS NULL AND g.covers IS NULL
+               AND g.origin = 'native' AND g.import_bytes = 0 AND g.transferred_from IS NULL
                AND EXISTS (SELECT 1 FROM items i WHERE i.segment_id = g.id AND i.kind = 'user')",
         )?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1522,7 +1118,6 @@ impl Store {
     pub fn refresh_hidden(&self, session_id: &str) -> Result<()> {
         let eligible: bool = self.conn.query_row(
             "SELECT s.origin='external' AND s.keep=0
-                    AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.session_id=s.id)
              FROM sessions s WHERE s.id=?1",
             [session_id],
             |r| r.get(0),
@@ -1561,7 +1156,7 @@ impl Store {
         // A copy verdict stays while the session's own rules find nothing; refresh_copies owns it.
         self.conn.execute(
             "UPDATE sessions SET hidden = CASE WHEN ?2 IS NULL AND ?3 AND hidden='copy' THEN 'copy' ELSE ?2 END
-             WHERE id=?1 AND kind='chat'",
+             WHERE id=?1",
             params![session_id, reason, eligible],
         )?;
         Ok(())
@@ -1575,10 +1170,9 @@ impl Store {
                 "SELECT s.id,
                         COALESCE((SELECT agent FROM segments WHERE session_id=s.id ORDER BY position LIMIT 1), '')
                           || ' ' || s.cwd,
-                        s.origin='external' AND s.keep=0 AND (s.hidden IS NULL OR s.hidden='copy')
-                          AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.session_id=s.id),
+                        s.origin='external' AND s.keep=0 AND (s.hidden IS NULL OR s.hidden='copy'),
                         s.hidden IS NULL OR s.hidden='copy'
-                 FROM sessions s WHERE s.kind='chat' AND s.status != 'trashed'",
+                 FROM sessions s WHERE s.status != 'trashed'",
             )?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<_>>()?
@@ -1645,7 +1239,7 @@ impl Store {
 
     /// Shows a hidden session for good: the curation rules skip it from now on.
     pub fn set_keep(&self, session_id: &str) -> Result<()> {
-        self.conn.execute("UPDATE sessions SET keep=1, hidden=NULL WHERE id=?1 AND kind='chat'", [session_id])?;
+        self.conn.execute("UPDATE sessions SET keep=1, hidden=NULL WHERE id=?1", [session_id])?;
         Ok(())
     }
 
@@ -1680,7 +1274,7 @@ impl Store {
 
     /// Resolves a full id or a unique prefix.
     pub fn resolve_session(&self, id_or_prefix: &str) -> Result<String> {
-        let mut st = self.conn.prepare_cached("SELECT id FROM sessions WHERE kind='chat' AND id LIKE ?1 || '%' LIMIT 2")?;
+        let mut st = self.conn.prepare_cached("SELECT id FROM sessions WHERE id LIKE ?1 || '%' LIMIT 2")?;
         let ids: Vec<String> = st
             .query_map([id_or_prefix], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -1832,7 +1426,7 @@ impl Store {
              JOIN items i ON i.id = items_fts.rowid
              JOIN segments g ON g.id = i.segment_id
              JOIN sessions s ON s.id = g.session_id
-             WHERE items_fts MATCH ?1 AND s.kind='chat' AND s.status != 'trashed' AND i.kind != 'injected'{extra_where} {} {}
+             WHERE items_fts MATCH ?1 AND s.status != 'trashed' AND i.kind != 'injected'{extra_where} {} {}
              ORDER BY {order} LIMIT {limit}",
             if include_hidden { "" } else { "AND s.hidden IS NULL" },
             match within {
@@ -1933,7 +1527,7 @@ const SESSION_CWD: &str = "COALESCE(
 fn filter_sql(f: &SessionFilter) -> (String, Vec<String>) {
     let statuses = if f.statuses.is_empty() { vec!["active".to_string()] } else { f.statuses.clone() };
     let list = statuses.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",");
-    let mut where_ = format!("WHERE s.kind='chat' AND s.status IN ({list})");
+    let mut where_ = format!("WHERE s.status IN ({list})");
     match f.visibility {
         Visibility::Shown => where_.push_str(" AND s.hidden IS NULL"),
         Visibility::Hidden => where_.push_str(" AND s.hidden IS NOT NULL"),
@@ -1971,7 +1565,7 @@ fn normalize_share_mode(mode: &str) -> Result<&'static str> {
 
 const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, transcript_path, cwd, origin,
     transferred_from, import_bytes, title, model, effort, git_branch, started_at, last_activity_at,
-    turns, items_count, covers IS NOT NULL FROM segments";
+    turns FROM segments";
 
 fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
     Ok(SegmentRow {
@@ -1990,10 +1584,7 @@ fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
         git_branch: r.get(12)?,
         started_at: r.get(13)?,
         last_activity_at: r.get(14)?,
-        #[cfg(test)]
-        items_count: r.get(16)?,
         turns: r.get(15)?,
-        legacy_coverage: r.get(17)?,
     })
 }
 
@@ -2021,8 +1612,7 @@ impl Store {
             "SELECT g.model, COALESCE(g.last_activity_at, g.started_at), g.dialog_chars + g.marker_chars, g.turns
              FROM segments g
              LEFT JOIN sessions s ON s.id = g.session_id
-             WHERE g.agent = ?1 AND COALESCE(s.status, 'active') != 'trashed'
-               AND COALESCE(s.kind, 'chat') = 'chat'",
+             WHERE g.agent = ?1 AND COALESCE(s.status, 'active') != 'trashed'",
         )?;
         let rows = stmt.query_map([agent.as_str()], |r| {
             Ok((
@@ -2132,13 +1722,13 @@ impl Store {
     pub fn list_shared_sessions_cache(&self, workspace: Option<&str>) -> Result<Vec<SharedSessionCacheRow>> {
         if let Some(ws) = workspace {
             let mut st = self.conn.prepare(&format!(
-                "{SHARED_SESSION_SELECT} WHERE workspace = ?1 AND NOT ({LEGACY_CREW_CACHE}) ORDER BY updated_at DESC, id ASC"
+                "{SHARED_SESSION_SELECT} WHERE workspace = ?1 ORDER BY updated_at DESC, id ASC"
             ))?;
             let rows = st.query_map([ws], shared_session_from_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         } else {
             let mut st = self.conn.prepare(&format!(
-                "{SHARED_SESSION_SELECT} WHERE NOT ({LEGACY_CREW_CACHE}) ORDER BY updated_at DESC, id ASC"
+                "{SHARED_SESSION_SELECT} ORDER BY updated_at DESC, id ASC"
             ))?;
             let rows = st.query_map([], shared_session_from_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2182,8 +1772,6 @@ impl Store {
     }
 }
 
-// Legacy crew snapshots and their list-only placeholders are objects.
-const LEGACY_CREW_CACHE: &str = "substr(ltrim(turns_json),1,1) = '{'";
 const SHARED_SESSION_SELECT: &str = "SELECT id, workspace, title, summary, topics_json, shared_by,
     access_mode, locked_by, lock_expires_at, version, turns_json, tools_included, updated_at
     FROM shared_sessions_cache";
@@ -2216,39 +1804,122 @@ mod tests {
     }
 
     #[test]
+    fn old_database_is_refused_untouched() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for version in 0..=9 {
+            for wal in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("frag.db");
+                let conn = Connection::open(&path)?;
+                if wal {
+                    conn.pragma_update(None, "journal_mode", "WAL")?;
+                }
+                conn.execute_batch("CREATE TABLE old_history (text TEXT); INSERT INTO old_history VALUES ('keep me');")?;
+                conn.pragma_update(None, "user_version", version)?;
+                drop(conn);
+                let before = std::fs::read(&path)?;
+                let mode = std::fs::metadata(&path)?.permissions().mode();
+                let err = Store::open(&path).err().expect("old database must be refused");
+                assert!(err.to_string().contains("frag reset"), "{err:#}");
+                assert_eq!(std::fs::read(&path)?, before);
+                assert_eq!(std::fs::metadata(&path)?.permissions().mode(), mode);
+                assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn old_version_in_an_orphaned_wal_is_refused_untouched() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.db");
+        let conn = Connection::open(&source)?;
+        conn.execute_batch("CREATE TABLE old_history (text TEXT); PRAGMA journal_mode=WAL; PRAGMA user_version=9;")?;
+        let target = dir.path().join("orphan.db");
+        let wal = dir.path().join("orphan.db-wal");
+        std::fs::copy(source, &target)?;
+        std::fs::copy(dir.path().join("source.db-wal"), &wal)?;
+        let before = std::fs::read(&target)?;
+        let before_wal = std::fs::read(&wal)?;
+        let err = Store::open(&target).err().expect("orphaned old WAL must be refused");
+        assert!(err.to_string().contains("version 9"), "{err:#}");
+        assert_eq!(std::fs::read(target)?, before);
+        assert_eq!(std::fs::read(wal)?, before_wal);
+        assert!(!dir.path().join("orphan.db-shm").exists());
+        assert!(!dir.path().join("orphan.db-journal").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn new_database_has_every_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("frag.db");
+        drop(Connection::open(&path)?);
+        let store = Store::open(&path)?;
+        let version: i64 = store.conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(version, 10);
+        for name in [
+            "meta", "sessions", "segments", "items", "ingest_state", "items_fts",
+            "agent_links", "outbox", "crews", "crew_roles", "crew_jobs", "crew_events",
+            "crew_inbox", "crew_native_sessions", "memory_pages", "memory_file_hashes",
+            "memory_tags", "memory_projects", "memory_links", "memory_access_log",
+            "memory_capture", "memory_fts", "memory_topics", "shared_sessions_cache",
+            "side_questions", "purged_side_parents", "side_fts",
+        ] {
+            let present: bool = store.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
+                [name], |r| r.get(0),
+            )?;
+            assert!(present, "missing {name}");
+        }
+        for name in ["summaries", "launches", "crew_tasks"] {
+            let present: bool = store.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
+                [name], |r| r.get(0),
+            )?;
+            assert!(!present, "obsolete table {name}");
+        }
+        drop(store);
+        Store::open(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_database_is_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("frag.db");
+        let conn = Connection::open(&path)?;
+        conn.pragma_update(None, "user_version", 42)?;
+        drop(conn);
+        let before = std::fs::read(&path)?;
+        let err = Store::open(&path).err().expect("newer database must be refused");
+        assert!(err.to_string().contains("42"), "{err:#}");
+        assert_eq!(std::fs::read(&path)?, before);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn ordinary_sessions_work_without_a_crew() -> Result<()> {
         let st = Store::open_in_memory()?;
         let dir = tempfile::tempdir()?;
         let paths = crate::config::Paths::with_home(dir.path());
         let meta = SegmentMeta { title: Some("Session".into()), ..Default::default() };
-        let mut sessions = Vec::new();
-        for native_id in ["ordinary", "legacy", "legacy-role"] {
-            let seg = st.upsert_segment(&SegmentUpsert {
-                agent: AgentKind::Claude, native_id, transcript_path: "/fixture", cwd: "/work", meta: &meta,
-            })?;
-            st.insert_items(&seg, &[item("1", ItemKind::User, "pelican fixture", true)])?;
-            st.refresh_segment_stats(&seg)?;
-            sessions.push(st.ensure_session_for_segment(&seg)?);
-        }
-        let [chat, crew, role] = sessions.as_slice() else { unreachable!() };
-        st.conn.execute("UPDATE sessions SET kind='crew' WHERE id=?1", [crew])?;
-        st.conn.execute("UPDATE sessions SET kind='role', parent_id=?2, role='executor', hidden='crew-role' WHERE id=?1",
-            [role, crew])?;
-        st.conn.execute("INSERT INTO crews(session_id,status,preset,roles_json,approvals,changes_mode,tracked_json,budget_json,runtime_json,created_at,updated_at)
-            VALUES(?1,'idle','default','{}','auto','off','[]','{}','{}',1,1)", [crew])?;
-
+        let seg = st.upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Claude, native_id: "ordinary", transcript_path: "/fixture", cwd: "/work", meta: &meta,
+        })?;
+        st.insert_items(&seg, &[item("1", ItemKind::User, "pelican fixture", true)])?;
+        st.refresh_segment_stats(&seg)?;
+        let chat = st.ensure_session_for_segment(&seg)?;
         let listed = st.list_sessions(&SessionFilter { visibility: Visibility::Any, ..Default::default() })?;
-        assert_eq!(listed.iter().map(|row| &row.id).collect::<Vec<_>>(), vec![chat]);
+        assert_eq!(listed[0].id, chat);
         assert_eq!(st.view_counts_for_workspace(Some("personal"))?, [1, 0, 0, 0]);
         let hits = st.search("pelican", None, 10, true)?;
-        assert_eq!(hits.iter().map(|hit| &hit.session_id).collect::<Vec<_>>(), vec![chat]);
-        let shown = st.resolve_session(chat)?;
+        assert_eq!(hits[0].session_id, chat);
+        let shown = st.resolve_session(&chat)?;
         assert_eq!(st.session_items(&shown, false)?[0].text.as_deref(), Some("pelican fixture"));
-        assert!(st.resolve_session(crew).is_err());
-        assert!(st.resolve_session(role).is_err());
         st.set_status(&shown, "archived")?;
         assert_eq!(st.session(&shown)?.status, "archived");
-        assert_eq!(st.session(crew)?.status, "active");
         paths.ensure()?;
         std::fs::create_dir_all(&paths.config_dir)?;
         std::fs::write(paths.config_dir.join("config.toml"), "[crew]\napprovals = 'obsolete'\n")?;
@@ -2441,40 +2112,6 @@ mod tests {
     }
 
     #[test]
-    fn migrates_a_v2_store_with_what_transfers_held() {
-        let d = tempfile::tempdir().unwrap();
-        let db = d.path().join("frag.db");
-        let (a, t);
-        {
-            let st = Store::open(&db).unwrap();
-            let meta = SegmentMeta::default();
-            a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &meta }).unwrap();
-            st.insert_items(&a, &[at("1", ItemKind::User, "q", true, 100), at("2", ItemKind::Assistant, "r", false, 110)]).unwrap();
-            let tm = SegmentMeta { started_at: Some(150), ..Default::default() };
-            t = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "t", transcript_path: "/t", cwd: "/w", meta: &tm }).unwrap();
-            st.conn.execute(
-                "UPDATE segments SET origin='transferred', transferred_from=?2, import_bytes=10 WHERE id=?1",
-                [&t, &a],
-            ).unwrap();
-            // Brought into the copy after the transfer.
-            st.insert_items(&a, &[at("3", ItemKind::Assistant, "late", false, 200)]).unwrap();
-            let sid = st.ensure_session_for_segment(&a).unwrap();
-            st.attach_segment(&t, &sid).unwrap();
-            st.conn.execute_batch("ALTER TABLE segments DROP COLUMN covers; ALTER TABLE sessions DROP COLUMN named; PRAGMA user_version=2;").unwrap();
-        }
-        let st = Store::open(&db).unwrap();
-        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-        let coverage = |id: &str| st.conn.query_row(
-            "SELECT covers FROM segments WHERE id=?1", [id], |r| r.get::<_, Option<String>>(0),
-        ).unwrap();
-        let held: HashMap<String, i64> = serde_json::from_str(&coverage(&t).unwrap()).unwrap();
-        assert_eq!(held, HashMap::from([(a.clone(), 1)]));
-        assert_eq!(coverage(&a), None);
-        assert!(st.segment(&t).unwrap().unwrap().legacy_coverage);
-    }
-
-    #[test]
     fn session_title_accepts_updates_unless_named() {
         let st = Store::open_in_memory().unwrap();
         let named = |title: &str| SegmentMeta { title: Some(title.into()), last_activity_at: Some(1), ..Default::default() };
@@ -2498,174 +2135,6 @@ mod tests {
     }
 
     #[test]
-    fn migrates_a_v1_store() {
-        let d = tempfile::tempdir().unwrap();
-        let db = d.path().join("frag.db");
-        let live = d.path().join("live.jsonl");
-        std::fs::write(&live, "{}\n").unwrap();
-        {
-            let st = Store::open(&db).unwrap();
-            for (native, path) in [("live", live.to_str().unwrap()), ("gone", "/nonexistent/gone.jsonl")] {
-                let meta = SegmentMeta::default();
-                let up = SegmentUpsert { agent: AgentKind::Claude, native_id: native, transcript_path: path, cwd: "/w", meta: &meta };
-                let seg = st.upsert_segment(&up).unwrap();
-                let it = ParsedItem {
-                    source_ref: "r1".into(),
-                    kind: ItemKind::User,
-                    text: Some("hi".into()),
-                    tool: None,
-                    ts: None,
-                    starts_turn: true,
-                };
-                st.insert_items(&seg, &[it]).unwrap();
-                st.refresh_segment_stats(&seg).unwrap();
-                st.ensure_session_for_segment(&seg).unwrap();
-            }
-            // Back to the v1 layout.
-            st.conn
-                .execute_batch(
-                    "ALTER TABLE sessions DROP COLUMN hidden; ALTER TABLE sessions DROP COLUMN keep; ALTER TABLE sessions DROP COLUMN named;
-                     ALTER TABLE segments DROP COLUMN source; ALTER TABLE segments DROP COLUMN covers;
-                     PRAGMA user_version=0;",
-                )
-                .unwrap();
-        }
-        let alias = d.path().join("data");
-        std::os::unix::fs::symlink(d.path(), &alias).unwrap();
-        let st = Store::open(&alias.join("frag.db")).unwrap();
-        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-        let count = |seg: &str| -> i64 {
-            st.conn.query_row("SELECT COUNT(*) FROM items WHERE segment_id=?1", [seg], |r| r.get(0)).unwrap()
-        };
-        assert_eq!(count("claude:live"), 0, "rebuilt from the transcript by the next ingest");
-        assert_eq!(count("claude:gone"), 1, "the store holds the only copy");
-        assert_eq!(st.segment("claude:gone").unwrap().unwrap().turns, 1);
-        assert_eq!(st.list_sessions(&Default::default()).unwrap().len(), 2);
-        let names: Vec<String> = std::fs::read_dir(d.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        let bak = names.iter().find(|n| n.starts_with("frag.db.v1-") && n.ends_with(".bak")).expect("backup");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(d.path().join(bak)).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600, "the backup holds transcripts");
-        }
-        drop(st);
-        // A second open does not migrate again, and a process that read the old version before
-        // another one migrated skips the migration and drops its backup.
-        let st = Store::open(&db).unwrap();
-        upgrade(&st.conn, Some(&db), 0).unwrap();
-        assert_eq!(st.segment("claude:gone").unwrap().unwrap().turns, 1);
-        let baks = std::fs::read_dir(d.path())
-            .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak"))
-            .count();
-        assert_eq!(baks, 1);
-    }
-
-    #[test]
-    fn migrates_a_v5_store_to_v6_preserving_sessions_and_creating_memory_tables() {
-        let d = tempfile::tempdir().unwrap();
-        let db = d.path().join("frag.db");
-        let (sid, seg);
-        {
-            let st = Store::open(&db).unwrap();
-            let meta = SegmentMeta { title: Some("v5 session".into()), ..Default::default() };
-            seg = st
-                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "s5", transcript_path: "/s5", cwd: "/w", meta: &meta })
-                .unwrap();
-            st.insert_items(
-                &seg,
-                &[
-                    at("1", ItemKind::User, "hello v5 world", true, 1000),
-                    at("2", ItemKind::Assistant, "v5 reply", false, 1010),
-                ],
-            )
-            .unwrap();
-            st.refresh_segment_stats(&seg).unwrap();
-            sid = st.ensure_session_for_segment(&seg).unwrap();
-            // Simulate a v5 database without memory_* or v7 workspace tables.
-            st.conn
-                .execute_batch(
-                    "DROP INDEX IF EXISTS idx_shared_sessions_cache_ws;
-                     DROP TABLE IF EXISTS shared_sessions_cache;
-                     DROP INDEX IF EXISTS idx_memory_topics_topic;
-                     DROP TABLE IF EXISTS memory_topics;
-                     DROP INDEX IF EXISTS idx_memory_pages_workspace;
-                     DROP TRIGGER IF EXISTS memory_ai;
-                     DROP TRIGGER IF EXISTS memory_ad;
-                     DROP TRIGGER IF EXISTS memory_au;
-                     DROP TABLE IF EXISTS memory_fts;
-                     DROP TABLE IF EXISTS memory_capture;
-                     DROP TABLE IF EXISTS memory_access_log;
-                     DROP TABLE IF EXISTS memory_links;
-                     DROP TABLE IF EXISTS memory_projects;
-                     DROP TABLE IF EXISTS memory_tags;
-                     DROP TABLE IF EXISTS memory_pages;
-                     PRAGMA user_version = 5;",
-                )
-                .unwrap();
-        }
-        let st = Store::open(&db).unwrap();
-        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(st.session(&sid).unwrap().title, "v5 session");
-        assert_eq!(st.segment(&seg).unwrap().unwrap().turns, 1);
-        assert_eq!(st.session_items(&sid, false).unwrap().len(), 2);
-
-        for table in [
-            "memory_pages",
-            "memory_tags",
-            "memory_projects",
-            "memory_links",
-            "memory_access_log",
-            "memory_capture",
-            "memory_fts",
-        ] {
-            let exists: bool = st
-                .conn
-                .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0))
-                .unwrap();
-            assert!(exists, "missing table {table} after v5 -> v6 migration");
-        }
-        // Verify FTS5 insert/update/delete triggers work cleanly.
-        st.conn
-            .execute(
-                "INSERT INTO memory_pages (path, id, tier, title, created_at, modified_at, mtime, size, content_hash, body, folded_text)
-                 VALUES ('notes/test.md', 'm_1', 'curated', 'Test', 1, 1, 1, 10, 'h1', 'body', 'test body walrus')",
-                [],
-            )
-            .unwrap();
-        let fts_hits: i64 = st
-            .conn
-            .query_row("SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH 'walrus'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(fts_hits, 1);
-        st.conn
-            .execute("UPDATE memory_pages SET folded_text = 'test body dolphin' WHERE path = 'notes/test.md'", [])
-            .unwrap();
-        let old_hits: i64 = st
-            .conn
-            .query_row("SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH 'walrus'", [], |r| r.get(0))
-            .unwrap();
-        let new_hits: i64 = st
-            .conn
-            .query_row("SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH 'dolphin'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(old_hits, 0);
-        assert_eq!(new_hits, 1);
-        let bak_exists = std::fs::read_dir(d.path())
-            .unwrap()
-            .any(|e| {
-                let n = e.unwrap().file_name().to_string_lossy().into_owned();
-                n.starts_with("frag.db.v5-") && n.ends_with(".bak")
-            });
-        assert!(bak_exists, "expected v5 backup before migration");
-    }
-
-    #[test]
     fn rename_session_cleans_marks_named_and_rejects_empty() {
         let st = Store::open_in_memory().unwrap();
         let sid = st.create_session("Initial title", "/work", "frag").unwrap();
@@ -2680,192 +2149,6 @@ mod tests {
 
         assert!(st.rename_session(&sid, "   \n\t\x00  ").is_err());
         assert!(st.rename_session("missing-sid", "Valid title").is_err());
-    }
-
-    #[test]
-    fn migrates_a_v6_store_to_v7_preserving_memory_pages() {
-        let d = tempfile::tempdir().unwrap();
-        let db = d.path().join("frag.db");
-        let (sid, seg);
-        {
-            let st = Store::open(&db).unwrap();
-            let meta = SegmentMeta { title: Some("v6 session".into()), ..Default::default() };
-            seg = st
-                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "s6", transcript_path: "/s6", cwd: "/w", meta: &meta })
-                .unwrap();
-            st.insert_items(&seg, &[at("1", ItemKind::User, "hello v6", true, 1000)]).unwrap();
-            st.refresh_segment_stats(&seg).unwrap();
-            sid = st.ensure_session_for_segment(&seg).unwrap();
-            st.conn
-                .execute(
-                    "INSERT INTO memory_pages (path, id, tier, title, description, kind, scope, agent, status, pinned, is_index, created_at, modified_at, mtime, size, content_hash, body, folded_text)
-                     VALUES ('notes/v6.md', 'm_v6', 'curated', 'V6 Note', 'desc', 'fact', 'global', 'any', 'active', 1, 0, 10, 20, 30, 42, 'h_v6', 'body v6', 'body v6')",
-                    [],
-                )
-                .unwrap();
-
-            // Simulate a v6 database by dropping v7 columns, indexes, and tables.
-            st.conn
-                .execute_batch(
-                    "DROP INDEX IF EXISTS idx_shared_sessions_cache_ws;
-                     DROP TABLE IF EXISTS shared_sessions_cache;
-                     DROP INDEX IF EXISTS idx_memory_topics_topic;
-                     DROP TABLE IF EXISTS memory_topics;
-                     DROP INDEX IF EXISTS idx_memory_pages_workspace;
-                     ALTER TABLE memory_pages DROP COLUMN verified_at;
-                     ALTER TABLE memory_pages DROP COLUMN remote_version;
-                     ALTER TABLE memory_pages DROP COLUMN confirmations;
-                     ALTER TABLE memory_pages DROP COLUMN author;
-                     ALTER TABLE memory_pages DROP COLUMN workspace;
-                     PRAGMA user_version = 6;",
-                )
-                .unwrap();
-        }
-
-        let st = Store::open(&db).unwrap();
-        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(st.session(&sid).unwrap().title, "v6 session");
-        assert_eq!(st.segment(&seg).unwrap().unwrap().turns, 1);
-
-        let (title, workspace, author, confirmations, remote_version, verified_at): (String, String, String, i64, i64, Option<i64>) = st
-            .conn
-            .query_row(
-                "SELECT title, workspace, author, confirmations, remote_version, verified_at
-                 FROM memory_pages WHERE path = 'notes/v6.md'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .unwrap();
-        assert_eq!(title, "V6 Note");
-        assert_eq!(workspace, "personal");
-        assert_eq!(author, "");
-        assert_eq!(confirmations, 1);
-        assert_eq!(remote_version, 0);
-        assert_eq!(verified_at, None);
-
-        // memory_topics is usable and cascades when memory_pages row is deleted.
-        st.set_memory_topics("notes/v6.md", &["sqlite".into(), "rust".into(), " ".into(), "rust".into()]).unwrap();
-        assert_eq!(st.list_memory_topics("notes/v6.md").unwrap(), vec!["rust", "sqlite"]);
-
-        // shared_sessions_cache is usable for upsert/get/list.
-        let cached = SharedSessionCacheRow {
-            id: "sh_1".into(),
-            workspace: "team-ws".into(),
-            title: "Shared debug".into(),
-            summary: "Found WAL bug".into(),
-            topics_json: "[\"sqlite\"]".into(),
-            shared_by: "alice".into(),
-            access_mode: "rw".into(),
-            locked_by: Some("bob".into()),
-            lock_expires_at: Some(9_999),
-            version: 2,
-            turns_json: "[{\"turn\":1}]".into(),
-            tools_included: true,
-            updated_at: 5_000,
-        };
-        st.upsert_shared_session_cache(&cached).unwrap();
-        assert_eq!(st.get_shared_session_cache("sh_1").unwrap(), Some(cached.clone()));
-        assert_eq!(st.list_shared_sessions_cache(Some("team-ws")).unwrap(), vec![cached]);
-        assert!(st.list_shared_sessions_cache(Some("other-ws")).unwrap().is_empty());
-
-        st.conn.execute("DELETE FROM memory_pages WHERE path = 'notes/v6.md'", []).unwrap();
-        assert!(st.list_memory_topics("notes/v6.md").unwrap().is_empty());
-
-        let bak_exists = std::fs::read_dir(d.path()).unwrap().any(|e| {
-            let n = e.unwrap().file_name().to_string_lossy().into_owned();
-            n.starts_with("frag.db.v6-") && n.ends_with(".bak")
-        });
-        assert!(bak_exists, "expected v6 backup before migration");
-    }
-
-    #[test]
-    fn v6_to_v7_migration_adds_session_workspace_columns() {
-        let d = tempfile::tempdir().unwrap();
-        let db = d.path().join("frag.db");
-        let (sid, seg);
-        {
-            let st = Store::open(&db).unwrap();
-            let meta = SegmentMeta { title: Some("v6 ws session".into()), ..Default::default() };
-            seg = st
-                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "s6w", transcript_path: "/s6w", cwd: "/w", meta: &meta })
-                .unwrap();
-            st.insert_items(&seg, &[at("1", ItemKind::User, "hello v6", true, 1000)]).unwrap();
-            st.refresh_segment_stats(&seg).unwrap();
-            sid = st.ensure_session_for_segment(&seg).unwrap();
-
-            // Simulate a true v6 database without the v7 session columns or workspace tables/indexes.
-            st.conn
-                .execute_batch(
-                    "DROP INDEX IF EXISTS idx_sessions_workspace;
-                     DROP INDEX IF EXISTS idx_shared_sessions_cache_ws;
-                     DROP TABLE IF EXISTS shared_sessions_cache;
-                     DROP INDEX IF EXISTS idx_memory_topics_topic;
-                     DROP TABLE IF EXISTS memory_topics;
-                     DROP INDEX IF EXISTS idx_memory_pages_workspace;
-                     ALTER TABLE sessions DROP COLUMN redact_on_push;
-                     ALTER TABLE sessions DROP COLUMN sync_status;
-                     ALTER TABLE sessions DROP COLUMN last_synced_item_id;
-                     ALTER TABLE sessions DROP COLUMN remote_version;
-                     ALTER TABLE sessions DROP COLUMN remote_snap_id;
-                     ALTER TABLE sessions DROP COLUMN share_mode;
-                     ALTER TABLE sessions DROP COLUMN workspace;
-                     ALTER TABLE memory_pages DROP COLUMN verified_at;
-                     ALTER TABLE memory_pages DROP COLUMN remote_version;
-                     ALTER TABLE memory_pages DROP COLUMN confirmations;
-                     ALTER TABLE memory_pages DROP COLUMN author;
-                     ALTER TABLE memory_pages DROP COLUMN workspace;
-                     PRAGMA user_version = 6;",
-                )
-                .unwrap();
-        }
-
-        let st = Store::open(&db).unwrap();
-        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-
-        let row = st.session(&sid).unwrap();
-        assert_eq!(row.workspace, "personal");
-        assert_eq!(row.share_mode, "private");
-        assert_eq!(row.remote_snap_id, None);
-        assert_eq!(row.remote_version, 0);
-        assert_eq!(row.last_synced_item_id, 0);
-        assert_eq!(row.sync_status, "");
-        assert!(!row.redact_on_push);
-
-        let idx_exists: bool = st
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_sessions_workspace')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(idx_exists, "missing idx_sessions_workspace");
-
-        // Verify workspace session lifecycle methods on the migrated store.
-        let ws_sid = st.create_session_in("Team sess", "/w", "frag", "frag-team", "rw").unwrap();
-        let ws_row = st.session(&ws_sid).unwrap();
-        assert_eq!(ws_row.workspace, "frag-team");
-        assert_eq!(ws_row.share_mode, "rw");
-
-        st.set_session_workspace_sync(&ws_sid, "rw", Some("snap-42"), 3, 99).unwrap();
-        st.set_session_sync_status(&ws_sid, "secret_blocked").unwrap();
-        st.set_session_redact_on_push(&ws_sid, true).unwrap();
-
-        let by_snap = st.session_by_remote_snap("frag-team", "snap-42").unwrap().unwrap();
-        assert_eq!(by_snap.id, ws_sid);
-        assert_eq!(by_snap.remote_version, 3);
-        assert_eq!(by_snap.last_synced_item_id, 99);
-        assert_eq!(by_snap.sync_status, "secret_blocked");
-        assert!(by_snap.redact_on_push);
-        assert!(st.session_by_remote_snap("other-ws", "snap-42").unwrap().is_none());
-
-        assert_eq!(st.session_max_item_id(&sid).unwrap(), 1);
-        assert_eq!(st.session_max_item_id(&ws_sid).unwrap(), 0);
-        assert_eq!(st.view_counts_for_workspace(Some("personal")).unwrap(), [1, 0, 0, 0]);
-        assert_eq!(st.view_counts_for_workspace(Some("frag-team")).unwrap(), [1, 0, 0, 0]);
-        assert_eq!(st.view_counts_for_workspace(None).unwrap(), [2, 0, 0, 0]);
     }
 
     #[test]
@@ -2922,47 +2205,6 @@ mod tests {
     }
 
     #[test]
-    fn migrates_a_v7_store_to_v8_with_side_questions() {
-        let d = tempfile::tempdir().unwrap();
-        let db = d.path().join("frag.db");
-        let sid;
-        {
-            let st = Store::open(&db).unwrap();
-            let meta = SegmentMeta { title: Some("v7 session".into()), ..Default::default() };
-            let seg = st
-                .upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "s7", transcript_path: "/s7", cwd: "/w", meta: &meta })
-                .unwrap();
-            st.insert_items(&seg, &[at("1", ItemKind::User, "hello v7", true, 1000)]).unwrap();
-            st.refresh_segment_stats(&seg).unwrap();
-            sid = st.ensure_session_for_segment(&seg).unwrap();
-            st.conn
-                .execute_batch(
-                    "DROP TRIGGER side_ai; DROP TRIGGER side_ad; DROP TRIGGER side_au; DROP TRIGGER segment_side_ad;
-                     DROP TABLE side_fts; DROP INDEX side_questions_segment; DROP TABLE side_questions;
-                     PRAGMA user_version = 7;",
-                )
-                .unwrap();
-        }
-        let st = Store::open(&db).unwrap();
-        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(st.session(&sid).unwrap().title, "v7 session");
-        assert_eq!(st.session_items(&sid, false).unwrap().len(), 1);
-        let bak = std::fs::read_dir(d.path()).unwrap().any(|e| {
-            let n = e.unwrap().file_name().to_string_lossy().into_owned();
-            n.starts_with("frag.db.v7-") && n.ends_with(".bak")
-        });
-        assert!(bak, "a backup before the migration");
-        st.upsert_side_questions(AgentKind::Codex, "s7", "/side", None, &[side("x#1", Some(2000), "what is 2+2?", Some("4"))]).unwrap();
-        assert_eq!(st.side_questions(&sid).unwrap().len(), 1);
-        assert_eq!(st.search_side("2+2", None, None, 5, false).unwrap().len(), 1);
-        drop(st);
-        // Opening again changes nothing.
-        let st = Store::open(&db).unwrap();
-        assert_eq!(st.side_questions(&sid).unwrap().len(), 1);
-    }
-
-    #[test]
     fn side_questions_follow_their_turn_update_and_go_with_the_session() {
         let st = Store::open_in_memory().unwrap();
         let meta = SegmentMeta::default();
@@ -2975,17 +2217,17 @@ mod tests {
         let sid = st.ensure_session_for_segment(&a).unwrap();
         st.attach_segment(&b, &sid).unwrap();
         // Asked in Codex while turn 2 ran, in Claude after turn 3, before anything, and unknown.
-        st.upsert_side_questions(AgentKind::Codex, "b", "/side", None, &[side("s#1", Some(250), "codex side", None)]).unwrap();
-        st.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[side("a@350", Some(350), "claude side", None)]).unwrap();
-        st.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[side("a@50", Some(50), "early side", None)]).unwrap();
-        st.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[side("a@x", None, "untimed side", None)]).unwrap();
+        st.upsert_side_questions(AgentKind::Codex, "b", None, &[side("s#1", Some(250), "codex side", None)]).unwrap();
+        st.upsert_side_questions(AgentKind::Claude, "a", None, &[side("a@350", Some(350), "claude side", None)]).unwrap();
+        st.upsert_side_questions(AgentKind::Claude, "a", None, &[side("a@50", Some(50), "early side", None)]).unwrap();
+        st.upsert_side_questions(AgentKind::Claude, "a", None, &[side("a@x", None, "untimed side", None)]).unwrap();
         let rows = st.side_questions(&sid).unwrap();
         let got: Vec<(i64, &str)> = rows.iter().map(|r| (r.turn, r.question.as_str())).collect();
         assert_eq!(got, [(0, "early side"), (2, "codex side"), (3, "untimed side"), (3, "claude side")]);
         // Re-reading fills the answer; a later read without one keeps it.
-        st.upsert_side_questions(AgentKind::Codex, "b", "/archived", Some(2), &[side("s#1", Some(250), "codex side", Some("pelican answer"))]).unwrap();
-        st.upsert_side_questions(AgentKind::Codex, "b", "/archived", Some(2), &[side("s#1", Some(250), "codex side", None)]).unwrap();
-        assert_eq!(st.upsert_side_questions(AgentKind::Codex, "b", "/side", Some(1), &[side("s#1", Some(250), "codex side", Some("old answer"))]).unwrap(), 0);
+        st.upsert_side_questions(AgentKind::Codex, "b", Some(2), &[side("s#1", Some(250), "codex side", Some("pelican answer"))]).unwrap();
+        st.upsert_side_questions(AgentKind::Codex, "b", Some(2), &[side("s#1", Some(250), "codex side", None)]).unwrap();
+        assert_eq!(st.upsert_side_questions(AgentKind::Codex, "b", Some(1), &[side("s#1", Some(250), "codex side", Some("old answer"))]).unwrap(), 0);
         let row = st.side_questions(&sid).unwrap().into_iter().find(|r| r.id == "codex:s#1").unwrap();
         assert_eq!(row.answer.as_deref(), Some("pelican answer"));
         let hits = st.search_side("pelican", None, None, 5, false).unwrap();
@@ -2994,7 +2236,7 @@ mod tests {
         st.set_status(&sid, "trashed").unwrap();
         assert!(st.search_side("pelican", None, None, 5, true).unwrap().is_empty());
         st.purge_session(&sid).unwrap();
-        assert_eq!(st.upsert_side_questions(AgentKind::Codex, "b", "/archived", Some(3), &[side("s#1", Some(250), "codex side", Some("pelican answer"))]).unwrap(), 0);
+        assert_eq!(st.upsert_side_questions(AgentKind::Codex, "b", Some(3), &[side("s#1", Some(250), "codex side", Some("pelican answer"))]).unwrap(), 0);
         let n: i64 = st.conn.query_row("SELECT COUNT(*) FROM side_questions", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
     }
@@ -3009,7 +2251,7 @@ mod tests {
             let g = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Agy, native_id: n, transcript_path: n, cwd: "/w", meta: &meta }).unwrap();
             st.insert_items(&g, &[at("1", ItemKind::User, "prompt", true, 10)]).unwrap();
             st.attach_segment(&g, &sid).unwrap();
-            st.upsert_side_questions(AgentKind::Agy, n, "/db", None, &[side(&format!("{n}#1"), Some(20), "albatross side", Some("ok"))]).unwrap();
+            st.upsert_side_questions(AgentKind::Agy, n, None, &[side(&format!("{n}#1"), Some(20), "albatross side", Some("ok"))]).unwrap();
             sessions.push(sid);
         }
         assert_eq!(st.search_side("albatross", None, None, 10, false).unwrap().len(), 2);
@@ -3021,144 +2263,5 @@ mod tests {
         assert_eq!(st.search_side("albatross", None, None, 10, false).unwrap().len(), 1);
         assert_eq!(st.search_side("albatross", None, None, 10, true).unwrap().len(), 2);
         assert!(st.search_side("  ", None, None, 10, true).unwrap().is_empty());
-    }
-
-    #[test]
-    fn pre_consolidation_v7_db_upgrades_idempotently_on_open() {
-        let d = tempfile::tempdir().unwrap();
-        let db = d.path().join("frag.db");
-        let sid;
-        {
-            let st = Store::open(&db).unwrap();
-            let meta = SegmentMeta { title: Some("pre-consolidation v7".into()), ..Default::default() };
-            let seg = st
-                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "pc7", transcript_path: "/pc7", cwd: "/w", meta: &meta })
-                .unwrap();
-            st.insert_items(&seg, &[at("1", ItemKind::User, "hello pre-v7", true, 1000)]).unwrap();
-            st.refresh_segment_stats(&seg).unwrap();
-            sid = st.ensure_session_for_segment(&seg).unwrap();
-
-            // Simulate an earlier v7 DB on feat/team-workspaces that already has user_version = 7
-            // and memory/workspace tables, but lacks the 7 consolidated session columns and index.
-            st.conn
-                .execute_batch(
-                    "DROP INDEX IF EXISTS idx_sessions_workspace;
-                     ALTER TABLE sessions DROP COLUMN redact_on_push;
-                     ALTER TABLE sessions DROP COLUMN sync_status;
-                     ALTER TABLE sessions DROP COLUMN last_synced_item_id;
-                     ALTER TABLE sessions DROP COLUMN remote_version;
-                     ALTER TABLE sessions DROP COLUMN remote_snap_id;
-                     ALTER TABLE sessions DROP COLUMN share_mode;
-                     ALTER TABLE sessions DROP COLUMN workspace;
-                     PRAGMA user_version = 7;",
-                )
-                .unwrap();
-        }
-
-        let st = Store::open(&db).unwrap();
-        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-
-        let row = st.session(&sid).unwrap();
-        assert_eq!(row.title, "pre-consolidation v7");
-        assert_eq!(row.workspace, "personal");
-        assert_eq!(row.share_mode, "private");
-        assert_eq!(row.remote_snap_id, None);
-        assert_eq!(row.remote_version, 0);
-        assert_eq!(row.last_synced_item_id, 0);
-        assert_eq!(row.sync_status, "");
-        assert!(!row.redact_on_push);
-
-        let idx_exists: bool = st
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_sessions_workspace')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(idx_exists, "missing idx_sessions_workspace");
-
-        let bak_exists = std::fs::read_dir(d.path()).unwrap().any(|e| {
-            let n = e.unwrap().file_name().to_string_lossy().into_owned();
-            n.starts_with("frag.db.v7-") && n.ends_with(".bak")
-        });
-        assert!(bak_exists, "expected v7 backup before consolidating sessions columns");
-
-        // Re-opening again is a cheap no-op and creates no duplicate backups.
-        drop(st);
-        let st2 = Store::open(&db).unwrap();
-        assert_eq!(st2.session(&sid).unwrap().workspace, "personal");
-        let bak_count = std::fs::read_dir(d.path())
-            .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak"))
-            .count();
-        assert_eq!(bak_count, 1);
-    }
-
-    #[test]
-    fn consolidate_v7_adds_and_backfills_memory_capture_llm_watermarks() {
-        let d = tempfile::tempdir().unwrap();
-        let db = d.path().join("frag.db");
-        let sid;
-        {
-            let st = Store::open(&db).unwrap();
-            let meta = SegmentMeta { title: Some("v7 capture backfill".into()), ..Default::default() };
-            let seg = st
-                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "mc7", transcript_path: "/mc7", cwd: "/w", meta: &meta })
-                .unwrap();
-            st.insert_items(&seg, &[at("1", ItemKind::User, "hello", true, 1000)]).unwrap();
-            st.refresh_segment_stats(&seg).unwrap();
-            sid = st.ensure_session_for_segment(&seg).unwrap();
-
-            st.conn
-                .execute_batch(
-                    "ALTER TABLE memory_capture DROP COLUMN llm_last_turns;
-                     ALTER TABLE memory_capture DROP COLUMN llm_last_item_id;
-                     PRAGMA user_version = 7;",
-                )
-                .unwrap();
-            st.conn
-                .execute(
-                    "INSERT INTO memory_capture (session_id, last_item_id, last_turns, captured_at, method, episode_path)
-                     VALUES (?1, 42, 4, 1000, 'llm', NULL)",
-                    [&sid],
-                )
-                .unwrap();
-        }
-
-        let st = Store::open(&db).unwrap();
-        let (llm_item, llm_turns): (i64, i64) = st
-            .conn
-            .query_row(
-                "SELECT llm_last_item_id, llm_last_turns FROM memory_capture WHERE session_id = ?1",
-                [&sid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((llm_item, llm_turns), (42, 4));
-    }
-}
-
-#[cfg(test)]
-mod crew_migration_tests {
-    use super::*;
-
-    #[test]
-    fn v8_upgrade_preserves_chats_and_legacy_schema() -> Result<()> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(MEMORY_SCHEMA)?;
-        conn.execute_batch(WORKSPACE_SCHEMA)?;
-        conn.execute_batch(SIDE_SCHEMA)?;
-        conn.execute("INSERT INTO sessions(id,title,cwd,created_at,updated_at) VALUES('old','Old','/work',1,1)", [])?;
-        conn.pragma_update(None, "user_version", 8)?;
-        let store = Store::init(conn, None)?;
-        assert_eq!(store.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 9);
-        let kind: String = store.conn.query_row("SELECT kind FROM sessions WHERE id='old'", [], |r| r.get(0))?;
-        assert_eq!(kind, "chat");
-        let count: i64 = store.conn.query_row("SELECT COUNT(*) FROM crews", [], |r| r.get(0))?;
-        assert_eq!(count, 0);
-        Ok(())
     }
 }

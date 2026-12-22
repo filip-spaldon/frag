@@ -220,8 +220,6 @@ fn enter_on_mixed_session_opens_its_history() {
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
     f.app.on_key(code(KeyCode::Enter));
     assert!(matches!(&f.app.screen, Screen::Detail(d) if d.session.id == f.mixed_sid));
-    let launches: i64 = f.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM launches", [], |r| r.get(0)).unwrap();
-    assert_eq!(launches, 0);
     assert_eq!(f.app.ctx.store.session_segments(&f.mixed_sid).unwrap().len(), 3);
     f.app.shutdown();
 }
@@ -267,11 +265,11 @@ fn detail_shows_side_questions_where_they_were_asked() {
     );
     let sid = st.ensure_session_for_segment(&g).unwrap();
     let qa = |key: &str, at: i64, q: &str, a: Option<&str>| SideQa { key: key.into(), asked_at: Some(at), question: q.into(), answer: a.map(str::to_string) };
-    st.upsert_side_questions(AgentKind::Codex, "x1", "/side", None, &[qa("s#1", 3_000, "what is 2+2? answer FOUR-SIDE", Some("FOUR-SIDE"))]).unwrap();
-    st.upsert_side_questions(AgentKind::Codex, "x1", "/side", None, &[qa("s#2", 7_000, "still there?", None)]).unwrap();
+    st.upsert_side_questions(AgentKind::Codex, "x1", None, &[qa("s#1", 3_000, "what is 2+2? answer FOUR-SIDE", Some("FOUR-SIDE"))]).unwrap();
+    st.upsert_side_questions(AgentKind::Codex, "x1", None, &[qa("s#2", 7_000, "still there?", None)]).unwrap();
     // Claude keeps no answer; without a time the question follows the last turn.
     let none = SideQa { key: "a1@0".into(), asked_at: None, question: "claude side question".into(), answer: None };
-    st.upsert_side_questions(AgentKind::Claude, "a1", "/history", None, &[none]).unwrap();
+    st.upsert_side_questions(AgentKind::Claude, "a1", None, &[none]).unwrap();
     f.app.open_detail(&sid, None);
     let out = render(&mut f.app, 100, 40);
     let pos = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));

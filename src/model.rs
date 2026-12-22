@@ -210,6 +210,10 @@ pub struct ParseOutput {
     pub meta: SegmentMeta,
     /// The native store is still writing metadata needed to classify this snapshot.
     pub retry: bool,
+    /// Codex marked the history as paginated but the rollout has no readable items.
+    pub paginated_unreadable: bool,
+    /// A link in Codex's developer message at session start.
+    pub developer_link: Option<String>,
     pub items: Vec<ParsedItem>,
     pub outputs: Vec<ToolOutput>,
     /// Byte offset just after the last complete line that was consumed.

@@ -114,6 +114,27 @@ pub fn index(full: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn import(agent: Option<&str>, all: bool, id: Option<&str>) -> Result<()> {
+    let agent = agent.map(|a| AgentKind::parse(a).with_context(|| format!("unknown agent '{a}' (claude|codex|agy)"))).transpose()?;
+    let ctx = Ctx::open()?;
+    if let Some(id) = id {
+        let agent = match agent {
+            Some(agent) => agent,
+            None => ingest::import_agent(&ctx.paths, id)?,
+        };
+        println!("{}", ingest::import(&ctx.store, &ctx.paths, agent, id)?);
+    } else {
+        let cwd = if all { None } else { Some(std::env::current_dir()?.canonicalize()?) };
+        for s in ingest::older_sessions(&ctx.store, &ctx.paths, agent, cwd.as_deref())? {
+            let date = chrono::DateTime::from_timestamp_millis(s.date)
+                .map(|date| date.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "-".into());
+            println!("{}\t{}\t{}\t{}\t{}", s.agent, s.native_id, date, s.cwd.escape_debug(), plain(&s.prompt));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_ls_workspace(cfg: &Config, workspace: Option<&str>) -> Option<String> {
     let clean = workspace.map(str::trim).filter(|w| !w.is_empty())?;
     if clean.eq_ignore_ascii_case("all") {

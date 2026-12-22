@@ -116,6 +116,14 @@ pub fn user_text(text: &str) -> String {
     command_text(text.trim_start()).unwrap_or_else(|| text.to_string())
 }
 
+/// A frag handoff line at the start of text. The rest of the text is ordinary input.
+pub fn split_link_line(text: &str) -> Option<(&str, &str)> {
+    let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let (link, _) = line.strip_prefix("[frag:")?.split_once(']')?;
+    (link.len() == 8 && link.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .then_some((link, rest))
+}
+
 pub fn compile(patterns: &[String]) -> Vec<Regex> {
     patterns.iter().filter_map(|p| Regex::new(p).ok()).collect()
 }

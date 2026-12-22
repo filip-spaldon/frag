@@ -1307,8 +1307,8 @@ mod tests {
         let sid = store.ensure_session_for_segment(&a).unwrap();
         store.attach_segment(&b, &sid).unwrap();
         let qa = |key: &str, at: i64, q: &str, ans: Option<&str>| crate::model::SideQa { key: key.into(), asked_at: Some(at), question: q.into(), answer: ans.map(str::to_string) };
-        store.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[qa("a@150", 150, "claude side question", None)]).unwrap();
-        store.upsert_side_questions(AgentKind::Codex, "b", "/side", None, &[qa("s#1", 250, "what is 2+2?", Some("FOUR-SIDE"))]).unwrap();
+        store.upsert_side_questions(AgentKind::Claude, "a", None, &[qa("a@150", 150, "claude side question", None)]).unwrap();
+        store.upsert_side_questions(AgentKind::Codex, "b", None, &[qa("s#1", 250, "what is 2+2?", Some("FOUR-SIDE"))]).unwrap();
         let mut s = Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None };
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
         let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
@@ -1326,7 +1326,7 @@ mod tests {
         assert!(one.contains("t2 btw agent: FOUR-SIDE") && !one.contains("claude side"), "{one}");
         // The cap covers side questions too.
         let long = "x".repeat(5000);
-        s.store.upsert_side_questions(AgentKind::Codex, "b", "/side", None, &[qa("s#2", 260, "a long one", Some(&long))]).unwrap();
+        s.store.upsert_side_questions(AgentKind::Codex, "b", None, &[qa("s#2", 260, "a long one", Some(&long))]).unwrap();
         let capped = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3","max_tokens":500}})));
         assert!(capped.contains("t2 btw user: a long one") && capped.contains("truncated: true"), "{capped}");
         assert!(capped.len() <= 500 * CHARS_PER_TOKEN, "{}", capped.len());

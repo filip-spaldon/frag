@@ -186,13 +186,12 @@ pub fn run(protected_only: bool) -> Result<()> {
     let count = |sql: &str| -> i64 { ctx.store.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(-1) };
     let size = fs::metadata(&ctx.paths.db).map(|m| m.len()).unwrap_or(0);
     println!(
-        "database: {} ({:.1} MiB) sessions {} segments {} items {} launches {}",
+        "database: {} ({:.1} MiB) sessions {} segments {} items {}",
         ctx.paths.db.display(),
         size as f64 / 1048576.0,
         count("SELECT COUNT(*) FROM sessions"),
         count("SELECT COUNT(*) FROM segments"),
         count("SELECT COUNT(*) FROM items"),
-        count("SELECT COUNT(*) FROM launches"),
     );
 
     // Read-only parse pass: how many records have a type frag does not know.
@@ -204,6 +203,10 @@ pub fn run(protected_only: bool) -> Result<()> {
             files += 1;
             if let Ok(p) = ad.parse(&f, 0) {
                 unknown += p.unknown_records;
+                if p.paginated_unreadable {
+                    let id = ad.native_id_from_path(&f).or(p.meta.native_id).unwrap_or_else(|| f.display().to_string());
+                    println!("  {k} {}: not readable yet (paginated history)", crate::cli::plain(&id));
+                }
             }
         }
     }

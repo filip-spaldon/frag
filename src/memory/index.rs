@@ -771,8 +771,7 @@ fn fnv1a_128_hex(bytes: &[u8]) -> String {
 }
 
 fn upsert_page(conn: &Connection, p: &ParsedPage) -> Result<()> {
-    // Use ON CONFLICT DO UPDATE (never INSERT OR REPLACE) so salience, access_count,
-    // last_accessed_at, and memory_access_log rows survive edits intact.
+    // Update in place to preserve salience, access_count and the access log.
     conn.execute(
         "INSERT INTO memory_pages (
            path, id, tier, title, description, kind, scope, agent, status, pinned, is_index,
@@ -1291,8 +1290,8 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
                 params![hit.path, now, sig],
             )?;
             tx.execute(
-                "UPDATE memory_pages SET access_count = access_count + 1, last_accessed_at = ?2 WHERE path = ?1",
-                params![hit.path, now],
+                "UPDATE memory_pages SET access_count = access_count + 1 WHERE path = ?1",
+                [&hit.path],
             )?;
         }
         tx.commit()?;
@@ -2053,8 +2052,8 @@ pub fn read_note(
             params![page.path, now],
         )?;
         tx.execute(
-            "UPDATE memory_pages SET access_count = access_count + 1, last_accessed_at = ?2 WHERE path = ?1",
-            params![page.path, now],
+            "UPDATE memory_pages SET access_count = access_count + 1 WHERE path = ?1",
+            [&page.path],
         )?;
         tx.commit()?;
     }
@@ -2464,7 +2463,7 @@ pub fn stats(store: &Store, cfg: &Config) -> Result<MemoryStats> {
     let uncaptured_sessions = store.conn.query_row(
         "SELECT COUNT(*) FROM sessions s
          LEFT JOIN memory_capture mc ON mc.session_id = s.id
-         WHERE s.kind = 'chat' AND s.status = 'active' AND s.hidden IS NULL
+         WHERE s.status = 'active' AND s.hidden IS NULL
            AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?1
            AND (mc.session_id IS NULL
                 OR mc.last_turns < COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0))",

@@ -259,18 +259,16 @@ pub fn capture_session_zero_llm(
     atomic_write_private(&episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
 
     let ep_path_str = episode_path.to_string_lossy().into_owned();
-    let now = now_ms();
     {
         let tx = store.immediate_tx()?;
         tx.execute(
-            "INSERT INTO memory_capture (session_id, last_item_id, last_turns, captured_at, method, episode_path)
-             VALUES (?1, ?2, ?3, ?4, 'zero_llm', ?5)
+            "INSERT INTO memory_capture (session_id, last_item_id, last_turns, method, episode_path)
+             VALUES (?1, ?2, ?3, 'zero_llm', ?4)
              ON CONFLICT(session_id) DO UPDATE SET
                last_item_id = excluded.last_item_id,
                last_turns = excluded.last_turns,
-               captured_at = excluded.captured_at,
                episode_path = excluded.episode_path",
-            params![session.id, max_item_id, session.turns, now, ep_path_str],
+            params![session.id, max_item_id, session.turns, ep_path_str],
         )?;
         tx.commit()?;
     }
@@ -305,7 +303,7 @@ pub fn capture_all_pending(
                     mc.method
              FROM sessions s
              LEFT JOIN memory_capture mc ON mc.session_id = s.id
-             WHERE s.kind = 'chat' AND s.status != 'trashed'
+             WHERE s.status != 'trashed'
                AND s.hidden IS NULL
                AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?1
                AND (
@@ -538,19 +536,17 @@ pub(crate) fn record_llm_capture_watermark(
     max_item_id: i64,
     turns: i64,
 ) -> Result<()> {
-    let now = now_ms();
     let tx = store.immediate_tx()?;
     tx.execute(
-        "INSERT INTO memory_capture (session_id, last_item_id, last_turns, llm_last_item_id, llm_last_turns, captured_at, method, episode_path)
-         VALUES (?1, ?2, ?3, ?2, ?3, ?4, 'llm', NULL)
+        "INSERT INTO memory_capture (session_id, last_item_id, last_turns, llm_last_item_id, llm_last_turns, method, episode_path)
+         VALUES (?1, ?2, ?3, ?2, ?3, 'llm', NULL)
          ON CONFLICT(session_id) DO UPDATE SET
            last_item_id = MAX(memory_capture.last_item_id, excluded.last_item_id),
            last_turns = MAX(memory_capture.last_turns, excluded.last_turns),
            llm_last_item_id = MAX(memory_capture.llm_last_item_id, excluded.llm_last_item_id),
            llm_last_turns = MAX(memory_capture.llm_last_turns, excluded.llm_last_turns),
-           captured_at = excluded.captured_at,
            method = 'llm'",
-        params![session_id, max_item_id, turns, now],
+        params![session_id, max_item_id, turns],
     )?;
     tx.commit()?;
     Ok(())

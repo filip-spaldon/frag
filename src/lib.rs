@@ -28,7 +28,7 @@ mod usage;
 mod workspace;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -98,6 +98,18 @@ enum Cmd {
         /// Re-read every transcript from the start
         #[arg(long)]
         full: bool,
+    },
+    /// Bring older native sessions into frag
+    Import {
+        #[arg(long)]
+        agent: Option<String>,
+        /// List older sessions in the current folder
+        #[arg(long, conflicts_with = "id")]
+        list: bool,
+        /// List older sessions from every folder
+        #[arg(long, requires = "list")]
+        all: bool,
+        id: Option<String>,
     },
     /// MCP server over stdio (spawned by launched agents)
     Mcp {
@@ -402,6 +414,17 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Index { full }) => cli::index(full),
+        Some(Cmd::Import { agent, list, all, id }) => {
+            if !list && id.is_none() {
+                let mut cli = Cli::command();
+                cli.build(); // names the command "frag import"
+                cli.find_subcommand_mut("import").expect("import command").print_help()?;
+                println!();
+                Ok(())
+            } else {
+                cli::import(agent.as_deref(), all, id.as_deref())
+            }
+        }
         Some(Cmd::Ls { agent, cwd, workspace, all, json }) => cli::ls(agent, cwd, workspace, all, json),
         Some(Cmd::Search { query, session, all, json }) => cli::search(query, session, all, json),
         Some(Cmd::Show { session, turns, tools }) => cli::show(session, turns, tools),

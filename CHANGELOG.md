@@ -5,6 +5,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Changed
+- Create a fresh version 10 store with session links, a sync outbox and the rebuilt crew schema.
+  Older databases stay in place and the error points to `frag reset`.
+- Index only sessions used since the store was created. `frag import` lists and brings older ones.
 - Resolve each agent's active native home (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, then
   `omarchy-agent-account-home` with a 2 s limit, then `~/.claude` / `~/.codex`; Agy always
   `~/.gemini`; `~/.claude.json` beside `~/.claude` for the default home or inside custom roots)
@@ -16,7 +19,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ### Removed
 - The old Crew engine, console, role settings and client-side crew snapshot sharing are paused
   for the rebuild. `frag crew` prints the rebuild status. Ordinary sessions remain available,
-  with legacy crew and role rows hidden.
+  in the new store.
 - Private frag agent-home syncing (`env.rs`), the shared-layer renderer (`render.rs`),
   `frag render`, `frag login`, `frag claude|codex|agy`, and the Settings tabs for Skills,
   Subagents, Plugins and MCP. `frag setup` prints `frag setup is being rebuilt` until native

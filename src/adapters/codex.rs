@@ -119,6 +119,18 @@ impl CodexAdapter {
                     .filter_map(|b| b.get("text").and_then(Value::as_str))
                     .collect::<Vec<_>>()
                     .join("\n");
+                let text = if role == "developer" {
+                    text.split('\n').filter(|line| {
+                        if let Some((link, _)) = noise::split_link_line(line) {
+                            out.developer_link.get_or_insert_with(|| link.to_string());
+                            false
+                        } else {
+                            true
+                        }
+                    }).collect::<Vec<_>>().join("\n")
+                } else {
+                    text
+                };
                 if text.trim().is_empty() {
                     return;
                 }
@@ -202,6 +214,7 @@ impl Adapter for CodexAdapter {
     fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
         let (lines, new_offset) = read_lines_from(path, from)?;
         let mut out = ParseOutput { new_offset, ..Default::default() };
+        let mut paginated = false;
         for (off, line) in &lines {
             let Ok(rec) = serde_json::from_str::<Value>(line) else {
                 out.unknown_records += 1;
@@ -222,6 +235,7 @@ impl Adapter for CodexAdapter {
             let pty = p.get("type").and_then(Value::as_str).unwrap_or("");
             match ty {
                 "session_meta" => {
+                    paginated = p.get("history_mode").and_then(Value::as_str) == Some("paginated");
                     out.meta.native_id = p.get("id").and_then(Value::as_str).map(str::to_string);
                     if let Some(c) = p.get("cwd").and_then(Value::as_str) {
                         out.meta.cwd = Some(c.to_string());
@@ -334,6 +348,8 @@ impl Adapter for CodexAdapter {
             out.side = crate::model::side_pairs(&id, &items[boundary + 1..]);
             return Ok(out);
         }
+        out.paginated_unreadable = paginated && !out.meta.is_subagent
+            && out.items.iter().all(|item| item.kind == ItemKind::Injected) && out.outputs.is_empty();
         if !out.meta.is_subagent && from == 0 {
             out.meta.title = curation::title_source(&out.items)
                 .map(|t| noise::one_line(t, 80))

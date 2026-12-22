@@ -5407,14 +5407,14 @@ mod tests {
     }
 
     #[test]
-    fn workspace_snapshot_export_refuses_crews_and_roles() -> Result<()> {
+    fn workspace_snapshot_export_refuses_crews() -> Result<()> {
         let store = Store::open_in_memory()?;
-        let sid = store.create_session("Local transcript", "/work", "frag")?;
-        for kind in ["crew", "role"] {
-            store.conn.execute("UPDATE sessions SET kind=?1 WHERE id=?2", params![kind, sid])?;
-            let err = build_session_turns_from_store(&store, &sid, true).unwrap_err();
-            assert!(err.to_string().contains("cannot use transcript sharing"));
-        }
+        let sid = store.create_session("Local crew", "/work", "frag")?;
+        store.conn.execute(
+            "INSERT INTO crews VALUES (?1,'Crew','{}','guided','idle','{}','{}',0,0)", [&sid],
+        )?;
+        let err = build_session_turns_from_store(&store, &sid, true).unwrap_err();
+        assert!(err.to_string().contains("cannot use transcript sharing"));
         Ok(())
     }
 
@@ -5513,7 +5513,7 @@ mod tests {
         assert_eq!(segments[0].origin, "native");
         // The pulled history lives in frag's DB only: no native transcript file.
         assert!(segments[0].transcript_path.is_empty());
-        assert_eq!(segments[0].items_count, 2, "the two remote turns");
+        assert_eq!(store.session_items(&sid1, false).unwrap().len(), 2, "the two remote items");
 
         // 2. Re-open at same version -> reuses sid1 without fast-forward.
         let r2 = pull_or_fast_forward_session(

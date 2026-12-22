@@ -263,3 +263,69 @@ for mode, argv in [('direct', [frag]), ('sh', ['sh', '-c', '"$FRAG_BIN"; exit $?
 "#, env!("CARGO_BIN_EXE_frag")]).arg(root.path()).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
+
+#[test]
+fn import_brings_one_older_session() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let root = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = frag_cmd(root.path()).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let work = root.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let proj = root.path().join("home/.claude/projects/work");
+    fs::create_dir_all(&proj).unwrap();
+    let first = "00000000-0000-4000-8000-000000000001";
+    let second = "00000000-0000-4000-8000-000000000002";
+    let other = "00000000-0000-4000-8000-000000000003";
+    for (id, cwd, prompt, ts) in [
+        (first, work.as_path(), "First prompt", 10),
+        (second, work.as_path(), "Second prompt", 20),
+        (other, root.path(), "Other folder", 30),
+    ] {
+        let path = proj.join(format!("{id}.jsonl"));
+        let item = serde_json::json!({"type":"user","uuid":id,"cwd":cwd,
+            "message":{"role":"user","content":format!("{prompt}\nsecond line")}});
+        fs::write(&path, format!("{item}\n")).unwrap();
+        File::open(path).unwrap().set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(ts))).unwrap();
+    }
+    assert!(run(&["import"]).contains("Usage: frag import"));
+    assert!(run(&["ls", "--all", "--json"]).trim() == "[]");
+    let list = run(&["import", "--list"]);
+    assert!(list.find(second).unwrap() < list.find(first).unwrap(), "{list}");
+    assert!(list.contains("claude") && list.contains("First prompt") && !list.contains("second line"));
+    assert!(!list.contains(other), "{list}");
+    assert!(run(&["import", "--list", "--all"]).contains(other));
+    run(&["import", "--agent", "claude", first]);
+    run(&["index", "--full"]);
+    let sessions: serde_json::Value = serde_json::from_str(&run(&["ls", "--all", "--json"])).unwrap();
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0]["title"].as_str().unwrap().starts_with("First prompt"));
+}
+
+#[test]
+fn paginated_codex_threads_are_reported() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("work")).unwrap();
+    let config = root.path().join("config/frag");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "[agents.claude]\nbinary='/bin/false'\n[agents.codex]\nbinary='/bin/false'\n[agents.agy]\nbinary='/bin/false'\n").unwrap();
+    let sessions = root.path().join("home/.codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let id = "00000000-0000-4000-8000-000000000001";
+    let doc = frag_cmd(root.path()).arg("doctor").output().unwrap();
+    assert!(doc.status.success(), "{doc:?}");
+    let rollout = sessions.join(format!("rollout-2026-12-02T12-28-43-{id}.jsonl"));
+    fs::write(&rollout, format!("{}\n", serde_json::json!({"type":"session_meta",
+        "payload":{"id":id,"cwd":"/w","history_mode":"paginated"}}))).unwrap();
+    let doctor = frag_cmd(root.path()).arg("doctor").output().unwrap();
+    let text = String::from_utf8(doctor.stdout).unwrap();
+    assert!(text.contains(id) && text.contains("not readable yet"), "{text}");
+    let ls = frag_cmd(root.path()).args(["ls", "--all", "--json"]).output().unwrap();
+    assert_eq!(String::from_utf8(ls.stdout).unwrap().trim(), "[]");
+}

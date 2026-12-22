@@ -91,7 +91,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
 | `~/.local/state/frag/` | `frag.log` | never |
 
-`~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store and migration backups use the resolved directory. Opening another connection preserves process locks.
+`~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store uses the resolved directory. Opening another connection preserves process locks.
 
 `generated/` holds temporary private launch files (`0600`, §9). frag does not render shared rules,
 skills, subagents, hooks or MCP configurations into agent homes. Legacy `env/` and `env-ws/`
@@ -117,7 +117,7 @@ trait Adapter {
 }
 ```
 
-The adapter only reads. Ingest skips native transcripts registered to legacy crew roles.
+The adapter only reads. Ingest skips native transcripts registered to crew roles.
 
 Parsers must ignore unknown record types and count them (`frag doctor` reports them), and must
 tolerate a partial last line (an agent may be writing it).
@@ -261,6 +261,16 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 
 ## 12. Ingest and sync
 
+- **Start date**: a new store remembers when it was created (`meta.index_since`). A transcript that
+  was last written before it is skipped without a trace; for Agy the newer time of `.db` and
+  `.db-wal` counts. When it is written again, frag indexes it whole. `frag import` brings one
+  older session by its native id, and it stays; `frag import --list [--all]` shows what there is.
+- **Linked sessions**: a transcript whose first user text, or a line of Codex's developer
+  instructions, starts with `[frag:<8 hex>]` belongs to the session of that `agent_links` row. The
+  row gets the native id, the session keeps its title and the line is not stored. An unknown link
+  makes an ordinary session.
+- **Paginated Codex threads**: a rollout that says its history is paginated and holds no items is
+  not indexed; `frag doctor` lists it as `not readable yet`.
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
 - **Live**: an inotify watcher on the native roots runs whenever frag runs.
 - **Memory capture** runs from `frag memory capture` and `frag watch` idle (§16.3).
@@ -279,138 +289,17 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 
 ## 13. Data model
 
-The authoritative schema is `src/store.rs`. Differences from the sketch below: sizes are stored
-as characters (`items.chars` for dialog text or marker, `items.io_chars` for tool input+output)
-and converted to token estimates with the agent's `chars_per_token`. The `segments` table
-caches `title`, `git_branch`, `dialog_chars`, `marker_chars`, `io_chars`, `items_count`, `turns`;
-`segments.import_bytes` stores the imported file offset (bytes for JSONL, steps for Agy). The session
-origin is `frag | external`. `sessions.named` (v4) marks a title the user gave in frag.
-Otherwise newly discovered native titles and explicit renames update the session title: Claude
-`custom-title` records, and Codex `thread_name` entries in `session_index.jsonl` (frag's Codex home)
-that are not Codex's own name (the first prompt cut short with `…`). A segment first read before
-its first prompt (Codex writes its header at launch) takes its title from a later read; native
-segments left untitled are filled from their first prompt on the next index run.
-Automatically generated titles on workspace imports and legacy transferred segments do not
-rename the logical session.
-The displayed folder and folder filters use the most recently active segment
-with a known folder, falling back to the original session folder.
-Store upgrade v5 invalidates Claude ingest offsets so existing folder changes are picked up
-on the next scan. Indexed items and native transfer prefix offsets are preserved.
-Store upgrade v6 adds the derived memory index tables (`memory_pages`, `memory_tags`,
-`memory_projects`, `memory_links`, `memory_access_log`, `memory_capture`, and `memory_fts` with
-`porter unicode61` tokenization and diacritic folding; §16.3). All `memory_*` tables are additive
-and rebuildable from the Markdown memory files via `frag memory reindex`.
-Store upgrade v7 adds the 7 consolidated workspace/sync columns on `sessions` (`workspace`,
-`share_mode`, `remote_snap_id`, `remote_version`, `last_synced_item_id`, `sync_status`,
-`redact_on_push`), workspace provenance columns (`workspace`, `author`, `confirmations`,
-`remote_version`, `verified_at`) on `memory_pages`, `memory_topics`, and `shared_sessions_cache`
-for local caching of remote team workspaces (§16.4).
-Store upgrade v8 adds `side_questions` (side questions asked with `/btw` or `/side`, §8), its
-index and the `side_fts` full-text table; purely additive. Purging a session deletes its side
-questions.
-The v8 schema still holds legacy data, including the `summaries` table and the
-`segments.covers` column. New workspace imports keep the `native` origin and record their
-prefix in `import_bytes`. Detail labels them “workspace import”. Legacy transferred segments
-keep their origin, source segment and existing labels. Ingest skips both kinds of prefix.
+The authoritative schema is `src/schema.sql` (version 10). A version 0 file with no tables
+starts a fresh database. frag refuses version 0 with tables and versions 1–9 without changing
+the old database. The error points to `frag reset`, which sets the old history aside. Versions
+newer than 10 are refused with their version number.
 
-```sql
-CREATE TABLE sessions (
-  id          TEXT PRIMARY KEY,                       -- ULID
-  title       TEXT NOT NULL,
-  cwd         TEXT NOT NULL,
-  status      TEXT NOT NULL DEFAULT 'active'
-              CHECK (status IN ('active','archived','trashed')),
-  created_at  INTEGER NOT NULL,
-  updated_at  INTEGER NOT NULL,
-  trashed_at  INTEGER
-);
-
-CREATE TABLE segments (
-  id               TEXT PRIMARY KEY,                  -- '<agent>:<native_id>'
-  session_id       TEXT REFERENCES sessions(id),      -- NULL = unassigned
-  position         INTEGER,
-  agent            TEXT NOT NULL,
-  native_id        TEXT NOT NULL,
-  transcript_path  TEXT NOT NULL,
-  cwd              TEXT NOT NULL,
-  origin           TEXT NOT NULL CHECK (origin IN ('native','transferred')),
-  transferred_from TEXT REFERENCES segments(id),
-  import_lines     INTEGER NOT NULL DEFAULT 0,        -- leading lines written by frag; ingest skips them
-  model            TEXT,
-  effort           TEXT,
-  started_at       INTEGER,
-  last_activity_at INTEGER,
-  context_tokens   INTEGER,                           -- last known context size from usage logs
-  UNIQUE (agent, native_id)
-);
-
-CREATE TABLE items (
-  id           INTEGER PRIMARY KEY,
-  segment_id   TEXT NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
-  ord          INTEGER NOT NULL,                      -- order within the segment
-  turn         INTEGER NOT NULL,                      -- segment-local turn number
-  kind         TEXT NOT NULL CHECK (kind IN
-               ('user','assistant','tool','compact_summary','injected','reasoning')),
-  text         TEXT,
-  tool_name    TEXT,
-  tool_call_id TEXT,
-  marker       TEXT,
-  tool_input   TEXT,
-  tool_output  TEXT,
-  tool_error   INTEGER,
-  tokens_est   INTEGER NOT NULL,
-  ts           INTEGER,
-  source_ref   TEXT NOT NULL,
-  UNIQUE (segment_id, source_ref)
-);
-
-CREATE TABLE summaries (
-  id          INTEGER PRIMARY KEY,
-  session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  upto_item   INTEGER NOT NULL REFERENCES items(id),
-  method      TEXT NOT NULL CHECK (method IN ('claude_compact','llm','digest')),
-  model       TEXT,
-  text        TEXT NOT NULL,
-  tokens_est  INTEGER NOT NULL,
-  created_at  INTEGER NOT NULL
-);
-
-CREATE TABLE launches (                               -- legacy: rows of old interactive launches; no longer written
-  id          INTEGER PRIMARY KEY,
-  session_id  TEXT NOT NULL REFERENCES sessions(id),
-  agent       TEXT NOT NULL,
-  cwd         TEXT NOT NULL,
-  started_at  INTEGER NOT NULL,
-  native_id   TEXT
-);
-
-CREATE TABLE ingest_state (
-  path    TEXT PRIMARY KEY,
-  agent   TEXT NOT NULL,
-  inode   INTEGER NOT NULL,
-  size    INTEGER NOT NULL,
-  offset  INTEGER NOT NULL,
-  mtime   INTEGER NOT NULL
-);
-
-CREATE VIRTUAL TABLE items_fts USING fts5(
-  text, marker, tool_output, content='items', content_rowid='id'
-);
-
-CREATE TABLE side_questions (                          -- v8
-  id          TEXT PRIMARY KEY,   -- '<agent>:<side id>#<n>'; Claude 'claude:<session id>@<ms>'
-  segment_id  TEXT NOT NULL,      -- parent segment; no FK (a side can be read before its parent)
-  agent       TEXT NOT NULL,
-  asked_at    INTEGER,            -- ms
-  question    TEXT NOT NULL,
-  answer      TEXT,               -- NULL: unanswered, or the agent keeps none (Claude)
-  source      TEXT NOT NULL       -- the native file it was read from
-);
-CREATE INDEX side_questions_segment ON side_questions(segment_id, asked_at);
-CREATE VIRTUAL TABLE side_fts USING fts5(
-  question, answer, content='side_questions', content_rowid='rowid'
-);
-```
+Sessions group native segments and their transcript items. The displayed folder follows the
+most recently active segment with a known folder. The index stores character counts for
+dialog, tool markers and tool I/O. Workspace imports record an indexed prefix on the segment.
+FTS indexes dialog, side questions and memory. `agent_links` maps native conversations to
+frag sessions. `outbox` records the desired sharing state and its revision. Crew definitions,
+roles, jobs, events, inbox and native session registrations have dedicated tables.
 
 ### Hidden sessions
 
@@ -428,22 +317,12 @@ OpenCode import (`~/opencode-work/session-import-pilot/revise_imports.py`) and l
 | `copy` | the user messages are a strict prefix of another session's, with the same first agent and cwd (forks, resumed copies) |
 
 For other slash commands the arguments are the request. A session is never hidden when frag
-created it (`origin = frag`), when an older release launched it (a `launches` row), or after `reopen`
+created it (`origin = frag`), or after `reopen`
 (`sessions.keep = 1`). Ingest recomputes the per-session reasons for each changed transcript
 and the copy rule once per run. Hidden sessions stay in the store: `frag ls --all`,
 `frag search --all` and the TUI `hidden` view show them; `frag show` takes
 them by id. The fallback title (no Claude `ai-title`) is the first user message with a request.
 
-**Schema versions** (`PRAGMA user_version`): 0/1 is the first release; 2 adds `sessions.hidden`,
-`sessions.keep` and `segments.source` (Claude `entrypoint`, Codex `source`). The v2 migration
-backs the store up with `VACUUM INTO frag.db.v1-<epoch>.bak`, then drops the items of segments
-whose transcript still exists, so the next ingest rebuilds them with the fixed classification.
-Segments whose transcript is gone keep their items, because the store may hold the only copy.
-Cached summaries refer to item ids and are dropped. 3 adds `segments.covers`, what a transfer
-gave its segment: the last item (`ord`) it held of each other segment, recorded by native and
-seeded transfers. The v3 migration (backup `frag.db.v2-<epoch>-<pid>.bak`) fills it for earlier
-transfers with the items the other segments wrote up to the transfer's start. From a v1 store the
-items wait for the next ingest, so those transfers keep no coverage record.
 
 ## 14. TUI
 
@@ -634,6 +513,7 @@ frag rename <session> <title...>       # set session title in frag (sets named=1
 frag rm <session> [--native]           # to trash; --native also moves native files (interactive confirmation)
 frag attach <segment> <session>
 frag index [--full]                    # rescan native transcripts
+frag import [--agent A] [--list [--all]] [ID]  # bring an older native session into frag
 frag usage [agent] [--json]            # live subscription quotas + local frag.db stats
 frag memory {search|ls|show|publish|topics|topic|capture|consolidate|sweep|reindex|stats}
                                        # shared memory search, team publish, capture, decay & index
@@ -786,9 +666,7 @@ the non-invasive model:
 
 ### 16.5 Crew
 
-The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Legacy crew tables and
-rows remain in the database until the schema reset. Session listings and history hide old crew
-and role entries.
+The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Version 10 has tables for the rebuilt crew and skips native transcripts registered to crew roles.
 
 ## 17. Initial content (seed)
 

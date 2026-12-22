@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A crew that rests this long ends its host; the next message starts a new one.
@@ -135,6 +136,11 @@ fn shown(dir: &Path, session: &str) -> bool {
 pub fn find(dir: &Path, session: &str) -> Option<HostInfo> {
     super::list(dir).into_iter().find(|host| host.kind == HostKind::Crew && host.session.as_deref() == Some(session))
 }
+
+/// Starts the host of a crew. Windows keep it, so that a test can put another one there.
+pub type Start = Arc<dyn Fn(&Paths, &Path, &[OsString]) -> Result<HostInfo> + Send + Sync>;
+
+pub fn start() -> Start { Arc::new(|paths, dir, args| super::spawn_within(dir, args, &paths.data_dir, START_WAIT)) }
 
 type Spawn<'a> = Box<dyn Fn(&[OsString]) -> Result<HostInfo> + 'a>;
 

@@ -5,6 +5,21 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- Crew window: a click or key answers only the question it was meant for; a reason for a question that is gone is no
+  message until you say so (`tab`); texts that were not sent wait and come back into the line, also after the window closed.
+- In the crew window's `/` list, enter no longer runs the first match for a part of a name (`/s` stopped the crew): choose
+  an entry with the arrows or a click, or type its whole name. A paste into another view no longer lands in the line, and
+  a `SKILL.md` that is a pipe no longer blocks the list.
+- A shared crew sends only finished turns, and of open work only programs, exit codes and counts, never a role's words.
+  A crew made from a shared session keeps the earlier dialog on the server.
+- `p` on the Crew row (or `frag crew new --session S --private`) goes on with a shared session in private and withdraws it.
+- `frag server init` writes `deploy/backup.sh` and `deploy/restore.sh`, and its README uses them.
+- After joining a team again with another address or account, shared sessions sync there. What only the earlier account
+  can remove is named in `frag workspace ls` and on the session.
+- A team server that refuses or answers nonsense no longer costs an agent its local brief; a brief that fits is never
+  cut, and cut briefs and skills say so.
+- A sync waits a moment for another one, and a busy workspace does not hold back the others. An agent that becomes ready
+  no longer takes the screen from an open dialog.
 - Team withdrawals stay pending until frag-server confirms them for the server and actor that
   uploaded the session. Leaving checks pending withdrawals before removing the workspace.
 - Starting an agent in a background host keeps keyboard input and redraws responsive during team sync.
@@ -45,8 +60,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - Crew background tasks keep their outcome and last 16 KiB of output. Awaited tasks feed their results
   back to the role. `frag crew stop` asks for `--stop-tasks` or `--leave-tasks` when tasks are running.
 - Crews in team-bound folders are shared read-only through the team outbox (user messages,
-  Coordinator answers, and one line per job with role, agent, result, changed file names and open
-  items, filtered for secrets, without roles' full texts, command output or diffs); making a crew
+  Coordinator answers, and one line per job with role, agent, result, changed file names and what
+  is open, filtered for secrets, without roles' texts, command lines, output or diffs); making a crew
   private withdraws it, teammates see it in the list and read-only view and continue it as an
   ordinary own session with a handoff, and a new crew can start private (`p` on the Crew row in the
   open dialog or `frag crew new --private`) before its process starts.

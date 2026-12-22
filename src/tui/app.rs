@@ -1517,6 +1517,11 @@ impl App {
 
     fn agent_started(&mut self, agent: AgentKind, launched: Result<Launched>) {
         match launched {
+            // Keys that are meant for a dialog, a search or a crew would go to the agent.
+            Ok(Launched::Host(_, None)) if self.dialog.is_some() || self.search.is_some() || matches!(self.screen, Screen::Crew(_)) => {
+                self.refresh();
+                self.info(format!("{} is ready: enter on its row opens it", agent.name()));
+            }
             Ok(Launched::Host(host, None)) => self.pending = Some(Pending::Attach(Box::new(host))),
             Ok(Launched::Host(host, Some(why))) => {
                 // The line has to be read: nothing takes the screen.

@@ -58,6 +58,8 @@ pub struct OpenForm {
     pub folder: Input,
     /// The team that reads a new session in that folder, unless it is `private`.
     pub team: Option<String>,
+    /// The team that reads the session already. A crew can go on with it in private.
+    pub shared: Option<String>,
     pub private: bool,
     /// A new agent gets a handoff.
     pub handoff: bool,
@@ -85,6 +87,11 @@ impl OpenForm {
     }
 
     fn on_crew(&self) -> bool { self.sel == self.rows.len() }
+
+    /// The team that would read what the chosen row starts, where the user can still say no.
+    fn reader(&self) -> Option<&String> {
+        self.team.as_ref().or_else(|| self.shared.as_ref().filter(|_| self.on_crew() && self.crew.state.is_none()))
+    }
 
     fn step(&mut self, down: bool) {
         let last = self.rows.len();
@@ -207,6 +214,7 @@ impl App {
             place,
             folder: if session.is_none() { crate::cli::home_rel(&self.ctx.paths, &self.cwd).into() } else { Input::default() },
             team: None,
+            shared: session.map(|sid| crate::sync::shared_with(&self.ctx.store, sid)).transpose()?.flatten(),
             private: false,
             handoff: row.as_ref().is_some_and(|s| !s.chain.is_empty()),
             rows,
@@ -236,7 +244,7 @@ impl App {
     }
 
     pub(super) fn open_key(&mut self, mut f: Box<OpenForm>, k: KeyEvent) {
-        let share = f.team.is_some() && self.ctx.cfg.keys.matches(KeyAction::Share, k);
+        let share = f.reader().is_some() && self.ctx.cfg.keys.matches(KeyAction::Share, k);
         match k.code {
             KeyCode::Esc => return,
             KeyCode::Enter => return self.open_chosen(f),
@@ -330,7 +338,7 @@ impl App {
             match self.open_folder(&f) {
                 Ok(cwd) => {
                     let name = f.crew.names[f.crew.at].clone();
-                    let private = f.private && f.team.is_some();
+                    let private = f.private && f.reader().is_some();
                     self.pending = Some(Pending::NewCrew(NewCrew { session: f.session.clone(), name, mode: f.crew.mode, cwd, command, private }));
                     return;
                 }
@@ -447,8 +455,10 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         cursor = column.map(|column| (lines.len(), column));
     }
     lines.push(line);
-    if let Some(team) = &f.team {
-        lines.push(if f.private {
+    if let Some(team) = f.reader() {
+        lines.push(if f.private && f.team.is_none() {
+            Line::raw(format!("Private: frag withdraws the session from {team}"))
+        } else if f.private {
             Line::raw("Private: stays on this machine")
         } else {
             Line::styled(format!("The team {team} reads this session"), theme::ok())
@@ -467,7 +477,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         keys.push(("x", if f.news { "leave out changes" } else { "add changes" }, 1));
     }
     let share = app.ctx.cfg.keys.get(KeyAction::Share);
-    if f.team.is_some() && f.focus == Focus::Agent {
+    if f.reader().is_some() && f.focus == Focus::Agent {
         keys.push((share, if f.private { "share" } else { "private" }, 0));
     }
     let detach = app.ctx.cfg.keys.detach.clone();

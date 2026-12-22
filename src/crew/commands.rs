@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Max bytes read from one `SKILL.md` file when scanning skill folders.
@@ -440,11 +441,13 @@ fn scan_folder(dir: &Path, found: &mut BTreeMap<String, AgentCommand>, skipped: 
 }
 
 fn read_skill_file(path: &Path) -> Result<Option<String>> {
-    let file = match File::open(path) {
+    // A pipe of that name would hold up the reader for good.
+    let file = match File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    ensure!(file.metadata()?.is_file(), "no regular file");
     let mut buf = Vec::new();
     file.take(MAX_SKILL_BYTES).read_to_end(&mut buf)?;
     let text = String::from_utf8(buf).map_err(|_| anyhow::anyhow!("not valid UTF-8"))?;
@@ -758,6 +761,22 @@ mod tests {
         fs::write(empty_home.path().join(".codex/skills"), "not a directory").unwrap();
         let bad_dir = discover_skills(&Paths::with_home(empty_home.path()), AgentKind::Codex, &empty_cwd);
         assert!(bad_dir.unavailable_notice().is_some_and(|m| m.contains("skills unavailable") && m.contains("not a directory")));
+    }
+
+    #[test]
+    fn a_skill_file_that_is_a_pipe_does_not_hold_up_the_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("project");
+        for name in ["pipe", "good"] { fs::create_dir_all(cwd.join(".agents/skills").join(name)).unwrap(); }
+        fs::write(cwd.join(".agents/skills/good/SKILL.md"), "---\nname: good\ndescription: Fine\n---\n").unwrap();
+        let pipe = std::ffi::CString::new(cwd.join(".agents/skills/pipe/SKILL.md").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let (done, ready) = std::sync::mpsc::channel();
+        let paths = Paths::with_home(tmp.path());
+        std::thread::spawn(move || done.send(discover_skills(&paths, AgentKind::Codex, &cwd)));
+        let skills = ready.recv_timeout(std::time::Duration::from_secs(3)).expect("the scan waits for the pipe");
+        assert!(entries("/", &skills).entries.iter().any(|e| e.name == "good"));
+        assert!(skills.warning().is_some_and(|w| w.contains("pipe") && w.contains("no regular file")), "{skills:?}");
     }
 
     #[test]

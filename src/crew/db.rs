@@ -386,9 +386,11 @@ impl Seen {
         self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") }).open_items()
     }
 
-    pub(crate) fn coordinator_items_without_output(&self) -> Vec<String> {
-        self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") })
-            .open_items_without_output()
+    /// The same for a team: facts only.
+    pub(crate) fn coordinator_facts(&self, clean: &mut dyn FnMut(&str) -> String) -> Vec<String> {
+        let result = self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") });
+        let partial = (result.report.status != Outcome::Done).then(|| "partial".to_owned());
+        partial.into_iter().chain(result.open_facts(clean)).collect()
     }
 
     fn result(&self, role: &str, declared: &Report) -> JobResult {
@@ -415,8 +417,8 @@ impl Job {
         Some(self.seen.result(&self.role, self.report.as_ref()?).open_items())
     }
 
-    pub(crate) fn open_items_without_output(&self) -> Option<Vec<String>> {
-        Some(self.seen.result(&self.role, self.report.as_ref()?).open_items_without_output())
+    pub(crate) fn open_facts(&self, clean: &mut dyn FnMut(&str) -> String) -> Option<Vec<String>> {
+        Some(self.seen.result(&self.role, self.report.as_ref()?).open_facts(clean))
     }
 
     pub fn result_payload(&self) -> Option<Value> {

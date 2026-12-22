@@ -7,6 +7,10 @@ use std::{cell::RefCell, time::{Duration, Instant}};
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Target {
     Key(KeyEvent),
+    /// What a digit says to the card with this number. A card never changes, so both name one decision.
+    Card(i64, char),
+    /// An entry of the list of slash commands.
+    Slash(String),
     Help,
     Status,
     Row(usize, String),
@@ -69,7 +73,17 @@ fn spec(name: &str) -> Option<KeyEvent> {
 }
 
 /// Called only on program-owned hint lines, never on user or agent text.
-pub(super) fn hints(area: Rect, line: &Line) {
+pub(super) fn hints(area: Rect, line: &Line) { targets(area, line, Target::Key); }
+
+/// The keys of a card. A press on one is void once another card has its place.
+pub(super) fn card_hints(area: Rect, line: &Line, card: i64) {
+    targets(area, line, |key| match key.code {
+        KeyCode::Char(digit) => Target::Card(card, digit),
+        _ => Target::Key(key),
+    });
+}
+
+fn targets(area: Rect, line: &Line, target: impl Fn(KeyEvent) -> Target) {
     let mut x = 0;
     for (i, span) in line.spans.iter().enumerate() {
         let start = x;
@@ -80,12 +94,12 @@ pub(super) fn hints(area: Rect, line: &Line) {
         // Range captions describe multiple actions. Only visible digits name an action.
         if matches!(name.as_bytes(), [b'1', b'-', b'0'..=b'9']) || name == "1–4" {
             for (offset, c) in name.chars().enumerate().filter(|(_, c)| c.is_ascii_digit()) {
-                hit(part(area, start + offset, 1), Target::Key(KeyCode::Char(c).into()));
+                hit(part(area, start + offset, 1), target(KeyCode::Char(c).into()));
             }
             continue;
         }
         if name == "^s" {
-            hit(part(area, start, span.width()), Target::Key(spec("ctrl+s").unwrap()));
+            hit(part(area, start, span.width()), target(spec("ctrl+s").unwrap()));
             continue;
         }
         let label = line.spans.get(i + 1).map_or(0, |s| s.width());
@@ -104,7 +118,7 @@ pub(super) fn hints(area: Rect, line: &Line) {
             if let Some(event) = spec(key) {
                 let w = usize::from(rect.width);
                 let boundary = |j| if j == keys.len() { w } else { j * span.width() / keys.len() };
-                hit(part(rect, boundary(i), boundary(i + 1) - boundary(i)), Target::Key(event));
+                hit(part(rect, boundary(i), boundary(i + 1) - boundary(i)), target(event));
             }
         }
     }
@@ -227,7 +241,7 @@ impl App {
         if matches!(event.kind, MouseEventKind::Down(_)) {
             self.mouse.clipboard.dismiss();
             if self.mouse.hits.iter().rev().any(|hit| hit.rect.contains(pos) && matches!(hit.target,
-                Target::Key(_) | Target::Status)) {
+                Target::Key(_) | Target::Card(..) | Target::Slash(_) | Target::Status)) {
                 self.mouse.selection.clear();
                 self.mouse.gesture(event);
                 return;
@@ -251,6 +265,8 @@ impl App {
             Target::Status => {}
             Target::Help => self.dialog = Some(Dialog::Help),
             Target::Key(key) => self.on_key(key),
+            Target::Card(id, digit) => self.click_card(id, digit),
+            Target::Slash(name) => self.click_slash(name),
             Target::Wheel if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) => self.scroll_crew(direction == KeyCode::Down, 3),
             Target::Wheel => self.on_key(direction.into()),
             Target::Cycle(at, n) => {

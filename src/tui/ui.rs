@@ -1976,10 +1976,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             Ask::RemoveWorkspace { name, pending } => {
                 let actors = crate::sync::withdrawal_actors(pending);
                 v.push(Line::styled(truncate(&format!("Required account: {actors}"), w), theme::warn()));
-                if pending.len() == 1 {
-                    format!("Leave {name}? 1 session stays on server. y · esc")
-                } else {
-                    format!("Leave {name}? {} sessions stay on server. y · esc", pending.len())
+                match crate::sync::withdrawn_sessions(pending) {
+                    1 => format!("Leave {name}? 1 session stays on server. y · esc"),
+                    count => format!("Leave {name}? {count} sessions stay on server. y · esc"),
                 }
             }
         };

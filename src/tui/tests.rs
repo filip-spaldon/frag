@@ -4323,6 +4323,41 @@ fn a_stalled_pre_open_pull_leaves_start_and_input_responsive() {
 }
 
 #[test]
+fn a_late_agent_takes_the_screen_from_no_dialog() {
+    let mut f = fx_on_disk(true);
+    f.app.hosts = Some(f.dir.path().join("hosts"));
+    let folder = f.dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let plan = |workspace: &str| crate::open::OpenPlan {
+        session: None, agent: AgentKind::Claude, cwd: folder.clone(), kind: crate::open::OpenKind::New { handoff: false },
+        link: None, from: None, private: false, workspace: workspace.into(), args: Vec::new(),
+    };
+    let start = |f: &mut Fx, id: &'static str| {
+        f.app.start_agent_with(&plan("personal"), move |_, cwd| Ok(crate::running::tests::info(id, None, AgentKind::Claude, cwd)));
+    };
+    let settle = |f: &mut Fx| for _ in 0..200 {
+        f.app.tick();
+        if f.app.pending.is_some() || f.app.msg.as_ref().is_some_and(|m| m.err || !m.text.contains("starting")) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    start(&mut f, "h1");
+    f.app.on_key(ch('?'));
+    settle(&mut f);
+    assert!(f.app.pending.is_none() && matches!(f.app.dialog, Some(Dialog::Help)));
+    assert_eq!(f.app.msg.as_ref().map(|m| (m.text.as_str(), m.err)), Some(("Claude is ready: enter on its row opens it", false)));
+    // The same while a search is typed.
+    f.app.on_key(code(KeyCode::Esc));
+    start(&mut f, "h2");
+    f.app.on_key(ch('/'));
+    settle(&mut f);
+    assert!(f.app.pending.is_none() && f.app.search.is_some());
+    f.app.on_key(code(KeyCode::Esc));
+    start(&mut f, "h3");
+    settle(&mut f);
+    assert!(matches!(&f.app.pending, Some(Pending::Attach(host)) if host.id == "h3"), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+}
+
+#[test]
 fn a_slow_herdr_holds_up_nothing() {
     let (mut f, sid, folder) = login_flow();
     let stub = crate::herdr::tests::Stub::new();
@@ -4439,6 +4474,49 @@ fn the_open_dialog_starts_a_crew() {
     let Some(Pending::NewCrew(new)) = &f.app.pending else { panic!("no crew") };
     assert_eq!((new.session.as_ref(), new.name.as_str(), new.mode), (Some(&sid), "small", Mode::Bypass));
     assert_eq!((&new.cwd, &new.command), (&folder, &Some(db::Command::Message("go".into()))));
+}
+
+#[test]
+fn open_shared_session_offers_private_crew_continuation() {
+    let (mut f, sid, _) = login_flow();
+    crate::sync::share(&f.app.ctx.store, &sid, "team").unwrap();
+    f.app.open_dialog(Some(&sid));
+    assert!(!render(&mut f.app, 120, 30).contains("p private"));
+    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("p private"), "{out}");
+    f.app.on_key(ch('p'));
+    assert!(render(&mut f.app, 120, 30).contains("withdraw"));
+    // Only a crew: an agent goes on with the session as it is.
+    f.app.on_key(code(KeyCode::Up));
+    let out = render(&mut f.app, 120, 30);
+    assert!(!out.contains("withdraw") && !out.contains("p share"), "{out}");
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Down));
+    type_str(&mut f.app, "go");
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Pending::NewCrew(new)) = &f.app.pending else { panic!("no crew") };
+    assert_eq!((new.session.as_deref(), new.private), (Some(sid.as_str()), true));
+}
+
+#[test]
+fn creating_private_crew_withdraws_own_shared_session() {
+    let (f, sid, folder) = login_flow();
+    // The window's store of this test is in memory; the crew needs the session on the disk.
+    f.app.ctx.store.conn.execute("VACUUM INTO ?1", [f.app.ctx.paths.db.to_str().unwrap()]).unwrap();
+    let store = &Store::open(&f.app.ctx.paths.db).unwrap();
+    crate::sync::share(store, &sid, "team").unwrap();
+    crate::crew::runner::Runner::create_with_privacy(
+        Store::open(&f.app.ctx.paths.db).unwrap(), &f.app.ctx.paths, crate::crew::def::CrewDef::built_in(),
+        "default", Some(&sid), &folder, true,
+    ).unwrap();
+    let row = store.session(&sid).unwrap();
+    assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team", "private"));
+    let want: String = store.conn.query_row(
+        "SELECT want FROM outbox WHERE workspace='team' AND key=?1", [&sid], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(want, "removed");
+    assert!(store.is_crew_session(&sid).unwrap());
 }
 
 #[test]

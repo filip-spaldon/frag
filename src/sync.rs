@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 /// A turn is uploaded after this long without a new one, so half turns are not sent.
 const QUIET_MS: i64 = 10_000;
+/// How long a pull or an explicit flush waits for another process to finish with the workspace.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 const BACKOFF_MINS: [i64; 4] = [1, 5, 15, 60];
 /// How often the background thread looks at the queue.
 const ROUND: Duration = Duration::from_secs(10);
@@ -83,6 +85,11 @@ struct Sent {
     /// A PUT may have reached the server even when its reply was lost.
     put_sent: bool,
     destination: Option<Destination>,
+    /// The server's id of the copy.
+    snapshot: Option<String>,
+    /// Copies other accounts or servers hold since the workspace was joined again. Only they can remove them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    others: Vec<Other>,
     /// A hash of each turn the server surely holds.
     turns: Vec<String>,
     /// The state of the dialog `rev` stands for.
@@ -91,14 +98,24 @@ struct Sent {
     blocked: String,
 }
 
+/// What the queue knew of a copy when another account or server took its place.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Other {
+    rev: i64,
+    /// Its removal was confirmed.
+    gone: bool,
+    sent: Sent,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Destination {
+pub(crate) struct Destination {
     url: String,
     actor: String,
 }
 
 impl Destination {
-    fn new(url: &str, actor: &str) -> Self {
+    pub(crate) fn new(url: &str, actor: &str) -> Self {
         Self { url: url.trim_end_matches('/').into(), actor: actor.to_string() }
     }
 
@@ -113,6 +130,71 @@ fn may_have_copy(sent: &Sent) -> bool {
 
 fn needs_removal(rev: i64, sent: &Sent) -> bool {
     may_have_copy(sent) && sent.rev < rev
+}
+
+/// Makes `now` the account the queue of `ws` sends to. What another one was sent stays with its session; what `now`
+/// was sent before counts again.
+pub(crate) fn change_identity(store: &Store, ws: &str, now: &Destination) -> Result<()> {
+    let conn = store.immediate_tx()?;
+    let mut st = conn.prepare("SELECT key FROM outbox WHERE workspace=?1 AND kind='session'")?;
+    for key in st.query_map([ws], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()? {
+        let Some(mut row) = row(&conn, ws, &key)? else { continue };
+        let mut others = std::mem::take(&mut row.sent.others);
+        let earlier = others.iter().position(|o| o.sent.destination.as_ref() == Some(now));
+        match &row.sent.destination {
+            Some(saved) if saved != now => {}
+            None if !may_have_copy(&row.sent) && earlier.is_some() => {}
+            _ => continue,
+        }
+        let earlier = earlier.map(|i| others.remove(i));
+        if may_have_copy(&row.sent) {
+            if row.sent.snapshot.is_none() {
+                row.sent.snapshot = conn.query_row("SELECT remote_snap_id FROM sessions WHERE id=?1", [&key], |r| r.get(0))
+                    .optional()?.flatten();
+            }
+            let gone = row.want == Want::Removed && !needs_removal(row.rev, &row.sent);
+            others.push(Other { rev: row.rev, gone, sent: row.sent });
+        }
+        let (rev, mut sent) = match earlier {
+            Some(o) if row.want == Want::Removed && !o.gone => (o.rev.max(o.sent.rev + 1), o.sent),
+            Some(o) => (o.rev, o.sent),
+            // The same account behind a new address may find its copy there: above what that one has.
+            None => {
+                let same = others.iter().filter(|o| o.sent.destination.as_ref().is_some_and(|d| d.actor == now.actor));
+                (same.map(|o| o.rev).max().unwrap_or(0) + 1, Sent::default())
+            }
+        };
+        sent.others = others;
+        conn.execute("UPDATE sessions SET remote_snap_id=?2 WHERE id=?1", params![key, sent.snapshot])?;
+        conn.execute(
+            "UPDATE outbox SET rev=?3, sent_json=?4, next_at=0, tries=0, last_error=NULL
+             WHERE workspace=?1 AND kind='session' AND key=?2",
+            params![ws, key, rev, serde_json::to_string(&sent)?],
+        )?;
+    }
+    drop(st);
+    conn.commit()?;
+    Ok(())
+}
+
+/// The server showed the copy `snapshot` to the account that sent it, at another address: the copy is this row's own.
+fn same_copy(conn: &rusqlite::Connection, ws: &str, key: &str, now: &Destination, snapshot: &str) -> Result<()> {
+    let Some(mut row) = row(conn, ws, key)? else { return Ok(()) };
+    let Some(i) = row.sent.others.iter().position(|o| {
+        !o.gone && o.sent.snapshot.as_deref() == Some(snapshot)
+            && o.sent.destination.as_ref().is_some_and(|d| d.actor == now.actor)
+    }) else { return Ok(()) };
+    let other = row.sent.others.remove(i);
+    if !may_have_copy(&row.sent) {
+        row.rev = if row.want == Want::Removed { other.sent.rev + 1 } else { other.rev };
+        row.sent = Sent { destination: Some(now.clone()), others: row.sent.others, ..other.sent };
+        conn.execute("UPDATE sessions SET remote_snap_id=?2 WHERE id=?1 AND share_mode!='private'", params![key, snapshot])?;
+    }
+    conn.execute(
+        "UPDATE outbox SET rev=?3, sent_json=?4 WHERE workspace=?1 AND kind='session' AND key=?2",
+        params![ws, key, row.rev, serde_json::to_string(&row.sent)?],
+    )?;
+    Ok(())
 }
 
 struct Row {
@@ -153,11 +235,26 @@ pub fn share(store: &Store, key: &str, ws: &str) -> Result<()> {
 /// in its workspace.
 pub fn make_private(store: &Store, key: &str) -> Result<()> {
     let tx = store.immediate_tx()?;
-    withdraw(store, key)?;
-    store.set_session_private(key)?;
-    store.set_session_sync_status(key, "")?;
+    keep_private(store, key)?;
     tx.commit()?;
     Ok(())
+}
+
+/// The same inside the caller's transaction.
+pub(crate) fn keep_private(store: &Store, key: &str) -> Result<()> {
+    withdraw(store, key)?;
+    store.set_session_private(key)?;
+    store.set_session_sync_status(key, "")
+}
+
+/// The team that is to have a session.
+pub(crate) fn shared_with(store: &Store, key: &str) -> Result<Option<String>> {
+    Ok(store.conn.query_row(
+        "SELECT o.workspace FROM outbox o JOIN sessions s ON s.id=o.key
+         WHERE o.kind='session' AND o.key=?1 AND o.want='shared' AND s.share_mode!='private'",
+        [key],
+        |r| r.get(0),
+    ).optional()?)
 }
 
 /// Queues the removal of a session from every workspace it was queued for.
@@ -176,8 +273,11 @@ pub(crate) fn withdraw_restored(
     key: &str, remote_rev: i64, snapshot: &str, current_actor: Option<&str>,
 ) -> Result<bool> {
     let tx = store.immediate_tx()?;
-    let previous = row(&tx, &ws.name, key)?;
     let destination = Destination::new(&ws.url, actor);
+    if Some(actor) == current_actor {
+        same_copy(&tx, &ws.name, key, &destination, snapshot)?;
+    }
+    let previous = row(&tx, &ws.name, key)?;
     let known_snapshot: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND remote_snap_id=?2)",
         params![key, snapshot], |r| r.get(0),
@@ -275,6 +375,8 @@ pub(crate) struct PendingRemoval {
     key: String,
     rev: i64,
     destination: Option<Destination>,
+    /// Held by an account or server that is not the joined one any more.
+    left: bool,
 }
 
 pub(crate) fn pending_withdrawals(conn: &rusqlite::Connection, ws: &str) -> Result<Vec<PendingRemoval>> {
@@ -285,11 +387,25 @@ pub(crate) fn pending_withdrawals(conn: &rusqlite::Connection, ws: &str) -> Resu
     for row in st.query_map([ws], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))? {
         let (key, rev, sent_json) = row?;
         let sent: Sent = serde_json::from_str(&sent_json)?;
-        if needs_removal(rev, &sent) {
-            pending.push(PendingRemoval { key, rev, destination: sent.destination });
+        let own = needs_removal(rev, &sent);
+        for other in sent.others.into_iter().filter(|o| !o.gone) {
+            pending.push(PendingRemoval { key: key.clone(), rev: other.rev, destination: other.sent.destination, left: true });
+        }
+        if own {
+            pending.push(PendingRemoval { key, rev, destination: sent.destination, left: false });
         }
     }
     Ok(pending)
+}
+
+/// The withdrawals that wait for an account or server that is not the joined one.
+pub(crate) fn left_behind(conn: &rusqlite::Connection, ws: &str) -> Result<Vec<PendingRemoval>> {
+    Ok(pending_withdrawals(conn, ws)?.into_iter().filter(|row| row.left).collect())
+}
+
+/// How many sessions `pending` is about.
+pub(crate) fn withdrawn_sessions(pending: &[PendingRemoval]) -> usize {
+    pending.iter().map(|row| &row.key).collect::<std::collections::BTreeSet<_>>().len()
 }
 
 pub(crate) fn withdrawal_identities(pending: &[PendingRemoval]) -> String {
@@ -309,8 +425,9 @@ pub(crate) fn check_join_identity(
     let incoming = Destination::new(url, actor);
     let unchanged = previous.is_some_and(|(url, actor)| Destination::new(url, actor) == incoming);
     let pending = pending_withdrawals(conn, ws)?;
+    // What an earlier account left does not hold back this one: no join could remove all of it.
     let mismatched: Vec<_> = pending.into_iter().filter(|row| {
-        row.destination.as_ref().map_or(!unchanged, |dest| dest != &incoming)
+        !row.left && row.destination.as_ref().map_or(!unchanged, |dest| dest != &incoming)
     }).collect();
     if !mismatched.is_empty() {
         anyhow::bail!("workspace '{ws}' has pending withdrawals requiring {}", withdrawal_identities(&mismatched));
@@ -326,9 +443,22 @@ pub fn pending_removals(store: &Store, ws: &str) -> Result<usize> {
 /// Reports whether a private session still has an unconfirmed removal from `ws`, and why if failed.
 pub fn removal_state(store: &Store, paths: &Paths, ws: &str, key: &str) -> Result<Option<RemovalState>> {
     let Some(row) = row(&store.conn, ws, key)? else { return Ok(None) };
-    if row.want != Want::Removed || !needs_removal(row.rev, &row.sent) {
+    if row.want != Want::Removed {
         return Ok(None);
     }
+    let left: Vec<_> = left_behind(&store.conn, ws)?.into_iter().filter(|row| row.key == key).collect();
+    let own = if needs_removal(row.rev, &row.sent) { own_removal(store, paths, ws, key)? } else { None };
+    if left.is_empty() {
+        return Ok(own);
+    }
+    let left = format!("only {} can remove it", withdrawal_identities(&left));
+    Ok(Some(RemovalState::Failed(match own {
+        Some(RemovalState::Failed(why)) => format!("{}; {left}", why.trim_end_matches('.')),
+        _ => left,
+    })))
+}
+
+fn own_removal(store: &Store, paths: &Paths, ws: &str, key: &str) -> Result<Option<RemovalState>> {
     let last_error: Option<String> = store.conn.query_row(
         "SELECT last_error FROM outbox WHERE workspace=?1 AND kind='session' AND key=?2",
         params![ws, key],
@@ -355,23 +485,55 @@ pub fn flush_now(store: &Store, paths: &Paths, cfg: &Config, ws: &str) -> Result
 }
 
 /// Persistent lock file shared by sends, joins and leave. Leaving never removes it.
-pub(crate) fn workspace_lock(paths: &Paths, ws: &str) -> Result<fs::File> {
+pub(crate) fn workspace_lock(paths: &Paths, ws: &str) -> Result<WorkspaceLock> {
     let name = workspace::validate_path_segment("workspace", ws)?;
     let dir = paths.data_dir.join("sync-locks");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(name))?)
+    Ok(WorkspaceLock(fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(name))?))
+}
+
+/// Unlocks when it goes, on every way out: a child another thread is just starting may still hold the descriptor,
+/// and closing alone would leave the lock with it.
+pub(crate) struct WorkspaceLock(fs::File);
+
+impl std::ops::Deref for WorkspaceLock {
+    type Target = fs::File;
+    fn deref(&self) -> &fs::File { &self.0 }
+}
+
+impl WorkspaceLock {
+    /// Takes the lock, or gives up after a moment: another process holds it.
+    pub(crate) fn wait(&self) -> Result<bool> {
+        let end = Instant::now() + LOCK_WAIT;
+        while !self.free()? {
+            if workspace::request_cancelled() || Instant::now() >= end {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(true)
+    }
+
+    fn free(&self) -> Result<bool> {
+        match self.try_lock() {
+            Ok(()) => Ok(true),
+            Err(fs::TryLockError::WouldBlock) => Ok(false),
+            Err(fs::TryLockError::Error(e)) => Err(e).context("locking the workspace"),
+        }
+    }
+}
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) { let _ = self.0.unlock(); }
 }
 
 fn flush_at(store: &Store, paths: &Paths, _cfg: &Config, ws: &str, now: i64, force: bool) -> Result<Flushed> {
     let mut out = Flushed::default();
     let lock = workspace_lock(paths, ws)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
-            out.busy = true;
-            return Ok(out);
-        }
-        Err(fs::TryLockError::Error(e)) => return Err(e).context("locking the upload queue"),
+    // Who asked waits a moment; a background round comes again.
+    if !(if force { lock.wait()? } else { lock.free()? }) {
+        out.busy = true;
+        return Ok(out);
     }
     // Read the endpoint and credentials under the same lock used to replace them.
     let live_cfg = Config::load(paths)?;
@@ -380,6 +542,13 @@ fn flush_at(store: &Store, paths: &Paths, _cfg: &Config, ws: &str, now: i64, for
     if !force && let Some(why) = &meta.auth_error {
         out.stopped = Some(why.clone());
         return Ok(out);
+    }
+    if let Some(actor) = &meta.actor {
+        change_identity(store, ws, &Destination::new(&remote.url, actor))?;
+    }
+    for row in left_behind(&store.conn, ws)? {
+        let whose = withdrawal_identities(std::slice::from_ref(&row));
+        out.problems.push(format!("{}: its withdrawal requires original account {whose}", short(&row.key)));
     }
     let mut st = store.conn.prepare("SELECT key FROM outbox WHERE workspace=?1 AND kind='session' ORDER BY rowid")?;
     let keys = st.query_map([ws], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -392,8 +561,6 @@ fn flush_at(store: &Store, paths: &Paths, _cfg: &Config, ws: &str, now: i64, for
             Err(e) => { queue.failed(&key, rev, &format!("{e:#}"), &mut out)?; }
         }
     }
-    // Explicitly: a child another thread is just starting may still hold the descriptor.
-    lock.unlock()?;
     Ok(out)
 }
 
@@ -529,9 +696,11 @@ impl Queue<'_> {
         for _ in 0..ATTEMPTS {
             let Some(mut row) = row(&self.store.conn, self.ws, key)? else { return Ok(Next::Row) };
             *tried_rev = row.rev;
+            if row.want == Want::Removed && !needs_removal(row.rev, &row.sent) {
+                return Ok(Next::Row);
+            }
             let destination = self.meta.actor.as_deref().map(|actor| Destination::new(&self.remote.url, actor));
-            if row.sent.destination.as_ref().is_some_and(|saved| Some(saved) != destination.as_ref()) {
-                let saved = row.sent.destination.as_ref().unwrap();
+            if let Some(saved) = row.sent.destination.as_ref().filter(|saved| Some(*saved) != destination.as_ref()) {
                 anyhow::bail!("requires original account {}", saved.label());
             }
             if may_have_copy(&row.sent) && row.sent.destination.is_none() {
@@ -588,7 +757,7 @@ impl Queue<'_> {
                         return Ok(Next::Row);
                     }
                 }
-            } else if !needs_removal(row.rev, &row.sent) || (!self.force && row.next_at > self.now) {
+            } else if !self.force && row.next_at > self.now {
                 return Ok(Next::Row);
             }
 
@@ -658,6 +827,9 @@ impl Queue<'_> {
                                 && value["turns"].as_u64() == Some(u.turns.len() as u64),
                                 "the server answered without a valid upload receipt");
                             self.uploaded(key, id)?;
+                            // The same id: the server is the earlier one at another address.
+                            row.sent.others.retain(|o| o.sent.snapshot.as_deref() != Some(id));
+                            row.sent.snapshot = Some(id.to_string());
                             out.sent += 1;
                         }
                         None => {
@@ -767,7 +939,8 @@ impl Queue<'_> {
     fn print(&self, session: &SessionRow, redact: bool, may_have_copy: bool) -> Result<Option<(String, Option<i64>)>> {
         if self.store.is_crew_session(&session.id)? {
             let built = crate::crew::snapshot::build(self.store, &session.id, &self.paths.home)?;
-            if built.turns.is_empty() && !may_have_copy {
+            // Nothing is finished yet: what the server may have stays.
+            if built.turns.is_empty() {
                 return Ok(None);
             }
             let state = serde_json::to_vec(&(
@@ -890,7 +1063,11 @@ pub fn before_open(paths: &Paths, scope: Scope) {
                 }
                 let state = workspace::load_workspace_state(&paths, &ws.name);
                 if due(&state, ws.auto_sync_mins, now_ms()) {
-                    workspace::sync_all_workspaces(&store, &paths, &cfg, Some(&ws.name))?;
+                    match workspace::sync_all_workspaces(&store, &paths, &cfg, Some(&ws.name)) {
+                        // The next sync tries again.
+                        Err(e) if e.is::<workspace::SyncBusy>() => {}
+                        pulled => { pulled?; }
+                    }
                 }
             }
             Ok(())
@@ -1031,7 +1208,12 @@ impl Runner {
             match workspace::sync_all_workspaces(&store, &self.paths, &cfg, Some(ws)) {
                 Ok(pulled) => reports.extend(pulled),
                 Err(_) if workspace::request_cancelled() => return Ok(News::default()),
-                Err(err) => news.problems.push(format!("sync {ws}: {err:#}")),
+                Err(err) => {
+                    news.problems.push(format!("sync {ws}: {err:#}"));
+                    if err.is::<workspace::SyncBusy>() {
+                        continue;
+                    }
+                }
             }
             if workspace::request_cancelled() {
                 return Ok(News::default());
@@ -1078,7 +1260,12 @@ impl Runner {
                 match workspace::sync_all_workspaces(&store, &self.paths, &cfg, Some(&ws.name)) {
                     Ok(_) => news.changed = true,
                     Err(_) if workspace::request_cancelled() => return Ok(news),
-                    Err(e) => news.problems.push(format!("sync {}: {e:#}", ws.name)),
+                    Err(e) => {
+                        if e.is::<workspace::SyncBusy>() {
+                            self.pulled.remove(&ws.name);
+                        }
+                        news.problems.push(format!("sync {}: {e:#}", ws.name));
+                    }
                 }
             }
             if workspace::request_cancelled() {
@@ -1119,6 +1306,8 @@ mod tests {
         lose_answer: bool,
         /// Serve `GET /sessions/{id}` with the stored session record.
         serve_detail: bool,
+        /// Part of the ids this server gives, so that two servers differ.
+        name: String,
     }
 
     type During = Box<dyn FnMut(&str) + Send>;
@@ -1148,7 +1337,7 @@ mod tests {
             let have = self.sessions.get(source).map(|(r, t)| (*r, t.len()));
             if let Some((current, len)) = have {
                 if rev == current {
-                    return (200, json!({"id": format!("snap-{source}"), "version": rev, "turns": len}));
+                    return (200, json!({"id": format!("snap-{}{source}", self.name), "version": rev, "turns": len}));
                 }
                 if rev < current {
                     return stale(current, false);
@@ -1165,7 +1354,7 @@ mod tests {
             session.1.extend(body["turns"].as_array().unwrap().iter().cloned());
             self.meta.insert(source.into(), body.clone());
             self.tombs.remove(source);
-            (200, json!({"id": format!("snap-{source}"), "version": rev, "turns": session.1.len()}))
+            (200, json!({"id": format!("snap-{}{source}", self.name), "version": rev, "turns": session.1.len()}))
         }
     }
 
@@ -1214,7 +1403,7 @@ mod tests {
                                 let mut sessions: Vec<_> = hub.sessions.iter().map(|(id, (rev, turns))| {
                                     let meta = hub.meta.get(id);
                                     json!({
-                                        "id": format!("snap-{id}"), "source_id": id, "rev": rev, "version": rev,
+                                        "id": format!("snap-{}{id}", hub.name), "source_id": id, "rev": rev, "version": rev,
                                         "title": meta.and_then(|m| m["title"].as_str()).unwrap_or("restored"),
                                         "summary": meta.and_then(|m| m["summary"].as_str()).unwrap_or(""),
                                         "shared_by": "alice",
@@ -1428,6 +1617,107 @@ mod tests {
         assert_eq!(pending_removals(&t.store, "eng").unwrap(), 1);
         assert!(t.requests().is_empty());
         assert!(workspace::remove_workspace(&t.store, &t.paths, &t.cfg, "eng").unwrap_err().to_string().contains("alice"));
+    }
+
+    impl Team {
+        /// The workspace is joined again: another address, another account.
+        fn rejoin(&mut self, url: &str, actor: &str) {
+            self.cfg = join(&self.paths, url);
+            let mut state = workspace::load_workspace_state(&self.paths, "eng");
+            state.actor = Some(actor.into());
+            workspace::save_workspace_state(&self.paths, "eng", state).unwrap();
+        }
+
+        fn url(&self) -> String {
+            self.cfg.workspaces.remote[0].url.clone()
+        }
+
+        fn state(&self) -> Option<RemovalState> {
+            removal_state(&self.store, &self.paths, "eng", &self.sid).unwrap()
+        }
+    }
+
+    #[test]
+    fn after_a_rejoin_the_new_account_has_a_copy_of_its_own() {
+        let mut t = team();
+        let first = t.url();
+        assert_eq!(t.flush().sent, 1);
+        let second = Arc::new(Mutex::new(Hub { name: "second-".into(), ..Hub::default() }));
+        let second_url = serve(second.clone(), Arc::default());
+        let sid = t.sid.clone();
+        let texts = |hub: &Arc<Mutex<Hub>>| hub.lock().unwrap().sessions.get(&sid).map(|(_, turns)| turns.len());
+        t.rejoin(&second_url, "bob");
+        t.say("and the heron");
+        let done = t.flush();
+        assert_eq!((done.sent, done.problems.len()), (1, 0), "{done:?}");
+        assert_eq!((texts(&t.hub), texts(&second)), (Some(1), Some(2)));
+
+        // The copy of the account that is joined goes at once, the other one is named.
+        t.private();
+        let done = t.flush();
+        assert_eq!(done.removed, 1, "{done:?}");
+        assert!(done.problems.iter().any(|why| why.contains("alice") && why.contains(&first)), "{done:?}");
+        assert_eq!((texts(&t.hub), texts(&second)), (Some(1), None));
+        assert!(matches!(t.state(), Some(RemovalState::Failed(why)) if why.contains("alice") && why.contains(&first)));
+        assert_eq!(pending_removals(&t.store, "eng").unwrap(), 1);
+        assert!(workspace::remove_workspace(&t.store, &t.paths, &t.cfg, "eng").unwrap_err().to_string().contains("alice"));
+        second.lock().unwrap().requests.clear();
+        assert_eq!(t.flush().removed, 0);
+        assert!(second.lock().unwrap().requests.is_empty());
+        // A new token for the same account, and the way back.
+        check_join_identity(&t.store.conn, "eng", &second_url, "bob", None).unwrap();
+        check_join_identity(&t.store.conn, "eng", &first, "alice", None).unwrap();
+        t.rejoin(&first, "alice");
+        let done = t.flush();
+        assert_eq!((done.removed, done.problems.len()), (1, 0), "{done:?}");
+        assert_eq!((texts(&t.hub), t.state()), (None, None));
+        assert_eq!(pending_removals(&t.store, "eng").unwrap(), 0);
+    }
+
+    #[test]
+    fn a_confirmed_removal_asks_for_no_account() {
+        let mut t = team();
+        let first = t.url();
+        t.flush();
+        t.private();
+        assert_eq!(t.flush().removed, 1);
+        let second = Arc::new(Mutex::new(Hub { name: "second-".into(), ..Hub::default() }));
+        t.rejoin(&serve(second.clone(), Arc::default()), "bob");
+        let done = t.flush();
+        assert!(done.problems.is_empty(), "{done:?}");
+        assert!(second.lock().unwrap().requests.is_empty());
+        share(&t.store, &t.sid, "eng").unwrap();
+        assert_eq!(t.flush().sent, 1);
+        // Back at the first server: above the revision of the removal there.
+        t.rejoin(&first, "alice");
+        let done = t.flush();
+        assert_eq!((done.sent, done.problems.len()), (1, 0), "{done:?}");
+        assert_eq!(t.store.session(&t.sid).unwrap().share_mode, "ro");
+        assert!(t.server_texts().is_some());
+    }
+
+    #[test]
+    fn a_new_address_of_the_same_server_keeps_the_copy() {
+        for pull in [true, false] {
+            let mut t = team();
+            t.flush();
+            let rev = t.rev();
+            t.rejoin(&serve(t.hub.clone(), Arc::default()), "alice");
+            t.hub.lock().unwrap().serve_detail = true;
+            if pull {
+                workspace::sync_all_workspaces(&t.store, &t.paths, &t.cfg, Some("eng")).unwrap();
+            }
+            t.say("and the heron");
+            t.requests();
+            assert_eq!(t.flush().sent, 1);
+            let put = t.requests().pop().unwrap().2;
+            assert_eq!((put["rev"].as_i64(), put["from_turn"].as_u64()), (Some(rev + if pull { 1 } else { 2 }), Some(u64::from(pull))));
+            assert_eq!(t.server_texts().unwrap().len(), 2);
+            t.private();
+            let done = t.flush();
+            assert_eq!((done.removed, done.problems.len()), (1, 0), "{done:?}");
+            assert_eq!((t.server_texts(), t.state()), (None, None));
+        }
     }
 
     #[test]
@@ -1962,6 +2252,46 @@ mod tests {
         assert!(!due(&meta, 5, 1_000_000 + 299_999));
         assert!(due(&meta, 5, 1_000_000 + 300_000));
         assert!(!due(&meta, 0, 9_000_000));
+    }
+
+    #[test]
+    fn a_held_workspace_is_waited_for_and_then_left_for_later() {
+        let t = team();
+        t.hub.lock().unwrap().serve_detail = true;
+        let hold = || {
+            let lock = workspace_lock(&t.paths, "eng").unwrap();
+            lock.try_lock().unwrap();
+            lock
+        };
+        let release = |lock: WorkspaceLock| std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(lock);
+        });
+        let other = release(hold());
+        workspace::sync_all_workspaces(&t.store, &t.paths, &t.cfg, None).unwrap();
+        other.join().unwrap();
+        let other = release(hold());
+        assert!(!flush_now(&t.store, &t.paths, &t.cfg, "eng").unwrap().busy);
+        other.join().unwrap();
+
+        let mut state = workspace::load_workspace_state(&t.paths, "eng");
+        state.last_synced_at = None;
+        workspace::save_workspace_state(&t.paths, "eng", state).unwrap();
+        t.requests();
+        let mut runner = Runner {
+            paths: t.paths.clone(), scope: Scope::All, ingested: None, pulled: HashMap::new(), said: Vec::new(),
+        };
+        let lock = hold();
+        let start = Instant::now();
+        before_open(&t.paths, Scope::All);
+        let news = runner.round(now_ms()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        assert!(news.problems.iter().any(|p| p.contains("already running")), "{:?}", news.problems);
+        assert!(t.requests().is_empty());
+        drop(lock);
+        let news = runner.round(now_ms()).unwrap();
+        assert!(news.problems.is_empty(), "{:?}", news.problems);
+        assert!(t.requests().iter().any(|r| r.0 == "GET"));
     }
 
     #[test]
@@ -2514,6 +2844,108 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_ends_although_a_child_still_has_its_descriptor() {
+        let t = team();
+        let mut state = workspace::load_workspace_state(&t.paths, "eng");
+        state.auth_error = Some("no".into());
+        workspace::save_workspace_state(&t.paths, "eng", state).unwrap();
+        let lock = workspace_lock(&t.paths, "eng").unwrap();
+        lock.try_lock().unwrap();
+        let _child = lock.try_clone().unwrap();
+        drop(lock);
+        assert!(!t.flush().busy);
+    }
+
+    /// One turn of a crew's Coordinator, done.
+    fn crew_turn(conn: &rusqlite::Connection, sid: &str, asked: &str, answer: &str) {
+        use crate::crew::db::{self, Entry, Kind};
+        let takes = db::event(conn, sid, Entry::new(Kind::User, asked)).unwrap();
+        let start = db::event(conn, sid, Entry::new(Kind::Turn, "PROMPT").role("coordinator").with(json!({"takes": takes}))).unwrap();
+        db::event(conn, sid, Entry::new(Kind::TurnEnd, "").role("coordinator").parent(start)).unwrap();
+        db::event(conn, sid, Entry::new(Kind::Answer, answer).role("coordinator").parent(start)).unwrap();
+    }
+
+    #[test]
+    fn review_w_unfinished_crew_turn_never_uploads() {
+        use crate::crew::db::{self, Entry, Kind};
+        use crate::crew::def::{COORDINATOR, CrewDef};
+        use crate::crew::runner::Runner;
+
+        let t = bound();
+        fs::create_dir_all(t.folder("app")).unwrap();
+        let runner = Runner::create(Store::open(&t.paths.db).unwrap(), &t.paths, CrewDef::built_in(), "default", None, &t.folder("app")).unwrap();
+        let sid = runner.session().to_owned();
+        drop(runner);
+        let conn = &t.store.conn;
+        let msg = db::event(conn, &sid, Entry::new(Kind::User, "unfinished")).unwrap();
+        let start = db::event(conn, &sid, Entry::new(Kind::Turn, "t").role(COORDINATOR).with(json!({"takes": msg}))).unwrap();
+        assert_eq!(t.flush_now_at(now_ms() + 60_000).sent, 0);
+        assert!(t.requests().is_empty());
+        db::event(conn, &sid, Entry::new(Kind::TurnEnd, "").role(COORDINATOR).parent(start)).unwrap();
+        db::event(conn, &sid, Entry::new(Kind::Answer, "finished").role(COORDINATOR).parent(start)).unwrap();
+        assert_eq!(t.flush_at(now_ms()).sent, 0);
+        assert_eq!(t.flush_at(now_ms() + 60_000).sent, 1);
+        assert_eq!(t.server_texts_of(&sid).unwrap(), ["unfinished", "finished"]);
+        // The next turn changes nothing on the server while a job of it runs, however long nothing happens.
+        t.requests();
+        let msg = db::event(conn, &sid, Entry::new(Kind::User, "SECOND")).unwrap();
+        assert_eq!(t.flush_at(now_ms() + 60_000).sent, 0);
+        let start = db::event(conn, &sid, Entry::new(Kind::Turn, "t").role(COORDINATOR).with(json!({"takes": msg}))).unwrap();
+        db::event(conn, &sid, Entry::new(Kind::Job, "j").role("executor").job(Some(1))).unwrap();
+        db::add_job(conn, &sid, 1, &crate::crew::flow::NewJob { role: "executor".into(), instruction: "j".into(), files: vec![] }).unwrap();
+        db::set_job(conn, &sid, 1, db::JobState::Runs).unwrap();
+        db::event(conn, &sid, Entry::new(Kind::TurnEnd, "").role(COORDINATOR).parent(start)).unwrap();
+        conn.execute("UPDATE crews SET status='works' WHERE session_id=?1", [&sid]).unwrap();
+        assert_eq!(t.flush_now_at(now_ms() + 60_000).sent, 0);
+        // The job is done, but the Coordinator has not answered.
+        db::set_job(conn, &sid, 1, db::JobState::Done).unwrap();
+        assert_eq!(t.flush_now_at(now_ms() + 60_000).sent, 0);
+        assert!(t.requests().is_empty());
+        db::event(conn, &sid, Entry::new(Kind::Answer, "both").role(COORDINATOR)).unwrap();
+        conn.execute("UPDATE crews SET status='idle' WHERE session_id=?1", [&sid]).unwrap();
+        assert_eq!(t.flush_at(now_ms() + 60_000).sent, 1);
+        assert!(t.server_texts_of(&sid).unwrap()[3].contains("both"));
+    }
+
+    #[test]
+    fn review_w_crew_conversion_preserves_native_prefix() {
+        use crate::crew::def::CrewDef;
+        use crate::crew::runner::Runner;
+
+        let mut t = team();
+        t.store.conn.execute("UPDATE sessions SET cwd=?2 WHERE id=?1", params![t.sid, t.dir.path().to_str().unwrap()]).unwrap();
+        assert_eq!(t.flush().sent, 1);
+        let prefix = t.server_texts().unwrap();
+        let runner = Runner::create(Store::open(&t.paths.db).unwrap(), &t.paths, CrewDef::built_in(),
+            "default", Some(&t.sid), t.dir.path()).unwrap();
+        drop(runner);
+        t.flush_now_at(now_ms());
+        assert_eq!(t.server_texts().unwrap(), prefix);
+        // The Coordinator goes on in the same transcript: its prompts are not the user's dialog.
+        t.add(ItemKind::User, "PROMPT", now_ms() + 1_000);
+        t.add(ItemKind::Assistant, "SAID", now_ms() + 2_000);
+        crew_turn(&t.store.conn, &t.sid, "continue it", "continued");
+        assert_eq!(t.flush_now_at(now_ms()).sent, 1);
+        assert_eq!(t.server_texts().unwrap(), [prefix[0].as_str(), "continue it", "continued"]);
+        assert_eq!(t.requests().last().unwrap().2["from_turn"], 1);
+    }
+
+    #[test]
+    fn a_crew_with_nothing_finished_leaves_the_server_copy() {
+        use crate::crew::def::CrewDef;
+        use crate::crew::runner::Runner;
+
+        let t = team();
+        t.store.conn.execute("UPDATE sessions SET cwd=?2 WHERE id=?1", params![t.sid, t.dir.path().to_str().unwrap()]).unwrap();
+        assert_eq!(t.flush().sent, 1);
+        drop(Runner::create(Store::open(&t.paths.db).unwrap(), &t.paths, CrewDef::built_in(), "default", Some(&t.sid), t.dir.path()).unwrap());
+        // The index lost the dialog, such as in a run that reads the transcript anew.
+        t.store.conn.execute("DELETE FROM items", []).unwrap();
+        assert_eq!(t.flush_now_at(now_ms()).sent, 0);
+        assert_eq!(t.server_texts().unwrap(), ["find the pelican bug"]);
+    }
+
+    #[test]
     fn crew_in_a_team_folder_is_shared_read_only() {
         use crate::crew::db::{self, Entry, JobState, Kind as CrewKind, Seen};
         use crate::crew::def::{COORDINATOR, CrewDef};
@@ -2533,7 +2965,7 @@ mod tests {
         let conn = &t.store.conn;
         t.store.sync_title(&sid, "Add dark mode").unwrap();
         let u1 = db::event(conn, &sid, Entry::new(CrewKind::User, "Add dark mode to the UI")).unwrap();
-        db::event(conn, &sid, Entry::new(CrewKind::Turn, "Add dark mode").role(COORDINATOR).with(json!({"takes": u1}))).unwrap();
+        let turn = db::event(conn, &sid, Entry::new(CrewKind::Turn, "Add dark mode").role(COORDINATOR).with(json!({"takes": u1}))).unwrap();
         db::event(conn, &sid, Entry::new(CrewKind::Said, "ROLE_SECRET_PROGRESS_TEXT").role("executor")).unwrap();
         db::event(conn, &sid, Entry::new(CrewKind::Job, "implement dark mode").role("executor").job(Some(1))).unwrap();
         db::add_job(conn, &sid, 1, &NewJob { role: "executor".into(), instruction: "implement dark mode".into(), files: vec![] }).unwrap();
@@ -2556,6 +2988,7 @@ mod tests {
         }).unwrap();
         db::event(conn, &sid, Entry::new(CrewKind::Changes, "+diff --git a/src/theme.rs\n+DIFF_BODY_MUST_NOT_LEAK").role("executor").job(Some(1))).unwrap();
         db::event(conn, &sid, Entry::new(CrewKind::Answer, "Dark mode is wired up; clippy still fails.").role(COORDINATOR)).unwrap();
+        db::event(conn, &sid, Entry::new(CrewKind::TurnEnd, "").role(COORDINATOR).parent(turn)).unwrap();
 
         // Queued by Runner::create in the bound folder; flushing shares it through the same outbox.
         assert_eq!(t.queued(), [(sid.clone(), "shared".to_string())]);
@@ -2567,18 +3000,18 @@ mod tests {
         assert_eq!(sent[0].0, "PUT");
         assert!(sent[0].2["crew"].is_object(), "PUT body must include crew object: {}", sent[0].2);
         let wire = sent[0].2.to_string();
-        for must in ["Add dark mode to the UI", "Dark mode is wired up", "Executor", "Codex", "partial", "src/theme.rs", "update docs", "cargo clippy"] {
+        for must in ["Add dark mode to the UI", "Dark mode is wired up", "Executor", "Codex", "partial", "src/theme.rs", "cargo failed with exit 1", "1 open point"] {
             assert!(wire.contains(must), "missing {must} in {wire}");
         }
         for forbidden in ["ROLE_SECRET_PROGRESS_TEXT", "FULL_ROLE_REPORT_TEXT_MUST_NOT_LEAK", "COMMAND_OUTPUT_MUST_NOT_LEAK",
-            "DIFF_BODY_MUST_NOT_LEAK", "CHECK_DETAIL_MUST_NOT_LEAK", "unrelated.toml"] {
+            "DIFF_BODY_MUST_NOT_LEAK", "CHECK_DETAIL_MUST_NOT_LEAK", "unrelated.toml",
+            "update docs", "clippy failed", "cargo clippy"] {
             assert!(!wire.contains(forbidden), "leaked {forbidden} in {wire}");
         }
 
         // A secret in the crew's conversation blocks upload under strict policy.
         let secret = format!("{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
-        let u2 = db::event(conn, &sid, Entry::new(CrewKind::User, &format!("use {secret}"))).unwrap();
-        db::event(conn, &sid, Entry::new(CrewKind::Turn, "secret").role(COORDINATOR).with(json!({"takes": u2}))).unwrap();
+        crew_turn(conn, &sid, &format!("use {secret}"), "no");
         let blocked = t.flush_at(now + 120_000);
         assert_eq!(blocked.sent, 0);
         assert_eq!(t.store.session(&sid).unwrap().sync_status, "secret_blocked");

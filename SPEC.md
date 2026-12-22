@@ -320,7 +320,7 @@ sessions) unless the search names a session.
 |---|---|---|
 | `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
 | `project_brief` | `goal?`, `cwd?` | at most 6,000 characters, with short rules and names first. In a team-bound folder, fetches the server brief (≤ 2 s). Temporary availability failures can use a stored copy with its age. Local context includes project notes, goal hits and three newest sessions |
-| `skill_read` | `name`, `workspace?`, `cwd?` | Teammate-authored `SKILL.md`, quoted and named as team content to use only as far as it serves the user's request, and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes) |
+| `skill_read` | `name`, `workspace?`, `cwd?` | Teammate-authored `SKILL.md`, quoted and named as team content to use only as far as it serves the user's request, and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes). A text over the limit ends with `[truncated: true; …]` and names the file with the rest |
 | `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
 | `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `cwd?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `session`, `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
@@ -345,7 +345,9 @@ sessions) unless the search names a session.
   in this project during the last day. Automatic `memory_write` uses the same privacy check.
   A stored brief is scoped to the server URL, workspace ID and bound project key. Leaving clears
   that workspace's briefs. Only network failures and 5xx responses permit use of a stored copy
-  with its age (for example, `from 3 h ago`). The live brief, cached team content in a local brief
+  with its age (for example, `from 3 h ago`). Whatever fails without a copy to use (a refusal, an answer
+  that is no brief, a certificate) gives the local brief with one line on what failed, in frag's words
+  and never the server's. A brief that does not fit is cut by section, and each cut ends with `…`. The live brief, cached team content in a local brief
   and team skills share the same teammate attribution and quoting. Unbound folders use only local
   context. The local brief matches notes against all project keys, including git worktrees.
 
@@ -541,7 +543,8 @@ right, the folder and branch; one row per enabled agent with what it would do (`
 preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on an
 agent goes to the message, `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
 needed the cursor goes to it. For a new session in a folder bound to a team, a line says that the
-team reads it; `p` on an agent or the Crew row makes it private before it starts (§16.4). An agent that runs the session is switched to (without a message);
+team reads it; `p` on an agent or the Crew row makes it private before it starts (§16.4). The Crew row offers `p` also
+on an own shared session: the crew goes on in private and the team loses the session. An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`.
 
 The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `tab` takes the next crew
@@ -557,14 +560,18 @@ dismissed with `x`.
 
 - `enter` sends; with an empty line it lets a paused or stopped crew go on, else shows the whole question or the last
   turn. `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
-  `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line.
+  `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
+  or is on its way goes on in its order.
 - A question of a role is a card above the line: who, what and why, answered with `1` once, `2` until the crew ends, `3`
   no with a reason. A digit counts only on an empty line and from 300 ms after the card appeared; pasted text never does.
+  A click on a card's key answers only the card it was pressed on. A reason belongs to its question: when that got its
+  answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
 - `c` on a chosen item or in its details shows the changes: files of the project, files outside it, "also changed" folded,
   and moved refs. `enter` shows a diff, `u` brings a file outside the project back after `y`; in the project that is git's.
   A file reads "brought back" once the log says so.
-- Commands reach the crew's process on threads. A message that was refused stands in the line again. One no process took
-  goes to the next; one whose process ended while it did it has an unknown outcome and is never sent again by itself. `q`
+- Commands reach the crew's process on threads. A text that was refused or not sent is kept for its
+  crew while frag runs, also when its window closes, and stands in the line again once that is empty and no card asks. One
+  no process took goes to the next, unless the window was left meanwhile: then it stands in the line; one whose process ended while it did it has an unknown outcome and is never sent again by itself. `q`
   waits for commands on their way.
 
 **Agents in the background.** Outside herdr, frag starts an agent in a host (§16.6) and attaches: the agent has
@@ -979,8 +986,14 @@ the non-invasive model:
   `outbox` rows and resets its sessions to `personal`/`private` in one transaction, noting that
   already shared sessions stay with the team. Leaving checks pending removals again in the
   transaction that removes the rows. A withdrawal belongs to its server URL and upload actor.
-  An identity mismatch keeps it queued and names the required actor and server. Leaving or
-  joining as a different actor reports withdrawals that still need that identity. A private
+  Leaving names withdrawals that wait, and joining as another identity is refused while the present
+  one still has some. After a rejoin under another URL or actor the outbox row starts anew for that
+  identity and is uploaded there; what the earlier one was sent stays noted in the row
+  (`sent_json.others`) and counts again when that identity comes back. Making the session private
+  withdraws the present identity's copy at once. The earlier copy waits for its own identity:
+  `frag workspace ls`, the session's share line and leaving name it. The same server under a new URL is
+  recognized by the snapshot ID it shows or returns to the same actor; then the copy moves along and
+  nothing is left behind. A private
   session of a team workspace publishes no memory notes.
 - **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
   `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
@@ -997,9 +1010,14 @@ the non-invasive model:
   session. The home folder is written as `~`. A session without dialog or one the list hides
   (§Hidden sessions) is not sent by itself. A crew in a team folder (`src/crew/snapshot.rs`,
   format 2) is shared read-only through the same outbox: the user's messages, the Coordinator's
-  answers and one line per job (role, agent, result, changed files' names and open items without
-  command output), filtered for secrets (both turns and the `crew` JSON object), never roles' full
-  texts, commands' output or diffs; making it private withdraws it like an ordinary session. A private session is
+  answers and one line per job: role, agent, result, changed files' names and what frag saw open (the
+  program and exit code of a failed command, the number of other open points), never a role's words, a
+  command's arguments or output, or a diff. The secret filter reads the whole command lines and paths
+  before anything is cut, then everything that goes out (turns and the `crew` JSON object); in strict
+  mode a secret in a failed command line holds the crew back, too. Only finished turns are shared: the message is taken, all turns
+  and jobs of the roles have ended and the crew does not go on with them; the 10 quiet seconds count
+  from there. A crew made from an own session keeps that session's dialog, up to the crew's start, as
+  the beginning of its snapshot. A snapshot without a turn replaces nothing on the server. Making a crew private withdraws it like an ordinary session. A private session is
   never queued as `shared`, and a `422` reply never marks a private session `secret_blocked`. If a
   pull sees a server copy owned by this actor whose local wish is private or `removed` (for instance
   after a server backup restore), it skips caching it and re-queues a `DELETE` above the server's
@@ -1012,14 +1030,16 @@ the non-invasive model:
   once. `401` on either upload or pull stops sync of the workspace (`auth_error`) until
   `frag workspace join` or a successful `frag workspace sync`. A file lock
   (`sync-locks/<workspace>` in frag's data directory) serializes pulls, uploads, joins and
-  departures. Request bodies use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
+  departures. A pull and an explicit sync wait up to 1 second for it, then say that a sync is already
+  running and go on with the next workspace; a skipped pull is tried again at the next round. Request bodies use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
   never `/tmp`; dropping the sync worker cancels any in-flight `curl` promptly without recording a
   failure. A background thread flushes every 10 seconds in the open TUI and in every running agent
   host (including new sessions); every `auto_sync_mins` (5, `0` = off) it also indexes new
   transcripts and pulls from the server. Before an agent opens, the host (or the window in herdr
   mode) pulls due workspaces for at most 2 seconds, then opens with what is cached. The drawing
   thread stays responsive during host startup and readiness waiting, `R`, Settings sync and note
-  publishing.
+  publishing. When an agent is ready while a dialog, a search or a crew window is open, frag only says
+  so: the agent takes no screen from them.
   `frag session share` flushes in the foreground; `frag workspace sync` and `R` flush immediately,
   retrying waiting removals and shares without backoff or quiet delays.
 - **A teammate's session** (`src/teammate.rs`) is continued as the user's own: a new session that
@@ -1038,7 +1058,8 @@ the non-invasive model:
 - **Private before the start** (`src/private_start.rs`): `p` in the open dialog (for agents and for
   the Crew row), `frag open --agent <agent> --private`, or `frag crew new --private`. For a new crew
   started private in a team folder, `sessions.share_mode='private'` is written before the crew's
-  process starts and nothing is queued in `outbox`. For single agents, the start stores the wish in `private_starts` (under a
+  process starts and nothing is queued in `outbox`. A crew on an own shared session (`p`, or `--session S --private`)
+  stores the withdrawal and the private state in the transaction that creates it. For single agents, the start stores the wish in `private_starts` (under a
   short-lived lock until its host or tab is recorded) before the agent runs, and the session is
   private from its first index run. Claude gets its id from frag, and any further Claude session
   begun in the same folder while that run lasts (such as `/clear`) also stays private; herdr reports
@@ -1089,8 +1110,8 @@ the non-invasive model:
   After verification, point the server at the new database. HTTPS proxy mode uses a secure
   admin cookie and requires the trusted proxy to set forwarded headers. SSH-tunnel mode
   uses a loopback HTTP public URL with proxy trust disabled. `frag server init`
-  generates deployment `docker-compose.yml`, `0600` `.env`, and `README.md` directly from
-  `crates/frag-server/docker-compose.yml` and `.env.example` (replacing the `build:` section with
+  generates deployment `docker-compose.yml`, `0600` `.env`, `README.md` and copies of both scripts in `deploy/` directly from
+  `crates/frag-server/docker-compose.yml`, `.env.example` and `deploy/` (replacing the `build:` section with
   the version-tagged published image `ghcr.io/filip-spaldon/frag-server:v<version>`, deriving
   `--external-pg` from the same template without `postgres`/`volumes`, and with no bundled Ollama
   service).
@@ -1292,8 +1313,10 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   to the Coordinator.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
   crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/stop`) and then the live skills of the
-  Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` select, `tab` complete, `enter` run, `esc`
-  close; hint line shows `/ Commands`). `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
+  Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
+  closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
+  the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
+  only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
   changes view, `/roles` a read-only view of the roles (agent, model, effort, own subagents `yes`/`no`), and `/stop`
   stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
   while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads

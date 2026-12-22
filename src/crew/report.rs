@@ -2,10 +2,10 @@
 //! model, so every list and string is limited where it leaves this module.
 
 use super::Tokens;
-use super::policy::{Class, Kind, Request, classify};
+use super::policy::{Class, Kind, Request, classify, program_words};
 use super::record::{ChangedFile, RefMove};
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Characters of the end of a failed command's output.
 const TAIL: usize = 600;
@@ -59,7 +59,16 @@ pub struct FailedCommand {
     pub line: String,
     pub exit: i32,
     pub tail: String,
+    pub cwd: PathBuf,
+    /// A sandbox seems to have refused it: only the same line clears it.
+    pub refused: bool,
+    /// The program and subcommand of a similar command that succeeded after it; no open item then.
+    pub passed_later: Option<String>,
 }
+
+/// What the output of a command says when a sandbox stopped it, in lower case.
+const SANDBOX: [&str; 9] = ["read-only file system", "operation not permitted", "permission denied",
+    "could not resolve", "name resolution", "name or service not known", "failed to lookup address", "enotfound", "eai_again"];
 
 /// Who refused a permission, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,13 +99,23 @@ pub struct Facts {
 }
 
 impl Facts {
-    /// Notes the end of a command: a failure stays until the same line succeeds. A command that
-    /// only reads is not listed, as a search that finds nothing also ends with an error.
+    /// Notes the end of a command: a failure stays until the same line succeeds. A later success of
+    /// the same program and subcommand in the same folder marks it as passed later, unless a sandbox
+    /// refused it. A command that only reads is not listed, as a search that finds nothing also ends
+    /// with an error.
     pub fn ran(&mut self, line: &str, cwd: &Path, project: &Path, exit: i32, output: &str) {
         self.failed.retain(|failed| failed.line != line);
-        if exit != 0 && classify(&Request { kind: Kind::Command(line), cwd, project }) != Class::Read {
+        if exit == 0 {
+            let Some(words) = program_words(line) else { return };
+            let similar = self.failed.iter_mut().filter(|failed| !failed.refused && failed.cwd == cwd);
+            for failed in similar.filter(|failed| program_words(&failed.line).as_ref() == Some(&words)) {
+                failed.passed_later = Some(words.join(" "));
+            }
+        } else if classify(&Request { kind: Kind::Command(line), cwd, project }) != Class::Read {
             let start = output.char_indices().rev().nth(TAIL - 1).map_or(0, |(at, _)| at);
-            self.failed.push(FailedCommand { line: line.to_string(), exit, tail: output[start..].to_string() });
+            let said = output.to_ascii_lowercase();
+            self.failed.push(FailedCommand { line: line.to_string(), exit, tail: output[start..].to_string(),
+                cwd: cwd.to_path_buf(), refused: SANDBOX.iter().any(|sign| said.contains(sign)), passed_later: None });
         }
     }
 }
@@ -132,7 +151,7 @@ impl JobResult {
             }
         };
         add("not done", report.not_done.len(), &mut report.not_done.iter().map(|item| format!("not done: {}", line(item))));
-        let failed = &self.facts.failed;
+        let failed: Vec<&FailedCommand> = self.facts.failed.iter().filter(|command| command.passed_later.is_none()).collect();
         add("failed commands", failed.len(), &mut failed.iter().map(|command| {
             let said = command.tail.lines().rev().find(|l| !l.trim().is_empty()).map(line);
             let said = said.map_or_else(String::new, |said| format!(" ({said})"));
@@ -165,19 +184,31 @@ impl JobResult {
                 let _ = writeln!(text, "- {item}");
             }
         }
-        let rest = self.details();
-        let left = room.saturating_sub(text.chars().count());
-        match rest.char_indices().nth(left) {
-            Some((end, _)) => {
-                text.push_str(&rest[..end]);
-                text.push_str("\n(cut)\n");
-            }
-            None => text.push_str(&rest),
+        // What passed later is never cut away either, so it does not vanish.
+        let [before, passed, after] = self.details();
+        let left = room.saturating_sub(text.chars().count() + passed.chars().count());
+        let mut cut = false;
+        let mut fit = |part: &str, left: usize| {
+            let end = part.char_indices().nth(left).map(|(end, _)| end);
+            cut |= end.is_some();
+            part[..end.unwrap_or(part.len())].to_string()
+        };
+        let before = fit(&before, left);
+        let after = fit(&after, left - before.chars().count());
+        text.push_str(&before);
+        if !passed.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&passed);
+        text.push_str(&after);
+        if cut {
+            text.push_str("\n(cut)\n");
         }
         text
     }
 
-    fn details(&self) -> String {
+    /// The rest of the text in three parts: up to the changed files, what passed later, the others.
+    fn details(&self) -> [String; 3] {
         let mut text = String::new();
         let did = clip(self.report.did.trim(), DID);
         if !did.is_empty() {
@@ -192,12 +223,22 @@ impl JobResult {
             let also = if file.named { "" } else { " (changed meanwhile)" };
             format!("{} {} +{} -{}{also}", file.status, line(&file.path.to_string_lossy()), file.added, file.removed)
         }));
+        let mut passed = String::new();
+        let later: Vec<(&String, &String)> = self.facts.failed.iter()
+            .filter_map(|command| Some((command.passed_later.as_ref()?, &command.line))).collect();
+        for (by, command) in later.iter().take(LIST) {
+            let _ = writeln!(passed, "failed first, a later {} passed: {}", line(by), line(command));
+        }
+        if later.len() > LIST {
+            let _ = writeln!(passed, "and {} more that passed later", later.len() - LIST);
+        }
+        let before = std::mem::take(&mut text);
         section(&mut text, "moved refs", self.facts.refs.iter().map(|moved| {
             let side = |id: &Option<String>| id.as_deref().map_or_else(|| "none".into(), line);
             format!("{}: {} -> {}", line(&moved.name), side(&moved.from), side(&moved.to))
         }));
         section(&mut text, "still in the background", self.facts.background.iter().map(|task| line(task)));
-        text
+        [before, passed, text]
     }
 }
 
@@ -315,6 +356,73 @@ mod tests {
         ran(&mut facts, "grep -rn needle src", 1, "");
         ran(&mut facts, "git diff --exit-code | grep x", 1, "");
         assert_eq!(facts.failed.len(), 1);
+    }
+
+    #[test]
+    fn a_later_success_of_the_same_subcommand_is_no_open_item_but_stays_listed() {
+        let mut result = job(Outcome::Done);
+        ran(&mut result.facts, "cargo test foo", 101, "1 failed");
+        ran(&mut result.facts, "bash -lc 'npm run lint -- --fix'", 1, "");
+        ran(&mut result.facts, "cargo build", 101, "error");
+        ran(&mut result.facts, "RUST_BACKTRACE=1 cargo --locked test", 0, "ok");
+        ran(&mut result.facts, "npm run other", 0, "");
+        assert_eq!(result.open_items().len(), 1, "{:?}", result.open_items());
+        assert!(result.open_items()[0].contains("cargo build"));
+        result.facts.changed.push(ChangedFile { path: "src/lib.rs".into(), status: 'M', added: 1, removed: 0, named: true, undo: Undo::Yes });
+        result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("abc".into()) });
+        let text = result.for_coordinator(8_000);
+        let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}\n{text}"));
+        assert!(at("src/lib.rs") < at("failed first, a later cargo test passed: cargo test foo\n"));
+        assert!(at("passed: cargo test foo") < at("moved refs"));
+        assert!(at("failed first, a later npm run passed: bash -lc") > 0);
+        ran(&mut result.facts, "cargo build", 0, "");
+        assert!(result.finished());
+    }
+
+    #[test]
+    fn what_passed_later_survives_the_cut() {
+        let mut result = job(Outcome::Done);
+        result.report.did = "d".repeat(2_000);
+        result.facts.changed = (0..20).map(|i| ChangedFile { path: format!("src/file{i}.rs").into(), status: 'M',
+            added: 1, removed: 1, named: true, undo: Undo::Yes }).collect();
+        ran(&mut result.facts, "cargo test foo", 101, "");
+        ran(&mut result.facts, "cargo test", 0, "");
+        let text = result.for_coordinator(500);
+        assert!(text.contains("passed: cargo test foo") && text.contains("(cut)"), "{text}");
+        assert!(text.chars().count() <= 520, "{text}");
+    }
+
+    #[test]
+    fn only_a_similar_command_in_the_same_folder_passes_it() {
+        let project = Path::new("/nonexistent/project");
+        for later in ["cargo build", "cargo", "cargo test | tail", "cargo test && true", "make test"] {
+            let mut facts = Facts::default();
+            ran(&mut facts, "cargo test foo", 101, "");
+            ran(&mut facts, later, 0, "");
+            assert_eq!(facts.failed[0].passed_later, None, "{later}");
+        }
+        let mut facts = Facts::default();
+        ran(&mut facts, "cargo test foo", 101, "");
+        facts.ran("cargo test", &project.join("sub"), project, 0, "");
+        assert_eq!(facts.failed[0].passed_later, None);
+        // A compound line is not judged: `cd a` says nothing about the command after it.
+        let mut facts = Facts::default();
+        ran(&mut facts, "cd a && cargo test", 101, "");
+        ran(&mut facts, "cd a && cargo build", 0, "");
+        assert_eq!(facts.failed[0].passed_later, None);
+    }
+
+    #[test]
+    fn a_refusal_of_the_sandbox_is_cleared_only_by_the_same_line() {
+        for output in ["error: Read-only file system (os error 30)", "bind: Operation not permitted", "sh: PERMISSION DENIED",
+            "curl: (6) Could not resolve host: crates.io", "Temporary failure in name resolution"] {
+            let mut result = job(Outcome::Done);
+            ran(&mut result.facts, "cargo install --path .", 101, &format!("{output}\n{}", "x\n".repeat(1_000)));
+            ran(&mut result.facts, "cargo install ripgrep", 0, "");
+            assert!(!result.finished(), "{output}");
+            ran(&mut result.facts, "cargo install --path .", 0, "");
+            assert!(result.finished() && result.facts.failed.is_empty(), "{output}");
+        }
     }
 
     #[test]

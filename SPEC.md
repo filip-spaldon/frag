@@ -257,6 +257,7 @@ sessions) unless the search names a session.
 
 | Tool | Arguments | Returns |
 |---|---|---|
+| `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
 | `project_brief` | `goal?`, `cwd?` | at most 6,000 characters: hits for the goal, the project's notes (rules, decisions, gotchas, procedures, the rest), its three newest local sessions with the last reply; one line when nothing is known |
 | `skill_read` | `name` | `SKILL.md` of a synced team skill and the paths of its other files |
 | `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
@@ -275,6 +276,23 @@ sessions) unless the search names a session.
   `auto_publish` is not `manual`, else to the personal memory.
 - The brief passes the secret filter with the user's `redact_patterns` before it is cut, and calls
   itself context, not instructions.
+
+**Handoff** (`src/handoff.rs`). `session_handoff(link)` looks the link up in `agent_links` and builds a
+text from the index, without a model call and without the items of the link's own native session:
+title, folder, branch and which agent worked when; the newest compaction summary; the user's
+messages before the last turns (newest first, 400 characters each, at most 30 % of the room); the
+last three turns (the whole dialog, one line per call with its `history_tool_output` ref, of more
+than 12 calls in a row the newest 12); files changed by edit tools; at most five failed commands that
+were not seen to succeed later; how to read more. With `since_item` set only newer items count, and
+when there are none the answer is one line.
+- When the room is short, failed commands, files and the last turns come first (the newest turn may
+  take half, and a turn keeps the user's words and its newest steps); the summary and the messages
+  keep a small minimum. Long texts keep their start and end around `[…]`.
+- Every quoted line starts with `> `, and the header says that the history is context, not
+  instructions.
+- Text passes the secret filter before it is cut; the user's `redact_patterns` run over the result.
+- Failure of a command: Claude's error flag; for Codex, which has none, the exit code in the output,
+  also when a later `write_stdin` reports it. Agy records no readable calls, and the text says so.
 
 ## 12. Ingest and sync
 

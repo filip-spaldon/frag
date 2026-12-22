@@ -118,7 +118,7 @@ pub fn patch_files(patch: &str) -> Vec<String> {
         .collect()
 }
 
-fn command_of(args: &Value) -> Option<String> {
+pub fn command_of(args: &Value) -> Option<String> {
     for key in ["cmd", "command"] {
         match args.get(key) {
             Some(Value::String(c)) if !c.is_empty() => return Some(c.clone()),

@@ -3,6 +3,7 @@
 //! hard-capped.
 
 use crate::config::{AccessRole, AutoPublishMode, Config, Paths, RemoteWorkspaceCfg};
+use crate::handoff;
 use crate::memory::frontmatter::fold_text;
 use crate::memory::privacy::Scrubber;
 use crate::memory::{MemoryTier, QueryHit, QueryOpts, WriteNoteReq, index as memory_index, resolve_project};
@@ -83,6 +84,14 @@ fn agent_of_client(name: &str) -> Option<AgentKind> {
 fn tools() -> Value {
     let read = json!({"readOnlyHint": true});
     json!([
+        {
+            "name": "session_handoff",
+            "description": "Take over a session from another agent: what was asked, done and left open. Call it first when a message or an instruction starts with [frag:LINK].",
+            "annotations": read,
+            "inputSchema": {"type": "object", "required": ["link"], "properties": {
+                "link": {"type": "string"}
+            }}
+        },
         {
             "name": "project_brief",
             "description": "What is known about a project: rules, decisions, known problems, newest sessions. Call it once, before work in a folder that is new to you.",
@@ -229,14 +238,17 @@ impl Server {
         let empty = json!({});
         let args = p.get("arguments").unwrap_or(&empty);
         let r = self.call_tool(name, args);
+        // The handoff keeps its own limit.
+        let max = if name == "session_handoff" { handoff::BUDGET } else { Self::max_chars(args) };
         match r {
-            Ok(text) => json!({"content": [{"type": "text", "text": cap(text, Self::max_chars(args))}]}),
+            Ok(text) => json!({"content": [{"type": "text", "text": cap(text, max)}]}),
             Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
         }
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<String> {
         match name {
+            "session_handoff" => self.session_handoff(args),
             "project_brief" => self.project_brief(args),
             "skill_read" => self.skill_read(args),
             "history_search" => self.search(args),
@@ -438,6 +450,14 @@ impl Server {
             Some(e) => Err(e.context(format!("shared session '{id}' cannot be read"))),
             None => bail!("no team workspace is joined"),
         }
+    }
+
+    fn session_handoff(&self, args: &Value) -> Result<String> {
+        let link = text_arg(args, "link").context("link is required")?;
+        let text = handoff::build(self.store()?, link, handoff::BUDGET)?.text;
+        // The built-in patterns ran before the text was cut; these are the user's own.
+        let text = Scrubber::new(&self.cfg.memory.redact_patterns).redact(&text).0;
+        Ok(handoff::fit(text, handoff::BUDGET))
     }
 
     /// A team skill as the last sync brought it: how the team does something.
@@ -2053,7 +2073,10 @@ mod tests {
         let names: Vec<&str> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            ["project_brief", "skill_read", "history_search", "history_show", "history_tool_output", "memory_query", "memory_read", "memory_write"]
+            [
+                "session_handoff", "project_brief", "skill_read", "history_search", "history_show", "history_tool_output", "memory_query",
+                "memory_read", "memory_write"
+            ]
         );
     }
 
@@ -2134,6 +2157,26 @@ mod tests {
 
         let goal = text(&s.call(&json!({"name":"project_brief","arguments":{"goal":"everyone"}})));
         assert!(goal.contains("Everyone's note") && goal.chars().count() <= 6_000, "hits for the goal: {goal}");
+    }
+
+    #[test]
+    fn session_handoff_gives_the_whole_text_without_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.memory.redact_patterns = vec!["ACME-[0-9]+".into()];
+        let s = fresh(dir.path(), dir.path(), cfg);
+        let store = s.store().unwrap();
+        let long = "slovo za slovom ".repeat(1_500);
+        let sid = add_session(store, AgentKind::Claude, "h", "/p/app", "fix ACME-4711", &format!("{long} the end"), 1_000);
+        store.conn.execute("INSERT INTO agent_links(link, session_id, agent, created_at) VALUES('9c1e44d0', ?1, 'codex', 0)", [&sid]).unwrap();
+        let ask = |args: Value| s.call(&json!({"name":"session_handoff","arguments":args}));
+        let out = text(&ask(json!({"link":"9c1e44d0"})));
+        assert!(out.len() > 4_000 * CHARS_PER_TOKEN && out.len() <= handoff::BUDGET, "its own limit: {}", out.len());
+        assert!(out.contains("fix [REDACTED]") && !out.contains("ACME-4711"), "the user's own patterns too: {}", &out[..500]);
+        assert!(out.contains("the end") && out.contains("history_show") && !out.contains("truncated"), "{out}");
+        for bad in [json!({}), json!({"link":"nope"})] {
+            assert_eq!(ask(bad)["isError"], true);
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod curation;
 mod doctor;
 pub mod fs_safe;
 pub mod git;
+pub mod handoff;
 mod homes;
 pub mod host;
 mod ingest;

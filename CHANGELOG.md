@@ -14,6 +14,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   three-access decision table, symlink-aware project boundary checks, and `Access::Tests` test-file
   matching. A command runs without a question only if its whole text is in a small plain grammar and
   every program, option and operand is in a table; everything else asks.
+- Handoff between agents: the MCP tool `session_handoff` tells an agent what was asked, done and left
+  open in a session it takes over, or what is new since its last turn. No model call, no secrets, at
+  most 24 KiB.
 - MCP tools `project_brief` (what is known about a project, at most 6,000 characters) and `skill_read`
   (a team skill and its files). `history_search` lists sessions without a query and covers sessions
   shared by teammates with `scope: "team"`.

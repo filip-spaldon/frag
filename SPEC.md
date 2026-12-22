@@ -1250,12 +1250,16 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 - **One transaction per step.** Everything that belongs to one command, event or start is written together: log, jobs, inbox,
   and the state in `crews` (definition, flow, recorder and `runtime_json`: the interrupted turn, jobs given up, texts a new
   session still has to get, what the Coordinator left open). Starting, answering, interrupting and ending an agent comes
-  after the commit. The recorder works outside transactions, and its state is saved with what it found.
+  after the commit. The recorder works outside transactions, and its state is saved with what it found. What only an agent
+  can confirm is written when it has: the answer to a request, and that a new session got its first text. That text is
+  sent again when frag is not sure; twice is better than never.
 - **A turn** has one number: its event, its name in the recorder and for the tools. The recorder begins before the text goes
   out and ends when the agent has ended. A turn an agent begins by itself counts as the Coordinator's, or as the next one of
   its job when all the background tasks that job waited for have ended, else only for the log.
 - **A background task** is known by its role and native id and belongs to the turn and job that started it, until it ends.
-  Its result and the files its command names go to that job, also when the job has ended or another one runs.
+  Its result and the files its command names go to that job, also when the job has ended or another one runs. When the same
+  command line runs in the background and in the turn and one of them fails, nobody can say which: the failure is an open
+  item of both jobs that says so, until the same line clearly succeeds for that job.
 - **The status of a job** is what the facts allow: `done` with an open item is shown as `partial`, with the role's own word
   beside it. The Coordinator's own failures and refusals are open items too. They go with each of its turns until they are
   solved or dismissed; an answer makes up for a turn that failed before.
@@ -1263,7 +1267,12 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   answer comes with the results, which reach the Coordinator in one text. frag marks its own texts to a role with
   `<frag-crew>`, so the history, titles and the team see only the user's words.
 - **A request** goes to the policy, then to the user if it is a card. Only when it is allowed the recorder keeps the files it
-  names, and only then the agent gets its answer; without the record it is refused. A request frag does not know is a card for
+  names, and only then the agent gets its answer; without the record it is refused. The order of an answer to a card: the
+  request is still open and the crew not stopped, the files are kept, the card is `answering`, the agent is told, and only when
+  the agent has it the outcome is written: the card's text, the permission for the crew, the earlier refusal that is solved now,
+  the refusal, and the end of the user's command. An agent that took its request back, or cannot take a yes, leaves no
+  permission, and the user's command says so. Stop withdraws the open cards of the turns it ends; an Antigravity turn that goes on
+  with its tasks gets a no. A request frag does not know is a card for
   one time in every mode, also in Bypass. The answer to a card goes through the present mode again, and a new mode withdraws the
   cards it forbids, with a line in the log. A card is answered once, for the crew,
   or with no and a reason. "For the crew" means the same command in the same folder, or edits of files in the same folder, of
@@ -1276,13 +1285,15 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 - **A used up quota** stops only the work of its role: its jobs wait until 30 seconds after the reset. If the agent names no
   time, the user decides; if the time is over already, frag waits 1, 2, 4 and 8 minutes and then asks. Another agent or
   model for the role ends the wait.
-- **An agent that ends** makes its job partial, with the reason, its report if it gave one and the changes it made. A Coordinator that ends is shown as
-  an error, and the next message goes on. An agent without a sign of life for 10 minutes, no tool running and no question
+- **An agent that ends**, or a turn that breaks with an error, makes its job partial, also after the report `done`: with the
+  reason, the report if there is one and the changes. A turn that a used up quota ended goes on instead. A Coordinator that
+  ends is shown as an error, and the next message goes on. An agent without a sign of life for 10 minutes, no tool running and no question
   open, pauses the crew. There is no limit of tokens or time.
 - **After a kill** the next runner ends the job that ran as partial, with its changes, and tells the Coordinator; a
   Coordinator turn goes on with the same text, and so does a job that was paused or had not got its text yet. What was stopped
   or given up does not run again. Permission cards and waiting commands of the earlier runner no longer count; one it had taken
-  is refused with "unknown outcome" and never done twice.
+  is refused with "unknown outcome" and never done twice. A card whose answer no agent confirmed ends as "unknown outcome" too:
+  it does not count as allowed, and an earlier refusal of the same action stays open.
 - **Sessions.** A role goes on with its native session. When that fails, or the role got another agent, a new one starts with
   a text of at most 24 KiB from the crew's log (`transcript.rs`), through the secret filter. A crew made of an ordinary
   session works in the folder of that session (an error names it when it is gone) and resumes the native session of the

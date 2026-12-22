@@ -5,6 +5,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- Crew: an answer to a question counts only when the agent has it. A request that was stopped or taken back no longer reads as
+  allowed, leaves no permission for the crew and does not hide an earlier refusal; after a crash its outcome is "unknown".
+- Crew: a job whose turn broke with an error is partial also when the role had reported "done", a failed command that two jobs
+  could have run is listed for both, and a new agent session no longer loses the crew's history when its first message fails.
 - Team withdrawals stay pending until frag-server confirms them for the server and actor that
   uploaded the session. Leaving checks pending withdrawals before removing the workspace.
 - Starting an agent in a background host keeps keyboard input and redraws responsive during team sync.

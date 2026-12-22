@@ -65,7 +65,7 @@ impl Runner {
 
     pub(super) fn interrupt_turns(&mut self, leave_tasks: bool) -> Result<()> {
         for role in self.roles.keys().cloned().collect::<Vec<_>>() {
-            if leave_tasks && self.agent(&role) == AgentKind::Agy && !self.live(&role).tasks.is_empty() { continue; }
+            if leave_tasks && self.stays(&role) { continue; }
             let live = self.live(&role);
             let (Some(_), Some(process)) = (&live.turn, &mut live.process) else { continue };
             if let Err(error) = process.driver.interrupt() {
@@ -75,6 +75,9 @@ impl Runner {
         }
         Ok(())
     }
+
+    /// Interrupting Antigravity would end its commands in the background too.
+    fn stays(&mut self, role: &str) -> bool { self.agent(role) == AgentKind::Agy && !self.live(role).tasks.is_empty() }
 
     /// A message ends the pause: what was interrupted does not go on before the Coordinator has read it.
     pub(super) fn set_aside(&mut self) -> Result<()> {
@@ -150,6 +153,9 @@ impl Runner {
                 Card::Rounds => {}
             }
         }
+        for card in db::unconfirmed(&self.store.conn, &self.session)? {
+            self.settle(card, None, "unknown outcome: frag ended before the agent confirmed the answer")?;
+        }
         // Their processes are gone.
         self.runtime.coordinator_commands = None;
         self.recover_tasks()?;
@@ -177,8 +183,9 @@ impl Runner {
         self.end_turn(&role, if later { End::Later(why) } else { End::Broken(why) })
     }
 
-    /// The user stops everything: nothing that waits will run. The caller ends the running turns.
-    pub(super) fn stop(&mut self) -> Result<()> {
+    /// The user stops everything: nothing that waits will run. The caller ends the running turns, except those that
+    /// go on because of `leave_tasks`.
+    pub(super) fn stop(&mut self, leave_tasks: bool) -> Result<()> {
         for message in db::waiting_messages(&self.store.conn, &self.session)? {
             self.event(Entry::new(Kind::NotSent, &message.text).parent(message.id))?;
         }
@@ -198,6 +205,19 @@ impl Runner {
             self.flow.apply(Input::Notice(format!("The user stopped the crew. These jobs did not end:\n- {jobs}")))?;
         }
         self.halted = None;
+        self.end_requests(leave_tasks)
+    }
+
+    /// No answer counts for a stopped turn any more. An agent that is not interrupted is told so.
+    fn end_requests(&mut self, leave_tasks: bool) -> Result<()> {
+        for role in self.roles.keys().cloned().collect::<Vec<_>>() {
+            let told = leave_tasks && self.stays(&role);
+            let Some(turn) = self.live(&role).turn.as_mut().filter(|turn| turn.item != Some(Item::Own)) else { continue };
+            for (id, open) in std::mem::take(&mut turn.requests) {
+                if told { self.refuse_stopped(&role, &id, &open)?; }
+                self.withdraw(&open)?;
+            }
+        }
         Ok(())
     }
 

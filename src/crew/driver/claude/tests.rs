@@ -87,7 +87,7 @@ fn an_unknown_request_is_never_accepted() {
     let mut driver = parser();
     driver.child = JsonChild::spawn(&mut Command::new("cat")).unwrap();
     driver.frame(&json!({"type":"control_request","request_id":"new","request":{"subtype":"future"}})).unwrap();
-    driver.decide(&"new".into(), Decision::Allow).unwrap();
+    assert_eq!(driver.decide(&"new".into(), Decision::Allow).unwrap(), Decided::Refused);
     let Some(Item::Json(reply)) = driver.child.read_until(Instant::now() + CONTROL_TIMEOUT) else { panic!("no reply") };
     assert_eq!((&reply["response"]["request_id"], &reply["response"]["subtype"]), (&json!("new"), &json!("error")));
     assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { .. })));

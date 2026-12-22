@@ -117,7 +117,7 @@ fn unknown_request_method_becomes_a_request_of_kind_unknown() -> Result<()> {
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Request { request, .. }
         if request.kind == OwnedKind::Unknown && request.cwd == Path::new("/fixture")
         && request.agent_note.as_deref() == Some("session/future_tool"))));
-    driver.decide(&"43".into(), Decision::Allow)?;
+    assert_eq!(driver.decide(&"43".into(), Decision::Allow)?, Decided::Refused);
     let reply = &echo(&mut driver)["reply"];
     assert_eq!((&reply["id"], &reply["error"]["code"]), (&json!(43), &json!(-32601)));
     assert!(reply.get("result").is_none(), "an unknown method is never accepted");
@@ -425,7 +425,7 @@ fn malformed_permission_and_repeated_reply_raise_events() -> Result<()> {
         DriverEvent::Request { id, request, .. } if request.kind == OwnedKind::Unknown => Some(id.clone()),
         _ => None,
     }).unwrap();
-    driver.decide(&request_id, Decision::Allow)?;
+    assert_eq!(driver.decide(&request_id, Decision::Allow)?, Decided::Refused);
     assert!(!driver.permissions.contains_key(&request_id));
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::ProtocolError(message)
         if message.contains("one-time approval"))));

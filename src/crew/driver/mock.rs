@@ -51,6 +51,10 @@ pub struct World {
     pub started: Vec<Started>,
     pub sent: Vec<(String, TurnInput)>,
     pub decisions: Vec<Decision>,
+    /// Nothing of the agent's own stands behind its requests, so it asks the user.
+    pub agent_card: bool,
+    /// The agent has no way to take a yes.
+    pub no_yes: bool,
     /// What the tools of the crew answered.
     pub replies: Vec<Result<String, String>>,
     /// The roles whose process runs.
@@ -148,9 +152,14 @@ impl Driver for MockDriver {
 
     fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
         ensure!(self.pending.as_ref().is_some_and(|(pending, _)| pending == id), "no open request {id}");
-        self.agents.world().decisions.push(decision.clone());
-        if decision == Decision::Ask || decision == Decision::Agent && self.agent == AgentKind::Agy { return Ok(Decided::Card); }
+        let (agent_card, no_yes) = {
+            let mut world = self.agents.world();
+            world.decisions.push(decision.clone());
+            (world.agent_card, world.no_yes)
+        };
+        if decision == Decision::Ask || decision == Decision::Agent && (self.agent == AgentKind::Agy || agent_card) { return Ok(Decided::Card); }
         let (_, then) = self.pending.take().context("mock request disappeared")?;
+        if decision == Decision::Allow && no_yes { return Ok(Decided::Refused); }
         if let Decision::Deny { reason } = decision {
             // A refusal ends Antigravity's turn.
             if self.agent == AgentKind::Agy {

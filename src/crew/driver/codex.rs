@@ -563,6 +563,7 @@ impl Driver for CodexDriver {
             self.events.push_back(DriverEvent::Refused { what: pending.what, reason });
         } else if matches!(pending.response, Response::Question | Response::Unsupported) {
             self.events.push_back(DriverEvent::ProtocolError("Codex request has no supported allow reply".into()));
+            return Ok(Decided::Refused);
         }
         Ok(Decided::Answered)
     }

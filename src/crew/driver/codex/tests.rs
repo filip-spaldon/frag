@@ -63,7 +63,7 @@ fn an_unknown_request_is_never_accepted() -> Result<()> {
     let mut driver = working()?;
     driver.frame(json!({"id":8,"method":"item/newApproval","params":{"threadId":"role-thread"}}))?;
     driver.events.clear();
-    driver.decide(&"8".into(), Decision::Allow)?;
+    assert_eq!(driver.decide(&"8".into(), Decision::Allow)?, Decided::Refused);
     let reply = sent(&mut driver);
     assert_eq!((&reply["id"], &reply["error"]["code"]), (&json!(8), &json!(-32601)));
     assert!(reply.get("result").is_none());

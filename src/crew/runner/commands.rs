@@ -19,11 +19,15 @@ impl Runner {
     pub(super) fn obey(&mut self) -> Result<bool> {
         let mut moved = false;
         while let Some((id, command)) = db::take(&self.store.conn, &self.session)? {
+            // The agent may have taken back what the user answers. It is not read within the transaction.
+            if matches!(command, Command::Decide { .. }) { read_ahead(&mut self.roles); }
             // Taken stays taken when the rest is not written: nobody does a command twice.
             self.atomic(|this| {
                 this.store.conn.execute_batch("SAVEPOINT command")?;
                 let before = (this.def.clone(), this.flow.clone(), this.runtime.clone(), this.halted);
+                this.command = Some(id);
                 let outcome = this.apply(command);
+                let ended = this.command.take().is_some();
                 if let Err(error) = &outcome {
                     if is_lost(error) { return outcome; }
                     this.store.conn.execute_batch("ROLLBACK TO command")?;
@@ -31,6 +35,8 @@ impl Runner {
                     this.effects.clear();
                 }
                 this.store.conn.execute_batch("RELEASE command")?;
+                // An answer to an agent ends when the agent has it.
+                if outcome.is_ok() && !ended { return Ok(()); }
                 db::finish(&this.store.conn, id, &outcome)
             })?;
             moved = true;
@@ -51,7 +57,7 @@ impl Runner {
                 self.message(&text, copies)
             }
             Command::Stop => {
-                self.stop()?;
+                self.stop(false)?;
                 self.after_commit(Self::interrupt)
             }
             Command::StopWithTasks { stop_tasks } => {
@@ -65,7 +71,7 @@ impl Runner {
                         if self.agent(role) != AgentKind::Agy { self.stop_task(role, id)?; }
                     }
                 }
-                self.stop()?;
+                self.stop(stop_tasks == Some(false))?;
                 self.after_commit(move |this| this.interrupt_turns(stop_tasks == Some(false)))
             }
             Command::Pause(true) => {
@@ -116,7 +122,7 @@ impl Runner {
             Command::Finish => {
                 let tasks = self.running_tasks();
                 ensure!(tasks.is_empty(), "running tasks: {}. Stop them before ending the crew", Self::task_names(&tasks));
-                self.stop()?;
+                self.stop(false)?;
                 self.halted = Some(State::Done);
                 self.after_commit(|this| {
                     this.close_all(|| End::Broken("the crew has ended".into()))?;

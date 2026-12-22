@@ -488,3 +488,36 @@ fn undo_brings_a_file_outside_git_back() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
     assert!(crew.refused(Command::Undo { turn, path: crew.project.join("lib.rs") }).contains("git"));
 }
+
+#[test]
+fn review26b_a_protocol_error_after_a_done_report_is_partial() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+    crew.agents.turn("executor", [report("done", "Completed the work."),
+        Step::Event(DriverEvent::ProtocolError("connection broke".into())), cut("")]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+
+    crew.say("go");
+    let job = crew.job(1);
+    assert_eq!(job.state, JobState::Partial);
+    let report = job.report.unwrap();
+    assert_eq!(report.status, crate::crew::report::Outcome::Done);
+    assert_eq!(report.did, "Completed the work.");
+    assert_eq!(crew.open_items(), ["executor: partial: connection broke"]);
+}
+
+#[test]
+fn review26b_a_failed_refusal_followup_closes_the_driver_and_keeps_the_report() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+    crew.agents.turn("executor", [report("done", "Completed the work."),
+        Step::Event(DriverEvent::TurnDone { text: String::new(), refused: true, cut: false })]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+
+    crew.say("go");
+    let job = crew.job(1);
+    assert_eq!(job.state, JobState::Partial);
+    assert_eq!(job.report.unwrap().did, "Completed the work.");
+    assert!(crew.open_items().iter().any(|item| item.contains("no script for this turn of executor")));
+    assert!(crew.runner.as_mut().unwrap().live("executor").process.is_none());
+}

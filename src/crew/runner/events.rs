@@ -226,8 +226,8 @@ impl Runner {
                 let text = noise::crew_note("Go on without what was refused. If that is not possible, end and say what you could not do.");
                 let Err(error) = this.send_more(&role, id, text) else { return Ok(()) };
                 if is_lost(&error) { return Err(error); }
-                if let Some(turn) = &mut this.live(&role).turn { turn.failure = format!("{error:#}"); }
-                this.atomic(|this| this.end_turn(&role, End::Done))
+                this.close(&role)?;
+                this.end_turn(&role, End::Broken(format!("{error:#}")))
             });
         }
         self.end_turn(role, End::Done)
@@ -490,6 +490,14 @@ impl Runner {
         let found: Vec<From> = running.chain(finished).chain(of_turn).collect();
         // The same command runs in the background and in the turn: nobody can say which one ended.
         let unclear = native_id.is_some() && found.is_empty() || found.len() > 1 && found.iter().any(|from| !matches!(from, From::Turn(_)));
+        let now = live.turn.as_ref().map(|turn| (turn.id, turn.todo.job));
+        // Then a failure stays open on the jobs of all of them.
+        let suspects: Vec<(Option<JobId>, Option<&AllowedCommand>)> = found.iter().filter(|_| unclear && exit != 0).filter_map(|from| Some(match from {
+            From::Running(id) => live.tasks.get(id).map(|task| (task.job, task.command.as_ref()))?,
+            From::Finished(at) => live.finished_tasks.get(*at).map(|task| (task.job, task.command.as_ref()))?,
+            From::Turn(at) => (now?.1, live.commands.get(*at)),
+        })).collect();
+        let suspects: BTreeMap<Option<JobId>, Option<PathBuf>> = suspects.into_iter().map(|(job, command)| (job, command.map(|command| command.cwd.clone()))).collect();
         let (mut task, mut command) = (None, None);
         match found.into_iter().next().filter(|_| !unclear) {
             Some(From::Running(id)) => task = live.tasks.get_mut(&id).map(|task| { task.saw_result = true; task.clone() }),
@@ -497,13 +505,13 @@ impl Runner {
             Some(From::Turn(at)) => command = Some(live.commands.remove(at)),
             None => {}
         }
-        let now = live.turn.as_ref().map(|turn| (turn.id, turn.todo.job));
         let (turn, job) = match &task {
             Some(task) => (task.origin, task.job),
             None => now.filter(|_| !unclear).map_or((None, None), |(turn, job)| (Some(turn), job)),
         };
         let command = command.or_else(|| task.as_ref().and_then(|task| task.command.clone()));
-        let cwd = command.map_or_else(|| self.recorder.cwd().to_owned(), |command| command.cwd);
+        let cwd_of_crew = self.recorder.cwd().to_owned();
+        let cwd = command.map_or_else(|| cwd_of_crew.clone(), |command| command.cwd);
         let mut payload = json!({"exit": exit, "cwd": cwd});
         if let Some(task) = &task {
             payload["background_start"] = json!(task.event);
@@ -512,9 +520,18 @@ impl Runner {
         let entry = Entry::new(Kind::Command, line).role(role).job(job).with(payload);
         self.event(match turn { Some(turn) => entry.parent(turn), None => entry })?;
         let project = self.recorder.project().to_owned();
+        for (job, cwd) in suspects {
+            let cwd = cwd.unwrap_or_else(|| cwd_of_crew.clone());
+            if policy::classify(&policy::Request { kind: policy::Kind::Command(line), cwd: &cwd, project: &project }) == policy::Class::Read { continue; }
+            self.update_seen(role, job, |seen| {
+                let text = format!("unclear which of several equal commands ended with exit {exit}: {line}");
+                seen.background_failures.insert(unclear_name(line, &cwd), text);
+            })?;
+        }
         if turn.is_some() {
             self.update_seen(role, job, |seen| {
                 if let Some(task) = &task { seen.background_failures.remove(&task.id); }
+                if exit == 0 { seen.background_failures.remove(&unclear_name(line, &cwd)); }
                 seen.facts.ran(line, &cwd, &project, exit, tail);
             })?;
         }
@@ -581,6 +598,9 @@ impl RunningTask {
 
     fn paths(&self) -> &[PathBuf] { self.command.as_ref().map_or(&[], |command| &command.paths) }
 }
+
+/// The name of a failure that no job can be charged with, among the ids of background tasks.
+fn unclear_name(line: &str, cwd: &Path) -> String { format!("unclear {} {line}", cwd.display()) }
 
 /// The only one, if there is just one.
 fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {

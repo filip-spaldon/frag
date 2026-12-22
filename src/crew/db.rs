@@ -536,9 +536,21 @@ pub fn cards(conn: &Connection, session: &str) -> Result<Vec<(i64, String, Card)
     Ok(query.query_map([session], |row| Ok((row.get(0)?, row.get(1)?, from_json(row.get(2)?)?)))?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The agent is told the answer to a card now. Until it confirms that, nobody knows what came of it.
+pub fn answering(conn: &Connection, card: i64) -> Result<()> {
+    conn.execute("UPDATE crew_inbox SET status='answering' WHERE id=?1 AND kind='card' AND status='open'", [card])?;
+    Ok(())
+}
+
+/// The cards whose answer no agent has confirmed.
+pub fn unconfirmed(conn: &Connection, session: &str) -> Result<Vec<i64>> {
+    let mut query = conn.prepare_cached("SELECT id FROM crew_inbox WHERE session_id=?1 AND kind='card' AND status='answering' ORDER BY id")?;
+    Ok(query.query_map([session], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Ends a card with the answer it got, or with none.
 pub fn settle(conn: &Connection, card: i64, answer: Option<&Decision>) -> Result<()> {
-    conn.execute("UPDATE crew_inbox SET status=?2, answer_json=?3, answered_by=?4, answered_at=?5 WHERE id=?1 AND kind='card' AND status='open'",
+    conn.execute("UPDATE crew_inbox SET status=?2, answer_json=?3, answered_by=?4, answered_at=?5 WHERE id=?1 AND kind='card' AND status IN ('open','answering')",
         params![card, if answer.is_some() { "answered" } else { "withdrawn" }, answer.map(serde_json::to_string).transpose()?,
         answer.map(|_| "user"), now_ms()])?;
     Ok(())

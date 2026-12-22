@@ -138,3 +138,17 @@ fn quota_denial_survives_before_dispatch() {
     assert_eq!(crew.agents.sent("executor").len(), 1);
     assert!(crew.cards().is_empty());
 }
+
+/// The error that comes with a used up quota is over when the job goes on.
+#[test]
+fn review26b_the_error_of_a_quota_does_not_stay_with_the_job() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "the first part")]);
+    crew.agents.turn("executor", [Step::Event(DriverEvent::ProtocolError("usage limit reached".into()))].into_iter()
+        .chain([Step::Event(DriverEvent::RateLimited { resets_at: None }), cut("")]));
+    crew.say("go");
+    assert_eq!(crew.job(1).state, JobState::Waits);
+    ends_well(&crew, "executor");
+    assert_eq!(decide(&mut crew, Decision::Allow), State::Idle);
+    assert_eq!(crew.job(1).state, JobState::Done, "{:?}", crew.open_items());
+}

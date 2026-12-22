@@ -476,6 +476,7 @@ impl Driver for AgyDriver {
             // Antigravity has neither a sandbox nor a check of its own.
             Decision::Ask | Decision::Agent => return Ok(Decided::Card),
         };
+        let impossible = denial.is_none() && (permission.raw_id.is_null() || !permission.native_permission || permission.allow.is_none());
         let reply = if permission.raw_id.is_null() {
             self.events.push_back(DriverEvent::ProtocolError("cannot reply to ACP request without a valid id".into()));
             Ok(())
@@ -506,7 +507,7 @@ impl Driver for AgyDriver {
             }
             self.events.push_back(DriverEvent::Refused { what, reason });
         }
-        Ok(Decided::Answered)
+        Ok(if impossible { Decided::Refused } else { Decided::Answered })
     }
 
     fn set_mode(&mut self, _: Mode) -> Result<Applied> { Ok(Applied::Now) }

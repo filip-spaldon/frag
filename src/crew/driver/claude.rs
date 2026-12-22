@@ -700,6 +700,7 @@ impl Driver for ClaudeDriver {
         let answered = self.pending.get(id).is_none_or(|pending| matches!(pending.reply, Reply::Decided(_)));
         ensure!(!answered, "unknown or answered Claude request");
         let mut pending = self.pending.remove(id).context("unknown Claude request")?;
+        let impossible = matches!((&decision, &pending.reply), (Decision::Allow, Reply::Unsupported));
         let refusal = match (&decision, &pending.reply) {
             (Decision::Agent, Reply::Hook { auto: true, .. }) => {
                 self.response(id, json!({}))?;
@@ -724,7 +725,7 @@ impl Driver for ClaudeDriver {
             pending.reply = Reply::Decided(refusal);
             self.pending.insert(id.clone(), pending);
         }
-        Ok(Decided::Answered)
+        Ok(if impossible { Decided::Refused } else { Decided::Answered })
     }
 
     fn set_mode(&mut self, mode: Mode) -> Result<Applied> {

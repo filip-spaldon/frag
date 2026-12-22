@@ -52,6 +52,8 @@ pub enum Decided {
     Answered,
     /// It waits for the user; the next decision answers it.
     Card,
+    /// The agent has no way to take a yes to this request, so it got a no.
+    Refused,
 }
 
 pub struct RoleStart<'a> {

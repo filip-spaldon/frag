@@ -113,6 +113,10 @@ pub(super) fn task_name(role: &str, id: &str) -> String { format!("{role}:{id}")
 /// What a job of a role without quota waits for; no role's name has a space.
 pub(super) fn quota_name(job: JobId) -> String { format!("quota {job}") }
 
+fn prefaced(preface: Option<&String>, text: String) -> String {
+    match preface { Some(preface) => format!("{preface}\n\n{text}"), None => text }
+}
+
 impl Runner {
     /// Starts the next item of the flow, once no agent works.
     pub(super) fn go_on(&mut self) -> Result<bool> {
@@ -254,6 +258,7 @@ impl Runner {
             this.open_turn(&role, id)?;
             if this.live(&role).turn.is_none() { return Ok(()); }
             if let Err(error) = this.send(&role) {
+                if is_lost(&error) { return Err(error); }
                 this.close(&role)?;
                 this.end_turn(&role, End::Broken(format!("{error:#}")))?;
             }
@@ -282,8 +287,17 @@ impl Runner {
                 tools you called in a turn that was interrupted. This is what you were given:\n\n{}", todo.text)),
             None => todo.text.clone(),
         };
-        let text = match self.runtime.prefaces.remove(role) { Some(preface) => format!("{preface}\n\n{text}"), None => text };
-        process.driver.send(TurnInput { text, images: todo.images.clone() })
+        process.driver.send(TurnInput { text: prefaced(self.runtime.prefaces.get(role), text), images: todo.images.clone() })?;
+        self.preface_sent(role)
+    }
+
+    /// The agent has it. Lost would be worse than given twice, so it is kept until then.
+    fn preface_sent(&mut self, role: &str) -> Result<()> {
+        if !self.runtime.prefaces.contains_key(role) { return Ok(()); }
+        self.atomic(|this| {
+            this.runtime.prefaces.remove(role);
+            Ok(())
+        })
     }
 
     /// Tells the agent more in the same turn.
@@ -292,8 +306,9 @@ impl Runner {
             self.start_process(role, id)?;
             self.open_tools(role, id)?;
         }
-        let text = match self.runtime.prefaces.remove(role) { Some(preface) => format!("{preface}\n\n{text}"), None => text };
-        self.live(role).process.as_mut().context("the agent does not run")?.driver.send(text.into())
+        let text = prefaced(self.runtime.prefaces.get(role), text);
+        self.live(role).process.as_mut().context("the agent does not run")?.driver.send(text.into())?;
+        self.preface_sent(role)
     }
 
     /// From now on its tools work and changes count for this turn. One that cannot be recorded ends.
@@ -528,17 +543,20 @@ impl Runner {
 
     fn end_job_turn(&mut self, role: &str, id: JobId, mut turn: Turn, end: End, changed: bool) -> Result<()> {
         turn.seen.tokens += turn.tokens;
-        if let End::Broken(why) = &end { turn.seen.interrupted = why.clone(); }
-        db::set_seen(&self.store.conn, &self.session, id, &turn.seen)?;
         let calls = calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())?;
         let reported = calls.iter().any(|(_, call)| matches!(call, Call::Report(_)));
+        // What broke a turn counts also after a report, but not when the job gets another turn for the same text.
+        let again = matches!(end, End::Later(_)) || matches!(end, End::Done) && turn.limit.is_some() && !reported;
+        let failure = match &end { End::Broken(why) => why, _ => &turn.failure };
+        if !again && !failure.is_empty() && !self.flow.stopped() { turn.seen.interrupted = failure.clone(); }
+        db::set_seen(&self.store.conn, &self.session, id, &turn.seen)?;
         if self.flow.stopped() {
             self.say(role, &turn, Kind::Said)?;
             self.drop_job(id)?;
             self.flow.apply(Input::JobDone { job: id, changed: false, finished: false, waits_for: Vec::new() })?;
             return Ok(());
         }
-        let mut report = calls::report(&calls, &turn.last_words());
+        let report = calls::report(&calls, &turn.last_words());
         if reported { self.say(role, &turn, Kind::Said)?; }
         match end {
             End::Later(why) => {
@@ -551,7 +569,6 @@ impl Runner {
                 self.limit(role, turn.limit.flatten())?;
                 return self.job_waits(id, vec![quota_name(id)], changed);
             }
-            _ if !reported && report.why.is_empty() => report.why = turn.failure.clone(),
             _ => {}
         }
         self.live(role).hits = 0;

@@ -628,6 +628,49 @@ fn a_seed_outlives_a_kill() {
 }
 
 #[test]
+fn seed_send_failure_preserves_the_preface_for_retry() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [done("The port is 8080.")]);
+    crew.say("which port?");
+    let role = RoleDef { agent: AgentKind::Codex, ..crew_without_checks(Mode::Auto).roles[COORDINATOR].clone() };
+    crew.tell(Command::SetRole { name: COORDINATOR.into(), role: Some(role) });
+
+    // The mock has no script for this send, so the new driver's send fails.
+    crew.say("sure?");
+    assert!(crew.open_items().iter().any(|item| item.contains("no script for this turn")));
+    assert_eq!(crew.agents.sent(COORDINATOR).len(), 1);
+    crew.restore();
+    crew.agents.turn(COORDINATOR, [done("Yes.")]);
+    crew.say("check again");
+    let texts = crew.agents.sent(COORDINATOR);
+    // The open items behind the message quote the text that was not sent, with the seed in it.
+    let (before, _) = texts[1].split_once("check again").unwrap();
+    assert!(before.contains("The port is 8080."), "seed lost: {}", texts[1]);
+}
+
+#[test]
+fn seed_send_more_checkpoints_only_after_delivery() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [done("Hello.")]);
+    crew.say("hello");
+    let runner = crew.runner.as_mut().unwrap();
+    let turn = db::last_turn(&crew.store.conn, &crew.session, COORDINATOR, None).unwrap().unwrap().id;
+    runner.atomic(|this| {
+        this.runtime.prefaces.insert(COORDINATOR.into(), "Remember the port.".into());
+        Ok(())
+    }).unwrap();
+
+    let error = runner.send_more(COORDINATOR, turn, "continue".into()).unwrap_err();
+    assert!(error.to_string().contains("no script for this turn"), "{error:#}");
+    crew.agents.turn(COORDINATOR, [done("Yes.")]);
+    runner.send_more(COORDINATOR, turn, "continue".into()).unwrap();
+    let texts = crew.agents.sent(COORDINATOR);
+    assert!(texts[1].contains("Remember the port."), "seed lost: {}", texts[1]);
+    let saved = db::load(&crew.store.conn, &crew.session).unwrap();
+    assert!(saved.runtime["prefaces"][COORDINATOR].is_null(), "seed still in checkpoint");
+}
+
+#[test]
 fn an_answer_makes_up_for_a_failed_turn() {
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [exited("lost its connection")]);

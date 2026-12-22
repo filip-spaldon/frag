@@ -357,7 +357,8 @@ impl Queue<'_> {
                     }
                     self.done(key, row.rev, &mut row.sent)?;
                 }
-                401 | 403 => {
+                // Not 403: a role that may not share can still read.
+                401 => {
                     let why = format!(
                         "workspace '{}' rejected the token (HTTP {status}); run `frag workspace join` again",
                         self.ws
@@ -1074,6 +1075,15 @@ mod tests {
         assert!(t.flush_at(now_ms() + 3_600_000).stopped.is_some());
         assert!(t.requests().is_empty());
         assert!(!due(&workspace::load_workspace_state(&t.paths, "eng"), 5, now_ms()));
+    }
+
+    #[test]
+    fn a_role_that_may_not_share_still_reads() {
+        let t = team();
+        t.hub.lock().unwrap().refuse = Some(403);
+        let done = t.flush();
+        assert!(done.stopped.is_none() && done.problems[0].contains("403"), "{done:?}");
+        assert!(due(&workspace::load_workspace_state(&t.paths, "eng"), 5, now_ms()));
     }
 
     #[test]

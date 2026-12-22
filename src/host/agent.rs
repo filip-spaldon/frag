@@ -90,6 +90,9 @@ extern "C" fn on_term(_: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::Relaxed);
 }
 
+/// Whether a `SIGTERM` came since the last call.
+pub(super) fn stop_requested() -> bool { STOP_REQUESTED.swap(false, Ordering::Relaxed) }
+
 pub fn handle_stop_signal() -> Result<()> {
     // SAFETY: the handler only stores an atomic flag.
     unsafe {
@@ -237,7 +240,7 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
         let timeout = if stopped_at.is_some() || !open { 50 } else { 500 };
         let wants = host.poll(&mut fds, input.remaining() >= MAX_PENDING_INPUT, timeout)?;
         let now = Instant::now();
-        if (wants.contains(&ClientMsg::Stop) || STOP_REQUESTED.swap(false, Ordering::Relaxed)) && stopped_at.is_none() {
+        if (wants.contains(&ClientMsg::Stop) || stop_requested()) && stopped_at.is_none() {
             stopped_at = Some(now);
             let groups = program.session_groups();
             Program::signal(&groups, libc::SIGTERM);
@@ -342,7 +345,7 @@ fn show(host: &mut Host, screen: &mut Screen, chunk: &[u8], input: &mut WriteQue
 }
 
 /// Brings the session the agent just ended into frag's index.
-fn sync(paths: &Paths) -> Result<()> {
+pub(super) fn sync(paths: &Paths) -> Result<()> {
     ingest::run(&Store::open(&paths.db)?, paths, &Config::load(paths)?, false)?;
     Ok(())
 }

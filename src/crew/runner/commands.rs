@@ -15,15 +15,11 @@ use serde_json::json;
 const TITLE: usize = 80;
 
 impl Runner {
-    /// Takes the user's commands. One that does not fit is refused and changes nothing.
-    pub(super) fn obey(&mut self) -> Result<bool> {
-        let mut moved = false;
-        while let Some((id, command)) = db::take(&self.store.conn, &self.session)? {
-            let outcome = self.apply(command);
-            db::finish(&self.store.conn, id, &outcome)?;
-            moved = true;
-        }
-        Ok(moved)
+    /// Takes the user's commands and gives what came of each. One that does not fit is refused and changes nothing.
+    pub(super) fn obey(&mut self) -> Result<Vec<(i64, Result<()>)>> {
+        let mut outcomes = Vec::new();
+        while let Some((id, command)) = db::take(&self.store.conn, &self.session)? { outcomes.push((id, self.apply(command))); }
+        Ok(outcomes)
     }
 
     fn apply(&mut self, command: Command) -> Result<()> {

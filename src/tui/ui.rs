@@ -1,7 +1,7 @@
 //! Rendering. Styles and text formats come from `theme` (ANSI palette only, `NO_COLOR` aware).
 
 use super::input::{self, Input};
-use super::open_dialog;
+use super::{crew_log, open_dialog};
 use crate::running::Place;
 use super::app::*;
 use super::role_form::{self, Ask, Field, RoleForm};
@@ -54,6 +54,8 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Length(1), Constraint::Length(gap_h), Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
     if matches!(app.screen, Screen::Detail(_)) {
         draw_detail(f, top, body, app);
+    } else if matches!(app.screen, Screen::Crew(_)) {
+        crew_log::draw(f, top, body, app);
     } else {
         draw_tabs(f, top, app);
         if let Some(s) = &app.search {
@@ -81,6 +83,15 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
 }
 
 // ---------- building blocks ----------
+
+/// The color of a state in the words of the list.
+pub(super) fn state_style(word: &str) -> Style {
+    match word {
+        "needs you" => theme::warn(),
+        "works" => accent(),
+        _ => theme::dim(),
+    }
+}
 
 /// A rounded pane with its title on the top border.
 pub(super) fn pane(title: &str, focus: bool) -> Block<'static> {
@@ -315,6 +326,10 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         let mut v = vec![Span::raw("type to search   ")];
         v.extend(fit_hints(&[("↑↓", "Move", 1), ("enter", "Open", 0), ("tab", "Details at this prompt", 0), ("esc", "Close", 0)], w.saturating_sub(17)));
         Line::from(v)
+    } else if let Screen::Crew(log) = &app.screen {
+        let enter = if log.input.text().is_empty() && log.rests() { "Go on" } else { "Send" };
+        let esc = if log.alone { "Close" } else { "Back" };
+        Line::from(fit_hints(&[("enter", enter, 0), ("↑↓", "Scroll", 1), ("PgUp PgDn", "Page", 2), ("esc", esc, 0)], w))
     } else if let Screen::Detail(d) = &app.screen {
         if d.remote_snap.is_some() {
             Line::from(fit_hints(
@@ -522,12 +537,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
                     }
                     SortCol::State => {
                         let word = app.state_word(&s.id);
-                        let style = match word {
-                            "needs you" => theme::warn(),
-                            "works" => accent(),
-                            _ => theme::dim(),
-                        };
-                        Cell::from(Span::styled(word, style))
+                        Cell::from(Span::styled(word, state_style(word)))
                     }
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
                     SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),
@@ -1314,7 +1324,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
         Dialog::Setup(s) => return draw_setup(f, s, area),
         Dialog::Stop(s) => {
-            let names: Vec<&str> = s.agents.iter().map(|r| r.agent.name()).collect();
+            let names: Vec<&str> = s.agents.iter().map(|r| r.who()).collect();
             let mut lines = vec![
                 Line::styled(format!("Stop {} in “{}”?", names.join(" and "), truncate(&s.name, 50)), bold()),
                 Line::raw("What it did stays; open the session again to go on."),
@@ -1332,7 +1342,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             lines.extend(busy.iter().map(|r| {
                 // With some out of reach, each says whether `k` takes it.
                 let mark = if can > 0 && can < busy.len() && super::app::pausable(r) { " · k pauses it" } else { "" };
-                Line::raw(format!("  {} · {} · {}{mark}", truncate(&r.title, 30), r.agent.name(), r.word()))
+                Line::raw(format!("  {} · {} · {}{mark}", truncate(&r.title, 30), r.who(), r.word()))
             }));
             let mut keys = vec![("enter", "Close"), ("esc", "Back")];
             if can > 0 {
@@ -1619,8 +1629,8 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
         match dialog {
             Dialog::Open(d) => {
                 let first = usize::from(d.session.is_none());
-                // On a short screen only the chosen agent shows: nothing else to click on.
-                if !d.compact.get() && *source >= first && *source <= first + d.rows.len() { select(*source - first); }
+                // On a short screen only the chosen row shows: nothing else to click on.
+                if !d.compact.get() && *source >= first && *source <= first + d.rows.len() + 1 { select(*source - first); }
                 if let Some(col) = col && let Some(input) = d.focused() { input.mouse_line(area, *col); }
             }
             Dialog::Rename(d) => if let Some(col) = col { d.title.mouse_line(area, *col); },

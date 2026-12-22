@@ -60,6 +60,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   a command once or until the crew ends, or say no with a reason, and what was refused or failed stays listed, until the same
   or a wider command passes in the same folder. One answer per
   message. A crew survives crashes, kills and used up quotas and takes images. Its window follows.
+- A crew works in a process of its own: it goes on when frag or the terminal closes, ends after 30 idle minutes, and the next
+  message starts it again. The open dialog has a row `Crew` (`tab` crew, `shift+tab` mode); `enter` on a crew shows its log
+  with a line to write to it, in herdr in a tab that reports the crew's state. A desktop notification says when a crew
+  needs you, has answered or is paused, unless a window shows it. In the open dialog `tab` on an agent goes to the message.
 - The five crew modes mean the same in Claude, Codex and Agy: frag decides before every tool. Settings → Crew and
   `frag doctor` list the user's own allow rules of Codex and Agy that no mode can stop, with a warning for those that
   publish or delete.

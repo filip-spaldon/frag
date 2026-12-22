@@ -189,6 +189,7 @@ impl App {
             None => match &self.screen {
                 Screen::List => format!("list {:?} {:?}", self.view, self.selected().map(|s| &s.id)),
                 Screen::Detail(d) => format!("detail {}", d.session.id),
+                Screen::Crew(log) => format!("crew {}", log.session),
             },
         };
         self.mouse.finish(size, scope);

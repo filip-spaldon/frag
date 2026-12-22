@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 mod support;
 
@@ -56,9 +57,26 @@ fn cli_tests_use_only_fixture_homes_and_programs() {
     }
 }
 
+/// Stops the crews a test left running.
+struct Crews(PathBuf);
+
+impl Crews {
+    fn pids(&self) -> Vec<i32> { frag::host::list(&self.0).iter().map(|host| host.pid).collect() }
+}
+
+impl Drop for Crews {
+    fn drop(&mut self) {
+        // SAFETY: plain syscalls for processes the test started.
+        for pid in self.pids() { unsafe { libc::kill(pid, libc::SIGTERM) }; }
+        let end = Instant::now() + Duration::from_secs(10);
+        while !self.pids().is_empty() && Instant::now() < end { std::thread::sleep(Duration::from_millis(20)); }
+    }
+}
+
 #[test]
 fn a_crew_without_its_agent_says_so_and_stays() {
     let root = tempfile::tempdir().unwrap();
+    let crews = Crews(root.path().join("data/frag/run"));
     for dir in ["bin", "home", "config/frag", "data", "state", "cache", "work"] {
         fs::create_dir_all(root.path().join(dir)).unwrap();
     }
@@ -70,6 +88,8 @@ fn a_crew_without_its_agent_says_so_and_stays() {
     };
     assert_eq!(crew(&["ls"]), "no crews\n");
     let out = crew(&["new", "hello"]);
+    let pids = crews.pids();
+    assert_eq!(pids.len(), 1, "the crew has a process of its own");
     assert!(out.contains("> hello") && out.contains("no-such-claude"), "{out}");
     let id = out.lines().next().unwrap().strip_prefix("crew ").unwrap();
     assert!(crew(&["ls"]).contains(id));
@@ -79,6 +99,18 @@ fn a_crew_without_its_agent_says_so_and_stays() {
     crew(&["stop", id]);
     let out = frag_cmd(root.path()).args(["crew", "answer", id, "7", "once"]).output().unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no open question 7"), "{out:?}");
+    assert_eq!(crews.pids(), pids, "one process for all commands");
+    // SAFETY: plain syscall for a process this test started.
+    unsafe { libc::kill(pids[0], libc::SIGTERM) };
+    let end = Instant::now() + Duration::from_secs(10);
+    while !crews.pids().is_empty() {
+        assert!(Instant::now() < end, "it does not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(crew(&["ls"]).contains("idle"));
+    // The next message starts it again.
+    assert!(crew(&["say", id, "and now?"]).contains("> and now?"));
+    assert_eq!(crews.pids().len(), 1);
 }
 
 #[test]

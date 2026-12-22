@@ -108,6 +108,8 @@ fn a_background_snapshot_survives_turn_end_and_restore() {
     assert_eq!(changes[0].job, Some(1));
     assert!(crew.job(1).seen.facts.changed.iter().any(|file| file.path == crew.project.join("lib.rs")));
     assert!(!crew.runner.as_ref().unwrap().busy());
+    let rows = db::tasks(&crew.store.conn, &crew.session).unwrap();
+    assert_eq!((rows[0].job, rows[0].state), (Some(1), db::TaskState::Unknown));
     crew.restore();
     assert_eq!(crew.events(Kind::Changes).len(), 1);
 }
@@ -140,7 +142,7 @@ fn an_agent_that_wakes_after_its_task_goes_on_with_the_job() {
     crew.agents.turn(COORDINATOR, [give("executor", "build")]);
     crew.agents.turn("executor", [
         tasks(&crew, "executor", vec![task("b1", "build", true)]), changed_tasks(), Step::Call("crew_report", waits), done(""),
-        tasks(&crew, "executor", vec![]), changed_tasks(),
+        tasks(&crew, "executor", vec![BackgroundTask { ok: Some(true), ..task("b1", "build", false) }]), changed_tasks(),
         Step::Event(DriverEvent::TurnStarted), Step::Ask(command("ls"), vec![report("done", "Built."), done("")]),
     ]);
     crew.agents.turn(COORDINATOR, [done("Built.")]);
@@ -160,6 +162,92 @@ fn stop_leaves_the_process_and_its_background_tasks() {
     assert!(crew.runner.as_ref().unwrap().busy());
     assert_eq!(crew.agents.world().alive, [COORDINATOR]);
     assert!(crew.open_items().is_empty(), "the user knows what he stopped: {:?}", crew.open_items());
-    crew.say("does it run?");
+    crew.say("are you ready?");
+    assert!(crew.answers().is_empty(), "a cut turn waits for its task before restarting its driver");
+    crew.tell(Command::StopTask { role: COORDINATOR.into(), task: "b1".into() });
     assert_eq!(crew.answers(), ["Yes."]);
+}
+
+#[test]
+fn awaited_task_resumes_its_role() {
+    let mut crew = Crew::new();
+    let line = "cargo test";
+    let tail = format!("{}END", "x".repeat(20_000));
+    let waits = json!({"status":"partial","did":"Started tests.","why":"Still testing.","waits_for":["test"]});
+    crew.agents.turn(COORDINATOR, [give("executor", "test")]);
+    crew.agents.turn("executor", [
+        tasks(&crew, "executor", vec![task("test", line, true)]), changed_tasks(),
+        Step::Call("crew_report", waits), done(""),
+        ended(line, 0, &tail),
+        tasks(&crew, "executor", vec![BackgroundTask { ok: Some(true), ..task("test", line, false) }]),
+        changed_tasks(),
+    ]);
+    crew.agents.turn("executor", [report("done", "Tested."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Tested.")]);
+    crew.say("test");
+    let sent = crew.agents.sent("executor");
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].contains(&tail[tail.len() - 16 * 1024..]));
+    assert!(!sent[1].contains(&tail[tail.len() - 16 * 1024 - 1..]));
+}
+
+#[test]
+fn vanished_task_is_unknown_not_failed() {
+    let mut crew = Crew::new();
+    let waits = json!({"status":"partial","did":"Started tests.","why":"Still testing.","waits_for":["test"]});
+    crew.agents.turn(COORDINATOR, [give("executor", "test")]);
+    crew.agents.turn("executor", [
+        tasks(&crew, "executor", vec![task("test", "cargo test", true)]), changed_tasks(),
+        Step::Call("crew_report", waits), done(""),
+        tasks(&crew, "executor", vec![]), changed_tasks(),
+    ]);
+    crew.agents.turn("executor", [report("partial", "Result lost."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Result lost.")]);
+    crew.say("test");
+    assert!(crew.agents.sent("executor")[1].contains("unknown"));
+    assert!(crew.job(1).seen.background_failures.is_empty());
+}
+
+#[test]
+fn driver_stays_open_while_its_task_runs() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [
+        tasks(&crew, COORDINATOR, vec![task("first", "first check", true), task("second", "second check", true)]),
+        changed_tasks(), done("Started both."),
+    ]);
+    assert_eq!(crew.say("start both"), State::Idle);
+    let list = || db::tasks(&crew.store.conn, &crew.session).unwrap();
+    assert_eq!(list().iter().map(|task| task.state).collect::<Vec<_>>(), [db::TaskState::Works; 2]);
+    assert!(crew.runner.as_ref().unwrap().busy());
+    let refused = crew.refused(Command::StopWithTasks { stop_tasks: None });
+    assert!(refused.contains("first check") && refused.contains("second check"));
+    crew.tell(Command::StopWithTasks { stop_tasks: Some(false) });
+    assert_eq!(crew.agents.world().alive, [COORDINATOR]);
+
+    crew.tell(Command::StopTask { role: COORDINATOR.into(), task: "first".into() });
+    let rows = db::tasks(&crew.store.conn, &crew.session).unwrap();
+    assert_eq!((rows[0].state, rows[1].state), (db::TaskState::Unknown, db::TaskState::Works));
+    assert!(rows[0].ended.unwrap() >= rows[0].started);
+    assert_eq!(rows[1].line, "second check");
+    assert!(crew.runner.as_ref().unwrap().busy());
+    crew.tell(Command::StopWithTasks { stop_tasks: Some(true) });
+    assert!(!crew.runner.as_ref().unwrap().busy());
+}
+
+#[test]
+fn other_task_only_shows_a_notice() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [
+        tasks(&crew, COORDINATOR, vec![task("check", "cargo check", true)]), changed_tasks(), done("Started."),
+        Step::Event(DriverEvent::TaskFinished { id: "check".into(), line: "cargo check".into(),
+            ok: Some(true), exit: Some(0), tail: "Finished".into() }),
+        Step::Event(DriverEvent::TurnStarted), done("The check passed."),
+    ]);
+    crew.say("check it");
+    assert!(crew.texts(Kind::Notice).iter().any(|text| text.contains("cargo check") && text.contains("succeeded")));
+    assert_eq!(crew.agents.sent(COORDINATOR).len(), 1);
+    assert_eq!(crew.answers(), ["Started."]);
+    let rows = db::tasks(&crew.store.conn, &crew.session).unwrap();
+    assert_eq!(rows[0].state, db::TaskState::Done);
+    assert_eq!(rows[0].tail, "Finished");
 }

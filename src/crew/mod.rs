@@ -14,6 +14,7 @@ pub mod prompts;
 pub mod record;
 pub mod report;
 pub mod runner;
+pub mod snapshot;
 pub mod transcript;
 pub mod view;
 

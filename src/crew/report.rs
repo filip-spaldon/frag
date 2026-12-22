@@ -257,6 +257,15 @@ impl JobResult {
 
     /// What is left open, one line each. It goes to the Coordinator and stands under its answer.
     pub fn open_items(&self) -> Vec<String> {
+        self.open_items_inner(true)
+    }
+
+    /// Open items without command output (`tail`), for team snapshots.
+    pub(crate) fn open_items_without_output(&self) -> Vec<String> {
+        self.open_items_inner(false)
+    }
+
+    fn open_items_inner(&self, with_output: bool) -> Vec<String> {
         let role = line(&self.role);
         let mut open = Vec::new();
         let report = &self.report;
@@ -275,8 +284,12 @@ impl JobResult {
         let failed: Vec<&FailedCommand> = self.facts.failed.iter().filter(|command| command.passed_later.is_none()).collect();
         add("failed commands", failed.len(), &mut failed.iter().map(|command| {
             // A progress bar writes over its line with `\r`.
-            let said = command.tail.rsplit(['\n', '\r']).map(|l| line(&uncolored(l))).find(|l| !l.is_empty());
-            let said = said.map_or_else(String::new, |said| format!(" ({said})"));
+            let said = if with_output {
+                command.tail.rsplit(['\n', '\r']).map(|l| line(&uncolored(l))).find(|l| !l.is_empty())
+                    .map_or_else(String::new, |said| format!(" ({said})"))
+            } else {
+                String::new()
+            };
             format!("failed with exit {}: {}{said}", command.exit, line(&command.line))
         }));
         let refused: Vec<String> = self.facts.refused.iter().filter(|refusal| !refusal.solved).filter_map(|refusal| {

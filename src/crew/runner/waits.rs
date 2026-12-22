@@ -33,7 +33,8 @@ impl Runner {
         let mut quiet = None;
         for (role, live) in &mut self.roles {
             let Some(turn) = &mut live.turn else { continue };
-            turn.silent = if called || !turn.tools.is_empty() || !turn.requests.is_empty() { 0 } else { turn.silent + passed };
+            let agy_command = self.def.roles[role].agent == AgentKind::Agy && !live.tasks.is_empty();
+            turn.silent = if called || !turn.tools.is_empty() || !turn.requests.is_empty() || agy_command { 0 } else { turn.silent + passed };
             if turn.silent >= SILENT { quiet = Some(role.clone()); }
         }
         let Some(role) = quiet else { return Ok(!due.is_empty()) };
@@ -59,7 +60,12 @@ impl Runner {
 
     /// Ends the running turns. The processes stay, with what they run in the background.
     pub(super) fn interrupt(&mut self) -> Result<()> {
+        self.interrupt_turns(false)
+    }
+
+    pub(super) fn interrupt_turns(&mut self, leave_tasks: bool) -> Result<()> {
         for role in self.roles.keys().cloned().collect::<Vec<_>>() {
+            if leave_tasks && self.agent(&role) == AgentKind::Agy && !self.live(&role).tasks.is_empty() { continue; }
             let live = self.live(&role);
             let (Some(_), Some(process)) = (&live.turn, &mut live.process) else { continue };
             if let Err(error) = process.driver.interrupt() {

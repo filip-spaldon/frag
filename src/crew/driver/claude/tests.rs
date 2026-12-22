@@ -116,7 +116,7 @@ fn command_end_has_the_exit_code() {
     let mut driver = parser();
     for frame in frames(BG) { driver.frame(&frame).unwrap(); }
     let commands: Vec<_> = driver.events.iter().filter_map(|event|
-        if let DriverEvent::CommandEnd { line, exit, .. } = event { Some((line.as_str(), *exit)) } else { None }).collect();
+        if let DriverEvent::TaskFinished { line, exit: Some(exit), .. } = event { Some((line.as_str(), *exit)) } else { None }).collect();
     assert_eq!(commands, vec![("sleep 6; echo BG_DONE", 0)]);
     let id = "tool";
     driver.frame(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":"run checks"}}]}})).unwrap();
@@ -669,4 +669,22 @@ fn an_edit_tells_what_it_wrote() {
         let content = driver.events.iter().find_map(|event| if let DriverEvent::FileChange { path, content } = event { Some((path.as_str(), content.as_deref())) } else { None });
         assert_eq!(content, Some(("/project/a", wrote)), "{result}");
     }
+}
+
+#[test]
+fn task_line_lives_and_ends() -> Result<()> {
+    let mut driver = parser();
+    let mut recorded = frames(BG);
+    for frame in recorded.by_ref().take(12) { driver.frame(&frame)?; }
+    let tasks = driver.background()?;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|task| task.running));
+    assert!(tasks.iter().any(|task| task.id == "id-3" && task.title == "sleep 6; echo BG_DONE"));
+    for frame in recorded { driver.frame(&frame)?; }
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { id, ok: Some(true), exit: Some(0), .. }
+        if id == "id-3")));
+    let tasks = driver.background()?;
+    assert!(tasks.iter().any(|task| task.id == "id-4" && task.running));
+    assert!(tasks.iter().any(|task| task.id == "id-3" && !task.running && task.ok == Some(true)));
+    Ok(())
 }

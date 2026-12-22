@@ -285,7 +285,7 @@ impl AgyDriver {
         }
         let completed = matches!(update["status"].as_str(), Some("completed" | "failed"));
         if !self.tools.contains_key(id) && self.tools.len() >= MAX_PENDING {
-            let finished = self.tools.iter().find(|(_, tool)| tool.ended).map(|(id, _)| id.clone());
+            let finished = self.tools.iter().find(|(_, tool)| tool.ended && !tool.running).map(|(id, _)| id.clone());
             if let Some(finished) = finished { self.tools.remove(&finished); }
             else {
                 self.rpc.child.fail("too many pending ACP tools".into());
@@ -336,12 +336,21 @@ impl AgyDriver {
         if !tool.ended {
             tool.ended = true;
             self.events.push_back(DriverEvent::ToolEnd { id: id.into(), ok, summary: clipped_tail(tail).into() });
-            if std::mem::take(&mut tool.running) { self.events.push_back(DriverEvent::BackgroundChanged); }
             if ok {
                 self.events.extend(std::mem::take(&mut tool.files).into_iter().map(|path| DriverEvent::FileChange {
                     path: path.to_string_lossy().into_owned(), content: None,
                 }));
             }
+        }
+        // A failed update can precede the output. Keep its task until the output or the prompt reply.
+        if tool.running && (ok || !output.is_null()) && let Some(line) = &tool.line {
+            tool.running = false;
+            let exit = output["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok());
+            let ok = (!self.cancelling).then_some(ok);
+            tool.exit_reported = exit.is_some() || self.cancelling;
+            self.events.push_back(DriverEvent::TaskFinished { id: id.into(), line: line.clone(), ok,
+                exit: exit.filter(|_| !self.cancelling), tail: crate::crew::db::task_tail(tail).into() });
+            self.events.push_back(DriverEvent::BackgroundChanged);
         }
         // A cancelled tool may first report failure and send its actual exit code in the next update.
         if !tool.exit_reported
@@ -384,9 +393,14 @@ impl AgyDriver {
             else { text };
         let refused = std::mem::take(&mut self.refused) || result["stopReason"] == "refusal";
         // Agy runs no command after its turn, also when it does not say how one ended.
-        let left = self.tools.values_mut().filter(|tool| tool.running).map(|tool| tool.running = false).count();
-        if left > 0 { self.events.push_back(DriverEvent::BackgroundChanged); }
         let cut = std::mem::take(&mut self.cancelling) || error.is_some() || result["stopReason"] == "cancelled";
+        for (id, tool) in self.tools.iter_mut().filter(|(_, tool)| tool.running) {
+            tool.running = false;
+            if let Some(line) = &tool.line {
+                self.events.push_back(DriverEvent::TaskFinished { id: id.clone(), line: line.clone(),
+                    ok: (!cut && tool.ended).then_some(false), exit: None, tail: String::new() });
+            }
+        }
         self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
     }
 
@@ -439,7 +453,7 @@ impl Driver for AgyDriver {
             self.withdraw(&permission.raw_id, permission.native_permission)?;
             self.events.push_back(DriverEvent::PermissionCancelled { id });
         }
-        if self.active.is_some() {
+        if self.active.is_some() && !self.cancelling {
             // The user ends this turn, so its refusals are no news for the next one.
             self.refused = false;
             self.refusal_reason = None;

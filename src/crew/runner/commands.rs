@@ -54,6 +54,20 @@ impl Runner {
                 self.stop()?;
                 self.after_commit(Self::interrupt)
             }
+            Command::StopWithTasks { stop_tasks } => {
+                let tasks = self.running_tasks();
+                if !tasks.is_empty() && stop_tasks.is_none() {
+                    anyhow::bail!("running tasks: {}. Choose --stop-tasks or --leave-tasks", Self::task_names(&tasks));
+                }
+                if stop_tasks == Some(true) {
+                    for (role, id, _) in &tasks {
+                        // Interrupting the Agy turn below stops its commands together.
+                        if self.agent(role) != AgentKind::Agy { self.stop_task(role, id)?; }
+                    }
+                }
+                self.stop()?;
+                self.after_commit(move |this| this.interrupt_turns(stop_tasks == Some(false)))
+            }
             Command::Pause(true) => {
                 ensure!(self.halted.is_none(), "the crew does not run");
                 self.pause()
@@ -100,6 +114,8 @@ impl Runner {
             Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),
             Command::Finish => {
+                let tasks = self.running_tasks();
+                ensure!(tasks.is_empty(), "running tasks: {}. Stop them before ending the crew", Self::task_names(&tasks));
                 self.stop()?;
                 self.halted = Some(State::Done);
                 self.after_commit(|this| {
@@ -150,6 +166,7 @@ impl Runner {
     fn set_role(&mut self, name: &str, role: Option<RoleDef>) -> Result<()> {
         ensure!(valid_name(name), "'{name}' is no name for a role");
         ensure!(self.roles.get(name).is_none_or(|live| live.turn.is_none()), "{name} works now");
+        ensure!(self.roles.get(name).is_none_or(|live| live.tasks.is_empty()), "{name} has running tasks");
         let mut def = self.def.clone();
         let old = match &role {
             Some(role) => def.roles.insert(name.into(), role.clone()),

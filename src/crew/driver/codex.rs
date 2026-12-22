@@ -55,7 +55,9 @@ pub(super) struct CodexDriver {
     completed: VecDeque<(String, String)>,
     completed_turns: BTreeSet<(String, String)>,
     edits: BTreeMap<(String, String), Vec<PathBuf>>,
+    // Native task id to item id (output deltas name only the item).
     terminals: BTreeMap<String, String>,
+    next_terminal_check: Instant,
     stopped: BTreeSet<String>,
     refusal: String,
     resume_prompt: String,
@@ -94,7 +96,7 @@ impl CodexDriver {
             subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
             quota: Value::Null, turn: None, control: BTreeSet::new(), events: VecDeque::new(), pending: BTreeMap::new(),
             requests: VecDeque::new(), completed: VecDeque::new(), completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
-            terminals: BTreeMap::new(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new() }
+            terminals: BTreeMap::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new() }
     }
 
     fn frame(&mut self, frame: Value) -> Result<()> {
@@ -158,6 +160,14 @@ impl CodexDriver {
             }
             "item/agentMessage/delta" | "item/plan/delta" if own_turn => {
                 if let Some(text) = nonempty(&params["delta"]) { self.events.push_back(DriverEvent::TextDelta(text.into())); }
+            }
+            "item/commandExecution/outputDelta" => {
+                if let Some(item) = nonempty(&params["itemId"]) && let Some(delta) = nonempty(&params["delta"])
+                    && let Some((id, _)) = self.terminals.iter().find(|(id, listed)| listed.as_str() == item
+                        && id.rsplit_once('/').is_some_and(|(owner, _)| owner == thread))
+                {
+                    self.events.push_back(DriverEvent::TaskOutput { id: id.clone(), delta: crate::crew::db::task_tail(delta).into() });
+                }
             }
             "item/started" | "item/completed" => self.item(&thread, &params["item"], method == "item/completed")?,
             "thread/tokenUsage/updated" => self.usage(&thread, params),
@@ -345,16 +355,21 @@ impl CodexDriver {
         let kind = strings(&item["type"]);
         let status = strings(&item["status"]);
         let exit = item["exitCode"].as_i64().and_then(|code| i32::try_from(code).ok());
-        let stopped = item["processId"].as_str().is_some_and(|pid| {
-            let key = format!("{thread}/{pid}");
-            self.terminals.remove(&key);
-            self.stopped.remove(&key)
-        });
+        let task = item["processId"].as_str().map(|pid| format!("{thread}/{pid}"));
+        let stopped = task.as_ref().is_some_and(|id| self.stopped.remove(id));
+        let background = task.filter(|id| self.terminals.remove(id).is_some());
         let ok = stopped || (!matches!(status, "failed" | "declined" | "cancelled") &&
             item["success"] != false && item["error"].is_null() && exit.is_none_or(|code| code == 0));
         match kind {
             "commandExecution" => {
-                if !stopped && let Some(exit) = exit {
+                if let Some(id) = background {
+                    let ok = match status {
+                        "completed" | "failed" if !stopped => Some(ok),
+                        _ => exit.filter(|_| !stopped).map(|exit| exit == 0),
+                    };
+                    self.events.push_back(DriverEvent::TaskFinished { id, line: summary.clone(), ok,
+                        exit: exit.filter(|_| !stopped), tail: crate::crew::db::task_tail(strings(&item["aggregatedOutput"])).into() });
+                } else if !stopped && let Some(exit) = exit {
                     self.events.push_back(DriverEvent::CommandEnd {
                         line: summary.clone(), exit, tail: clipped_tail(strings(&item["aggregatedOutput"])).to_owned(),
                     });
@@ -560,6 +575,7 @@ impl Driver for CodexDriver {
     }
 
     fn background(&mut self) -> Result<Vec<BackgroundTask>> {
+        self.next_terminal_check = Instant::now() + Duration::from_secs(5);
         let mut tasks = Vec::new();
         let threads: Vec<_> = std::iter::once(self.thread.clone()).chain(self.children.keys().cloned()).collect();
         let mut terminals = BTreeMap::new();
@@ -573,7 +589,7 @@ impl Driver for CodexDriver {
                     ensure!(tasks.len() < MAX_PENDING, "Codex exceeded the background terminal limit");
                     if let Some(pid) = nonempty(&item["processId"]) {
                         let id = format!("{thread}/{pid}");
-                        terminals.insert(id.clone(), pid.into());
+                        terminals.insert(id.clone(), strings(&item["itemId"]).into());
                         tasks.push(BackgroundTask { id, title: strings(&item["command"]).into(), running: true, ok: None });
                     }
                 }
@@ -586,8 +602,8 @@ impl Driver for CodexDriver {
     }
 
     fn stop_background(&mut self, id: &str) -> Result<()> {
-        let process = self.terminals.get(id).context("unknown Codex background task")?;
-        let (thread, _) = id.rsplit_once('/').context("invalid Codex background task id")?;
+        ensure!(self.terminals.contains_key(id), "unknown Codex background task");
+        let (thread, process) = id.rsplit_once('/').context("invalid Codex background task id")?;
         let result = self.rpc.call("thread/backgroundTerminals/terminate",
             json!({"threadId":thread,"processId":process}), CONTROL_TIMEOUT)?;
         ensure!(result["terminated"] == true, "Codex did not terminate the background task");
@@ -621,6 +637,10 @@ impl Driver for CodexDriver {
         let late = self.turn.as_mut().and_then(|turn| turn.start.take_if(|(_, limit)| *limit <= Instant::now()));
         if late.is_some() {
             self.protocol_error(&format!("Codex did not confirm the start of the turn within {} seconds", START_LIMIT.as_secs()))?;
+        }
+        if self.events.is_empty() && !self.terminals.is_empty() && Instant::now() >= self.next_terminal_check {
+            self.next_terminal_check = Instant::now() + Duration::from_secs(5);
+            return Ok(Some(DriverEvent::BackgroundChanged));
         }
         Ok(self.events.pop_front())
     }

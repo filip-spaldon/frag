@@ -560,7 +560,7 @@ impl ShareSessionForm {
         let mut opts = ShareSessionOpts {
             session: self.sid.clone(), workspace: ws_name.to_owned(), redact: false, dry_run: true,
         };
-        match workspace::scan_local_snapshot_detailed(&ctx.store, &fw, &self.sid, &opts) {
+        match workspace::scan_local_snapshot_detailed(&ctx.store, &fw, &self.sid, &ctx.paths.home, &opts) {
             Ok(Ok(s)) => {
                 *scan = Gate1Status {
                     clean: true,
@@ -573,7 +573,7 @@ impl ShareSessionForm {
             Ok(Err(blocked)) => {
                 opts.redact = true;
                 let (redacted_count, stripped_count) =
-                    workspace::scan_local_snapshot(&ctx.store, &fw, &self.sid, &opts)
+                    workspace::scan_local_snapshot(&ctx.store, &fw, &self.sid, &ctx.paths.home, &opts)
                         .map_or((0, 0), |s| (s.redacted_count, s.stripped_count));
                 *scan = Gate1Status {
                     clean: false,
@@ -1041,6 +1041,11 @@ impl Default for HerdrCalls {
     }
 }
 
+struct HostStart {
+    agent: AgentKind,
+    result: std::sync::mpsc::Receiver<Result<Launched>>,
+}
+
 struct PublishCall {
     cancelled: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<String>>>,
@@ -1097,6 +1102,7 @@ pub struct App {
     /// The herdr frag runs in; then agents open in its tabs. Unset until `tui::run`.
     pub herdr: Option<Herdr>,
     calls: HerdrCalls,
+    host_start: Option<HostStart>,
     /// The agents that run now.
     pub running: Vec<Running>,
     /// What the crews do, by their session.
@@ -1151,6 +1157,7 @@ impl App {
             hosts: None,
             herdr: None,
             calls: Default::default(),
+            host_start: None,
             running: Vec::new(),
             crews: HashMap::new(),
             crew_calls: CrewCalls::default(),
@@ -1432,7 +1439,18 @@ impl App {
 
     /// Starts the agent in a herdr tab, or in a host that is then attached.
     fn start_agent(&mut self, plan: &OpenPlan) {
-        if self.calls.opening.is_some() {
+        if self.hosts.is_none() && self.herdr.is_none() {
+            return self.error("there is no folder for background agents");
+        }
+        let hosts = self.hosts.clone();
+        self.start_agent_with(plan, move |args, cwd| {
+            host::spawn(&hosts.context("there is no folder for background agents")?, args, cwd)
+        });
+    }
+
+    pub(super) fn start_agent_with(&mut self, plan: &OpenPlan,
+        spawn: impl FnOnce(&[std::ffi::OsString], &Path) -> Result<HostInfo> + Send + 'static) {
+        if self.calls.opening.is_some() || self.host_start.is_some() {
             return self.error("another agent is still starting");
         }
         // Before the start: a wrong key would leave no way back.
@@ -1445,19 +1463,59 @@ impl App {
                     self.info("starting a herdr tab…");
                     self.call_herdr(move |herdr| HerdrNews::Opened(request.run(herdr)));
                 }
-                None => self.finish_start(prepared, None),
+                None => self.finish_start_with(prepared, None, spawn),
             },
             Err(e) => self.error(format!("{e:#}")),
         }
     }
 
     fn finish_start(&mut self, prepared: open::Prepared, found: Option<anyhow::Result<open::Found>>) {
-        let agent = prepared.plan.agent;
         let hosts = self.hosts.clone();
-        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-        let launched = open::finish(&self.ctx.paths, &self.ctx.store, &self.ctx.cfg, prepared, found, (rows, cols), |args, cwd| {
+        self.finish_start_with(prepared, found, move |args, cwd| {
             host::spawn(&hosts.context("there is no folder for background agents")?, args, cwd)
         });
+    }
+
+    fn finish_start_with(&mut self, prepared: open::Prepared, found: Option<Result<open::Found>>,
+        spawn: impl FnOnce(&[std::ffi::OsString], &Path) -> Result<HostInfo> + Send + 'static) {
+        let agent = prepared.plan.agent;
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let size = (rows, cols);
+        if found.is_none() || matches!(found, Some(Ok(open::Found::Started(crate::herdr::Started::Nothing(_))))) {
+            let paths = self.ctx.paths.clone();
+            let cfg = self.ctx.cfg.clone();
+            let (done, result) = std::sync::mpsc::channel();
+            self.host_start = Some(HostStart { agent, result });
+            self.info("starting the agent…");
+            std::thread::spawn(move || {
+                let launched = crate::store::Store::open(&paths.db)
+                    .and_then(|store| open::finish(&paths, &store, &cfg, prepared, found, size, spawn));
+                let _ = done.send(launched);
+            });
+        } else {
+            let launched = open::finish(&self.ctx.paths, &self.ctx.store, &self.ctx.cfg, prepared, found, size, spawn);
+            self.agent_started(agent, launched);
+        }
+    }
+
+    fn take_host_start(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(start) = &self.host_start else { return };
+        if self.pending.is_some() {
+            return;
+        }
+        let launched = match start.result.try_recv() {
+            Ok(launched) => launched,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("the agent start ended without an answer")),
+        };
+        let agent = start.agent;
+        self.host_start = None;
+        self.agent_started(agent, launched);
+    }
+
+    fn agent_started(&mut self, agent: AgentKind, launched: Result<Launched>) {
         match launched {
             Ok(Launched::Host(host, None)) => self.pending = Some(Pending::Attach(Box::new(host))),
             Ok(Launched::Host(host, Some(why))) => {
@@ -1723,8 +1781,8 @@ impl App {
 
     /// Closes the list; what works goes on, and frag says so first.
     fn ask_quit(&mut self) {
-        if self.calls.opening.is_some() {
-            return self.info("still starting a herdr tab; try again in a moment");
+        if self.calls.opening.is_some() || self.host_start.is_some() {
+            return self.info("still starting an agent; try again in a moment");
         }
         if self.crew_calls.under_way > 0 {
             return self.info(STILL_REACHING);
@@ -2056,17 +2114,12 @@ impl App {
                 .or_else(|| {
                     let meta = workspace::load_workspace_state(&self.ctx.paths, &s.workspace);
                     let fw = workspace::build_firewall(&meta.extra_patterns, &self.ctx.cfg.memory.redact_patterns);
-                    let home = self.ctx.paths.home.to_string_lossy();
-                    workspace::build_session_turns_from_store(&self.ctx.store, &s.id)
+                    let opts = ShareSessionOpts {
+                        session: s.id.clone(), workspace: s.workspace.clone(), redact: false, dry_run: true,
+                    };
+                    workspace::scan_local_snapshot_detailed(&self.ctx.store, &fw, &s.id, &self.ctx.paths.home, &opts)
                         .ok()
-                        .and_then(|(mut title, mut summary, mut turns)| {
-                            for text in [&mut title, &mut summary].into_iter().chain(turns.iter_mut().map(|t| &mut t.text)) {
-                                *text = sync::shorten_home(text, &home);
-                            }
-                            workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, false)
-                                .ok()
-                                .and_then(Result::err)
-                        })
+                        .and_then(Result::err)
                         .filter(|findings| !findings.is_empty())
                         .map(|findings| findings.join(", "))
                 });
@@ -3233,8 +3286,10 @@ impl App {
 
     fn ask_workspace_removal(&mut self, f: &mut SettingsForm) {
         if let Some(settings::Kind::Workspace { name, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
-            let pending_removals = sync::pending_removals(&self.ctx.store, &name).unwrap_or(0);
-            f.ask = Some(Ask::RemoveWorkspace { name, pending_removals });
+            match sync::pending_withdrawals(&self.ctx.store.conn, &name) {
+                Ok(pending) => f.ask = Some(Ask::RemoveWorkspace { name, pending }),
+                Err(error) => self.error(format!("{error:#}")),
+            }
         }
     }
 
@@ -3279,8 +3334,8 @@ impl App {
                     Err(error) => self.error(format!("{error:#}")),
                 }
             }
-            (Ask::RemoveWorkspace { name, .. }, KeyCode::Char('y')) => {
-                match workspace::remove_workspace(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &name)
+            (Ask::RemoveWorkspace { name, pending }, KeyCode::Char('y')) => {
+                match workspace::remove_workspace_confirmed(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &name, &pending)
                     .and_then(|()| self.reload_config())
                 {
                     Ok(()) => {
@@ -3477,6 +3532,7 @@ impl App {
             self.offer_share_notice();
         }
         self.take_herdr();
+        self.take_host_start();
         // herdr is asked through a program of its own: less often.
         if self.calls.asked.elapsed() >= Duration::from_secs(2) {
             self.list_tabs();
@@ -3488,7 +3544,7 @@ impl App {
         self.tick_live(now_ms());
         self.take_sync_news();
         self.take_publish_result();
-        match &self.dialog {
+        self.host_start.is_some() || match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
             _ => self.calls.opening.is_some() || self.publishing.is_some(),
         }

@@ -112,6 +112,8 @@ struct Live {
     tasks: BTreeMap<String, events::RunningTask>,
     /// Those that ended before their command's result came.
     finished_tasks: VecDeque<events::RunningTask>,
+    /// Claude may start its own turn after a task notification.
+    task_wakeup: Option<events::TaskWakeup>,
     /// The commands of the turn that may run and have not ended.
     commands: Vec<events::AllowedCommand>,
     /// How often in a row the quota was used up.
@@ -147,6 +149,12 @@ impl Runner {
     /// Makes a crew of a new session, or of an ordinary one that goes on: the Coordinator resumes the native
     /// session its agent has there, in its folder.
     pub fn create(store: Store, paths: &Paths, def: CrewDef, name: &str, session: Option<&str>, cwd: &Path) -> Result<Self> {
+        Self::create_with_privacy(store, paths, def, name, session, cwd, false)
+    }
+
+    /// Like `create`; when `private` is true, a new crew in a team folder stays private before its process starts
+    /// and is never queued in `outbox`.
+    pub fn create_with_privacy(store: Store, paths: &Paths, def: CrewDef, name: &str, session: Option<&str>, cwd: &Path, private: bool) -> Result<Self> {
         def.validate()?;
         let cfg = Config::load(paths)?;
         let tx = store.immediate_tx()?;
@@ -173,7 +181,11 @@ impl Runner {
         db::create(&store.conn, &id, name, &def, &flow, &recorder)?;
         if let Some(native) = native { db::set_native(&store.conn, &id, COORDINATOR, Some(&native.native_id))?; }
         if session.is_none() && let Some(team) = workspace::workspace_of_new_session(&cfg, paths, &cwd, now_ms()) {
-            sync::share(&store, &id, &team)?;
+            if private {
+                store.set_session_workspace(&id, &team, "private")?;
+            } else {
+                sync::share(&store, &id, &team)?;
+            }
         }
         tx.commit()?;
         Self::build(store, paths, &cfg, id, db::Saved { state: State::Idle, def, flow, recorder, runtime: serde_json::json!({}) }, locks)

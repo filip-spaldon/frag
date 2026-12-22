@@ -33,6 +33,9 @@ pub enum CrewCmd {
         /// Go on with an ordinary session as a crew
         #[arg(long)]
         session: Option<String>,
+        /// Keep a new crew private in a team folder
+        #[arg(long)]
+        private: bool,
     },
     /// Open a crew's window; without a terminal show its log and let it go on
     Open { session: String },
@@ -58,7 +61,15 @@ pub enum CrewCmd {
     /// Show what happened in a crew
     Log { session: String },
     /// Stop what a crew does and drop what waits
-    Stop { session: String },
+    Stop {
+        session: String,
+        /// Stop the running tasks too
+        #[arg(long, conflicts_with = "leave_tasks")]
+        stop_tasks: bool,
+        /// Keep background tasks running when their agent supports it
+        #[arg(long)]
+        leave_tasks: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -75,12 +86,15 @@ pub fn run(command: CrewCmd) -> Result<()> {
     let (session, command) = match command {
         CrewCmd::Ls => return show(&list(&ctx.store, &ctx.paths)?),
         CrewCmd::Log { session } => return show(&log(&ctx.store, &crew(&ctx.store, &session)?)?),
-        CrewCmd::New { message, crew, session } => {
+        CrewCmd::New { message, crew, session, private } => {
+            ensure!(!private || session.is_none(), "--private applies only to a new crew");
             let def = CrewDef::load(&ctx.cfg, &crew)?;
             // The Coordinator goes on with the newest native session.
             if session.is_some() { ctx.refresh()?; }
             let session = session.map(|id| ctx.store.resolve_session(&id)).transpose()?;
-            let runner = Runner::create(Store::open(&ctx.paths.db)?, &ctx.paths, def, &crew, session.as_deref(), &std::env::current_dir()?)?;
+            let runner = Runner::create_with_privacy(
+                Store::open(&ctx.paths.db)?, &ctx.paths, def, &crew, session.as_deref(), &std::env::current_dir()?, private,
+            )?;
             let session = runner.session().to_owned();
             show(&format!("crew {}\n", short(&session)))?;
             let Some(message) = message else { return Ok(()) };
@@ -107,12 +121,15 @@ pub fn run(command: CrewCmd) -> Result<()> {
             ensure!(reason.is_none() || matches!(answer, Answer::No), "a reason goes only with 'no'");
             (crew(&ctx.store, &session)?, Some(Command::Decide { request: question, decision, scope }))
         }
-        CrewCmd::Stop { session } => (crew(&ctx.store, &session)?, Some(Command::Stop)),
+        CrewCmd::Stop { session, stop_tasks, leave_tasks } => {
+            let stop_tasks = (stop_tasks || leave_tasks).then_some(stop_tasks);
+            (crew(&ctx.store, &session)?, Some(Command::StopWithTasks { stop_tasks }))
+        }
     };
     let dir = host::dir_of(&ctx.paths.data_dir)?;
     let crews = Crews::new(&ctx.store, &ctx.paths, &dir);
     match command {
-        Some(command @ (Command::Decide { .. } | Command::Stop)) => {
+        Some(command @ (Command::Decide { .. } | Command::StopWithTasks { .. })) => {
             taken(&ctx.store, &crews, &session, &command)?;
             show(&format!("done; frag crew log {} shows what the crew does\n", short(&session)))
         }

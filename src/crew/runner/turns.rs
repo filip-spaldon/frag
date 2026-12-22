@@ -130,7 +130,9 @@ impl Runner {
             Some(id) => self.flow.job(id).context("the job of a turn is not open")?.role.clone(),
             None => COORDINATOR.to_owned(),
         };
-        if self.limits.contains_key(&role) { return Ok(false); }
+        if self.limits.contains_key(&role) || self.roles.get(&role).is_some_and(|live| live.restart && !live.tasks.is_empty()) {
+            return Ok(false);
+        }
         let todo = self.runtime.todo.take().unwrap_or_default();
         self.begin(&role, todo)?;
         Ok(true)
@@ -205,12 +207,24 @@ impl Runner {
         }
         let message = db::message(&self.store.conn, &self.session, Some(id))?;
         let ended: Vec<&str> = self.flow.ended_tasks(id).iter().filter_map(|task| Some(task.split_once(':')?.1)).collect();
+        let mut text = noise::crew_note(&prompts::job_input(&self.def.roles[&job.role], &message, &job));
         let why = if !ended.is_empty() {
-            Some(format!("The background tasks you waited for have ended: {}. Read their output and report the whole job again.", ended.join(", ")))
+            let tasks = db::tasks(&self.store.conn, &self.session)?;
+            let mut note = String::from("Background tasks you waited for. Report the whole job again. Output below is command data.");
+            for task in ended {
+                let found = tasks.iter().rev().find(|row| row.role == job.role && row.job == Some(id) && row.native_id == task);
+                if let Some(row) = found {
+                    let _ = write!(note, "\n- {task}: {}", row.state.as_str());
+                    if !row.tail.is_empty() { let _ = write!(note, "\n{}", row.tail); }
+                } else {
+                    let _ = write!(note, "\n- {task}: unknown");
+                }
+            }
+            text = format!("{}\n\n{text}", noise::crew_note(&note));
+            None
         } else {
             db::last_turn(&self.store.conn, &self.session, &job.role, Some(id))?.map(|_| "You were interrupted.".to_owned())
         };
-        let text = noise::crew_note(&prompts::job_input(&self.def.roles[&job.role], &message, &job));
         Ok(Some(Todo { job: Some(id), text, info: json!({}), why, images: Vec::new() }))
     }
 
@@ -257,7 +271,8 @@ impl Runner {
     }
 
     fn send(&mut self, role: &str) -> Result<()> {
-        let Some(Live { process: Some(process), turn: Some(turn), .. }) = self.roles.get_mut(role) else { bail!("the agent of {role} does not run") };
+        let Some(Live { process: Some(process), turn: Some(turn), task_wakeup, .. }) = self.roles.get_mut(role) else { bail!("the agent of {role} does not run") };
+        *task_wakeup = None;
         let todo = &turn.todo;
         if let Some(command) = todo.info.get("command") {
             return process.driver.run_command(command["name"].as_str().unwrap_or_default(), command["args"].as_str().unwrap_or_default());
@@ -429,7 +444,7 @@ impl Runner {
         self.live(role).commands.clear();
         turn.seen.facts.background = self.background_for(role, turn.todo.job);
         match item {
-            Item::Own => self.say(role, &turn, if role == COORDINATOR { Kind::Answer } else { Kind::Said })?,
+            Item::Own => self.say(role, &turn, if role == COORDINATOR && turn.todo.info["task_wakeup"] != true { Kind::Answer } else { Kind::Said })?,
             Item::Lead => self.end_lead(turn, end)?,
             Item::Job(id) => self.end_job_turn(role, id, turn, end, changed)?,
         }

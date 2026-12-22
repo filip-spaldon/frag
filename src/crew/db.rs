@@ -228,6 +228,84 @@ pub fn events(conn: &Connection, session: &str, after: i64) -> Result<Vec<Event>
     Ok(query.query_map(params![session, after], read_event)?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// State of an agent command in the crew's task list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskState { Works, Done, Failed, Unknown }
+
+impl TaskState {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Works => "works", Self::Done => "done", Self::Failed => "failed", Self::Unknown => "unknown" }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    pub role: String,
+    pub native_id: TaskId,
+    pub job: Option<JobId>,
+    pub line: String,
+    pub started: i64,
+    pub ended: Option<i64>,
+    pub state: TaskState,
+    pub tail: String,
+}
+
+pub(crate) fn update_task_line(conn: &Connection, session: &str, start: i64, line: &str) -> Result<()> {
+    conn.execute("UPDATE crew_events SET payload_json=json_set(payload_json,'$.task_line',?3) WHERE session_id=?1 AND id=?2",
+        params![session, start, line])?;
+    Ok(())
+}
+
+pub(crate) fn update_task_tail(conn: &Connection, session: &str, start: i64, tail: &str) -> Result<()> {
+    conn.execute("UPDATE crew_events SET payload_json=json_set(payload_json,'$.task_tail',?3) WHERE session_id=?1 AND id=?2",
+        params![session, start, tail])?;
+    Ok(())
+}
+
+pub(crate) fn task_tail(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(16 * 1024);
+    while !text.is_char_boundary(start) { start += 1; }
+    &text[start..]
+}
+
+/// One list for the crew, oldest first. Times are Unix milliseconds. The runner writes its
+/// starts, output and ends to the same log transaction as the job to which they belong.
+pub fn tasks(conn: &Connection, session: &str) -> Result<Vec<Task>> {
+    let mut query = conn.prepare_cached(&format!("{EVENT} WHERE session_id=?1 AND kind IN ('tool','tool_end','command')
+        AND (json_type(payload_json,'$.background_task') IS NOT NULL OR json_type(payload_json,'$.background_ended') IS NOT NULL
+            OR json_type(payload_json,'$.background_output') IS NOT NULL) ORDER BY id"))?;
+    let mut tasks: Vec<Task> = Vec::new();
+    let mut by_native = HashMap::new();
+    let mut by_event = HashMap::new();
+    for event in query.query_map([session], read_event)? {
+        let event = event?;
+        let Some(role) = event.role else { continue };
+        if let Some(id) = event.payload["background_task"]["id"].as_str() {
+            by_native.insert((role.clone(), id.to_owned()), tasks.len());
+            by_event.insert(event.id, tasks.len());
+            let line = event.payload["task_line"].as_str().or_else(|| event.payload["background_task"]["command"]["line"].as_str())
+                .unwrap_or(&event.text);
+            tasks.push(Task { role, native_id: id.into(), job: event.job, line: line.into(),
+                started: event.at, ended: None, state: TaskState::Works,
+                tail: task_tail(event.payload["task_tail"].as_str().unwrap_or_default()).into() });
+        } else {
+            let at = event.payload["background_start"].as_i64().and_then(|start| by_event.get(&start))
+                .or_else(|| event.payload["background_ended"].as_str().and_then(|id| by_native.get(&(role, id.to_owned()))));
+            let Some(task) = at.and_then(|&at| tasks.get_mut(at)) else { continue };
+            if let Some(tail) = event.payload["background_output"].as_str() {
+                task.tail = task_tail(tail).into();
+            }
+            if event.payload["background_ended"].is_string() {
+                task.ended = Some(event.at);
+                task.state = match event.payload["ok"].as_bool() {
+                    Some(true) => TaskState::Done, Some(false) => TaskState::Failed, None => TaskState::Unknown,
+                };
+            }
+        }
+    }
+    Ok(tasks)
+}
+
 /// Whether the last thing the crew wrote for the user is of this kind.
 pub fn last_is(conn: &Connection, session: &str, kind: Kind) -> Result<bool> {
     let last: Option<String> = conn.query_row("SELECT kind FROM crew_events WHERE session_id=?1 AND kind IN ('user','not_sent','answer','error','notice')
@@ -308,6 +386,11 @@ impl Seen {
         self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") }).open_items()
     }
 
+    pub(crate) fn coordinator_items_without_output(&self) -> Vec<String> {
+        self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") })
+            .open_items_without_output()
+    }
+
     fn result(&self, role: &str, declared: &Report) -> JobResult {
         let mut result = JobResult { role: role.to_owned(), report: declared.clone(), facts: self.facts.clone(), tokens: self.tokens };
         result.report.not_done.extend(self.background_failures.values().cloned());
@@ -330,6 +413,10 @@ impl Job {
 
     fn open_items(&self) -> Option<Vec<String>> {
         Some(self.seen.result(&self.role, self.report.as_ref()?).open_items())
+    }
+
+    pub(crate) fn open_items_without_output(&self) -> Option<Vec<String>> {
+        Some(self.seen.result(&self.role, self.report.as_ref()?).open_items_without_output())
     }
 
     pub fn result_payload(&self) -> Option<Value> {
@@ -404,6 +491,12 @@ pub fn dismiss(conn: &Connection, session: &str, id: JobId) -> Result<()> {
 }
 
 /// What the jobs and Coordinator left open. Zero identifies the Coordinator.
+pub(crate) fn coordinator_seen(conn: &Connection, session: &str) -> Result<Option<Seen>> {
+    let lead: Option<String> = conn.query_row("SELECT json_extract(runtime_json,'$.coordinator') FROM crews WHERE session_id=?1",
+        [session], |row| row.get(0))?;
+    lead.map(|json| serde_json::from_str::<Seen>(&json).map_err(anyhow::Error::from)).transpose()
+}
+
 pub fn open_items(conn: &Connection, session: &str) -> Result<Vec<(JobId, Vec<String>)>> {
     let lead: Option<String> = conn.query_row("SELECT json_extract(runtime_json,'$.coordinator') FROM crews WHERE session_id=?1",
         [session], |row| row.get(0))?;
@@ -476,6 +569,8 @@ pub enum Command {
     Message(String),
     Images { text: String, images: Vec<PathBuf> },
     Stop,
+    /// CLI stop requires a decision for live tasks. The window uses StopTask for individual rows.
+    StopWithTasks { stop_tasks: Option<bool> },
     /// Ends the agents and keeps the work, or goes on with it.
     Pause(bool),
     Mode(Mode),

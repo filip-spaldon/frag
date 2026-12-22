@@ -159,15 +159,21 @@ fn a_command_runs_where_its_request_says() -> Result<()> {
 }
 
 #[test]
-fn command_end_has_the_exit_code() -> Result<()> {
+fn stopping_a_task_cancels_the_turn() -> Result<()> {
     let mut driver = stub(None)?;
+    prompt(&mut driver)?;
     let records = frames("task23-agy-background.jsonl");
     driver.frame(records[0].clone())?;
     assert!(driver.background()?.iter().any(|task| task.running && task.title == "sleep 613"));
+    assert!(driver.active.is_some());
+    driver.stop_background("call_1")?;
+    assert!(driver.cancelling);
     for frame in &records[1..] { driver.frame(frame.clone())?; }
-    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::CommandEnd { line, exit: -1, tail }
+    driver.frame(json!({"id":driver.active,"result":{"stopReason":"cancelled"}}))?;
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::TaskFinished { line, ok: None, exit: None, tail, .. }
         if line == "sleep 613" && tail.contains("canceled"))));
-    assert!(driver.background()?.iter().all(|task| !task.running));
+    assert!(driver.background()?.is_empty());
+    assert!(matches!(driver.events.back(), Some(DriverEvent::TurnDone { cut: true, .. })));
     assert_eq!(driver.events.iter().filter(|e| matches!(e, DriverEvent::ToolEnd { .. })).count(), 1);
     Ok(())
 }

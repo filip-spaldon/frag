@@ -374,6 +374,8 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     if full {
         store.clear_ingest_state()?;
     }
+    // A new session of a team's folder is shared with the server and account joined now.
+    sync::refresh_here(store, paths, cfg)?;
     let index_since = store.index_since()?;
     let noise_res = noise::compile(&cfg.noise.extra_patterns);
     let mut rep = IngestReport::default();

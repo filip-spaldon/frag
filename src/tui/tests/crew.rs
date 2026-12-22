@@ -249,6 +249,34 @@ fn a_refusal_whose_question_is_gone_is_no_message() {
 }
 
 #[test]
+fn a_refusal_made_a_message_is_never_a_command() {
+    let mut c = crew();
+    let first = c.asks_for("executor", "old command", true);
+    c.see(100, 30);
+    std::thread::sleep(Duration::from_millis(310));
+    c.press('3');
+    type_str(&mut c.f.app, "/stop");
+    db::settle(&c.runner.conn, first, None).unwrap();
+    c.see(100, 30);
+    c.key(KeyCode::Tab);
+    assert!(!c.see(100, 30).contains("Stop the running turn"));
+    // It stays one when the window is left and when it could not be sent.
+    c.f.app.on_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+    let sid = c.sid.clone();
+    c.f.app.show_crew(&sid, false);
+    c.key(KeyCode::Enter);
+    let id = c.takes();
+    db::finish(&c.runner.conn, id, &Err(anyhow::anyhow!("refused"))).unwrap();
+    assert!(c.see(100, 30).contains("❯ /stop"));
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Message("/stop".into()));
+    // An empty line begins anew: what is typed there is a command.
+    type_str(&mut c.f.app, "/stop");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Stop);
+}
+
+#[test]
 fn a_whole_question_that_changes_takes_no_digit_at_once() {
     let mut c = crew();
     let first = c.asks_for("executor", "old command", true);

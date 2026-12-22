@@ -203,6 +203,8 @@ pub struct BriefSessionRow {
 pub trait HubStore: Send + Sync {
     fn db_kind(&self) -> &'static str;
     fn has_pgvector(&self) -> bool;
+    /// Made once and kept in the database, so it names this server whatever its address is.
+    fn server_id(&self) -> &str;
 
     async fn is_setup_complete(&self) -> Result<bool, StoreError>;
     async fn create_initial_admin(
@@ -615,9 +617,18 @@ pub fn fuse_rrf(
 }
 
 /// Deterministic in-memory `HubStore` for `--memory-only` mode and offline tests.
-#[derive(Default)]
 pub struct InMemoryStore {
     inner: RwLock<MemoryState>,
+    server_id: String,
+}
+
+impl Default for InMemoryStore {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::default(),
+            server_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -699,6 +710,10 @@ impl HubStore for InMemoryStore {
 
     fn has_pgvector(&self) -> bool {
         false
+    }
+
+    fn server_id(&self) -> &str {
+        &self.server_id
     }
 
     async fn is_setup_complete(&self) -> Result<bool, StoreError> {

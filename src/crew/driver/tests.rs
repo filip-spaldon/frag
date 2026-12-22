@@ -18,6 +18,16 @@ fn process_reports_partial_line_and_exit() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_message_that_begins_with_a_slash_is_no_command_of_the_agent() {
+    for text in ["/stop", " /clear"] {
+        let sent = super::prefaced(["", ""], text);
+        assert!(!sent.trim_start().starts_with('/') && sent.ends_with(&format!("\n\n{text}")), "{sent}");
+        assert!(super::prefaced(["a note", ""], text).ends_with(&format!("\n\n{text}")));
+    }
+    assert_eq!(super::prefaced(["", ""], "stop"), "stop");
+}
+
 fn shell(script: &str) -> Command {
     let mut command = Command::new("sh");
     command.args(["-c", script]);

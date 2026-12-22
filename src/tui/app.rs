@@ -1001,7 +1001,7 @@ fn unlisted_row(r: &Running) -> SessionRow {
         id: r.row_id(), title: r.title.clone(), cwd: r.cwd.to_string_lossy().into_owned(), origin: "frag".into(),
         status: "active".into(), created_at: started, updated_at: started, chain: vec![r.agent], last_activity_at: Some(started),
         dialog_chars: 0, marker_chars: 0, io_chars: 0, turns: 0, hidden: None, workspace: r.workspace.clone().unwrap_or_else(|| "personal".into()),
-        share_mode: "private".into(), remote_snap_id: None,
+        share_mode: "private".into(), shared_here: false, remote_snap_id: None,
         sync_status: String::new(), redact_on_push: false, held: false,
     }
 }
@@ -1515,7 +1515,7 @@ impl App {
         self.agent_started(agent, launched);
     }
 
-    fn agent_started(&mut self, agent: AgentKind, launched: Result<Launched>) {
+    pub(super) fn agent_started(&mut self, agent: AgentKind, launched: Result<Launched>) {
         match launched {
             // Keys that are meant for a dialog, a search or a crew would go to the agent.
             Ok(Launched::Host(_, None)) if self.dialog.is_some() || self.search.is_some() || matches!(self.screen, Screen::Crew(_)) => {
@@ -1536,7 +1536,8 @@ impl App {
             Ok(Launched::Tab(tab)) => {
                 self.refresh();
                 self.info(format!("{} runs in a herdr tab", agent.name()));
-                self.focus_tab(tab.tab);
+                // It may have taken a while: what the user writes now is meant for frag.
+                if self.dialog.is_none() && self.search.is_none() && !matches!(self.screen, Screen::Crew(_)) { self.focus_tab(tab.tab); }
                 self.list_tabs();
             }
             Err(e) => self.error(format!("{e:#}")),
@@ -2112,7 +2113,7 @@ impl App {
             return;
         }
         if s.sync_status == "secret_blocked" {
-            let findings_summary = sync::blocked_reason(&self.ctx.store, &s.workspace, &s.id)
+            let findings_summary = sync::last_error(&self.ctx.store, &s.workspace, &s.id)
                 .ok()
                 .flatten()
                 .filter(|r| !r.trim().is_empty())
@@ -2365,6 +2366,7 @@ impl App {
             hidden: None,
             workspace: snap.workspace.clone(),
             share_mode: "ro".into(),
+            shared_here: true,
             remote_snap_id: Some(snap.id.clone()),
             sync_status: String::new(),
             redact_on_push: false,
@@ -2729,7 +2731,6 @@ impl App {
                                 .ctx
                                 .store
                                 .set_session_redact_on_push(&f.sid, true)
-                                .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
                             {
                                 f.error = Some(format!("{e:#}"));
                                 self.dialog = Some(Dialog::ShareSession(f));
@@ -2767,11 +2768,9 @@ impl App {
                         if let Err(e) = self
                             .ctx
                             .store
-                            .set_session_workspace(&f.sid, &ws_name, "ro")
                             // Asked for by name: it goes even if the list hides it.
-                            .and_then(|_| self.ctx.store.set_keep(&f.sid))
+                            .set_keep(&f.sid)
                             .and_then(|_| self.ctx.store.set_session_redact_on_push(&f.sid, redact))
-                            .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
                         {
                             f.error = Some(format!("{e:#}"));
                             self.dialog = Some(Dialog::ShareSession(f));
@@ -3452,13 +3451,12 @@ impl App {
                 let ws_name = f.selected_workspace().to_string();
                 let input = f.to_input(f.redact);
                 let paths = self.ctx.paths.clone();
-                let cfg = self.ctx.cfg.clone();
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let stop = cancelled.clone();
                 let worker = std::thread::spawn(move || {
                     let store = crate::store::Store::open(&paths.db)?;
                     workspace::with_request_control(&stop, None, Some(&paths.data_dir), || {
-                        let out = workspace::publish_note(&store, &paths, &cfg, &ws_name, input, false)?;
+                        let out = workspace::publish_note(&store, &paths, &ws_name, input, false)?;
                         let note_id = out.note.as_ref().map(|n| n.id.as_str()).unwrap_or("note");
                         Ok(format!("published {note_id} to {ws_name} (redacted={})", out.redacted_count))
                     })
@@ -3605,7 +3603,7 @@ impl App {
 
     /// Queues the upload; the background thread does the network.
     fn finish_share_sync(&mut self, sid: &str, ws: &str, recovery: bool) {
-        match sync::want(&self.ctx.store, ws, sync::Kind::Session, sid, sync::Want::Shared) {
+        match sync::share(&self.ctx.store, sid, ws) {
             Ok(()) => {
                 self.nudge_sync();
                 self.info(if recovery {

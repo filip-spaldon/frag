@@ -8,14 +8,17 @@ pub(super) struct Draft {
     pub text: String,
     /// The question it says no to. It is no answer to another one, and no message.
     pub refuses: Option<i64>,
+    /// It is a message whatever it begins with, no command.
+    pub literal: bool,
 }
 
 impl Draft {
     /// What the user typed of a command, if anything.
     fn of(command: Command) -> Option<Self> {
         match command {
-            Command::Message(text) | Command::RunCommand { typed: Some(text), .. } => Some(Self { text, refuses: None }),
-            Command::Decide { request, decision: Decision::Deny { reason }, .. } if !reason.is_empty() => Some(Self { text: reason, refuses: Some(request) }),
+            Command::Message(text) => Some(Self { literal: text.starts_with('/'), text, refuses: None }),
+            Command::RunCommand { typed: Some(text), .. } => Some(Self { text, refuses: None, literal: false }),
+            Command::Decide { request, decision: Decision::Deny { reason }, .. } if !reason.is_empty() => Some(Self { text: reason, refuses: Some(request), literal: false }),
             _ => None,
         }
     }

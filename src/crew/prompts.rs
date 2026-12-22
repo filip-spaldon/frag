@@ -5,7 +5,7 @@ use super::db;
 use super::def::{Access, COORDINATOR, CrewDef, RoleDef, RunRule};
 use super::flow::NewJob;
 use super::report::{clip, flat};
-use crate::config::{Config, Paths};
+use crate::config::Paths;
 use crate::store::Store;
 use crate::workspace;
 use std::fmt::Write;
@@ -115,11 +115,10 @@ pub fn coordinator_brief(
     if db::last_turn(&store.conn, session, COORDINATOR, None).ok().flatten().is_some() {
         return None;
     }
-    let cfg = Config::load(paths).ok()?;
     // The words of a private session do not go to the team's server.
     let private = store.session(session).ok()?.stays_here();
     let goal = (!private && !message.trim().is_empty()).then_some(message);
-    workspace::team_project_brief(store, paths, &cfg, cwd, goal, now_ms).ok().flatten()
+    workspace::team_project_brief(store, paths, cwd, goal, now_ms).ok().flatten()
 }
 
 #[cfg(test)]
@@ -315,11 +314,12 @@ Files:
             "[[workspaces.remote]]\nname = \"eng\"\nurl = \"http://127.0.0.1:{port}\"\nprojects = [\"app\"]\nrole = \"rw\"\nallow_insecure_http = true\n"
         );
         std::fs::write(paths.config_dir.join("config.toml"), cfg_toml).unwrap();
-        config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+        crate::workspace::test_join(&paths, "eng", "server", "ann");
 
         let store = Store::open(&paths.db).unwrap();
         let sid = store.create_session("crew", &app.to_string_lossy(), "frag").unwrap();
-        if shared { store.set_session_workspace(&sid, "eng", "ro").unwrap(); }
+        crate::sync::refresh_here(&store, &paths, &config::Config::load(&paths).unwrap()).unwrap();
+        if shared { crate::sync::share(&store, &sid, "eng").unwrap(); }
         let def = CrewDef::built_in();
         let flow = Flow::new(vec![]);
         let rec = Recorder::open(&app, &paths, &sid).unwrap();

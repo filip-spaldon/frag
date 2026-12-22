@@ -85,8 +85,10 @@ pub struct Saved {
 }
 
 pub fn create(conn: &Connection, session: &str, name: &str, def: &CrewDef, flow: &Flow, recorder: &Recorder) -> Result<()> {
-    conn.execute("INSERT INTO crews(session_id,name,def_json,mode,status,flow_json,recorder_json,created_at,updated_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)", params![session, name, serde_json::to_string(def)?, def.mode.as_str(), word(State::Idle)?,
+    conn.execute("INSERT INTO crews(session_id,name,def_json,mode,status,flow_json,recorder_json,created_at,updated_at,before_item,before_title)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,
+        (SELECT COALESCE(MAX(i.id),0) FROM items i JOIN segments g ON g.id=i.segment_id WHERE g.session_id=?1),
+        COALESCE((SELECT title FROM sessions WHERE id=?1),''))", params![session, name, serde_json::to_string(def)?, def.mode.as_str(), word(State::Idle)?,
         serde_json::to_string(flow)?, serde_json::to_string(recorder)?, now_ms()])?;
     Ok(())
 }

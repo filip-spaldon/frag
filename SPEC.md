@@ -320,7 +320,7 @@ sessions) unless the search names a session.
 |---|---|---|
 | `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
 | `project_brief` | `goal?`, `cwd?` | at most 6,000 characters, with short rules and names first. In a team-bound folder, fetches the server brief (≤ 2 s). Temporary availability failures can use a stored copy with its age. Local context includes project notes, goal hits and three newest sessions |
-| `skill_read` | `name`, `workspace?`, `cwd?` | Teammate-authored `SKILL.md`, quoted and named as team content to use only as far as it serves the user's request, and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes). A text over the limit ends with `[truncated: true; …]` and names the file with the rest |
+| `skill_read` | `name`, `workspace?`, `cwd?` | Teammate-authored `SKILL.md`, quoted and named as team content to use only as far as it serves the user's request, and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes). A text over the limit ends with `[truncated: true; …]` and names the file with the rest (below `<frag's data folder>` when the path would take more than a quarter of the limit) |
 | `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
 | `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `cwd?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `session`, `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
@@ -431,8 +431,9 @@ Sessions group native segments and their transcript items. The displayed folder 
 most recently active segment with a known folder. The index stores character counts for
 dialog, tool markers and tool I/O. Workspace imports record an indexed prefix on the segment.
 FTS indexes dialog, side questions and memory. `agent_links` maps native conversations to
-frag sessions. `outbox` records the desired sharing state, its revision and what the server holds
-(16, team sync). Crew definitions,
+frag sessions. `outbox` has one row per session and destination (server identity, workspace, account) with the
+desired sharing state, its revision and what that server holds; `team_accounts` names the destination each workspace
+is joined to now, and the view `shared_here` the sessions shared with it (16, team sync). Crew definitions,
 roles, jobs, events, inbox and native session registrations have dedicated tables.
 
 ### Hidden sessions
@@ -549,7 +550,8 @@ another agent beside one that works or asks takes a second `enter`.
 
 The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `tab` takes the next crew
 of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A
-session that has a crew goes on with that one, and its row is preselected. On a teammate's session the Crew row refuses
+session that has a crew goes on with that one, and its row is preselected. When no crew could be made, the dialog opens
+again with what was typed and the reason, after any dialog that is open meanwhile. On a teammate's session the Crew row refuses
 with `"continue a teammate's session with an agent first, then start a crew in it"`.
 
 **Crew window** (`src/tui/crew_window.rs`, screens in `docs/design/crew/`). A conversation: the user's messages, one answer
@@ -566,6 +568,7 @@ dismissed with `x`.
   no with a reason. A digit counts only on an empty line and from 300 ms after the card appeared; pasted text never does.
   A click on a card's key answers only the card it was pressed on. A reason belongs to its question: when that got its
   answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
+  That message is text whatever it begins with: `/stop` in it is no command of frag, nor of the agent.
 - `c` on a chosen item or in its details shows the changes: files of the project, files outside it, "also changed" folded,
   and moved refs. `enter` shows a diff, `u` brings a file outside the project back after `y`; in the project that is git's.
   A file reads "brought back" once the log says so.
@@ -985,23 +988,28 @@ the non-invasive model:
   non-interactive) if private removals still wait for the server; confirming deletes the workspace's
   `outbox` rows and resets its sessions to `personal`/`private` in one transaction, noting that
   already shared sessions stay with the team. Leaving checks pending removals again in the
-  transaction that removes the rows. A withdrawal belongs to its server URL and upload actor.
-  Leaving names withdrawals that wait, and joining as another identity is refused while the present
-  one still has some. After a rejoin under another account of the same server the outbox row starts
-  anew for that identity and is uploaded there. A different server may belong to other people: sessions shared
-  before the join stay local (`sync_status = "not_here"`, shown as `not shared here`), count as private for
-  briefs and notes, and go up only when the user shares them again (`p` or `frag session share`). A new URL
-  counts as a different server until a snapshot ID proves it is the same one; then all sessions shared
-  there go on. Joining the earlier server again also lets its sessions go on. What an earlier identity was sent stays noted in the row
-  (`sent_json.others`) and counts again when that identity comes back. Making the session private
-  withdraws the present identity's copy at once. The earlier copy waits for its own identity:
-  `frag workspace ls`, the session's share line and leaving name it. The same server under a new URL is
-  recognized by the snapshot ID it shows or returns to the same actor; then the copy moves along and
-  nothing is left behind. A private
+  transaction that removes the rows, for every destination, and names the ones that wait. A private
   session of a team workspace publishes no memory notes.
+- **Destinations**: a copy of a session is at a server, in a workspace, under an account. `frag-server` makes an id for
+  itself once (`server_identity` in its database, so it survives restarts and a restored backup) and sends it as
+  `server_id` with `GET /admin/api/workspaces`. `join` stores it and the account in `workspaces-state.json`; a server that
+  sends none is refused with `update frag-server`, and a workspace joined before that needs another `join`. A URL or a
+  name never identifies a server. Each run asks for the id once before its first upload or withdrawal, before it
+  publishes a note, instructions or a skill, and before a pull. When another server answers, or it cannot be told, nothing is sent
+  and the user is told. The question itself carries the token.
+  - `outbox` has a row per session and destination, each with its own wish. Sharing at one destination never touches the row
+    of another. A session is shared with the joined destination only when the user (or the automatic sharing of a new session)
+    shared it there; otherwise it says `not shared here` and counts as private for briefs and notes until it is shared again
+    (`p` or `frag session share`). The same server under a new URL is the same destination, and joining an earlier server
+    and account again lets its shares and withdrawals go on.
+  - Making a session private withdraws it at every destination that may have a copy: at once at the joined one, later at the
+    others, when they are joined again. `frag workspace ls`, leaving (`frag workspace rm`) and the session's share line name every
+    withdrawal that waits. Joining as another identity is refused while the present one still has some.
+  - Endpoint, token, identity and secret patterns are one value (`workspace::Binding`), read together for each request.
+    `frag mcp` reads its config again before each request, so a workspace joined anew is used whole.
 - **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
   `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
-  `removed`, to `outbox`: one row per session, never a copy of the text. `rev` grows with every
+  `removed`, to `outbox`: one row per session and destination, never a copy of the text. `rev` grows with every
   change of the wish or the dialog (fingerprinted by hashing the ordered user/assistant content) and
   is never reused. Before a `PUT` sends its first byte, a transaction reserves the row for that
   exact revision and wish and records `put_sent`. If the reservation fails, nothing is sent.
@@ -1020,8 +1028,10 @@ the non-invasive model:
   before anything is cut, then everything that goes out (turns and the `crew` JSON object); in strict
   mode a secret in a failed command line holds the crew back, too. Only finished turns are shared: the message is taken, all turns
   and jobs of the roles have ended and the crew does not go on with them; the 10 quiet seconds count
-  from there. A crew made from an own session keeps that session's dialog, up to the crew's start, as
-  the beginning of its snapshot. A snapshot without a turn replaces nothing on the server. Making a crew private withdraws it like an ordinary session. A private session is
+  from there. A crew made from an own session keeps that session's dialog as the beginning of its snapshot, up to the last
+  item it had when it became a crew (`crews.before_item`; times play no part). Title and summary are made only of what is
+  shared, too: the name the user gave the session, the title from before the crew (`crews.before_title`), or the first
+  finished message. A snapshot without a turn replaces nothing on the server. Making a crew private withdraws it like an ordinary session. A private session is
   never queued as `shared`, and a `422` reply never marks a private session `secret_blocked`. If a
   pull sees a server copy owned by this actor whose local wish is private or `removed` (for instance
   after a server backup restore), it skips caching it and re-queues a `DELETE` above the server's
@@ -1043,7 +1053,7 @@ the non-invasive model:
   mode) pulls due workspaces for at most 2 seconds, then opens with what is cached. The drawing
   thread stays responsive during host startup and readiness waiting, `R`, Settings sync and note
   publishing. When an agent is ready while a dialog, a search or a crew window is open, frag only says
-  so: the agent takes no screen from them.
+  so: the agent takes no screen from them, and neither does its herdr tab.
   `frag session share` flushes in the foreground; `frag workspace sync` and `R` flush immediately,
   retrying waiting removals and shares without backoff or quiet delays.
 - **A teammate's session** (`src/teammate.rs`) is continued as the user's own: a new session that
@@ -1063,7 +1073,8 @@ the non-invasive model:
   the Crew row), `frag open --agent <agent> --private`, or `frag crew new --private`. For a new crew
   started private in a team folder, `sessions.share_mode='private'` is written before the crew's
   process starts and nothing is queued in `outbox`. A crew on an own shared session (`p`, or `--session S --private`)
-  stores the withdrawal and the private state in the transaction that creates it. For single agents, the start stores the wish in `private_starts` (under a
+  stores the withdrawal, at every destination, and the private state in the transaction that creates it. The row offers `p` also
+  when the session is shared only with another account or server. For single agents, the start stores the wish in `private_starts` (under a
   short-lived lock until its host or tab is recorded) before the agent runs, and the session is
   private from its first index run. Claude gets its id from frag, and any further Claude session
   begun in the same folder while that run lasts (such as `/clear`) also stays private; herdr reports

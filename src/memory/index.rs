@@ -1384,17 +1384,15 @@ fn fetch_remote_query_lists(
         return Vec::new();
     }
 
-    let tokens = crate::config::load_workspace_tokens(paths);
     let project_hint = proj_scope.map(|p| p.slug.as_str()).filter(|s| *s != "global");
     let mut lists = Vec::new();
 
     for ws in targets {
-        let Some(token) = tokens.get(&ws.name).filter(|t| !t.trim().is_empty()) else {
+        let Ok(Some(binding)) = crate::workspace::Binding::find(paths, &ws.name) else {
             continue;
         };
         let Ok(raw_hits) = crate::workspace::search_workspace(
-            ws,
-            token,
+            &binding,
             &opts.query,
             opts.topic.as_deref(),
             project_hint,

@@ -1135,12 +1135,12 @@ fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
             plain(&projects),
             plain(&ws.url),
         )?;
-        let left = sync::left_behind(&ctx.store.conn, &ws.name)?;
-        if !left.is_empty() {
-            let count = sync::withdrawn_sessions(&left);
-            let sessions = if count == 1 { "session is" } else { "sessions are" };
-            let accounts = sync::withdrawal_identities(&left);
-            writeln!(out, "    {count} private {sessions} still shared: only {} can remove it (join as that account)", plain(&accounts))?;
+        let (left, own): (Vec<_>, Vec<_>) = sync::pending_withdrawals(&ctx.store.conn, &ws.name)?.into_iter().partition(|row| row.left);
+        for (rows, how) in [(own, format!("removed by the next `frag workspace sync {}` as", plain(&ws.name))), (left, "only removed when you join as".into())] {
+            if rows.is_empty() { continue; }
+            let count = sync::withdrawn_sessions(&rows);
+            let copies = if count == 1 { "withdrawn session is" } else { "withdrawn sessions are" };
+            writeln!(out, "    {count} {copies} still on the server: {how} {}", plain(&sync::withdrawal_identities(&rows)))?;
         }
     }
     Ok(())
@@ -1215,7 +1215,7 @@ fn workspace_sync_io(ctx: &Ctx, name: Option<String>, out: &mut impl std::io::Wr
                 r.notes_synced,
                 r.sessions_synced,
             )?;
-            let queue = sync::flush_now(&ctx.store, &ctx.paths, &ctx.cfg, &r.workspace)?;
+            let queue = sync::flush_now(&ctx.store, &ctx.paths, &r.workspace)?;
             if queue.busy {
                 busy.push(r.workspace);
             }
@@ -1287,7 +1287,7 @@ fn workspace_rm_io(
 
 fn sync_workspace_assets_batch(paths: &Paths, cfg: &Config, name: Option<&str>) -> Result<()> {
     if let Some(ws) = name {
-        let updated = workspace::sync_workspace_assets(paths, cfg, ws, None)?;
+        let updated = workspace::sync_workspace_assets(paths, ws, None)?;
         let status = if updated { "updated" } else { "up to date" };
         println!("{:<16} assets {status}", plain(ws));
         return Ok(());
@@ -1298,7 +1298,7 @@ fn sync_workspace_assets_batch(paths: &Paths, cfg: &Config, name: Option<&str>) 
     }
     let mut failures = Vec::new();
     for ws in &cfg.workspaces.remote {
-        match workspace::sync_workspace_assets(paths, cfg, &ws.name, None) {
+        match workspace::sync_workspace_assets(paths, &ws.name, None) {
             Ok(updated) => {
                 let status = if updated { "updated" } else { "up to date" };
                 println!("{:<16} assets {status}", plain(&ws.name));
@@ -1336,7 +1336,7 @@ fn resolve_configured_ws_name<'a>(ctx: &'a Ctx, ws: &str) -> Result<&'a str> {
 pub fn workspace_instructions_get(ws: String) -> Result<()> {
     let ctx = Ctx::open()?;
     let ws_name = resolve_configured_ws_name(&ctx, &ws)?;
-    let _ = workspace::sync_workspace_assets(&ctx.paths, &ctx.cfg, ws_name, Some(5));
+    let _ = workspace::sync_workspace_assets(&ctx.paths, ws_name, Some(5));
     let path = workspace::workspace_instructions_path(&ctx.paths, ws_name);
     let content = std::fs::read_to_string(&path).unwrap_or_default();
     if content.trim().is_empty() {
@@ -1355,7 +1355,7 @@ pub fn workspace_instructions_set(ws: String, file: PathBuf) -> Result<()> {
     let ws_name = resolve_configured_ws_name(&ctx, &ws)?.to_string();
     let content = std::fs::read_to_string(&file)
         .with_context(|| format!("reading instructions file {}", file.display()))?;
-    let saved = workspace::set_workspace_instructions(&ctx.paths, &ctx.cfg, &ws_name, &content)?;
+    let saved = workspace::set_workspace_instructions(&ctx.paths, &ws_name, &content)?;
     println!(
         "updated instructions for workspace '{}' (v{}, {} bytes)",
         plain(&ws_name),
@@ -1368,7 +1368,7 @@ pub fn workspace_instructions_set(ws: String, file: PathBuf) -> Result<()> {
 pub fn workspace_skill_ls(ws: String) -> Result<()> {
     let ctx = Ctx::open()?;
     let ws_name = resolve_configured_ws_name(&ctx, &ws)?;
-    let _ = workspace::sync_workspace_assets(&ctx.paths, &ctx.cfg, ws_name, Some(5));
+    let _ = workspace::sync_workspace_assets(&ctx.paths, ws_name, Some(5));
     let meta = workspace::load_workspace_assets_meta(&ctx.paths, ws_name);
     if !meta.skills.is_empty() {
         for sk in &meta.skills {
@@ -1413,7 +1413,7 @@ pub fn workspace_skill_ls(ws: String) -> Result<()> {
 pub fn workspace_skill_push(ws: String, dir: PathBuf) -> Result<()> {
     let ctx = Ctx::open()?;
     let ws_name = resolve_configured_ws_name(&ctx, &ws)?.to_string();
-    let saved = workspace::push_workspace_skill(&ctx.paths, &ctx.cfg, &ws_name, &dir)?;
+    let saved = workspace::push_workspace_skill(&ctx.paths, &ws_name, &dir)?;
     println!(
         "pushed skill '{}' to workspace '{}' (v{}, {} file(s))",
         plain(&saved.name),
@@ -1427,7 +1427,7 @@ pub fn workspace_skill_push(ws: String, dir: PathBuf) -> Result<()> {
 pub fn workspace_skill_rm(ws: String, name: String) -> Result<()> {
     let ctx = Ctx::open()?;
     let ws_name = resolve_configured_ws_name(&ctx, &ws)?.to_string();
-    workspace::delete_workspace_skill(&ctx.paths, &ctx.cfg, &ws_name, &name)?;
+    workspace::delete_workspace_skill(&ctx.paths, &ws_name, &name)?;
     println!(
         "removed skill '{}' from workspace '{}'",
         plain(&name),
@@ -1445,7 +1445,7 @@ pub fn memory_publish(
 ) -> Result<()> {
     let ctx = Ctx::open()?;
     let input = resolve_publish_note_input(&ctx, &note, topics, redact)?;
-    let out = workspace::publish_note(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, input, dry_run)?;
+    let out = workspace::publish_note(&ctx.store, &ctx.paths, &ws_name, input, dry_run)?;
     if out.dry_run {
         println!("[dry-run] workspace={} title=\"{}\"", plain(&ws_name), plain(&out.sanitized_title));
         println!("redacted={} stripped={}", out.redacted_count, out.stripped_count);
@@ -1557,7 +1557,6 @@ fn resolve_publish_note_input(
 
 pub fn memory_topics(ws_opt: Option<String>) -> Result<()> {
     let ctx = Ctx::open()?;
-    let tokens = config::load_workspace_tokens(&ctx.paths);
     let target_ws = ws_opt.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let list = if let Some(name) = target_ws {
@@ -1569,19 +1568,16 @@ pub fn memory_topics(ws_opt: Option<String>) -> Result<()> {
             .remote
             .iter()
             .find(|w| w.name.eq_ignore_ascii_case(name))
-            && let Some(tok) = tokens.get(&ws.name)
         {
-            match workspace::list_workspace_topics(ws, tok) {
+            match workspace::list_workspace_topics(&ctx.paths, &ws.name) {
                 Ok(remote) => remote,
                 Err(_) => workspace::local_topics_summary(&ctx.store, Some(&ws.name))?,
             }
         } else {
             workspace::local_topics_summary(&ctx.store, Some(name))?
         }
-    } else if let Some(ws) = ctx.cfg.workspaces.remote.first()
-        && let Some(tok) = tokens.get(&ws.name)
-    {
-        match workspace::list_workspace_topics(ws, tok) {
+    } else if let Some(ws) = ctx.cfg.workspaces.remote.first() {
+        match workspace::list_workspace_topics(&ctx.paths, &ws.name) {
             Ok(remote) => remote,
             Err(_) => workspace::local_topics_summary(&ctx.store, None)?,
         }
@@ -1607,7 +1603,6 @@ pub fn memory_topics(ws_opt: Option<String>) -> Result<()> {
 
 pub fn memory_topic(slug: String, ws_opt: Option<String>) -> Result<()> {
     let ctx = Ctx::open()?;
-    let tokens = config::load_workspace_tokens(&ctx.paths);
     let target_ws = ws_opt.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let remote_cfg = target_ws
@@ -1630,10 +1625,8 @@ pub fn memory_topic(slug: String, ws_opt: Option<String>) -> Result<()> {
             }
         });
 
-    let brief = if let Some(ws) = remote_cfg
-        && let Some(tok) = tokens.get(&ws.name)
-    {
-        match workspace::fetch_topic_brief(&ctx.store, ws, tok, &slug) {
+    let brief = if let Some(ws) = remote_cfg {
+        match workspace::fetch_topic_brief(&ctx.store, &ctx.paths, &ws.name, &slug) {
             Ok(b) => b,
             Err(err) => {
                 let cached = workspace::local_topic_brief(&ctx.store, Some(&ws.name), &slug)?;
@@ -1686,7 +1679,7 @@ pub fn session_share(opts: ShareSessionOpts) -> Result<()> {
     ctx.refresh()?;
     let id = short(&opts.session);
     let ws_name = opts.workspace.clone();
-    let out = workspace::share_session(&ctx.store, &ctx.paths, &ctx.cfg, opts)?;
+    let out = workspace::share_session(&ctx.store, &ctx.paths, opts)?;
     if out.dry_run {
         println!(
             "[dry-run] workspace={} turns={} redacted={} stripped={}",
@@ -1720,7 +1713,6 @@ pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
     let rows = workspace::list_remote_sessions(
         &ctx.store,
         &ctx.paths,
-        &ctx.cfg,
         &ws_name,
         topic.as_deref(),
     )?;
@@ -1744,7 +1736,7 @@ pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
 
 pub fn session_pull(snap_id: String, ws_name: String) -> Result<()> {
     let ctx = Ctx::open()?;
-    let sid = workspace::pull_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id, &std::env::current_dir()?)?;
+    let sid = workspace::pull_session(&ctx.store, &ctx.paths, &ws_name, &snap_id, &std::env::current_dir()?)?;
     let from = teammate::line_of(&ctx.store.session_segments(&sid)?).unwrap_or_default();
     println!("{} {}, private; frag open {0} --agent <agent> goes on with it", short(&sid), plain(&from));
     Ok(())
@@ -1897,8 +1889,8 @@ mod tests {
             allow_insecure_http: true,
             ..Default::default()
         });
-        config::save_workspace_token(&paths, "offline-ws", "frag_ws_off").unwrap();
-        config::save_workspace_token(&paths, "online-ws", "frag_ws_on").unwrap();
+        workspace::test_bind(&paths, &cfg, "offline-ws", "frag_ws_off");
+        workspace::test_bind(&paths, &cfg, "online-ws", "frag_ws_on");
 
         let err = sync_workspace_assets_batch(&paths, &cfg, None).unwrap_err();
         srv.join().unwrap();
@@ -1922,31 +1914,35 @@ mod tests {
             ..Default::default()
         };
         config::save_remote_workspace(&paths, &ws).unwrap();
-        config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+        workspace::test_join(&paths, "eng", "server", "bob");
         let cfg = Config::load(&paths).unwrap();
+        sync::refresh_here(&store, &paths, &cfg).unwrap();
         let sid = store.create_session_in("Pending removal", "/p/app", "frag", "eng", "private").unwrap();
         store.conn.execute(
-            "INSERT INTO outbox (workspace, kind, key, want, rev, sent_json) VALUES ('eng', 'session', ?1, 'removed', 2, '{\"rev\":1}')",
-            [&sid],
+            "INSERT INTO outbox (workspace, server, actor, url, key, want, rev, sent_json) VALUES ('eng', 'server', 'bob', ?2, ?1, 'removed', 2, '{\"rev\":1}')",
+            [&sid, &ws.url],
         ).unwrap();
         let ctx = Ctx { paths: paths.clone(), cfg, store };
 
-        // A copy that only an earlier account can remove is named.
-        let mut out = Vec::new();
-        workspace_ls_io(&ctx, &mut out).unwrap();
-        assert!(!String::from_utf8(out).unwrap().contains("still shared"));
-        let saved = r#"{"rev":0,"others":[{"rev":1,"sent":{"rev":1,"destination":{"url":"http://old","actor":"alice"}}}]}"#;
-        let queue = |sent: &str| ctx.store.conn.execute("UPDATE outbox SET sent_json=?1", [sent]).unwrap();
-        queue(saved);
-        let mut out = Vec::new();
-        workspace_ls_io(&ctx, &mut out).unwrap();
-        let listed = String::from_utf8(out).unwrap();
-        assert!(listed.contains("1 private session is still shared: only alice at http://old can remove it"), "{listed}");
-        queue(r#"{"rev":1}"#);
+        // Every copy that is still to go is named, also one that only an earlier account can remove.
+        let list = || {
+            let mut out = Vec::new();
+            workspace_ls_io(&ctx, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let own = "1 withdrawn session is still on the server: removed by the next `frag workspace sync eng` as bob at http://127.0.0.1:1";
+        assert!(list().contains(own) && !list().contains("alice"), "{}", list());
+        ctx.store.conn.execute(
+            "INSERT INTO outbox (workspace, server, actor, url, key, want, rev, sent_json) VALUES ('eng', 'old', 'alice', 'http://old', ?1, 'removed', 2, '{\"rev\":1}')",
+            [&sid],
+        ).unwrap();
+        let listed = list();
+        assert!(listed.contains(own) && listed.contains("still on the server: only removed when you join as alice at http://old"), "{listed}");
+        ctx.store.conn.execute("DELETE FROM outbox WHERE actor='alice'", []).unwrap();
 
         // A sync elsewhere is said, and does not hold back the next workspace.
         config::save_remote_workspace(&paths, &config::RemoteWorkspaceCfg { name: "ops".into(), ..ws.clone() }).unwrap();
-        config::save_workspace_token(&paths, "ops", "frag_ws_tok").unwrap();
+        workspace::test_join(&paths, "ops", "server", "bob");
         let two = Ctx { paths: paths.clone(), cfg: Config::load(&paths).unwrap(), store: Store::open_in_memory().unwrap() };
         let lock = sync::workspace_lock(&paths, "eng").unwrap();
         lock.try_lock().unwrap();

@@ -1,7 +1,7 @@
 //! The crew window: one conversation, a line to write, and what is behind `enter` and `c`.
 //! What reaches the crew's process goes out on a thread of its own, so nothing here waits.
 
-use super::app::{App, HerdrNews, Msg, Screen};
+use super::app::{App, Dialog, HerdrNews, Msg, Screen};
 use super::crew_card::{self, Answer};
 use super::crew_changes::Changes;
 use super::crew_input::Wrapped;
@@ -9,6 +9,7 @@ use super::crew_post::{Draft, Outgoing, Post};
 use super::crew_talk::{self, Item};
 use super::input::Input;
 use super::mouse::{self, Target};
+use super::open_dialog::OpenForm;
 use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, dim, key, warn};
 use super::{crew_detail, ui};
@@ -30,7 +31,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,8 @@ pub struct NewCrew {
     pub cwd: PathBuf,
     pub command: Option<Command>,
     pub private: bool,
+    /// The dialog it comes from: it opens again when no crew could be made.
+    pub form: Option<Box<OpenForm>>,
 }
 
 enum Page {
@@ -94,6 +97,8 @@ pub struct CrewWindow {
     card: crew_card::Seen,
     /// The question the line says no to. It can be gone while the user still writes.
     refusing: Option<i64>,
+    /// The line is a message whatever it begins with, until it is empty.
+    literal: bool,
     mode: Option<(Mode, Instant)>,
     /// Inline mode choice opened by `/mode`.
     mode_picker: Option<usize>,
@@ -116,7 +121,7 @@ pub struct CrewWindow {
 
 /// What a thread brought back.
 enum CrewNews {
-    Made(Result<String>, Option<Command>),
+    Made(Result<String>, NewCrew),
     /// A command and its number. `open`: the crew shows once it has it.
     Told { session: String, open: bool, command: Option<Command>, sent: Result<Option<i64>> },
     Branch(String, Option<String>),
@@ -131,6 +136,8 @@ pub(super) struct CrewCalls {
     pub under_way: usize,
     /// Of the crews without a window here, by their session.
     posts: HashMap<String, Post>,
+    /// Dialogs whose crew could not be made. They open again once nothing else is in the way.
+    unmade: VecDeque<Box<OpenForm>>,
     looked: Instant,
     /// Starts the host of a crew.
     pub start: Start,
@@ -139,7 +146,7 @@ pub(super) struct CrewCalls {
 impl Default for CrewCalls {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { tx, rx, under_way: 0, posts: HashMap::new(), looked: Instant::now(), start: hosts::start() }
+        Self { tx, rx, under_way: 0, posts: HashMap::new(), unmade: VecDeque::new(), looked: Instant::now(), start: hosts::start() }
     }
 }
 
@@ -198,7 +205,7 @@ impl CrewWindow {
 
     fn write(&mut self, draft: Draft) {
         self.input.paste(&draft.text);
-        self.refusing = draft.refuses;
+        (self.refusing, self.literal) = (draft.refuses, draft.literal);
     }
 
     /// The question the line says no to got its answer elsewhere. The text is no message until the user says so.
@@ -228,6 +235,7 @@ impl CrewWindow {
     fn slash_visible(&self) -> bool {
         matches!(self.page, Page::Talk)
             && self.refusing.is_none()
+            && !self.literal
             && self.mode.is_none()
             && self.mode_picker.is_none()
             && self.selected.is_none()
@@ -379,7 +387,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), refusing: None, mode: None, mode_picker: None, slash: None, slash_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), refusing: None, literal: false, mode: None, mode_picker: None, slash: None, slash_gen: 0,
                 #[cfg(test)]
                 skill_scans: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
@@ -406,7 +414,7 @@ impl App {
     fn put_away(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
         let text = window.input.text();
-        let line = (!text.is_empty()).then(|| Draft { text: text.to_owned(), refuses: window.refusing });
+        let line = (!text.is_empty()).then(|| Draft { text: text.to_owned(), refuses: window.refusing, literal: window.literal });
         let post = Post { line, left: true, ..std::mem::take(&mut window.post) };
         self.crew_calls.posts.insert(window.session.clone(), post);
     }
@@ -431,7 +439,7 @@ impl App {
         if new.session.is_some() { self.refresh(); }
         let def = match CrewDef::load(&self.ctx.cfg, &new.name) {
             Ok(def) => CrewDef { mode: new.mode, ..def },
-            Err(e) => return self.error(format!("{e:#}")),
+            Err(e) => return self.no_crew(new.form, format!("{e:#}")),
         };
         self.info("making the crew…");
         let paths = self.ctx.paths.clone();
@@ -440,8 +448,22 @@ impl App {
             let made = Store::open(&paths.db).and_then(|store| {
                 Runner::create_with_privacy(store, &paths, def, &new.name, new.session.as_deref(), &new.cwd, new.private)
             });
-            CrewNews::Made(made.map(|runner| runner.session().to_owned()), new.command)
+            CrewNews::Made(made.map(|runner| runner.session().to_owned()), new)
         });
+    }
+
+    /// No crew could be made. What the user wrote is in its dialog.
+    fn no_crew(&mut self, form: Option<Box<OpenForm>>, why: String) {
+        self.error(why.clone());
+        let Some(mut form) = form else { return };
+        form.error = Some(why);
+        self.crew_calls.unmade.push_back(form);
+        self.reopen_unmade();
+    }
+
+    fn reopen_unmade(&mut self) {
+        if !matches!(self.screen, Screen::List) || self.dialog.is_some() || self.search.is_some() || self.pending.is_some() { return; }
+        if let Some(form) = self.crew_calls.unmade.pop_front() { self.dialog = Some(Dialog::Open(form)); }
     }
 
     /// Gives a crew its first or next message from outside its window, and shows it.
@@ -496,8 +518,8 @@ impl App {
     fn crew_news(&mut self, news: CrewNews) {
         if !matches!(news, CrewNews::Branch(..) | CrewNews::Skills(..)) { self.crew_calls.under_way -= 1; }
         match news {
-            CrewNews::Made(Err(e), _) => self.error(format!("{e:#}")),
-            CrewNews::Made(Ok(session), command) => {
+            CrewNews::Made(Err(e), new) => self.no_crew(new.form, format!("{e:#}")),
+            CrewNews::Made(Ok(session), NewCrew { command, .. }) => {
                 self.msg = None;
                 self.refresh();
                 self.select_session(&session);
@@ -565,6 +587,7 @@ impl App {
     pub(super) fn tick_crew(&mut self) {
         while let Ok(news) = self.crew_calls.rx.try_recv() { self.crew_news(news); }
         self.look_after_posts();
+        self.reopen_unmade();
         let Screen::Crew(window) = &mut self.screen else { return };
         if let Some((mode, since)) = window.mode && mode != Mode::Bypass && since.elapsed() >= MODE_RESTS {
             window.mode = None;
@@ -649,7 +672,8 @@ impl App {
 
     fn sync_slash(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
-        if window.refusing.is_some() || !window.input.text().starts_with('/') {
+        if window.input.text().is_empty() { window.literal = false; }
+        if window.refusing.is_some() || window.literal || !window.input.text().starts_with('/') {
             window.slash = None;
             return;
         }
@@ -763,9 +787,9 @@ impl App {
             Answer::AskWhy => {
                 // A click can meet a message in the line; it comes back after the reason.
                 let text = window.input.text().to_owned();
-                if !text.trim().is_empty() { window.post.kept.push_front(Draft { text, refuses: None }); }
+                if !text.trim().is_empty() { window.post.kept.push_front(Draft { text, refuses: None, literal: window.literal }); }
                 window.input.clear();
-                (window.slash, window.refusing) = (None, Some(id));
+                (window.slash, window.refusing, window.literal) = (None, Some(id), false);
             }
         }
     }
@@ -773,7 +797,7 @@ impl App {
     fn talk_key(&mut self, k: KeyEvent) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if k.code == KeyCode::Tab && window.refusal_gone() {
-            window.refusing = None;
+            (window.refusing, window.literal) = (None, true);
             return self.sync_slash();
         }
         if let Some(at) = window.mode_picker {
@@ -869,7 +893,7 @@ impl App {
         if let Some(item) = window.selected { window.page = Page::Detail(Some(item), 0); return; }
         if window.refusal_gone() { return; }
         let text = window.input.text().to_owned();
-        if window.refusing.is_none() && text.starts_with('/') {
+        if window.refusing.is_none() && !window.literal && text.starts_with('/') {
             return self.run_slash_line(text);
         }
         let command = if let Some(id) = window.refusing.take() {
@@ -887,6 +911,7 @@ impl App {
             return;
         };
         window.input.clear();
+        window.literal = false;
         window.slash = None;
         window.top = None;
         self.send_crew(command);

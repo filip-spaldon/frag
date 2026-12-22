@@ -5,8 +5,9 @@
 use super::JobId;
 use super::db::{self, JobState, Kind, State};
 use super::def::COORDINATOR;
-use super::report::flat;
+use super::report::{clip, flat};
 use super::view::{Job, Turn, View};
+use crate::launch::PLACEHOLDER_TITLE;
 use crate::model::AgentKind;
 use crate::store::Store;
 use crate::sync::shorten_home;
@@ -21,6 +22,9 @@ use std::path::Path;
 
 /// Gets a whole field with its name before anything is cut from it, and gives back what may be used.
 type Clean<'a> = &'a mut dyn FnMut(&str, &str) -> String;
+
+/// Characters of a title made of a message.
+const TITLE: usize = 80;
 
 /// Snapshot format written by the rebuilt crew (format 1 was the pre-rework format with diffs).
 pub const FORMAT: u32 = 2;
@@ -156,15 +160,27 @@ fn build_job(view: &View, job: &Job, cwd: &Path, home: &str, clean: Clean) -> Sn
 
 /// The dialog of an ordinary session before a crew took it over. What the Coordinator's agent wrote since then is in
 /// the same transcript and stays here, with frag's prompts.
-fn dialog_before(store: &Store, sid: &str, home: &str) -> Result<Vec<RemoteSessionTurn>> {
-    let start: i64 = store.conn.query_row("SELECT created_at FROM crews WHERE session_id=?1", [sid], |row| row.get(0))?;
-    let mut before = false;
+fn dialog_before(store: &Store, sid: &str, last: i64, home: &str) -> Result<Vec<RemoteSessionTurn>> {
     let mut items = store.own_items(sid, false)?;
-    // One without a time stands with the one before it.
-    items.retain(|item| { before = item.ts.map_or(before, |at| at < start); before });
+    items.retain(|item| item.id <= last);
     let mut turns = workspace::dialog(items);
     for turn in &mut turns { turn.text = shorten_home(&turn.text, home); }
     Ok(turns)
+}
+
+/// The title for the team. The window's one comes from the first message as soon as it is sent, and later from what the
+/// agent calls its session; here it is the user's own, the one from before the crew, or the first shared message.
+fn shared_title(store: &Store, sid: &str, before: &str, had_dialog: bool, turns: &[RemoteSessionTurn]) -> Result<String> {
+    let (named, title): (bool, String) = store.conn.query_row("SELECT named, title FROM sessions WHERE id=?1", [sid],
+        |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if named {
+        return Ok(title);
+    }
+    if had_dialog && !["", PLACEHOLDER_TITLE, "untitled"].contains(&before.trim()) {
+        return Ok(before.to_owned());
+    }
+    let first = turns.iter().filter(|turn| turn.role == "user").map(|turn| clip(&flat(&turn.text), TITLE)).find(|text| !text.is_empty());
+    Ok(first.unwrap_or_else(|| PLACEHOLDER_TITLE.into()))
 }
 
 /// When the last thing in these turns happened.
@@ -215,7 +231,11 @@ fn build_with(store: &Store, sid: &str, home: &Path, clean: Clean) -> Result<Bui
         .map(|seen| seen.coordinator_facts(&mut |line| clean("failed command", line)))
         .unwrap_or_default();
 
-    let mut turns = dialog_before(store, sid, &home_str)?;
+    let (last, before): (i64, String) = store.conn.query_row("SELECT before_item, before_title FROM crews WHERE session_id=?1", [sid],
+        |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut turns = dialog_before(store, sid, last, &home_str)?;
+    let teammate = crate::teammate::line_of(&store.session_segments(sid)?);
+    let had_dialog = !turns.is_empty() || teammate.is_some();
     for turn in finished {
         let user_msgs: Vec<_> = turn
             .messages
@@ -290,11 +310,11 @@ fn build_with(store: &Store, sid: &str, home: &Path, clean: Clean) -> Result<Bui
         }
     }
 
-    let title = shorten_home(&view.title, &home_str);
+    let title = shorten_home(&shared_title(store, sid, &before, had_dialog, &turns)?, &home_str);
     let user_turns = turns.iter().filter(|t| t.role == "user").count();
-    let summary = match crate::teammate::line_of(&store.session_segments(sid)?) {
+    let summary = match teammate {
         Some(from) => shorten_home(&format!("{from} · crew {} ({user_turns} turns)", view.name), &home_str),
-        None => shorten_home(&format!("crew {}: {} ({user_turns} turns)", view.name, view.title), &home_str),
+        None => shorten_home(&format!("crew {}: {} ({user_turns} turns)", view.name, title), &home_str),
     };
     let agent = view.def.roles.get(COORDINATOR).map_or("", |spec| spec.agent.as_str());
     let last_activity = last_activity(&view, finished);

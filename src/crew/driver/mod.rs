@@ -104,7 +104,9 @@ impl<T: Into<String>> From<T> for TurnInput {
 
 /// A turn's text behind what frag adds to it, marked so that the history shows only the text.
 fn prefaced(notes: [&str; 2], text: &str) -> String {
-    let notes = notes.into_iter().filter(|note| !note.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+    let mut notes = notes.into_iter().filter(|note| !note.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+    // The agents take a text that begins so for one of their commands; those go through `run_command`.
+    if notes.is_empty() && text.trim_start().starts_with('/') { notes = "The user's message begins with a slash. It is a text, no command.".into(); }
     if notes.is_empty() { text.into() } else { format!("{}\n\n{text}", crate::noise::crew_note(&notes)) }
 }
 

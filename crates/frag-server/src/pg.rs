@@ -41,6 +41,7 @@ const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_workspace_assets.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_crew_snapshots.sql");
 const MIGRATION_004: &str = include_str!("../migrations/004_team_sessions.sql");
+const MIGRATION_005: &str = include_str!("../migrations/005_server_identity.sql");
 const PGVECTOR_DIM: usize = 1024;
 const POOL_MAX_SIZE: usize = 16;
 
@@ -165,6 +166,7 @@ where
 pub struct PgStore {
     pool: Pool,
     pgvector: bool,
+    server_id: String,
 }
 
 impl PgStore {
@@ -209,6 +211,15 @@ impl PgStore {
             .batch_execute(MIGRATION_004)
             .await
             .context("running 004_team_sessions.sql migration")?;
+        client
+            .batch_execute(MIGRATION_005)
+            .await
+            .context("running 005_server_identity.sql migration")?;
+        let server_id: String = client
+            .query_one("SELECT id FROM server_identity", &[])
+            .await
+            .context("reading the server identity")?
+            .get(0);
 
         let row = client
             .query_one(
@@ -223,7 +234,7 @@ impl PgStore {
             .context("probing pgvector availability")?;
         let pgvector: bool = row.get(0);
 
-        Ok(Self { pool, pgvector })
+        Ok(Self { pool, pgvector, server_id })
     }
 
     async fn client(&self) -> Result<deadpool_postgres::Object, StoreError> {
@@ -484,6 +495,10 @@ impl HubStore for PgStore {
 
     fn has_pgvector(&self) -> bool {
         self.pgvector
+    }
+
+    fn server_id(&self) -> &str {
+        &self.server_id
     }
 
     async fn is_setup_complete(&self) -> Result<bool, StoreError> {

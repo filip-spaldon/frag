@@ -31,13 +31,14 @@ Antigravity.
 
 frag must not change how Claude Code or Codex behave, and must not change their settings.
 
-- **N1** frag never creates, edits or deletes agent configuration or global agent state. Protected
-  paths include: `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.claude/skills/`,
+- **N1** Only `frag setup` (§16.2) writes agent configuration: only the keys and links in its table,
+  after a shown diff and a yes. All other code never creates, edits or deletes agent configuration
+  or global agent state. Protected paths include: `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.claude/skills/`,
   `~/.claude/agents/`, `~/.claude/projects/*/memory/`, `~/.claude.json` (MCP registrations),
   `~/.codex/config.toml`, `~/.codex/hooks.json`, `~/.codex/AGENTS.md`, `~/.codex/skills/`,
   `~/.agents/skills/`. No hooks are installed.
 - **N2** Launching `claude` or `codex` directly works exactly as it does without frag.
-- **N3** frag writes nothing into agent homes; role injection (`launch::role_injection`, §9)
+- **N3** Apart from setup, frag writes nothing into agent homes; role injection (`launch::role_injection`, §9)
   only carries frag's MCP server and private launch files. Rules are loaded by the agents
   themselves.
 - **N4** Agent data is read-only for frag, with one exception: native session files may be
@@ -45,11 +46,12 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   or writes an agent transcript, and never writes an agent database (e.g.
   `~/.codex/state_5.sqlite`, `~/.codex/thread_history_1.sqlite`). Shared workspace pulls import
   into the frag store.
-- **N5** `frag setup` is being rebuilt for native-home registration (§16.2).
-- **N6** `frag doctor --protected` checksums the protected paths and reports any change.
+- **N5** `frag setup --undo` removes exactly what setup added and leaves what the user changed later.
+- **N6** `frag doctor --protected` checksums the protected paths and reports any change, also one
+  that setup made.
   It hashes file contents and directory entries (never `.`/`..`, whose mtimes
   change whenever an agent writes into its home). `~/.claude.json` is excluded because Claude
-  rewrites it itself on every run; frag still never writes it. Claude also creates
+  rewrites it itself on every run; of frag only setup writes it. Claude also creates
   `~/.claude/projects/<slug>/memory/` itself on the first run in a new cwd; that is not frag.
 
 ## 5. Concepts
@@ -89,7 +91,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 |---|---|---|
 | `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md`, `memory/` | yes, private remote |
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
-| `~/.local/state/frag/` | `frag.log` | never |
+| `~/.local/state/frag/` | `frag.log`, `setup.json` (what `frag setup --undo` takes back, 0600) | never |
 | `$XDG_RUNTIME_DIR/frag/`, without that variable `~/.local/share/frag/run/` | state file, socket and log of each background process (0700 dir / 0600 files, §16.6) | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store uses the resolved directory. Opening another connection preserves process locks.
@@ -503,7 +505,7 @@ error; `frag doctor` warns once that they can be removed.
 ```
 frag                                   # TUI
 frag crew                              # prints the crew rebuild status
-frag setup                             # prints the setup rebuild status
+frag setup [--undo]                    # register frag in the agents' own configs: diff, one yes, write
 frag watch                             # keep the index live, capture memory after idle
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
                                        # --all: also archived and hidden sessions
@@ -534,15 +536,17 @@ frag doctor [--protected]              # versions, unknown records, protected-pa
 
 - Lives in `~/.config/frag/` (git, private remote): `AGENTS.md` (shared rules), `memory/`.
 - Rules are not rendered or injected by frag; agents load their own rules and configuration.
-- frag never writes into `~/.claude`, `~/.codex`, `~/.gemini` or `~/.agents`.
+- Only `frag setup` (§16.2) writes into `~/.claude`, `~/.codex` and `~/.gemini`. Nothing writes into
+  `~/.agents`.
 
 ### 16.1 Settings (`,` in the TUI)
 
 Tabs: Instructions (`AGENTS.md`), Memory (indexed curated notes and episodes, `MEMORY.md` first),
 Workspaces (configured remote team workspaces with URL, role, `auto_publish`, sync timestamp,
 cached note/session/skill counts, synced skill names, instructions preview, and `R` sync), Keys
-(custom TUI keybindings), and Config (`config.toml`). `enter` opens file entries in `$VISUAL` /
-`$EDITOR` (default `vi`); afterwards frag reloads `config.toml`.
+(custom TUI keybindings), and Config (`config.toml`, and `Set up agents` with the agents that have
+frag). `enter` opens file entries in `$VISUAL` / `$EDITOR` (default `vi`); afterwards frag reloads
+`config.toml`. On `Set up agents` it opens the setup dialog (§16.2).
 
 On the **Memory** tab, `f` cycles the view filter (`curated` -> `all (+episodes)` -> `team` ->
 `stale/archived`), `p` toggles `pinned` on a personal note, `P` promotes a local episode into
@@ -557,8 +561,34 @@ outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an a
 
 ### 16.2 Setup (`frag setup`)
 
-`frag setup` is paused for the rework and prints `frag setup is being rebuilt`. It does not
-write into any agent home.
+Setup registers frag once in the active home of each enabled agent. It adds only what is missing:
+
+| Agent | File | Added |
+|---|---|---|
+| Claude | `.claude.json` | `mcpServers.frag` (`frag mcp`) |
+| Claude | `settings.json` | `permissions.allow`: `mcp__frag__<tool>` per read tool; `autoMemoryDirectory` = `~/.agents/memory` |
+| Claude | `skills/<name>` | a link to each skill in `~/.agents/skills` |
+| Codex | `config.toml` | `[mcp_servers.frag]`, `features.memories = false` |
+| Agy | `config/mcp_config.json` | `mcpServers.frag` |
+| Agy | `antigravity-cli/settings.json` | `permissions.allow`: `mcp(frag/<tool>)` per read tool |
+| Agy | `config/skills.json` | the entry `~/.agents/skills` |
+
+- The read tools are `setup::READ_TOOLS`; `memory_write` is not one, so the agent asks for it.
+- **Diff and yes**: the terminal and the TUI show the changed lines of every file, never the lines
+  around them, and ask once for all files. Without a terminal `frag setup` prints the plan, writes
+  nothing and exits 1; with nothing to do it exits 0.
+- **Writing**: JSON and TOML are edited in place, so order, comments and spacing stay. Each file gets
+  a backup `<file>.bak.<time>`, then a new file beside it is renamed over it with the same mode and
+  owner. A linked config is written at its target. If any file changed since the plan was shown,
+  nothing is written; the bytes are compared again right before each rename.
+- **Undo**: `setup.json` records what was added and what it replaced. A key the user changed later
+  stays and is named, and so are the files of an agent home that is not active now.
+- **Left alone**: a skill folder or link of the user's own, and rules files. Setup names each agent
+  whose rules file does not lead to `~/.agents/AGENTS.md` and shows the command that links it. An
+  agent whose home does not exist is skipped.
+- **TUI**: the dialog opens on the first start if there is something to set up, once per store
+  (`meta.setup_offered`), and from Settings → Config. `y` writes, `esc` closes. `frag doctor` shows
+  which agents are set up.
 
 ### 16.3 Memory system
 

@@ -224,7 +224,9 @@ pub fn run(protected_only: bool) -> Result<()> {
     if let Some(warning) = obsolete_launch_keys(&ctx.paths) {
         println!("  warning: {warning}");
     }
-
+    for line in crate::setup::report(&ctx.paths, &ctx.cfg.enabled_agents()) {
+        println!("{line}");
+    }
 
     println!("memory:");
     if let Err(e) = crate::memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg) {

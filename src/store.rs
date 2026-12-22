@@ -433,6 +433,16 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the TUI has offered `frag setup` already; it does so once.
+    pub fn setup_offered(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='setup_offered')", [], |r| r.get(0))?)
+    }
+
+    pub fn set_setup_offered(&self) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('setup_offered', '1')", [])?;
+        Ok(())
+    }
+
     // ---------- ingest state ----------
 
     pub fn ingest_state(&self, path: &str) -> Result<Option<IngestState>> {

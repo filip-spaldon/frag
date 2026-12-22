@@ -62,15 +62,25 @@ fn crew_prints_rebuild_status() {
 }
 
 #[test]
-fn setup_prints_rebuild_status() {
+fn setup_without_a_terminal_prints_the_plan_and_exits_1() {
     let root = tempfile::tempdir().unwrap();
-    for dir in ["bin", "home", "config/frag", "data", "state", "cache", "work"] {
+    for dir in ["bin", "home/.codex", "config/frag", "data", "state", "cache", "work"] {
         fs::create_dir_all(root.path().join(dir)).unwrap();
     }
+    let config = root.path().join("home/.codex/config.toml");
+    fs::write(&config, "model = \"gpt-6\"\n").unwrap();
+    let before = tree_fingerprint(root.path());
     let out = frag_cmd(root.path()).arg("setup").output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("frag setup is being rebuilt"), "{stdout}");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("~/.codex/config.toml") && stdout.contains("+ [mcp_servers.frag]"), "{stdout}");
+    assert!(stderr.contains("nothing was written"), "{stderr}");
+    assert_eq!(tree_fingerprint(root.path()), before);
+
+    // Nothing to undo is no error.
+    let out = frag_cmd(root.path()).args(["setup", "--undo"]).output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("nothing to undo"), "{out:?}");
+    assert_eq!(tree_fingerprint(root.path()), before);
 }
 
 #[test]
@@ -134,7 +144,7 @@ fn no_code_path_writes_agent_configs() {
         vec!["--help"],
         vec!["--version"],
         vec!["crew"],
-        vec!["setup"],
+        vec!["setup", "--undo"],
         vec!["index"],
         vec!["index", "--full"],
         vec!["ls"],
@@ -165,6 +175,9 @@ fn no_code_path_writes_agent_configs() {
             String::from_utf8_lossy(&out.stderr),
         );
     }
+
+    // Without a terminal nobody can say yes to setup.
+    assert_eq!(frag_cmd(root.path()).arg("setup").output().unwrap().status.code(), Some(1));
 
     // Removed commands must be rejected and still must not touch any agent config.
     for removed in [

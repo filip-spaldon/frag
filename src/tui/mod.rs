@@ -84,6 +84,7 @@ pub fn run() -> Result<()> {
         let mut app = App::new(ctx);
         app.live = crate::live::Live::start(&app.ctx.paths);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
+        app.offer_setup();
         let res = event_loop(&mut term, &mut app, previous);
         app.shutdown();
         res

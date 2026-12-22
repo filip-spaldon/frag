@@ -12,6 +12,7 @@ use crate::live::{Live, State};
 use crate::model::{AgentKind, ItemKind, now_ms};
 use crate::store::{SearchHit, SegmentRow, SessionRow, SharedSessionCacheRow};
 use crate::settings;
+use crate::setup::Mark;
 use crate::usage::{AgentUsage, LiveQuota};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -1249,6 +1250,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Settings(st) => return draw_settings(f, st, app, area),
         Dialog::Publish(p) => return draw_publish(f, p, area),
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
+        Dialog::Setup(s) => return draw_setup(f, s, area),
         Dialog::Help => {
             let k = &app.ctx.cfg.keys;
             let sort_pair = format!("{}  {}", k.get(KeyAction::Sort), k.get(KeyAction::SortDir));
@@ -1936,6 +1938,8 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 keys.push(("enter", "Rebind", 0));
                 keys.push(("x", "Reset default", 1));
             }
+        } else if sel.is_some_and(|e| e.kind == settings::Kind::Setup) {
+            keys.push(("enter", "Show", 0));
         } else if sel.is_some_and(|e| e.path.is_some()) {
             keys.push(("enter", "Edit", 0));
         }
@@ -1945,6 +1949,54 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         v.push(line);
     }
     f.render_widget(Paragraph::new(v), inner);
+}
+
+/// What `frag setup` would write, to scroll through, and the keys below.
+fn draw_setup(f: &mut Frame, s: &SetupForm, area: Rect) {
+    let h = if area.height <= 16 { area.height } else { area.height - 2 };
+    let r = centered(area, 110, h);
+    f.render_widget(Clear, r);
+    let block = frame("Set up frag in the agents' own configs", false).padding(Padding::horizontal(2));
+    let inner = block.inner(r);
+    let (w, ih) = (inner.width as usize, inner.height as usize);
+    let mut head = Vec::new();
+    if let Some(error) = &s.error {
+        head.extend(wrap_line(&Line::styled(error.clone(), theme::err()), w));
+    }
+    let intro = if s.is_empty() { "Nothing to write." } else { "frag writes this after your y. Each file gets a backup beside it; frag setup --undo takes it back." };
+    head.extend(wrap_line(&Line::styled(intro, bold()), w));
+    let mut body = Vec::new();
+    for (mark, text) in &s.lines {
+        let text = text.replace('\t', "    ");
+        let line = match mark {
+            Mark::File => {
+                body.push(Line::raw(""));
+                Line::styled(text, key())
+            }
+            Mark::Note => Line::styled(format!("  {text}"), theme::dim()),
+            Mark::Add => Line::styled(format!("  + {text}"), theme::added()),
+            Mark::Remove => Line::styled(format!("  - {text}"), theme::removed()),
+        };
+        body.extend(wrap_line(&line, w));
+    }
+    let shown = ih.saturating_sub(head.len() + 2).min(body.len());
+    let max = body.len() - shown;
+    s.view.set((shown, max));
+    let top = selection::offset(Region::Dialog, s.scroll.min(max), max);
+    let text = Rect { y: inner.y + head.len() as u16, height: shown as u16, ..inner }.intersection(inner);
+    selection::register(Region::Dialog, text, top, Document::lines(&body).into());
+    f.render_widget(if max > 0 { block.title_bottom(edge(format!("{}–{} of {}", top + 1, top + shown, body.len()))) } else { block }, r);
+    mouse::hit(inner, Target::Wheel);
+    let mut lines: Vec<Line> = head.into_iter().chain(body.into_iter().skip(top).take(shown)).collect();
+    lines.resize(ih.saturating_sub(1), Line::raw(""));
+    let mut keys = vec![("↑↓", "Scroll", 1), ("esc", if s.settings { "Back" } else { "Not now" }, 0)];
+    if !s.is_empty() {
+        keys.insert(0, ("y", "Write", 0));
+    }
+    let hints = Line::from(fit_hints(&keys, w));
+    mouse::hints(mouse::row(inner, lines.len()), &hints);
+    lines.push(hints);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {

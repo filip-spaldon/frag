@@ -9,12 +9,14 @@ use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, Sh
 use crate::trash;
 use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event};
 use crate::settings::{self, Tab};
+use crate::setup;
 use crate::live::{Live, Need, State};
 use crate::usage::{self, AgentUsage};
 use crate::workspace::{self, LivePushOutcome, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -639,8 +641,35 @@ pub struct PickForm {
     pub sel: usize,
 }
 
+/// The plan of `frag setup` to read, and one yes for all of it.
+pub struct SetupForm {
+    plan: setup::SetupPlan,
+    pub lines: Vec<(setup::Mark, String)>,
+    pub scroll: usize,
+    /// Rows on a page and the last scroll position, as drawn.
+    pub view: Cell<(usize, usize)>,
+    pub error: Option<String>,
+    /// Opened from Settings; `esc` leads back there.
+    pub settings: bool,
+}
+
+impl SetupForm {
+    fn new(ctx: &Ctx, settings: bool) -> Result<Self> {
+        let agents = ctx.cfg.enabled_agents();
+        let plan = setup::plan(&ctx.paths, &agents, false)?;
+        let mut lines = setup::show(&ctx.paths, &plan);
+        lines.extend(setup::notes(&ctx.paths, &agents).into_iter().map(|note| (setup::Mark::File, note)));
+        Ok(SetupForm { plan, lines, scroll: 0, view: Cell::default(), error: None, settings })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plan.is_empty()
+    }
+}
+
 pub enum Dialog {
     Settings(SettingsForm),
+    Setup(Box<SetupForm>),
     Publish(PublishForm),
     Usage(Box<UsageForm>),
     PullRemote(PullRemoteForm),
@@ -2277,11 +2306,12 @@ impl App {
             Some(Dialog::Settings(f)) => return self.settings_key(f, k),
             Some(Dialog::Publish(f)) => return self.publish_key(f, k),
             Some(Dialog::Usage(f)) => return self.usage_key(f, k),
+            Some(Dialog::Setup(f)) => return self.setup_key(f, k),
             Some(d) => d,
             None => return,
         };
         let out = match &mut d {
-            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => Outcome::Keep,
+            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -2566,7 +2596,7 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::Help | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => {}
+            Dialog::Help | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => {}
         }
     }
 
@@ -2600,6 +2630,57 @@ impl App {
             _ => {}
         }
         self.dialog = Some(Dialog::Usage(f));
+    }
+
+    /// Offers `frag setup` on the first start, once, when there is something to set up.
+    pub fn offer_setup(&mut self) {
+        if self.ctx.store.setup_offered().unwrap_or(true) {
+            return;
+        }
+        match SetupForm::new(&self.ctx, false) {
+            Ok(f) if f.is_empty() => {}
+            Ok(f) => self.dialog = Some(Dialog::Setup(Box::new(f))),
+            Err(e) => self.error(format!("setup: {e:#}")),
+        }
+    }
+
+    fn setup_key(&mut self, mut f: Box<SetupForm>, k: KeyEvent) {
+        self.mouse.selection.offset = None;
+        let (page, max) = f.view.get();
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') => f.scroll = (f.scroll + 1).min(max),
+            KeyCode::Up | KeyCode::Char('k') => f.scroll = f.scroll.saturating_sub(1),
+            KeyCode::PageDown => f.scroll = (f.scroll + page).min(max),
+            KeyCode::PageUp => f.scroll = f.scroll.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => f.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => f.scroll = max,
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => return self.close_setup(&f),
+            // Not `enter`: on the first start the dialog comes up where `enter` opens a session.
+            KeyCode::Char('y') if !f.is_empty() => match setup::apply(&self.ctx.paths, &f.plan) {
+                Ok(()) => {
+                    self.info(setup::done(false));
+                    return self.close_setup(&f);
+                }
+                Err(e) => {
+                    let error = format!("{e:#}. This is the plan as of now.");
+                    match SetupForm::new(&self.ctx, f.settings) {
+                        Ok(new) => *f = SetupForm { error: Some(error), ..new },
+                        Err(e) => f.error = Some(format!("{e:#}")),
+                    }
+                }
+            },
+            _ => {}
+        }
+        self.dialog = Some(Dialog::Setup(f));
+    }
+
+    fn close_setup(&mut self, f: &SetupForm) {
+        if f.settings {
+            self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.ctx, Tab::Config, 1)));
+        }
+        if let Err(e) = self.ctx.store.set_setup_offered() {
+            self.error(format!("{e:#}"));
+        }
     }
 
     fn settings_key(&mut self, mut f: SettingsForm, k: KeyEvent) {
@@ -2668,6 +2749,13 @@ impl App {
                         f.capturing_key = Some(action);
                     }
                 }
+                Some(e) if e.kind == settings::Kind::Setup => match SetupForm::new(&self.ctx, true) {
+                    Ok(form) => {
+                        self.dialog = Some(Dialog::Setup(Box::new(form)));
+                        return;
+                    }
+                    Err(e) => self.error(format!("setup: {e:#}")),
+                },
                 Some(e) if e.path.is_some() => {
                     self.pending = Some(Pending::Edit {
                         path: e.path.clone().unwrap(),

@@ -1,6 +1,6 @@
 //! Settings (SPEC §16.1): shared instructions, memory, remote workspaces, keybindings and frag's
-//! own config. frag edits only its own files (`~/.config/frag`); the agents' own configs are never
-//! written here.
+//! own config. frag edits only its own files (`~/.config/frag`) here; the row for the agents' own
+//! configs opens the dialog of `frag setup`.
 
 use crate::config::{Config, KeyAction, Paths};
 use crate::memory::{self, MemoryTier};
@@ -70,6 +70,8 @@ impl MemoryFilter {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     File,
+    /// `frag setup`: what frag has in the agents' own configs.
+    Setup,
     /// An indexed shared memory page (curated note or episode).
     Memory {
         id: String,
@@ -487,6 +489,13 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab) -> Vec<Entry> {
             .collect(),
         Tab::Config => vec![
             Entry::file("config.toml", "agents, memory, keys, trash", c.join("config.toml")),
+            Entry {
+                name: "Set up agents".into(),
+                detail: crate::setup::status(paths, &cfg.enabled_agents()),
+                path: None,
+                kind: Kind::Setup,
+                note: None,
+            },
         ],
     }
 }
@@ -553,8 +562,9 @@ mod tests {
         assert_eq!(inst.len(), 1);
         assert_eq!(inst[0].name, "AGENTS.md");
         let cfg_entries = entries(&paths, &cfg, Tab::Config);
-        assert_eq!(cfg_entries.len(), 1);
+        assert_eq!(cfg_entries.len(), 2);
         assert_eq!(cfg_entries[0].name, "config.toml");
+        assert_eq!((&cfg_entries[1].kind, cfg_entries[1].detail.as_str()), (&Kind::Setup, "not in Claude, Codex"));
         let keys = entries(&paths, &cfg, Tab::Keys);
         assert!(!keys.is_empty());
     }

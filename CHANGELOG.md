@@ -5,6 +5,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Added
+- `frag setup` registers frag once in the agents' own configs: the MCP server, approval of its read
+  tools, the shared memory and the shared skills. It shows every change, asks once and backs up each
+  file. `frag setup --undo` takes back exactly what it added. The TUI offers it on the first start
+  and in Settings → Config, and `frag doctor` shows which agents are set up.
 - `frag-server`: idempotent session upload and tombstone deletion by source
   (`/v1/workspaces/{ws}/sessions/by-source/{source}`), unified text search over notes and session
   turns (`POST /v1/workspaces/{ws}/search`), and deterministic 6,000-character workspace project
@@ -33,8 +37,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   in the new store.
 - Private frag agent-home syncing (`env.rs`), the shared-layer renderer (`render.rs`),
   `frag render`, `frag login`, `frag claude|codex|agy`, and the Settings tabs for Skills,
-  Subagents, Plugins and MCP. `frag setup` prints `frag setup is being rebuilt` until native
-  registration is built.
+  Subagents, Plugins and MCP.
 
 ### Fixed
 - CI: git-mode test fixtures get a Git identity, macOS uses a short canonical `TMPDIR`, and the

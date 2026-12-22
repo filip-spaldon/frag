@@ -154,8 +154,12 @@ enum Cmd {
     },
     /// Keep the index live (long-running)
     Watch,
-    /// Setup rebuild status
-    Setup,
+    /// Register frag in the agents' own configs: shows each change and asks first
+    Setup {
+        /// Take back what setup added
+        #[arg(long)]
+        undo: bool,
+    },
     /// One running agent or crew; started by frag itself (`host::spawn`)
     #[command(hide = true)]
     Host {
@@ -529,7 +533,7 @@ pub fn run() -> Result<()> {
         },
         Some(Cmd::Doctor { protected }) => doctor::run(protected),
         Some(Cmd::Watch) => cli::watch(),
-        Some(Cmd::Setup) => setup::cmd(),
+        Some(Cmd::Setup { undo }) => setup::cmd(undo),
         Some(Cmd::Host { dir, id, cmd }) => match cmd {
             HostCmd::Agent { session, link, agent, title, rows, cols, command } => {
                 let agent = agent.map(|a| model::AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}'"))).transpose()?;

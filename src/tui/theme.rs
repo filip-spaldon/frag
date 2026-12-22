@@ -54,6 +54,13 @@ pub fn ok() -> Style {
 pub fn err() -> Style {
     fg(Color::Red).add_modifier(Modifier::BOLD)
 }
+/// Lines of a diff.
+pub fn added() -> Style {
+    fg(Color::Green)
+}
+pub fn removed() -> Style {
+    fg(Color::Red)
+}
 /// The user's messages.
 pub fn you() -> Style {
     fg(Color::Green).add_modifier(Modifier::BOLD)

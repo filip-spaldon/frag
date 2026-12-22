@@ -3013,3 +3013,101 @@ fn detail_enter_is_ignored_and_preserves_scroll() {
     let Screen::Detail(d) = &f.app.screen else { panic!("expected Detail") };
     assert_eq!(d.scroll, 3, "Enter in Detail must be ignored until the new open dialog exists");
 }
+
+// ---------- setup ----------
+
+/// Homes of Claude and Codex with little in them, one shared skill.
+fn setup_homes(f: &Fx) {
+    let home = f.dir.path();
+    for (rel, text) in [
+        (".claude/settings.json", "{\n  \"theme\": \"dark\"\n}\n"),
+        (".codex/config.toml", "model = \"gpt-6\"\n"),
+        (".agents/AGENTS.md", "# Rules\n"),
+        (".agents/skills/review/SKILL.md", "review\n"),
+    ] {
+        std::fs::create_dir_all(home.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(home.join(rel), text).unwrap();
+    }
+}
+
+#[test]
+fn setup_dialog_on_the_first_start_shows_everything_and_writes_after_y() {
+    let mut f = fx();
+    f.app.offer_setup();
+    assert!(f.app.dialog.is_none(), "no agent was ever started: nothing to ask");
+    setup_homes(&f);
+    f.app.offer_setup();
+    assert!(matches!(f.app.dialog, Some(Dialog::Setup(_))));
+    for (w, h) in [(120, 30), (60, 16)] {
+        f.app.on_key(ch('g'));
+        let mut seen = String::new();
+        let mut last = String::new();
+        loop {
+            let out = render(&mut f.app, w, h);
+            assert!(out.contains("Set up frag") && out.contains("y Write") && out.contains("esc Not now"), "{w}x{h}: {out}");
+            if out == last { break; }
+            seen.push_str(&out);
+            last = out;
+            f.app.on_key(ch('j'));
+        }
+        for line in ["~/.claude.json (new)", "+   \"mcpServers\": {", "mcp__frag__history_show", "~/.codex/config.toml",
+            "+ [mcp_servers.frag]", "~/.claude/skills/review ->", "Codex does not read the shared rules"] {
+            assert!(seen.contains(line), "{w}x{h}: {line:?} in {seen}");
+        }
+        assert!(!seen.contains("\"theme\""), "unchanged lines are not shown");
+    }
+    // enter opens sessions in the list, so it does not count as a yes here.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(!f.dir.path().join(".claude.json").exists());
+    f.app.on_key(ch('y'));
+    assert!(f.app.dialog.is_none());
+    assert!(f.app.msg.as_ref().is_some_and(|m| !m.err && m.text.contains("frag is set up")));
+    let paths = &f.app.ctx.paths;
+    assert!(crate::setup::registered(paths, AgentKind::Claude) && crate::setup::registered(paths, AgentKind::Codex));
+}
+
+#[test]
+fn setup_dialog_is_offered_once_and_esc_writes_nothing() {
+    let mut f = fx();
+    setup_homes(&f);
+    f.app.offer_setup();
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none());
+    f.app.offer_setup();
+    assert!(f.app.dialog.is_none(), "asked once");
+    assert!(!f.dir.path().join(".claude.json").exists() && !f.app.ctx.paths.state_dir.join("setup.json").exists());
+
+    // Settings still leads there, and back.
+    f.app.on_key(ch(','));
+    f.app.on_key(code(KeyCode::Left));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Set up") && out.contains("not in Claude, Codex"), "{out}");
+    f.app.on_key(ch('j'));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.dialog, Some(Dialog::Setup(_))));
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Config && st.sel == 1));
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('y'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("in Claude, Codex") && !out.contains("not in"), "{out}");
+}
+
+#[test]
+fn setup_dialog_shows_the_new_plan_when_a_file_changed_meanwhile() {
+    let mut f = fx();
+    setup_homes(&f);
+    let settings = f.dir.path().join(".claude/settings.json");
+    f.app.offer_setup();
+    std::fs::write(&settings, "{\n  \"theme\": \"light\"\n}\n").unwrap();
+    f.app.on_key(ch('y'));
+    for (w, h) in [(120, 30), (60, 16)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("meanwhile") && out.contains("y Write"), "{w}x{h}: {out}");
+    }
+    assert!(!f.dir.path().join(".claude.json").exists());
+    f.app.on_key(ch('y'));
+    assert!(f.app.dialog.is_none(), "{}", render(&mut f.app, 120, 30));
+    let text = std::fs::read_to_string(settings).unwrap();
+    assert!(text.contains("light") && text.contains("mcp__frag__memory_read"), "{text}");
+}

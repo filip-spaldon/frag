@@ -801,16 +801,15 @@ pub fn memory_sweep(apply: bool) -> Result<()> {
     Ok(())
 }
 
-/// The older memory folders that exist: frag's, OpenCode's, Claude's per project and Codex's.
+/// The older memory folders: frag's, OpenCode's, Claude's per project and Codex's.
 fn merge_sources(paths: &Paths) -> Vec<(memory::merge::Source, PathBuf)> {
     use memory::merge::Source;
     let mut sources = vec![(Source::Frag, paths.config_dir.join("memory"))];
-    if let Some(config) = paths.config_dir.parent() {
-        sources.push((Source::OpenCode, config.join("opencode/memory")));
+    if let Some(data) = paths.data_dir.parent() {
+        sources.push((Source::OpenCode, data.join("opencode/files/memory")));
     }
     sources.extend(memory::merge::claude_sources(&paths.agent_root(AgentKind::Claude).join("projects")));
     sources.push((Source::Codex, paths.agent_root(AgentKind::Codex).join("memories")));
-    sources.retain(|(_, dir)| dir.is_dir());
     sources
 }
 
@@ -846,6 +845,12 @@ pub fn memory_merge(apply: bool) -> Result<()> {
     let sources = merge_sources(&paths);
     let mut entries = memory::merge::scan(&sources, &target)?;
     let secrets = memory::merge::screen(&mut entries, &sources, &target, &scrubber)?;
+    let decided = memory::merge::forget_decided(&mut entries, &paths.state_dir)?;
+    let claude = paths.agent_root(AgentKind::Claude).join("projects");
+    print!("{}", memory::merge::source_report(&sources, &target, &claude, &scrubber)?);
+    if decided > 0 {
+        println!("conflicts decided earlier, unchanged since: {decided}");
+    }
     print!("{}", memory::merge::report(&entries, &target, &scrubber));
     for (source, path) in &secrets {
         println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
@@ -866,6 +871,9 @@ pub fn memory_merge(apply: bool) -> Result<()> {
         println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
     }
     println!("written {} file(s){}", done.written.len(), if done.committed { ", committed" } else { "" });
+    if let Some(repo) = done.outer_repo {
+        println!("not committed: the folder lies inside the git repository {}", plain(&repo.display().to_string()));
+    }
     if let Some(dir) = done.backup {
         println!("previous folder copied to {}", plain(&dir.display().to_string()));
     }
@@ -1629,6 +1637,19 @@ pub fn server_init(dir: Option<PathBuf>, external_pg: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_reads_the_older_memory_folders_where_the_agents_keep_them() {
+        use memory::merge::Source;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        // Listed also when missing, so that a wrong path shows up in the report.
+        assert_eq!(merge_sources(&paths), [
+            (Source::Frag, d.path().join(".config/frag/memory")),
+            (Source::OpenCode, d.path().join(".local/share/opencode/files/memory")),
+            (Source::Codex, d.path().join(".codex/memories")),
+        ]);
+    }
 
     #[test]
     fn plain_escapes_terminal_controls() {

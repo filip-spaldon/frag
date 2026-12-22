@@ -91,7 +91,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md` | yes, private remote |
 | `~/.agents/memory/` | the memory all agents share: curated notes and `MEMORY.md` (§16.3) | local repository, no remote |
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
-| `~/.local/state/frag/` | `frag.log`, `memory-backups/` (copies made by `frag memory merge`) | never |
+| `~/.local/state/frag/` | `frag.log`, `memory-backups/` and `memory-picks.json` (`frag memory merge`) | never |
 | `$XDG_RUNTIME_DIR/frag/`, without that variable `~/.local/share/frag/run/` | state file, socket and log of each background process (0700 dir / 0600 files, §16.6) | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store uses the resolved directory. Opening another connection preserves process locks.
@@ -581,18 +581,23 @@ agent hooks (N1):
   itself may be a link (dotfiles), but not into the rest of `~/.agents` or a protected place. Every
   other frag writer still refuses all of `~/.agents`.
 - **Merge** (`frag memory merge [--apply]`): brings the older folders into the shared memory:
-  `~/.config/frag/memory` and `~/.config/opencode/memory` (same relative paths), each Claude
-  project's `memory/` (to `projects/<slug>/` of the folder its name encodes, the home folder to
-  `global/`) and Codex's `memories/` (to `global/`). Only `.md` notes; hidden names, links and
-  source `MEMORY.md` files are left out. Notes already in the target are a version of their own
-  and stay byte for byte unless another version is picked. Without `--apply` frag only reports:
-  counts, notes found in one place, conflicts side by side, notes holding a secret. Sources are
-  never changed, and a source note with a secret is not merged. `--apply` asks for each conflict
-  and writes nothing while one has no pick. Before the first write, and before any later one that
+  `~/.config/frag/memory` and OpenCode's `~/.local/share/opencode/files/memory` (`XDG_DATA_HOME`;
+  same relative paths), each Claude project's `memory/` (to `projects/<slug>/` of the folder its
+  name encodes, the home folder to `global/`) and Codex's `memories/` (to `global/`). Only `.md`
+  notes; hidden names and source `MEMORY.md` files are left out. Notes already in the target are a
+  version of their own and stay byte for byte unless another version is picked. Without `--apply`
+  frag only reports: every source folder with its number of notes or `not found`; links, source
+  notes that are not UTF-8 and notes holding a secret by name (none of them is merged, links are
+  never followed); counts, notes found in one place and conflicts side by side. Sources are never
+  changed. `--apply` asks for each conflict and writes nothing while one has no pick. Picks are
+  kept in `~/.local/state/frag/memory-picks.json` with a hash of each version, and a conflict is
+  asked again only when a version changed. Before the first write, and before any later one that
   replaces a file, the folder is copied to `~/.local/state/frag/memory-backups/`. The text of
   `MEMORY.md` above the marker `<!-- frag index: rebuilt below this line -->` is kept; the list of
   notes below it is rebuilt. The folder is a git repository without a remote; each apply that
-  changes something makes one commit, without notes that hold a secret.
+  changes something makes one commit, without notes that hold a secret. A repository that was
+  already there gets only the files just written, so the user's staged and unstaged changes stay.
+  A folder inside another repository gets no repository and no commit, and frag says so.
 - **YAML frontmatter & links**: optional leading YAML frontmatter supports `id`, `name`,
   `description`, `kind` (`fact|decision|gotcha|procedure|rule|episode`), `scope`
   (`global|project|project:<slug>`), `projects`, `tags`, `agent` (`any|claude|codex|agy`),

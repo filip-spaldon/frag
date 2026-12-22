@@ -22,7 +22,8 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --create-home --home-dir /var/lib/frag frag
+    && groupadd --system --gid 10001 frag \
+    && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /var/lib/frag --shell /usr/sbin/nologin frag
 
 COPY --from=builder /src/target/release/frag-server /usr/local/bin/frag-server
 
@@ -31,5 +32,8 @@ EXPOSE 8787
 
 ENV FRAG_BIND=0.0.0.0:8787
 ENV RUST_LOG=frag_server=info
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/frag-server", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/frag-server"]

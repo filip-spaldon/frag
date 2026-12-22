@@ -4,6 +4,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 
 ## Unreleased
 
+### Added
+- `frag-server`: idempotent session upload and tombstone deletion by source
+  (`/v1/workspaces/{ws}/sessions/by-source/{source}`), unified text search over notes and session
+  turns (`POST /v1/workspaces/{ws}/search`), and deterministic 6,000-character workspace project
+  briefs (`POST /v1/workspaces/{ws}/brief`).
+
 ### Changed
 - Create a fresh version 10 store with session links, a sync outbox and the rebuilt crew schema.
   Older databases stay in place and the error points to `frag reset`.

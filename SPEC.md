@@ -657,6 +657,29 @@ the non-invasive model:
   client skips legacy crew snapshots in listings and rejects importing them. The server still
   recognizes the legacy snapshot format. `--include-tools` adds public tool summaries (up to
   2 KiB per row and 64 KiB total).
+- **Idempotent team sessions, unified search & brief (`frag-server`)**:
+  - `PUT /v1/workspaces/{ws}/sessions/by-source/{source}` (`{rev, title, summary, agent, projects,
+    from_turn, turns, crew?}` → `{id, version, turns}`) upserts read-only sessions uniquely per
+    `(workspace, actor, source)` after Gate 2 secret scanning. Repeating the stored `rev` of a
+    live session returns `200` with `{id, version, turns}` without changing state; a strictly lower
+    `rev` returns `410` with `{"error":"stale_rev","current_rev":N,"deleted":false}`. `from_turn`
+    beyond the stored turn count returns `409` with `{have}`; `from_turn` below the stored count
+    replaces the tail and updates `session_chunks(session_id, ord, turn, text, tsv)` (one chunk
+    per turn, at most 2,000 characters, normalized alphanumeric-token text search only) in the same
+    transaction.
+  - `DELETE /v1/workspaces/{ws}/sessions/by-source/{source}` with `{rev}` (owner or workspace
+    admin) removes the session and its chunks and leaves a tombstone; any `PUT` whose `rev` is
+    not higher than the tombstone returns `410` with `"deleted":true` without modifying state.
+  - `POST /v1/workspaces/{ws}/search` accepts `kinds` (`["note", "session"]`, default both) and
+    `project` (matched case-insensitively while preserving written spelling), returning note hits
+    (hybrid lexical + vector) and session turn hits (`id`, `title`, `author`, `date`, `turn`,
+    `excerpt`) scoped to the workspace.
+  - `POST /v1/workspaces/{ws}/brief` (`{project, goal}`) deterministically assembles a brief of
+    at most 6,000 characters without a model call: untrusted-data header (project label capped at
+    120 characters), team rules (workspace instructions keeping line breaks, then rule notes, up
+    to 3,000 characters first plus any unused space from other sections), decisions, known
+    problems (each note category filtered and capped at 20), the five newest sessions with their
+    result, text-search hits for the goal, and team skill names.
 - **Embedded Admin Web UI & deployment**: `frag-server` serves an embedded zero-CDN HTML/CSS/JS
   Admin Web UI at `/admin` (accessible dark/light theme) for first-run bootstrap, member & token
   management, workspace `secret_policy` / `auto_publish` / `extra_patterns` configuration,

@@ -312,6 +312,99 @@ pub struct SearchHit {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Search hit returned from a shared session turn chunk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub kind: String,
+    pub author: String,
+    pub date: DateTime<Utc>,
+    pub turn: i32,
+    pub excerpt: String,
+    pub agent: String,
+    pub projects: Vec<String>,
+    pub score: f64,
+}
+
+/// Unified workspace search hit covering both knowledge notes and shared session turns.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UnifiedSearchHit {
+    Session(SessionSearchHit),
+    Note(SearchHit),
+}
+
+impl UnifiedSearchHit {
+    pub fn score(&self) -> f64 {
+        match self {
+            UnifiedSearchHit::Session(s) => s.score,
+            UnifiedSearchHit::Note(n) => n.score,
+        }
+    }
+
+    pub fn sort_ts(&self) -> DateTime<Utc> {
+        match self {
+            UnifiedSearchHit::Session(s) => s.date,
+            UnifiedSearchHit::Note(n) => n.updated_at,
+        }
+    }
+}
+
+/// Result returned by `PUT /v1/workspaces/{ws}/sessions/by-source/{source}`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionUpsertResult {
+    pub id: String,
+    pub version: i64,
+    pub turns: usize,
+}
+
+/// Result returned by `DELETE /v1/workspaces/{ws}/sessions/by-source/{source}`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionDeleteResult {
+    pub ok: bool,
+    pub deleted: bool,
+    pub rev: i64,
+}
+
+/// Compact note item included in a workspace project brief.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BriefNoteItem {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub author: String,
+    pub summary: String,
+}
+
+/// Compact recent session item included in a workspace project brief.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BriefSessionItem {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub agent: String,
+    pub date: DateTime<Utc>,
+    pub result: String,
+}
+
+/// Project brief assembled deterministically by the server (<= 6,000 characters in `text`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectBriefResponse {
+    pub workspace_id: String,
+    pub project: String,
+    pub goal: String,
+    pub text: String,
+    pub rules: Vec<BriefNoteItem>,
+    pub decisions: Vec<BriefNoteItem>,
+    pub problems: Vec<BriefNoteItem>,
+    pub sessions: Vec<BriefSessionItem>,
+    pub hits: Vec<UnifiedSearchHit>,
+    pub skills: Vec<String>,
+    pub generated_at: DateTime<Utc>,
+}
+
 /// Topic aggregate summary within a workspace.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TopicSummary {
@@ -356,14 +449,22 @@ pub struct SessionTurn {
 pub struct SharedSessionSummary {
     pub id: String,
     pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub title: String,
     pub summary: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub projects: Vec<String>,
     pub topics: Vec<String>,
     pub shared_by: String,
     pub access_mode: String,
     pub locked_by: Option<String>,
     pub lock_expires_at: Option<DateTime<Utc>>,
     pub version: i64,
+    #[serde(default)]
+    pub rev: i64,
     pub turn_count: usize,
     #[serde(default)]
     pub is_crew: bool,
@@ -377,14 +478,22 @@ pub struct SharedSessionSummary {
 pub struct SharedSessionRecord {
     pub id: String,
     pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub title: String,
     pub summary: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub projects: Vec<String>,
     pub topics: Vec<String>,
     pub shared_by: String,
     pub access_mode: String,
     pub locked_by: Option<String>,
     pub lock_expires_at: Option<DateTime<Utc>>,
     pub version: i64,
+    #[serde(default)]
+    pub rev: i64,
     pub turns: Vec<SessionTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crew: Option<serde_json::Value>,
@@ -398,8 +507,11 @@ pub struct SharedSessionRecord {
 pub struct StoredSharedSession {
     pub id: String,
     pub workspace_id: String,
+    pub source_id: Option<String>,
     pub title: String,
     pub summary: String,
+    pub agent: String,
+    pub projects: Vec<String>,
     pub topics: Vec<String>,
     pub shared_by: String,
     pub access_mode: String,
@@ -407,6 +519,7 @@ pub struct StoredSharedSession {
     pub lock_token: Option<String>,
     pub lock_expires_at: Option<DateTime<Utc>>,
     pub version: i64,
+    pub rev: i64,
     pub turns: Vec<SessionTurn>,
     pub crew: Option<serde_json::Value>,
     pub tools_included: bool,
@@ -428,14 +541,18 @@ impl StoredSharedSession {
         SharedSessionSummary {
             id: self.id.clone(),
             workspace_id: self.workspace_id.clone(),
+            source_id: self.source_id.clone(),
             title: self.title.clone(),
             summary: self.summary.clone(),
+            agent: self.agent.clone(),
+            projects: self.projects.clone(),
             topics: self.topics.clone(),
             shared_by: self.shared_by.clone(),
             access_mode: self.access_mode.clone(),
             locked_by,
             lock_expires_at,
             version: self.version,
+            rev: self.rev,
             turn_count: self.turns.len(),
             is_crew: self.crew.is_some(),
             tools_included: self.tools_included,
@@ -449,14 +566,18 @@ impl StoredSharedSession {
         SharedSessionRecord {
             id: self.id.clone(),
             workspace_id: self.workspace_id.clone(),
+            source_id: self.source_id.clone(),
             title: self.title.clone(),
             summary: self.summary.clone(),
+            agent: self.agent.clone(),
+            projects: self.projects.clone(),
             topics: self.topics.clone(),
             shared_by: self.shared_by.clone(),
             access_mode: self.access_mode.clone(),
             locked_by,
             lock_expires_at,
             version: self.version,
+            rev: self.rev,
             turns: self.turns.clone(),
             crew: self.crew.clone(),
             tools_included: self.tools_included,
@@ -642,6 +763,35 @@ pub const MAX_INSTRUCTIONS_BYTES: usize = 256 * 1024;
 pub const MAX_SKILL_FILES: usize = 32;
 pub const MAX_SKILL_TOTAL_BYTES: usize = 512 * 1024;
 pub const MAX_SKILL_PATH_SEGMENTS: usize = 4;
+pub const MAX_SESSION_CHUNK_CHARS: usize = 2000;
+pub const BRIEF_MAX_CHARS: usize = 6000;
+pub const BRIEF_RULES_PRIORITY_CHARS: usize = 3000;
+pub const BRIEF_NOTES_PER_CATEGORY: usize = 20;
+pub const BRIEF_PROJECT_LABEL_MAX_CHARS: usize = 120;
+pub const BRIEF_RECENT_SESSIONS: usize = 5;
+pub const MAX_SOURCE_ID_LEN: usize = 256;
+
+/// Validates a client-supplied session `source` identifier.
+pub fn validate_source_id(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SOURCE_ID_LEN {
+        return Err("source id must be 1..=256 bytes");
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err("source id must not contain control characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Truncates a string to at most `max_chars` Unicode scalar values.
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Builds the indexed search chunk text for a single turn (at most 2,000 characters).
+pub fn chunk_turn_text(text: &str) -> String {
+    truncate_chars(text, MAX_SESSION_CHUNK_CHARS)
+}
 
 /// Validates a skill name strictly against `^[a-z0-9][a-z0-9_-]{0,63}$`.
 pub fn validate_skill_name(name: &str) -> Result<(), &'static str> {

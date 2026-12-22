@@ -28,8 +28,14 @@ pub struct Put {
     pub holders: Vec<Holder>,
 }
 
+fn reject_bom(text: &str) -> Result<()> {
+    ensure!(!text.starts_with('\u{feff}'), "the file starts with a UTF-8 BOM, which frag does not edit");
+    Ok(())
+}
+
 /// The parsed file, for comparing. A blank JSON file counts as `{}`.
 pub fn values(format: Format, text: &str) -> Result<Value> {
+    reject_bom(text)?;
     Ok(match format {
         Format::Json if text.trim().is_empty() => serde_json::json!({}),
         Format::Json => serde_json::from_str(text)?,
@@ -47,6 +53,7 @@ pub fn lookup<'a>(all: &'a Value, at: &[String]) -> Option<&'a Value> {
 
 /// Sets the key `at`, or appends `value` to the list `at` when `item` is true.
 pub fn put(format: Format, text: &str, at: &[String], item: bool, value: &Value) -> Result<Put> {
+    reject_bom(text)?;
     match format {
         Format::Json => put_json(text, at, item, value),
         Format::Toml => put_toml(text, at, item, value),
@@ -55,6 +62,7 @@ pub fn put(format: Format, text: &str, at: &[String], item: bool, value: &Value)
 
 /// Takes the key or the element out again, or brings back the text that `put` replaced.
 pub fn take(format: Format, text: &str, at: &[String], item: bool, value: &Value, was: Option<&str>) -> Result<String> {
+    reject_bom(text)?;
     match format {
         Format::Json => take_json(text, at, item, value, was),
         Format::Toml => take_toml(text, at, was),
@@ -63,6 +71,7 @@ pub fn take(format: Format, text: &str, at: &[String], item: bool, value: &Value
 
 /// After the last `take`: an empty holder gets its old text back, or goes if frag made it.
 pub fn tidy(format: Format, text: &str, holder: &Holder) -> Result<String> {
+    reject_bom(text)?;
     match format {
         Format::Json => tidy_json(text, holder),
         Format::Toml => tidy_toml(text, holder),
@@ -333,8 +342,15 @@ fn tidy_json(text: &str, holder: &Holder) -> Result<String> {
 // ---------- TOML ----------
 
 fn parse_toml(text: &str) -> Result<DocumentMut> {
+    reject_bom(text)?;
     let doc: DocumentMut = text.parse()?;
-    ensure!(render_toml(&doc, text) == text, "its line endings are mixed, frag cannot keep them");
+    if render_toml(&doc, text) != text {
+        let uniform_crlf = text.contains("\r\n") && !text.replace("\r\n", "").contains('\n');
+        if uniform_crlf && (text.contains("\"\"\"") || text.contains("'''")) {
+            bail!("the file uses CRLF line endings with a multi-line string, which frag does not edit");
+        }
+        bail!("its line endings are mixed, frag cannot keep them");
+    }
     Ok(doc)
 }
 
@@ -553,5 +569,18 @@ mod tests {
         assert_eq!(text, "a = 1\n\n[b]\nc = 2\n\n[mcp_servers.frag]\nargs = [\"mcp\"]\ncommand = \"/x\"\n\n[features]\nmemories = false\n");
         assert!(put(Format::Toml, "a = 1\nb = 2\r\n", &at("c"), false, &json!(1)).is_err());
         assert!(put(Format::Toml, "features = 1\n", &at("features.memories"), false, &json!(1)).is_err());
+    }
+
+    #[test]
+    fn finding_12_bom_and_crlf_multiline_refused_with_clear_reason() {
+        let bom_toml = put(Format::Toml, "\u{feff}model = \"gpt-6\"\n", &at("features.memories"), false, &json!(false))
+            .err().unwrap().to_string();
+        assert!(bom_toml.contains("BOM") && !bom_toml.contains("mixed"), "{bom_toml}");
+        let bom_json = put(Format::Json, "\u{feff}{}\n", &at("autoMemoryDirectory"), false, &json!("~/.agents/memory"))
+            .err().unwrap().to_string();
+        assert!(bom_json.contains("BOM"), "{bom_json}");
+        let crlf_ml = put(Format::Toml, "model = \"gpt-6\"\r\nnote = \"\"\"\r\nhello\r\n\"\"\"\r\n", &at("features.memories"), false, &json!(false))
+            .err().unwrap().to_string();
+        assert!(crlf_ml.contains("CRLF") && crlf_ml.contains("multi-line"), "{crlf_ml}");
     }
 }

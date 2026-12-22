@@ -45,6 +45,8 @@ pub struct Change {
     pub why: &'static str,
     /// Undo of a file that only frag's keys were in: it goes away.
     remove: bool,
+    /// Structured lines built from the edits themselves, never from neighbour lines in the file.
+    edits: Vec<(Mark, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,19 +189,24 @@ fn targets(paths: &Paths, agent: AgentKind) -> Result<Vec<Target>> {
 
 /// Starts `frag mcp` for no particular session and is not switched off.
 fn serves(entry: &Value) -> bool {
-    entry["args"] == json!(["mcp"]) && entry["enabled"] != false
+    entry["args"] == json!(["mcp"]) && entry["enabled"] != false && entry["disabled"] != true
+}
+
+/// The registered `frag` command if it is a runnable `frag` program (by name or existing file).
+fn registered_program(paths: &Paths, agent: AgentKind) -> Option<String> {
+    let (file, format, at) = server_entry(paths, agent);
+    let all = fs::read_to_string(file).ok().and_then(|text| edit::values(format, &text).ok())?;
+    let command = edit::lookup(&all, &keys(&at)).filter(|entry| serves(entry)).and_then(|entry| entry["command"].as_str())?;
+    let program = Path::new(command);
+    let ok = command == "frag" || program.is_absolute() && program.is_file() && {
+        program.ends_with("frag") || crate::launch::frag_exe().is_ok_and(|exe| exe == program)
+    };
+    ok.then(|| command.to_string())
 }
 
 /// Whether the agent, started by itself, gets frag's MCP server.
 pub fn registered(paths: &Paths, agent: AgentKind) -> bool {
-    let (file, format, at) = server_entry(paths, agent);
-    let Some(all) = fs::read_to_string(file).ok().and_then(|text| edit::values(format, &text).ok()) else { return false };
-    edit::lookup(&all, &keys(&at)).filter(|entry| serves(entry)).and_then(|entry| entry["command"].as_str()).is_some_and(|command| {
-        let program = Path::new(command);
-        command == "frag" || program.is_absolute() && program.exists() && {
-            program.ends_with("frag") || crate::launch::frag_exe().is_ok_and(|exe| exe == program)
-        }
-    })
+    registered_program(paths, agent).is_some()
 }
 
 /// The shared skills Claude needs links for; Codex and Agy read the folder themselves.
@@ -265,7 +272,7 @@ pub fn plan(paths: &Paths, agents: &[AgentKind], undo: bool) -> Result<SetupPlan
     };
     for &agent in agents {
         let root = paths.agent_root(agent);
-        if !root.is_dir() {
+        if !root.is_dir() && !undo {
             continue;
         }
         for target in targets(paths, agent)? {
@@ -291,7 +298,8 @@ pub fn plan(paths: &Paths, agents: &[AgentKind], undo: bool) -> Result<SetupPlan
         }
     }
     if undo {
-        let others = record.files.keys().map(|file| home_rel(paths, &file.to_string_lossy()));
+        let others = record.files.keys().chain(record.links.keys())
+            .map(|file| home_rel(paths, &file.to_string_lossy()));
         plan.stays.extend(others.map(|file| format!("{file} belongs to an agent home that is not active and stays")));
     } else {
         record.dirs.extend(plan.dirs.iter().cloned());
@@ -302,9 +310,72 @@ pub fn plan(paths: &Paths, agents: &[AgentKind], undo: bool) -> Result<SetupPlan
     let empty = record == Record::default();
     let after = if empty { String::new() } else { serde_json::to_string_pretty(&record)? + "\n" };
     if kept.as_deref().unwrap_or_default() != after {
-        plan.changes.push(Change { path: file, before: kept, after, why: "what frag setup --undo takes back", remove: empty });
+        plan.changes.push(Change {
+            path: file, before: kept, after, why: "what frag setup --undo takes back", remove: empty, edits: Vec::new(),
+        });
     }
     Ok(plan)
+}
+
+fn is_own_key(at: &[String]) -> bool {
+    matches!(at.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["mcpServers", "frag"] | ["mcp_servers", "frag"])
+}
+
+fn render_edit_lines(format: Format, at: &[String], item: bool, value: &Value) -> Vec<String> {
+    if item {
+        return vec![format!("{}: {}", at.join("."), serde_json::to_string(value).unwrap_or_default())];
+    }
+    let nested = at.iter().rev().fold(value.clone(), |inner, key| {
+        let mut map = serde_json::Map::new();
+        map.insert(key.clone(), inner);
+        Value::Object(map)
+    });
+    let rendered = match format {
+        Format::Json => serde_json::to_string_pretty(&nested).ok().map(|s| {
+            let lines: Vec<&str> = s.lines().collect();
+            let inner = if lines.len() >= 2 && lines.first() == Some(&"{") && lines.last() == Some(&"}") {
+                &lines[1..lines.len() - 1]
+            } else {
+                &lines[..]
+            };
+            inner.iter().map(|l| (*l).to_string()).collect::<Vec<_>>()
+        }),
+        Format::Toml => toml::to_string(&nested).ok().map(|s| s.lines().map(str::to_string).collect()),
+    };
+    rendered.unwrap_or_else(|| vec![format!("{} = {}", at.join("."), serde_json::to_string(value).unwrap_or_default())])
+}
+
+fn push_edit_lines(edits: &mut Vec<(Mark, String)>, mark: Mark, format: Format, at: &[String], item: bool, value: &Value) {
+    edits.extend(render_edit_lines(format, at, item, value).into_iter().map(|line| (mark, line)));
+}
+
+fn parse_restored(format: Format, at: &[String], raw: &str) -> Option<Value> {
+    match format {
+        Format::Json => serde_json::from_str::<Value>(raw).ok(),
+        Format::Toml => at.last().and_then(|k| edit::values(Format::Toml, raw).ok()?.get(k).cloned()),
+    }
+}
+
+fn ensure_writable(path: &Path) -> Result<()> {
+    let real = if path.is_symlink() {
+        match path.canonicalize() {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    match fs::metadata(&real) {
+        Ok(meta) => {
+            let c_path = std::ffi::CString::new(real.as_os_str().as_encoded_bytes())?;
+            let writable = !meta.permissions().readonly() && unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } == 0;
+            ensure!(writable, "{} is read-only", path.display());
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn missing_dirs(path: &Path) -> impl Iterator<Item = PathBuf> {
@@ -320,6 +391,7 @@ fn plan_add(target: &Target, record: &mut Record) -> Result<Option<Change>> {
     // A new JSON file ends with a newline; toml_edit writes one itself.
     let fresh = if target.format == Format::Json { "\n" } else { "" };
     let mut text = before.clone().unwrap_or_else(|| fresh.into());
+    let mut edits = Vec::new();
     for Want { at, item, value, enough } in &target.wants {
         let all = edit::values(target.format, &text)?;
         let now = edit::lookup(&all, at);
@@ -330,12 +402,26 @@ fn plan_add(target: &Target, record: &mut Record) -> Result<Option<Change>> {
         let put = edit::put(target.format, &text, at, *item, value)?;
         text = put.text;
         let mut was = put.was;
+        let mut replaced_ours = false;
         if let Some(i) = added.values.iter().position(|a| a.at == *at && a.item == *item && (!item || a.value == *value)) {
             let old = added.values.remove(i);
             // frag's own older value makes way; undo still goes back to what was there before it.
             if now == Some(&old.value) {
                 was = old.was;
+                replaced_ours = true;
             }
+        }
+        if *item {
+            push_edit_lines(&mut edits, Mark::Add, target.format, at, true, value);
+        } else {
+            if let Some(old) = now {
+                if is_own_key(at) || replaced_ours {
+                    push_edit_lines(&mut edits, Mark::Remove, target.format, at, false, old);
+                } else {
+                    edits.push((Mark::Remove, format!("{} (previous value)", at.join("."))));
+                }
+            }
+            push_edit_lines(&mut edits, Mark::Add, target.format, at, false, value);
         }
         added.values.push(AddedValue { at: at.clone(), item: *item, value: value.clone(), was });
         added.holders.retain(|old| put.holders.iter().all(|new| new.at != old.at));
@@ -344,19 +430,35 @@ fn plan_add(target: &Target, record: &mut Record) -> Result<Option<Change>> {
     if before.as_ref() == Some(&text) {
         return Ok(None);
     }
+    ensure_writable(&target.path)?;
     record.files.insert(target.path.clone(), added);
-    Ok(Some(Change { path: target.path.clone(), before, after: text, why: target.why, remove: false }))
+    Ok(Some(Change { path: target.path.clone(), before, after: text, why: target.why, remove: false, edits }))
 }
 
 fn plan_undo(target: &Target, record: &mut Record, stays: &mut Vec<String>, shown: &str) -> Result<Option<Change>> {
     let Some(mut added) = record.files.remove(&target.path) else { return Ok(None) };
     let Some(before) = read(&target.path)? else { return Ok(None) };
     let mut text = before.clone();
+    let mut edits = Vec::new();
     for AddedValue { at, item, value, was } in added.values.iter().rev() {
         let all = edit::values(target.format, &text)?;
         let now = edit::lookup(&all, at);
         if *item && now.and_then(Value::as_array).is_some_and(|list| list.contains(value)) || !item && now == Some(value) {
             text = edit::take(target.format, &text, at, *item, value, was.as_deref())?;
+            if *item {
+                push_edit_lines(&mut edits, Mark::Remove, target.format, at, true, value);
+            } else {
+                push_edit_lines(&mut edits, Mark::Remove, target.format, at, false, value);
+                if let Some(prev) = was {
+                    if is_own_key(at)
+                        && let Some(old_val) = parse_restored(target.format, at, prev)
+                    {
+                        push_edit_lines(&mut edits, Mark::Add, target.format, at, false, &old_val);
+                    } else {
+                        edits.push((Mark::Add, format!("{} (previous value)", at.join("."))));
+                    }
+                }
+            }
         } else if !item && now.is_some() {
             stays.push(format!("{shown}: {} was changed after setup and stays", at.join(".")));
         }
@@ -369,33 +471,44 @@ fn plan_undo(target: &Target, record: &mut Record, stays: &mut Vec<String>, show
     if text == before && !remove {
         return Ok(None);
     }
+    ensure_writable(&target.path)?;
     let after = if remove { String::new() } else { text };
-    Ok(Some(Change { path: target.path.clone(), before: Some(before), after, why: target.why, remove }))
+    Ok(Some(Change { path: target.path.clone(), before: Some(before), after, why: target.why, remove, edits }))
 }
 
 fn plan_links(paths: &Paths, record: &mut Record, plan: &mut SetupPlan) -> Result<()> {
+    let skills = claude_skills(paths);
     if plan.undo {
-        let skills = claude_skills(paths);
         let (here, elsewhere): (BTreeMap<_, _>, _) =
             std::mem::take(&mut record.links).into_iter().partition(|(link, _)| link.parent() == Some(&skills));
         record.links = elsewhere;
         for (link, target) in here {
-            if fs::symlink_metadata(&link).is_ok() {
-                let ours = fs::read_link(&link).is_ok_and(|to| to == target);
-                plan.links.push((link, target, if ours { LinkState::AlreadyOurs } else { LinkState::Foreign }));
+            match fs::symlink_metadata(&link) {
+                Ok(_) => {
+                    let ours = fs::read_link(&link).is_ok_and(|to| to == target);
+                    plan.links.push((link, target, if ours { LinkState::AlreadyOurs } else { LinkState::Foreign }));
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                Err(e) => return Err(e).with_context(|| format!("checking {}", home_rel(paths, &link.to_string_lossy()))),
             }
         }
         return Ok(());
     }
+    if fs::symlink_metadata(&skills).is_ok() {
+        ensure!(skills.is_dir(), "{} is not a directory", home_rel(paths, &skills.to_string_lossy()));
+    }
     for (link, target) in skill_links(paths)? {
-        let state = if fs::symlink_metadata(&link).is_err() {
-            plan.dirs.extend(missing_dirs(&link));
-            record.links.insert(link.clone(), target.clone());
-            LinkState::Create
-        } else if link.canonicalize().is_ok_and(|real| target.canonicalize().is_ok_and(|shared| shared == real)) {
-            LinkState::AlreadyOurs
-        } else {
-            LinkState::Foreign
+        let state = match fs::symlink_metadata(&link) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                plan.dirs.extend(missing_dirs(&link));
+                record.links.insert(link.clone(), target.clone());
+                LinkState::Create
+            }
+            Err(e) => return Err(e).with_context(|| format!("checking {}", home_rel(paths, &link.to_string_lossy()))),
+            Ok(_) if link.canonicalize().is_ok_and(|real| target.canonicalize().is_ok_and(|shared| shared == real)) => {
+                LinkState::AlreadyOurs
+            }
+            Ok(_) => LinkState::Foreign,
         };
         plan.links.push((link, target, state));
     }
@@ -433,6 +546,7 @@ pub fn apply(paths: &Paths, plan: &SetupPlan) -> Result<()> {
     }
     for change in &plan.changes {
         unchanged(change)?;
+        ensure_writable(&change.path)?;
     }
 
     // The record is written first and removed last, so after an error in between undo knows all of it.
@@ -488,11 +602,13 @@ fn write(change: &Change) -> Result<()> {
             file.sync_all()?;
         }
         unchanged(change)?;
+        ensure_writable(path)?;
         let Some(before) = &change.before else {
             return Ok(crate::fs_safe::rename_exclusive(&new, &real)?);
         };
         backup_text(path, before)?;
         unchanged(change)?;
+        ensure_writable(path)?;
         if change.remove { fs::remove_file(&real)? } else { fs::rename(&new, &real)? }
         Ok(())
     })();
@@ -512,8 +628,8 @@ pub enum Mark {
     Note,
 }
 
-/// The whole plan as lines, the same for the terminal and the dialog. Lines around a change are not
-/// shown, because logins of other servers stand there.
+/// The whole plan as lines, the same for the terminal and the dialog. Built from the edits
+/// themselves, so neighbour lines and their secrets are never read into the output.
 pub fn show(paths: &Paths, plan: &SetupPlan) -> Vec<(Mark, String)> {
     let rel = |path: &Path| home_rel(paths, &path.to_string_lossy());
     let mut out = Vec::new();
@@ -522,7 +638,7 @@ pub fn show(paths: &Paths, plan: &SetupPlan) -> Vec<(Mark, String)> {
         out.push((Mark::File, rel(&change.path) + state));
         out.push((Mark::Note, change.why.into()));
         if change.path != record_file(paths) {
-            out.extend(diff(change.before.as_deref().unwrap_or_default(), &change.after));
+            out.extend(change.edits.iter().cloned());
         }
     }
     if plan.links_to_do().next().is_some() {
@@ -542,63 +658,8 @@ fn left_alone(paths: &Paths, plan: &SetupPlan) -> Vec<String> {
     links.map(|(link, ..)| format!("{} {why}", home_rel(paths, &link.to_string_lossy()))).chain(plan.stays.iter().cloned()).collect()
 }
 
-/// Changed lines with their place in the file.
-fn diff(old: &str, new: &str) -> Vec<(Mark, String)> {
-    // JSON needs a comma after a line that is no longer the last one; that alone is no change.
-    let same = |a: &str, b: &str| a.strip_suffix(',').unwrap_or(a) == b.strip_suffix(',').unwrap_or(b);
-    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
-    let head = old.iter().zip(&new).take_while(|(a, b)| same(a, b)).count();
-    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
-    let (a, b) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
-    // The longest common part of what is left; beyond the limit all of it counts as changed.
-    let width = b.len() + 1;
-    let mut common = vec![0u32; (a.len() + 1) * width];
-    let fits = a.len() * b.len() <= 4_000_000;
-    for i in (0..a.len()).rev().filter(|_| fits) {
-        for j in (0..b.len()).rev() {
-            common[i * width + j] = if same(a[i], b[j]) {
-                common[(i + 1) * width + j + 1] + 1
-            } else {
-                common[(i + 1) * width + j].max(common[i * width + j + 1])
-            };
-        }
-    }
-    let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
-    while i < a.len() || j < b.len() {
-        if fits && i < a.len() && j < b.len() && same(a[i], b[j]) {
-            (i, j) = (i + 1, j + 1);
-            continue;
-        }
-        let (from, to) = (i, j);
-        while (i < a.len() || j < b.len()) && !(fits && i < a.len() && j < b.len() && same(a[i], b[j])) {
-            let down = common[((i + 1).min(a.len())) * width + j];
-            let right = common[i * width + (j + 1).min(b.len())];
-            if j == b.len() || i < a.len() && down >= right { i += 1 } else { j += 1 }
-        }
-        out.push((Mark::Note, format!("line {}", head + to + 1)));
-        out.extend(hunk(&a[from..i], &b[to..j]));
-    }
-    out
-}
-
-fn hunk(old: &[&str], new: &[&str]) -> Vec<(Mark, String)> {
-    if let ([old], [new]) = (old, new) {
-        let head: usize = old.chars().zip(new.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
-        let (a, b) = (&old[head..], &new[head..]);
-        let tail: usize = a.chars().rev().zip(b.chars().rev()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
-        let (a, b) = (&a[..a.len() - tail], &b[..b.len() - tail]);
-        // A file on one line: only the part that changes.
-        if a.is_empty() || b.is_empty() || old.len().max(new.len()) > 160 {
-            let part = |mark, text: &str| (!text.is_empty()).then(|| (mark, format!("…{text}…")));
-            return part(Mark::Remove, a).into_iter().chain(part(Mark::Add, b)).collect();
-        }
-    }
-    let lines = |mark: Mark, lines: &[&str]| lines.iter().map(|line| (mark, line.to_string())).collect::<Vec<_>>();
-    [lines(Mark::Remove, old), lines(Mark::Add, new)].concat()
-}
-
-/// What the user can do and setup does not: an agent that was never started, rules that are not shared.
+/// What the user can do and setup does not: an agent that was never started, another frag binary,
+/// or rules that are not shared.
 pub fn notes(paths: &Paths, agents: &[AgentKind]) -> Vec<String> {
     let rel = |path: &Path| home_rel(paths, &path.to_string_lossy());
     let rules = paths.home.join(RULES);
@@ -612,6 +673,14 @@ pub fn notes(paths: &Paths, agents: &[AgentKind]) -> Vec<String> {
         if !root.is_dir() {
             out.push(format!("{name}: {} does not exist; start {name} once, then run frag setup again", rel(root)));
             continue;
+        }
+        if let Some(cmd) = registered_program(paths, agent)
+            && cmd != "frag"
+            && let Ok(exe) = crate::launch::frag_exe()
+            && Path::new(&cmd) != exe
+            && fs::canonicalize(&cmd).ok() != fs::canonicalize(&exe).ok()
+        {
+            out.push(format!("{name}: registered frag is another binary ({}), current is {}", rel(Path::new(&cmd)), rel(&exe)));
         }
         let files: Vec<PathBuf> = match agent {
             AgentKind::Claude => &["CLAUDE.md"][..],

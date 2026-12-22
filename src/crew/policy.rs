@@ -288,24 +288,48 @@ struct Simple {
     words: Vec<Word>,
     /// Files other than /dev/null: whether it is written, and which.
     redirects: Vec<(bool, Word)>,
-    /// Joined to the next command by `&&`.
-    and: bool,
+    joint: Joint,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Joint {
+    #[default]
+    End,
+    And,
+    Or,
+    Pipe,
+    Break,
+    Background,
 }
 
 struct Parser<'a> {
     rest: &'a str,
     /// Whether quotes may hold a newline: only a script for `bash -c` may.
     lines: bool,
+    length: usize,
+    comments: Vec<(usize, usize)>,
 }
 
-/// The commands of a text that every shell reads the same way, or None.
-fn parse_plain(text: &str) -> Option<Vec<Simple>> {
+/// The plain commands, or text for the fallback scan with any recognized comments removed.
+fn parse_plain(text: &str) -> Result<Vec<Simple>, String> {
     if text.len() > MAX_PLAIN || text.chars().any(|c| c.is_control() && c != '\n') {
-        return None;
+        return Err(text.to_owned());
     }
-    let list = |text: &str, lines| Parser { rest: text.trim_matches([' ', '\n']), lines }.list(false);
+    let list = |text: &str, lines| {
+        let mut parser = Parser { rest: text, lines, length: text.len(), comments: Vec::new() };
+        parser.list(false).ok_or_else(|| {
+            let mut uncommented = String::new();
+            let mut start = 0;
+            for (from, to) in parser.comments {
+                uncommented.push_str(&text[start..from]);
+                start = to;
+            }
+            uncommented.push_str(&text[start..]);
+            uncommented
+        })
+    };
     // Codex sends every command as `/usr/bin/bash -lc '…'`; this one shell is taken off.
-    if let [Simple { words, redirects, .. }] = &list(text, true)?[..]
+    if let [Simple { words, redirects, joint: Joint::End | Joint::Break }] = &list(text, true)?[..]
         && let ([shell, flag, script], []) = (&words[..], &redirects[..])
         && SHELLS.contains(&shell.text.as_str())
         && matches!(flag.text.as_str(), "-c" | "-lc")
@@ -319,8 +343,8 @@ fn parse_plain(text: &str) -> Option<Vec<Simple>> {
 /// The words of a text that is one plain command, without options and assignments. None for any
 /// other text, and for a command that only shows what it would do.
 pub(super) fn program_words(line: &str) -> Option<Vec<String>> {
-    let commands = parse_plain(line)?;
-    let [command] = &commands[..] else { return None };
+    let commands = parse_plain(line).ok()?;
+    let [command @ Simple { joint: Joint::End | Joint::Break, .. }] = &commands[..] else { return None };
     let assignment = |word: &str| word.split_once('=')
         .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
     let shows = ["--no-run", "--dry-run", "--list", "--collect-only", "--help", "--version", "-h", "-V"];
@@ -341,20 +365,33 @@ impl Parser<'_> {
 
     /// Commands up to the end, or up to the `)` of a `<( )`.
     fn list(&mut self, nested: bool) -> Option<Vec<Simple>> {
-        let mut commands = Vec::new();
+        let mut commands: Vec<Simple> = Vec::new();
         let mut command = Simple::default();
         loop {
             self.rest = self.rest.trim_start_matches(' ');
+            if self.rest.starts_with('#') {
+                let from = self.length - self.rest.len();
+                self.rest = self.rest.find('\n').map_or("", |end| &self.rest[end..]);
+                self.comments.push((from, self.length - self.rest.len()));
+            }
             let end = if nested { self.eat(")") } else { self.rest.is_empty() };
             if end {
-                commands.push(command);
-                return commands.last().is_some_and(|c| !c.words.is_empty()).then_some(commands);
-            }
-            if let Some(joint) = ["\n", "&&", "||", ";", "|"].into_iter().find(|joint| self.eat(joint)) {
                 if !command.words.is_empty() {
-                    command.and = joint == "&&";
+                    commands.push(command);
+                } else if !command.redirects.is_empty()
+                    || !commands.last().is_some_and(|c| matches!(c.joint, Joint::Break | Joint::Background))
+                {
+                    return None;
+                }
+                return Some(commands);
+            }
+            let joints = [("\n", Joint::Break), ("&&", Joint::And), ("||", Joint::Or), (";", Joint::Break),
+                ("|", Joint::Pipe)];
+            if let Some((token, joint)) = joints.into_iter().find(|(token, _)| self.eat(token)) {
+                if !command.words.is_empty() {
+                    command.joint = joint;
                     commands.push(std::mem::take(&mut command));
-                } else if joint != "\n" || !command.redirects.is_empty() {
+                } else if token != "\n" || !command.redirects.is_empty() {
                     return None;
                 }
                 continue;
@@ -362,6 +399,9 @@ impl Parser<'_> {
             if self.eat("<(") {
                 let inner = if nested { return None } else { self.list(true)? };
                 let [inner] = <[Simple; 1]>::try_from(inner).ok()?;
+                if inner.joint != Joint::End {
+                    return None;
+                }
                 command.words.push(Word { text: "/dev/fd/63".into(), glob: None, inner: Some(Box::new(inner)) });
             } else if self.eat("2>&1") {
                 // Both outputs together: nothing to check.
@@ -374,6 +414,13 @@ impl Parser<'_> {
                     }
                     command.redirects.push((arrow != "<", file));
                 }
+            } else if self.eat("&") {
+                if command.words.is_empty() {
+                    return None;
+                }
+                command.joint = Joint::Background;
+                commands.push(std::mem::take(&mut command));
+                continue;
             } else {
                 command.words.push(self.word()?);
             }
@@ -405,7 +452,7 @@ impl Parser<'_> {
                 // `~` expands at the start and, in bash, after `=` and `:`. zsh expands a leading `=`.
                 '~' if matches!(last, None | Some('=' | ':')) => return None,
                 '=' if last.is_none() => return None,
-                _ if c.is_alphanumeric() || "_./:=@%+,^-~".contains(c) => {
+                _ if c.is_alphanumeric() || "_./:=@%+,^-~".contains(c) || c == '#' && last.is_some() => {
                     text.push(c);
                     glob.push(c);
                 }
@@ -426,6 +473,7 @@ impl Parser<'_> {
 #[derive(Clone, Copy)]
 enum Operands {
     Nothing,
+    Lookup,
     /// Words that are only printed, compared or handed to the project's own code.
     Text,
     /// Text, also where a word looks like an option.
@@ -455,7 +503,7 @@ struct Rule {
     operands: Operands,
     /// What may stand here. The last character is the kind: `=` text, `#` number and `@` path, each
     /// joined or the next word; `?` text, only if joined; `!` a flag that makes the command an edit;
-    /// else a flag. `-#` is a number as an option (`head -20`).
+    /// `:` a sed script; else a flag. `-#` is a number as an option (`head -20`).
     options: &'static [&'static str],
     /// Options are whole words, never joined letters.
     whole: bool,
@@ -487,6 +535,7 @@ const ASSIGNMENTS: &[&str] = &[
 ];
 
 const DIFF: &str = "-p -u --patch -s --no-patch -U? --unified? --stat? --numstat --shortstat --summary --name-only \
+    --compact-summary --dirstat? \
     --name-status --color? --no-color --word-diff? --word-diff-regex= --no-renames -M? -C? -R -a --text -b -w -W \
     --ignore-space-change --ignore-all-space --ignore-blank-lines --function-context --diff-filter= -S= -G= \
     --pickaxe-regex --check --exit-code -q --quiet -z --raw --abbrev? --minimal --patience --histogram --no-ext-diff";
@@ -494,7 +543,8 @@ const LOG: &str = "-# -n# --max-count# --skip# --oneline --format? --pretty? --a
     --graph --all --not --branches? --tags? --remotes? --since= --until= --after= --before= --author= --committer= --grep= \
     -i -E -F -P --invert-grep --all-match --merges --no-merges --first-parent --reverse --date= --date-order --topo-order \
     --follow --full-history --ancestry-path? --left-right --left-only --right-only --cherry-pick --cherry-mark --boundary \
-    --no-walk? --notes? --parents --children --source -m -c --cc -g --walk-reflogs --count";
+    --no-walk? --notes? --parents --children --source -m -c --cc -g --walk-reflogs --count \
+    --no-show-signature --show-linear-break?";
 const LISTS: &[&str] = &["-l", "--list", "--merged", "--no-merged", "--contains", "--no-contains"];
 const CARGO: &str = "--offline --locked --frozen -q --quiet -v --verbose -r --release --all-targets --all-features \
     --no-default-features --workspace --all --lib --bins --tests --examples --benches --doc --no-run --no-fail-fast \
@@ -509,6 +559,8 @@ const RULES: &[Rule] = &[
     read("git log", Operands::Revisions, &[LOG, DIFF, "-L="]),
     read("git show|rev-list", Operands::Revisions, &[LOG, DIFF]),
     read("git diff", Operands::Revisions, &[DIFF, "--cached --staged --merge-base --base --ours --theirs"]),
+    read("git stash list", Operands::Nothing, &[]),
+    read("git stash show", Operands::Revisions, &[DIFF, "-u --include-untracked --only-untracked"]),
     read("git rev-parse", Operands::Revisions, &["--abbrev-ref? --short? --verify -q --quiet --show-toplevel \
         --git-dir --absolute-git-dir --git-common-dir --is-inside-work-tree --is-bare-repository --show-prefix \
         --symbolic-full-name --all --branches? --tags? --remotes?"]),
@@ -551,11 +603,11 @@ const RULES: &[Rule] = &[
         --no-heading --color= --column --sort= --sortr= --stats --trim --vimgrep --glob= --iglob= --type= --type-not= \
         --type-list --text --max-count# --max-depth# --max-columns# --after-context# --before-context# --context# \
         --replace= --regexp= --file@ --null --no-filename --with-filename --passthru --quiet --no-messages \
-        --no-config"])),
+        --no-config --max-filesize= --pretty"])),
     Rule { whole: true, ..read("find", Operands::Paths, &["-name= -iname= -path= -type= -maxdepth# -mindepth# -size# \
         -mtime# -newer@ -not -o -print"]) },
-    Rule { needs: &["-n", "--quiet", "--silent"], ..first(sed_script, &[], read("sed", Operands::Paths, &["-n -E -r \
-        -s -u -z --quiet --silent --regexp-extended"])) },
+    first(sed_script, &["-e"], read("sed", Operands::Paths, &["-n -E -r -e: -s -u -z --quiet --silent \
+        --regexp-extended"])),
     read("sort", Operands::Paths, &["-n -r -u -f -b -g -h -V -M -d -i -s -z -c -C -m -R -k= -t= --numeric-sort \
         --reverse --unique --ignore-case --key= --field-separator= --stable --version-sort --human-numeric-sort \
         --check?"]),
@@ -585,6 +637,7 @@ const RULES: &[Rule] = &[
     first(|format| format.starts_with('+'), &[], read("date", Operands::Nothing, &["-u -R -I? -d= -r@ --utc \
         --iso-8601? --rfc-3339= --date= --reference@"])),
     read("which", Operands::Text, &["-a -s --all"]),
+    read("command -v", Operands::Lookup, &[]),
     first(jq_filter, &[], read("jq", Operands::Paths, &["-r -c -e -s -n -S -a -j -M -C -R --raw-output \
         --compact-output --exit-status --slurp --null-input --sort-keys --join-output --raw-input --tab --indent#"])),
     rule(Class::CommandInside, "cargo build|test|check|run|bench|doc", Operands::Text, &[CARGO]),
@@ -609,9 +662,9 @@ const RULES: &[Rule] = &[
         --preview"]),
     rule(Class::EditInside, "cargo fmt", Operands::Only("--check"), &["--all --check -q --quiet -v --verbose -p= \
         --package="]),
-    rule(Class::EditInside, "git add", Operands::Revisions, &["-A --all -u --update -N --intent-to-add -n --dry-run \
+    rule(Class::CommandInside, "git add", Operands::Revisions, &["-A --all -u --update -N --intent-to-add -n --dry-run \
         -v --verbose"]),
-    Rule { needs: &["-S", "--staged"], ..rule(Class::EditInside, "git restore", Operands::Revisions, &["-S --staged \
+    Rule { needs: &["-S", "--staged"], ..rule(Class::CommandInside, "git restore", Operands::Revisions, &["-S --staged \
         -q --quiet"]) },
     rule(Class::EditInside, "mkdir", Operands::Targets, &["-p -v --parents --verbose"]),
     rule(Class::EditInside, "touch", Operands::Targets, &["-a -c -m --no-create"]),
@@ -625,15 +678,20 @@ const RULES: &[Rule] = &[
 impl Rule {
     /// How many words name this rule, if they do.
     fn names(&self, words: &[&Word]) -> Option<usize> {
-        let (programs, subcommands) = self.name.split_once(' ').unwrap_or((self.name, ""));
-        let is = |names: &str, i: usize| words.get(i).is_some_and(|w| names.split('|').any(|name| name == w.text));
-        let count = if subcommands.is_empty() { 1 } else { 2 };
-        (is(programs, 0) && (count == 1 || is(subcommands, 1))).then_some(count)
+        let mut count = 0;
+        for names in self.name.split(' ') {
+            let word = words.get(count)?;
+            if !word.fixed() || !names.split('|').any(|name| name == word.text) {
+                return None;
+            }
+            count += 1;
+        }
+        Some(count)
     }
 
     fn option(&self, name: &str) -> Option<(&'static str, char)> {
         let split = |option: &'static str| match option.chars().last() {
-            Some(kind @ ('=' | '#' | '@' | '?' | '!')) => (&option[..option.len() - 1], kind),
+            Some(kind @ ('=' | '#' | '@' | '?' | '!' | ':')) => (&option[..option.len() - 1], kind),
             _ => (option, ' '),
         };
         self.options.iter().flat_map(|list| list.split_whitespace()).map(split).find(|(known, _)| *known == name)
@@ -673,19 +731,84 @@ fn number(text: &str) -> bool {
     unit.len() < digits.len() && unit.len() < 3 && unit.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-/// Only the characters of numbers, `$`, `/regex/` and `p`: whatever they mean together, sed can only print.
-fn sed_script(script: &str) -> bool {
-    let mut regex = false;
-    let mut chars = script.chars();
+fn locale_assignment(word: &&Word) -> bool {
+    word.fixed() && word.text.split_once('=').is_some_and(|(name, value)| {
+        let category = name.strip_prefix("LC_").is_some_and(|suffix| !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
+        (name == "LANG" || category) && !value.contains("..")
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b))
+    })
+}
+
+/// Consume one delimited regex or replacement, including escaped delimiters. Keep bracket
+/// expressions with ambiguous delimiter or escape rules outside this grammar.
+fn sed_delimited(text: &str, delimiter: char, regex: bool) -> Option<&str> {
+    let mut chars = text.chars();
     while let Some(c) = chars.next() {
         match c {
-            '/' => regex = !regex,
-            '\\' if regex => _ = chars.next(),
-            _ if regex || c.is_ascii_digit() || "$,;p ".contains(c) => {}
-            _ => return false,
+            c if c == delimiter => return Some(chars.as_str()),
+            '\\' => { chars.next()?; }
+            '[' if regex => {
+                let mut bracket = chars.as_str().strip_prefix('^').unwrap_or(chars.as_str());
+                bracket = bracket.strip_prefix(']').unwrap_or(bracket);
+                let (body, rest) = bracket.split_once(']')?;
+                if body.contains(['[', '\\', delimiter]) {
+                    return None;
+                }
+                chars = rest.chars();
+            }
+            _ => {}
         }
     }
-    !regex
+    None
+}
+
+fn sed_address(text: &str) -> Option<&str> {
+    if let Some(regex) = text.strip_prefix('/') {
+        return sed_delimited(regex, '/', true);
+    }
+    let digits = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    text.strip_prefix('$').or_else(|| (text.len() != digits.len()).then_some(digits))
+}
+
+fn sed_command(mut text: &str) -> Option<&str> {
+    if text.starts_with(['/', '$']) || text.starts_with(|c: char| c.is_ascii_digit()) {
+        text = sed_address(text)?.trim_start_matches(' ');
+        if let Some(second) = text.strip_prefix(',') {
+            let second = second.trim_start_matches(' ');
+            text = if let Some(count) = second.strip_prefix('+') {
+                let rest = count.trim_start_matches(|c: char| c.is_ascii_digit());
+                (rest.len() != count.len()).then_some(rest)?
+            } else {
+                sed_address(second)?
+            }.trim_start_matches(' ');
+        }
+        text = text.strip_prefix('!').unwrap_or(text).trim_start_matches(' ');
+    }
+    if let Some(rest) = text.strip_prefix(['p', 'q', 'd', '=']) {
+        return Some(rest);
+    }
+    let mut substitute = text.strip_prefix('s')?.chars();
+    let delimiter = substitute.next().filter(|c| c.is_ascii_punctuation() && !"\\[]^".contains(*c))?;
+    let replacement = sed_delimited(substitute.as_str(), delimiter, true)?;
+    let flags = sed_delimited(replacement, delimiter, false)?;
+    Some(flags.trim_start_matches(|c: char| c.is_ascii_digit() || "gpIi".contains(c)))
+}
+
+fn sed_script(script: &str) -> bool {
+    let mut text = script.trim_start_matches(' ');
+    while let Some(rest) = sed_command(text) {
+        let rest = rest.trim_start_matches(' ');
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(next) = rest.strip_prefix(';') else { return false };
+        text = next.trim_start_matches(' ');
+        if text.is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 /// `%n` sets a variable, and zsh calculates the operand of `%d`, which can set one too.
@@ -697,7 +820,44 @@ fn printf_format(format: &str) -> bool {
 
 /// No access to the environment and no modules, which are files anywhere.
 fn jq_filter(filter: &str) -> bool {
-    !["env", "ENV", "import", "include", "modulemeta"].iter().any(|word| filter.contains(word))
+    jq_selector(filter)
+        || !["env", "ENV", "import", "include", "modulemeta"].iter().any(|word| filter.contains(word))
+}
+
+/// A chain of literal field names and array lookups never calls a jq function.
+fn jq_selector(filter: &str) -> bool {
+    let Some(mut text) = filter.strip_prefix('.') else { return false };
+    let quoted = |key: &str| !key.contains(['"', '\\']);
+    loop {
+        if let Some(index) = text.strip_prefix('[') {
+            let Some((index, rest)) = index.split_once(']') else { return false };
+            if !index.bytes().all(|b| b.is_ascii_digit())
+                && !index.strip_prefix('"').and_then(|key| key.strip_suffix('"')).is_some_and(quoted)
+            {
+                return false;
+            }
+            text = rest;
+        } else if let Some(key) = text.strip_prefix('"') {
+            let Some((key, rest)) = key.split_once('"') else { return false };
+            if !quoted(key) {
+                return false;
+            }
+            text = rest;
+        } else {
+            if !text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                return false;
+            }
+            text = text.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        }
+        text = text.strip_prefix('?').unwrap_or(text);
+        if text.is_empty() {
+            return true;
+        }
+        if !text.starts_with('[') {
+            let Some(rest) = text.strip_prefix('.') else { return false };
+            text = rest;
+        }
+    }
 }
 
 /// A name of a target or script that does not sound like it leaves the project.
@@ -760,15 +920,19 @@ impl Place {
     }
 
     fn command(mut self, text: &str) -> (Class, bool) {
-        let commands = parse_plain(text).ok_or(Class::Unclear);
-        let class = commands.and_then(|commands| self.plain(commands)).unwrap_or_else(|class| class);
-        let class = if class <= Class::CommandInside { class } else { class.max(self.scan(text)) };
+        let class = match parse_plain(text) {
+            Ok(commands) => self.plain(&commands).unwrap_or_else(|class| {
+                commands.iter().fold(class, |worst, command| worst.max(self.scan_simple(command, &[])))
+            }),
+            Err(text) => self.scan(&text),
+        };
         (class, self.edits.get())
     }
 
     /// The strictest class of allowed commands, or why they are not.
-    fn plain(&mut self, mut commands: Vec<Simple>) -> Result<Class, Class> {
-        if let [Simple { words, redirects, and: true }, _, ..] = &commands[..]
+    fn plain(&mut self, mut commands: &[Simple]) -> Result<Class, Class> {
+        let mut original = None;
+        if let [Simple { words, redirects, joint: Joint::And }, next @ ..] = commands
             && let ([cd, folder], []) = (&words[..], &redirects[..])
             && cd.text == "cd"
             && folder.fixed()
@@ -778,31 +942,64 @@ impl Place {
             if folder.text.starts_with('-') || folder.text.split('/').any(|part| part == "..") || !real.is_dir() {
                 return Err(Class::Unclear);
             }
-            self.cwd = real;
-            commands.remove(0);
+            original = Some(std::mem::replace(&mut self.cwd, real));
+            commands = next;
         }
         if !self.cwd.starts_with(&self.project) {
             return Err(Class::Outside);
         }
         let mut strictest = Class::Read;
-        for command in &commands {
-            strictest = strictest.max(self.simple(command)?);
+        let unsupported_background = commands.iter().any(|c| c.joint == Joint::Background);
+        let mut independent = false;
+        for command in commands {
+            strictest = strictest.max(self.checked_simple(command));
+            if independent && let Some(original) = &mut original {
+                std::mem::swap(&mut self.cwd, original);
+                strictest = strictest.max(self.checked_simple(command));
+                std::mem::swap(&mut self.cwd, original);
+            }
+            if unsupported_background {
+                strictest = strictest.max(self.scan_simple(command, &[]));
+            }
+            // After a list boundary, execution no longer proves that the leading cd succeeded.
+            independent |= matches!(command.joint, Joint::Break | Joint::Or | Joint::Background);
         }
         // The check saw the files as they are before the first command. A moved link leads elsewhere,
         // and a new file can be found by a glob as an option or make a folder a repository.
         let stale = self.links.get() || self.makes.get() && self.depends.get();
-        if stale && commands.len() > 1 { Err(Class::Unclear) } else { Ok(strictest) }
+        if stale && commands.len() > 1 { strictest = strictest.max(Class::Unclear); }
+        Ok(strictest)
     }
 
-    fn simple(&self, command: &Simple) -> Result<Class, Class> {
-        for inner in command.words.iter().filter_map(|w| w.inner.as_deref()) {
-            refuse_if(self.simple(inner)? != Class::Read)?;
+    fn checked_simple(&self, command: &Simple) -> Class {
+        if !self.cwd.starts_with(&self.project) {
+            return Class::Outside.max(self.scan_simple(command, &[]));
         }
+        let mut scripts = Vec::new();
+        self.simple(command, &mut scripts)
+            .unwrap_or_else(|class| class.max(self.scan_simple(command, &scripts)))
+    }
+
+    fn words<'w>(&self, command: &'w Simple) -> Result<Vec<&'w Word>, Class> {
         let assigns = |word: &&Word| ASSIGNMENTS.contains(&word.text.as_str());
-        let mut words: Vec<&Word> = command.words.iter().skip_while(assigns).collect();
+        let mut words = command.words.iter().skip_while(assigns).collect::<Vec<_>>();
+        if words.first().is_some_and(|w| w.text == "env") {
+            let count = words[1..].iter().copied().take_while(locale_assignment).count();
+            refuse_if(count == 0 || count + 1 == words.len())?;
+            words.drain(..=count);
+            refuse_if(matches!(words[0].text.as_str(), "command" | "env"))?;
+        }
         if words.len() > 1 && words[0].text == "git" && words[1].text == "--no-pager" {
             words.remove(1);
         }
+        Ok(words)
+    }
+
+    fn simple(&self, command: &Simple, scripts: &mut Vec<*const Word>) -> Result<Class, Class> {
+        for inner in command.words.iter().filter_map(|w| w.inner.as_deref()) {
+            refuse_if(self.simple(inner, &mut Vec::new())? != Class::Read)?;
+        }
+        let words = self.words(command)?;
         let named = RULES.iter().find_map(|rule| Some((rule, rule.names(&words)?)));
         let (rule, count) = named.ok_or(Class::Unclear)?;
         let is_git = rule.name.starts_with("git ");
@@ -813,10 +1010,11 @@ impl Place {
 
         let mut class = rule.class;
         let mut operands = Vec::new();
-        self.options(rule, &words[count..], &mut operands, &mut class)?;
+        let scripts_ok = self.options(rule, &words[count..], &mut operands, &mut class, scripts)?;
         let write = class == Class::EditInside;
+        let index = matches!(rule.name, "git add" | "git restore");
         for word in &operands {
-            self.operand(rule, word, write)?;
+            self.operand(rule, word, write || index)?;
         }
         if let Operands::Copy = rule.operands {
             self.copy(&operands)?;
@@ -830,6 +1028,7 @@ impl Place {
             class = class.max(Class::EditInside);
             makes = true;
         }
+        refuse_if(!scripts_ok)?;
         self.edits.set(self.edits.get() || write || makes);
         self.makes.set(self.makes.get() || makes);
         Ok(class)
@@ -842,11 +1041,19 @@ impl Place {
         words: &[&'w Word],
         operands: &mut Vec<&'w Word>,
         class: &mut Class,
-    ) -> Result<(), Class> {
+        scripts: &mut Vec<*const Word>,
+    ) -> Result<bool, Class> {
         let mut given = Vec::new();
-        let mut open = !matches!(rule.operands, Operands::Raw);
+        let mut open = !matches!(rule.operands, Operands::Raw | Operands::Lookup);
+        let mut scripts_ok = true;
+        let scripted = matches!(rule.name, "sed" | "jq");
+        let mut found_scripts = Vec::new();
         let mut words = words.iter().copied();
         while let Some(word) = words.next() {
+            if rule.name == "sed" && open && word.text.starts_with('-') && word.text != "-" {
+                // sed implementations differ on whether options after a file operand still count.
+                refuse_if(!operands.is_empty())?;
+            }
             if open && word.text == "--" {
                 // find goes on with its expression, `-delete` included.
                 refuse_if(rule.whole)?;
@@ -862,15 +1069,24 @@ impl Place {
                 if kind == '!' {
                     *class = Class::EditInside;
                 }
-                if !matches!(kind, '=' | '#' | '@') {
+                if !matches!(kind, '=' | '#' | '@' | ':') {
                     continue;
                 }
                 let source = if joined.is_some() { word } else { words.next().ok_or(Class::Unclear)? };
                 let value = joined.unwrap_or(&source.text);
+                if kind == ':' {
+                    found_scripts.push(source as *const Word);
+                    scripts_ok &= source.fixed() && sed_script(value);
+                    continue;
+                }
                 // A glob joined to its option stays one word, whatever it finds.
                 refuse_if(source.glob.is_some() && (joined.is_none() || kind == '@'))?;
                 refuse_if(source.inner.is_some() && kind != '@')?;
                 refuse_if(kind == '#' && !number(value))?;
+                if name == "--max-filesize" {
+                    let digits = value.strip_suffix(['K', 'M', 'G', 'k', 'm', 'g']).unwrap_or(value);
+                    refuse_if(!digits.bytes().all(|b| b.is_ascii_digit()) || digits.parse::<u64>().is_err())?;
+                }
                 // If the program did not take this word as the value, it would be an option.
                 refuse_if(joined.is_none() && kind != '#' && value.starts_with('-'))?;
                 // BSD programs end their options at the first operand and would open the word.
@@ -883,24 +1099,37 @@ impl Place {
 
         let has = |options: &[&str]| options.iter().any(|option| given.contains(option));
         refuse_if(!rule.needs.is_empty() && !has(rule.needs))?;
-        if let (Some(check), Some(word)) = (rule.first, operands.first())
-            && !has(rule.no_first)
-        {
-            refuse_if(!word.fixed() || !check(&word.text))?;
-            operands.remove(0);
+        if let Some(check) = rule.first && !has(rule.no_first) {
+            if let Some(word) = operands.first() {
+                if scripted {
+                    found_scripts.push(*word as *const Word);
+                }
+                scripts_ok &= word.fixed() && check(&word.text);
+                operands.remove(0);
+            } else if scripted {
+                scripts_ok = false;
+            }
         }
+        scripts.extend(found_scripts);
         match rule.operands {
             Operands::Nothing => refuse_if(!operands.is_empty()),
+            Operands::Lookup => {
+                let [name] = &operands[..] else { return Err(Class::Unclear) };
+                let text = &name.text;
+                refuse_if(!name.fixed() || text.is_empty() || text.starts_with('-')
+                    || !text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)))
+            }
             Operands::OnePath => refuse_if(operands.len() > 1 || operands.iter().any(|w| w.glob.is_some())),
             Operands::RevisionsWith(options) => refuse_if(!operands.is_empty() && !has(options)),
             _ => Ok(()),
-        }
+        }?;
+        Ok(scripts_ok)
     }
 
     fn operand(&self, rule: &Rule, word: &Word, write: bool) -> Result<(), Class> {
         let text = word.text.as_str();
         match rule.operands {
-            Operands::Nothing | Operands::Copy => Ok(()),
+            Operands::Nothing | Operands::Lookup | Operands::Copy => Ok(()),
             Operands::Text | Operands::Raw => {
                 refuse_if(word.inner.is_some())?;
                 if word.glob.is_some() { self.paths(word, false) } else { Ok(()) }
@@ -1042,6 +1271,17 @@ impl Place {
     fn in_planted_repository(&self) -> bool {
         let is_bare = |folder: &Path| folder.join("HEAD").symlink_metadata().is_ok() && folder.join("objects").is_dir();
         self.cwd.ancestors().take_while(|folder| folder.starts_with(&self.project)).any(is_bare)
+    }
+
+    fn scan_simple(&self, command: &Simple, skip: &[*const Word]) -> Class {
+        // Parsed script operands of sed/jq have their own checks and must not be scanned as paths;
+        // file operands, redirects, inner commands and unknown-option forms are still scanned.
+        let text = command.words.iter()
+            .filter(|word| word.inner.is_none() && !skip.iter().any(|&p| std::ptr::eq(p, *word)))
+            .chain(command.redirects.iter().map(|(_, file)| file))
+            .map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        command.words.iter().filter_map(|word| word.inner.as_deref())
+            .fold(self.scan(&text), |worst, inner| worst.max(self.scan_simple(inner, &[])))
     }
 
     /// Crude on purpose: it sees words, not quotes or commands, and finds too much. It is asked only
@@ -1440,9 +1680,6 @@ mod tests {
             "cargo clippy --fix --allow-dirty",
             "ruff format src",
             "ruff check --fix src",
-            "git add -A",
-            "git add src/lib.rs tests",
-            "git restore --staged src/lib.rs",
             "mkdir -p src/new/deep",
             "touch src/new.rs",
             "cp Cargo.toml Cargo.toml.bak",
@@ -1567,13 +1804,10 @@ mod tests {
             "ls &",
             "ls & cat a",
             "ls ;; cat a",
-            "ls ;",
             "ls &&",
             "&& ls",
             "| ls",
             "> a",
-            "ls # comment",
-            "# comment\nls",
             "cat {a,b}",
             "echo {1..3}",
             "cat <<EOF\nx\nEOF",
@@ -1666,14 +1900,12 @@ mod tests {
             "find . -- -exec cat a +",
             "tree -- a",
             "find -L . -name x",
-            "sed 's/a/b/' a",
             "sed -n -i p a",
             "sed -n --in-place p a",
             "sed -n -f script a",
             "sed -n 's/a/b/w x' a",
             "sed -n 'r x' a",
             "sed -n '$w x' a",
-            "sed p a",
             "sort -ox a",
             "sort --output=x a",
             "sort --compress-program=./x a",
@@ -1891,6 +2123,120 @@ mod tests {
     }
 
     #[test]
+    fn review_17b_git_index_and_stash() {
+        let staging = ["git add -A", "git add README.md", "git add src/lib.rs tests", "git restore --staged README.md",
+            "git restore -S -- src/lib.rs"];
+        assert_all(Class::CommandInside, &staging);
+        for text in staging {
+            let request = command(text, project());
+            assert_eq!(decide_request(Mode::Edits, Access::Write, false, &request), Verdict::Card);
+        }
+        assert_all(Class::Read, &["git stash list", "git stash show", "git stash show -p 'stash@{1}'"]);
+        assert_all(Class::Sensitive, &[
+            "git stash show -p --output=x", "git stash show --ext-diff", "git stash show --textconv",
+            "git stash list --output=x", "git stash pop", "git stash apply", "git stash drop", "git stash push",
+            "git restore --staged --worktree x", "git restore x",
+        ]);
+    }
+
+    #[test]
+    fn review_17b_cd_across_control_operators() {
+        let (_dir, project) = sandbox();
+        assert_in(&project, Class::CommandInside, &["cd src && cargo test; echo done"]);
+        assert_in(&project, Class::Read, &["cd src &&\n cat ../docs/a.md | head"]);
+        assert_in(&project, Class::EditInside, &["cd src && ls && rm ../x", "cd src && ls; rm x"]);
+        assert_in(&project, Class::Sensitive, &[
+            "cd src && ls; rm ../../x", "cd src && ls; rm ../x", "cd src; rm ../x", "cd src && ls & rm x",
+        ]);
+        assert_in(&project, Class::Outside, &[
+            "cd src && ls; cat ../docs/a.md",
+            "cd src && false || cat ../docs/a.md",
+            "cd src && false || true && cat ../docs/a.md",
+            "cd src && ls\ncat ../docs/a.md",
+            "cd src && ls & cat ../docs/a.md",
+        ]);
+        assert_in(&project, Class::Unclear, &["cd src && ls &&", "cd src && ls & pwd", "cd src && ls &"]);
+    }
+
+    #[test]
+    fn review_17b_comments_and_terminators() {
+        assert_all(Class::Read, &[
+            "ls -l;", "ls ;", "ls -l src # inspect source", "wc -l SPEC.md # Count lines",
+            "head -n 3 SPEC.md;", "# comment\nls", "ls # comment", "ls; # rm y /tmp/x",
+            "ls # rm y; git push\nwc -l SPEC.md", "ls 'a#b' \"#c\" d#e", "ls # x\nls",
+        ]);
+        assert_all(Class::EditInside, &["ls # x\nrm y", "ls a#b; rm c", "ls \"\"#x; rm c", "ls ''#x; rm c", "ls '; # literal'; rm c"]);
+        assert_all(Class::Unclear, &["# comment", "ls && # comment", "ls ;; # comment"]);
+    }
+
+    #[test]
+    fn review_17b_env_and_command_lookup() {
+        assert_all(Class::Read, &["env LC_ALL=C ls -l src", "env LANG=C LC_CTYPE=en_US.UTF-8 LC_TIME= ls",
+            "command -v cargo", "command -v git-lfs"]);
+        assert_all(Class::CommandInside, &["env LC_ALL=C cargo test"]);
+        assert_all(Class::EditInside, &["env LC_ALL=C ls > out"]);
+        assert_all(Class::Outside, &["env LC_ALL=C cat ../x", "env -u HOME ls", "command -v /bin/sh", "command -v ../x"]);
+        assert_all(Class::Sensitive, &["env -S 'rm x'", "env LC_ALL=C git push", "command -p rm x"]);
+        assert_all(Class::Unclear, &["env PATH=. ls", "env LC_ALL=C", "env ls", "env LC_=C ls",
+            "env -u PATH ls", "env -i ls", "env LC_ALL=C PATH=. ls", "env LC_ALL=C env LANG=C ls",
+            "env LC_ALL=C xargs ls", "command cargo", "command -V cargo", "command -v", "command -v -p",
+            "command -v cargo git"]);
+    }
+
+    #[test]
+    fn review_17b_git_and_rg_read_options() {
+        assert_all(Class::Read, &[
+            "git diff --compact-summary", "git diff --dirstat", "git diff --dirstat=files,10,cumulative",
+            "git log --no-show-signature -1 --format='%h %s'",
+            "git log --format='%h %s' --max-count=1 --show-linear-break",
+            "git log --show-linear-break=divider HEAD",
+            "rg --max-filesize 1M frag SPEC.md", "rg --max-filesize=20K frag SPEC.md",
+            "rg --max-filesize 1k frag SPEC.md", "rg --pretty frag SPEC.md",
+        ]);
+        assert_all(Class::Unclear, &[
+            "git diff --compact-summary=x", "git diff --dirstat --output=x", "git log --no-show-signature=x",
+            "git log --show-linear-break --output=x", "rg --max-filesize", "rg --max-filesize=1MB frag",
+            "rg --max-filesize --pre foo frag", "rg --pretty=foo frag",
+        ]);
+        assert_all(Class::Outside, &["rg --max-filesize 1M frag ../x"]);
+    }
+
+    #[test]
+    fn review_17b_sed_scripts_and_file_operands() {
+        assert_all(Class::Read, &[
+            "sed -n '/frag/,+2p' SPEC.md", "sed -n -e '1,10p' SPEC.md", "sed -ne '1,10p' SPEC.md",
+            "sed -n 's/frag/Frag/p' SPEC.md", "sed -n '1!p' SPEC.md", "sed p f", "sed '2,+3d' f",
+            "sed -n '1,+2p' f", "sed -n '1,10!p' f", "sed -n '/frag/,+2!p' f",
+            "sed -En -e '/a[0-9]/!q' -e '$=' f", "sed -r 's@a@b@2gIp' f", "sed -e 's/a/b/i' f",
+            "sed -E '$!d; 2,4p' f", "sed 's/a\\/b/c/g' f", "sed -e p -e '$q' f",
+        ]);
+        assert_all(Class::Unclear, &[
+            "sed -n '1e rm x' f", "sed -n 's/a/b/w out' f", "sed 's^[^a]^w out^' f", "sed -n 's/a/b/1w out' f", "sed -n 's/a/b/e' f",
+            "sed -n 'W out' f", "sed -n 'R f' f", "sed -n '/frag/,+2w /out' f", "sed -n 's/a/b/;r /file' f",
+            "sed -n -e 'p' -e '1e rm x' f", "sed -n '1!' f", "sed -n '1,qp' f", "sed -n 's/a/b/m' f",
+            "sed -n 'p q' f", "sed -n -e 'p' -e", "sed -n -f script f", "sed --in-place p f", "sed -n",
+        ]);
+        assert_all(Class::Outside, &[
+            "sed -ne p ../x", "sed '/regex/p' /outside", "sed -e p -e q /outside",
+            "sed -i 's/a/b/' /etc/passwd", "sed -f /etc/passwd f", "sed -n '1e rm x' /etc/passwd",
+        ]);
+    }
+
+    #[test]
+    fn review_17b_jq_field_selectors_and_file_operands() {
+        assert_all(Class::Read, &[
+            "jq -r '.environment' package.json", "jq -r '.imports[]' package.json", "jq -r '.include[]' package.json",
+            "jq '.env.input.include' f", "jq '.[\"env\"][\"input\"][\"include\"]' f", "jq '.input_filename' f",
+            "jq input f", "jq inputs f", "jq input_filename f", "jq debug f", "jq halt f", "jq '@sh' f",
+        ]);
+        assert_all(Class::Unclear, &["jq env f", "jq '$ENV' f", "jq 'include \"x\"; .' f",
+            "jq 'import \"x\" as x; .' f", "jq 'getpath(env)' f", "jq '.env | env' f", "jq -r"]);
+        assert_all(Class::Outside, &[
+            "jq '.env' ../x", "jq '.include[]' /outside", "jq -f /etc/passwd a.json", "jq 'env' /etc/passwd",
+        ]);
+    }
+
+    #[test]
     fn a_planted_bare_repository_is_not_read_by_git() {
         let (_dir, project) = sandbox();
         fs::create_dir_all(project.join("docs/objects")).expect("create objects");
@@ -1900,7 +2246,7 @@ mod tests {
         // The same line could make the folder a repository, unless it starts at the top of one.
         let line = "echo 'ref: refs/heads/x' > HEAD && mkdir objects && git status";
         assert_in(&project, Class::Unclear, &[line]);
-        assert_in(&project, Class::EditInside, &["git add a && git status"]);
+        assert_in(&project, Class::CommandInside, &["git add a && git status"]);
         fs::create_dir(project.join(".git")).expect("create .git");
         assert_in(&project, Class::EditInside, &[line]);
         assert_in(&project, Class::Unclear, &["cd src && touch HEAD && git status"]);
@@ -2075,7 +2421,7 @@ mod tests {
             "$", "`", "\\", "&", "(", ")", "{", "}", "[", "]", "#", "!", "~", "<", ">", "<<", "'", "\"", "\t", "\r", "\u{1b}",
             "$(ls)", "<(ls)", "> a", "2>&1", ">/dev/null", "2>/dev/null", "&>/dev/null", "|", "||", "&&", ";", "\n", "=", "ž", "🎉",
         ];
-        let marks: &[char] = &['=', '#', '@', '?', '!'];
+        let marks: &[char] = &['=', '#', '@', '?', '!', ':'];
         let mut random = Random(0x5EED_2026_1222);
         let mut accepted = 0;
         for _ in 0..20_000 {
@@ -2107,12 +2453,25 @@ mod tests {
             // Written apart from the parser: what is left once quotes and known tokens are gone.
             let mut bare = String::new();
             let mut quote = None;
+            let mut boundary = true;
+            let mut comment = false;
             for c in text.chars() {
+                if comment && c != '\n' {
+                    continue;
+                }
+                comment = false;
                 match quote {
                     Some(q) if c == q => quote = None,
                     Some(q) => assert!(q == '\'' || !"$`\\!".contains(c), "expansion in {text:?}"),
-                    None if c == '\'' || c == '"' => quote = Some(c),
-                    None => bare.push(c),
+                    None if c == '\'' || c == '"' => {
+                        quote = Some(c);
+                        boundary = false;
+                    }
+                    None if c == '#' && boundary => comment = true,
+                    None => {
+                        bare.push(c);
+                        boundary = " \n;|&".contains(c);
+                    }
                 }
             }
             assert_eq!(quote, None, "open quote in {text:?}");
@@ -2120,15 +2479,12 @@ mod tests {
                 bare = bare.replace(token, " ");
             }
             for c in bare.chars() {
-                assert!(c.is_alphanumeric() || " \n;|_./:=@%+,^-~*?<".contains(c), "{c:?} in {text:?}");
+                assert!(c.is_alphanumeric() || " \n;|_./:=@%+,^-~*?<#".contains(c), "{c:?} in {text:?}");
             }
             for command in parse_plain(&text).expect("read without being plain") {
                 let words: Vec<&str> = command.words.iter().map(|w| w.text.as_str()).collect();
-                let two = words.iter().take(2).copied().collect::<Vec<_>>().join(" ");
-                let named = |rule: &&Rule| {
-                    let (programs, subs) = rule.name.split_once(' ').unwrap_or((rule.name, ""));
-                    programs.split('|').any(|p| subs.split('|').any(|s| if s.is_empty() { p == words[0] } else { two == format!("{p} {s}") }))
-                };
+                let named = |rule: &&Rule| rule.name.split(' ').enumerate()
+                    .all(|(i, names)| words.get(i).is_some_and(|word| names.split('|').any(|name| name == *word)));
                 let rule = RULES.iter().find(named).unwrap_or_else(|| panic!("program of {text:?}"));
                 assert_eq!(rule.class, Class::Read, "{text:?}");
                 assert!(!rule.whole || !words.contains(&"--"), "{text:?}");
@@ -2137,7 +2493,8 @@ mod tests {
                 }
                 let known: Vec<&str> =
                     rule.options.iter().flat_map(|list| list.split_whitespace()).map(|o| o.trim_end_matches(marks)).collect();
-                for word in words.iter().take_while(|w| **w != "--").filter(|w| w.len() > 1 && w.starts_with('-')) {
+                let name_len = rule.name.split(' ').count();
+                for word in words[name_len..].iter().take_while(|w| **w != "--").filter(|w| w.len() > 1 && w.starts_with('-')) {
                     let digits = word[1..].bytes().all(|b| b.is_ascii_digit());
                     let name = match word.split_once('=') {
                         Some((name, _)) if word.starts_with("--") || rule.whole => name.to_string(),

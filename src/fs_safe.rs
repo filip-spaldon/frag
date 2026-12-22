@@ -37,16 +37,36 @@ fn private_name(path: &Path) -> bool {
 /// into the rest of `~/.agents` or another protected place.
 pub fn memory_file_allowed(root: &Path, path: &Path) -> Result<()> {
     let refused = || format!("outside the shared memory: {}", path.display());
+    ensure!(root.is_absolute() && root.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))), refused());
     let rest = path.strip_prefix(root).with_context(refused)?;
     ensure!(!rest.as_os_str().is_empty() && rest.components().all(|c| matches!(c, Component::Normal(name) if name != ".git")), refused());
-    if fs::symlink_metadata(root).is_ok() {
-        let real = fs::canonicalize(root).with_context(refused)?;
-        if real != root {
-            let agents = fs::canonicalize(root.parent().context("memory folder has no parent")?)?;
-            let name = root.file_name().context("memory folder has no name")?;
-            ensure!(!private_name(&real) && (real == agents.join(name) || !real.starts_with(&agents)), refused());
+    let parent = root.parent().context("memory folder has no parent")?;
+    let name = root.file_name().context("memory folder has no name")?;
+    // Resolve the deepest existing ancestor even when `root` does not exist yet.
+    let resolve_ancestors = |target: &Path| -> Result<PathBuf> {
+        let mut tail = Vec::new();
+        let mut cur = target;
+        loop {
+            match fs::symlink_metadata(cur) {
+                Ok(_) => {
+                    let mut real = fs::canonicalize(cur).with_context(refused)?;
+                    for part in tail.into_iter().rev() {
+                        real.push(part);
+                    }
+                    return Ok(real);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    tail.push(cur.file_name().context("memory folder has no parent")?.to_os_string());
+                    cur = cur.parent().context("memory folder has no parent")?;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-    }
+    };
+    let real = resolve_ancestors(root)?;
+    let real_parent = resolve_ancestors(parent)?;
+    ensure!(!private_name(&real) && !private_name(&real_parent), refused());
+    ensure!(real == real_parent.join(name) || !real.starts_with(&real_parent), refused());
     let mut prefix = root.to_path_buf();
     for component in rest.components() {
         prefix.push(component);
@@ -227,6 +247,16 @@ mod tests {
         memory_file(&memory, &memory.join("n.md"))?;
         // The general writers keep refusing all of ~/.agents.
         assert!(safe_path(&agents.join("memory/n.md"), &[]).is_err());
+
+        // Finding 2: absent memory root under symlinked ~/.agents -> ~/.claude must be refused.
+        let dir2 = tempfile::tempdir_in(safe_temp_root()?)?;
+        let home2 = dir2.path().canonicalize()?;
+        fs::create_dir_all(home2.join(".claude"))?;
+        symlink(home2.join(".claude"), home2.join(".agents"))?;
+        let bad_mem = home2.join(".agents/memory");
+        assert!(memory_file(&bad_mem, &bad_mem.join("n.md")).is_err());
+        assert!(!home2.join(".claude/memory").exists());
+        assert!(memory_file_allowed(Path::new(".agents/memory"), Path::new(".agents/memory/n.md")).is_err());
         Ok(())
     }
 

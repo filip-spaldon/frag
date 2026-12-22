@@ -881,7 +881,7 @@ fn ask_picks(
     for (key, entry) in entries {
         let memory::merge::Entry::Conflict(versions) = entry else { continue };
         println!("\nconflict: {}", plain(&key.display().to_string()));
-        print!("{}", memory::merge::side_by_side(versions, scrubber));
+        print!("{}", memory::merge::side_by_side(versions, scrubber)?);
         print!("keep which version [1-{}], anything else stops: ", versions.len());
         std::io::stdout().flush()?;
         let mut answer = String::new();
@@ -901,15 +901,15 @@ pub fn memory_merge(apply: bool) -> Result<()> {
     let scrubber = memory::privacy::Scrubber::new(&cfg.memory.redact_patterns);
     let target = paths.memory_dir();
     let sources = merge_sources(&paths);
-    let mut entries = memory::merge::scan(&sources, &target)?;
-    let secrets = memory::merge::screen(&mut entries, &sources, &target, &scrubber)?;
-    let decided = memory::merge::forget_decided(&mut entries, &paths.state_dir)?;
+    let mut scanned = memory::merge::scan(&sources, &target)?;
+    let secrets = memory::merge::screen(&mut scanned.entries, &sources, &target, &scrubber)?;
+    let decided = memory::merge::forget_decided(&mut scanned.entries, &paths.state_dir)?;
     let claude = paths.agent_root(AgentKind::Claude).join("projects");
     print!("{}", memory::merge::source_report(&sources, &target, &claude, &scrubber)?);
     if decided > 0 {
         println!("conflicts decided earlier, unchanged since: {decided}");
     }
-    print!("{}", memory::merge::report(&entries, &target, &scrubber));
+    print!("{}", memory::merge::report(&scanned.entries, &target, &scrubber)?);
     for (source, path) in &secrets {
         println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
     }
@@ -923,14 +923,16 @@ pub fn memory_merge(apply: bool) -> Result<()> {
         println!("nothing written; run `frag memory merge --apply` to merge");
         return Ok(());
     }
-    let picks = if std::io::stdin().is_terminal() { ask_picks(&entries, &scrubber)? } else { BTreeMap::new() };
-    let done = memory::merge::apply(&entries, &picks, &target, &sources, &paths.state_dir)?;
+    let picks = if std::io::stdin().is_terminal() { ask_picks(&scanned.entries, &scrubber)? } else { BTreeMap::new() };
+    let done = memory::merge::apply(&scanned, &picks, &target, &sources, &paths.state_dir, &scrubber)?;
     for (source, path) in &done.secrets {
         println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
     }
     println!("written {} file(s){}", done.written.len(), if done.committed { ", committed" } else { "" });
     if let Some(repo) = done.outer_repo {
         println!("not committed: the folder lies inside the git repository {}", plain(&repo.display().to_string()));
+    } else if let Some(why) = done.not_committed {
+        println!("not committed: {why}");
     }
     if let Some(dir) = done.backup {
         println!("previous folder copied to {}", plain(&dir.display().to_string()));

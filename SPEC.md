@@ -735,15 +735,23 @@ Setup registers frag once in the active home of each enabled agent. It adds only
 | Agy | `config/skills.json` | the entry `~/.agents/skills` |
 
 - The read tools are `setup::READ_TOOLS`; `memory_write` is not one, so the agent asks for it.
-- **Diff and yes**: the terminal and the TUI show the changed lines of every file, never the lines
-  around them, and ask once for all files. Without a terminal `frag setup` prints the plan, writes
-  nothing and exits 1; with nothing to do it exits 0.
-- **Writing**: JSON and TOML are edited in place, so order, comments and spacing stay. Each file gets
-  a backup `<file>.bak.<time>`, then a new file beside it is renamed over it with the same mode and
-  owner. A linked config is written at its target. If any file changed since the plan was shown,
-  nothing is written; the bytes are compared again right before each rename.
+- **Diff and yes**: the terminal and the TUI build what is shown directly from the edits themselves
+  (file, key, old value, new value), never from a line diff of whole files, so neighbour lines and
+  secrets are never read into the output. Replaced values frag did not write are shown only for
+  frag's own keys (`mcpServers.frag`, `mcp_servers.frag`). Setup asks once for all files. Without a
+  terminal `frag setup` prints the plan, writes nothing and exits 1; with nothing to do it exits 0.
+- **Writing**: JSON and TOML are edited in place, so order, comments and spacing stay. UTF-8 BOM,
+  CRLF TOML with multi-line strings, read-only config files, and non-directory/unreadable skills
+  folders are refused before any write. Each file gets a backup `<file>.bak.<time>`, then a new file
+  beside it is renamed over it with the same mode and owner. A linked config is written at its
+  target. If any file changed since the plan was shown, nothing is written; the bytes are compared
+  again right before each rename.
+- **Registration check**: `"disabled": true` (and `enabled = false`) counts as not registered. A
+  registered `frag` binary at another path that exists and is a regular file counts as registered,
+  and both `frag doctor` and `frag setup` note that it is another binary.
 - **Undo**: `setup.json` records what was added and what it replaced. A key the user changed later
-  stays and is named, and so are the files of an agent home that is not active now.
+  stays and is named, and so are the files and links of an agent home that is not active now. Entries
+  belonging to an active agent whose home was deleted are pruned from `setup.json`.
 - **Left alone**: a skill folder or link of the user's own, and rules files. Setup names each agent
   whose rules file does not lead to `~/.agents/AGENTS.md` and shows the command that links it. An
   agent whose home does not exist is skipped.
@@ -763,27 +771,34 @@ agent hooks (N1):
     auto-captured session episodes; default `pinned: false`. Setting `episodes_in_config = true`
     stores them under `~/.agents/memory/auto/episodes` instead.
 - **Writing into `~/.agents/memory`** (`fs_safe::memory_file`): `memory_write`, feedback, capture and
-  the merge reach only files inside this folder, without `..`, `.git` or a link below it. The folder
-  itself may be a link (dotfiles), but not into the rest of `~/.agents` or a protected place. Every
-  other frag writer still refuses all of `~/.agents`.
+  the merge reach only files inside this folder (or an explicit episode directory outside `.agents`),
+  without `..`, `.git` or a link below it. Ancestors of `root` are resolved even when `memory/` does
+  not exist yet, so a symlinked `~/.agents` into a protected folder is refused before creation. The
+  folder itself may be a link (dotfiles), but not into the rest of `~/.agents` or a protected place.
+  Every other frag writer still refuses all of `~/.agents`.
 - **Merge** (`frag memory merge [--apply]`): brings the older folders into the shared memory:
   `~/.config/frag/memory` and OpenCode's `~/.local/share/opencode/files/memory` (`XDG_DATA_HOME`;
   same relative paths), each Claude project's `memory/` (to `projects/<slug>/` of the folder its
-  name encodes, the home folder to `global/`) and Codex's `memories/` (to `global/`). Only `.md`
-  notes; hidden names and source `MEMORY.md` files are left out. Notes already in the target are a
-  version of their own and stay byte for byte unless another version is picked. Without `--apply`
-  frag only reports: every source folder with its number of notes or `not found`; links, source
-  notes that are not UTF-8 and notes holding a secret by name (none of them is merged, links are
-  never followed); counts, notes found in one place and conflicts side by side. Sources are never
-  changed. `--apply` asks for each conflict and writes nothing while one has no pick. Picks are
-  kept in `~/.local/state/frag/memory-picks.json` with a hash of each version, and a conflict is
-  asked again only when a version changed. Before the first write, and before any later one that
-  replaces a file, the folder is copied to `~/.local/state/frag/memory-backups/`. The text of
-  `MEMORY.md` above the marker `<!-- frag index: rebuilt below this line -->` is kept; the list of
-  notes below it is rebuilt. The folder is a git repository without a remote; each apply that
-  changes something makes one commit, without notes that hold a secret. A repository that was
-  already there gets only the files just written, so the user's staged and unstaged changes stay.
-  A folder inside another repository gets no repository and no commit, and frag says so.
+  name encodes, the home folder to `global/`) and Codex's `memories/` (to `global/`). Matches `.md`
+  case-insensitively; hidden names and root `MEMORY.md` files (depth 0) are left out, while
+  subdirectory `MEMORY.md` files are merged. Notes already in the target are a version of their own
+  and stay byte for byte unless another version is picked. Without `--apply` frag only reports: every
+  source folder with its number of notes or `not found`; all non-hidden symlinks (never followed),
+  folders deeper than 32 levels, non-UTF-8 notes, case-only path clashes, and notes holding a secret
+  (including `[memory] redact_patterns`) by name; counts, notes found in one place and conflicts side
+  by side. Sources are never changed. `--apply` asks for each conflict and stops before the first
+  write if any conflict is unpicked, any file changed in size or hash (or appeared in target) since
+  scan, a file/directory or case-only clash exists, or backup encounters a special file (FIFO/socket).
+  Picks are kept in `~/.local/state/frag/memory-picks.json` with a hash of each version, and a
+  conflict is asked again only when a version changed. Before the first write, and before any later
+  one that replaces a file, the folder is copied to `~/.local/state/frag/memory-backups/` (mode
+  `0700`). The text of `MEMORY.md` above the marker `<!-- frag index: rebuilt below this line -->` is
+  kept; the list of notes below it is rebuilt, excluding secret-bearing notes (built-in and custom
+  `redact_patterns`). The folder is a git repository without a remote (not initialized if nothing is
+  written); each apply that changes something makes one commit, without secret-bearing notes. When an
+  existing memory repository has staged changes or an open merge/rebase, frag writes the notes without
+  committing and says so. A folder inside another repository gets no repository and no commit, and
+  frag says so.
 - **YAML frontmatter & links**: optional leading YAML frontmatter supports `id`, `name`,
   `description`, `kind` (`fact|decision|gotcha|procedure|rule|episode`), `scope`
   (`global|project|project:<slug>`), `projects`, `tags`, `agent` (`any|claude|codex|agy`),
@@ -1064,17 +1079,22 @@ Every running item is one host process of its own (`src/host/`), detached from t
   - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git` are `Outside`.
   - **Commands** are allowed only if the whole text is in a small plain grammar and every program,
     option and operand is in a table; frag does not imitate a shell. The grammar: words of plain
-    characters, `'…'`, `"…"` without expansion, `*` and `?`, joined by `&&`, `||`, `;`, `|` and newlines;
+    characters, `'…'`, `"…"` without expansion, `*` and `?`, unquoted `#` comments at a word boundary
+    up to newline, trailing `;`, joined by `&&`, `||`, `;`, `|` and newlines;
     `2>&1`, output to `/dev/null`, `< file`, `<( one reading command )`; `> file` and `>> file` count as
     an edit of that file. One outer `bash|sh|zsh -c|-lc` is taken off, `cd <folder> &&` counts only at
-    the start, and a few harmless assignments (`LC_ALL=C`, `RUST_BACKTRACE=1`, …) may stand before a
-    program. Globs are expanded on the file system, at most 1,000 results, and every result is checked.
-  - **Table**: reading programs are `Read` (`git status|log|diff|show|…`, `ls`, `cat`, `grep`, `rg`,
-    `find`, `sed -n` with `p` only, …), commands that run the project's code `CommandInside` (`cargo`,
-    `npm|pnpm|yarn`, `go`, `make`, `just`, `pytest`, `ruff check`), and `cargo fmt`, `--fix`, `git add`,
-    `git restore --staged`, `mkdir`, `touch`, `cp`, `mv`, `rm` with fixed paths inside `EditInside`. An
-    option or operand the table does not name makes the command `Unclear`. An operand outside the
-    project makes it `Outside`.
+    the start (parts after `;`, newline, `||`, or `&` are judged in both folders and take the strictest
+    class), a few harmless assignments (`LC_ALL=C`, `RUST_BACKTRACE=1`, …) or `env` with only
+    `LANG`/`LC_*` assignments may stand before a judged program. Globs are expanded on the file system,
+    at most 1,000 results, and every result is checked.
+  - **Table**: reading programs are `Read` (`git status|log|diff|show|stash list|stash show|…`, `ls`,
+    `cat`, `grep`, `rg`, `find`, `command -v NAME`, bounded `sed` scripts with `p`/`q`/`d`/`=`/`s` and
+    read-only flags, `jq` with field selectors, …), commands that run the project's code or change the
+    git index `CommandInside` (`cargo`, `npm|pnpm|yarn`, `go`, `make`, `just`, `pytest`, `ruff check`,
+    `git add`, `git restore --staged`), and `cargo fmt`, `--fix`, `mkdir`, `touch`, `cp`, `mv`, `rm`
+    with fixed paths inside `EditInside`. An option or operand the table does not name makes the command
+    `Unclear`. An operand outside the project makes it `Outside`. Parsed `sed`/`jq` scripts are kept out
+    of path scanning while file operands and unknown-option forms are still scanned.
   - **Everything else** is at best `Unclear`. A deliberately crude word scan, blind to quoting, can only
     make it stricter: `Outside` for network programs, package installs, git commands that write and
     paths outside; `Sensitive` for publishing, `rm` and its relatives, `sudo`, `chmod` and

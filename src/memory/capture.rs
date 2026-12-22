@@ -254,7 +254,8 @@ pub fn capture_session_zero_llm(
     });
     let rendered = frontmatter::render(&meta, &body);
 
-    atomic_write_private(&paths.memory_dir(), &episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
+    let ep_root = (is_team_ws || !cfg.memory.episodes_in_config).then_some(episodes_dir.as_path());
+    atomic_write_private(&paths.memory_dir(), ep_root, &episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
 
     let ep_path_str = episode_path.to_string_lossy().into_owned();
     {
@@ -1071,15 +1072,27 @@ fn try_acquire_session_lock(paths: &Paths, short_id: &str) -> Result<Option<fs::
 }
 
 /// Atomically writes `content` to `target` as a `0o600` file from creation + rename so private episode files never exist with permissive permissions.
-fn atomic_write_private(memory_root: &Path, target: &Path, content: &str, private_dir: bool) -> Result<()> {
+fn atomic_write_private(
+    memory_root: &Path,
+    episodes_root: Option<&Path>,
+    target: &Path,
+    content: &str,
+    private_dir: bool,
+) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("episode path has no parent: {}", target.display()))?;
     // `episodes_in_config` keeps episodes inside the shared memory.
     if target.starts_with(memory_root) {
         crate::fs_safe::memory_file(memory_root, target)?;
-    } else {
+    } else if let Some(ep_root) = episodes_root
+        && target.starts_with(ep_root)
+        && !ep_root.components().any(|c| c.as_os_str() == ".agents")
+    {
+        crate::fs_safe::safe_location(target)?;
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    } else {
+        anyhow::bail!("outside the shared memory: {}", target.display());
     }
     #[cfg(unix)]
     if private_dir {
@@ -1087,7 +1100,7 @@ fn atomic_write_private(memory_root: &Path, target: &Path, content: &str, privat
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("setting 0700 on {}", parent.display()))?;
     }
-    index::write_memory(memory_root, target, content.as_bytes(), true)
+    index::write_memory(memory_root, episodes_root, target, content.as_bytes(), true)
 }
 
 // ---------- Helpers: Deterministic Episode Extraction ----------

@@ -600,13 +600,19 @@ fn the_diff_shows_changed_lines_and_no_neighbours() {
     let text: Vec<String> = shown.iter().map(|(mark, line)| format!("{mark:?} {line}")).collect();
     let text = text.join("\n");
     assert!(!text.contains("neighbour-secret"), "{text}");
-    for line in ["File ~/.claude.json", "Add     \"frag\": {", "Add       \"mcp__frag__history_show\",", "Add memories = false", "Add [mcp_servers.frag]"] {
+    for line in [
+        "File ~/.claude.json",
+        "Add     \"frag\": {",
+        "Add permissions.allow: \"mcp__frag__history_show\"",
+        "Add memories = false",
+        "Add [mcp_servers.frag]",
+    ] {
         assert!(text.contains(line), "{line:?} in {text}");
     }
     assert!(!text.contains("Remove"), "{text}");
     assert!(text.contains("Add ~/.claude/skills/review -> ~/.agents/skills/review"), "{text}");
     // Control characters of a config cannot drive the terminal.
-    home.put(".codex/config.toml", "features.memories = \"\u{9b}31m\"\n");
+    home.put(".codex/config.toml", "mcp_servers.frag = { command = \"/old/frag\", args = [\"\u{9b}31m\"] }\n");
     assert!(show(&home.paths, &home.plan()).iter().all(|(_, line)| !line.contains('\u{9b}')));
 }
 
@@ -624,4 +630,122 @@ fn doctor_says_what_is_set_up() {
     let text = report(&home.paths, &AgentKind::ALL).join("\n");
     assert!(text.starts_with("setup: in Claude, Agy · not in Codex\n  frag cannot edit ~/.codex/config.toml: "), "{text}");
     assert!(text.contains("at line 2") && !text.contains("neighbour-secret"), "{text}");
+}
+
+#[test]
+fn finding_3_show_never_leaks_neighbours_or_unowned_replaced_values() {
+    let home = Home::new();
+    // 1) Large TOML (>2,500 lines) with neighbour secret.
+    let mut big = String::from("[features]\nmemories = true\n");
+    for i in 0..2_600 {
+        big.push_str(&format!("# line {i} NEIGHBOUR_BIG_SECRET\n"));
+    }
+    home.put(".codex/config.toml", &big);
+    // 2) One-line JSON with secret between two edits.
+    home.put(".claude/settings.json",
+        r#"{"permissions":{"allow":["WebSearch"]},"env":{"API_KEY":"ONE_LINE_SECRET"},"autoMemoryDirectory":"~/private-dir"}"#);
+    // 3) Multiline JSON with trailing whitespace / shared closing brace.
+    home.put(".claude.json",
+        "{\n  \"mcpServers\": {\n    \"gh\": {\"token\": \"BRACE_SECRET\"} } ,\n  \"userID\": \"1\"\n}\n");
+    home.put(".gemini/config/mcp_config.json",
+        r#"{"mcpServers":{"frag":{"command":"/old/frag","args":["mcp","--session","x"]}}}"#);
+    let shown: Vec<String> = show(&home.paths, &home.plan()).into_iter().map(|(m, l)| format!("{m:?} {l}")).collect();
+    let text = shown.join("\n");
+    for secret in ["NEIGHBOUR_BIG_SECRET", "ONE_LINE_SECRET", "BRACE_SECRET", "~/private-dir"] {
+        assert!(!text.contains(secret), "leaked {secret} in:\n{text}");
+    }
+    // Frag's own key replaced value IS shown.
+    assert!(text.contains("/old/frag"), "{text}");
+    // 4) Inline TOML table <= 160 chars with neighbour secret.
+    home.put(".codex/config.toml", "features = { secret = \"INLINE_SECRET\", memories = true }\n");
+    let inline_text: Vec<String> = show(&home.paths, &home.plan()).into_iter().map(|(_, l)| l).collect();
+    let inline_text = inline_text.join("\n");
+    assert!(!inline_text.contains("INLINE_SECRET"), "{inline_text}");
+}
+
+#[test]
+fn finding_5_disabled_true_and_other_frag_binary() {
+    let home = Home::new();
+    // Agy "disabled": true counts as not registered and setup fixes it.
+    home.put(".gemini/config/mcp_config.json", r#"{"mcpServers":{"frag":{"command":"frag","args":["mcp"],"disabled":true}}}"#);
+    assert!(!registered(&home.paths, AgentKind::Agy));
+    let p = home.plan();
+    assert!(p.changes.iter().any(|c| c.path.ends_with("mcp_config.json")));
+
+    // A directory named `frag` does not count as registered.
+    let dir_frag = home.at("fake-dir/frag");
+    fs::create_dir_all(&dir_frag).unwrap();
+    home.put(".codex/config.toml", &format!("[mcp_servers.frag]\ncommand = {:?}\nargs = [\"mcp\"]\n", dir_frag.to_str().unwrap()));
+    assert!(!registered(&home.paths, AgentKind::Codex));
+
+    // Another existing frag file counts as registered, and doctor & setup say it is another one.
+    let other_frag = home.at("other/bin/frag");
+    home.put("other/bin/frag", "#!/bin/sh\n");
+    home.put(".codex/config.toml", &format!("[mcp_servers.frag]\ncommand = {:?}\nargs = [\"mcp\"]\n", other_frag.to_str().unwrap()));
+    assert!(registered(&home.paths, AgentKind::Codex));
+    let doc = report(&home.paths, &[AgentKind::Codex]).join("\n");
+    assert!(doc.contains("in Codex") && doc.contains("another"), "{doc}");
+    let setup_notes = notes(&home.paths, &[AgentKind::Codex]).join("\n");
+    assert!(setup_notes.contains("another"), "{setup_notes}");
+}
+
+#[test]
+fn finding_8_non_dir_or_unreadable_skills_fails_in_plan() {
+    let home = Home::new();
+    home.put(".claude/skills", "not a dir\n");
+    assert!(plan(&home.paths, &AgentKind::ALL, false).is_err());
+
+    fs::remove_file(home.at(".claude/skills")).unwrap();
+    fs::create_dir_all(home.at(".claude/skills")).unwrap();
+    fs::set_permissions(home.at(".claude/skills"), fs::Permissions::from_mode(0o000)).unwrap();
+    let res = plan(&home.paths, &AgentKind::ALL, false);
+    fs::set_permissions(home.at(".claude/skills"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(res.is_err());
+}
+
+#[test]
+fn finding_11_readonly_config_is_refused() {
+    let home = Home::new();
+    let codex = home.at(".codex/config.toml");
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o444)).unwrap();
+    let err = format!("{:#}", plan(&home.paths, &AgentKind::ALL, false).unwrap_err());
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(err.contains("read-only"), "{err}");
+
+    // Becoming read-only between plan and apply stops before writing any file.
+    let planned = home.plan();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o444)).unwrap();
+    let before = home.tree();
+    let res = apply(&home.paths, &planned);
+    assert!(res.is_err());
+    assert_eq!(home.tree(), before);
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn finding_13_undo_prunes_deleted_home_and_reports_inactive_links() {
+    let home = Home::new();
+    home.setup();
+    fs::remove_dir_all(home.at(".codex")).unwrap();
+    let undone = home.undo();
+    assert!(!home.paths.state_dir.join("setup.json").exists(), "stale deleted-home entry must be pruned");
+    let shown = show(&home.paths, &undone).into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n");
+    assert!(!shown.contains(".codex/config.toml"), "{shown}");
+
+    // Account 1 only has a skill link recorded (configs already set up).
+    let home2 = Home::new();
+    home2.setup();
+    // Simulate Account 1 having only a skill link recorded in setup.json.
+    let work = home2.paths.clone().with_agent_root(AgentKind::Claude, home2.at(".claude-work"));
+    fs::create_dir_all(home2.at(".claude-work")).unwrap();
+    // Undo only configs of home2 by keeping only the skill link in setup.json:
+    let rec = serde_json::json!({
+        "files": {},
+        "links": { home2.at(".claude/skills/review").to_string_lossy().to_string(): home2.at(".agents/skills/review") },
+        "dirs": []
+    });
+    fs::write(home2.paths.state_dir.join("setup.json"), serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+    let work_undo = plan(&work, &AgentKind::ALL, true).unwrap();
+    let shown2 = show(&work, &work_undo).into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n");
+    assert!(shown2.contains(".claude/skills/review belongs to an agent home that is not active and stays"), "{shown2}");
 }

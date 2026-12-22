@@ -18,9 +18,18 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   agent and attaches: the agent's own resume, or a new session with a handoff. A return after
   another agent's work gets what changed since.
 - `frag setup` registers frag once in the agents' own configs: the MCP server, approval of its read
-  tools, the shared memory and the shared skills. It shows every change, asks once and backs up each
-  file. `frag setup --undo` takes back exactly what it added. The TUI offers it on the first start
-  and in Settings → Config, and `frag doctor` shows which agents are set up.
+  tools, the shared memory and the shared skills. It shows each planned key/item edit directly
+  (never reading neighbour lines), asks once, refuses read-only/BOM/CRLF-multiline/non-dir-skills
+  cases before writing, and backs up each file. `frag setup --undo` takes back exactly what it added,
+  prunes deleted active agent homes, and notes remaining inactive-home files and skill links. The TUI
+  offers it on the first start and in Settings → Config, and `frag doctor` / `frag setup` flag when
+  another `frag` binary is registered or `"disabled": true` disables the entry.
+- `frag memory merge [--apply]` respects custom `[memory] redact_patterns` in screening, index
+  rebuilding, and commits; verifies source and target freshness (size and hash) before writing;
+  checks file/directory and case-only clashes; uses `0700` backups while refusing special files;
+  reports all symlinks and over-deep folders; merges subdirectory `MEMORY.md` and `.MD` notes; and
+  writes without committing (with a notice) when the memory repo has staged changes or an open
+  merge/rebase.
 - Crews defined as data (`[crews.<name>]` in `config.toml`) with a built-in `default` crew, and a
   Settings tab `Crew` to add, copy and remove crews and roles and to change the mode and each role's
   agent, model, effort, access, run rule and job. The old `[crew]` table is ignored with a notice.

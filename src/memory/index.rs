@@ -2171,7 +2171,7 @@ pub fn write_note(
         format!("{body_scrubbed}\n")
     };
     let rendered = frontmatter::render(&meta, &body_final);
-    write_memory(&memory_root, &abs_path, rendered.as_bytes(), false)?;
+    write_memory(&memory_root, None, &abs_path, rendered.as_bytes(), false)?;
 
     let mut force_paths = HashSet::new();
     force_paths.insert(rel_path.clone());
@@ -2194,7 +2194,8 @@ pub fn write_note(
             &[("status", Some("superseded")), ("modified", Some(&now_iso))],
         );
         let is_private = old_page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-        write_memory(&memory_root, &old_abs, updated.as_bytes(), is_private)?;
+        let ep_root = (!cfg.memory.episodes_in_config).then(|| paths.effective_episodes_dir(cfg));
+        write_memory(&memory_root, ep_root.as_deref(), &old_abs, updated.as_bytes(), is_private)?;
         force_paths.insert(old_page.path.clone());
         superseded.push(old_page.path);
     }
@@ -2367,7 +2368,8 @@ fn update_note_frontmatter(
         .with_context(|| format!("reading {}", abs.display()))?;
     let updated = frontmatter::update_fields(&raw, updates);
     let is_private = page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-    write_memory(&paths.memory_dir(), &abs, updated.as_bytes(), is_private)?;
+    let ep_root = (!cfg.memory.episodes_in_config).then(|| paths.effective_episodes_dir(cfg));
+    write_memory(&paths.memory_dir(), ep_root.as_deref(), &abs, updated.as_bytes(), is_private)?;
     let mut force = HashSet::new();
     force.insert(page.path.clone());
     sync_inner(
@@ -2577,22 +2579,31 @@ pub fn ensure_episodes_dir(paths: &Paths, cfg: &Config) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Replaces a note or an episode. Inside `memory_root` it goes through the shared memory guard.
-pub(crate) fn write_memory(memory_root: &Path, target: &Path, content: &[u8], private: bool) -> Result<()> {
+/// Replaces a note or an episode. Inside `memory_root` it goes through the shared memory guard;
+/// outside it, only an explicit `episodes_root` outside `.agents` is allowed (via `safe_location`).
+pub(crate) fn write_memory(
+    memory_root: &Path,
+    episodes_root: Option<&Path>,
+    target: &Path,
+    content: &[u8],
+    private: bool,
+) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("path has no parent: {}", target.display()))?;
     if target.starts_with(memory_root) {
         crate::fs_safe::memory_file(memory_root, target)?;
-    } else {
+    } else if let Some(ep_root) = episodes_root
+        && target.starts_with(ep_root)
+        && !ep_root.components().any(|c| c.as_os_str() == ".agents")
+    {
+        crate::fs_safe::safe_location(target)?;
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    } else {
+        bail!("outside the shared memory: {}", target.display());
     }
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("note.md");
-    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let tmp = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let tmp = parent.join(format!(".frag-mem-{nonce}.tmp"));
 
     let write_res = (|| -> Result<()> {
         let mut f = if private {
@@ -3397,14 +3408,25 @@ mod tests {
         );
 
         // Private atomic_write creates 0600 file.
-        let priv_path = paths.data_dir.join("memory/priv-test.md");
-        write_memory(&paths.memory_dir(), &priv_path, b"secret\n", true).unwrap();
+        let data_mem = paths.data_dir.join("memory");
+        let priv_path = data_mem.join("priv-test.md");
+        write_memory(&paths.memory_dir(), Some(&data_mem), &priv_path, b"secret\n", true).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        // Finding 2: sibling path outside memory_root under ~/.agents must be refused.
+        let evil = paths.home.join(".agents/skills/evil.md");
+        assert!(write_memory(&paths.memory_dir(), None, &evil, b"bad\n", false).is_err());
+        assert!(write_memory(&paths.memory_dir(), Some(&paths.home.join(".agents")), &evil, b"bad\n", false).is_err());
+        assert!(!evil.exists());
+        // Finding 6: 245-byte filename must not fail with ENAMETOOLONG on temp file.
+        let long_name = format!("{}.md", "a".repeat(242));
+        let long_path = paths.memory_dir().join(&long_name);
+        write_memory(&paths.memory_dir(), None, &long_path, b"ok\n", false).unwrap();
+        assert_eq!(fs::read(&long_path).unwrap(), b"ok\n");
     }
 
     #[test]

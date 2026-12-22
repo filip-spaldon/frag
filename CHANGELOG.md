@@ -102,7 +102,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   than half as long.
 - `frag mcp`: `project_brief` names only sessions and notes of this project, `skill_read` reads a
   team's skill in that team's folder or by the team's name, and secrets are removed before texts are
-  cut. A handoff also says which background commands were still running.
+  cut. A handoff also names the background commands that were not seen to end.
 
 ### Removed
 - The old Crew engine, console, role settings and client-side crew snapshot sharing are paused

@@ -141,7 +141,7 @@ pub fn capture_session_zero_llm(
     let short_id = short_session_id(&session.id);
 
     let project = if session.cwd.trim().is_empty() {
-        ProjectScope { keys: Vec::new(), slug: "global".to_string() }
+        ProjectScope { slug: "global".to_string(), ..Default::default() }
     } else {
         resolve_project(Path::new(&session.cwd), &paths.home)
     };
@@ -484,7 +484,7 @@ pub fn extract_session_llm(
     let max_item_id = items.iter().map(|it| it.id).max().unwrap_or(0);
 
     let project = if session.cwd.trim().is_empty() {
-        ProjectScope { keys: Vec::new(), slug: "global".to_string() }
+        ProjectScope { slug: "global".to_string(), ..Default::default() }
     } else {
         resolve_project(Path::new(&session.cwd), &paths.home)
     };
@@ -634,6 +634,7 @@ pub fn consolidate_project(
         let proj_scope = ProjectScope {
             keys: if proj_slug == "global" { Vec::new() } else { vec![proj_slug.clone()] },
             slug: proj_slug.clone(),
+            ..Default::default()
         };
         let existing = load_existing_memory_catalog(store, &proj_scope, "personal", EXISTING_CATALOG_LIMIT)?;
 
@@ -1627,16 +1628,14 @@ fn origin_row(store: &Store, origin_session: Option<&str>) -> Option<SessionRow>
     })
 }
 
-fn is_private_team_session(store: &Store, origin_session: Option<&str>) -> bool {
+fn team_publish_workspace(store: &Store, origin_session: Option<&str>) -> Option<String> {
     origin_row(store, origin_session)
-        .is_some_and(|s| s.share_mode == "private" && !s.workspace.eq_ignore_ascii_case("personal"))
-}
-
-fn lookup_session_workspace(store: &Store, origin_session: Option<&str>) -> String {
-    origin_row(store, origin_session)
+        .filter(|s| {
+            s.share_mode != "private"
+                && !s.workspace.trim().is_empty()
+                && !s.workspace.eq_ignore_ascii_case("personal")
+        })
         .map(|s| s.workspace)
-        .filter(|w| !w.trim().is_empty())
-        .unwrap_or_else(|| "personal".to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1651,22 +1650,11 @@ fn apply_candidates(
     dry_run: bool,
     report: &mut CaptureReport,
 ) {
-    let mut session_workspace = lookup_session_workspace(store, origin_session);
-    // A private session of a team workspace: its notes stay on this machine.
-    let local_only;
-    let mut cfg = cfg;
-    if is_private_team_session(store, origin_session) {
-        let mut without = cfg.clone();
-        without.workspaces = Default::default();
-        local_only = without;
-        cfg = &local_only;
-        session_workspace = "personal".into();
-    }
-    let is_team_ws = !session_workspace.eq_ignore_ascii_case("personal");
+    let team_workspace = team_publish_workspace(store, origin_session);
 
     for cand in candidates {
         let scope = resolve_candidate_scope(&cand.scope, default_scope);
-        if is_team_ws {
+        if let Some(ref session_workspace) = team_workspace {
             if !matches!(cand.action.as_str(), "create" | "supersede") {
                 continue;
             }
@@ -1681,7 +1669,7 @@ fn apply_candidates(
                 .workspaces
                 .remote
                 .iter()
-                .find(|w| w.name.eq_ignore_ascii_case(&session_workspace))
+                .find(|w| w.name.eq_ignore_ascii_case(session_workspace))
             else {
                 report.skipped += 1;
                 continue;
@@ -3117,5 +3105,18 @@ mod tests {
         apply_candidates(&store, &paths, &cfg, &[candidate], "project:app", Some(Path::new("/w/app")), Some(&sid), false, &mut report);
         assert_eq!(report.notes_created, 1, "{:?}", report.errors);
         assert!(hub.accept().is_err(), "a private session reached the team");
+    }
+
+    #[test]
+    fn team_publish_workspace_only_returns_shared_team_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let personal = store.create_session_in("P", "/p", "frag", "personal", "private").unwrap();
+        let private_team = store.create_session_in("PT", "/p", "frag", "eng", "private").unwrap();
+        let shared_team = store.create_session_in("ST", "/p", "frag", "eng", "ro").unwrap();
+
+        assert_eq!(team_publish_workspace(&store, None), None);
+        assert_eq!(team_publish_workspace(&store, Some(&personal)), None);
+        assert_eq!(team_publish_workspace(&store, Some(&private_team)), None);
+        assert_eq!(team_publish_workspace(&store, Some(&shared_team)).as_deref(), Some("eng"));
     }
 }

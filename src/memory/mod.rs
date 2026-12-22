@@ -127,6 +127,9 @@ impl fmt::Display for MemoryStatus {
 pub struct ProjectScope {
     pub keys: Vec<String>,
     pub slug: String,
+    /// Below ~/Work: the notes of ~/Work itself belong here too. No key, so that a team bound to
+    /// ~/Work gets nothing from the folders below it.
+    pub under_work: bool,
 }
 
 /// Resolves the project identity for `cwd`, walking up to the nearest git root (supporting both
@@ -134,8 +137,9 @@ pub struct ProjectScope {
 /// slugs, and home-relative path keys.
 pub fn resolve_project(cwd: &Path, home: &Path) -> ProjectScope {
     let mut keys = Vec::new();
-    let work_dir = home.join("Work");
-    let under_work = cwd == work_dir || cwd.starts_with(&work_dir);
+    let work = home.join("Work");
+    let is_work = cwd == work;
+    let under_work = !is_work && cwd.starts_with(&work);
 
     if let Some((repo_root, config_path)) = find_git_root(cwd) {
         let slug = basename_slug(&repo_root);
@@ -154,21 +158,21 @@ pub fn resolve_project(cwd: &Path, home: &Path) -> ProjectScope {
             push_unique(&mut keys, slug.clone());
         }
         push_unique(&mut keys, path_key(&repo_root, home));
-        if under_work {
+        if is_work {
             push_unique(&mut keys, "work".to_string());
             push_unique(&mut keys, "path:~/Work".to_string());
         }
-        return ProjectScope { keys, slug };
+        return ProjectScope { keys, slug, under_work };
     }
 
     let slug = basename_slug(cwd);
     push_unique(&mut keys, slug.clone());
     push_unique(&mut keys, path_key(cwd, home));
-    if under_work {
+    if is_work {
         push_unique(&mut keys, "work".to_string());
         push_unique(&mut keys, "path:~/Work".to_string());
     }
-    ProjectScope { keys, slug }
+    ProjectScope { keys, slug, under_work }
 }
 
 fn push_unique(keys: &mut Vec<String>, val: String) {
@@ -463,8 +467,9 @@ mod tests {
         let w2 = resolve_project(&work_sub, home);
         assert_eq!(w2.slug, "flea-task");
         assert!(w2.keys.contains(&"flea-task".to_string()));
-        assert!(w2.keys.contains(&"work".to_string()));
         assert!(w2.keys.contains(&"path:~/Work/flea-task".to_string()));
-        assert!(w2.keys.contains(&"path:~/Work".to_string()));
+        assert!(!w2.keys.contains(&"work".to_string()));
+        assert!(!w2.keys.contains(&"path:~/Work".to_string()));
+        assert!(w2.under_work && !w1.under_work);
     }
 }

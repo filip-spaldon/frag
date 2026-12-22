@@ -1439,8 +1439,8 @@ impl App {
     /// Refreshes local transcripts and syncs the active remote workspace (`R` in remote workspace).
     pub fn refresh_with_workspace_sync(&mut self) {
         self.refresh();
-        self.nudge_sync();
         if self.workspace == "personal" {
+            self.nudge_sync();
             return;
         }
         match workspace::sync_all_workspaces(
@@ -1450,16 +1450,27 @@ impl App {
             Some(&self.workspace),
         ) {
             Ok(reports) => {
+                let queue = sync::flush_now(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &self.workspace);
                 self.reload();
                 if let Some(r) = reports.first() {
                     let assets = if r.assets_updated { ", assets updated" } else { "" };
-                    self.info(format!(
+                    let summary = format!(
                         "synced {}: {} note(s), {} session(s){assets}",
                         r.workspace, r.notes_synced, r.sessions_synced
-                    ));
+                    );
+                    match queue {
+                        Ok(q) if q.stopped.is_some() => self.error(q.stopped.unwrap()),
+                        Ok(q) if !q.problems.is_empty() => self.error(format!("{summary}; {}", q.problems.join("; "))),
+                        Ok(_) => self.info(summary),
+                        Err(e) => self.error(format!("{summary}; queue failed: {e:#}")),
+                    }
                 }
             }
-            Err(e) => self.error(format!("sync failed: {e:#}")),
+            Err(e) => {
+                let _ = sync::flush_now(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &self.workspace);
+                self.reload();
+                self.error(format!("sync failed: {e:#}"));
+            }
         }
     }
 
@@ -2092,19 +2103,27 @@ impl App {
             return;
         }
         if s.sync_status == "secret_blocked" {
-            let findings_summary = {
-                let meta = workspace::load_workspace_state(&self.ctx.paths, &s.workspace);
-                let fw = workspace::build_firewall(&meta.extra_patterns, &self.ctx.cfg.memory.redact_patterns);
-                workspace::build_session_turns_from_store(&self.ctx.store, &s.id)
-                    .ok()
-                    .and_then(|(title, summary, turns)| {
-                        workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, false)
-                            .ok()
-                            .and_then(Result::err)
-                    })
-                    .filter(|findings| !findings.is_empty())
-                    .map(|findings| findings.join(", "))
-            };
+            let findings_summary = sync::blocked_reason(&self.ctx.store, &s.workspace, &s.id)
+                .ok()
+                .flatten()
+                .filter(|r| !r.trim().is_empty())
+                .or_else(|| {
+                    let meta = workspace::load_workspace_state(&self.ctx.paths, &s.workspace);
+                    let fw = workspace::build_firewall(&meta.extra_patterns, &self.ctx.cfg.memory.redact_patterns);
+                    let home = self.ctx.paths.home.to_string_lossy();
+                    workspace::build_session_turns_from_store(&self.ctx.store, &s.id)
+                        .ok()
+                        .and_then(|(mut title, mut summary, mut turns)| {
+                            for text in [&mut title, &mut summary].into_iter().chain(turns.iter_mut().map(|t| &mut t.text)) {
+                                *text = sync::shorten_home(text, &home);
+                            }
+                            workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, false)
+                                .ok()
+                                .and_then(Result::err)
+                        })
+                        .filter(|findings| !findings.is_empty())
+                        .map(|findings| findings.join(", "))
+                });
             self.dialog = Some(Dialog::ShareSession(ShareSessionForm {
                 sid: s.id,
                 title: s.title,
@@ -3144,6 +3163,7 @@ impl App {
             KeyCode::Char('n') if f.tab == Tab::Crew => self.name_role(&mut f),
             KeyCode::Char('c') if f.tab == Tab::Crew => self.name_copy(&mut f),
             KeyCode::Char('x') if f.tab == Tab::Crew => self.ask_removal(&mut f),
+            KeyCode::Char('x') if f.tab == Tab::Workspaces => self.ask_workspace_removal(&mut f),
             KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewRole { .. })) => {
                 self.open_role(&mut f);
             }
@@ -3347,22 +3367,34 @@ impl App {
                     };
                     match workspace::sync_all_workspaces(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, target) {
                         Ok(reports) => {
+                            let mut problems = Vec::new();
+                            for r in &reports {
+                                match sync::flush_now(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &r.workspace) {
+                                    Ok(q) => problems.extend(q.stopped.into_iter().chain(q.problems)),
+                                    Err(err) => problems.push(format!("{}: {err:#}", r.workspace)),
+                                }
+                            }
                             f.reload(&self.ctx);
                             self.reload();
-                            if reports.len() == 1 {
+                            let summary = if reports.len() == 1 {
                                 let r = &reports[0];
                                 let assets = if r.assets_updated { ", assets updated" } else { "" };
-                                self.info(format!(
+                                format!(
                                     "synced {}: {} note(s), {} session(s){assets}",
                                     r.workspace, r.notes_synced, r.sessions_synced
-                                ));
+                                )
                             } else {
                                 let notes: usize = reports.iter().map(|r| r.notes_synced).sum();
                                 let sessions: usize = reports.iter().map(|r| r.sessions_synced).sum();
-                                self.info(format!(
+                                format!(
                                     "synced {} workspace(s): {notes} note(s), {sessions} session(s)",
                                     reports.len()
-                                ));
+                                )
+                            };
+                            if problems.is_empty() {
+                                self.info(summary);
+                            } else {
+                                self.error(format!("{summary}; {}", problems.join("; ")));
                             }
                         }
                         Err(err) => self.error(format!("sync failed: {err:#}")),
@@ -3462,6 +3494,13 @@ impl App {
         }
     }
 
+    fn ask_workspace_removal(&mut self, f: &mut SettingsForm) {
+        if let Some(settings::Kind::Workspace { name, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
+            let pending_removals = sync::pending_removals(&self.ctx.store, &name).unwrap_or(0);
+            f.ask = Some(Ask::RemoveWorkspace { name, pending_removals });
+        }
+    }
+
     fn ask_removal(&mut self, f: &mut SettingsForm) {
         match f.entries.get(f.sel).map(|e| e.kind.clone()) {
             Some(settings::Kind::CrewRole { role, .. }) if role == COORDINATOR => self.error("the coordinator cannot be removed"),
@@ -3499,6 +3538,21 @@ impl App {
                         } else {
                             format!("removed crew {crew}")
                         });
+                    }
+                    Err(error) => self.error(format!("{error:#}")),
+                }
+            }
+            (Ask::RemoveWorkspace { name, .. }, KeyCode::Char('y')) => {
+                match workspace::remove_workspace(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &name)
+                    .and_then(|()| self.reload_config())
+                {
+                    Ok(()) => {
+                        if self.workspace == name {
+                            self.workspace = "personal".into();
+                        }
+                        f.reload(&self.ctx);
+                        self.reload();
+                        self.info(format!("left {name}; sessions already shared stay with the team"));
                     }
                     Err(error) => self.error(format!("{error:#}")),
                 }

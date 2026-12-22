@@ -570,6 +570,7 @@ pub fn memory_search(
         include_stale: all,
         include_archive: all,
         log_access: false,
+        exclude_other_projects: false,
     };
     let hits = memory::index::query(&ctx.store, &ctx.paths, &ctx.cfg, &opts)?;
     if json {
@@ -1122,7 +1123,7 @@ pub fn workspace_sync(name: Option<String>) -> Result<()> {
             r.notes_synced,
             r.sessions_synced,
         );
-        let queue = sync::flush(&ctx.store, &ctx.paths, &ctx.cfg, &r.workspace)?;
+        let queue = sync::flush_now(&ctx.store, &ctx.paths, &ctx.cfg, &r.workspace)?;
         for problem in queue.stopped.iter().chain(&queue.problems) {
             println!("  {}", plain(problem));
         }
@@ -1131,9 +1132,54 @@ pub fn workspace_sync(name: Option<String>) -> Result<()> {
 }
 
 pub fn workspace_rm(name: String) -> Result<()> {
+    use std::io::IsTerminal;
     let ctx = Ctx::open()?;
-    workspace::remove_workspace(&ctx.store, &ctx.paths, &ctx.cfg, &name)?;
-    println!("removed workspace '{}'", plain(&name));
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    workspace_rm_io(&ctx, &name, interactive, &mut stdin, &mut stdout)
+}
+
+fn workspace_rm_io(
+    ctx: &Ctx,
+    name: &str,
+    interactive: bool,
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    let trimmed = name.trim();
+    let pending = sync::pending_removals(&ctx.store, trimmed)?;
+    if pending > 0 {
+        let noun = if pending == 1 { "session" } else { "sessions" };
+        let verb = if pending == 1 { "is" } else { "are" };
+        let stays = if pending == 1 { "it stays" } else { "they stay" };
+        if !interactive {
+            bail!(
+                "{pending} private {noun} still {verb} waiting to be removed from '{}'; leaving now means {stays} on the server. Run `frag workspace sync {}` first, or run this in a terminal to confirm.",
+                plain(trimmed),
+                plain(trimmed),
+            );
+        }
+        writeln!(
+            out,
+            "{pending} private {noun} still {verb} waiting to be removed from '{}'; if you leave now, {stays} on the server.",
+            plain(trimmed),
+        )?;
+        write!(out, "Leave anyway? [y/N] ")?;
+        out.flush()?;
+        let mut ans = String::new();
+        input.read_line(&mut ans)?;
+        let ans = ans.trim();
+        if !ans.eq_ignore_ascii_case("y") && !ans.eq_ignore_ascii_case("yes") {
+            bail!("aborted; nothing was changed");
+        }
+    }
+    workspace::remove_workspace(&ctx.store, &ctx.paths, &ctx.cfg, trimmed)?;
+    writeln!(
+        out,
+        "left workspace '{}'; sessions already shared stay with the team",
+        plain(trimmed),
+    )?;
     Ok(())
 }
 
@@ -1787,5 +1833,55 @@ mod tests {
         assert!(format!("{err:#}").contains("offline-ws"), "{err:#}");
         let synced = std::fs::read_to_string(workspace::workspace_instructions_path(&paths, "online-ws")).unwrap();
         assert!(synced.contains("Online synced rule."), "{synced}");
+    }
+
+    #[test]
+    fn workspace_rm_warns_and_blocks_when_removals_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws = config::RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: "http://127.0.0.1:1".into(),
+            role: "rw".into(),
+            projects: vec!["app".into()],
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        let sid = store.create_session_in("Pending removal", "/p/app", "frag", "eng", "private").unwrap();
+        store.conn.execute(
+            "INSERT INTO outbox (workspace, kind, key, want, rev, sent_json) VALUES ('eng', 'session', ?1, 'removed', 2, '{\"rev\":1}')",
+            [&sid],
+        ).unwrap();
+        let ctx = Ctx { paths: paths.clone(), cfg, store };
+
+        // Non-interactive: refuses, names count + stays on server + what to do; leaves workspace untouched.
+        let mut out = Vec::new();
+        let err = workspace_rm_io(&ctx, "eng", false, &mut &b""[..], &mut out).unwrap_err().to_string();
+        assert!(err.contains("1 private session") && err.contains("stays on the server") && err.contains("frag workspace sync eng"), "{err}");
+        assert!(config::load_workspace_tokens(&paths).contains_key("eng"));
+
+        // Interactive decline: warns and leaves workspace untouched.
+        let mut out = Vec::new();
+        let err = workspace_rm_io(&ctx, "eng", true, &mut &b"n\n"[..], &mut out).unwrap_err().to_string();
+        let prompt = String::from_utf8(out).unwrap();
+        assert!(prompt.contains("1 private session") && prompt.contains("stays on the server"), "{prompt}");
+        assert!(err.contains("aborted"), "{err}");
+        assert!(config::load_workspace_tokens(&paths).contains_key("eng"));
+
+        // Interactive confirm: leaves workspace, clears outbox, resets session, says shared stays with team.
+        let mut out = Vec::new();
+        workspace_rm_io(&ctx, "eng", true, &mut &b"y\n"[..], &mut out).unwrap();
+        let reply = String::from_utf8(out).unwrap();
+        assert!(reply.contains("stay with the team"), "{reply}");
+        assert!(!config::load_workspace_tokens(&paths).contains_key("eng"));
+        let sess = ctx.store.session(&sid).unwrap();
+        assert_eq!((sess.workspace.as_str(), sess.share_mode.as_str()), ("personal", "private"));
+        let left: i64 = ctx.store.conn.query_row("SELECT COUNT(*) FROM outbox WHERE workspace='eng'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 }

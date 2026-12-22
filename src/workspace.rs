@@ -1514,8 +1514,18 @@ pub fn remove_workspace(store: &Store, paths: &Paths, cfg: &Config, name: &str) 
         [trimmed],
         |r| r.get(0),
     )?;
+    let local_sess: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE workspace = ?1",
+        [trimmed],
+        |r| r.get(0),
+    )?;
+    let outbox_rows: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM outbox WHERE workspace = ?1",
+        [trimmed],
+        |r| r.get(0),
+    )?;
 
-    if !in_cfg && !in_tokens && cached_notes == 0 && cached_sess == 0 {
+    if !in_cfg && !in_tokens && cached_notes == 0 && cached_sess == 0 && local_sess == 0 && outbox_rows == 0 {
         bail!("workspace '{trimmed}' is not configured");
     }
 
@@ -1531,6 +1541,18 @@ pub fn remove_workspace(store: &Store, paths: &Paths, cfg: &Config, name: &str) 
     let tx = store.immediate_tx()?;
     tx.execute("DELETE FROM memory_pages WHERE workspace = ?1", [trimmed])?;
     tx.execute("DELETE FROM shared_sessions_cache WHERE workspace = ?1", [trimmed])?;
+    tx.execute("DELETE FROM outbox WHERE workspace = ?1", [trimmed])?;
+    tx.execute(
+        "UPDATE sessions
+         SET workspace = 'personal',
+             share_mode = 'private',
+             remote_snap_id = NULL,
+             remote_version = 0,
+             last_synced_item_id = 0,
+             sync_status = ''
+         WHERE workspace = ?1",
+        [trimmed],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1757,6 +1779,21 @@ pub enum AutoPublishOutcome {
     Skipped,
 }
 
+/// The effective `auto_publish` mode for `ws`: the stricter of the local config and the last
+/// synced server setting (`Manual` > `Review` > `Live`).
+pub fn effective_auto_publish(paths: &Paths, ws: &RemoteWorkspaceCfg) -> AutoPublishMode {
+    let rank = |m: AutoPublishMode| match m {
+        AutoPublishMode::Live => 0u8,
+        AutoPublishMode::Review => 1,
+        AutoPublishMode::Manual => 2,
+    };
+    let server = AutoPublishMode::parse(&load_workspace_state(paths, &ws.name).auto_publish);
+    match server {
+        Some(srv) if rank(srv) > rank(ws.auto_publish) => srv,
+        _ => ws.auto_publish,
+    }
+}
+
 /// Runs Gate 1 `ScanPolicy::Strict` and auto-publishes to `frag-server` when eligible.
 /// NEVER makes a network call if any secret is detected.
 pub fn try_auto_publish_note_detailed(
@@ -1766,7 +1803,7 @@ pub fn try_auto_publish_note_detailed(
     ws: &RemoteWorkspaceCfg,
     input: PublishNoteInput,
 ) -> AutoPublishDetail {
-    if ws.auto_publish == AutoPublishMode::Manual {
+    if effective_auto_publish(paths, ws) == AutoPublishMode::Manual {
         return AutoPublishDetail::Skipped;
     }
     let Some(role) = AccessRole::parse(&ws.role) else {
@@ -2157,7 +2194,7 @@ pub(crate) fn scan_local_snapshot_detailed(
 pub fn workspace_of_new_session(cfg: &Config, paths: &Paths, cwd: &Path, started_at: i64) -> Option<String> {
     let ws = cfg.workspace_for(&crate::memory::resolve_project(cwd, &paths.home).keys)?;
     let writes = matches!(AccessRole::parse(&ws.role), Some(AccessRole::Rw | AccessRole::Admin));
-    if !writes || ws.auto_publish == AutoPublishMode::Manual {
+    if !writes || effective_auto_publish(paths, ws) == AutoPublishMode::Manual {
         return None;
     }
     let joined = load_workspace_state(paths, &ws.name).joined_at?;
@@ -5096,5 +5133,178 @@ mod tests {
         assert!(!ws_dir.exists(), "workspaces/<ws> should be removed");
         assert!(legacy_env_dir.exists(), "legacy env-ws/<ws> must stay untouched");
         assert!(!gen_dir.exists(), "generated/ws/<ws> should be removed");
+    }
+
+    #[test]
+    fn leaving_workspace_clears_outbox_and_resets_sessions_before_rejoin() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let app = dir.path().join("Projects/app");
+        fs::create_dir_all(app.join(".git")).unwrap();
+
+        let put_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let put_count_srv = put_count.clone();
+        let server = MockHttpServer::spawn(move |method, path| match (method, path) {
+            ("GET", "/admin/api/me") => (200, json!({"authenticated":true,"role":"rw","username":"ann"}).to_string()),
+            ("GET", "/admin/api/workspaces") => (200, json!({"workspaces":[{"id":"eng","name":"eng","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string()),
+            ("GET", p) if p.starts_with("/v1/workspaces/eng/notes") => (200, json!({"notes":[]}).to_string()),
+            ("GET", p) if p.starts_with("/v1/workspaces/eng/sessions") => (200, json!({"sessions":[]}).to_string()),
+            ("GET", "/v1/workspaces/eng/assets") => (404, "{}".to_string()),
+            ("PUT", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => {
+                put_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (200, json!({"id":"snap-1","version":1}).to_string())
+            }
+            _ => (404, "{}".to_string()),
+        });
+
+        let cfg = Config::load(&paths).unwrap();
+        join_workspace(&store, &paths, &cfg, JoinOpts {
+            url: format!("http://{}", server.addr),
+            workspace: "eng".into(),
+            token: "frag_ws_testtoken1234567890".into(),
+            topics: Vec::new(),
+            projects: vec!["app".into()],
+            ca_cert: None,
+            allow_insecure_http: true,
+        }).unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        // Session S binds to eng and syncs.
+        let sid = store.create_session_in("Bound session", &app.to_string_lossy(), "frag", "eng", "ro").unwrap();
+        let seg = store.upsert_segment(&crate::store::SegmentUpsert {
+            agent: crate::model::AgentKind::Claude,
+            native_id: "s1",
+            transcript_path: "/tmp/s1.jsonl",
+            cwd: &app.to_string_lossy(),
+            meta: &crate::model::SegmentMeta {
+                started_at: Some(now_ms() - 60_000),
+                last_activity_at: Some(now_ms() - 60_000),
+                ..Default::default()
+            },
+        }).unwrap();
+        store.attach_segment(&seg, &sid).unwrap();
+        store.insert_items(&seg, &[
+            crate::model::ParsedItem { source_ref: "u1".into(), kind: ItemKind::User, text: Some("hello team".into()), tool: None, ts: Some(now_ms() - 60_000), starts_turn: true },
+            crate::model::ParsedItem { source_ref: "a1".into(), kind: ItemKind::Assistant, text: Some("team answer".into()), tool: None, ts: Some(now_ms() - 60_000), starts_turn: false },
+        ]).unwrap();
+        store.refresh_segment_stats(&seg).unwrap();
+        sync::share(&store, &sid, "eng").unwrap();
+        assert_eq!(sync::flush(&store, &paths, &cfg, "eng").unwrap().sent, 1);
+        assert_eq!(put_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // User leaves eng.
+        remove_workspace(&store, &paths, &cfg, "eng").unwrap();
+        let outbox_left: i64 = store.conn.query_row("SELECT COUNT(*) FROM outbox WHERE workspace='eng'", [], |r| r.get(0)).unwrap();
+        assert_eq!(outbox_left, 0, "outbox rows must be deleted on leave");
+        let after = store.session(&sid).unwrap();
+        assert_eq!(after.workspace, "personal");
+        assert_eq!(after.share_mode, "private");
+        assert_eq!(after.remote_snap_id, None);
+        assert_eq!(after.remote_version, 0);
+        assert_eq!(after.last_synced_item_id, 0);
+        assert_eq!(after.sync_status, "");
+
+        // User adds private turns while disconnected, then re-joins eng without --project.
+        store.insert_items(&seg, &[
+            crate::model::ParsedItem { source_ref: "u2".into(), kind: ItemKind::User, text: Some("private turn while disconnected".into()), tool: None, ts: Some(now_ms() - 30_000), starts_turn: true },
+        ]).unwrap();
+        store.refresh_segment_stats(&seg).unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        join_workspace(&store, &paths, &cfg, JoinOpts {
+            url: format!("http://{}", server.addr),
+            workspace: "eng".into(),
+            token: "frag_ws_testtoken1234567890".into(),
+            topics: Vec::new(),
+            projects: Vec::new(),
+            ca_cert: None,
+            allow_insecure_http: true,
+        }).unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        assert_eq!(sync::flush(&store, &paths, &cfg, "eng").unwrap().sent, 0);
+        assert_eq!(put_count.load(std::sync::atomic::Ordering::SeqCst), 1, "re-join must not upload old session");
+        drop(server.finish());
+    }
+
+    #[test]
+    fn subdir_under_work_does_not_bind_to_work_umbrella_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let work = dir.path().join("Work");
+        let personal_repo = work.join("personal-notes");
+        let scratch = work.join("scratch");
+        fs::create_dir_all(personal_repo.join(".git")).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+
+        for project_key in ["work", "path:~/Work"] {
+            let mut cfg = Config::default();
+            cfg.workspaces.remote.push(RemoteWorkspaceCfg {
+                name: "eng".into(),
+                url: "http://127.0.0.1:1".into(),
+                projects: vec![project_key.into()],
+                role: "rw".into(),
+                auto_publish: AutoPublishMode::Live,
+                ..Default::default()
+            });
+            save_workspace_state(&paths, "eng", WorkspaceRuntimeMeta { joined_at: Some(1_000), ..Default::default() }).unwrap();
+            assert_eq!(workspace_of_new_session(&cfg, &paths, &personal_repo, 2_000), None, "{project_key}: git repo under ~/Work");
+            assert_eq!(workspace_of_new_session(&cfg, &paths, &scratch, 2_000), None, "{project_key}: folder under ~/Work");
+            assert_eq!(workspace_of_new_session(&cfg, &paths, &work, 2_000).as_deref(), Some("eng"), "{project_key}: ~/Work itself");
+        }
+    }
+
+    #[test]
+    fn server_manual_auto_publish_blocks_session_binding_and_auto_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let app = dir.path().join("Projects/app");
+        fs::create_dir_all(app.join(".git")).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            projects: vec!["app".into()],
+            role: "rw".into(),
+            auto_publish: AutoPublishMode::Live,
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(ws.clone());
+        config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+        save_workspace_state(&paths, "eng", WorkspaceRuntimeMeta {
+            joined_at: Some(1_000),
+            auto_publish: "manual".into(),
+            ..Default::default()
+        }).unwrap();
+
+        assert_eq!(workspace_of_new_session(&cfg, &paths, &app, 2_000), None);
+        let note_out = try_auto_publish_note_detailed(&store, &paths, &cfg, &ws, PublishNoteInput {
+            title: "Auto note".into(),
+            description: "desc".into(),
+            body: "body".into(),
+            kind: "fact".into(),
+            topics: vec![],
+            tags: vec![],
+            projects: vec!["app".into()],
+            supersedes: vec![],
+            redact: false,
+        });
+        assert_eq!(note_out, AutoPublishDetail::Skipped);
+        assert!(matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
+
+        // Stricter of local and server wins in both directions.
+        let mut local_manual = ws.clone();
+        local_manual.auto_publish = AutoPublishMode::Manual;
+        save_workspace_state(&paths, "eng", WorkspaceRuntimeMeta { auto_publish: "live".into(), ..Default::default() }).unwrap();
+        assert_eq!(effective_auto_publish(&paths, &local_manual), AutoPublishMode::Manual);
+        save_workspace_state(&paths, "eng", WorkspaceRuntimeMeta { auto_publish: "review".into(), ..Default::default() }).unwrap();
+        assert_eq!(effective_auto_publish(&paths, &ws), AutoPublishMode::Review);
     }
 }

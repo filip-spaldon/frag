@@ -48,6 +48,9 @@ pub struct QueryOpts {
     pub include_stale: bool,
     pub include_archive: bool,
     pub log_access: bool,
+    /// When true, personal notes marked for another project are excluded (project-matching and
+    /// global personal notes stay).
+    pub exclude_other_projects: bool,
 }
 
 impl Default for QueryOpts {
@@ -65,6 +68,7 @@ impl Default for QueryOpts {
             include_stale: false,
             include_archive: false,
             log_access: true,
+            exclude_other_projects: false,
         }
     }
 }
@@ -1690,7 +1694,7 @@ fn evaluate_page_eligibility(
     // Scope filter & multiplier
     let page_projects = load_page_projects(conn, &page.path)?;
     let scope_mult = if page.workspace == "personal" {
-        let Some(mult) = compute_scope_mult(&opts.scope, page, &page_projects, proj_scope) else {
+        let Some(mult) = compute_scope_mult(&opts.scope, page, &page_projects, proj_scope, opts.exclude_other_projects) else {
             return Ok(None);
         };
         mult
@@ -1751,9 +1755,13 @@ fn compute_scope_mult(
     page: &PageRow,
     page_projects: &[String],
     proj_scope: Option<&ProjectScope>,
+    exclude_other_projects: bool,
 ) -> Option<f64> {
     let is_global = page.scope == "global" && page_projects.is_empty();
-    let matches_project = proj_scope.is_some_and(|ps| page_matches_project(page, page_projects, ps));
+    let matches_project = proj_scope.is_some_and(|ps| {
+        page_matches_project(page, page_projects, ps)
+            || ps.under_work && !exclude_other_projects && page.scope.eq_ignore_ascii_case("project:work")
+    });
 
     match req_scope.trim().to_ascii_lowercase().as_str() {
         "global" => is_global.then_some(1.0),
@@ -1779,6 +1787,8 @@ fn compute_scope_mult(
                 Some(1.6)
             } else if is_global {
                 Some(1.0)
+            } else if exclude_other_projects {
+                None
             } else {
                 Some(0.35)
             }
@@ -2627,6 +2637,21 @@ mod tests {
         let cfg = Config::default();
         let store = Store::open(&paths.db).unwrap();
         (dir, paths, cfg, store)
+    }
+
+    #[test]
+    fn notes_of_work_reach_the_folders_below_it_but_no_team_brief() {
+        let text = String::new;
+        let page = PageRow {
+            scope: "project:work".into(), tier: MemoryTier::Curated, path: text(), id: text(), title: text(), description: text(),
+            kind: text(), agent: text(), status: text(), pinned: false, is_index: false, salience: 0.0, modified_at: 0,
+            expires_at: None, origin_session: None, body: text(), workspace: text(), author: text(), confirmations: 0, verified_at: None,
+        };
+        let scope = |dir: &str| crate::memory::resolve_project(Path::new(dir), Path::new("/home/u"));
+        let (task, other) = (scope("/home/u/Work/flea"), scope("/home/u/Projects/flea"));
+        assert_eq!(compute_scope_mult("auto", &page, &[], Some(&task), false), Some(1.6));
+        assert_eq!(compute_scope_mult("auto", &page, &[], Some(&other), false), Some(0.35));
+        assert_eq!(compute_scope_mult("auto", &page, &[], Some(&task), true), None);
     }
 
     #[test]
@@ -3647,6 +3672,7 @@ mod tests {
         let proj = ProjectScope {
             slug: "this-repo".into(),
             keys: vec!["this-repo".into()],
+            ..Default::default()
         };
 
         // Mutable cfg.workspaces.active must NOT bleed into auto resolution.

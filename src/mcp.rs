@@ -291,17 +291,19 @@ impl Server {
         self.team_of(dir).map_or_else(|| "personal".into(), |ws| ws.name.clone())
     }
 
-    /// Whether a private session worked in the project of `dir` in the last day. When that cannot be
-    /// told, yes.
-    fn private_today(&self, dir: &Path, team: &str) -> bool {
+    /// Whether a private or personal session worked in the project of `dir` in the last day.
+    /// When that cannot be told, yes.
+    fn private_today(&self, dir: &Path) -> bool {
         // The first key is the remote when there is one, so worktrees of a repository count as one.
         let project = |dir: &Path| resolve_project(dir, &self.paths.home).keys.into_iter().next();
+        let Some(target) = project(dir) else { return true };
         let since = crate::model::now_ms() - 24 * 60 * 60_000;
-        self.sessions(None, Some(team.into()), 500).map_or(true, |rows| {
-            rows.iter().any(|s| {
-                s.share_mode == "private" && s.last_activity_at.unwrap_or(s.updated_at) >= since && project(Path::new(&s.cwd)) == project(dir)
+        self.store()
+            .and_then(|s| s.private_or_personal_cwds_since(since))
+            .map_or(true, |cwds| {
+                cwds.iter()
+                    .any(|cwd| !cwd.is_empty() && project(Path::new(cwd)).as_deref() == Some(target.as_str()))
             })
-        })
     }
 
     /// Where to look for what teammates shared: the folder's own team, elsewhere every joined one.
@@ -495,9 +497,15 @@ impl Server {
         let scrubber = Scrubber::new(&self.cfg.memory.redact_patterns);
         let clean = |text: &str| one_line(&scrubber.redact(text).0);
 
+        let team = self.team_of(&folder).map(|w| w.name.clone());
         let mut sessions = String::new();
         // A session that was opened and never used says nothing.
-        for s in self.sessions(Some(root), None, usize::MAX)?.iter().filter(|s| s.turns > 0).take(BRIEF_SESSIONS) {
+        for s in self
+            .sessions(Some(root), team.clone(), usize::MAX)?
+            .iter()
+            .filter(|s| s.turns > 0 && (team.is_none() || (s.share_mode != "private" && s.sync_status != "secret_blocked")))
+            .take(BRIEF_SESSIONS)
+        {
             sessions.push_str(&format!("- {}\n", snippet(&clean(&session_line(s)))));
             if let Some(reply) = last_reply(store, &s.id)? {
                 sessions.push_str(&format!("  last reply: {}\n", snippet(&clean(&reply))));
@@ -517,6 +525,7 @@ impl Server {
                     cwd: Some(folder.clone()),
                     agent: self.agent.get(),
                     limit: BRIEF_GOAL_HITS,
+                    exclude_other_projects: team.is_some(),
                     ..Default::default()
                 };
                 memory_index::query(store, &self.paths, &self.cfg, &opts)?
@@ -743,6 +752,7 @@ impl Server {
                 include_stale: args["include_stale"].as_bool().unwrap_or(false),
                 include_archive: args["include_archive"].as_bool().unwrap_or(false),
                 log_access: true,
+                exclude_other_projects: false,
             },
         )?;
         if hits.is_empty() {
@@ -852,15 +862,15 @@ impl Server {
             w if w.eq_ignore_ascii_case("auto") => self
                 .team_of(&folder)
                 .filter(|w| {
-                    w.auto_publish != AutoPublishMode::Manual
+                    workspace::effective_auto_publish(&self.paths, w) != AutoPublishMode::Manual
                         && matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin))
                 })
                 .map(|w| w.name.clone())
-                // Which session calls is not known, so one private session of today keeps them all here.
-                .filter(|ws| {
-                    let private = self.private_today(&folder, ws);
+                // Which session calls is not known, so one private or personal session of today keeps them all here.
+                .filter(|_| {
+                    let private = self.private_today(&folder);
                     if private {
-                        kept = "\nkept on this machine: a session of this folder is private (workspace names the team to share it)";
+                        kept = "\nkept on this machine: a private or personal session worked here today (workspace names the team to share it)";
                     }
                     !private
                 }),
@@ -1888,7 +1898,7 @@ mod tests {
         let s = serving(store, paths, cfg, &cwd.join("src"));
         let write = || text(&rpc_call(&s, "memory_write", json!({"title": "Pelican", "body": "It counts twice."})));
         let kept = write();
-        assert!(kept.contains("saved memory note") && kept.contains("is private"), "{kept}");
+        assert!(kept.contains("saved memory note") && kept.contains("a private or personal session"), "{kept}");
         // Yesterday's private session does not count: the note is for the team (nobody listens here).
         let old = crate::model::now_ms() - 25 * 60 * 60_000;
         s.store().unwrap().conn.execute("UPDATE sessions SET updated_at=?1, created_at=?1", [old]).unwrap();
@@ -2355,5 +2365,156 @@ mod tests {
         assert_eq!(initialize(&s, "claude-code")["serverInfo"]["name"], "frag");
         let out = s.call(&json!({"name":"history_search","arguments":{"query":"x"}}));
         assert!(out["isError"] == true && text(&out).contains("frag reset"), "{}", text(&out));
+    }
+
+    #[test]
+    fn memory_write_stays_local_for_personal_hidden_and_over_500_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Projects/app");
+        std::fs::create_dir_all(app.join(".git")).unwrap();
+        let now = crate::model::now_ms();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(RemoteWorkspaceCfg {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            auto_publish: AutoPublishMode::Live,
+            ..team("eng", &["app"])
+        });
+
+        let assert_stays_local = |label: &str, setup: &dyn Fn(&Store)| {
+            let paths = Paths::with_home(dir.path());
+            paths.ensure().unwrap();
+            config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+            let store = Store::open_in_memory().unwrap();
+            setup(&store);
+            let s = serving(store, paths, cfg.clone(), &app);
+            let res = rpc_call(&s, "memory_write", json!({
+                "title": format!("Note {label}"),
+                "body": "Private work note.",
+                "kind": "fact"
+            }));
+            let out = text(&res);
+            assert_ne!(res["isError"], true, "{label}: {out}");
+            assert!(out.contains("a private or personal session"), "{label}: {out}");
+            assert!(!out.contains("published note to workspace"), "{label}: {out}");
+            assert!(matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock), "{label}: hit server");
+        };
+
+        // 1. Personal session active today in bound folder (workspace = 'personal').
+        let app_s = app.to_string_lossy().to_string();
+        assert_stays_local("personal", &|store| {
+            let sid = add_session(store, AgentKind::Claude, "p1", &app_s, "personal work", "ok", now);
+            assert_eq!(store.session(&sid).unwrap().workspace, "personal");
+        });
+
+        // 2. Newly started private team session still marked hidden='no-reply' during turn 1.
+        assert_stays_local("hidden-private", &|store| {
+            let sid = store.create_session_in("Turn 1", &app_s, "frag", "eng", "private").unwrap();
+            store.conn.execute("UPDATE sessions SET hidden='no-reply', updated_at=?2 WHERE id=?1", rusqlite::params![sid, now]).unwrap();
+        });
+
+        // 3. Over 500 newer sessions in other folders/workspaces must not hide today's private session.
+        assert_stays_local("over-500", &|store| {
+            let sid = add_session(store, AgentKind::Claude, "old-today", &app_s, "mine today", "ok", now - 60_000);
+            store.set_session_workspace(&sid, "eng", "private").unwrap();
+            for i in 0..520 {
+                let other = store.create_session_in(&format!("Other {i}"), "/elsewhere", "frag", "eng", "ro").unwrap();
+                store.conn.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", rusqlite::params![other, now + i]).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn memory_write_honors_server_manual_auto_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Projects/app");
+        std::fs::create_dir_all(app.join(".git")).unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(RemoteWorkspaceCfg {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            auto_publish: AutoPublishMode::Live,
+            ..team("eng", &["app"])
+        });
+        config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+        workspace::save_workspace_state(&paths, "eng", workspace::WorkspaceRuntimeMeta {
+            auto_publish: "manual".into(),
+            ..Default::default()
+        }).unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let s = serving(store, paths, cfg, &app);
+        let res = rpc_call(&s, "memory_write", json!({
+            "title": "Server manual note",
+            "body": "Should stay local because server is manual.",
+            "kind": "fact"
+        }));
+        let out = text(&res);
+        assert_ne!(res["isError"], true, "{out}");
+        assert!(!out.contains("published note to workspace"), "{out}");
+        assert!(matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn team_project_brief_hides_private_sessions_and_other_project_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Projects/app");
+        let other = dir.path().join("Projects/sideproject");
+        std::fs::create_dir_all(app.join(".git")).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(team("eng", &["app"]));
+        let s = fresh(dir.path(), &app, cfg.clone());
+        let store = s.store().unwrap();
+        let root = app.display().to_string();
+
+        let personal_sid = add_session(store, AgentKind::Claude, "pers", &root, "Personal secret", "personal secret reply", 3_000);
+        assert_eq!(store.session(&personal_sid).unwrap().workspace, "personal");
+
+        let priv_sid = add_session(store, AgentKind::Claude, "priv", &root, "Private in eng", "private eng reply", 4_000);
+        store.set_session_workspace(&priv_sid, "eng", "private").unwrap();
+
+        let team_sid = add_session(store, AgentKind::Claude, "team", &root, "Shared team fix", "shared team reply", 2_000);
+        store.set_session_workspace(&team_sid, "eng", "ro").unwrap();
+
+        // Personal note for another project, personal global note, and team note all mention "pelican".
+        let at_other = fresh(dir.path(), &other, Config::default());
+        let r1 = at_other.call(&json!({"name":"memory_write","arguments":{"title":"Sideproject pelican","body":"pelican secret from sideproject","scope":"project"}}));
+        assert_ne!(r1["isError"], true, "{}", text(&r1));
+        let r2 = at_other.call(&json!({"name":"memory_write","arguments":{"title":"Global pelican","body":"pelican global preference","scope":"global"}}));
+        assert_ne!(r2["isError"], true, "{}", text(&r2));
+        workspace::cache_remote_note(store, "eng", &crate::workspace::RemoteNoteRecord {
+            id: "rn_team_pelican".into(),
+            workspace_id: "eng".into(),
+            title: "Team pelican".into(),
+            description: "team pelican rule".into(),
+            body: "team pelican convention".into(),
+            kind: "rule".into(),
+            topics: vec![],
+            tags: vec![],
+            projects: vec!["app".into()],
+            status: "active".into(),
+            author: "bob".into(),
+            confirmations: 1,
+            version: 1,
+            supersedes: vec![],
+            verified_at: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        }).unwrap();
+
+        let out = text(&s.call(&json!({"name":"project_brief","arguments":{"goal":"pelican"}})));
+        assert!(out.contains("Shared team fix") && out.contains("shared team reply"), "{out}");
+        assert!(!out.contains("Personal secret") && !out.contains("personal secret reply"), "{out}");
+        assert!(!out.contains("Private in eng") && !out.contains("private eng reply"), "{out}");
+        assert!(out.contains("Team pelican"), "{out}");
+        assert!(out.contains("Global pelican"), "global personal notes stay: {out}");
+        assert!(!out.contains("Sideproject pelican"), "other-project personal note leaked: {out}");
     }
 }

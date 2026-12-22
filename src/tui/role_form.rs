@@ -13,6 +13,7 @@ pub enum Ask {
     Bypass(String),
     RemoveRole { crew: String, role: String },
     RemoveCrew(String),
+    RemoveWorkspace { name: String, pending_removals: usize },
 }
 
 pub enum NewName {

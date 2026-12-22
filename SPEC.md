@@ -750,10 +750,16 @@ not start hosts yet.
 - `paths.rs` finds the files a command may touch: up to 200 paths it names, or that a script it runs names
   (first 64 KiB, one level). It follows quotes, `~`, variables set in the same line, `cd`, `*` and `?`, and a copy
   into a folder. Symlinks are resolved; `/proc`, `/sys`, `/dev` and `/usr/lib` are left out.
-- `store_allowed` is the one filter before any content is stored. It refuses logins, keys, shell histories, the
-  agents' homes and frag's own folders by name, also behind a symlink, and content the privacy filter flags.
+- `store_allowed` is the one filter before any content is stored or shown. It refuses logins, keys, shell histories, the
+  agents' homes and frag's own folders by name, also behind a symlink, and content the privacy filter flags. The
+  agents' homes are the active ones when the crew is opened, and all `~/.claude-*` and `~/.codex-*`. What a link with a
+  secret name leads to is secret too. Contents that only the user's git holds are checked whole, up to 5 MB, before a
+  job's changes are listed.
+- `fs_safe::read_regular` is the only way to open a file a command named: no links, pipes or devices, and a size limit.
 - `Recorder` (`mod.rs`) follows a job: `begin`, `before` an allowed action and `after` it, `end` with the changed
-  files and moved refs. `wrote` replaces `after` for an edit tool whose exact text is known.
+  files and moved refs. `wrote` replaces `after` for an edit tool whose exact text is known. What it knows of the files
+  is on disk for a restart (`seen.json`, replaced whole). If that cannot be read while a job runs, the job's files are
+  listed as not seen before, without undo. A file counts as new only where frag had looked before the job.
 - **Project in git** (`project.rs`): the files that differ from HEAD, before and after, read with plumbing that
   never writes to `.git`. New contents go to `<data>/snapshots/<session>/project.git`, which reads the repository's
   objects as an alternate. If HEAD moved, the list holds what differs from the new HEAD and what commits made during
@@ -766,16 +772,19 @@ not start hosts yet.
 - **Outside the project**: named paths are captured wherever they are, also from a git project. A named folder with
   more than 1,000 files is only listed, one with more than 20,000 not looked at.
 - **Known places** (`places.rs`): `~/.config`, `~/.local/bin`, `~/.agents`, files directly in home, `/usr/local`, and what
-  symlinks in them lead to inside home, under the real path. Browsers, caches and logs are skipped. For a crew opened
+  symlinks in them lead to inside home, under the real path; directly in home only links to files are followed.
+  Browsers, caches and logs are skipped. All places together hold at most 20,000 files; a place that does not fit is
+  left out. `Recorder::left_out` names every folder where changes can be missed. For a crew opened
   outside git their content is kept up to 1 MB per file; from a git project only names, sizes and times are compared.
   A change there that no action named has `named` false ("also changed").
 - **Store**: everything outside git goes to `<data>/snapshots/places.git`, shared by all crews. A file lock is held from a
   new object until a ref leads to it, and by the prune. When a crew opens, snapshots older than 30 days are deleted
   with their objects.
-- **Undo** outside git restores content and mode of one file, only while it still is what the crew left. It checks
-  that before and after it moves the file aside. An edit between two actions of the job, after it or during the undo
-  is a refusal. A file changed by a command can hold someone else's text too, so frag asks first. Where frag cannot
-  write (root) or never writes (`~/.agents`), it gives the shell command that restores the file.
+- **Undo** outside git restores content and mode of one file, only while it still is what the crew left, with the same
+  permissions. It checks that before and after it moves the file aside. It never deletes a file older than the job. An
+  edit between two actions of the job, after it or during the undo is a refusal. A file changed by a command can hold
+  someone else's text too, so frag asks first. Where frag cannot write (root) or never writes (`~/.agents`), it gives
+  the shell command that restores the file.
 
 - **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one classifier and decision table
   for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`: `read`, `tests`,

@@ -403,6 +403,10 @@ impl Store {
         Ok(store)
     }
 
+    pub(crate) fn read_tx(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?)
+    }
+
     pub fn immediate_tx(&self) -> Result<Transaction<'_>> {
         Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?)
     }
@@ -1367,14 +1371,15 @@ impl Store {
     }
 
     /// Folders (`SESSION_CWD`) of active or archived sessions that are private or personal and
-    /// had activity at or after `since` (across all workspaces and visibilities, with no row cap).
+    /// had activity at or after `since`, together with recent or still-open private starts.
     pub fn private_or_personal_cwds_since(&self, since: i64) -> Result<Vec<String>> {
         let sql = format!(
             "SELECT DISTINCT {SESSION_CWD}
              FROM sessions s
              WHERE s.status IN ('active', 'archived')
                AND (s.share_mode = 'private' OR s.workspace = 'personal')
-               AND COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) >= ?1"
+               AND COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) >= ?1
+             UNION SELECT cwd FROM private_starts WHERE started_at >= ?1 OR ended_at >= ?1 OR ended_at IS NULL"
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map([since], |r| r.get::<_, String>(0))?;

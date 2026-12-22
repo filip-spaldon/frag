@@ -5,6 +5,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- Team withdrawals stay pending until frag-server confirms them for the server and actor that
+  uploaded the session. Leaving checks pending withdrawals before removing the workspace.
+- Starting an agent in a background host keeps keyboard input and redraws responsive during team sync.
+- Team briefs keep private goals local and use saved copies only for the same bound project and server
+  during temporary outages. Briefs allow 6,000 characters and identify teammate-authored skills.
+- Server backups publish without overwriting existing paths. Restore creates a fresh database.
 - A session held back by a private start is no longer shared because its agent changed folder, and
   one you trashed meanwhile is never shared.
 - A teammate's words are quoted and named as data also in the history tools and `frag show`; their
@@ -39,7 +45,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   from `crates/frag-server/docker-compose.yml` and `.env.example` with the version-tagged published
   image (`v<version>`), removes the unused bundled Ollama service, and writes a matching `README.md`.
 - Team briefs for every agent: in a team-bound folder `project_brief` fetches the server's brief
-  (at most 2 s wait, fixed 4 KiB limit, secrets filtered, quoted as data from teammates) or offline
+  (at most 2 s wait, 6,000-character limit, secrets filtered, quoted as data from teammates) or offline
   returns the last copy stored in frag's database with its age (`from 3 h ago`). A crew's
   Coordinator gets the team brief for the user's message on its first turn; other roles and unbound
   folders do not. `skill_read` checks all ancestor directories under frag's data directory against
@@ -151,7 +157,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - `frag-server` fresh deployment setup: hardened `crates/frag-server/docker-compose.yml` and
   `Dockerfile` (non-root containers, loopback-only port, no published database port, required `.env`
   secrets with `.env.example`, `--healthcheck`), plus `crates/frag-server/deploy/backup.sh` and
-  `restore.sh` (custom-format `pg_dump`, restore into an empty database only) and setup/update docs
+  `restore.sh` (custom-format `pg_dump`, restore into a newly created database) and setup/update docs
   in `README.md`.
 
 ### Changed

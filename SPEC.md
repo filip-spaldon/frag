@@ -319,8 +319,8 @@ sessions) unless the search names a session.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
-| `project_brief` | `goal?`, `cwd?` | at most 4 KiB: in a team-bound folder the server's brief (≤ 2 s wait) or the last copy stored in frag's database with its age (quoted as data from teammates, not instructions); otherwise the project's local notes, goal hits and three newest local sessions |
-| `skill_read` | `name`, `workspace?`, `cwd?` | `SKILL.md` of a synced team skill and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes) |
+| `project_brief` | `goal?`, `cwd?` | at most 6,000 characters, with short rules and names first. In a team-bound folder, fetches the server brief (≤ 2 s). Temporary availability failures can use a stored copy with its age. Local context includes project notes, goal hits and three newest sessions |
+| `skill_read` | `name`, `workspace?`, `cwd?` | Teammate-authored `SKILL.md`, quoted and named as team content to use only as far as it serves the user's request, and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes) |
 | `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
 | `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `cwd?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `session`, `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
@@ -339,15 +339,15 @@ sessions) unless the search names a session.
   `manual`, else to the personal memory. While any private or personal session of the project
   (shown or hidden, in any workspace, with no row cap) was active in the last day, it stays
   personal and the reply says so: the server does not know which session calls.
-- The brief has a fixed 4 KiB byte limit and passes the secret filter with the user's
-  `redact_patterns` before it is cut (and redacts `goal` before sending to a team server). In a
-  team-bound folder `project_brief` fetches `POST /v1/workspaces/{ws}/brief` with at most a 2 s
-  network wait, stores the redacted copy in `meta` keyed by `(workspace, project)` (not in a file),
-  quotes every line with `>` under a header naming it as data from teammates, not instructions, and
-  offline returns the stored copy with its age in words (`from 3 h ago`); without a stored copy it
-  falls back to the local brief. In unbound folders it never contacts a team server or reads cached
-  team briefs; it lists only local sessions of the folder's workspace, matches notes against all
-  `project.keys` (including git worktrees), and includes only notes of this project or global.
+- The brief applies the secret filter before cutting to 6,000 characters. In a bound folder it
+  fetches `POST /v1/workspaces/{ws}/brief`. It sends the goal through the workspace firewall,
+  including its own patterns, only if no private or personal session and no private start worked
+  in this project during the last day. Automatic `memory_write` uses the same privacy check.
+  A stored brief is scoped to the server URL, workspace ID and bound project key. Leaving clears
+  that workspace's briefs. Only network failures and 5xx responses permit use of a stored copy
+  with its age (for example, `from 3 h ago`). The live brief, cached team content in a local brief
+  and team skills share the same teammate attribution and quoting. Unbound folders use only local
+  context. The local brief matches notes against all project keys, including git worktrees.
 
 **Handoff** (`src/handoff.rs`). `session_handoff(link)` looks the link up in `agent_links` and builds a
 text from the index, without a model call and without the items of the link's own native session:
@@ -977,16 +977,21 @@ the non-invasive model:
   (`frag workspace rm` or `x` in Settings → Workspaces) warns and asks (or refuses when
   non-interactive) if private removals still wait for the server; confirming deletes the workspace's
   `outbox` rows and resets its sessions to `personal`/`private` in one transaction, noting that
-  already shared sessions stay with the team. A private session of a team workspace publishes no
-  memory notes.
+  already shared sessions stay with the team. Leaving checks pending removals again in the
+  transaction that removes the rows. A withdrawal belongs to its server URL and upload actor.
+  An identity mismatch keeps it queued and names the required actor and server. Leaving or
+  joining as a different actor reports withdrawals that still need that identity. A private
+  session of a team workspace publishes no memory notes.
 - **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
   `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
   `removed`, to `outbox`: one row per session, never a copy of the text. `rev` grows with every
   change of the wish or the dialog (fingerprinted by hashing the ordered user/assistant content) and
-  is never reused. Before a `PUT` goes out, `put_sent` is stored in `sent_json` so an unanswered
-  upload still counts as a pending removal when made private. A flush builds the text from the index
-  at that moment (the user's and the agent's text only, no tool output, through the secret filter and
-  the workspace's patterns) and sends it from the first turn that changed since the last upload
+  is never reused. Before a `PUT` sends its first byte, a transaction reserves the row for that
+  exact revision and wish and records `put_sent`. If the reservation fails, nothing is sent.
+  An unanswered upload counts as a pending removal when made private. A flush reads the
+  fingerprint and payload from one index snapshot. The payload includes the user's and the
+  agent's text and passes the secret filter with the workspace patterns. Uploads begin at the
+  first turn that changed since the last upload
   (a hash per turn), so turns taken back in the agent — including rewinding an uploaded session to
   empty — leave the server too. A turn is sent after 10 quiet seconds after the last record of the
   session. The home folder is written as `~`. A session without dialog or one the list hides
@@ -998,21 +1003,23 @@ the non-invasive model:
   never queued as `shared`, and a `422` reply never marks a private session `secret_blocked`. If a
   pull sees a server copy owned by this actor whose local wish is private or `removed` (for instance
   after a server backup restore), it skips caching it and re-queues a `DELETE` above the server's
-  `rev`. `DELETE` `200` and `410` adopt any higher server tombstone `rev` so a later explicit share
-  starts above it. `409` goes back to what the server has; `410` raises the local `rev`, or, when
-  someone else removed the session, keeps it removed and makes it private here. Any failed send or
-  malformed reply backs off for 1, 5, 15, then every 60 minutes (network failures back off all due
+  `rev`. It checks all summaries for restored copies before fetching session details. A `PUT` or
+  `DELETE` needs a valid frag-server receipt. A valid deletion receipt or tombstone can raise
+  the confirmed revision so a later explicit share starts above it. On `409`, frag reconciles
+  with the server. On `410`, frag raises the local `rev` or keeps a session private if someone
+  else removed it. Any failed send or malformed reply backs off for 1, 5, 15, then every 60 minutes (network failures back off all due
   rows of that workspace without overwriting another row's `last_error`); a user action tries at
   once. `401` on either upload or pull stops sync of the workspace (`auth_error`) until
   `frag workspace join` or a successful `frag workspace sync`. A file lock
-  (`workspaces/<ws>/sync.lock`) lets one process at a time upload for a workspace. Request bodies
-  use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
+  (`sync-locks/<workspace>` in frag's data directory) serializes pulls, uploads, joins and
+  departures. Request bodies use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
   never `/tmp`; dropping the sync worker cancels any in-flight `curl` promptly without recording a
   failure. A background thread flushes every 10 seconds in the open TUI and in every running agent
   host (including new sessions); every `auto_sync_mins` (5, `0` = off) it also indexes new
   transcripts and pulls from the server. Before an agent opens, the host (or the window in herdr
   mode) pulls due workspaces for at most 2 seconds, then opens with what is cached. The drawing
-  thread never talks to the network (including `R`, Settings sync and note publishing).
+  thread stays responsive during host startup and readiness waiting, `R`, Settings sync and note
+  publishing.
   `frag session share` flushes in the foreground; `frag workspace sync` and `R` flush immediately,
   retrying waiting removals and shares without backoff or quiet delays.
 - **A teammate's session** (`src/teammate.rs`) is continued as the user's own: a new session that
@@ -1075,9 +1082,13 @@ the non-invasive model:
   bound to `127.0.0.1` with a read-only root filesystem, `cap_drop: [ALL]`, `restart:
   unless-stopped`, and `--healthcheck` probing `GET /health`), requiring `FRAG_PG_PASSWORD` and
   `FRAG_BOOTSTRAP_SECRET` from `.env` (`.env.example` holds empty secret values).
-  `crates/frag-server/deploy/backup.sh` creates `0600` `pg_dump` custom-format backups and
-  `crates/frag-server/deploy/restore.sh` restores into an empty database only (refusing any
-  database containing user tables, views, sequences or non-extension functions). `frag server init`
+  `crates/frag-server/deploy/backup.sh` publishes a fresh `0600` custom-format backup atomically
+  without overwriting an existing path. `crates/frag-server/deploy/restore.sh FILE NEWDB`
+  creates a new database from `template0`, restricts connections to the restore role and
+  privileged roles, and restores in one transaction. An existing database name fails.
+  After verification, point the server at the new database. HTTPS proxy mode uses a secure
+  admin cookie and requires the trusted proxy to set forwarded headers. SSH-tunnel mode
+  uses a loopback HTTP public URL with proxy trust disabled. `frag server init`
   generates deployment `docker-compose.yml`, `0600` `.env`, and `README.md` directly from
   `crates/frag-server/docker-compose.yml` and `.env.example` (replacing the `build:` section with
   the version-tagged published image `ghcr.io/filip-spaldon/frag-server:v<version>`, deriving
@@ -1219,8 +1230,9 @@ Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
 Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,600 characters for the Coordinator, with the
 roles, their agents, access and jobs (cut to fit), and 900 for a role. Both write to the user once, at the end, in the
 language of the user's message. In a team-bound folder the Coordinator's first turn also receives the team brief for the
-user's message (quoted as data from teammates, ≤ 4 KiB, ≤ 2 s wait or stored copy with its age); unbound folders, later
-turns and other roles do not. A job's message holds the role's job, the user's message word for word (2,000 characters,
+user's message, subject to the same goal privacy check. The brief is quoted as teammate data
+and capped at 6,000 characters. It waits at most 2 s and can use an eligible stored copy with
+its age. Unbound folders, later turns and other roles do not receive the team brief. A job's message holds the role's job, the user's message word for word (2,000 characters,
 with a note when it was longer), the instruction and the files, and nothing of the conversation or other jobs.
 
 **Runner** (`src/crew/runner.rs` and `runner/`). One process runs a crew and holds the lock of its session and of the

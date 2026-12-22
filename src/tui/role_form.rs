@@ -13,7 +13,7 @@ pub enum Ask {
     Bypass(String),
     RemoveRole { crew: String, role: String },
     RemoveCrew(String),
-    RemoveWorkspace { name: String, pending_removals: usize },
+    RemoveWorkspace { name: String, pending: Vec<crate::sync::PendingRemoval> },
 }
 
 pub enum NewName {

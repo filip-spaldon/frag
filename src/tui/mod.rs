@@ -176,15 +176,12 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
             continue;
         }
         if let Some(p) = app.pending.take() {
-            // Starting a host draws nothing: the screen stays, and says what it does.
-            let busy = match p {
-                app::Pending::Open(_) if app.herdr.is_some() => Some("starting a herdr tab…"),
-                app::Pending::Open(_) => Some("starting the agent…"),
-                app::Pending::NewCrew(_) => Some("making the crew…"),
-                app::Pending::Attach(_) | app::Pending::Edit { .. } => None,
-            };
-            if let Some(busy) = busy {
-                app.busy = Some(busy.to_string());
+            if matches!(p, app::Pending::Open(_)) {
+                app.execute(p);
+                continue;
+            }
+            if matches!(p, app::Pending::NewCrew(_)) {
+                app.busy = Some("making the crew…".to_string());
                 draw(term, app)?;
                 app.execute(p);
                 app.busy = None;

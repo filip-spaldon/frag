@@ -1896,7 +1896,7 @@ fn workspace_sync_and_share_submit_round_trip() {
     use serde_json::json;
 
     let mut f = fx_on_disk(true);
-    let srv = TestMockServer::spawn(move |method, path, _body| {
+    let srv = TestMockServer::spawn(move |method, path, body| {
         if method == "GET" && path == "/admin/api/workspaces" {
             (200, json!({"workspaces":[{"id":"frag-team","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string())
         } else if method == "GET" && path.starts_with("/v1/workspaces/frag-team/notes") {
@@ -1959,7 +1959,9 @@ fn workspace_sync_and_share_submit_round_trip() {
                 "etag": "\"etag-1\""
             }).to_string())
         } else if method == "PUT" && path.starts_with("/v1/workspaces/frag-team/sessions/by-source/") {
-            (200, json!({"id": "snap-new-1", "version": 1, "turns": 4}).to_string())
+            let upload: serde_json::Value = serde_json::from_str(body).unwrap();
+            let turns = upload["turns"].as_array().unwrap().len();
+            (200, json!({"id": "snap-new-1", "version": 1, "turns": turns}).to_string())
         } else {
             (404, "{}".into())
         }
@@ -1970,6 +1972,8 @@ fn workspace_sync_and_share_submit_round_trip() {
     f.app.ctx.cfg.workspaces.remote[0].auto_sync_mins = 0;
     crate::config::save_remote_workspace(&f.app.ctx.paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
     crate::config::save_workspace_token(&f.app.ctx.paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
+    let state = crate::workspace::WorkspaceRuntimeMeta { actor: Some("alice".into()), ..Default::default() };
+    crate::workspace::save_workspace_state(&f.app.ctx.paths, "frag-team", state).unwrap();
 
     // 1. Settings -> Workspaces tab -> 'R' syncs workspace and updates counts + toast.
     f.app.on_key(ch(','));
@@ -4026,58 +4030,40 @@ fn settings_workspaces_leave_warns_on_pending_removals() {
 
 #[test]
 fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retries() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
     let mut f = fx_on_disk(true);
     let fail_delete = Arc::new(AtomicBool::new(true));
     let deletes_ok = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new(AtomicBool::new(false));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let addr = listener.local_addr().unwrap();
     let fail_srv = fail_delete.clone();
     let del_srv = deletes_ok.clone();
-    let done_srv = done.clone();
-    let srv = std::thread::spawn(move || {
-        while !done_srv.load(Ordering::Relaxed) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                continue;
-            };
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut buf = [0u8; 16384];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let first = req.lines().next().unwrap_or("");
-            let mut parts = first.split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let path = parts.next().unwrap_or("");
-            let (status, body) = match (method, path) {
-                ("GET", "/admin/api/workspaces") => (200, serde_json::json!({"workspaces":[{"id":"eng","name":"eng","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string()),
-                ("GET", p) if p.starts_with("/v1/workspaces/eng/notes") => (200, serde_json::json!({"notes":[]}).to_string()),
-                ("GET", p) if p.starts_with("/v1/workspaces/eng/sessions") => (200, serde_json::json!({"sessions":[]}).to_string()),
-                ("GET", "/v1/workspaces/eng/assets") => (404, "{}".to_string()),
-                ("PUT", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => (200, serde_json::json!({"id":"snap-1","version":1}).to_string()),
-                ("DELETE", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => {
-                    if fail_srv.load(Ordering::SeqCst) {
-                        (500, serde_json::json!({"error":"server down"}).to_string())
-                    } else {
-                        del_srv.fetch_add(1, Ordering::SeqCst);
-                        (200, serde_json::json!({"deleted":true}).to_string())
-                    }
+    let srv = TestMockServer::spawn(move |method, path, body| {
+        use serde_json::json;
+        let (status, reply) = match (method, path) {
+            ("GET", "/admin/api/workspaces") => (200, json!({"workspaces":[{"id":"eng","name":"eng","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]})),
+            ("GET", p) if p.starts_with("/v1/workspaces/eng/notes") => (200, json!({"notes":[]})),
+            ("GET", p) if p.starts_with("/v1/workspaces/eng/sessions") => (200, json!({"sessions":[]})),
+            ("PUT", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => {
+                let upload: serde_json::Value = serde_json::from_str(body).unwrap();
+                (200, json!({"id":"snap-1","version":1,"turns":upload["turns"].as_array().unwrap().len()}))
+            }
+            ("DELETE", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => {
+                if fail_srv.load(Ordering::SeqCst) {
+                    (500, json!({"error":"server down"}))
+                } else {
+                    del_srv.fetch_add(1, Ordering::SeqCst);
+                    let deletion: serde_json::Value = serde_json::from_str(body).unwrap();
+                    (200, json!({"ok":true,"deleted":true,"rev":deletion["rev"]}))
                 }
-                _ => (404, "{}".to_string()),
-            };
-            let resp = format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            let _ = stream.write_all(resp.as_bytes());
-        }
+            }
+            _ => (404, json!({})),
+        };
+        (status, reply.to_string())
     });
 
     let ws = crate::config::RemoteWorkspaceCfg {
         name: "eng".into(),
-        url: format!("http://{addr}"),
+        url: format!("http://{}", srv.addr),
         role: "rw".into(),
         projects: vec!["app".into()],
         auto_publish: crate::config::AutoPublishMode::Live,
@@ -4086,6 +4072,8 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
     };
     crate::config::save_remote_workspace(&f.app.ctx.paths, &ws).unwrap();
     crate::config::save_workspace_token(&f.app.ctx.paths, "eng", "frag_ws_tok").unwrap();
+    let state = crate::workspace::WorkspaceRuntimeMeta { actor: Some("alice".into()), ..Default::default() };
+    crate::workspace::save_workspace_state(&f.app.ctx.paths, "eng", state).unwrap();
     f.app.ctx.cfg = Config::load(&f.app.ctx.paths).unwrap();
 
     // Upload session S to eng.
@@ -4128,9 +4116,6 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
     assert_eq!(deletes_ok.load(Ordering::SeqCst), 1, "explicit sync must retry backed-off removal at once");
     let list_done = render(&mut f.app, 120, 30);
     assert!(list_done.contains("private") && !list_done.contains("still shared") && !list_done.contains("removing…"), "{list_done}");
-
-    done.store(true, Ordering::Relaxed);
-    srv.join().unwrap();
 }
 
 #[test]
@@ -4283,6 +4268,58 @@ fn quit_with_k_pauses_what_works_and_closes() {
     let mut child = child;
     assert!(f.app.quit, "{:?}", f.app.msg.as_ref().map(|m| &m.text));
     assert!(!child.wait().unwrap().success(), "it was stopped");
+}
+
+#[test]
+fn a_stalled_pre_open_pull_leaves_start_and_input_responsive() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    let mut f = fx_on_disk(true);
+    let paths = f.app.ctx.paths.clone();
+    let folder = f.dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let (seen, waiting) = channel();
+    let (release, held) = channel();
+    let server = crate::host::agent::tests::workspace_server(&paths, &folder, move || {
+        seen.send(()).unwrap();
+        let _ = held.recv_timeout(Duration::from_secs(5));
+    });
+    let plan = crate::open::OpenPlan {
+        session: None, agent: AgentKind::Claude, cwd: folder, kind: crate::open::OpenKind::New { handoff: false },
+        link: None, from: None, private: false, workspace: "eng".into(), args: Vec::new(),
+    };
+    let (pulled, finished) = channel();
+    let start = Instant::now();
+    f.app.start_agent_with(&plan, move |_, cwd| {
+        let start = Instant::now();
+        crate::sync::before_open(&paths, crate::sync::Scope::Folder(cwd.to_owned()));
+        pulled.send(start.elapsed()).unwrap();
+        anyhow::bail!("stub finished")
+    });
+    let start_elapsed = start.elapsed();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(finished.try_recv().is_err(), "the pull must still be waiting");
+    let before = f.app.sel;
+    f.app.on_key(ch('j'));
+    assert_ne!(before, f.app.sel);
+    for (width, height) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        assert!(render(&mut f.app, width, height).contains("Write docs"));
+    }
+    let pull_elapsed = finished.recv_timeout(Duration::from_millis(2300)).unwrap();
+    assert!(pull_elapsed < Duration::from_millis(2200), "pull took {pull_elapsed:?}");
+    let _ = release.send(());
+    server.join().unwrap();
+    assert!(start_elapsed < Duration::from_secs(1), "starting blocked input for {start_elapsed:?}");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        f.app.tick();
+        if f.app.msg.as_ref().is_some_and(|msg| msg.err && msg.text == "stub finished") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("drawing thread did not receive the host result");
 }
 
 #[test]

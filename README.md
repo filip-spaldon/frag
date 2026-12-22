@@ -181,36 +181,56 @@ Team workspaces are optional. A self-hosted `frag-server` (PostgreSQL with pgvec
 memory notes, workspace instructions and skills, and team sessions. You continue a teammate's
 session as your own; theirs does not change. Your personal store stays local.
 
-**Fresh server** (behind a TLS reverse proxy or Tailscale in front of `127.0.0.1:8787`):
+**Fresh server**
 
 ```sh
 cd crates/frag-server
 cp .env.example .env && chmod 600 .env
-# Fill FRAG_PG_PASSWORD and FRAG_BOOTSTRAP_SECRET (e.g. `openssl rand -hex 32`),
-# and set FRAG_PUBLIC_URL (and FRAG_TRUST_PROXY=true behind a reverse proxy).
+# Fill FRAG_PG_PASSWORD and FRAG_BOOTSTRAP_SECRET (e.g. `openssl rand -hex 32`).
+```
+
+Choose how clients reach frag-server before starting Compose.
+
+- **HTTPS proxy.** Set `FRAG_PUBLIC_URL=https://frag.example.com` and
+  `FRAG_TRUST_PROXY=true`. Keep frag-server bound to loopback behind the trusted
+  TLS reverse proxy. The proxy must discard client-provided forwarded headers and
+  set `X-Forwarded-Proto` and `X-Forwarded-For` from the connection it handles.
+  Open `https://frag.example.com/admin` to use the secure admin cookie.
+- **SSH tunnel only.** Set `FRAG_PUBLIC_URL=http://127.0.0.1:8787` and
+  `FRAG_TRUST_PROXY=false`. Keep frag-server bound to loopback. Run
+  `ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server` on your machine, then
+  open `http://127.0.0.1:8787/admin`.
+
+```sh
 docker compose up -d --build
 ```
 
-**First admin and tokens:** open `/admin` through your proxy (or `http://127.0.0.1:8787/admin`
-over an SSH tunnel), enter `FRAG_BOOTSTRAP_SECRET`, create the admin user and workspace, then
-issue per-member `rw` or `ro` tokens. Members join with:
+**First admin and tokens.** In `/admin`, enter `FRAG_BOOTSTRAP_SECRET`, create the
+admin user and workspace, then issue per-member `rw` or `ro` tokens. Members
+join with:
 
 ```sh
 frag workspace join <url> --workspace <id> --token <token> --projects <project>
 frag workspace sync
 ```
 
-**Backup and restore** (`pg_dump` custom format, mode `0600`; set `FRAG_DATABASE_URL` to target
-an external database instead of Compose):
+**Backup and restore** (`pg_dump` custom format, mode `0600`)
 
 ```sh
 ./deploy/backup.sh /path/to/frag-$(date -u +%Y%m%d).dump
-
-# Restore into an EMPTY database only (refuses a non-empty database):
-docker compose stop frag-server
-./deploy/restore.sh /path/to/frag-20261222.dump
-docker compose start frag-server
+./deploy/restore.sh /path/to/frag-20261222.dump frag_recovered
+# After verifying the new database, set FRAG_PG_DB=frag_recovered in .env.
+docker compose up -d
 ```
+
+Restore creates the named database and stops if that name already exists. The
+existing database stays available during verification. Keep clients off the
+restore target until you verify it. Use a fresh name on retry.
+
+For external PostgreSQL, set `FRAG_DATABASE_URL` to an existing database on the
+target server using a role with database creation rights and the privileges
+needed to restore the backup's extensions. After verification, set the database
+name in frag-server's `FRAG_DATABASE_URL` to the new name and restart frag-server.
 
 **Update:** pull the new revision, back up first, then rebuild and restart (migrations run on start):
 

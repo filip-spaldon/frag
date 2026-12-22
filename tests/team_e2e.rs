@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -384,7 +384,7 @@ fn two_members_share_via_server_and_mcp() {
                 "method": "tools/call",
                 "params": {
                     "name": "project_brief",
-                    "arguments": {"goal": "osprey cache deadlock", "cwd": &bob_app_str}
+                    "arguments": {"goal": "osprey cache_flush", "cwd": &bob_app_str}
                 }
             }),
             json!({
@@ -431,7 +431,7 @@ fn two_members_share_via_server_and_mcp() {
     assert!(init_instructions.contains("project_brief"), "init instructions: {init_instructions}");
 
     let brief = mcp_tool_text(&replies[1]);
-    assert!(brief.contains("osprey"), "project_brief missing shared solution:\n{brief}");
+    assert!(brief.contains("releasing the write lock before flushing the WAL"), "project_brief missing shared solution:\n{brief}");
     assert!(!brief.contains("crimson-albatross-diary"), "private personal session leaked into brief:\n{brief}");
     assert!(!brief.contains("velvet-narwhal-private"), "private app session leaked into brief:\n{brief}");
 
@@ -451,18 +451,92 @@ fn two_members_share_via_server_and_mcp() {
     assert!(!list_team.contains("crimson-albatross-diary") && !list_team.contains("velvet-narwhal-private"), "private session in team list:\n{list_team}");
 }
 
+#[test]
+fn backup_refuses_directory_created_during_dump() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("frag.dump");
+    let dump = dir.path().join("pg_dump");
+    fs::write(&dump, r#"#!/bin/sh
+set -eu
+mkdir "$BACKUP_DEST"
+for arg; do
+    case "$arg" in
+        --file=*) printf 'fake dump' > "${arg#--file=}" ;;
+    esac
+done
+"#).unwrap();
+    fs::set_permissions(&dump, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink("/bin/true", dir.path().join("pg_restore")).unwrap();
+    let path = std::env::join_paths([dir.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let result = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/frag-server/deploy/backup.sh"))
+        .arg(&out)
+        .env_clear()
+        .env("PATH", path)
+        .env("FRAG_DATABASE_URL", "postgresql://unused/frag")
+        .env("BACKUP_DEST", &out)
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "backup reported success after destination became a directory");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "backup published inside destination directory");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "backup left a temporary file");
+}
+
+#[test]
+fn restore_creates_and_isolates_a_new_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let dump = dir.path().join("frag.dump");
+    fs::write(&dump, b"fake dump").unwrap();
+    let psql = dir.path().join("psql");
+    fs::write(&psql, r#"#!/bin/sh
+set -eu
+cat > "$COMMAND_LOG"
+"#).unwrap();
+    let pg_restore = dir.path().join("pg_restore");
+    fs::write(&pg_restore, r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" >> "$COMMAND_LOG"
+"#).unwrap();
+    for program in [&psql, &pg_restore] {
+        fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let log = dir.path().join("commands");
+    let path = std::env::join_paths([dir.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let result = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/frag-server/deploy/restore.sh"))
+        .arg(&dump)
+        .arg("recovered")
+        .env_clear()
+        .env("PATH", path)
+        .env("FRAG_DATABASE_URL", "postgresql://unused/frag?sslmode=require")
+        .env("COMMAND_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "restore failed: {}", String::from_utf8_lossy(&result.stderr));
+    let calls = fs::read_to_string(&log).unwrap();
+    let create = calls.find("CREATE DATABASE").unwrap();
+    let revoke = calls.find("REVOKE CONNECT").unwrap();
+    let allow = calls.find("ALLOW_CONNECTIONS true").unwrap();
+    let restore = calls.find("--dbname=postgresql://unused/frag?sslmode=require&dbname=recovered").unwrap();
+    assert!(create < revoke && revoke < allow && allow < restore, "{calls}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("FRAG_DATABASE_URL"));
+}
+
 /// Exercises `crates/frag-server/deploy/backup.sh` and `restore.sh` against two throwaway
 /// PostgreSQL databases: fills DB 1 through the server's HTTP API, backs up to custom format,
-/// verifies restore refuses the non-empty DB 1, restores into empty DB 2, starts `frag-server`
+/// verifies restore refuses the existing DB 1, creates and restores DB 2, starts `frag-server`
 /// on DB 2, and compares API responses.
 #[test]
-#[ignore = "needs FRAG_TEST_DATABASE_URL, FRAG_TEST_RESTORE_DATABASE_URL, pg_dump/pg_restore and built frag-server"]
+#[ignore = "needs source and restore URLs, database creation rights, pg_dump/pg_restore and built frag-server"]
 fn backup_and_restore_roundtrip_via_api() {
     let src_db = std::env::var("FRAG_TEST_DATABASE_URL")
         .expect("FRAG_TEST_DATABASE_URL must point at empty throwaway DB 1");
     let dst_db = std::env::var("FRAG_TEST_RESTORE_DATABASE_URL")
-        .expect("FRAG_TEST_RESTORE_DATABASE_URL must point at empty throwaway DB 2");
-    assert_ne!(src_db, dst_db, "source and restore databases must be distinct");
+        .expect("FRAG_TEST_RESTORE_DATABASE_URL must point at a nonexistent database on the same throwaway server");
+    let db_name = |url: &str| url.split('?').next().unwrap().rsplit('/').next().unwrap().to_string();
+    let src_name = db_name(&src_db);
+    let dst_name = db_name(&dst_db);
+    assert_ne!(src_name, dst_name, "source and restore databases must be distinct");
 
     let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/frag-server/deploy");
     let backup_sh = deploy.join("backup.sh");
@@ -595,34 +669,32 @@ fn backup_and_restore_roundtrip_via_api() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(dump.is_file() && fs::metadata(&dump).unwrap().len() > 0);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&dump).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "backup dump must be 0600");
-    }
+    let mode = fs::metadata(&dump).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "backup dump must be 0600");
 
-    // Refuse restoring into the non-empty DB 1.
+    // Refuse restoring into the existing DB 1.
     let refuse = Command::new(&restore_sh)
         .env("FRAG_DATABASE_URL", &src_db)
         .arg(&dump)
+        .arg(&src_name)
         .output()
-        .expect("run restore.sh on non-empty db");
-    assert!(!refuse.status.success(), "restore.sh must refuse a non-empty database");
+        .expect("run restore.sh on existing db");
+    assert!(!refuse.status.success(), "restore.sh must refuse an existing database");
     let refuse_err = String::from_utf8_lossy(&refuse.stderr);
     assert!(
-        refuse_err.to_ascii_lowercase().contains("not empty"),
-        "expected 'not empty' error: {refuse_err}"
+        refuse_err.to_ascii_lowercase().contains("already exists"),
+        "expected 'already exists' error: {refuse_err}"
     );
 
     drop(server1);
 
-    // Restore into empty DB 2.
+    // Create DB 2 and restore into it.
     let restore = Command::new(&restore_sh)
-        .env("FRAG_DATABASE_URL", &dst_db)
+        .env("FRAG_DATABASE_URL", &src_db)
         .arg(&dump)
+        .arg(&dst_name)
         .output()
-        .expect("run restore.sh on empty db");
+        .expect("run restore.sh to create new db");
     assert!(
         restore.status.success(),
         "restore.sh failed: {}\n{}",

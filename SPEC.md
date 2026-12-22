@@ -1081,7 +1081,7 @@ project directory. They report structured permission requests to the runner, inc
 methods, and emit the observed outcome of commands and edits, including actions that ran without a
 request. The runner supplies each decision. Refusals carry a reason. Agy sends the reason with the
 next message because its ACP permission reply has no reason field. The refusal of a subagent's
-request does not end the role's turn; after another one, which ends Agy's turn, the runner tells it to go on, at most 8 times a turn. A Codex request without a thread id is unknown, and a request
+request does not end the role's turn; after another one, which ends Agy's turn, the runner tells it to go on, at most 8 times a turn and never when the turn broke off, has no quota or left a call of the crew's tools without its end. A Codex request without a thread id is unknown, and a request
 of a foreign thread or session is refused and reported. An interrupt or the end of a turn answers or
 withdraws its open requests. A Codex or Agy request that arrives after that, without an open turn or (Codex) of
 another turn, is refused at once. The transport bounds frame size, kept output, writes and the output read at

@@ -168,8 +168,9 @@ impl Runner {
         let stopped = self.flow.stopped();
         let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
         if !text.trim().is_empty() { turn.text = text; }
+        let whole = !turn.cut && turn.limit.is_none() && turn.crew_calls.is_empty();
         // Antigravity ends at a refusal; the reason goes with its next message.
-        if refused && turn.item != Some(Item::Own) && turn.refusals < REFUSALS && !stopped {
+        if refused && whole && turn.item != Some(Item::Own) && turn.refusals < REFUSALS && !stopped {
             turn.refusals += 1;
             let (id, role) = (turn.id, role.to_owned());
             return self.after_commit(move |this| {

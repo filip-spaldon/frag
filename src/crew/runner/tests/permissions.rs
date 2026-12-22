@@ -387,3 +387,25 @@ fn antigravity_goes_on_after_a_refusal() {
     assert_eq!(crew.say("again"), State::Idle);
     assert_eq!(crew.job(2).state, JobState::Partial);
 }
+
+/// After a refusal the turn goes on, but not one that broke off, has no quota or has a crew call on its way.
+#[test]
+fn only_a_whole_turn_goes_on_after_a_refusal() {
+    let ends = |cut| Step::Event(DriverEvent::TurnDone { text: "Refused.".into(), refused: true, cut });
+    let call = || Step::Event(DriverEvent::ToolStart { id: "1".into(), name: "mcp__frag-crew__crew_report".into(), summary: String::new() });
+    for (what, steps, sent, state) in [
+        ("a refusal alone", vec![ends(false)], 2, State::Idle),
+        ("an error", vec![ends(true)], 1, State::Idle),
+        ("a used up quota", vec![Step::Event(DriverEvent::RateLimited { resets_at: None }), ends(false)], 1, State::NeedsYou),
+        ("a crew call without an end", vec![call(), ends(false)], 1, State::Idle),
+    ] {
+        let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+        crew.agents.turn(COORDINATOR, [give("executor", "publish it")]);
+        crew.agents.turn("executor", steps);
+        // Only a turn that has a script counts as sent.
+        crew.agents.turn("executor", [report("blocked", "Nothing."), done("")]);
+        crew.agents.turn(COORDINATOR, [done("Not published.")]);
+        assert_eq!(crew.say("publish it"), state, "{what}");
+        assert_eq!(crew.agents.sent("executor").len(), sent, "{what}");
+    }
+}

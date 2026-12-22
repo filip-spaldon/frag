@@ -4,11 +4,13 @@ mod adapters;
 mod cli;
 mod config;
 mod catalog;
+pub mod crew;
 mod curation;
 mod doctor;
 pub mod fs_safe;
 pub mod git;
 mod homes;
+pub mod host;
 mod ingest;
 pub mod launch;
 mod live;
@@ -27,7 +29,7 @@ mod tui;
 mod usage;
 mod workspace;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -154,6 +156,38 @@ enum Cmd {
     Watch,
     /// Setup rebuild status
     Setup,
+    /// One running agent or crew; started by frag itself (`host::spawn`)
+    #[command(hide = true)]
+    Host {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[command(subcommand)]
+        cmd: HostCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostCmd {
+    /// Runs a command line in a terminal of its own
+    Agent {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        link: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        rows: u16,
+        #[arg(long)]
+        cols: u16,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    Crew,
 }
 
 #[derive(Subcommand)]
@@ -496,6 +530,14 @@ pub fn run() -> Result<()> {
         Some(Cmd::Doctor { protected }) => doctor::run(protected),
         Some(Cmd::Watch) => cli::watch(),
         Some(Cmd::Setup) => setup::cmd(),
+        Some(Cmd::Host { dir, id, cmd }) => match cmd {
+            HostCmd::Agent { session, link, agent, title, rows, cols, command } => {
+                let agent = agent.map(|a| model::AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}'"))).transpose()?;
+                let run = host::agent::AgentRun { session, link, agent, title, rows, cols, command };
+                host::agent::run(&config::Paths::from_env()?, &dir, &id, run)
+            }
+            HostCmd::Crew => bail!("the crew is being rebuilt"),
+        },
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         None => tui::run(),
         Some(Cmd::Mcp { session, workspace }) => mcp::serve(session, workspace),

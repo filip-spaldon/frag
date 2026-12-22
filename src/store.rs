@@ -22,7 +22,7 @@ const SYNC_ALL_TITLES: &str = "UPDATE sessions SET title = (SELECT g.title FROM 
      AND NOT EXISTS (SELECT 1 FROM agent_links l WHERE l.session_id=sessions.id AND l.agent=g.agent AND l.native_id=g.native_id)
        AND g.title NOT LIKE 'This is a continuation of frag session%');";
 
-const SCHEMA_VERSION: i64 = 10;
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// Model, effort and when it was last in use (ms).
@@ -373,9 +373,20 @@ impl Store {
         use rusqlite::OpenFlags;
         let db = DatabaseFile::resolve(path, true)?;
         let new = db.needs_schema()?;
+        // No host may run while its schema is made or changed.
+        let lock = if new {
+            let data = db.path.parent().context("missing data directory")?;
+            Some(crate::host::upgrade_lock(data, &crate::host::dir_of(data)?)?)
+        } else {
+            None
+        };
         let conn = db.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.set_private_permissions()?;
-        Self::init(conn, new)
+        let store = Self::init(conn, new)?;
+        if let Some(lock) = lock {
+            lock.unlock()?;
+        }
+        Ok(store)
     }
 
     pub fn immediate_tx(&self) -> Result<Transaction<'_>> {
@@ -1896,6 +1907,19 @@ mod tests {
         assert!(err.to_string().contains("42"), "{err:#}");
         assert_eq!(std::fs::read(&path)?, before);
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_host_blocks_a_schema_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("frag.db");
+        let guard = crate::host::upgrade_guard(dir.path())?;
+        assert!(Store::open(&path).is_err());
+        guard.unlock()?;
+        drop(Store::open(&path)?);
+        let _guard = crate::host::upgrade_guard(dir.path())?;
+        Store::open(&path)?; // nothing to change
         Ok(())
     }
 

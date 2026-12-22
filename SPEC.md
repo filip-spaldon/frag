@@ -90,6 +90,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md`, `memory/` | yes, private remote |
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
 | `~/.local/state/frag/` | `frag.log` | never |
+| `$XDG_RUNTIME_DIR/frag/`, without that variable `~/.local/share/frag/run/` | state file, socket and log of each background process (0700 dir / 0600 files, §16.6) | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store uses the resolved directory. Opening another connection preserves process locks.
 
@@ -691,6 +692,60 @@ the non-invasive model:
 
 The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Version 10 has tables for the rebuilt crew and skips native transcripts registered to crew roles.
 
+The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs one item at a time:
+
+- A user message waits for the running item, then goes to the Coordinator before anything else.
+  Open jobs, also waiting ones, and pending checks are on hold until the Coordinator assigns a job
+  or continues.
+- Jobs run in order. Roles that run after changes start once no job is queued or waiting, if a
+  finished job changed files. The Coordinator's own changes and a check's changes start none; an
+  unfinished job's changes are not checked.
+- All results reach the Coordinator in one message, when no job is open. After three such rounds
+  for one user message frag asks whether to go on before it starts a job of a fourth; "no" drops
+  the queued jobs.
+- A job that waits for background tasks stays open; it runs again when the last of them ended.
+  Other background tasks start no turn; their notices go with the next Coordinator message.
+- Stop interrupts the running turn and drops jobs, checks, undelivered results and the messages
+  still waiting. Messages sent after it are delivered once the interrupted turn has ended.
+
+### 16.6 Background processes
+
+Every running item is one host process of its own (`src/host/`), detached from the terminal with
+`setsid`, so it goes on when frag closes, and a crash or an upgrade touches one item. The TUI does
+not start hosts yet.
+
+- A host has the files `<id>.json` (state), `<id>.sock` and `<id>.log` in one private directory
+  (§7). The state file counts only while the process with its pid and start time lives. Listing the
+  hosts removes the files of dead ones; a log with something in it stays, because it says why the
+  host died. A state file frag cannot read belongs to another version and is left alone.
+- frag starts a host and waits at most 5 s for its state file; a start that fails reports the log.
+- Frames on the socket are `u8 kind, u32 little-endian length, payload` with at most 1 MiB. The
+  client sends Attach, Input, Resize, Detach and Stop; the host sends Screen, Output, State, Exit
+  and Replaced. A second client that attaches replaces the first. A broken or oversized frame closes
+  only that client. A client that does not read misses output and then gets the whole screen again,
+  so it never holds up the program.
+- A host accepts only peers with its own uid, checked before the first byte is read.
+- Every host holds `<data>/upgrade.lock` shared and records the database version it runs on. A
+  schema change needs that lock exclusively (`host::upgrade_lock`): while hosts run it fails with
+  their titles. A host that starts during an upgrade waits and gets the new version.
+- Stop asks the host over the socket. One that does not end within 10 s gets `SIGTERM`.
+
+`frag host … agent -- <command>` (hidden; `host::spawn` starts it) is the host of an agent:
+
+- It runs the command in a PTY and mirrors its screen in a virtual terminal (`vt100`), together with
+  the kitty keyboard flags and focus reporting. While nobody is attached it answers the terminal
+  queries of the program. A stop is `SIGTERM` to the process group of the program, `SIGKILL` after 3 s.
+- `host::attach` gives the user's terminal to the program: the size of that terminal, the whole
+  screen painted again, then its output without switches of the alternate screen, which is frag's.
+  It ends with the detach key (default `ctrl+]`, recognized as control byte, in the kitty protocol
+  and as modifyOtherKeys, never inside a paste), with the end of the program or when another window
+  attaches; then the terminal modes of the program are taken back.
+- State from the output alone: `works`, `idle` after 5 quiet seconds, `needs you` after a bell or
+  a desktop notification (OSC 9, 99, 777) while nobody is attached, until somebody attaches. Output
+  in the first 1.5 s after a detach is a repaint, not work.
+- When the program ends, the client gets its exit code, the state is `done` while the session of an
+  agent is indexed, and then the files of the host go.
+
 ## 17. Initial content (seed)
 
 Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `caveman*` and
@@ -753,10 +808,10 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 
 `Cargo.lock` records the dependency versions tested for offline builds across the workspace.
 
-Rust (edition 2024), ratatui + crossterm, clap, rusqlite (bundled, with FTS5), notify,
-serde / serde_json, toml, uuid (v4 for Claude ids, v7 for Codex ids), ulid (frag ids), rmcp (MCP
-over stdio), directories, anyhow / thiserror. One binary, installed with `cargo install --path .`
-first and a PKGBUILD later.
+Rust (edition 2024), ratatui + crossterm, vt100 (screens of hosted agents), clap, rusqlite
+(bundled, with FTS5), notify, serde / serde_json, toml, uuid (v4 for Claude ids, v7 for Codex ids),
+ulid (frag ids), rmcp (MCP over stdio), directories, anyhow / thiserror. One binary, installed with
+`cargo install --path .` first and a PKGBUILD later.
 
 ```toml
 # ~/.config/frag/config.toml

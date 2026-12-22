@@ -571,6 +571,7 @@ pub fn memory_search(
         include_archive: all,
         log_access: false,
         exclude_other_projects: false,
+        ..Default::default()
     };
     let hits = memory::index::query(&ctx.store, &ctx.paths, &ctx.cfg, &opts)?;
     if json {

@@ -2260,8 +2260,8 @@ pub fn share_session(
     Ok(out)
 }
 
-pub fn list_remote_sessions(
-    store: &Store,
+/// Fetches the team's session summaries without writing to `shared_sessions_cache`.
+pub fn list_remote_sessions_readonly(
     paths: &Paths,
     cfg: &Config,
     ws_name: &str,
@@ -2283,8 +2283,21 @@ pub fn list_remote_sessions(
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
-
     sessions.retain(|sum| !sum.is_crew);
+    Ok(sessions)
+}
+
+pub fn list_remote_sessions(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    topic: Option<&str>,
+) -> Result<Vec<RemoteSessionSummary>> {
+    let (ws, _) = find_remote_and_token(paths, cfg, ws_name)?;
+    let ws_id = validate_path_segment("workspace", &ws.name)?;
+    let sessions = list_remote_sessions_readonly(paths, cfg, ws_name, topic)?;
+
     for sum in &sessions {
         let locked_ms = sum.lock_expires_at.as_deref().and_then(parse_rfc3339_ms);
         if let Some(mut existing) = store.get_shared_session_cache(&sum.id)? {
@@ -2327,8 +2340,8 @@ pub fn list_remote_sessions(
     Ok(sessions)
 }
 
-pub fn fetch_remote_session(
-    store: &Store,
+/// Fetches one shared session from the team's server without writing to `shared_sessions_cache`.
+pub fn fetch_remote_session_readonly(
     paths: &Paths,
     cfg: &Config,
     ws_name: &str,
@@ -2348,6 +2361,19 @@ pub fn fetch_remote_session(
     let rec: RemoteSessionRecord =
         serde_json::from_str(&body).context("parsing shared session response")?;
     anyhow::ensure!(rec.crew.is_none(), "the crew is being rebuilt");
+    Ok(rec)
+}
+
+pub fn fetch_remote_session(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    snap_id: &str,
+) -> Result<RemoteSessionRecord> {
+    let (ws, _) = find_remote_and_token(paths, cfg, ws_name)?;
+    let ws_id = validate_path_segment("workspace", &ws.name)?;
+    let rec = fetch_remote_session_readonly(paths, cfg, ws_name, snap_id)?;
     cache_remote_session_record(store, &ws_id, &rec)?;
     Ok(rec)
 }
@@ -2628,21 +2654,60 @@ pub fn workspace_skills_dir(paths: &Paths, ws: &str) -> PathBuf {
 /// A team skill as the last sync left it: the text of its `SKILL.md` and the paths of its other files.
 pub fn read_skill(paths: &Paths, ws: &str, name: &str) -> Result<Option<(String, Vec<PathBuf>)>> {
     validate_skill_name(name)?;
-    let root = workspace_skills_dir(paths, &validate_ws_name(ws)?).join(name);
-    let skill = root.join("SKILL.md");
-    let text = match fs::read_to_string(&skill) {
-        Ok(text) => text,
+    let skills_dir = workspace_skills_dir(paths, &validate_ws_name(ws)?);
+    let skills_md = match fs::symlink_metadata(&skills_dir) {
+        Ok(md) => md,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", skill.display())),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", skills_dir.display())),
     };
+    if skills_md.file_type().is_symlink() || !skills_md.is_dir() {
+        bail!("symlinks are not allowed in workspace skill directories: {}", skills_dir.display());
+    }
+    let root = skills_dir.join(name);
+    let root_md = match fs::symlink_metadata(&root) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", root.display())),
+    };
+    if root_md.file_type().is_symlink() {
+        bail!("symlinks are not allowed in workspace skill directories: {}", root.display());
+    }
+    if !root_md.is_dir() {
+        return Ok(None);
+    }
+    let canon_skills = fs::canonicalize(&skills_dir).with_context(|| format!("resolving {}", skills_dir.display()))?;
+    let canon_root = fs::canonicalize(&root).with_context(|| format!("resolving {}", root.display()))?;
+    anyhow::ensure!(canon_root.starts_with(&canon_skills), "skill path escapes workspace skills directory: {}", root.display());
+
+    let skill = root.join("SKILL.md");
+    let skill_md = match fs::symlink_metadata(&skill) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", skill.display())),
+    };
+    if skill_md.file_type().is_symlink() || !skill_md.is_file() {
+        bail!("symlinks and non-regular files are not allowed in workspace skill directories: {}", skill.display());
+    }
+    let canon_skill = fs::canonicalize(&skill).with_context(|| format!("resolving {}", skill.display()))?;
+    anyhow::ensure!(canon_skill.starts_with(&canon_root), "SKILL.md escapes skill directory: {}", skill.display());
+    let text = fs::read_to_string(&canon_skill).with_context(|| format!("reading {}", skill.display()))?;
+
     let mut files = Vec::new();
     let mut dirs = vec![root];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
             let entry = entry?;
             let path = entry.path();
-            if entry.file_type()?.is_dir() {
+            let md = fs::symlink_metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
+            if md.file_type().is_symlink() {
+                bail!("symlinks are not allowed in workspace skill directories: {}", path.display());
+            }
+            let canon = fs::canonicalize(&path).with_context(|| format!("resolving {}", path.display()))?;
+            anyhow::ensure!(canon.starts_with(&canon_root), "skill file escapes skill directory: {}", path.display());
+            if md.is_dir() {
                 dirs.push(path);
+            } else if !md.is_file() {
+                bail!("non-regular file is not allowed in workspace skill directories: {}", path.display());
             } else if path != skill {
                 files.push(path);
             }

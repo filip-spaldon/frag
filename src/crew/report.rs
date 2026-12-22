@@ -98,6 +98,27 @@ pub struct Facts {
     pub background: Vec<String>,
 }
 
+/// Whether command output indicates a sandbox refusal (settled only by the exact same line).
+pub(crate) fn sandbox_refused(output: &str) -> bool {
+    let said = output.to_ascii_lowercase();
+    SANDBOX.iter().any(|sign| said.contains(sign))
+}
+
+/// Whether a succeeding command settles an earlier failing command. Returns the settling program
+/// words when it does (e.g. `cargo test` settles `cargo test foo`, while `cargo test bar` and
+/// `cargo` do not). A sandbox refusal is settled only by the exact same command line.
+pub(crate) fn settles_failure(success: &str, failed: &str, refused: bool) -> Option<String> {
+    if refused {
+        return (success == failed).then(|| success.to_string());
+    }
+    if success == failed {
+        return Some(program_words(success).map_or_else(|| success.to_string(), |w| w.join(" ")));
+    }
+    let words = program_words(success)?;
+    let prev = program_words(failed)?;
+    (prev == words || (words.len() > 1 && prev.starts_with(&words))).then(|| words.join(" "))
+}
+
 impl Facts {
     /// Notes the end of a command: a failure stays until the same line succeeds. A later success of
     /// the same command without its last words, in the same folder, marks it as passed later, unless a
@@ -106,18 +127,15 @@ impl Facts {
     pub fn ran(&mut self, line: &str, cwd: &Path, project: &Path, exit: i32, output: &str) {
         self.failed.retain(|failed| failed.line != line);
         if exit == 0 {
-            let Some(words) = program_words(line) else { return };
-            // At least as wide: `cargo test` covers `cargo test foo`, but `cargo test bar` and `cargo` do not.
-            let covers = |failed: &[String]| failed == words || words.len() > 1 && failed.starts_with(&words);
-            let similar = self.failed.iter_mut().filter(|failed| !failed.refused && failed.cwd == cwd);
-            for failed in similar.filter(|failed| program_words(&failed.line).is_some_and(|failed| covers(&failed))) {
-                failed.passed_later = Some(words.join(" "));
+            for failed in self.failed.iter_mut().filter(|failed| failed.cwd == cwd) {
+                if let Some(by) = settles_failure(line, &failed.line, failed.refused) {
+                    failed.passed_later = Some(by);
+                }
             }
         } else if classify(&Request { kind: Kind::Command(line), cwd, project }) != Class::Read {
             let start = output.char_indices().rev().nth(TAIL - 1).map_or(0, |(at, _)| at);
-            let said = output.to_ascii_lowercase();
             self.failed.push(FailedCommand { line: line.to_string(), exit, tail: output[start..].to_string(),
-                cwd: cwd.to_path_buf(), refused: SANDBOX.iter().any(|sign| said.contains(sign)), passed_later: None });
+                cwd: cwd.to_path_buf(), refused: sandbox_refused(output), passed_later: None });
         }
     }
 }

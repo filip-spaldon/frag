@@ -90,6 +90,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - `frag mcp` serves sessions started outside frag: no session or workspace argument, the project and
   its workspace come from the folder, reading tools are marked read-only, and the tool list is less
   than half as long.
+- `frag mcp`: `project_brief` names only sessions and notes of this project, `skill_read` reads a
+  team's skill in that team's folder or by the team's name, and secrets are removed before texts are
+  cut. A handoff also says which background commands were still running.
 
 ### Removed
 - The old Crew engine, console, role settings and client-side crew snapshot sharing are paused

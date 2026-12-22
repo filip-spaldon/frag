@@ -1,8 +1,6 @@
 //! One-line tool call markers (max 120 chars, no newlines).
 
-use regex::Regex;
 use serde_json::Value;
-use std::sync::OnceLock;
 
 const MAX: usize = 120;
 
@@ -63,13 +61,6 @@ pub fn claude_marker(name: &str, input: &Value) -> String {
     }
 }
 
-fn literal_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"["']?\b(?:cmd|command)["']?\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)"#).unwrap()
-    })
-}
-
 fn unescape_literal(lit: &str) -> String {
     let quote = lit.chars().next().unwrap_or('"');
     let inner = &lit[1..lit.len() - 1];
@@ -95,13 +86,14 @@ fn unescape_literal(lit: &str) -> String {
     out
 }
 
-/// `cmd` / `command` string literals found in a JavaScript snippet.
+/// `cmd` / `command` string literals found in `exec_command(...)` calls of a JavaScript snippet.
 pub fn extract_cmds(js: &str) -> Vec<String> {
-    literal_re()
-        .captures_iter(js)
-        .map(|c| unescape_literal(&c[1]))
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty())
+    asked(js)
+        .into_iter()
+        .filter_map(|a| match a {
+            Asked::Command(c) if !c.is_empty() => Some(c),
+            _ => None,
+        })
         .collect()
 }
 
@@ -113,16 +105,179 @@ pub enum Asked {
     Rest(i64),
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Advances past a JS string/template literal starting at `i` (returns index after closing quote).
+fn skip_js_string(bytes: &[u8], mut i: usize) -> usize {
+    let quote = bytes[i];
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Advances past whitespace and JS `//` or `/* */` comments.
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Parses a top-level JS object literal `{ ... }` starting at `i` (where `bytes[i] == b'{'`),
+/// extracting either a `cmd`/`command` string literal or a numeric `session_id`.
+/// Returns `(extracted, index_after_closing_brace)`.
+fn parse_call_object(js: &str, mut i: usize, want_cmd: bool) -> (Option<Asked>, usize) {
+    let bytes = js.as_bytes();
+    i += 1; // skip '{'
+    let mut found = None;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        i = skip_ws_and_comments(bytes, i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'}' {
+            return (found, i + 1);
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        // Read property key at depth == 1.
+        let key = if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            let end = skip_js_string(bytes, i);
+            let k = unescape_literal(&js[i..end]);
+            i = end;
+            Some(k)
+        } else if is_ident_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            Some(js[start..i].to_string())
+        } else {
+            i += 1;
+            None
+        };
+        i = skip_ws_and_comments(bytes, i);
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i = skip_ws_and_comments(bytes, i + 1);
+        if i >= bytes.len() {
+            break;
+        }
+        if want_cmd && matches!(key.as_deref(), Some("cmd" | "command")) && matches!(bytes[i], b'"' | b'\'' | b'`') {
+            let end = skip_js_string(bytes, i);
+            let cmd = unescape_literal(&js[i..end]).trim().to_string();
+            if !cmd.is_empty() && found.is_none() {
+                found = Some(Asked::Command(cmd));
+            }
+            i = end;
+            continue;
+        }
+        if !want_cmd && key.as_deref() == Some("session_id") && bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if (i == bytes.len() || !is_ident_byte(bytes[i]) && bytes[i] != b'.')
+                && let Ok(n) = js[start..i].parse::<i64>()
+                && found.is_none()
+            {
+                found = Some(Asked::Rest(n));
+            }
+            continue;
+        }
+        // Skip arbitrary JS value expression up to next `,` or `}` at depth 1.
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' | b'\'' | b'`' => i = skip_js_string(bytes, i),
+                b'/' if i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') => {
+                    i = skip_ws_and_comments(bytes, i);
+                }
+                b'{' | b'[' | b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' | b')' => {
+                    if depth == 1 && bytes[i] == b'}' {
+                        return (found, i + 1);
+                    }
+                    depth = depth.saturating_sub(1).max(1);
+                    i += 1;
+                }
+                b',' if depth == 1 => {
+                    i += 1;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    (found, i)
+}
+
 pub fn asked(js: &str) -> Vec<Asked> {
-    static REST: OnceLock<Regex> = OnceLock::new();
-    let rest = REST.get_or_init(|| Regex::new(r#"\bwrite_stdin\s*\(\s*\{[^}]*?\bsession_id["']?\s*:\s*(\d+)"#).unwrap());
-    let mut all: Vec<(usize, Asked)> = literal_re()
-        .captures_iter(js)
-        .map(|c| (c.get(0).unwrap().start(), Asked::Command(unescape_literal(&c[1]).trim().to_string())))
-        .chain(rest.captures_iter(js).filter_map(|c| Some((c.get(0).unwrap().start(), Asked::Rest(c[1].parse().ok()?)))))
-        .collect();
-    all.sort_by_key(|(at, _)| *at);
-    all.into_iter().map(|(_, asked)| asked).collect()
+    let bytes = js.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = skip_js_string(bytes, i),
+            b'/' if i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') => {
+                i = skip_ws_and_comments(bytes, i);
+            }
+            b if is_ident_byte(b) => {
+                let start = i;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &js[start..i];
+                if ident == "exec_command" || ident == "write_stdin" {
+                    let after_ident = skip_ws_and_comments(bytes, i);
+                    if after_ident < bytes.len() && bytes[after_ident] == b'(' {
+                        let after_paren = skip_ws_and_comments(bytes, after_ident + 1);
+                        if after_paren < bytes.len() && bytes[after_paren] == b'{' {
+                            let (found, next) = parse_call_object(js, after_paren, ident == "exec_command");
+                            if let Some(item) = found {
+                                out.push(item);
+                            }
+                            i = next;
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 /// Whether a command failed. A search without a match also ends with 1, and says nothing.
@@ -169,10 +324,17 @@ pub fn codex_marker(name: &str, input: &str) -> String {
     match name {
         "exec" => {
             let cmds = extract_cmds(input);
-            if cmds.is_empty() {
-                finish(&format!("exec {}", input.trim().chars().take(80).collect::<String>()))
-            } else {
+            if !cmds.is_empty() {
                 finish(&format!("exec {}", cmds.iter().map(|c| first_line(c)).collect::<Vec<_>>().join("; ")))
+            } else if input.contains("tools.apply_patch") {
+                let files = patch_files(&input.replace("\\n", "\n"));
+                if files.is_empty() {
+                    finish(&format!("exec {}", input.trim().chars().take(80).collect::<String>()))
+                } else {
+                    finish(&format!("exec apply_patch {}", files.join(" ")))
+                }
+            } else {
+                finish(&format!("exec {}", input.trim().chars().take(80).collect::<String>()))
             }
         }
         "apply_patch" => {
@@ -241,5 +403,21 @@ const b = await tools.write_stdin({session_id: 4711, chars: ""});
 const c = await tools.exec_command({"cmd": 'make two'});
 const d = await tools.write_stdin({chars: "", session_id: c.session_id});"#;
         assert_eq!(asked(js), [Asked::Command("make one".into()), Asked::Rest(4711), Asked::Command("make two".into())]);
+    }
+
+    #[test]
+    fn asked_ignores_cmd_inside_apply_patch_strings() {
+        let js = r#"const patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@\n+const x = { command: \"fake\", cmd: 'also fake' };\n+await tools.exec_command({cmd: \"nested\"});\n*** End Patch\n";
+await tools.apply_patch(patch);
+const r = await tools.exec_command({workdir: "/p/app", cmd: "cargo test --offline"});
+text(JSON.stringify(r));"#;
+        assert_eq!(asked(js), [Asked::Command("cargo test --offline".into())]);
+        assert_eq!(extract_cmds(js), vec!["cargo test --offline".to_string()]);
+    }
+
+    #[test]
+    fn codex_exec_apply_patch_marker_lists_files() {
+        let js = "const patch = \"*** Begin Patch\\n*** Update File: src/lease.rs\\n@@\\n-a\\n+b\\n*** Add File: src/new.rs\\n*** End Patch\\n\";\ntext(await tools.apply_patch(patch));\n";
+        assert_eq!(codex_marker("exec", js), "exec apply_patch src/lease.rs src/new.rs");
     }
 }

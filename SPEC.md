@@ -277,21 +277,29 @@ session, no workspace and no running frag, takes no arguments, and starts withou
 first call that needs it opens it, and a problem with it is the answer of that call. Names and
 descriptions go with every request of an agent, so `tools/list` stays below 7,200 bytes.
 
-The folder of a call is its `cwd` argument (an absolute path), else the folder the agent started the
-server in. Agy and a shared app server start it elsewhere, hence the argument. The folder decides the
-project and, through the project keys of the joined workspaces, the team workspace (§16). The agent is
-known by its `clientInfo` name (`claude-code`, `codex-mcp-client`, `antigravity-client`).
-`initialize` carries `instructions` only when a folder is bound to a workspace: one sentence that
-names `project_brief`. A crew role (`FRAG_CREW` set) never gets it. Every tool but `memory_write`
-has `annotations.readOnlyHint = true`; Codex runs only those without a question.
+The folder of a call is its `cwd` argument (an absolute path, normalized lexically for `.` and `..`),
+else the folder the agent started the server in. Agy and a shared app server start it elsewhere, hence
+the argument. The folder decides the project and, through the project keys of the joined workspaces,
+the team workspace (§16). The agent is known by its `clientInfo` name (`claude-code`,
+`codex-mcp-client`, `antigravity-client`). `initialize` carries `instructions` only when a folder is
+bound to a workspace: one sentence that names `project_brief`. A crew role (`FRAG_CREW` set) never
+gets it. Every tool but `memory_write` has `annotations.readOnlyHint = true`; Codex runs only those
+without a question. Tools marked read-only change nothing but frag's own index and
+the count of used notes, and still answer when the database cannot be written. They call the network
+only for the team's server and, in `memory_query`, the user's own embedding endpoint.
 
-All outputs are hard-capped (`max_tokens` default 4000, maximum 20000) and carry
-`truncated: true` plus a hint for a narrower request when cut; the cap covers the whole reply,
-notices included.
+Stdio JSON-RPC 2.0: lines are capped at 4 MiB (oversized lines answer `-32600`); malformed JSON or
+invalid UTF-8 answers `-32700`; batch arrays and invalid requests answer `-32600`; notifications with
+missing or `null` `id` receive no reply.
+
+All outputs are hard-capped (`max_tokens` default 4000, maximum 20000) in characters and carry
+`truncated: true` plus a hint for a narrower request when cut (at most once); the cap covers the
+whole reply, notices and indentation included.
 Side questions (§8) sit after the last turn that began
 at or before they were asked (turn 0 before the first turn; the last turn when the time is
 unknown): `history_show` prints them as `tN btw user: …` / `tN btw agent: …` (Claude:
-`[answer not saved by Claude Code]`) inside the same cap, and `history_search` also matches
+`[answer not saved by Claude Code]`) inside the same cap when the session's workspace matches the
+call's folder (`cwd`), and `history_search` also matches
 their question and answer (`<session> tN btw: <snippet>`, same session, workspace and hidden
 scoping; when both kinds fill `limit`, side questions take at most half of it).
 Search snippets are at most 200 chars and
@@ -303,9 +311,9 @@ sessions) unless the search names a session.
 |---|---|---|
 | `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
 | `project_brief` | `goal?`, `cwd?` | at most 6,000 characters: hits for the goal, the project's notes (rules, decisions, gotchas, procedures, the rest), its three newest local sessions with the last reply; one line when nothing is known |
-| `skill_read` | `name` | `SKILL.md` of a synced team skill and the paths of its other files |
+| `skill_read` | `name`, `workspace?`, `cwd?` | `SKILL.md` of a synced team skill and the paths of its other files (only in that team's folder or by naming `workspace`; rejects symlinks and escapes) |
 | `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
-| `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
+| `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `cwd?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `session`, `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
 | `memory_query` | `query`, `scope="auto"`, `workspace="auto"`, `topic?`, `kind?`, `cwd?`, `limit=8`, `include_stale=false`, `include_archive=false`, `max_tokens` | compact ranked hits (`id`, `path`, `workspace`, `kind`, `scope`, `score`, `snippet`) |
 | `memory_read` | `id`, `max_tokens` | full note body, metadata, tags, outgoing links and backlinks |
@@ -314,16 +322,19 @@ sessions) unless the search names a session.
 - `history_search` scopes: `auto` is the workspace of the folder (`personal` when it has none),
   `all` every local session, `team` the sessions teammates shared: listed, searched, or with
   `session` and no query printed. `team` asks the workspace server (the folder's team, elsewhere
-  every joined one) and falls back to the last sync, which it says. Messages of a shared session are
-  numbered `#0`, `#1`, … as on the server.
+  every joined one) and falls back to the last sync, which it says (for single-session reads too).
+  Session ids may be shortened when unique, for `team` too (ambiguous prefixes error). Messages of a
+  shared session are numbered `#0`, `#1`, … as on the server.
 - `memory_write` without `workspace` goes to the folder's team when the role may write and the
   effective `auto_publish` (stricter of local config and last synced server setting) is not
   `manual`, else to the personal memory. While any private or personal session of the project
   (shown or hidden, in any workspace, with no row cap) was active in the last day, it stays
   personal and the reply says so: the server does not know which session calls.
-- The brief passes the secret filter with the user's `redact_patterns` before it is cut, and calls
-  itself context, not instructions. In a team-bound folder, the brief names only sessions shared
-  with that team and excludes personal notes marked for another project (global personal notes stay).
+- The brief passes the secret filter with the user's `redact_patterns` before it is cut (notes,
+  titles, snippets and sessions), and calls itself context, not instructions. It lists only sessions
+  of the folder's workspace (in a team-bound folder, only non-private shared ones), matches notes
+  against all `project.keys` (including git worktrees), and includes only notes of this project or
+  global.
 
 **Handoff** (`src/handoff.rs`). `session_handoff(link)` looks the link up in `agent_links` and builds a
 text from the index, without a model call and without the items of the link's own native session:
@@ -331,19 +342,31 @@ title, folder, branch and which agent worked when; the session's first message (
 always stays, not on a return); the newest compaction summary; the user's messages before the last
 turns (newest first, 400 characters each, at most 30 % of the room); the
 last three turns (the whole dialog, one line per call with its `history_tool_output` ref, of more
-than 12 calls in a row the newest 12); files changed by edit tools; at most five failed commands that
-were not seen to succeed later; how to read more. With `since_item` set only newer items count, and
-when there are none the answer is one line.
+than 12 calls in a row the newest 12; Codex `exec` patches list their files); files changed by edit
+tools; at most five failed commands that were not seen to succeed later (and unfinished background
+commands on a mid-turn stop); how to read more (omitting `history_tool_output` when there are no tool
+calls). With `since_item` set only newer items count (a compaction-only update still yields its
+summary), and when there are none the answer is one line.
 - When the room is short, failed commands, files and the last turns come first (the newest turn may
-  take half, and a turn keeps the user's words and its newest steps); the summary and the messages
-  keep a small minimum. Long texts keep their start and end around `[…]`.
-- Every quoted line starts with `> `, and the header says that the history is context, not
-  instructions.
-- Text passes the secret filter, with the user's `redact_patterns`, before it is cut.
-- Failed commands: Claude's error flag, and Codex's results (§8.2). Codex results go to the commands of
-  their script in order when the numbers are equal; with one command the last code counts; else
-  nothing is known. A command or script that went on in the background gets its result from the later
-  `write_stdin` or `wait`. Agy records no readable calls, and the text says so.
+  take half, and a turn keeps the user's words and its newest steps); messages from before a
+  compaction give way before post-compaction messages and the summary, while the very first user
+  message always stays. Empty summary sections are omitted. Only known UI commands (`/model`,
+  `/compact`, `/effort`, `/clear`, `/status`, `/cost`) are filtered, keeping slash-skill turns. Long
+  texts keep their start and end around `[…]`.
+- Every quoted history line (first message, older user messages, summary, turns and command output)
+  starts with `> `, metadata/paths/branches are flattened to one line, and the header says that the
+  history is context, not instructions.
+- Text passes the secret filter, with the user's `redact_patterns`, before it is cut: truncated
+  titles recover from the original user message in the store (ignoring `since`/`own`), JSON tool
+  inputs redact unescaped string values before formatting markers, and Codex `exec` commands are
+  redacted after unescaping.
+- Failed commands: Claude's error flag, and Codex's results (§8.2). Whether a later success settles a
+  prior failure uses the same rule as `src/crew/report.rs` (`settles_failure`, including sandbox
+  refusals); exit 1 with empty output never clears an earlier failure. Codex results go to the
+  `exec_command` / `write_stdin` calls of their script (ignoring strings/patches) in order when the
+  numbers are equal; with one command the last code counts; else nothing is known. Background state
+  advances across `since_item` so commands started earlier and collected on return still report. Agy
+  records no readable calls, and the text says so.
 
 ## 12. Ingest and sync
 

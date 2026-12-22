@@ -319,8 +319,8 @@ sessions) unless the search names a session.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
-| `project_brief` | `goal?`, `cwd?` | at most 6,000 characters: hits for the goal, the project's notes (rules, decisions, gotchas, procedures, the rest), its three newest local sessions with the last reply; one line when nothing is known |
-| `skill_read` | `name`, `workspace?`, `cwd?` | `SKILL.md` of a synced team skill and the paths of its other files (only in that team's folder or by naming `workspace`; rejects symlinks and escapes) |
+| `project_brief` | `goal?`, `cwd?` | at most 4 KiB: in a team-bound folder the server's brief (≤ 2 s wait) or the last copy stored in frag's database with its age (quoted as data from teammates, not instructions); otherwise the project's local notes, goal hits and three newest local sessions |
+| `skill_read` | `name`, `workspace?`, `cwd?` | `SKILL.md` of a synced team skill and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes) |
 | `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
 | `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `cwd?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `session`, `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
@@ -339,11 +339,15 @@ sessions) unless the search names a session.
   `manual`, else to the personal memory. While any private or personal session of the project
   (shown or hidden, in any workspace, with no row cap) was active in the last day, it stays
   personal and the reply says so: the server does not know which session calls.
-- The brief passes the secret filter with the user's `redact_patterns` before it is cut (notes,
-  titles, snippets and sessions), and calls itself context, not instructions. It lists only sessions
-  of the folder's workspace (in a team-bound folder, only non-private shared ones), matches notes
-  against all `project.keys` (including git worktrees), and includes only notes of this project or
-  global.
+- The brief has a fixed 4 KiB byte limit and passes the secret filter with the user's
+  `redact_patterns` before it is cut (and redacts `goal` before sending to a team server). In a
+  team-bound folder `project_brief` fetches `POST /v1/workspaces/{ws}/brief` with at most a 2 s
+  network wait, stores the redacted copy in `meta` keyed by `(workspace, project)` (not in a file),
+  quotes every line with `>` under a header naming it as data from teammates, not instructions, and
+  offline returns the stored copy with its age in words (`from 3 h ago`); without a stored copy it
+  falls back to the local brief. In unbound folders it never contacts a team server or reads cached
+  team briefs; it lists only local sessions of the folder's workspace, matches notes against all
+  `project.keys` (including git worktrees), and includes only notes of this project or global.
 
 **Handoff** (`src/handoff.rs`). `session_handoff(link)` looks the link up in `agent_links` and builds a
 text from the index, without a model call and without the items of the link's own native session:
@@ -1159,7 +1163,9 @@ Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
 
 Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,600 characters for the Coordinator, with the
 roles, their agents, access and jobs (cut to fit), and 900 for a role. Both write to the user once, at the end, in the
-language of the user's message. A job's message holds the role's job, the user's message word for word (2,000 characters,
+language of the user's message. In a team-bound folder the Coordinator's first turn also receives the team brief for the
+user's message (quoted as data from teammates, ≤ 4 KiB, ≤ 2 s wait or stored copy with its age); unbound folders, later
+turns and other roles do not. A job's message holds the role's job, the user's message word for word (2,000 characters,
 with a note when it was longer), the instruction and the files, and nothing of the conversation or other jobs.
 
 **Runner** (`src/crew/runner.rs` and `runner/`). One process runs a crew and holds the lock of its session and of the

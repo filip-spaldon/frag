@@ -21,6 +21,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   the `.claude.json` inside it. `frag doctor` and the index say when frag's start date is in the future.
 
 ### Added
+- Team briefs for every agent: in a team-bound folder `project_brief` fetches the server's brief
+  (at most 2 s wait, fixed 4 KiB limit, secrets filtered, quoted as data from teammates) or offline
+  returns the last copy stored in frag's database with its age (`from 3 h ago`). A crew's
+  Coordinator gets the team brief for the user's message on its first turn; other roles and unbound
+  folders do not. `skill_read` checks all ancestor directories under frag's data directory against
+  symlinks and path escapes.
 - `enter` on a session asks which agent opens it (continue, or start with a handoff), with an
   optional first message; `n` starts a new session the same way. The list shows each session's
   agents after its title. History stays on `v`.

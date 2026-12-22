@@ -36,7 +36,41 @@ fn with_claude() -> Crew {
 
 fn slash(name: &str) -> Command { Command::RunCommand { name: name.into(), args: String::new(), typed: Some(format!("/{name}")) } }
 
+/// What Claude's stub needs to ask frag before a tool, as its hook and as its own check do.
+const ASKS: &str = r#"
+import os
+def answered():
+    while True:
+        frame = json.loads(sys.stdin.readline())
+        if frame["type"] == "control_response": return frame["response"]["response"]
+def hook(id, line):
+    out(type="control_request", request_id="hook-" + id, request=dict(subtype="hook_callback", callback_id="frag-permission", tool_use_id=id,
+        input=dict(hook_event_name="PreToolUse", permission_mode="auto", cwd=os.getcwd(), tool_name="Bash", tool_input=dict(command=line), tool_use_id=id)))
+    return answered()
+def asks(id, line):
+    out(type="control_request", request_id="asks-" + id, request=dict(subtype="can_use_tool", tool_name="Bash", input=dict(command=line), tool_use_id=id))
+    return answered()
+def ended(id, text, error=False, **rest):
+    out(type="user", message=dict(content=[dict(type="tool_result", tool_use_id=id, content=text, is_error=error)]), **rest)
+def ruled(id): ended(id, "denied by a rule", True, tool_result_meta=[dict(id=id, non_execution_kind="permission-rule")])
+def wait():
+    while not os.path.exists(os.environ["WIRE"] + ".go"): time.sleep(0.01)
+"#;
+
 impl Crew {
+    /// The Coordinator is Claude in the auto mode, whose own check decides what frag cannot judge.
+    fn with_check(body: &str) -> Self {
+        let mut crew = Self::with_stub(COORDINATOR, AgentKind::Claude, claude(&format!("{ASKS}{body}")));
+        crew.tell(Command::Mode(Mode::Auto));
+        crew
+    }
+
+    /// Something the role's agent says while nobody looks.
+    fn hears(&mut self, role: &str, step: Step) {
+        let Step::Event(event) = step else { panic!("no event") };
+        self.runner.as_mut().unwrap().live(role).events.push_back(event);
+    }
+
     /// The role's agent is a stub program behind the real driver. The other roles are scripted.
     fn with_stub(role: &'static str, agent: AgentKind, script: String) -> Self {
         let mut def = crew_without_checks(Mode::Bypass);
@@ -556,4 +590,314 @@ def stop(id):
     crew.tell(Command::StopTask { role: COORDINATOR.into(), task: "b1".into() });
     crew.until("the end", |crew| crew.rows()[0].state != db::TaskState::Works);
     assert_eq!((crew.rows()[0].state, crew.rows()[0].tail.as_str()), (db::TaskState::Unknown, "listening on 3000"));
+}
+
+/// Nobody reports on a job that was stopped. What its tasks do later is open all the same.
+#[test]
+fn review_r2_1_a_failure_after_a_stop_is_open_and_can_be_dismissed() {
+    let mut crew = Crew::new();
+    let tasks = vec![task("b1", "cargo test"), task("b2", "cargo doc")];
+    crew.agents.turn(COORDINATOR, [give("executor", "test it")]);
+    crew.agents.turn("executor", starts(&crew, "executor", tasks).into_iter().chain([Step::Wait]));
+    crew.say("go");
+    crew.tell(Command::StopWithTasks { stop_tasks: Some(false) });
+    assert_eq!((crew.job(1).state, crew.job(1).report.is_none()), (JobState::Stopped, true));
+    crew.hears("executor", finished("b1", "cargo test", Some(false), None, ""));
+    crew.run();
+    let failed = |line: &str| format!("executor: not done: background task '{line}' failed");
+    assert_eq!(crew.open_items(), [failed("cargo test")]);
+    crew.tell(Command::Dismiss(1));
+    assert!(crew.open_items().is_empty());
+    // The user has not seen this one.
+    crew.hears("executor", finished("b2", "cargo doc", Some(false), None, ""));
+    crew.run();
+    assert_eq!(crew.open_items(), [failed("cargo doc")]);
+}
+
+#[test]
+fn review_r2_1_a_running_job_shows_what_is_open() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
+    let (hold, open) = gate();
+    crew.agents.turn(COORDINATOR, [give("executor", "test it")]);
+    crew.agents.turn("executor", [Step::Ask(command("cargo test"), vec![ended("cargo test", 101, "one failed")]), hold, report("done", "Tested."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+    assert_eq!(crew.say("go"), State::Works);
+    assert!(matches!(&crew.open_items()[..], [item] if item.contains("cargo test")), "{:?}", crew.open_items());
+    crew.tell(Command::Dismiss(1));
+    assert!(crew.open_items().is_empty());
+    open();
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!((crew.job(1).state, crew.open_items()), (JobState::Partial, vec![]), "it stays dismissed");
+}
+
+#[test]
+fn review_r2_1_what_fails_again_after_a_success_is_open_again() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
+    let (hold, open) = gate();
+    let test = |exit| Step::Ask(command("cargo test"), vec![ended("cargo test", exit, "")]);
+    crew.agents.turn(COORDINATOR, [give("executor", "test it")]);
+    crew.agents.turn("executor", [test(101), hold, test(0), test(101), report("done", "Tested."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+    crew.say("go");
+    crew.tell(Command::Dismiss(1));
+    assert!(crew.open_items().is_empty());
+    open();
+    crew.run();
+    assert_eq!(crew.open_items().len(), 1, "{:?}", crew.open_items());
+}
+
+#[test]
+fn review_r2_1_a_task_that_outlives_a_paused_job_is_open() {
+    let mut crew = Crew::new();
+    crew.agents.world().stuck.insert("b1".into());
+    crew.agents.turn(COORDINATOR, [give("executor", "serve it")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "npm run dev")]).into_iter().chain([Step::Wait]));
+    crew.say("go");
+    crew.tell(Command::Pause(true));
+    crew.runner.as_mut().unwrap().leave().unwrap();
+    assert_eq!(crew.job(1).state, JobState::Runs);
+    assert!(matches!(&crew.open_items()[..], [item] if item.contains("may still run")), "{:?}", crew.open_items());
+}
+
+#[test]
+fn review_r2_2_a_task_that_has_ended_is_stopped() {
+    let mut crew = Crew::new();
+    let tasks = vec![task("b1", "cargo check"), task("b2", "cargo doc")];
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, tasks).into_iter().chain([done("They run."),
+        finished("b1", "cargo check", Some(true), Some(0), "")]));
+    crew.say("check it");
+    let stop = |id: &str| Command::StopTask { role: COORDINATOR.into(), task: id.into() };
+    crew.tell(stop("b1"));
+    // The agent has said it, but frag has not come to that yet.
+    crew.agents.world().tasks.clear();
+    crew.hears(COORDINATOR, finished("b2", "cargo doc", Some(true), Some(0), ""));
+    crew.tell(stop("b2"));
+    assert!(crew.agents.world().stopped.is_empty());
+    assert!(crew.refused(stop("b3")).contains("no background task"));
+}
+
+#[test]
+fn review_r2_2_leaving_reports_no_task_that_has_ended() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "cargo check")]).into_iter().chain([done("It runs.")]));
+    crew.say("check it");
+    crew.agents.world().tasks.clear();
+    crew.hears(COORDINATOR, finished("b1", "cargo check", Some(true), Some(0), ""));
+    crew.runner.as_mut().unwrap().leave().unwrap();
+    assert_eq!((crew.open_items(), crew.rows()[0].state), (vec![], db::TaskState::Done));
+}
+
+/// frag could not stop it, and now its agent is gone too.
+#[test]
+fn review_r2_2_a_task_that_may_still_run_is_not_stopped() {
+    let mut crew = Crew::new();
+    crew.agents.world().stuck.insert("b1".into());
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "npm run dev")]).into_iter().chain([done("It runs.")]));
+    crew.say("start it");
+    crew.runner.as_mut().unwrap().leave().unwrap();
+    crew.restore();
+    assert!(crew.refused(Command::StopTask { role: COORDINATOR.into(), task: "b1".into() }).contains("may still run"));
+}
+
+/// Codex cannot terminate a terminal whose command has just ended.
+#[test]
+fn review_r2_2_codex_ends_a_command_before_it_can_stop_it() {
+    let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Codex, r#"
+import json, sys
+def out(**frame): print(json.dumps(frame), flush=True)
+terminals = [dict(itemId="item-9", processId="7", command="cargo test")]
+for raw in sys.stdin:
+    call = json.loads(raw)
+    method, result = call["method"], {}
+    if method == "config/read": result = dict(config={})
+    if method == "thread/start": result = dict(thread=dict(id="codex"))
+    if method == "thread/backgroundTerminals/list": result = dict(data=terminals)
+    if method == "thread/backgroundTerminals/terminate": terminals, result = [], dict(terminated=False)
+    if method == "turn/start": result = dict(turn=dict(id="turn-1"))
+    if "id" in call: out(id=call["id"], result=result)
+    if method == "turn/start":
+        out(method="turn/started", params=dict(threadId="codex", turn=dict(id="turn-1")))
+        out(method="item/completed", params=dict(threadId="codex", item=dict(type="agentMessage", id="item-1", text="It runs.")))
+        out(method="turn/completed", params=dict(threadId="codex", turn=dict(id="turn-1", status="completed", items=[])))
+"#.into());
+    crew.say("test it");
+    crew.until("the task", |crew| crew.answers().len() == 1 && !crew.rows().is_empty());
+    crew.tell(Command::StopTask { role: COORDINATOR.into(), task: "codex/7".into() });
+}
+
+#[test]
+fn review_r2_3_a_task_that_was_left_in_its_turn_is_shown() {
+    let mut crew = Crew::new();
+    let begins = |crew: &Crew| starts(crew, COORDINATOR, vec![task("b1", "npm run dev")]).into_iter();
+    crew.agents.turn(COORDINATOR, begins(&crew).chain([Step::Wait]));
+    crew.say("start it");
+    crew.runner.as_mut().unwrap().leave().unwrap();
+    assert_eq!(crew.rows().iter().map(|row| row.state).collect::<Vec<_>>(), [db::TaskState::Unknown]);
+    assert!(crew.texts(Kind::Notice).iter().any(|text| text.contains("npm run dev") && text.contains("unknown outcome")));
+
+    // The agent breaks down.
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, begins(&crew).chain([Step::Event(DriverEvent::Exited { code: Some(1), error: None })]));
+    crew.say("start it");
+    assert_eq!(crew.rows().len(), 1);
+
+    // It is only gone from the list.
+    let mut crew = Crew::new();
+    let ends = starts(&crew, COORDINATOR, vec![]);
+    crew.agents.turn(COORDINATOR, begins(&crew).chain(ends).chain([done("Gone.")]));
+    crew.say("start it");
+    assert_eq!(crew.rows().len(), 1);
+}
+
+/// What the agent did say of it counts, also when frag had not come to that.
+#[test]
+fn review_r2_3_the_last_words_of_an_agent_on_its_task_count() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "cargo test")]).into_iter().chain([Step::Wait]));
+    crew.say("test it");
+    crew.hears(COORDINATOR, finished("b1", "cargo test", Some(false), None, ""));
+    crew.runner.as_mut().unwrap().leave().unwrap();
+    assert!(crew.rows().is_empty(), "it ended in its turn");
+    assert!(crew.open_items().iter().any(|item| item.contains("'cargo test' failed")), "{:?}", crew.open_items());
+}
+
+/// Whether the user's refusal of the command is still open.
+fn refused_by_user(crew: &Crew) -> bool { crew.open_items().iter().any(|item| item.contains("refused by you: vendor-tool")) }
+
+#[test]
+fn review_r2_4_a_call_left_to_claude_counts_when_it_runs() {
+    let mut crew = Crew::with_check(r#"
+def turn(n, text):
+    id, line = f"t{n}", "vendor-tool ./probe.txt"
+    bash(id, line)
+    if n == 1:
+        asks(id, line)
+        ended(id, "refused", True)
+    else:
+        hook(id, line)
+        if n == 2: ruled(id)
+        if n == 3: ended(id, "fine")
+    result(f"{n}.")
+"#);
+    let id = db::send(&crew.store.conn, &crew.session, &Command::Message("try it".into())).unwrap();
+    crew.until("the card", |crew| crew.cards().len() == 1);
+    assert_eq!(crew.fate(id), Fate::Applied);
+    crew.deny("not now");
+    crew.until("the first answer", |crew| crew.answers().len() == 1);
+    assert!(refused_by_user(&crew));
+    crew.say("again");
+    crew.until("the second answer", |crew| crew.answers().len() == 2);
+    assert!(refused_by_user(&crew), "Claude's rule stopped it: {:?}", crew.open_items());
+    crew.say("again");
+    crew.until("the third answer", |crew| crew.answers().len() == 3);
+    assert!(!refused_by_user(&crew), "it ran: {:?}", crew.open_items());
+}
+
+/// Claude's own check gives the call back to the user.
+#[test]
+fn review_r2_4_a_call_that_comes_back_counts_once() {
+    let mut crew = Crew::with_check(r#"
+def turn(n, text):
+    id, line = f"t{n}", "vendor-tool ./probe.txt"
+    bash(id, line)
+    hook(id, line)
+    if asks(id, line)["behavior"] == "allow": wait()
+    ended(id, "ended", n == 1)
+    result(f"{n}.")
+"#);
+    crew.say("try it");
+    crew.until("the card", |crew| crew.cards().len() == 1);
+    let left = |crew: &mut Crew| {
+        let live = crew.runner.as_mut().unwrap().live(COORDINATOR);
+        (live.commands.len(), live.turn.as_ref().unwrap().named.len())
+    };
+    assert_eq!(left(&mut crew), (0, 0), "nobody has said yes");
+    crew.deny("not now");
+    crew.until("the first answer", |crew| crew.answers().len() == 1);
+    crew.say("again");
+    crew.until("the second card", |crew| crew.cards().len() == 1);
+    assert!(refused_by_user(&crew));
+    crew.allow(Scope::Once);
+    assert_eq!(left(&mut crew), (1, 1));
+    assert!(!refused_by_user(&crew));
+    fs::write(crew.wire().with_extension("go"), "").unwrap();
+    crew.until("the second answer", |crew| crew.answers().len() == 2);
+}
+
+#[test]
+fn review_r2_4_a_background_task_gets_the_command_that_was_left_to_claude() {
+    let mut crew = Crew::with_check(r#"
+def turn(n, text):
+    bash("t1", "vendor-tool ./probe.txt")
+    hook("t1", "vendor-tool ./probe.txt")
+    started("b1", "t1")
+    listed("b1")
+    result("It runs.")
+"#);
+    crew.say("try it");
+    crew.until("the task", |crew| crew.answers().len() == 1 && !crew.rows().is_empty());
+    let task = &crew.runner.as_mut().unwrap().live(COORDINATOR).tasks["b1"];
+    assert_eq!(json!(task)["command"]["paths"], json!([crew.project.join("probe.txt")]));
+}
+
+/// The user's turn fails after one that Claude began for a task.
+#[test]
+fn review_r2_5_words_for_a_task_are_no_answer_when_the_users_turn_fails() {
+    let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Claude, claude(r#"
+def turn(n, text):
+    if n == 2:
+        say("The build passed.")
+        result("The build passed.", origin=OWN)
+        system("init")
+        out(type="result", subtype="error_during_execution", is_error=True, result="")
+    else: result("Started.")
+"#));
+    crew.say("build");
+    crew.until("the first answer", |crew| crew.answers().len() == 1);
+    crew.say("are you there?");
+    crew.until("the end", |crew| !crew.runner.as_ref().unwrap().in_turn());
+    assert_eq!((crew.answers(), crew.texts(Kind::Said)), (vec!["Started.".to_owned()], vec!["The build passed.".to_owned()]));
+    assert!(!crew.texts(Kind::Error).is_empty() && !crew.open_items().is_empty(), "the failure is shown");
+}
+
+#[test]
+fn review_r2_5_a_turn_of_its_own_that_breaks_down_is_no_answer() {
+    let mut crew = Crew::new();
+    let (hold, open) = gate();
+    crew.agents.turn(COORDINATOR, [give("executor", "test it"), done(""), hold, Step::Event(DriverEvent::TurnStarted), say("Halfway."),
+        Step::Event(DriverEvent::Exited { code: Some(1), error: Some("it broke down".into()) })]);
+    crew.agents.turn("executor", [Step::Wait]);
+    assert_eq!(crew.say("go"), State::Works);
+    open();
+    crew.run();
+    assert_eq!((crew.answers(), crew.texts(Kind::Said)), (vec![], vec!["Halfway.".to_owned()]));
+    assert_eq!(crew.texts(Kind::Error).iter().filter(|text| text.contains("it broke down")).count(), 1, "{:?}", crew.texts(Kind::Error));
+}
+
+/// Neither the task nor the command was started for a job.
+#[test]
+fn review_r2_6_an_unclear_failure_without_a_job_is_open_on_the_last_one() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
+    let line = "cargo test";
+    let own = || Step::Event(DriverEvent::TurnStarted);
+    let [lists, tells] = starts(&crew, "executor", vec![task("b1", line)]);
+    crew.agents.turn(COORDINATOR, [give("executor", "test it")]);
+    crew.agents.turn("executor", [report("done", "Tested."), done(""), own(), Step::Ask(command(line), vec![lists, tells]), done(""),
+        own(), Step::Ask(command(line), vec![ended(line, 101, "failed")]), done("")]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+    crew.say("go");
+    let items = db::open_items(&crew.store.conn, &crew.session).unwrap();
+    assert!(matches!(&items[..], [(1, items)] if items.iter().any(|item| item.contains("unclear") && item.contains(line))), "{items:?}");
+}
+
+#[test]
+fn review_r2_6_a_refusal_without_a_job_is_open_on_the_last_one() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "test it")]);
+    crew.agents.turn("executor", [report("done", "Tested."), done(""), Step::Event(DriverEvent::TurnStarted),
+        Step::Ask(command("cargo install x"), vec![]), done("")]);
+    crew.agents.turn(COORDINATOR, [done("")]);
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    crew.deny("no");
+    assert!(crew.open_items().iter().any(|item| item.contains("refused by you: cargo install x")), "{:?}", crew.open_items());
 }

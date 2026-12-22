@@ -12,7 +12,7 @@ use crate::crew::report::{self, Report};
 use crate::crew::transcript;
 use crate::noise;
 use anyhow::Context;
-use requests::Open;
+use requests::{Left, Open};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::time::Instant;
@@ -70,6 +70,8 @@ pub(super) struct Turn {
     /// Why the agent could not finish.
     pub failure: String,
     pub requests: BTreeMap<String, Open>,
+    /// The requests its agent decides itself, until the call runs or comes back.
+    pub left: BTreeMap<String, Left>,
     /// The reasons of frag's own refusals, which the agent's process reports again.
     pub told: Vec<String>,
     pub tools: BTreeSet<String>,
@@ -95,7 +97,13 @@ pub(super) struct Turn {
 impl Turn {
     pub fn new(id: i64, item: Item, todo: Todo, seen: Seen) -> Self { Self { id, item: Some(item), todo, seen, ..Self::default() } }
 
-    fn last_words(&self) -> String { if self.text.is_empty() { self.parts.clone() } else { self.text.clone() } }
+    pub fn last_words(&self) -> String { if self.text.is_empty() { self.parts.clone() } else { self.text.clone() } }
+
+    /// What it said last is no longer the last word of the turn.
+    pub fn take_words(&mut self) -> String {
+        let (text, parts) = (std::mem::take(&mut self.text), std::mem::take(&mut self.parts));
+        if text.is_empty() { parts } else { text }
+    }
 }
 
 pub(super) enum End {
@@ -440,11 +448,15 @@ impl Runner {
             if this.roles.get(&role).and_then(|live| live.process.as_ref()).is_some_and(|process| process.agent == AgentKind::Agy) { left.clear(); }
             let live = this.live(&role);
             live.restart = false;
-            live.events.clear();
+            // What ran and how it ended counts also when frag had not come to that yet.
+            live.read_ahead();
+            let told: Vec<_> = std::mem::take(&mut live.events).into_iter()
+                .filter(|event| matches!(event, DriverEvent::Runs { .. } | DriverEvent::TaskFinished { .. } | DriverEvent::CommandEnd { .. })).collect();
             let ended = live.process.take().map_or(Ok(()), |process| process.driver.shutdown());
             this.atomic(|this| {
                 if role == COORDINATOR { this.runtime.coordinator_commands = None; }
                 if let Err(error) = ended { this.event(Entry::new(Kind::Error, &format!("{error:#}")).role(&role))?; }
+                for event in told { this.heard(&role, event)?; }
                 this.close_tasks(&role, &left)
             })
         })
@@ -498,7 +510,7 @@ impl Runner {
         self.live(role).commands.clear();
         turn.seen.facts.background = self.background_for(role, turn.todo.job);
         match item {
-            Item::Own => self.say(role, &turn, if role == COORDINATOR && turn.todo.info["task_wakeup"] != true { Kind::Answer } else { Kind::Said })?,
+            Item::Own => self.end_own(role, turn, end)?,
             Item::Lead => self.end_lead(turn, end)?,
             Item::Job(id) => self.end_job_turn(role, id, turn, end, changed)?,
         }
@@ -512,6 +524,23 @@ impl Runner {
         let open = if kind == Kind::Answer { self.runtime.coordinator.coordinator_items() } else { Vec::new() };
         self.event(Entry::new(kind, &text).role(role).job(turn.todo.job).parent(turn.id).with(json!({"open": open})))?;
         Ok(())
+    }
+
+    /// Ends a turn the agent began itself while something else ran.
+    fn end_own(&mut self, role: &str, turn: Turn, end: End) -> Result<()> {
+        let no_tests = turn.seen.facts.no_tests.clone();
+        if role != COORDINATOR && !no_tests.is_empty() {
+            self.update_seen(role, None, |seen| for path in no_tests {
+                if !seen.facts.no_tests.contains(&path) { seen.facts.no_tests.push(path); }
+            })?;
+        }
+        if let End::Broken(why) = &end && self.halted != Some(State::Done) {
+            self.event(Entry::new(Kind::Error, why).role(role).parent(turn.id))?;
+        }
+        let whole = matches!(end, End::Done) && !turn.cut && turn.failure.is_empty();
+        let answers = role == COORDINATOR && whole && turn.todo.info["task_wakeup"] != true;
+        if turn.last_words() == turn.failure { return Ok(()); }
+        self.say(role, &turn, if answers { Kind::Answer } else { Kind::Said })
     }
 
     fn end_lead(&mut self, mut turn: Turn, end: End) -> Result<()> {
@@ -533,8 +562,9 @@ impl Runner {
             self.runtime.todo = Some(turn.todo);
             return Ok(());
         }
-        // What Claude says about the end of a task is no answer to the user.
-        let mut kind = if stopped || turn.todo.info["task_wakeup"] == true { Kind::Said } else { Kind::Answer };
+        // What Claude says about the end of a task is no answer to the user, and neither are the words of a turn that failed.
+        let failed = turn.cut && !turn.failure.is_empty();
+        let mut kind = if stopped || failed || turn.todo.info["task_wakeup"] == true { Kind::Said } else { Kind::Answer };
         if let End::Broken(reason) = &end {
             kind = Kind::Said;
             self.event(Entry::new(Kind::Error, &format!("The Coordinator broke off: {reason}")).role(COORDINATOR).parent(turn.id))?;
@@ -570,9 +600,9 @@ impl Runner {
         self.live(COORDINATOR).hits = 0;
         // An answer makes up for a turn that failed before.
         if kind == Kind::Answer && turn.failure.is_empty() && !turn.last_words().trim().is_empty() { self.runtime.coordinator.interrupted.clear(); }
-        if kind != Kind::Answer || turn.last_words() != turn.failure {
+        if turn.last_words() != turn.failure {
             self.say(COORDINATOR, &turn, kind)?;
-        } else if turn.failure.is_empty() {
+        } else if kind == Kind::Answer && turn.failure.is_empty() {
             self.event(Entry::new(Kind::Notice, "The Coordinator ended without an answer.").parent(turn.id))?;
         }
         self.flow.apply(Input::CoordinatorDone)?;

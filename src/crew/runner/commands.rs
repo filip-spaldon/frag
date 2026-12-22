@@ -21,8 +21,10 @@ impl Runner {
     pub(super) fn obey(&mut self) -> Result<bool> {
         let mut moved = false;
         while let Some((id, command)) = db::take(&self.store.conn, &self.session)? {
-            // The agent may have taken back what the user answers. It is not read within the transaction.
-            if matches!(command, Command::Decide { .. }) { read_ahead(&mut self.roles); }
+            // The agent may have taken back what the user answers, or ended what he stops. It is not read within the transaction.
+            if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish) {
+                read_ahead(&mut self.roles);
+            }
             // Taken stays taken when the rest is not written: nobody does a command twice.
             self.atomic(|this| {
                 this.store.conn.execute_batch("SAVEPOINT command")?;
@@ -99,7 +101,13 @@ impl Runner {
                 if let Some(turn) = &mut self.live(COORDINATOR).turn { turn.seen = db::Seen::default(); }
                 Ok(())
             }
-            Command::Dismiss(job) => db::dismiss(&self.store.conn, &self.session, job),
+            Command::Dismiss(job) => {
+                let seen = db::dismiss(&self.store.conn, &self.session, job)?;
+                for turn in self.roles.values_mut().filter_map(|live| live.turn.as_mut()).filter(|turn| turn.todo.job == Some(job)) {
+                    turn.seen = seen.clone();
+                }
+                Ok(())
+            }
             Command::Undo { turn, path } => {
                 self.recorder_dirty = true;
                 let path = self.recorder.undo(turn, &path)?;

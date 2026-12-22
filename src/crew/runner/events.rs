@@ -31,6 +31,17 @@ pub(super) enum TaskWakeup {
     Notice,
 }
 
+/// How a task ended for frag.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum TaskEnd {
+    /// Its agent said so, with the outcome if there is one.
+    Told(Option<bool>),
+    /// It is gone, or its agent is, and nobody said how it ended.
+    Lost,
+    /// Its agent is gone, and frag could not stop it.
+    MayRun,
+}
+
 /// A task as the user reads it: its role, its id and its title.
 pub(super) type TaskRef = (String, String, String);
 
@@ -64,7 +75,7 @@ impl Runner {
         Ok(moved)
     }
 
-    fn heard(&mut self, role: &str, event: DriverEvent) -> Result<()> {
+    pub(super) fn heard(&mut self, role: &str, event: DriverEvent) -> Result<()> {
         if matches!(event, DriverEvent::TurnStarted | DriverEvent::Request { .. }) && self.live(role).turn.is_none() { self.woke(role)?; }
         let log = |this: &Self, kind, text: &str, payload| {
             let turn = this.roles.get(role).and_then(|live| live.turn.as_ref());
@@ -75,6 +86,10 @@ impl Runner {
             DriverEvent::BackgroundChanged => return Ok(()),
             DriverEvent::WokenByTask => {
                 if let Some(turn) = &mut self.live(role).turn { turn.todo.info["task_wakeup"] = json!(true); }
+            }
+            DriverEvent::TaskTurnOver => {
+                let said = self.live(role).turn.as_mut().map(Turn::take_words).unwrap_or_default();
+                if !said.trim().is_empty() { log(self, Kind::Said, &said, json!({}))?; }
             }
             DriverEvent::SubagentStarted { native_id, name } => {
                 db::hide_native(&self.store.conn, &self.session, role, self.agent(role), &native_id)?;
@@ -148,7 +163,17 @@ impl Runner {
             }
             DriverEvent::Request { id, request, escalated } => self.request(role, id, request, escalated)?,
             DriverEvent::PermissionCancelled { id } => {
-                if let Some(turn) = &mut self.live(role).turn && let Some(open) = turn.requests.remove(&id) { self.withdraw(&open)?; }
+                self.live(role).commands.retain(|command| command.request != id);
+                if let Some(turn) = &mut self.live(role).turn {
+                    turn.left.remove(&id);
+                    if let Some(open) = turn.requests.remove(&id) { self.withdraw(&open)?; }
+                }
+            }
+            DriverEvent::Runs { id } => {
+                if let Some(left) = self.live(role).turn.as_mut().and_then(|turn| turn.left.remove(&id)) {
+                    self.approved(role, &id, &left.request, left.paths, true)?;
+                    self.name_task(role, &id)?;
+                }
             }
             DriverEvent::TurnDone { text, refused, cut } => {
                 if let Some(turn) = &mut self.live(role).turn { turn.cut |= cut; }
@@ -266,13 +291,18 @@ impl Runner {
                 live.task_wakeup = Some(TaskWakeup::Notice);
             }
         }
-        self.task_ended(role, task, ok)
+        self.task_ended(role, task, TaskEnd::Told(ok))
     }
 
     fn turn_done(&mut self, role: &str, text: String, refused: bool) -> Result<()> {
         let stopped = self.flow.stopped();
         let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
+        // The error of a turn that failed takes no word of it away.
+        let progress = if !text.trim().is_empty() && text == turn.failure && turn.last_words() != text { turn.take_words() } else { String::new() };
         if !text.trim().is_empty() { turn.text = text; }
+        let (id, job) = (turn.id, turn.todo.job);
+        if !progress.trim().is_empty() { self.event(Entry::new(Kind::Said, &progress).role(role).job(job).parent(id))?; }
+        let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
         let whole = !turn.cut && turn.limit.is_none() && turn.crew_calls.is_empty();
         // Antigravity ends at a refusal; the reason goes with its next message.
         if refused && whole && turn.item != Some(Item::Own) && turn.refusals < REFUSALS && !stopped {
@@ -311,24 +341,11 @@ impl Runner {
         let Some((id, job)) = id else { return Ok(()) };
         payload["by"] = json!(by);
         self.event(Entry::new(Kind::Refused, what).role(role).job(job).parent(id).with(payload))?;
-        if let Some(turn) = &mut self.live(role).turn { turn.seen.facts.refused.push(Refusal { what: what.into(), by, solved: false }); }
-        self.keep_facts(role)
-    }
-
-    /// Saves what is known of a job or the Coordinator, so that it outlives frag.
-    pub(super) fn keep_facts(&mut self, role: &str) -> Result<()> {
-        match self.roles.get(role).and_then(|live| live.turn.as_ref()) {
-            Some(Turn { item: Some(Item::Job(id)), seen, .. }) => db::set_seen(&self.store.conn, &self.session, *id, seen),
-            Some(Turn { seen, .. }) if role == COORDINATOR => {
-                self.runtime.coordinator = seen.clone();
-                Ok(())
-            }
-            _ => Ok(()),
-        }
+        self.update_seen(role, job, |seen| seen.facts.refused.push(Refusal { what: what.into(), by, solved: false }))
     }
 
     /// Tells the recorder that an action has ended.
-    fn done(&mut self, role: &str, tell: impl FnOnce(&mut Recorder, JobId) -> Result<()> + Send + 'static) -> Result<()> {
+    pub(super) fn done(&mut self, role: &str, tell: impl FnOnce(&mut Recorder, JobId) -> Result<()> + Send + 'static) -> Result<()> {
         let Some(turn) = &self.live(role).turn else { return Ok(()) };
         let (role, id) = (role.to_owned(), turn.id);
         self.with_record(move |recorder| tell(recorder, id), move |this, told| {
@@ -365,7 +382,8 @@ impl Runner {
         let ended: Vec<String> = self.live(role).tasks.keys().filter(|id| !running(id)).cloned().collect();
         for id in ended {
             let ok = now.iter().find(|task| task.id == id).and_then(|task| task.ok);
-            if let Some(task) = self.live(role).tasks.remove(&id) { self.task_ended(role, task, ok)?; }
+            let end = if ok.is_some() { TaskEnd::Told(ok) } else { TaskEnd::Lost };
+            if let Some(task) = self.live(role).tasks.remove(&id) { self.task_ended(role, task, end)?; }
         }
         let new: Vec<_> = now.into_iter().filter(|task| task.running && !self.live(role).tasks.contains_key(&task.id)).collect();
         let alone = new.len() == 1;
@@ -380,7 +398,8 @@ impl Runner {
         let (origin, job) = live.turn.as_ref().map_or((None, None), |turn| (Some(turn.id), turn.todo.job));
         let command = command_of(&live.commands, &task.title)
             // Claude names a task by its description. With only one command it can be no other.
-            .or_else(|| (agent == AgentKind::Claude && alone && live.commands.len() == 1).then_some(0))
+            .or_else(|| (agent == AgentKind::Claude && alone && live.commands.len() == 1
+                && live.turn.as_ref().is_none_or(|turn| turn.left.is_empty())).then_some(0))
             .map(|at| live.commands.remove(at));
         let mut running = RunningTask { event: 0, id: task.id, title: task.title, origin, job, command, saw_result: false, tail: String::new() };
         let entry = Entry::new(Kind::Tool, &running.title).role(role).job(job).with(json!({"background_task": running}));
@@ -389,7 +408,19 @@ impl Runner {
         self.update_background(role, job)
     }
 
-    fn task_ended(&mut self, role: &str, task: RunningTask, ok: Option<bool>) -> Result<()> {
+    /// Claude can tell of a task before frag knows that its command was let through.
+    fn name_task(&mut self, role: &str, request: &str) -> Result<()> {
+        let Live { tasks, turn, commands, .. } = self.live(role);
+        let Some(at) = commands.iter().position(|command| command.request == request) else { return Ok(()) };
+        let origin = turn.as_ref().map(|turn| turn.id);
+        let Some(task) = tasks.values_mut().find(|task| task.command.is_none() && task.origin == origin && commands[at].matches(&task.title)) else { return Ok(()) };
+        task.command = Some(commands.remove(at));
+        let (start, title, command) = (task.event, task.title.clone(), json!(task.command));
+        db::update_task_line(&self.store.conn, &self.session, start, &title, &command)
+    }
+
+    fn task_ended(&mut self, role: &str, task: RunningTask, end: TaskEnd) -> Result<()> {
+        let ok = match end { TaskEnd::Told(ok) => ok, _ => None };
         let name = task_name(role, &task.id);
         let awaited = self.flow.waits().iter().any(|(_, waits)| *waits == name);
         self.flow.apply(Input::TaskEnded { task: name })?;
@@ -399,10 +430,10 @@ impl Runner {
         for turn in self.roles.values_mut().filter_map(|live| live.turn.as_mut()).filter(|turn| Some(turn.id) != task.origin) {
             turn.of_others.extend(task.paths().iter().cloned());
         }
-        // The role itself sees the end of a command in the turn that started it.
-        let in_turn = task.origin.is_some() && self.live(role).turn.as_ref().map(|turn| turn.id) == task.origin;
+        // The role itself sees the end of a command in the turn that started it, but only if there was one.
+        let in_turn = matches!(end, TaskEnd::Told(_)) && task.origin.is_some() && self.live(role).turn.as_ref().map(|turn| turn.id) == task.origin;
         let entry = Entry::new(Kind::ToolEnd, &task.title).role(role).job(task.job)
-            .with(json!({"background_ended": task.id, "background_start": task.event, "ok": ok, "in_turn": in_turn}));
+            .with(json!({"background_ended": task.id, "background_start": task.event, "ok": ok, "in_turn": in_turn, "may_run": end == TaskEnd::MayRun}));
         self.event(match task.origin { Some(origin) => entry.parent(origin), None => entry })?;
         self.record_task(role, &task)?;
         if ok == Some(false) && !task.saw_result {
@@ -475,6 +506,8 @@ impl Runner {
     }
 
     fn update_background(&mut self, role: &str, job: Option<JobId>) -> Result<()> {
+        // Tasks of no job are none of its last one's.
+        if job.is_none() && role != COORDINATOR { return Ok(()); }
         let tasks = self.background_for(role, job);
         self.update_seen(role, job, |seen| seen.facts.background = tasks)
     }
@@ -489,16 +522,23 @@ impl Runner {
             .and_then(|live| live.tasks.get(task)).is_some_and(|running| running.job == Some(job))
     }
 
+    /// Without those whose end frag has read but not looked at yet.
     pub(super) fn running_tasks(&self) -> Vec<TaskRef> {
-        self.roles.iter().flat_map(|(role, live)| live.tasks.values().map(move |task|
+        self.roles.iter().flat_map(|(role, live)| live.tasks.values().filter(|task| !live.told_the_end(&task.id)).map(move |task|
             (role.clone(), task.id.clone(), task.title.clone()))).collect()
     }
 
     pub(super) fn task_names(tasks: &[TaskRef]) -> String { tasks.iter().map(task_text).collect::<Vec<_>>().join(", ") }
 
+    /// One that has ended already is stopped.
     pub(super) fn stop_task(&mut self, role: &str, id: &str) -> Result<()> {
-        ensure!(self.roles.get(role).is_some_and(|live| live.tasks.contains_key(id) && live.process.is_some()),
-            "no background task {role}:{id}");
+        if !self.roles.get(role).is_some_and(|live| live.tasks.contains_key(id)) {
+            let tasks = db::all_tasks(&self.store.conn, &self.session)?;
+            let ended = tasks.iter().rev().find(|task| task.role == role && task.native_id == id)
+                .with_context(|| format!("no background task {role}:{id}"))?;
+            ensure!(!ended.may_run, "background task {role}:{id} may still run, but its agent has ended and frag cannot stop it");
+            return Ok(());
+        }
         let tasks: Vec<TaskRef> = self.running_tasks().into_iter().filter(|task| task.0 == role && task.1 == id).collect();
         // The user's command ends when the agent has answered.
         let command = self.command.take();
@@ -530,8 +570,9 @@ impl Runner {
     pub(super) fn close_tasks(&mut self, role: &str, left: &[(TaskRef, String)]) -> Result<()> {
         for task in std::mem::take(&mut self.live(role).tasks).into_values() {
             let (id, job) = (task.id.clone(), task.job);
-            self.task_ended(role, task, None)?;
-            if let Some(((_, _, title), why)) = left.iter().find(|(task, _)| task.1 == id) {
+            let left = left.iter().find(|(task, _)| task.1 == id);
+            self.task_ended(role, task, if left.is_some() { TaskEnd::MayRun } else { TaskEnd::Lost })?;
+            if let Some(((_, _, title), why)) = left {
                 self.leave_open(role, job, &id, format!("background task '{title}' may still run, frag could not stop it: {why}"))?;
             }
         }
@@ -555,18 +596,19 @@ impl Runner {
                 self.record_task(&role, &task)?;
             }
         }
-        for ((role, _), task) in running { self.task_ended(&role, task, None)?; }
+        for ((role, _), task) in running { self.task_ended(&role, task, TaskEnd::Lost)?; }
         Ok(())
     }
 
-    pub(super) fn command_allowed(&mut self, role: &str, request: &OwnedRequest, paths: &[PathBuf]) {
+    pub(super) fn command_allowed(&mut self, role: &str, id: &str, request: &OwnedRequest, paths: &[PathBuf]) {
         let OwnedKind::Command(line) = &request.kind else { return };
-        self.live(role).commands.push(AllowedCommand { line: line.clone(), cwd: request.cwd.clone(), note: request.agent_note.clone(), paths: paths.to_vec() });
+        self.live(role).commands.push(AllowedCommand { request: id.into(), line: line.clone(), cwd: request.cwd.clone(), note: request.agent_note.clone(), paths: paths.to_vec() });
     }
 
     /// The result of a command goes to the turn that started it. The agents name it only by its line.
     fn command_ended(&mut self, role: &str, line: &str, exit: i32, tail: &str, native_id: Option<&str>) -> Result<()> {
         enum From { Running(String), Finished(usize), Turn(usize) }
+        // What no job started counts for the last one of the role.
         let last_job = self.last_job(role)?;
         let live = self.live(role);
         let running = live.tasks.iter().filter(|(_, task)| native_id.map_or_else(|| !task.saw_result && task.matches(line), |id| task.id == id)).map(|(id, _)| From::Running(id.clone()));
@@ -581,9 +623,9 @@ impl Runner {
         let now = live.turn.as_ref().map(|turn| (turn.id, turn.todo.job));
         // Then a failure stays open on the jobs of all of them.
         let suspects: Vec<(Option<JobId>, Option<&AllowedCommand>)> = found.iter().filter(|_| unclear && exit != 0).filter_map(|from| Some(match from {
-            From::Running(id) => live.tasks.get(id).map(|task| (task.job, task.command.as_ref()))?,
-            From::Finished(at) => live.finished_tasks.get(*at).map(|task| (task.job, task.command.as_ref()))?,
-            From::Turn(at) => (now?.1, live.commands.get(*at)),
+            From::Running(id) => live.tasks.get(id).map(|task| (task.job.or(last_job), task.command.as_ref()))?,
+            From::Finished(at) => live.finished_tasks.get(*at).map(|task| (task.job.or(last_job), task.command.as_ref()))?,
+            From::Turn(at) => (now?.1.or(last_job), live.commands.get(*at)),
         })).collect();
         let suspects: BTreeMap<Option<JobId>, Option<PathBuf>> = suspects.into_iter().map(|(job, command)| (job, command.map(|command| command.cwd.clone()))).collect();
         let (mut task, mut command) = (None, None);
@@ -638,17 +680,20 @@ impl Runner {
         db::last_job(&self.store.conn, &self.session, role)
     }
 
-    /// Leaves something of a role open for the user, on this job or else on its last one.
+    /// Leaves something of a role open for the user.
     pub(super) fn leave_open(&mut self, role: &str, job: Option<JobId>, key: &str, text: String) -> Result<()> {
-        let job = match job { None => self.last_job(role)?, job => job };
         self.update_seen(role, job, |seen| { seen.background_failures.insert(key.to_owned(), text); })
     }
 
-    /// Adds to what is known of a job, also after it has ended, or of the Coordinator.
-    fn update_seen(&mut self, role: &str, job: Option<JobId>, update: impl FnOnce(&mut db::Seen)) -> Result<()> {
+    /// Adds to what is known of a job, also after it has ended, or of the Coordinator. What another role does without
+    /// a job counts for its last one.
+    pub(super) fn update_seen(&mut self, role: &str, job: Option<JobId>, update: impl FnOnce(&mut db::Seen)) -> Result<()> {
+        let job = match job { None => self.last_job(role)?, job => job };
         if let Some(job) = job {
-            let mut seen = db::job(&self.store.conn, &self.session, job)?.seen;
-            update(&mut seen);
+            let mut known = db::job(&self.store.conn, &self.session, job)?;
+            update(&mut known.seen);
+            known.forget_solved();
+            let seen = known.seen;
             db::set_seen(&self.store.conn, &self.session, job, &seen)?;
             if let Some(turn) = &mut self.live(role).turn && turn.todo.job == Some(job) { turn.seen = seen; }
             db::refresh_job_result(&self.store.conn, &self.session, job)?;
@@ -664,6 +709,9 @@ impl Runner {
 /// A command that got a yes, with the paths it names.
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct AllowedCommand {
+    /// The request that got it.
+    #[serde(skip)]
+    request: String,
     line: String,
     note: Option<String>,
     cwd: PathBuf,

@@ -43,6 +43,12 @@ pub(super) struct Open {
     card: Option<i64>,
 }
 
+/// A request that the agent's own check decides, with the paths it names. Nothing of it counts before it runs.
+pub(super) struct Left {
+    pub request: OwnedRequest,
+    pub paths: Vec<PathBuf>,
+}
+
 /// The user's answer on its way to the agent.
 struct Answer {
     card: i64,
@@ -128,7 +134,12 @@ impl Runner {
             _ => Vec::new(),
         };
         let (role, turn, named) = (role.to_owned(), self.turn_id(role), paths.clone());
-        self.with_record(move |recorder| if paths.is_empty() { Ok(()) } else { recorder.before(turn, &paths) }, move |this, kept| {
+        let sure = decision == agents::Decision::Allow;
+        self.with_record(move |recorder| match paths.is_empty() {
+            true => Ok(()),
+            false if sure => recorder.before(turn, &paths),
+            false => recorder.look(turn, &paths),
+        }, move |this, kept| {
             if let Err(error) = kept {
                 let reason = format!("frag could not record the files before the change: {error:#}");
                 this.event(Entry::new(Kind::Error, &reason).role(&role).parent(turn))?;
@@ -159,13 +170,12 @@ impl Runner {
                     this.refused_request(&role, &describe(&request), RefusedBy::User(reason.clone()), &request)?;
                     this.end_request(&role, &id, answer.as_ref(), &format!("refused: {reason}"), &Ok(()))
                 }
-                (Ok(Decided::Answered), _) => {
-                    this.command_allowed(&role, &request, &paths);
-                    if let Some(turn) = &mut this.live(&role).turn {
-                        turn.named.extend(paths);
-                        turn.seen.facts.allowed(&describe(&request));
-                    }
-                    this.keep_facts(&role)?;
+                (Ok(Decided::Left), _) => {
+                    if let Some(turn) = &mut this.live(&role).turn { turn.left.insert(id, Left { request, paths }); }
+                    Ok(())
+                }
+                (Ok(Decided::Answered), decision) => {
+                    this.approved(&role, &id, &request, paths, decision == agents::Decision::Agent)?;
                     let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
                     if lasting {
                         let agent = this.agent(&role);
@@ -175,6 +185,17 @@ impl Runner {
                 }
             })
         })
+    }
+
+    /// What follows from a yes, once for each call. `looked`: the recorder does not know yet that the action names `paths`.
+    pub(super) fn approved(&mut self, role: &str, id: &str, request: &OwnedRequest, paths: Vec<PathBuf>, looked: bool) -> Result<()> {
+        self.command_allowed(role, id, request, &paths);
+        let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
+        turn.named.extend(paths.iter().cloned());
+        let job = turn.todo.job;
+        self.update_seen(role, job, |seen| seen.facts.allowed(&describe(request)))?;
+        if !looked || paths.is_empty() { return Ok(()); }
+        self.done(role, move |recorder, turn| recorder.confirm(turn, &paths))
     }
 
     /// Ends a request, its card and the command that answered it.

@@ -50,6 +50,9 @@ impl From<Verdict> for Decision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decided {
     Answered,
+    /// The agent's own check decides now. `Runs` says that the call runs; `PermissionCancelled`, or a request of
+    /// its own for the same call, that it does not.
+    Left,
     /// It waits for the user; the next decision answers it.
     Card,
     /// The agent has no way to take a yes to this request, so it got a no.
@@ -149,15 +152,21 @@ pub enum DriverEvent {
     SubagentStarted { native_id: String, name: String },
     /// `escalated`: it would run outside the sandbox of its agent, whatever it is.
     Request { id: RequestId, request: OwnedRequest, escalated: bool },
+    /// Nobody waits for an answer, or the yes the request got let nothing run.
     PermissionCancelled { id: RequestId },
+    /// The agent's own check let the call run that was left to it.
+    Runs { id: RequestId },
     Refused { what: String, reason: String },
     CommandEnd { line: String, exit: i32, tail: String },
     BackgroundChanged,
     TaskOutput { id: String, delta: String },
-    /// An end that names its exact command even when two tasks have the same command line.
+    /// The agent says that a task has ended. It names its exact command even when two tasks have the same command line.
+    /// One that is only gone from the agent's list has no such event.
     TaskFinished { id: String, line: String, ok: Option<bool>, exit: Option<i32>, tail: String },
     /// The turn that ends now began with the news of a task, not with a text of frag.
     WokenByTask,
+    /// Such a turn is over, and the one for frag's text comes now. All that was said so far belongs to the first.
+    TaskTurnOver,
     /// What the agent runs in this folder without a request, by the settings of the user or the project.
     Unasked(Vec<String>),
     /// The turn ended because the quota is used up, until then (seconds since 1970) if the agent says so.

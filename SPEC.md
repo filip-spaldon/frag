@@ -1163,7 +1163,7 @@ of the crew refuse it.
 
 Drivers keep polling between turns for command results and background tasks. Claude can start a role
 turn when a background task finishes; its result then names the origin `task-notification`. When such a result
-comes while a text of frag waits, it does not end frag's turn: Claude has 10 s to begin that one, else the turn
+comes while a text of frag waits, it does not end frag's turn, and what Claude said until then does not belong to it: Claude has 10 s to begin that one, else the turn
 fails. The end of a Claude task waits 1 s for the notification with its output. A Codex terminal that left the list
 still runs for frag until its result comes or, at least a second later, another list lacks it too. Subagent requests carry the subagent's identity and belong to
 the parent role. Claude reports deltas of cumulative `modelUsage`. Codex adds the deltas of its
@@ -1290,16 +1290,21 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 - **A turn** has one number: its event, its name in the recorder and for the tools. The recorder begins before the text goes
   out and ends when the agent has ended. A turn an agent begins by itself counts as the Coordinator's, or as the next one of
   its job when all the background tasks that job waited for have ended, else only for the log. Such a job is not sent for
-  10 s, so that Claude can begin itself. A turn Claude began for a task is never the Coordinator's answer to the user. One
-  that begins in a paused crew is interrupted.
+  10 s, so that Claude can begin itself. A turn Claude began for a task is never the Coordinator's answer to the user, also
+  when the user's own turn then fails: its words are progress text, and the failure is shown. A turn an agent began itself that
+  breaks off has no answer either. One that begins in a paused crew is interrupted.
 - **A background task** is known by its role and native id and belongs to the turn and job that started it, until it ends.
   Its result and the files its command names go to that job, also when the job has ended or another one runs. When the same
   command line runs in the background and in the turn and one of them fails, nobody can say which: the failure is an open
   item of both jobs that says so, until the same line clearly succeeds for that job. The end of a command whose task frag
-  never saw counts for the running turn, and between turns for the last job of the role.
+  never saw counts for the running turn, and between turns for the last job of the role. A task is of its turn only when its
+  agent said within that turn that it ended; one that was left behind or only vanished is always listed, as `unknown`. Stopping a task that
+  has ended already succeeds, except one that frag could not stop before its agent ended.
 - **The status of a job** is what the facts allow: `done` with an open item is shown as `partial`, with the role's own word
   beside it. The Coordinator's own failures and refusals are open items too. They go with each of its turns until they are
-  solved or dismissed; an answer makes up for a turn that failed before.
+  solved or dismissed; an answer makes up for a turn that failed before. Open items do not need a report: a job shows them in
+  every state but `queued`, and each can be dismissed. Dismissing covers what is open at that time; what comes later is open again.
+  What another role does or is refused in a turn without a job is open on its last job.
 - **What the user sees** of a Coordinator turn is its last message, once. A turn that gave jobs or asked has no answer; the
   answer comes with the results, which reach the Coordinator in one text. frag marks its own texts to a role with
   `<frag-crew>`, so the history, titles and the team see only the user's words.
@@ -1308,8 +1313,10 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   request is still open and the crew not stopped, the files are kept, the card is `answering`, the agent is told, and only when
   the agent has it the outcome is written: the card's text, the permission for the crew, the earlier refusal that is solved now,
   the refusal, and the end of the user's command. An agent that took its request back, or cannot take a yes, leaves no
-  permission, and the user's command says so. Stop withdraws the open cards of the turns it ends; an Antigravity turn that goes on
-  with its tasks gets a no. A request frag does not know is a card for
+  permission, and the user's command says so. Stop withdraws the open cards of the turns it ends. What frag leaves to Claude's own
+  check (`Decided::Left`) is not allowed yet: the files are kept, but the command, the paths it names and the refusal it solves
+  count only when the call runs, or when it comes back as a card and the user says yes, and then once. The same holds for a
+  second try of a Codex call, which uses up the yes to the first. A request frag does not know is a card for
   one time in every mode, also in Bypass. The answer to a card goes through the present mode again, and a new mode withdraws the
   cards it forbids, with a line in the log. A card is answered once, for the crew,
   or with no and a reason. "For the crew" means the same command in the same folder, or edits of files in the same folder, of

@@ -395,10 +395,11 @@ fn claude_checks_what_frag_cannot_judge() {
     let mut hook = frames(HOOKS).next().unwrap();
     hook["request"]["input"]["tool_input"] = json!({"command":"./tool --fix"});
     driver.frame(&hook).unwrap();
-    assert_eq!(decide(&mut driver, Mode::Auto), Decided::Answered);
+    assert_eq!(decide(&mut driver, Mode::Auto), Decided::Left);
     assert_eq!(hook_answer(&mut driver, "hook-1"), "");
     // Claude's check did not let it through either: now only the user can.
     driver.frame(&permission_request("permission", &hook)).unwrap();
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::PermissionCancelled { id }) if id == "hook-1"));
     assert_eq!(decide(&mut driver, Mode::Auto), Decided::Card);
     driver.decide(&"permission".into(), Decision::Allow).unwrap();
     assert_eq!(sent(&mut driver)["response"]["behavior"], "allow");
@@ -680,6 +681,7 @@ fn a_turn_that_never_begins_ends_as_an_error() {
     driver.send("go".into()).unwrap();
     driver.frame(&json!({"type":"result","subtype":"success","result":"The build passed.","origin":{"kind":"task-notification"}})).unwrap();
     assert!(driver.active && !driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { .. })));
+    assert!(matches!(driver.events.back(), Some(DriverEvent::TaskTurnOver)), "what it said so far is not for the user");
     driver.events.clear();
     driver.begins = Some(Instant::now());
     assert!(matches!(driver.poll().unwrap(), Some(DriverEvent::ProtocolError(_))));

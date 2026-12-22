@@ -17,6 +17,7 @@ struct Pending {
     id: Value,
     response: Response,
     thread: String,
+    item: Option<String>,
     what: String,
     /// A command that runs in the sandbox.
     sandboxed: bool,
@@ -61,6 +62,8 @@ pub(super) struct CodexDriver {
     control: BTreeSet<u64>,
     events: VecDeque<DriverEvent>,
     pending: BTreeMap<String, Pending>,
+    /// The requests that got a yes, by thread and item, until the item ends.
+    passed: BTreeMap<(String, String), String>,
     requests: VecDeque<String>,
     completed: VecDeque<(String, String)>,
     completed_turns: BTreeSet<(String, String)>,
@@ -107,7 +110,7 @@ impl CodexDriver {
             limits: role_mode(role.mode, role.def.access),
             subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
             quota: Value::Null, turn: None, control: BTreeSet::new(), events: VecDeque::new(), pending: BTreeMap::new(),
-            requests: VecDeque::new(), completed: VecDeque::new(), completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
+            passed: BTreeMap::new(), requests: VecDeque::new(), completed: VecDeque::new(), completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
             terminals: BTreeMap::new(), ended: Vec::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new() }
     }
 
@@ -253,6 +256,7 @@ impl CodexDriver {
 
     fn remember_turn(&mut self, thread: String, turn: String) -> Result<()> {
         if turn.is_empty() { return Ok(()); }
+        self.passed.retain(|(owner, _), _| *owner != thread);
         let key = (thread, turn);
         if self.completed_turns.contains(&key) { return Ok(()); }
         if self.completed_turns.len() >= RECENT * 16 {
@@ -352,6 +356,7 @@ impl CodexDriver {
                     .unwrap_or(kind).to_owned();
                 if ended {
                     self.edits.remove(&key);
+                    self.passed.remove(&key);
                     self.completed_item(item, thread, &format!("{thread}/{id}"), summary);
                 } else {
                     if kind == "fileChange" {
@@ -465,7 +470,8 @@ impl CodexDriver {
             || (method == "mcpServer/elicitation/request" && nonempty(&params["serverName"]) == Some("frag-crew"));
         let escalated = matches!(kind, OwnedKind::Command(_) | OwnedKind::Edit(_)) && !params["reason"].is_null();
         let sandboxed = matches!(kind, OwnedKind::Command(_)) && !escalated;
-        let pending = Pending { id: id.clone(), response, thread: thread.into(), what, sandboxed };
+        let item = nonempty(&params["itemId"]).map(str::to_owned);
+        let pending = Pending { id: id.clone(), response, thread: thread.into(), item: item.clone(), what, sandboxed };
         if !self.is_open(thread, nonempty(&params["turnId"])) {
             self.answer(&pending, false)?;
             // Of a turn that the user stops, only the end is news.
@@ -478,6 +484,10 @@ impl CodexDriver {
             self.answer(&pending, false)?;
             self.events.push_back(DriverEvent::Refused { what: pending.what, reason: SUBAGENT_CREW_TOOL.into() });
             return Ok(());
+        }
+        // A second try of the same call. The yes to the first is used up.
+        if let Some(earlier) = item.and_then(|item| self.passed.remove(&(thread.to_owned(), item))) {
+            self.events.push_back(DriverEvent::PermissionCancelled { id: earlier });
         }
         let request = request(kind, cwd, note.as_deref(), self.children.get(thread).map(String::as_str));
         self.pending.insert(key.clone(), pending);
@@ -543,6 +553,46 @@ impl CodexDriver {
         Ok(())
     }
 
+    /// Codex lists no terminal whose process has ended.
+    fn has_ended(&self, id: &str) -> bool { self.terminals.get(id).is_none_or(|terminal| terminal.missing.is_some()) }
+
+    fn list_terminals(&mut self, end: Instant) -> Result<Vec<BackgroundTask>> {
+        self.next_terminal_check = Instant::now() + Duration::from_secs(5);
+        self.drain_ready()?;
+        let mut tasks: Vec<BackgroundTask> = Vec::new();
+        let threads: Vec<_> = std::iter::once(self.thread.clone()).chain(self.children.keys().cloned()).collect();
+        let mut terminals = BTreeMap::new();
+        for thread in threads {
+            let mut cursor = Value::Null;
+            loop {
+                let left = end.checked_duration_since(Instant::now()).context("listing Codex background terminals timed out")?;
+                let result = self.rpc.call("thread/backgroundTerminals/list", json!({"threadId":thread,"cursor":cursor}), left)?;
+                for item in rows(&result["data"]) {
+                    ensure!(tasks.len() < MAX_PENDING, "Codex exceeded the background terminal limit");
+                    if let Some(pid) = nonempty(&item["processId"]) {
+                        let id = format!("{thread}/{pid}");
+                        let title = strings(&item["command"]).to_owned();
+                        terminals.insert(id.clone(), Terminal { item: strings(&item["itemId"]).into(), title: title.clone(), missing: None });
+                        tasks.push(BackgroundTask { id, title, running: true, ok: None });
+                    }
+                }
+                if result["nextCursor"].is_null() { break; }
+                cursor = result["nextCursor"].clone();
+            }
+        }
+        for (id, mut gone) in std::mem::take(&mut self.terminals) {
+            if terminals.contains_key(&id) || gone.missing.is_some_and(|since| since.elapsed() >= MISSING) { continue; }
+            gone.missing.get_or_insert_with(Instant::now);
+            tasks.push(BackgroundTask { id: id.clone(), title: gone.title.clone(), running: true, ok: None });
+            terminals.insert(id, gone);
+        }
+        self.terminals = terminals;
+        self.ended.retain(|task| ending(&self.events, &task.id));
+        let ended = self.ended.iter().filter(|ended| !tasks.iter().any(|task| task.id == ended.id)).cloned().collect::<Vec<_>>();
+        tasks.extend(ended);
+        Ok(tasks)
+    }
+
     fn skill(&mut self, name: &str) -> Result<(AgentCommand, String)> {
         let name = name.trim_start_matches('/');
         self.skills()?.into_iter().find(|(command, _)| command.name == name).context("unknown Codex skill")
@@ -603,6 +653,8 @@ impl Driver for CodexDriver {
         } else if matches!(pending.response, Response::Question | Response::Unsupported) {
             self.events.push_back(DriverEvent::ProtocolError("Codex request has no supported allow reply".into()));
             return Ok(Decided::Refused);
+        } else if let Some(item) = pending.item && self.passed.len() < RECENT {
+            self.passed.insert((pending.thread, item), id.clone());
         }
         Ok(Decided::Answered)
     }
@@ -614,51 +666,22 @@ impl Driver for CodexDriver {
         Ok(if waits { Applied::NextTurn } else { Applied::Now })
     }
 
-    fn background(&mut self) -> Result<Vec<BackgroundTask>> {
-        self.next_terminal_check = Instant::now() + Duration::from_secs(5);
-        self.drain_ready()?;
-        let mut tasks: Vec<BackgroundTask> = Vec::new();
-        let threads: Vec<_> = std::iter::once(self.thread.clone()).chain(self.children.keys().cloned()).collect();
-        let mut terminals = BTreeMap::new();
-        let end = Instant::now() + CONTROL_TIMEOUT;
-        for thread in threads {
-            let mut cursor = Value::Null;
-            loop {
-                let left = end.checked_duration_since(Instant::now()).context("listing Codex background terminals timed out")?;
-                let result = self.rpc.call("thread/backgroundTerminals/list", json!({"threadId":thread,"cursor":cursor}), left)?;
-                for item in rows(&result["data"]) {
-                    ensure!(tasks.len() < MAX_PENDING, "Codex exceeded the background terminal limit");
-                    if let Some(pid) = nonempty(&item["processId"]) {
-                        let id = format!("{thread}/{pid}");
-                        let title = strings(&item["command"]).to_owned();
-                        terminals.insert(id.clone(), Terminal { item: strings(&item["itemId"]).into(), title: title.clone(), missing: None });
-                        tasks.push(BackgroundTask { id, title, running: true, ok: None });
-                    }
-                }
-                if result["nextCursor"].is_null() { break; }
-                cursor = result["nextCursor"].clone();
-            }
-        }
-        for (id, mut gone) in std::mem::take(&mut self.terminals) {
-            if terminals.contains_key(&id) || gone.missing.is_some_and(|since| since.elapsed() >= MISSING) { continue; }
-            gone.missing.get_or_insert_with(Instant::now);
-            tasks.push(BackgroundTask { id: id.clone(), title: gone.title.clone(), running: true, ok: None });
-            terminals.insert(id, gone);
-        }
-        self.terminals = terminals;
-        self.ended.retain(|task| ending(&self.events, &task.id));
-        let ended = self.ended.iter().filter(|ended| !tasks.iter().any(|task| task.id == ended.id)).cloned().collect::<Vec<_>>();
-        tasks.extend(ended);
-        Ok(tasks)
-    }
+    fn background(&mut self) -> Result<Vec<BackgroundTask>> { self.list_terminals(Instant::now() + CONTROL_TIMEOUT) }
 
     fn stop_background(&mut self, id: &str, limit: Duration) -> Result<()> {
-        if ending(&self.events, id) || self.terminals.get(id).is_some_and(|terminal| terminal.missing.is_some()) { return Ok(()); }
-        ensure!(self.terminals.contains_key(id), "unknown Codex background task");
+        let end = Instant::now() + limit;
+        if self.has_ended(id) { return Ok(()); }
         let (thread, process) = id.rsplit_once('/').context("invalid Codex background task id")?;
-        let result = self.rpc.call("thread/backgroundTerminals/terminate",
-            json!({"threadId":thread,"processId":process}), limit)?;
-        ensure!(result["terminated"] == true, "Codex did not terminate the background task");
+        let stopped = self.rpc.call("thread/backgroundTerminals/terminate", json!({"threadId":thread,"processId":process}), limit)
+            .and_then(|result| {
+                ensure!(result["terminated"] == true, "Codex did not terminate the background task");
+                Ok(())
+            });
+        if let Err(error) = stopped {
+            // It can have ended by itself before Codex read this. The list knows.
+            ensure!(self.list_terminals(end).is_ok() && self.has_ended(id), error);
+            return Ok(());
+        }
         self.terminals.remove(id);
         if self.stopped.len() < MAX_PENDING { self.stopped.insert(id.into()); }
         self.events.push_back(DriverEvent::BackgroundChanged);

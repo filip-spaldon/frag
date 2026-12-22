@@ -88,6 +88,9 @@ fn task_output(frame: &Value, session: &str) -> Option<String> {
     Some(crate::crew::db::task_tail(&String::from_utf8_lossy(&bytes)).into())
 }
 
+/// A call that may run, until it runs or ends. `left`: only Claude's own check can still let it.
+struct Passed { request: RequestId, left: bool }
+
 struct Task {
     info: BackgroundTask,
     command: Option<String>,
@@ -125,6 +128,8 @@ pub(super) struct ClaudeDriver {
     unanswered: VecDeque<RequestId>,
     hooks: BTreeMap<String, Option<PathBuf>>,
     tools: BTreeMap<String, OwnedKind>,
+    /// By the ids of the calls.
+    passed: BTreeMap<String, Passed>,
     refused: VecDeque<String>,
     agents: BTreeMap<String, String>,
     tasks: BTreeMap<String, Task>,
@@ -159,7 +164,7 @@ impl ClaudeDriver {
             active: false, asked: false, begins: None, interrupting: false, usage: Tokens::default(), limit: None, events: VecDeque::new(),
             pending: BTreeMap::new(), seen_requests: VecDeque::new(), seen_responses: VecDeque::new(),
             unanswered: VecDeque::new(),
-            hooks: BTreeMap::new(), tools: BTreeMap::new(), refused: VecDeque::new(),
+            hooks: BTreeMap::new(), tools: BTreeMap::new(), passed: BTreeMap::new(), refused: VecDeque::new(),
             agents: BTreeMap::new(), tasks: BTreeMap::new(), commands: Vec::new(), commands_seen: false,
         }
     }
@@ -321,6 +326,7 @@ impl ClaudeDriver {
                     OwnedKind::Command(line) => Some(line.clone()), _ => None,
                 });
                 self.task_started(frame, command);
+                self.runs(strings(&frame["tool_use_id"]));
                 self.events.push_back(DriverEvent::BackgroundChanged);
             }
             Some("background_tasks_changed") => {
@@ -410,6 +416,31 @@ impl ClaudeDriver {
         self.events.push_back(DriverEvent::BackgroundChanged);
     }
 
+    /// Claude forgets no task that runs.
+    fn has_ended(&self, id: &str) -> bool {
+        self.tasks.get(id).is_none_or(|task| !task.info.running || task.wait_for_output.is_some())
+    }
+
+    fn pass(&mut self, call: &str, request: &str, left: bool) {
+        if call.is_empty() { return; }
+        if self.passed.len() >= MAX_PENDING && !self.passed.contains_key(call) {
+            self.protocol("too many Claude tool calls");
+            return;
+        }
+        self.passed.insert(call.into(), Passed { request: request.into(), left });
+    }
+
+    /// The runner hears of a call that was left to Claude when it runs.
+    fn runs(&mut self, call: &str) {
+        let Some(passed) = self.passed.get_mut(call) else { return };
+        if std::mem::take(&mut passed.left) { self.events.push_back(DriverEvent::Runs { id: passed.request.clone() }); }
+    }
+
+    /// What let this call run does not count any more: it was refused, or Claude asks about it again.
+    fn does_not_run(&mut self, call: &str) {
+        if let Some(passed) = self.passed.remove(call) { self.events.push_back(DriverEvent::PermissionCancelled { id: passed.request }); }
+    }
+
     fn add_command(&mut self, name: &str, about: &str) {
         let name = name.trim_start_matches('/');
         if !name.is_empty() && self.commands.len() < MAX_PENDING
@@ -447,6 +478,7 @@ impl ClaudeDriver {
             }
             self.withdraw(&card);
         }
+        if permission { self.does_not_run(tool); }
         let about = (kind == OwnedKind::Unknown).then(|| format!("Claude {method} {name}"));
         let note = about.or_else(|| incoming["decision_reason"].as_str().map(str::to_owned));
         let key = if id.is_empty() { format!("missing-{}", uuid::Uuid::new_v4()) } else { id.to_owned() };
@@ -554,6 +586,10 @@ impl ClaudeDriver {
         let meta = rows(&frame["tool_result_meta"]).find(|meta| meta["id"] == id);
         let known_refusal = self.refused.iter().position(|tool| tool == id)
             .and_then(|pos| self.refused.remove(pos)).is_some();
+        // A call that an interrupt ended may not have begun.
+        let ran = !known_refusal && meta.is_none_or(|meta| meta["non_execution_kind"].is_null()) && (ok || !self.interrupting);
+        if ran { self.runs(id); } else { self.does_not_run(id); }
+        self.passed.remove(id);
         if meta.is_some_and(|meta| meta["non_execution_kind"] == "permission-rule") {
             if !known_refusal {
                 self.events.push_back(DriverEvent::Refused { what: request_label(kind.as_ref(), id), reason: tail.into() });
@@ -613,10 +649,14 @@ impl ClaudeDriver {
         self.child.set_deadline(None);
         while let Some(id) = self.pending.keys().next().cloned() { self.withdraw(&id); }
         self.hooks.clear();
+        self.passed.clear();
         let by_task = frame["origin"]["kind"] == "task-notification";
-        if by_task && self.asked && !self.interrupting && frame["is_error"] != true {
-            self.begins = Some(Instant::now() + OWN_TURN);
-            return;
+        if by_task && self.asked {
+            self.events.push_back(DriverEvent::TaskTurnOver);
+            if !self.interrupting && frame["is_error"] != true {
+                self.begins = Some(Instant::now() + OWN_TURN);
+                return;
+            }
         }
         self.active = false;
         if by_task && !self.asked { self.events.push_back(DriverEvent::WokenByTask); }
@@ -728,7 +768,8 @@ impl Driver for ClaudeDriver {
         let refusal = match (&decision, &pending.reply) {
             (Decision::Agent, Reply::Hook { auto: true, .. }) => {
                 self.response(id, json!({}))?;
-                return Ok(Decided::Answered);
+                self.pass(&pending.call.id, id, true);
+                return Ok(Decided::Left);
             }
             // After "ask", or when Claude's own check gave the call back, only the user is left.
             (Decision::Ask | Decision::Agent, _) => {
@@ -744,7 +785,10 @@ impl Driver for ClaudeDriver {
             (Decision::Deny { reason }, _) => Some(reason.clone()),
         };
         self.answer(id, &pending, refusal.as_deref())?;
-        if let Some(reason) = refusal.clone() { self.events.push_back(DriverEvent::Refused { what: pending.what.clone(), reason }); }
+        match refusal.clone() {
+            Some(reason) => self.events.push_back(DriverEvent::Refused { what: pending.what.clone(), reason }),
+            None => self.pass(&pending.call.id, id, false),
+        }
         if matches!(pending.reply, Reply::Following) {
             pending.reply = Reply::Decided(refusal);
             self.pending.insert(id.clone(), pending);
@@ -771,10 +815,10 @@ impl Driver for ClaudeDriver {
     }
 
     fn stop_background(&mut self, id: &str, limit: Duration) -> Result<()> {
-        let task = self.tasks.get(id).context("unknown Claude background task")?;
-        if !task.info.running || task.wait_for_output.is_some() { return Ok(()); }
-        self.control(json!({"subtype":"stop_task","task_id":id}), limit)?;
-        Ok(())
+        if self.has_ended(id) { return Ok(()); }
+        let stopped = self.control(json!({"subtype":"stop_task","task_id":id}), limit);
+        // It can have ended by itself before Claude read this.
+        if self.has_ended(id) { Ok(()) } else { stopped.map(drop) }
     }
 
     fn commands(&mut self) -> Result<Vec<AgentCommand>> { Ok(self.commands.clone()) }
@@ -810,10 +854,12 @@ impl Driver for ClaudeDriver {
         let now = Instant::now();
         for task in self.tasks.values_mut() {
             if task.wait_for_output.take_if(|until| *until <= now).is_none() { continue; }
-            task.info.running = false;
             task.told = true;
-            self.events.push_back(DriverEvent::TaskFinished { id: task.info.id.clone(),
-                line: task.command.clone().unwrap_or_else(|| task.info.title.clone()), ok: task.info.ok, exit: None, tail: String::new() });
+            // One that has only left the list: Claude did not say that it ended.
+            if !std::mem::take(&mut task.info.running) {
+                self.events.push_back(DriverEvent::TaskFinished { id: task.info.id.clone(),
+                    line: task.command.clone().unwrap_or_else(|| task.info.title.clone()), ok: task.info.ok, exit: None, tail: String::new() });
+            }
             self.events.push_back(DriverEvent::BackgroundChanged);
         }
         if self.begins.take_if(|until| *until <= now).is_some() {

@@ -7,7 +7,7 @@ use super::record::Recorder;
 use super::report::{Facts, JobResult, Outcome, Report};
 use super::{JobId, TaskId, Tokens};
 use crate::model::{AgentKind, now_ms};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -267,6 +267,8 @@ pub struct Task {
     pub tail: String,
     /// It ended in the turn that started it.
     in_turn: bool,
+    /// frag could not stop it before its agent ended.
+    pub(crate) may_run: bool,
 }
 
 /// The name of a task that its agent tells later, with what is known of its command since.
@@ -312,7 +314,7 @@ pub(crate) fn all_tasks(conn: &Connection, session: &str) -> Result<Vec<Task>> {
                 .unwrap_or(&event.text);
             tasks.push(Task { role, native_id: id.into(), job: event.job, line: line.into(),
                 started: event.at, ended: None, state: TaskState::Works,
-                tail: task_tail(event.payload["task_tail"].as_str().unwrap_or_default()).into(), in_turn: false });
+                tail: task_tail(event.payload["task_tail"].as_str().unwrap_or_default()).into(), in_turn: false, may_run: false });
         } else {
             let at = event.payload["background_start"].as_i64().and_then(|start| by_event.get(&start))
                 .or_else(|| event.payload["background_ended"].as_str().and_then(|id| by_native.get(&(role, id.to_owned()))));
@@ -323,6 +325,7 @@ pub(crate) fn all_tasks(conn: &Connection, session: &str) -> Result<Vec<Task>> {
             if event.payload["background_ended"].is_string() {
                 task.ended = Some(event.at);
                 task.in_turn = event.payload["in_turn"] == true;
+                task.may_run = event.payload["may_run"] == true;
                 task.state = match event.payload["ok"].as_bool() {
                     Some(true) => TaskState::Done, Some(false) => TaskState::Failed, None => TaskState::Unknown,
                 };
@@ -415,16 +418,19 @@ pub struct Seen {
     pub interrupted: String,
     #[serde(default)]
     pub background_failures: std::collections::BTreeMap<String, String>,
+    /// The open items the user has dismissed. What comes later is open again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed: Vec<String>,
 }
 
 impl Seen {
     pub fn coordinator_items(&self) -> Vec<String> {
-        self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") }).open_items()
+        self.result(super::def::COORDINATOR, &no_report()).open_items()
     }
 
     /// The same for a team: facts only.
     pub(crate) fn coordinator_facts(&self, clean: &mut dyn FnMut(&str) -> String) -> Vec<String> {
-        let result = self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") });
+        let result = self.result(super::def::COORDINATOR, &no_report());
         let partial = (result.report.status != Outcome::Done).then(|| "partial".to_owned());
         partial.into_iter().chain(result.open_facts(clean)).collect()
     }
@@ -441,6 +447,9 @@ impl Seen {
     }
 }
 
+/// Stands for the report of who gave none (yet): only what frag saw is open then.
+fn no_report() -> Report { Report { status: Outcome::Done, ..Report::from_last_message("") } }
+
 impl Job {
     /// The observed result, with the original declaration kept in report_json.
     pub fn result(&self) -> Option<JobResult> {
@@ -449,17 +458,36 @@ impl Job {
         Some(result)
     }
 
-    fn open_items(&self) -> Option<Vec<String>> {
-        Some(self.seen.result(&self.role, self.report.as_ref()?).open_items())
+    /// What frag saw, with the report if there is one. A job that has not begun has nothing.
+    fn so_far(&self) -> Option<JobResult> {
+        (self.state != JobState::Queued).then(|| self.seen.result(&self.role, self.report.as_ref().unwrap_or(&no_report())))
     }
 
-    pub(crate) fn open_facts(&self, clean: &mut dyn FnMut(&str) -> String) -> Option<Vec<String>> {
-        Some(self.seen.result(&self.role, self.report.as_ref()?).open_facts(clean))
+    /// What is open for the user, with or without a report.
+    pub fn open_items(&self) -> Vec<String> {
+        if self.dismissed { return Vec::new(); }
+        let mut open = self.so_far().map(|result| result.open_items()).unwrap_or_default();
+        for known in &self.seen.dismissed {
+            if let Some(at) = open.iter().position(|item| item == known) { open.remove(at); }
+        }
+        open
+    }
+
+    /// What is solved is no longer dismissed: when it fails again, it is open again.
+    pub(crate) fn forget_solved(&mut self) {
+        let mut open = self.so_far().map(|result| result.open_items()).unwrap_or_default();
+        self.seen.dismissed.retain(|item| open.iter().position(|known| known == item).map(|at| open.remove(at)).is_some());
+    }
+
+    /// The open items for a team, as long as anything of the job is open.
+    pub(crate) fn open_facts(&self, clean: &mut dyn FnMut(&str) -> String) -> Vec<String> {
+        if self.open_items().is_empty() { return Vec::new(); }
+        self.so_far().map(|result| result.open_facts(clean)).unwrap_or_default()
     }
 
     pub fn result_payload(&self) -> Option<Value> {
         let result = self.result()?;
-        Some(json!({"status": result.report.status, "declared_status": self.report.as_ref()?.status, "open": self.open_items()?}))
+        Some(json!({"status": result.report.status, "declared_status": self.report.as_ref()?.status, "open": self.so_far()?.open_items()}))
     }
 }
 
@@ -522,10 +550,12 @@ pub fn set_seen(conn: &Connection, session: &str, id: JobId, seen: &Seen) -> Res
     Ok(())
 }
 
-pub fn dismiss(conn: &Connection, session: &str, id: JobId) -> Result<()> {
-    let found = conn.execute("UPDATE crew_jobs SET dismissed=1 WHERE session_id=?1 AND ord=?2 AND report_json IS NOT NULL", params![session, id])?;
-    ensure!(found > 0, "job {id} has no open items");
-    Ok(())
+/// The user has seen what is open of a job now. Gives what is known of it with that.
+pub fn dismiss(conn: &Connection, session: &str, id: JobId) -> Result<Seen> {
+    let mut job = job(conn, session, id)?;
+    job.seen.dismissed = job.so_far().with_context(|| format!("job {id} has no open items"))?.open_items();
+    set_seen(conn, session, id, &job.seen)?;
+    Ok(job.seen)
 }
 
 /// What the jobs and Coordinator left open. Zero identifies the Coordinator.
@@ -543,8 +573,8 @@ pub fn open_items(conn: &Connection, session: &str) -> Result<Vec<(JobId, Vec<St
         let open = serde_json::from_str::<Seen>(&lead)?.coordinator_items();
         if !open.is_empty() { items.push((0, open)); }
     }
-    items.extend(jobs(conn, session)?.into_iter().filter(|job| !job.dismissed)
-        .filter_map(|job| Some((job.id, job.open_items()?))).filter(|(_, items)| !items.is_empty()));
+    items.extend(jobs(conn, session)?.into_iter()
+        .map(|job| (job.id, job.open_items())).filter(|(_, items)| !items.is_empty()));
     Ok(items)
 }
 

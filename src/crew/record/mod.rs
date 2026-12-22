@@ -95,6 +95,9 @@ struct Job {
     /// frag restarted and could not read what it knew of the files. Nothing of this job can be undone.
     lost: bool,
     named: BTreeSet<PathBuf>,
+    /// Paths of actions that nobody has said yes to: kept, but not named by the job.
+    #[serde(default)]
+    looked_at: BTreeSet<PathBuf>,
     /// Named folders with many files, which are only listed, and with too many to look at.
     listed: BTreeSet<PathBuf>,
     unseen: BTreeSet<PathBuf>,
@@ -209,10 +212,21 @@ impl Recorder {
     }
 
     /// Call it once an action is allowed and before it runs, with the paths it may touch.
-    pub fn before(&mut self, job: JobId, paths: &[PathBuf]) -> Result<()> {
+    pub fn before(&mut self, job: JobId, paths: &[PathBuf]) -> Result<()> { self.keep(job, paths, true) }
+
+    /// The same for an action that may still be refused. Only `confirm` or `after` make its paths the job's.
+    pub fn look(&mut self, job: JobId, paths: &[PathBuf]) -> Result<()> { self.keep(job, paths, false) }
+
+    pub fn confirm(&mut self, job: JobId, paths: &[PathBuf]) -> Result<()> {
+        self.running(job)?;
+        self.name(job, paths, true);
+        Ok(())
+    }
+
+    fn keep(&mut self, job: JobId, paths: &[PathBuf], sure: bool) -> Result<()> {
         self.running(job)?;
         self.load();
-        let paths = self.name(job, paths);
+        let paths = self.name(job, paths, sure);
         self.capture_subfolders(&paths)?;
         let listed = self.jobs[&job].listed.len();
         let files = self.files(job, &paths);
@@ -236,8 +250,9 @@ impl Recorder {
     /// Call it when the action ended: remembers what the agent left.
     pub fn after(&mut self, job: JobId, paths: &[PathBuf]) -> Result<()> {
         self.load();
-        let named = self.running(job)?.named.clone();
-        let paths = self.name(job, paths);
+        let entry = self.running(job)?;
+        let looked_at: BTreeSet<PathBuf> = entry.named.union(&entry.looked_at).cloned().collect();
+        let paths = self.name(job, paths, true);
         let files = self.files(job, &paths);
         for (path, now) in self.observe(files)? {
             let captured = self.captured(&path);
@@ -245,7 +260,7 @@ impl Recorder {
             let entry = self.running(job)?;
             if !entry.first.contains_key(&path) {
                 // A lost record knew the files of a listed folder only itself.
-                let looked = within(&path, &named) && !within(&path, &entry.unseen) && !(entry.lost && within(&path, &entry.listed));
+                let looked = within(&path, &looked_at) && !within(&path, &entry.unseen) && !(entry.lost && within(&path, &entry.listed));
                 let known = captured && !entry.lost || looked;
                 let Some(first) = entry.earlier(&path, old, known) else { continue };
                 entry.first.insert(path.clone(), first);
@@ -478,7 +493,7 @@ impl Recorder {
     fn limit(&self, path: &Path) -> Option<u64> {
         let running = |found: &dyn Fn(&Job, &Path) -> bool| self.jobs.values().filter(|job| job.running)
             .any(|job| path.ancestors().any(|path| found(job, path)));
-        if running(&|job, path| job.named.contains(path) && !job.listed.contains(path)) { return Some(MAX_FILE); }
+        if running(&|job, path| (job.named.contains(path) || job.looked_at.contains(path)) && !job.listed.contains(path)) { return Some(MAX_FILE); }
         if self.in_place(path) { return self.project.is_none().then_some(MAX_PLACE_FILE); }
         let listed = running(&|job, path| job.listed.contains(path))
             || self.seen().get(path).is_some_and(|seen| seen.hidden == Some(Hidden::Listed));
@@ -598,7 +613,7 @@ impl Recorder {
     }
 
     /// Notes the paths an action names and gives the ones outside the project.
-    fn name(&mut self, job: JobId, paths: &[PathBuf]) -> Vec<PathBuf> {
+    fn name(&mut self, job: JobId, paths: &[PathBuf], sure: bool) -> Vec<PathBuf> {
         let mut found = Vec::new();
         for path in paths {
             let named = self.cwd.join(path);
@@ -608,7 +623,7 @@ impl Recorder {
                 found.push(path);
             }
         }
-        if let Some(job) = self.jobs.get_mut(&job) { job.named.extend(found.iter().cloned()); }
+        if let Some(job) = self.jobs.get_mut(&job) { if sure { &mut job.named } else { &mut job.looked_at }.extend(found.iter().cloned()); }
         found.into_iter().filter(|path| !self.project.as_ref().is_some_and(|project| project.holds(path))).collect()
     }
 

@@ -361,9 +361,8 @@ fn a_command_that_waits_or_was_left_is_not_running() -> Result<()> {
         assert_eq!(driver.background()?.len(), running, "{status}");
     }
     end_turn(&mut driver)?;
-    assert_eq!(driver.background()?.len(), 1, "the runner has not heard of the end");
-    driver.events.clear();
     assert!(driver.background()?.is_empty());
+    assert!(!driver.events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { .. })), "nobody said how it ended");
     Ok(())
 }
 

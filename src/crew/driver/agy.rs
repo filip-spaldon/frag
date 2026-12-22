@@ -396,9 +396,12 @@ impl AgyDriver {
         let cut = std::mem::take(&mut self.cancelling) || error.is_some() || result["stopReason"] == "cancelled";
         for (id, tool) in self.tools.iter_mut().filter(|(_, tool)| tool.running) {
             tool.running = false;
-            if let Some(line) = &tool.line {
+            // Without a word about its end nobody knows what came of it.
+            if !tool.ended {
+                self.events.push_back(DriverEvent::BackgroundChanged);
+            } else if let Some(line) = &tool.line {
                 self.events.push_back(DriverEvent::TaskFinished { id: id.clone(), line: line.clone(),
-                    ok: (!cut && tool.ended).then_some(false), exit: None, tail: String::new() });
+                    ok: (!cut).then_some(false), exit: None, tail: String::new() });
             }
         }
         self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
@@ -519,9 +522,8 @@ impl Driver for AgyDriver {
     }
 
     fn stop_background(&mut self, id: &str, _: Duration) -> Result<()> {
-        let tool = self.tools.get(id).context("unknown Antigravity command")?;
-        // Nothing of a turn is left when it has ended.
-        if !tool.running || self.active.is_none() { return Ok(()); }
+        // Nothing of a turn is left when it has ended, and only commands that have ended are forgotten.
+        if self.active.is_none() || self.tools.get(id).is_none_or(|tool| !tool.running) { return Ok(()); }
         self.interrupt()
     }
 

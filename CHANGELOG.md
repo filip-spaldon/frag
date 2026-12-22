@@ -30,6 +30,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - Crew background tasks: a failed command is always listed, results that come late are kept, and what Claude says about a
   finished task no longer reads as the answer to your message. Commands that end in their own turn make no notice. A pause
   leaves tasks running and names them; when the crew's process ends it stops them, and names those it could not stop.
+- Crew: failures and tasks that may still run are listed also for a stopped, paused or running job, and can be dismissed there;
+  what fails later is listed again. A background task left behind when its agent ends always shows in the task list.
+- Crew: stopping a task that has just ended is no error, a command that Claude's own check still blocks no longer counts as
+  allowed, and what Claude says about a finished task is not your answer when your own message then fails.
 - `frag crew stop` fails with the reason when a task does not stop, or when `--leave-tasks` is not possible (Antigravity).
 - Crew slash commands: one the agent does not know is refused without ending the agent or its tasks, and a command that
   cannot run now says why.

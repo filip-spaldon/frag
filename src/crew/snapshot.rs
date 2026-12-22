@@ -143,11 +143,7 @@ fn build_job(view: &View, job: &Job, cwd: &Path, home: &str, clean: Clean) -> Sn
             files.push(name);
         }
     }
-    let open = if job.job.dismissed {
-        Vec::new()
-    } else {
-        job.job.open_facts(&mut |line| clean("failed command", line)).unwrap_or_default()
-    };
+    let open = job.job.open_facts(&mut |line| clean("failed command", line));
     SnapshotJob {
         id: job.job.id,
         role: job.job.role.clone(),

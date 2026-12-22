@@ -751,3 +751,23 @@ for raw in sys.stdin:
     assert!(titles(&mut driver)?.is_empty());
     Ok(())
 }
+
+/// Codex asks again for the same call, now without the sandbox. Only one of the two runs.
+#[test]
+fn a_second_try_uses_up_the_first_yes() -> Result<()> {
+    let mut driver = working()?;
+    let ask = |id: u64| {
+        let mut request = command_request(id, "role-thread");
+        request["params"]["itemId"] = json!("item-1");
+        request
+    };
+    driver.frame(ask(1))?;
+    assert_eq!(driver.decide(&"1".into(), Decision::Agent)?, Decided::Answered);
+    driver.events.clear();
+    let mut again = ask(2);
+    again["params"]["reason"] = json!("Retry without the sandbox.");
+    driver.frame(again)?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::PermissionCancelled { id }) if id == "1"));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Request { id, .. }) if id == "2"));
+    Ok(())
+}

@@ -145,16 +145,23 @@ impl Live {
         let read = self.process.as_mut()?.driver.poll();
         read.unwrap_or_else(|error| Some(DriverEvent::Exited { code: None, error: Some(format!("{error:#}")) }))
     }
+
+    fn read_ahead(&mut self) {
+        for _ in 0..EVENTS {
+            let Some(event) = self.read() else { break };
+            self.events.push_back(event);
+        }
+    }
+
+    /// Whether the agent has said that this task ended, and `listen` has not come to that yet.
+    fn told_the_end(&self, task: &str) -> bool {
+        self.events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { id, .. } if id == task))
+    }
 }
 
 /// Reads what the agents have said meanwhile, for `listen` to look at.
 fn read_ahead(roles: &mut BTreeMap<String, Live>) {
-    for live in roles.values_mut() {
-        for _ in 0..EVENTS {
-            let Some(event) = live.read() else { break };
-            live.events.push_back(event);
-        }
-    }
+    for live in roles.values_mut() { live.read_ahead(); }
 }
 
 fn lock(paths: &Paths, session: &str, def: &CrewDef) -> Result<[ActiveSessionLock; 2]> {

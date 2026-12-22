@@ -352,3 +352,34 @@ fn a_background_task_ends_with_a_notice() {
     crew.say("thanks");
     assert!(crew.agents.sent(COORDINATOR)[1].contains("npm run dev"));
 }
+
+#[test]
+fn subagent_tokens_count_to_the_role() {
+    use crate::crew::Tokens;
+
+    let mut crew = Crew::new();
+    let parent = Tokens { new: 40_000, cached: 900_000, out: 1_000 };
+    let child = Tokens { new: 100, cached: 400, out: 20 };
+    crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
+    crew.agents.turn("executor", [
+        Step::Event(DriverEvent::SubagentStarted { native_id: "child".into(), name: "search".into() }),
+        Step::Event(parent.into()),
+        report("done", "First."), done(""),
+    ]);
+    // The provider can report a child's counters after the parent ended and the same role moved on.
+    crew.agents.turn("executor", [
+        Step::Event(DriverEvent::SubagentUsage { native_id: "child".into(), tokens: child }),
+        Step::Event(parent.into()),
+        report("done", "Second."), done(""),
+    ]);
+    crew.agents.turn(COORDINATOR, [done("Done.")]);
+    crew.say("do both");
+    let mut first = parent;
+    first += child;
+    assert_eq!(crew.job(1).seen.tokens, first);
+    assert_eq!(crew.job(2).seen.tokens, parent);
+    let role: (i64, i64, i64) = crew.store.conn.query_row(
+        "SELECT tokens_new,tokens_cached,tokens_out FROM crew_roles WHERE session_id=?1 AND role='executor'",
+        [&crew.session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+    assert_eq!(role, ((first.new + parent.new) as i64, (first.cached + parent.cached) as i64, (first.out + parent.out) as i64));
+}

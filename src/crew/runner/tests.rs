@@ -487,6 +487,9 @@ fn undo_brings_a_file_outside_git_back() {
     let turn = changes.parent.unwrap();
     crew.tell(Command::Undo { turn, path: file.clone() });
     assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
+    let rows = db::events(&crew.store.conn, &crew.session, changes.id).unwrap();
+    assert!(rows.iter().any(|row| row.kind == Kind::Undo && row.parent == Some(turn) && row.payload["path"] == json!(file)),
+        "undo row should identify its turn and path");
     assert!(crew.refused(Command::Undo { turn, path: crew.project.join("lib.rs") }).contains("git"));
 }
 

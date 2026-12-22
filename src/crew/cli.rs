@@ -79,6 +79,8 @@ pub enum Answer {
     /// Yes, until the crew ends
     Crew,
     No,
+    UseAlternative,
+    Wait,
 }
 
 pub fn run(command: CrewCmd) -> Result<()> {
@@ -113,6 +115,8 @@ pub fn run(command: CrewCmd) -> Result<()> {
         }
         CrewCmd::Answer { session, question, answer, reason } => {
             let (decision, scope) = match answer {
+                Answer::UseAlternative => (Decision::UseAlternative, Scope::Once),
+                Answer::Wait => (Decision::WaitForQuota, Scope::Once),
                 Answer::Once => (Decision::Allow, Scope::Once),
                 Answer::Crew => (Decision::Allow, Scope::Crew),
                 Answer::No => (Decision::Deny { reason: reason.clone().unwrap_or_default() }, Scope::Once),
@@ -182,6 +186,7 @@ pub(super) fn taken(store: &Store, crews: &Crews, session: &str, command: &Comma
         match db::fate(&store.conn, id)? {
             Fate::Applied => return Ok(()),
             Fate::Refused(why) => bail!("{why}"),
+            Fate::UnknownOutcome => bail!("the crew's process ended while it did this; unknown outcome"),
             Fate::Cancelled => bail!(NOT_DONE),
             Fate::Taken => ensure!(runs, "the crew's process ended while it did this; unknown outcome"),
             Fate::Waits => id = crews.again(session, id, command)?,
@@ -259,10 +264,13 @@ pub fn line(session: &str, event: &Event) -> Option<String> {
             format!("{role}, {status}{declared}: {text}\n")
         }
         Kind::Changes => format!("{role} changed:\n{text}\n"),
-        Kind::Card => format!("! {role}: {text}\n  frag crew answer {} {} once|crew|no [why]\n", short(session), event.payload["card"]),
+        Kind::Card => {
+            let answers = if event.payload["quota_warning"] == true { "use-alternative|once|wait" } else { "once|crew|no [why]" };
+            format!("! {role}: {text}\n  frag crew answer {} {} {answers}\n", short(session), event.payload["card"])
+        }
         Kind::Settled => format!("  {text}\n"),
         Kind::Refused => format!("{role} was refused: {text}\n"),
-        Kind::Notice => format!("- {text}\n"),
+        Kind::Notice | Kind::Undo => format!("- {text}\n"),
         Kind::Error => format!("error: {role}: {text}\n"),
         Kind::Turn | Kind::TurnEnd | Kind::Said | Kind::Tool | Kind::ToolEnd | Kind::Command | Kind::File | Kind::Subagent => return None,
     })

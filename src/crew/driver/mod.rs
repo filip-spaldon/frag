@@ -163,6 +163,8 @@ pub enum DriverEvent {
     /// The turn ended because the quota is used up, until then (seconds since 1970) if the agent says so.
     RateLimited { resets_at: Option<i64> },
     Usage { new: u64, cached: u64, out: u64 },
+    /// Separate counters from a native child, which may arrive after its parent turn.
+    SubagentUsage { native_id: String, tokens: Tokens },
     /// `cut`: the turn did not end by itself but by an interrupt or an error.
     TurnDone { text: String, refused: bool, cut: bool },
     Exited { code: Option<i32>, error: Option<String> },

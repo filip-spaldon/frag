@@ -102,8 +102,10 @@ impl Runner {
             Command::Dismiss(job) => db::dismiss(&self.store.conn, &self.session, job),
             Command::Undo { turn, path } => {
                 self.recorder_dirty = true;
-                self.recorder.undo(turn, &path)?;
-                self.notice(&format!("The user brought back {} as it was before.", path.display()))
+                let path = self.recorder.undo(turn, &path)?;
+                let text = format!("The user brought back {} as it was before.", path.display());
+                self.event(Entry::new(Kind::Undo, &text).parent(turn).with(json!({"path": path})))?;
+                self.flow.apply(Input::Notice(text)).map(drop)
             }
             Command::RunCommand { name, args, typed } => {
                 let name = name.trim_start_matches('/');
@@ -164,7 +166,9 @@ impl Runner {
 
     fn message(&mut self, text: &str, images: Vec<PathBuf>) -> Result<()> {
         self.event(Entry::new(Kind::User, text).with(json!({"images": images})))?;
-        if self.halted == Some(State::Paused) { self.set_aside()?; }
+        if self.halted == Some(State::Paused) || self.runtime.todo.as_ref().is_some_and(|todo| todo.job.is_some()) {
+            self.set_aside()?;
+        }
         self.flow.apply(Input::User(text.into()))?;
         self.goes_on_with(text)
     }
@@ -227,6 +231,11 @@ impl Runner {
             self.live(name).grants.clear();
         }
         if other_agent || other_model {
+            if let Some(job) = self.runtime.todo.as_ref().and_then(|todo| todo.job)
+                .filter(|job| self.flow.job(*job).is_some_and(|job| job.role == name)) {
+                self.cancel_preflight(job)?;
+                self.runtime.job_quota.remove(&job);
+            }
             self.live(name).hits = 0;
             self.lift(name, None)?;
         }

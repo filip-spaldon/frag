@@ -41,10 +41,13 @@ impl Page<'_> {
     fn markdown(&mut self, text: &str) { self.lines.extend(markdown::render(&printable(text), "  ", self.width, plain())); }
 
     /// A role with its agent as the crew has it now.
-    fn head(&mut self, name: &str) {
+    fn head(&mut self, name: &str, actual: Option<crate::model::AgentKind>) {
         let mut head = vec![Span::styled(role_name(name), bold())];
-        if let Some(role) = self.view.def.roles.get(name) {
-            head.push(Span::styled(format!(" · {}", role.agent.name()), theme::agent(role.agent)));
+        let role = self.view.def.roles.get(name);
+        if let Some(agent) = actual.or_else(|| role.map(|role| role.agent)) {
+            head.push(Span::styled(format!(" · {}", agent.name()), theme::agent(agent)));
+        }
+        if let Some(role) = role.filter(|role| actual.is_none_or(|agent| agent == role.agent)) {
             let set = [&role.model, &role.effort].into_iter().filter(|text| !text.is_empty());
             head.extend(set.map(|text| Span::styled(format!(" · {text}"), dim())));
         }
@@ -58,7 +61,7 @@ impl Page<'_> {
 
     /// What the Coordinator left open, with the commands it ran and what was refused.
     fn coordinator(&mut self) {
-        self.head(COORDINATOR);
+        self.head(COORDINATOR, None);
         self.open(0);
         let own = |event: &&Event| event.job.is_none() && event.role.as_deref() == Some(COORDINATOR)
             && matches!(event.kind, Kind::Command | Kind::Refused);
@@ -68,12 +71,14 @@ impl Page<'_> {
     fn job(&mut self, id: JobId) {
         let Some(job) = self.view.jobs.get(&id) else { return };
         let (mark, word, style) = status(job);
-        self.head(&job.job.role);
+        self.head(&job.job.role, job.agent);
+        let elapsed = time(job).map_or_else(String::new, |time| format!(" · {time}"));
+        self.lines.push(Line::from(vec![Span::styled(format!("{mark} {word}"), style), Span::styled(elapsed, dim())]));
         let used = job.job.seen.tokens;
         let count = |n: u64, what: &str| (n > 0).then(|| format!("{} {what}", theme::token_amount(n as i64)));
-        let rest = [time(job), count(used.new, "tokens in"), count(used.cached, "from the cache"), count(used.out, "out")];
-        let rest: String = rest.into_iter().flatten().map(|text| format!(" · {text}")).collect();
-        self.lines.push(Line::from(vec![Span::styled(format!("{mark} {word}"), style), Span::styled(rest, dim())]));
+        let tokens = [count(used.new, "new input"), count(used.cached, "cached input"), count(used.out, "output")];
+        let tokens = tokens.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        if !tokens.is_empty() { self.text("  ", &tokens, dim()); }
         self.open(id);
         for event in self.view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.job == Some(id)) { self.event(event); }
     }
@@ -82,7 +87,8 @@ impl Page<'_> {
     fn speaks(&mut self, event: &Event, role: &str) {
         if self.speaker.as_deref() == Some(role) { return; }
         self.speaker = Some(role.to_owned());
-        let agent = self.view.def.roles.get(role).map(|role| role.agent);
+        let agent = event.job.and_then(|id| self.view.jobs.get(&id)).and_then(|job| job.agent)
+            .or_else(|| self.view.def.roles.get(role).map(|role| role.agent));
         let mut head = vec![Span::styled(if role == "frag" { role.to_owned() } else { role_name(role) }, bold())];
         head.extend(agent.map(|agent| Span::styled(format!(" · {}", agent.name()), theme::agent(agent))));
         let at = Span::styled(theme::head_time(event.at, &mut Some(chrono::Local::now().date_naive()), crate::model::now_ms()), dim());
@@ -118,7 +124,7 @@ impl Page<'_> {
             Kind::Settled => self.text("    ", &event.text, dim()),
             Kind::Refused => self.text("  ✗ ", &format!("refused: {}", event.text), warn()),
             Kind::Error => self.text("  ✗ ", &event.text, err()),
-            Kind::Notice => self.text("  ", &event.text, dim()),
+            Kind::Notice | Kind::Undo => self.text("  ", &event.text, dim()),
             Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent => {}
         }
     }

@@ -344,7 +344,7 @@ impl Recorder {
     }
 
     /// Brings one file back to what it was before the job, if it still is what the crew left.
-    pub fn undo(&mut self, job: JobId, path: &Path) -> Result<()> {
+    pub fn undo(&mut self, job: JobId, path: &Path) -> Result<PathBuf> {
         let path = self.changed_path(path);
         if self.in_project(&path) { bail!("use git"); }
         let change = self.jobs.get(&job).filter(|job| !job.running).with_context(|| format!("job {job} has not ended"))?
@@ -367,8 +367,9 @@ impl Recorder {
             Ok(())
         })?;
         self.load();
-        for (path, now) in self.observe(BTreeMap::from([(path, Some(MAX_FILE))]))? { self.put(&path, now); }
-        self.remember()
+        for (path, now) in self.observe(BTreeMap::from([(path.clone(), Some(MAX_FILE))]))? { self.put(&path, now); }
+        self.remember()?;
+        Ok(path)
     }
 
     fn undo_of(&self, path: &Path, change: &Change, job: &Job, shared: &BTreeSet<PathBuf>) -> Undo {

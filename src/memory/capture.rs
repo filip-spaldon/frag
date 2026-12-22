@@ -533,6 +533,31 @@ pub fn extract_session_llm(
     Ok(report)
 }
 
+/// A crew supplies its own scrubbed digest, since the role results and recorded changes are not
+/// part of the Coordinator's indexed transcript. The host allows one model attempt.
+pub(crate) fn extract_crew(store: &Store, paths: &Paths, session_id: &str, digest: &str) -> Result<()> {
+    let mut cfg = Config::load(paths)?;
+    if cfg.memory.llm_command.is_empty() {
+        cfg.memory.llm_command = std::mem::take(&mut cfg.memory.llm_fallback_command);
+    }
+    cfg.memory.llm_fallback_command.clear();
+    if cfg.memory.llm_command.is_empty() { return Ok(()); }
+    let session = store.session(session_id)?;
+    let cwd = Path::new(&session.cwd);
+    let project = resolve_project(cwd, &paths.home);
+    let scope = if project.slug == "global" { "global".into() } else { format!("project:{}", slugify(&project.slug)) };
+    let workspace = team_publish_workspace(store, Some(session_id)).unwrap_or_else(|| "personal".into());
+    let existing = load_existing_memory_catalog(store, &project, &workspace, EXISTING_CATALOG_LIMIT)?;
+    let scrubber = privacy::Scrubber::new(&cfg.memory.redact_patterns);
+    let prompt = build_session_extract_prompt(&scope, &existing, digest, &scrubber);
+    let output = llm::run_prompt(paths, &cfg, &prompt, &AtomicBool::new(false), &mut |_| {})?;
+    let candidates = parse_candidates(&output)?;
+    let mut report = CaptureReport::default();
+    apply_candidates(store, paths, &cfg, &candidates, &scope, Some(cwd), Some(session_id), false, &mut report);
+    if !report.errors.is_empty() { bail!("{}", report.errors.join("; ")); }
+    Ok(())
+}
+
 pub(crate) fn record_llm_capture_watermark(
     store: &Store,
     session_id: &str,
@@ -1646,6 +1671,7 @@ fn team_publish_workspace(store: &Store, origin_session: Option<&str>) -> Option
     origin_row(store, origin_session)
         .filter(|s| {
             !s.stays_here()
+                && !s.held
                 && !s.workspace.trim().is_empty()
                 && !s.workspace.eq_ignore_ascii_case("personal")
         })

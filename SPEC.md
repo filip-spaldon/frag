@@ -1319,6 +1319,16 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   goes first: the interrupted job waits like the others until the Coordinator lets it go on, and an interrupted turn of the
   Coordinator does not go on. A message can have up to 10 images (PNG,
   JPEG, GIF, WebP, 5 MB each); frag keeps private copies in `<data>/crew-images/<session>/`.
+- **Before a job**, the runner checks live quota for its agent. A known window over 95% opens a card with its reset
+  time, when available. Choose `1 use <agent> once · 2 go on · 3 wait`. The alternate agent uses its default model and
+  effort with the same role access and crew mode for this job only. It has a separate native session. Waiting with a
+  known reset starts the job at that time. With an unknown reset the card stays open. Unavailable quota opens no card.
+  The compact job line counts new input plus output. Detail separates new input, cached input and output.
+  Reported child usage belongs to the originating job and role, including Codex updates received after the turn.
+- **Memory pass.** When a crew finishes or sits idle for 30 minutes, its own process can make one memory extraction
+  call if it has recorded file changes since the last attempt. The host waits until jobs and background tasks are
+  clear. It uses the configured memory runner and a bounded, scrubbed crew digest. Personal and private crews keep
+  their notes local.
 - **A used up quota** stops only the work of its role: its jobs wait until 30 seconds after the reset. If the agent names no
   time, the user decides; if the time is over already, frag waits 1, 2, 4 and 8 minutes and then asks. Another agent or
   model for the role ends the wait.
@@ -1329,7 +1339,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 - **After a kill** the next runner ends the job that ran as partial, with its changes, and tells the Coordinator; a
   Coordinator turn goes on with the same text, and so does a job that was paused or had not got its text yet. What was stopped
   or given up does not run again. Permission cards and waiting commands of the earlier runner no longer count; one it had taken
-  is refused with "unknown outcome" and never done twice. A card whose answer no agent confirmed ends as "unknown outcome" too:
+  has an unknown outcome and is never done twice. A card whose answer no agent confirmed ends as "unknown outcome" too:
   it does not count as allowed, and an earlier refusal of the same action stays open.
 - **Sessions.** A role goes on with its native session. When that fails, or the role got another agent, a new one starts with
   a text of at most 24 KiB from the crew's log (`transcript.rs`), through the secret filter. A crew made of an ordinary

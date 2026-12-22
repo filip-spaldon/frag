@@ -74,6 +74,14 @@ pub struct LiveQuota {
     pub retry_after_secs: Option<i64>,
 }
 
+impl LiveQuota {
+    pub(crate) fn near_limit(&self, now: i64) -> Option<&QuotaWindow> {
+        self.limits.iter().filter(|window| window.percent > 0.95
+            && window.resets_at_ms.is_none_or(|reset| reset > now))
+            .max_by(|a, b| a.percent.total_cmp(&b.percent))
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AgentUsage {
     pub agent: AgentKind,

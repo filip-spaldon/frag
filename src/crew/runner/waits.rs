@@ -37,7 +37,7 @@ impl Runner {
         let mut quiet = None;
         for (role, live) in &mut self.roles {
             let Some(turn) = &mut live.turn else { continue };
-            let agy_command = self.def.roles[role].agent == AgentKind::Agy && !live.tasks.is_empty();
+            let agy_command = live.process.as_ref().is_some_and(|process| process.agent == AgentKind::Agy) && !live.tasks.is_empty();
             turn.silent = if called || !turn.tools.is_empty() || !turn.requests.is_empty() || agy_command { 0 } else { turn.silent + passed };
             if turn.silent >= SILENT { quiet = Some(role.clone()); }
         }
@@ -108,6 +108,7 @@ impl Runner {
     pub(super) fn set_aside(&mut self) -> Result<()> {
         let Some(todo) = self.runtime.todo.take() else { return Ok(()) };
         if let Some(id) = todo.job {
+            self.cancel_preflight(id)?;
             // Open again and the first of the queue, which every message holds.
             let task = format!("pause {id}");
             self.job_waits(id, vec![task.clone()], false)?;
@@ -175,7 +176,7 @@ impl Runner {
                     self.live(&role).hits = hits;
                     self.limits.insert(role, Limit { until, card: id });
                 }
-                Card::Rounds => {}
+                Card::Rounds | Card::QuotaWarning { .. } => {}
             }
         }
         for card in db::unconfirmed(&self.store.conn, &self.session)? {

@@ -41,7 +41,11 @@ pub(super) enum Answer {
 pub(super) fn answer(seen: &Seen, id: i64, card: &Card, c: char) -> Option<Answer> {
     if !seen.ready(id) { return None; }
     let allow = |scope| Some(Answer::Send(Command::Decide { request: id, decision: Decision::Allow, scope }));
+    let choose = |decision| Some(Answer::Send(Command::Decide { request: id, decision, scope: Scope::Once }));
     match (c, card) {
+        ('1', Card::QuotaWarning { .. }) => choose(Decision::UseAlternative),
+        ('2', Card::QuotaWarning { .. }) => allow(Scope::Once),
+        ('3', Card::QuotaWarning { .. }) => choose(Decision::WaitForQuota),
         ('1', _) => allow(Scope::Once),
         ('2', Card::Permission { lasting: true, .. }) => allow(Scope::Crew),
         ('3', Card::Permission { .. }) => Some(Answer::AskWhy),
@@ -55,13 +59,16 @@ pub(super) fn refusal(id: i64, reason: String) -> Command {
 }
 
 /// The keys of a card with what they do.
-pub(super) fn keys(card: &Card) -> &'static [(&'static str, &'static str)] {
-    match card {
+pub(super) fn keys(card: &Card) -> Vec<(&'static str, String)> {
+    let keys: &[(&str, &str)] = match card {
+        Card::QuotaWarning { alternative, .. } => return vec![("1", format!("use {} once", alternative.name())),
+            ("2", "go on".into()), ("3", "wait".into())],
         Card::Permission { lasting: true, .. } => &[("1", "once"), ("2", "until the crew ends"), ("3", "no, say why")],
         Card::Permission { .. } => &[("1", "once"), ("3", "no, say why")],
         Card::Rounds => &[("1", "go on"), ("3", "stop")],
         Card::Quota { .. } => &[("1", "try now"), ("3", "give up")],
-    }
+    };
+    keys.iter().map(|(key, text)| (*key, (*text).into())).collect()
 }
 
 /// Who asks, what exactly, and why: the head and the text below it.
@@ -69,6 +76,11 @@ fn text(def: &CrewDef, project: &Path, role: &str, card: &Card) -> (String, Vec<
     let who = speaker(def, role);
     let (what, request, lasting) = match card {
         Card::Rounds => return ("The crew has done three rounds of jobs for this message. Go on?".into(), Vec::new(), None),
+        Card::QuotaWarning { agent, label, percent, reset, .. } => {
+            let reset = reset.map_or_else(|| "Reset time unknown.".into(), |at| format!("Resets at {}.", crate::model::local_time(at)));
+            return (format!("{} ({}) · {label} is {:.1}% used. {reset}",
+                super::crew_talk::role_name(role), agent.name(), percent * 100.0), Vec::new(), None);
+        }
         Card::Quota { until, .. } => {
             let until = until.map_or_else(|| "frag does not know until when.".into(), |until| format!("frag goes on at {}.", crate::model::local_time(until)));
             return (format!("The quota of {who} is used up. {until}"), Vec::new(), None);

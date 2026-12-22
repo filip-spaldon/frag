@@ -136,12 +136,13 @@ impl Runner {
                 }
             }
             DriverEvent::Usage { new, cached, out } => {
-                let tokens = super::super::Tokens { new, cached, out };
+                let tokens = crate::crew::Tokens { new, cached, out };
                 match &mut self.live(role).turn {
                     Some(turn) => turn.tokens += tokens,
                     None => db::add_tokens(&self.store.conn, &self.session, role, tokens)?,
                 }
             }
+            DriverEvent::SubagentUsage { native_id, tokens } => self.subagent_usage(role, &native_id, tokens)?,
             DriverEvent::RateLimited { resets_at } => {
                 if let Some(turn) = &mut self.live(role).turn { turn.limit = Some(resets_at); }
             }
@@ -174,6 +175,23 @@ impl Runner {
             DriverEvent::Ready { .. } | DriverEvent::TurnStarted | DriverEvent::Thinking(_) => {}
         }
         if let Some(turn) = &mut self.live(role).turn { turn.silent = 0; }
+        Ok(())
+    }
+
+    fn subagent_usage(&mut self, role: &str, native_id: &str, tokens: crate::crew::Tokens) -> Result<()> {
+        let (job, parent) = db::subagent_origin(&self.store.conn, &self.session, role, native_id)?;
+        if let Some(turn) = &mut self.live(role).turn
+            && (Some(turn.id) == parent || job.is_some() && turn.todo.job == job)
+        {
+            turn.tokens += tokens;
+            return Ok(());
+        }
+        db::add_tokens(&self.store.conn, &self.session, role, tokens)?;
+        if let Some(id) = job {
+            let mut seen = db::job(&self.store.conn, &self.session, id)?.seen;
+            seen.tokens += tokens;
+            db::set_seen(&self.store.conn, &self.session, id, &seen)?;
+        }
         Ok(())
     }
 

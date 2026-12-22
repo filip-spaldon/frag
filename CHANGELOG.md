@@ -5,6 +5,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- Crew job details separate new, cached and output tokens. Late Codex subagent usage stays with its original job.
+- Crew undo rows identify the exact change restored. Recovered commands with an unknown outcome keep that status.
 - Crew window: a click or key answers only the question it was meant for; a reason for a question that is gone is no
   message until you say so (`tab`); texts that were not sent wait and come back into the line, also after the window closed.
 - In the crew window's `/` list, enter no longer runs the first match for a part of a name (`/s` stopped the crew): choose
@@ -61,6 +63,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   the `.claude.json` inside it. `frag doctor` and the index say when frag's start date is in the future.
 
 ### Added
+- Crew jobs warn before starting when live quota exceeds 95%, with options to use another agent once, go on or wait.
+- Crews with recorded file changes get one memory pass at finish or after 30 idle minutes. Personal and private notes stay local.
 - Crew slash commands and Coordinator skills: typing `/` in the crew window shows frag's commands
   (`/mode`, `/roles`, `/changes`, `/stop`) first and then the Coordinator agent's live skills above
   the input (`↑↓`, `tab`, `enter`, `esc`; `/ Commands` hint). Live protocol skills are published

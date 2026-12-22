@@ -5,6 +5,8 @@
 
 mod commands;
 mod events;
+mod memory;
+mod quota;
 mod requests;
 mod turns;
 mod waits;
@@ -52,6 +54,8 @@ type Effect = Box<dyn FnOnce(&mut Runner) -> Result<()> + Send>;
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Runtime {
+    /// Last crew event covered by an attempted memory pass.
+    memory_through: i64,
     /// The flow's running item while it has no turn.
     todo: Option<Todo>,
     /// Jobs whose quota the user does not want to wait for.
@@ -60,6 +64,8 @@ struct Runtime {
     prefaces: BTreeMap<String, String>,
     /// What frag saw of the Coordinator, over all its turns.
     coordinator: db::Seen,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    job_quota: BTreeMap<JobId, quota::JobQuota>,
     /// Live commands/skills reported by the running Coordinator process; cleared when it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coordinator_commands: Option<Vec<driver::AgentCommand>>,
@@ -83,8 +89,11 @@ pub struct Runner {
     /// The transaction before which a test stops frag.
     #[cfg(test)]
     cut_after: Option<usize>,
+    #[cfg(test)]
+    test_quota: BTreeMap<AgentKind, crate::usage::LiveQuota>,
     /// The roles whose quota is used up.
     limits: BTreeMap<String, Limit>,
+    quota_check: Option<quota::QuotaCheck>,
     /// Paused or done.
     halted: Option<State>,
     state: State,
@@ -107,7 +116,7 @@ struct Live {
     /// Read, but not looked at yet.
     events: VecDeque<DriverEvent>,
     turn: Option<Turn>,
-    grants: Vec<Grant>,
+    grants: BTreeMap<AgentKind, Vec<Grant>>,
     /// The process has to start again before its next turn. Until then no turn of it has tools of the crew.
     restart: bool,
     /// The background tasks that run.
@@ -124,6 +133,8 @@ struct Live {
 
 struct Process {
     driver: Box<dyn Driver>,
+    agent: AgentKind,
+    alternate_job: Option<JobId>,
     id: String,
 }
 
@@ -223,6 +234,9 @@ impl Runner {
             runtime: serde_json::from_value(runtime)?, effects: Vec::new(), command: None, recorder_dirty: false,
             #[cfg(test)]
             cut_after: None,
+            #[cfg(test)]
+            test_quota: BTreeMap::new(),
+            quota_check: None,
             limits: BTreeMap::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, unasked: BTreeSet::new(), looked: 0, last_call: 0,
             scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start), clock: Box::new(now_ms), locks })
     }
@@ -273,9 +287,10 @@ impl Runner {
             State::NeedsYou
         } else if self.roles.values().any(|live| live.turn.is_some()) {
             State::Works
-        } else if any(|card| matches!(card, db::Card::Rounds | db::Card::Quota { until: None, .. })) {
+        } else if any(|card| matches!(card, db::Card::Rounds | db::Card::QuotaWarning { .. } | db::Card::Quota { until: None, .. })) {
             State::NeedsYou
-        } else if any(|card| matches!(card, db::Card::Quota { .. })) {
+        } else if any(|card| matches!(card, db::Card::Quota { .. })) || self.runtime.todo.as_ref().and_then(|todo| todo.job)
+            .and_then(|job| self.runtime.job_quota.get(&job)).is_some_and(|choice| choice.until.is_some()) {
             State::Waits
         } else if !self.flow.waits().is_empty() || self.runtime.todo.is_some() || self.flow.goes_on() {
             State::Works
@@ -288,7 +303,9 @@ impl Runner {
 
     fn live(&mut self, role: &str) -> &mut Live { self.roles.entry(role.to_owned()).or_default() }
 
-    fn agent(&self, role: &str) -> AgentKind { self.def.roles[role].agent }
+    fn agent(&self, role: &str) -> AgentKind {
+        self.roles.get(role).and_then(|live| live.process.as_ref()).map_or_else(|| self.def.roles[role].agent, |process| process.agent)
+    }
 
     fn event(&self, event: Entry) -> Result<i64> { db::event(&self.store.conn, &self.session, event) }
 
@@ -304,6 +321,7 @@ impl Runner {
         if !self.store.conn.is_autocommit() { return work(self); }
         self.store.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = work(self).and_then(|value| {
+            self.runtime.job_quota.retain(|job, _| self.flow.job(*job).is_some());
             self.state = self.state()?;
             db::checkpoint(&self.store.conn, &self.session, &db::SavedState {
                 state: self.state, def: &self.def, flow: &self.flow, runtime: serde_json::to_value(&self.runtime)?,

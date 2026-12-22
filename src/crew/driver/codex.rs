@@ -313,7 +313,11 @@ impl CodexDriver {
         self.totals.insert(thread.into(), Tokens { new: total.new.max(previous.new),
             cached: total.cached.max(previous.cached), out: total.out.max(previous.out) });
         let delta = subtract(total, previous);
-        if delta != Tokens::default() { self.events.push_back(delta.into()); }
+        if delta != Tokens::default() {
+            let event = if thread == self.thread { delta.into() }
+                else { DriverEvent::SubagentUsage { native_id: thread.into(), tokens: delta } };
+            self.events.push_back(event);
+        }
     }
 
     fn item(&mut self, thread: &str, item: &Value, ended: bool) -> Result<()> {

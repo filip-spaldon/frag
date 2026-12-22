@@ -311,3 +311,59 @@ fn a_stop_and_a_missing_program_notify_nobody() {
     crew.writes_to("still there?");
     until("the answer", || crew.answers() == ["Yes."]);
 }
+
+#[test]
+fn memory_pass_runs_once() {
+    let mut crew = Crew::new();
+    let calls = crew.paths.home.join("memory-calls");
+    let prompt = crew.paths.home.join("memory-prompt");
+    let script = format!(r#"echo call >> '{calls}'; cat > '{prompt}'
+        n=$(wc -l < '{calls}')
+        printf '[{{"action":"create","kind":"decision","title":"Crew memory %s","body":"Keep source and test paths distinct."}}]\n' "$n""#,
+        calls = calls.display(), prompt = prompt.display());
+    fs::create_dir_all(&crew.paths.config_dir).unwrap();
+    fs::write(crew.paths.config_dir.join("config.toml"), format!(
+        "[memory]\nllm_command = ['sh', '-c', {}]\nllm_fallback_command = []\n",
+        serde_json::to_string(&script).unwrap())).unwrap();
+
+    crew.agents.turn(COORDINATOR, [give("executor", "Change the source.")]);
+    crew.agents.turn("executor", [crew.writes("lib.rs", "fn two() {}\n"), changed(&crew.project.join("lib.rs")),
+        report("done", "Changed lib.rs."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Changed source.")]);
+    assert_eq!(crew.say("Make a change"), State::Idle);
+    assert_eq!(crew.answers(), ["Changed source."]);
+    let gate = crew.paths.home.join("allow-job");
+    let ready = gate.clone();
+    crew.agents.turn(COORDINATOR, [give("executor", "Review it.")]);
+    crew.agents.turn("executor", [Step::Until(Box::new(move || ready.exists())), report("done", "Reviewed."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Reviewed source.")]);
+    let stage = crew.stage();
+    let mut first = stage.host("h1", Duration::from_secs(1));
+    crew.writes_to("Review the change");
+    until("the review job", || crew.jobs() == 2 && crew.job(2).state == JobState::Runs);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!calls.exists(), "memory ran while a job was active");
+    fs::write(gate, "").unwrap();
+    first.end().unwrap();
+    assert_eq!(fs::read_to_string(&calls).unwrap_or_default(), "call\n", "expected one pass at idle");
+    assert!(fs::read_to_string(&prompt).unwrap().contains("Changed lib.rs."));
+
+    let mut second = stage.host("h2", Duration::from_millis(100));
+    second.end().unwrap();
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "call\n");
+
+    crew.store.set_session_workspace(&crew.session, "team", "private").unwrap();
+    crew.agents.turn(COORDINATOR, [crew.writes("lib.rs", "fn three() {}\n"), changed(&crew.project.join("lib.rs")), done("Changed again.")]);
+    let mut third = stage.host("h3", LONG);
+    crew.writes_to("Change it again");
+    until("the last answer", || crew.answers().last().is_some_and(|answer| answer == "Changed again."));
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "call\n");
+    crew.sends(Command::Finish);
+    until("the finish pass", || fs::read_to_string(&calls).unwrap() == "call\ncall\n");
+    third.stop();
+    third.end().unwrap();
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "call\ncall\n");
+    let notes: i64 = crew.store.conn.query_row(
+        "SELECT COUNT(*) FROM memory_pages WHERE title LIKE 'Crew memory %' AND workspace='personal'", [], |row| row.get(0)).unwrap();
+    assert_eq!(notes, 2, "personal and private team passes both wrote local memory");
+}

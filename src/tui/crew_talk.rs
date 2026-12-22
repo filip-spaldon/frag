@@ -105,7 +105,7 @@ impl Rows<'_> {
 
     fn turn(&mut self, at: usize, turn: &Turn) {
         let answer = turn.answer();
-        let news = |event: &&Event| event.job.is_none() && matches!(event.kind, Kind::Error | Kind::Notice);
+        let news = |event: &&Event| event.job.is_none() && matches!(event.kind, Kind::Error | Kind::Notice | Kind::Undo);
         if turn.messages.is_empty() && answer.is_none() && turn.jobs.is_empty() && !turn.events.iter().any(|event| news(&event)) { return; }
         self.gap();
         let item = Some(Item::Turn(at));
@@ -131,14 +131,15 @@ impl Rows<'_> {
 
     fn jobs(&mut self, turn: &Turn) {
         let view = self.view;
-        let agent = |role: &str| view.def.roles.get(role).map_or("", |role| role.agent.name());
+        let agent = |job: &Job| job.agent.or_else(|| view.def.roles.get(&job.job.role).map(|role| role.agent))
+            .map_or("", crate::model::AgentKind::name);
         let jobs: Vec<&Job> = turn.jobs.iter().filter_map(|id| view.jobs.get(id)).collect();
         // One width for all turns, so the columns stand below each other.
         let widest = |text: &dyn Fn(&Job) -> usize| view.jobs.values().map(text).max().unwrap_or(0);
-        let (names, agents) = (widest(&|job| job.job.role.width()), widest(&|job| agent(&job.job.role).width()));
+        let (names, agents) = (widest(&|job| job.job.role.width()), widest(&|job| agent(job).width()));
         for job in jobs {
             let (mark, word, style) = status(job);
-            let mut text = format!("{:<names$}  {:<agents$}  ", role_name(&job.job.role), agent(&job.job.role));
+            let mut text = format!("{:<names$}  {:<agents$}  ", role_name(&job.job.role), agent(job));
             let spare = self.width.saturating_sub(4 + text.width());
             text = head_fit(&text, self.width.saturating_sub(4 + word.width()));
             let mut spans = vec![Span::styled(format!("  {mark} "), style), Span::raw(text)];

@@ -82,7 +82,9 @@ impl Runner {
             return self.refuse(role, &id, &request, reason, policy_refusal(reason));
         }
         let grants = if escalated { Vec::new() } else { Grant::of(&request) };
-        let granted = !grants.is_empty() && grants.iter().all(|grant| self.live(role).grants.contains(grant));
+        let agent = self.agent(role);
+        let granted = !grants.is_empty() && self.live(role).grants.get(&agent)
+            .is_some_and(|allowed| grants.iter().all(|grant| allowed.contains(grant)));
         match verdict {
             // Nothing stands behind Antigravity, so there the user decides.
             Verdict::Agent if !granted && self.agent(role) != AgentKind::Agy => self.release(role, id, request, agents::Decision::Agent, None),
@@ -165,7 +167,10 @@ impl Runner {
                     }
                     this.keep_facts(&role)?;
                     let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
-                    if lasting { this.live(&role).grants.extend(Grant::of(&request)); }
+                    if lasting {
+                        let agent = this.agent(&role);
+                        this.live(&role).grants.entry(agent).or_default().extend(Grant::of(&request));
+                    }
                     this.end_request(&role, &id, answer.as_ref(), if lasting { "allowed until the crew ends" } else { "allowed once" }, &Ok(()))
                 }
             })
@@ -252,7 +257,12 @@ impl Runner {
     /// Asks the user.
     pub(super) fn show(&mut self, role: &str, turn: i64, text: &str, card: &Card) -> Result<i64> {
         let id = db::add_card(&self.store.conn, &self.session, role, turn, card)?;
-        self.event(Entry::new(Kind::Card, text).role(role).with(json!({"card": id})))?;
+        let event = Entry::new(Kind::Card, text).role(role);
+        let event = match card {
+            Card::QuotaWarning { job, .. } => event.job(Some(*job)).with(json!({"card": id, "quota_warning": true})),
+            _ => event.with(json!({"card": id})),
+        };
+        self.event(event)?;
         Ok(id)
     }
 
@@ -269,8 +279,14 @@ impl Runner {
     pub(super) fn answer(&mut self, card: i64, decision: Decision, scope: Scope) -> Result<()> {
         let cards = db::cards(&self.store.conn, &self.session)?;
         let (_, role, found) = cards.into_iter().find(|(id, ..)| *id == card).with_context(|| format!("no open question {card}"))?;
+        ensure!(matches!(found, Card::QuotaWarning { .. }) || matches!(decision, Decision::Allow | Decision::Deny { .. }),
+            "this decision is for a quota warning");
         let yes = decision == Decision::Allow;
         match found {
+            Card::QuotaWarning { .. } => {
+                ensure!(scope == Scope::Once, "this choice is for one job");
+                self.quota_answer(card, &found, &decision)
+            }
             Card::Rounds => {
                 let open: Vec<JobId> = self.flow.open().map(|(id, _)| id).collect();
                 self.flow.apply(Input::MoreRounds(yes))?;
@@ -303,6 +319,7 @@ impl Runner {
         }
         let answer = Answer { card, command: self.command.take(), decision: decision.clone(), scope };
         match decision {
+            Decision::UseAlternative | Decision::WaitForQuota => unreachable!("checked in answer"),
             Decision::Allow => self.release(role, id, request, agents::Decision::Allow, Some(answer)),
             Decision::Deny { reason } => {
                 db::answering(&self.store.conn, card)?;

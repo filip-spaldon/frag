@@ -81,6 +81,7 @@ fn work(host: &mut Host, mut info: HostInfo, store: &Store, runner: &mut Runner,
         told: &mut dyn FnMut(State) -> Result<()>) -> Result<()> {
     let version = || store.conn.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0));
     let mut rested = Instant::now();
+    let mut previous = None;
     told(runner.now())?;
     loop {
         // Read before the step, so that no command is missed.
@@ -92,9 +93,13 @@ fn work(host: &mut Host, mut info: HostInfo, store: &Store, runner: &mut Runner,
             host.publish(&info)?;
         }
         told(runner.now())?;
+        if runner.now() == State::Done && previous != Some(State::Done) { runner.memory_pass()?; }
+        previous = Some(runner.now());
         if progress == Progress::Moved || runner.busy() {
             rested = Instant::now();
         } else if rested.elapsed() >= idle {
+            // Read the inbox again before leaving. A message may have arrived during the pass.
+            if runner.memory_pass()? { continue; }
             return runner.leave();
         }
         let next = Instant::now() + match progress {

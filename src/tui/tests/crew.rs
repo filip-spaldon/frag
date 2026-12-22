@@ -443,6 +443,22 @@ fn changes_view() {
 }
 
 #[test]
+fn undo_row_uses_its_turn_and_path() {
+    let mut c = crew();
+    let outside = c.f.dir.path().join("notes.txt");
+    std::fs::write(&outside, "old\n").unwrap();
+    let turn = c.asks("change them");
+    changed(&c, turn, &outside);
+    c.answers(turn, "Changed.");
+    c.write(Entry::new(Kind::Undo, "Restored.").parent(turn).with(json!({"path": outside})));
+    c.see(100, 30);
+    c.key(KeyCode::Enter);
+    c.press('c');
+    let out = c.see(100, 30);
+    assert!(out.contains("notes.txt") && out.contains("brought back"), "{out}");
+}
+
+#[test]
 fn a_crew_takes_messages_and_goes_on() {
     let (mut f, sid, folder) = crewed();
     crew_does(&mut f.app, &sid, db::State::Paused);
@@ -945,4 +961,20 @@ fn slash_menu_prefers_protocol_list_and_sends_unknown_from_folders() {
     let out = c.see(80, 24);
     assert!(out.contains("unknown"), "{out}");
     c.told_nothing();
+}
+
+#[test]
+fn tokens_per_job_and_role() {
+    let mut c = crew();
+    c.asks("check quota");
+    c.job(1, "executor", JobState::Partial, None);
+    let out = c.see(100, 30);
+    assert!(out.contains("Executor  Codex") && out.contains("41k"), "{out}");
+    assert!(!out.contains("900k"), "{out}");
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    for width in [50, 100] {
+        let detail = c.see(width, 30);
+        assert!(detail.contains("40k new input") && detail.contains("900k cached input") && detail.contains("1k output"), "{detail}");
+    }
 }

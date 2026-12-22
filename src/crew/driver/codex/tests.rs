@@ -335,6 +335,7 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
     let mut saw_child = false;
     let mut notes = Vec::new();
     let mut total = Tokens::default();
+    let mut child = Tokens::default();
     while let Some(event) = driver.events.pop_front() {
         match event {
             DriverEvent::SubagentStarted { native_id, name } => {
@@ -346,9 +347,11 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
                 notes.push(request.agent_note.unwrap_or_default());
             }
             DriverEvent::Usage { new, cached, out } => {
-                total.new += new;
-                total.cached += cached;
-                total.out += out;
+                total += Tokens { new, cached, out };
+            }
+            DriverEvent::SubagentUsage { native_id, tokens } => {
+                assert_eq!(native_id, "child-thread");
+                child += tokens;
             }
             _ => {}
         }
@@ -356,7 +359,8 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
     assert!(saw_child);
     assert!(notes.iter().all(|note| note.contains("requested_exact")), "{notes:?}");
     assert!(notes[1].contains("touch new.txt") && notes[1].contains("retry without sandbox"), "{notes:?}");
-    assert_eq!(total, Tokens { new: 10312, cached: 90814, out: 310 });
+    assert_eq!(total, Tokens { new: 5107, cached: 38637, out: 152 });
+    assert_eq!(child, Tokens { new: 5205, cached: 52177, out: 158 });
     assert_eq!(driver.native_id(), Some("role-thread"));
 
     driver.frame(json!({"id":27,"method":"item/newApproval","params":{"threadId":"unrelated"}}))?;

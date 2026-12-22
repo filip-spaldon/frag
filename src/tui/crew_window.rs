@@ -549,7 +549,7 @@ impl App {
             for (id, command) in std::mem::take(&mut post.sent) {
                 let why = match db::fate(&self.ctx.store.conn, id) {
                     Ok(Fate::Applied) => continue,
-                    Ok(Fate::Refused(why)) if why.ends_with("unknown outcome") => UNKNOWN.into(),
+                    Ok(Fate::UnknownOutcome) => UNKNOWN.into(),
                     Ok(Fate::Refused(why)) => why,
                     Ok(Fate::Cancelled) => NOT_DONE.into(),
                     Ok(Fate::Waits | Fate::Taken) | Err(_) => { post.sent.push((id, command)); continue; }
@@ -596,8 +596,7 @@ impl App {
                         window.post.sent.push((id, command));
                         continue;
                     }
-                    // So the next process marks what the one before it had taken.
-                    Fate::Refused(why) if why.ends_with("unknown outcome") => UNKNOWN.into(),
+                    Fate::UnknownOutcome => UNKNOWN.into(),
                     Fate::Refused(why) => why,
                     Fate::Cancelled => NOT_DONE.into(),
                 };

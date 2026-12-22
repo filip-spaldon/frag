@@ -51,10 +51,11 @@ impl Changes {
         let mut events: Vec<_> = view.turns.iter().flat_map(|turn| &turn.events).collect();
         events.sort_by_key(|event| event.id);
         for event in events {
-            // The log says what was undone: always the last change that still stood.
-            if event.kind == Kind::Notice {
-                let undone = files.iter_mut().find(|file| event.text == format!("The user brought back {} as it was before.", file.path.display()));
-                if let Some(by) = undone.and_then(|file| file.by.iter_mut().rev().find(|by| !by.4)) { by.4 = true; }
+            if event.kind == Kind::Undo && let Some(path) = event.payload["path"].as_str() {
+                let undone = files.iter_mut().find(|file| file.path == Path::new(path));
+                if let Some(by) = undone.and_then(|file| file.by.iter_mut().rev().find(|by| !by.4 && event.parent.is_none_or(|turn| by.0 == turn))) {
+                    by.4 = true;
+                }
             }
             if event.kind != Kind::Changes { continue; }
             let turn = event.parent.unwrap_or_default();

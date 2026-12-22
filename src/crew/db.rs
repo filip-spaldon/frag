@@ -52,6 +52,7 @@ pub enum Kind {
     File,
     Subagent,
     Changes,
+    Undo,
     /// A question of frag to the user, and its end.
     Card,
     Settled,
@@ -218,14 +219,30 @@ pub fn event(conn: &Connection, session: &str, new: Entry) -> Result<i64> {
 const EVENT: &str = "SELECT id,ts,kind,role,task_id,parent_id,text,payload_json FROM crew_events";
 
 fn read_event(row: &Row) -> rusqlite::Result<Event> {
-    Ok(Event { id: row.get(0)?, at: row.get(1)?, kind: from_word(row.get(2)?)?, role: row.get(3)?, job: row.get(4)?, parent: row.get(5)?,
-        text: row.get(6)?, payload: from_json(row.get(7)?)? })
+    let mut event = Event { id: row.get(0)?, at: row.get(1)?, kind: from_word(row.get(2)?)?, role: row.get(3)?, job: row.get(4)?,
+        parent: row.get(5)?, text: row.get(6)?, payload: from_json(row.get(7)?)? };
+    // Older undo notices named the path in their text and did not store the turn.
+    if event.kind == Kind::Notice && event.role.is_none() && event.job.is_none() && event.parent.is_none()
+        && let Some(path) = event.text.strip_prefix("The user brought back ").and_then(|text| text.strip_suffix(" as it was before."))
+    {
+        event.payload = json!({"path": path});
+        event.kind = Kind::Undo;
+    }
+    Ok(event)
 }
 
 /// The events after `after`, oldest first.
 pub fn events(conn: &Connection, session: &str, after: i64) -> Result<Vec<Event>> {
     let mut query = conn.prepare_cached(&format!("{EVENT} WHERE session_id=?1 AND id>?2 ORDER BY id"))?;
     Ok(query.query_map(params![session, after], read_event)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The job and turn that started a native subagent.
+pub(super) fn subagent_origin(conn: &Connection, session: &str, role: &str, native_id: &str) -> Result<(Option<JobId>, Option<i64>)> {
+    let mut query = conn.prepare_cached("SELECT task_id,parent_id FROM crew_events WHERE session_id=?1 AND role=?2
+        AND kind='subagent' AND json_extract(payload_json,'$.native_id')=?3 ORDER BY id DESC LIMIT 1")?;
+    Ok(query.query_row(params![session, role, native_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?.unwrap_or_default())
 }
 
 /// State of an agent command in the crew's task list.
@@ -321,7 +338,7 @@ pub(crate) fn all_tasks(conn: &Connection, session: &str) -> Result<Vec<Task>> {
 
 /// Whether the last thing the crew wrote for the user is of this kind.
 pub fn last_is(conn: &Connection, session: &str, kind: Kind) -> Result<bool> {
-    let last: Option<String> = conn.query_row("SELECT kind FROM crew_events WHERE session_id=?1 AND kind IN ('user','not_sent','answer','error','notice')
+    let last: Option<String> = conn.query_row("SELECT kind FROM crew_events WHERE session_id=?1 AND kind IN ('user','not_sent','answer','error','notice','undo')
         ORDER BY id DESC LIMIT 1", [session], |row| row.get(0)).optional()?;
     Ok(last == Some(word(kind)?))
 }
@@ -543,6 +560,7 @@ pub enum Card {
     Rounds,
     /// The quota of a role's agent is used up: try again now?
     Quota { until: Option<i64>, hits: u32 },
+    QuotaWarning { job: JobId, agent: AgentKind, alternative: AgentKind, label: String, percent: f64, reset: Option<i64> },
 }
 
 pub fn add_card(conn: &Connection, session: &str, role: &str, turn: i64, card: &Card) -> Result<i64> {
@@ -584,6 +602,8 @@ pub fn settle(conn: &Connection, card: i64, answer: Option<&Decision>) -> Result
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Allow,
+    UseAlternative,
+    WaitForQuota,
     Deny { reason: String },
 }
 
@@ -633,8 +653,12 @@ pub enum Fate {
     Taken,
     Applied,
     Refused(String),
+    /// A runner took the command but ended before recording its result.
+    UnknownOutcome,
     Cancelled,
 }
+
+const LEGACY_UNKNOWN_OUTCOME: &str = "the crew runner is gone; unknown outcome";
 
 pub fn send(conn: &Connection, session: &str, command: &Command) -> Result<i64> {
     conn.execute("INSERT INTO crew_inbox(session_id,role,turn_id,kind,payload_json,status,created_at) VALUES(?1,'user','','command',?2,'waits',?3)",
@@ -663,7 +687,11 @@ pub fn fate(conn: &Connection, command: i64) -> Result<Fate> {
         "waits" => Fate::Waits,
         "taken" => Fate::Taken,
         "applied" => Fate::Applied,
-        "refused" => Fate::Refused(answer.map(|text| serde_json::from_str(&text)).transpose()?.unwrap_or_default()),
+        "unknown_outcome" => Fate::UnknownOutcome,
+        "refused" => {
+            let why: String = answer.map(|text| serde_json::from_str(&text)).transpose()?.unwrap_or_default();
+            if why == LEGACY_UNKNOWN_OUTCOME { Fate::UnknownOutcome } else { Fate::Refused(why) }
+        }
         _ => Fate::Cancelled,
     })
 }
@@ -676,9 +704,9 @@ pub fn cancel(conn: &Connection, command: i64) -> Result<bool> {
 /// Commands that an earlier runner did not finish mean nothing to a new one.
 pub fn cancel_old(conn: &Connection, session: &str) -> Result<()> {
     conn.execute("UPDATE crew_inbox SET status='cancelled' WHERE session_id=?1 AND kind='command' AND status='waits'", [session])?;
-    conn.execute("UPDATE crew_inbox SET status='refused',answer_json=?2,answered_at=?3
+    conn.execute("UPDATE crew_inbox SET status='unknown_outcome',answer_json=NULL,answered_at=?2
         WHERE session_id=?1 AND kind='command' AND status='taken'",
-        params![session, json!("the crew runner is gone; unknown outcome").to_string(), now_ms()])?;
+        params![session, now_ms()])?;
     Ok(())
 }
 

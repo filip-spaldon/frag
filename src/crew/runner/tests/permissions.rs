@@ -306,7 +306,12 @@ fn failed_permission_commit_never_releases_the_action() {
 
     crew.restore();
     assert!(crew.cards().is_empty());
-    assert!(matches!(db::fate(&crew.store.conn, sent).unwrap(), Fate::Refused(why) if why.contains("unknown outcome")));
+    let status: String = crew.store.conn.query_row("SELECT status FROM crew_inbox WHERE id=?1", [sent], |row| row.get(0)).unwrap();
+    assert_eq!(status, "unknown_outcome");
+    assert_eq!(db::fate(&crew.store.conn, sent).unwrap(), Fate::UnknownOutcome);
+    crew.store.conn.execute("UPDATE crew_inbox SET status='refused',answer_json=?2 WHERE id=?1",
+        rusqlite::params![sent, json!("the crew runner is gone; unknown outcome").to_string()]).unwrap();
+    assert_eq!(db::fate(&crew.store.conn, sent).unwrap(), Fate::UnknownOutcome, "older runner");
     assert_eq!(fs::read_to_string(path).unwrap(), "fn one() {}\n");
     assert_eq!(crew.agents.world().decisions, [agents::Decision::Ask]);
 }
@@ -440,7 +445,7 @@ fn review_26b_uncommitted_permission_outcome_stays_unknown() {
     assert_eq!(crew.agents.world().decisions.last(), Some(&agents::Decision::Allow));
     crew.restore();
     assert!(crew.texts(Kind::Settled).iter().any(|text| text.contains("unknown")));
-    assert!(matches!(db::fate(&crew.store.conn, id).unwrap(), Fate::Refused(why) if why.contains("unknown outcome")));
+    assert_eq!(db::fate(&crew.store.conn, id).unwrap(), Fate::UnknownOutcome);
     assert!(!db::open_items(&crew.store.conn, &crew.session).unwrap().is_empty());
 }
 

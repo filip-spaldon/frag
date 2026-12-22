@@ -34,6 +34,7 @@ impl Turn {
 
 pub struct Job {
     pub job: db::Job,
+    pub agent: Option<crate::model::AgentKind>,
     pub started: Option<i64>,
     pub ended: Option<i64>,
 }
@@ -46,6 +47,7 @@ pub struct View {
     pub state: State,
     pub turns: Vec<Turn>,
     pub jobs: BTreeMap<JobId, Job>,
+    job_agents: BTreeMap<JobId, crate::model::AgentKind>,
     pub cards: Vec<(i64, String, Card)>,
     pub open: Vec<(JobId, Vec<String>)>,
     /// Live commands/skills published by a running Coordinator process, if any.
@@ -58,7 +60,7 @@ pub struct View {
 impl View {
     pub fn open(store: &Store, session: &str) -> Result<Self> {
         let mut view = Self { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, now: 0, last: 0 };
         view.update(store, session)?;
         Ok(view)
     }
@@ -86,7 +88,7 @@ impl View {
             .query_map([session], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?.collect::<rusqlite::Result<_>>()?;
         self.jobs = db::jobs(conn, session)?.into_iter().map(|job| {
             let (started, ended) = times.remove(&job.id).unwrap_or_default();
-            (job.id, Job { job, started, ended })
+            (job.id, Job { agent: self.job_agents.get(&job.id).copied(), job, started, ended })
         }).collect();
         self.cards = db::cards(conn, session)?;
         self.open = db::open_items(conn, session)?;
@@ -117,6 +119,10 @@ impl View {
 
     /// Puts an event into the turn it belongs to. The user can write while the crew still works on an earlier message.
     fn add(&mut self, event: Event) {
+        if let (Kind::Turn, Some(job)) = (event.kind, event.job)
+            && let Some(agent) = event.payload["agent"].as_str().and_then(crate::model::AgentKind::parse) {
+            self.job_agents.insert(job, agent);
+        }
         if event.kind == Kind::User {
             let messages = vec![Message { id: event.id, at: event.at, text: event.text, dropped: false }];
             return self.turns.push(Turn { messages, ..Turn::default() });
@@ -170,7 +176,7 @@ mod tests {
 
     fn view(events: &[(i64, Kind, &str, Value)]) -> View {
         let mut view = View { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, now: 0, last: 0 };
         for (id, kind, text, payload) in events {
             let parent = payload["parent"].as_i64();
             view.add(Event { id: *id, at: 0, kind: *kind, role: Some(COORDINATOR.into()), job: payload["job"].as_i64(), parent,

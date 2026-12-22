@@ -152,3 +152,74 @@ fn review26b_the_error_of_a_quota_does_not_stay_with_the_job() {
     assert_eq!(decide(&mut crew, Decision::Allow), State::Idle);
     assert_eq!(crew.job(1).state, JobState::Done, "{:?}", crew.open_items());
 }
+
+#[test]
+fn quota_warning_before_a_job() {
+    for percent in [Some(0.96), Some(0.94), None] {
+        let mut crew = Crew::new();
+        let reset = crew.clock.load(Ordering::Relaxed) + MINUTE;
+        if let Some(percent) = percent {
+            crew.runner.as_mut().unwrap().test_quota.insert(AgentKind::Codex, crate::usage::LiveQuota {
+                limits: vec![crate::usage::QuotaWindow { label: "Session".into(), percent, resets_at_ms: Some(reset) }],
+                ..Default::default()
+            });
+        }
+        crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+        ends_well(&crew, "executor");
+        if percent == Some(0.96) {
+            assert_eq!(crew.say("go"), State::NeedsYou);
+            assert!(crew.agents.sent("executor").is_empty());
+            assert_eq!(crew.cards().len(), 1);
+            let request = crew.cards()[0].0;
+            assert_eq!(crew.tell(Command::Decide { request, decision: Decision::Allow, scope: Scope::Once }), State::Idle);
+        } else {
+            assert_eq!(crew.say("go"), State::Idle);
+        }
+        assert_eq!(crew.agents.sent("executor").len(), 1);
+    }
+}
+
+#[test]
+fn quota_alternative_is_for_one_job_and_survives_restore() {
+    let mut crew = Crew::new();
+    crew.runner.as_mut().unwrap().test_quota.insert(AgentKind::Codex, crate::usage::LiveQuota {
+        limits: vec![crate::usage::QuotaWindow { label: "Session".into(), percent: 0.96, resets_at_ms: None }],
+        ..Default::default()
+    });
+    crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
+    crew.agents.turn("executor", [report("done", "First."), done("")]);
+    ends_well(&crew, "executor");
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    let (request, _, Card::QuotaWarning { alternative, .. }) = &crew.cards()[0] else { panic!("no quota warning") };
+    assert_ne!(*alternative, AgentKind::Codex);
+    assert_eq!(crew.tell(Command::Decide { request: *request, decision: Decision::WaitForQuota, scope: Scope::Once }), State::NeedsYou);
+    crew.restore();
+    assert_eq!(crew.tell(Command::Decide { request: *request, decision: Decision::UseAlternative, scope: Scope::Once }), State::Idle);
+    let world = crew.agents.world();
+    let agents: Vec<_> = world.started.iter().filter(|start| start.role == "executor").map(|start| start.def.agent).collect();
+    assert_eq!(agents, [*alternative, AgentKind::Codex]);
+    assert_eq!(crew.runner.as_ref().unwrap().def.roles["executor"].agent, AgentKind::Codex);
+}
+
+#[test]
+fn quota_wait_uses_the_advertised_reset() {
+    let mut crew = Crew::new();
+    let reset = crew.clock.load(Ordering::Relaxed) + MINUTE;
+    crew.runner.as_mut().unwrap().test_quota.insert(AgentKind::Codex, crate::usage::LiveQuota {
+        limits: vec![crate::usage::QuotaWindow { label: "Weekly".into(), percent: 0.96, resets_at_ms: Some(reset) }],
+        ..Default::default()
+    });
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    ends_well(&crew, "executor");
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    let (request, _, Card::QuotaWarning { reset: Some(at), .. }) = &crew.cards()[0] else { panic!("no quota warning") };
+    assert_eq!(*at, reset);
+    assert_eq!(crew.tell(Command::Decide { request: *request, decision: Decision::WaitForQuota, scope: Scope::Once }), State::Waits);
+    crew.restore();
+    crew.pass(MINUTE - 1);
+    assert_eq!(crew.run(), State::Waits);
+    assert!(crew.agents.sent("executor").is_empty());
+    crew.pass(1);
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!(crew.agents.sent("executor").len(), 1);
+}

@@ -137,7 +137,15 @@ impl Runner {
             Some(id) => self.flow.job(id).context("the job of a turn is not open")?.role.clone(),
             None => COORDINATOR.to_owned(),
         };
-        if self.limits.contains_key(&role) || self.roles.get(&role).is_some_and(|live| live.restart && !live.tasks.is_empty()) {
+        let job = todo.job;
+        if self.limits.contains_key(&role) { return Ok(false); }
+        if let Some(job) = job {
+            let (gated, moved) = self.check_quota(job, &role)?;
+            if gated { return Ok(moved); }
+        }
+        let alternate_job = job.filter(|_| self.alternate(job).is_some());
+        if self.roles.get(&role).is_some_and(|live| !live.tasks.is_empty()
+            && (live.restart || live.process.as_ref().is_some_and(|process| process.alternate_job != alternate_job))) {
             return Ok(false);
         }
         let todo = self.runtime.todo.take().unwrap_or_default();
@@ -247,6 +255,7 @@ impl Runner {
     pub(super) fn begin(&mut self, role: &str, todo: Todo) -> Result<()> {
         let mut info = todo.info.clone();
         info["images"] = json!(todo.images);
+        info["agent"] = json!(self.alternate(todo.job).unwrap_or(self.def.roles[role].agent));
         let item = todo.job.map_or(Item::Lead, Item::Job);
         if let Some(job) = todo.job { db::set_job(&self.store.conn, &self.session, job, JobState::Runs)?; }
         let id = self.event(Entry::new(Kind::Turn, &todo.text).role(role).job(todo.job).with(info))?;
@@ -337,13 +346,28 @@ impl Runner {
 
     /// Starts the agent of a role, if it does not run, with the native session it had.
     pub(super) fn start_process(&mut self, role: &str, turn: i64) -> Result<()> {
+        let job = self.live(role).turn.as_ref().and_then(|turn| turn.todo.job);
+        let alternate = self.alternate(job);
+        let alternate_job = job.filter(|_| alternate.is_some());
+        let live = self.live(role);
+        if live.process.as_ref().is_some_and(|process| process.alternate_job != alternate_job) {
+            live.restart = true;
+        }
         if self.live(role).restart { self.close(role)?; }
         if self.live(role).process.is_some() { return Ok(()); }
-        let (def, id) = (self.def.roles[role].clone(), uuid::Uuid::new_v4().to_string());
+        let (mut def, id) = (self.def.roles[role].clone(), uuid::Uuid::new_v4().to_string());
+        if let Some(agent) = alternate {
+            def.agent = agent;
+            def.model.clear();
+            def.effort.clear();
+        }
         let prompt = prompts::prompt(&self.def, role, &def);
         let start = |resume: Option<&str>| (self.start)(RoleStart { role, def: &def, mode: self.def.mode, cwd: self.recorder.cwd(), resume,
             prompt: &prompt, driver_id: &id, session: &self.session });
-        let old = db::native(&self.store.conn, &self.session, role)?;
+        let old = match alternate_job {
+            Some(job) => self.runtime.job_quota[&job].native.clone(),
+            None => db::native(&self.store.conn, &self.session, role)?,
+        };
         let resumed = match old.as_deref().map(|old| start(Some(old))) {
             Some(Err(error)) => {
                 let text = format!("{role} could not go on with its session, so it starts a new one: {error:#}");
@@ -356,9 +380,10 @@ impl Runner {
         let mut driver = match resumed { Some(driver) => driver, None => start(None)? };
         let native = driver.native_id().context("the agent gave no session id")?.to_owned();
         let commands = (role == COORDINATOR).then(|| driver.commands().ok()).flatten().filter(|list| !list.is_empty());
+        let process = Process { driver, id, agent: def.agent, alternate_job };
         self.atomic(|this| {
             if role == COORDINATOR { this.runtime.coordinator_commands = commands; }
-            let text = this.introduce(role, &native, is_new, turn)?;
+            let text = this.introduce(role, &native, is_new, turn, &process)?;
             let preface = this.runtime.prefaces.entry(role.to_owned()).or_default();
             if is_new { preface.clear(); }
             if !preface.is_empty() && !text.is_empty() { preface.push_str("\n\n"); }
@@ -366,13 +391,13 @@ impl Runner {
             if preface.is_empty() { this.runtime.prefaces.remove(role); }
             Ok(())
         })?;
-        self.live(role).process = Some(Process { driver, id });
+        self.live(role).process = Some(process);
         Ok(())
     }
 
     /// Notes the native session of a role and gives the text for its first message.
-    fn introduce(&mut self, role: &str, native: &str, is_new: bool, turn: i64) -> Result<String> {
-        let (conn, session, agent) = (&self.store.conn, &self.session, self.agent(role));
+    fn introduce(&mut self, role: &str, native: &str, is_new: bool, turn: i64, process: &Process) -> Result<String> {
+        let (conn, session, agent) = (&self.store.conn, &self.session, process.agent);
         let mut parts = Vec::new();
         if role == COORDINATOR {
             // The user's own session: it stands in the list, and what is in the session already goes on in it.
@@ -391,7 +416,11 @@ impl Runner {
             db::hide_native(conn, session, role, agent, native)?;
         }
         if is_new {
-            db::set_native(conn, session, role, Some(native))?;
+            if let Some(job) = process.alternate_job {
+                self.runtime.job_quota.get_mut(&job).context("missing quota choice")?.native = Some(native.into());
+            } else {
+                db::set_native(conn, session, role, Some(native))?;
+            }
             let earlier: Vec<Event> = db::events(conn, session, 0)?.into_iter().filter(|event| event.id < turn).collect();
             parts.extend(transcript::seed(&earlier, role, &self.scrubber).map(|seed| noise::crew_note(&seed)));
         }
@@ -408,7 +437,7 @@ impl Runner {
             let tasks: Vec<_> = this.running_tasks().into_iter().filter(|task| task.0 == role).collect();
             let mut left = this.stop_tasks(&tasks, end.unwrap_or_else(|| Instant::now() + STOP_LIMIT));
             // Nothing Antigravity runs outlives its process.
-            if this.def.roles.get(&role).is_some_and(|role| role.agent == AgentKind::Agy) { left.clear(); }
+            if this.roles.get(&role).and_then(|live| live.process.as_ref()).is_some_and(|process| process.agent == AgentKind::Agy) { left.clear(); }
             let live = this.live(&role);
             live.restart = false;
             live.events.clear();

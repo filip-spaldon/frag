@@ -32,7 +32,7 @@ pub enum Input {
     CoordinatorDone,
     JobDone { job: JobId, changed: bool, finished: bool, waits_for: Vec<TaskId> },
     TaskEnded { task: TaskId },
-    /// An agent began a turn by itself: the Coordinator, or the role of a job that waits for a task.
+    /// An agent began a turn by itself: the Coordinator, or the role of the job that `ready` names.
     Woke(Option<JobId>),
     Notice(String),
     Stop,
@@ -54,7 +54,7 @@ pub enum Turn {
     Results(Vec<JobId>),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Job {
     spec: NewJob,
     /// Queued by the flow itself, for a role that runs after changes.
@@ -72,7 +72,7 @@ impl Job {
 }
 
 /// The one running item.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Slot {
     /// `None` is the Coordinator.
     job: Option<JobId>,
@@ -92,7 +92,7 @@ struct Slot {
 /// - A job that waits for tasks runs again, first in the queue, when the last of them ended.
 /// - `Stop` drops jobs, checks, undelivered results and the messages waiting then, and starts the
 ///   rounds over. Notices and messages that come later stay.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flow {
     after_changes: Vec<String>,
     /// Open jobs: queued, running or waiting.
@@ -210,6 +210,9 @@ impl Flow {
         Action::Coordinator(Turn::Results(std::mem::take(&mut self.results)))
     }
 
+    /// Whether there is something to start now.
+    pub fn goes_on(&self) -> bool { self.clone().next() != Action::Idle }
+
     /// An open job. A check has no instruction and no files of its own.
     pub fn job(&self, id: JobId) -> Option<&NewJob> {
         self.jobs.get(&id).map(|j| &j.spec)
@@ -243,6 +246,13 @@ impl Flow {
     /// The tasks whose output the job runs again for; empty on its first run.
     pub fn ended_tasks(&self, id: JobId) -> &[TaskId] {
         self.jobs.get(&id).map_or(&[], |j| &j.ended)
+    }
+
+    /// The job that goes on next because the last task it waited for has ended.
+    pub fn ready(&self) -> Option<JobId> {
+        let id = *self.queue.front()?;
+        let free = self.running.is_none() && !self.held && self.messages.is_empty();
+        (free && self.jobs.get(&id).is_some_and(|job| !job.ended.is_empty())).then_some(id)
     }
 
     /// The notices for a `Results` turn; a `Message` turn already holds them.
@@ -323,13 +333,15 @@ impl Flow {
     }
 
     fn task_ended(&mut self, task: TaskId) {
-        if let Some((&id, job)) = self.jobs.iter_mut().find(|(_, j)| j.waits.contains(&task)) {
-            job.waits.remove(&task);
-            job.ended.push(task);
-            if job.waits.is_empty() {
-                self.queue.push_front(id);
+        for (&id, job) in self.jobs.iter_mut().rev() {
+            if job.waits.remove(&task) {
+                job.ended.push(task.clone());
+                if job.waits.is_empty() {
+                    self.queue.push_front(id);
+                }
             }
-        } else if self.running.as_ref().is_some_and(|s| s.job.is_some()) {
+        }
+        if self.running.as_ref().is_some_and(|s| s.job.is_some()) {
             self.early.insert(task);
         }
     }
@@ -339,11 +351,10 @@ impl Flow {
             bail!("another item runs");
         }
         if let Some(id) = id {
-            let Some(job) = self.jobs.get_mut(&id).filter(|job| !job.waits.is_empty() || !job.ended.is_empty()) else {
-                bail!("job {id} does not wait");
-            };
-            job.ended.extend(std::mem::take(&mut job.waits));
-            self.queue.retain(|queued| *queued != id);
+            if self.ready() != Some(id) {
+                bail!("job {id} is not ready");
+            }
+            self.queue.pop_front();
         }
         self.running = Some(Slot { job: id, dropped: false });
         Ok(())
@@ -1015,6 +1026,20 @@ mod tests {
     }
 
     #[test]
+    fn finishing_a_task_releases_every_waiter() {
+        let mut f = flow();
+        start(&mut f, "run both");
+        let (a, b) = (run(&mut f, "executor"), run(&mut f, "executor"));
+        end_turn(&mut f);
+        assert_eq!(next_job(&mut f).0, a);
+        done(&mut f, a, false, false, &["executor:task"]);
+        assert_eq!(next_job(&mut f).0, b);
+        done(&mut f, b, false, false, &["executor:task"]);
+        ended(&mut f, "executor:task");
+        assert!(f.waits().is_empty());
+    }
+
+    #[test]
     fn an_agent_that_begins_by_itself_takes_the_free_slot() {
         let mut f = flow();
         f.apply(Input::Woke(None)).unwrap();
@@ -1024,8 +1049,9 @@ mod tests {
         assert_eq!(next_job(&mut f).0, a);
         done(&mut f, a, false, false, &["build"]);
         assert!(f.apply(Input::Woke(Some(b))).is_err(), "it does not wait");
-        f.apply(Input::Woke(Some(a))).unwrap();
+        assert!(f.apply(Input::Woke(Some(a))).is_err(), "its task still runs");
         ended(&mut f, "build");
+        f.apply(Input::Woke(Some(a))).unwrap();
         done(&mut f, a, false, true, &[]);
         assert_eq!(next_job(&mut f).0, b);
         assert!(!f.stopped());

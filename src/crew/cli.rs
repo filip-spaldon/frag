@@ -158,7 +158,7 @@ pub(super) fn follow(store: &Store, crews: &Crews, session: &str, command: Optio
 /// Whether a crew in this state goes on without the user.
 fn goes_on(state: State) -> bool { matches!(state, State::Works | State::Waits) }
 
-/// Gives a crew a command and waits until it is done.
+/// Gives a crew a command and waits until it is done. One that a process had taken is never given to the next.
 pub(super) fn taken(store: &Store, crews: &Crews, session: &str, command: &Command) -> Result<()> {
     let mut id = crews.tell(session, command)?;
     loop {
@@ -167,7 +167,7 @@ pub(super) fn taken(store: &Store, crews: &Crews, session: &str, command: &Comma
             Fate::Applied => return Ok(()),
             Fate::Refused(why) => bail!("{why}"),
             Fate::Cancelled => bail!(NOT_DONE),
-            Fate::Taken => ensure!(runs, NOT_DONE),
+            Fate::Taken => ensure!(runs, "the crew's process ended while it did this; unknown outcome"),
             Fate::Waits => id = crews.again(session, id, command)?,
         }
         std::thread::sleep(PAUSE);
@@ -212,7 +212,8 @@ pub fn log(store: &Store, session: &str) -> Result<String> {
 pub fn open_items(store: &Store, session: &str) -> Result<String> {
     let mut text = String::new();
     for (job, items) in db::open_items(&store.conn, session)? {
-        for item in items { let _ = writeln!(text, "open: job {job}: {}", plain(&item)); }
+        let owner = if job == 0 { "coordinator".to_owned() } else { format!("job {job}") };
+        for item in items { let _ = writeln!(text, "open: {owner}: {}", plain(&item)); }
     }
     Ok(text)
 }
@@ -235,7 +236,12 @@ pub fn line(session: &str, event: &Event) -> Option<String> {
         }
         Kind::Job if event.text.is_empty() => format!("job for {role}: check the changes\n"),
         Kind::Job => format!("job for {role}: {text}\n"),
-        Kind::Result => format!("{role}, {}: {text}\n", event.payload["status"].as_str().unwrap_or_default()),
+        Kind::Result => {
+            let status = event.payload["status"].as_str().unwrap_or_default();
+            let declared = event.payload["declared_status"].as_str().filter(|declared| *declared != status)
+                .map_or_else(String::new, |declared| format!(" (reported {declared})"));
+            format!("{role}, {status}{declared}: {text}\n")
+        }
         Kind::Changes => format!("{role} changed:\n{text}\n"),
         Kind::Card => format!("! {role}: {text}\n  frag crew answer {} {} once|crew|no [why]\n", short(session), event.payload["card"]),
         Kind::Settled => format!("  {text}\n"),

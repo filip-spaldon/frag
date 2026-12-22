@@ -40,6 +40,42 @@ fn the_terminal_waits_for_an_answer_from_another_one() {
 }
 
 #[test]
+fn a_taken_command_is_not_given_to_the_next_process() {
+    let mut crew = Crew::new();
+    let stage = crew.stage();
+    // A process that ends at once, after it took the command.
+    let ended = {
+        let _host = stage.host("h1", LONG);
+        only_host(&stage.dir)
+    };
+    let crews = Crews::with_spawn(&crew.store, &crew.paths, &stage.dir, Box::new(|_| Ok(ended.clone())));
+    std::thread::scope(|scope| {
+        let (paths, session) = (&crew.paths, &crew.session);
+        scope.spawn(move || {
+            let store = Store::open(&paths.db).unwrap();
+            until("the command", || db::take(&store.conn, session).unwrap().is_some());
+        });
+        let error = taken(&crew.store, &crews, session, &Command::Message("only once".into())).unwrap_err();
+        assert!(error.to_string().contains("unknown outcome"), "{error}");
+    });
+    drop(crews);
+    crew.restore();
+    assert!(db::take(&crew.store.conn, &crew.session).unwrap().is_none());
+    assert_eq!(crew.run(), State::Idle);
+    assert!(crew.events(Kind::User).is_empty());
+}
+
+/// Who waits for a command reads the state as soon as it is done, before the turn begins.
+#[test]
+fn a_command_that_is_done_shows_that_the_crew_works() {
+    let mut crew = Crew::new();
+    let id = db::send(&crew.store.conn, &crew.session, &Command::Message("go".into())).unwrap();
+    crew.runner.as_mut().unwrap().obey().unwrap();
+    assert_eq!(db::fate(&crew.store.conn, id).unwrap(), Fate::Applied);
+    assert_eq!(db::state(&crew.store.conn, &crew.session).unwrap(), State::Works);
+}
+
+#[test]
 fn a_crew_that_should_go_on_and_has_no_process_is_stopped() {
     assert_eq!([State::Works, State::Waits, State::NeedsYou, State::Paused].map(|state| word(state, false)),
         ["stopped", "stopped", "needs you", "paused"]);
@@ -55,7 +91,8 @@ fn the_list_and_the_log_show_what_matters() {
     crew.say("publish it");
     let text = log(&crew.store, &crew.session).unwrap();
     let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part} is missing: {text}"));
-    let order = ["> publish it", "Published.", "A test fails.", "open: job 1: executor: failed with exit 101: cargo test"].map(at);
+    let order = ["> publish it", "executor, partial (reported done): Published.", "A test fails.",
+        "open: job 1: executor: failed with exit 101: cargo test"].map(at);
     assert!(order.is_sorted(), "{text}");
     at("lib.rs");
     let text = list(&crew.store, &crew.paths).unwrap();
@@ -70,8 +107,25 @@ fn a_refused_try_is_one_line_in_the_log() {
     crew.agents.turn(COORDINATOR, [done("Not pushed.")]);
     crew.say("push it");
     crew.deny("not now");
-    // tests/live_crew.rs counts these lines.
     let text = log(&crew.store, &crew.session).unwrap();
     let refused: Vec<&str> = text.lines().filter(|line| line.starts_with("executor was refused: ")).collect();
     assert_eq!(refused, ["executor was refused: git push origin dev"], "{text}");
+    assert_eq!(crew.events(Kind::Refused)[0].payload["origin"], "parent");
+}
+
+#[test]
+fn subagent_refusal_keeps_driver_identity() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Plan));
+    let request = crate::crew::policy::OwnedRequest {
+        kind: command("git push origin dev"), cwd: crew.project.clone(), agent_note: Some("Subagent worker: approval requested".into()),
+    };
+    crew.agents.turn(COORDINATOR, [
+        Step::Event(DriverEvent::SubagentStarted { native_id: "native-worker".into(), name: "worker".into() }),
+        Step::Event(DriverEvent::Request { id: "child".into(), request, escalated: false }), done("Not pushed."),
+    ]);
+    crew.say("push it");
+    let refused = crew.events(Kind::Refused);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].payload["origin"], "subagent");
+    assert_eq!(refused[0].payload["subagent"], "native-worker");
 }

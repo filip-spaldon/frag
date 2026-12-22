@@ -80,6 +80,7 @@ pub struct Saved {
     pub def: CrewDef,
     pub flow: Flow,
     pub recorder: Recorder,
+    pub runtime: Value,
 }
 
 pub fn create(conn: &Connection, session: &str, name: &str, def: &CrewDef, flow: &Flow, recorder: &Recorder) -> Result<()> {
@@ -90,30 +91,34 @@ pub fn create(conn: &Connection, session: &str, name: &str, def: &CrewDef, flow:
 }
 
 pub fn load(conn: &Connection, session: &str) -> Result<Saved> {
-    conn.query_row("SELECT status,def_json,flow_json,recorder_json FROM crews WHERE session_id=?1", [session],
+    conn.query_row("SELECT status,def_json,flow_json,recorder_json,runtime_json FROM crews WHERE session_id=?1", [session],
         |row| Ok(Saved { state: from_word(row.get(0)?)?, def: from_json(row.get(1)?)?, flow: from_json(row.get(2)?)?,
-        recorder: from_json(row.get(3)?)? }))
+        recorder: from_json(row.get(3)?)?, runtime: from_json(row.get(4)?)? }))
         .optional()?.with_context(|| format!("session {session} is no crew"))
 }
 
-fn save(conn: &Connection, session: &str, column: &str, value: &impl Serialize) -> Result<()> {
-    conn.execute(&format!("UPDATE crews SET {column}=?2, updated_at=?3 WHERE session_id=?1"),
-        params![session, serde_json::to_string(value)?, now_ms()])?;
+/// Saves runner state in the transaction that wrote the corresponding log, job and inbox rows.
+pub fn checkpoint(conn: &Connection, session: &str, saved: &SavedState<'_>) -> Result<()> {
+    conn.execute("UPDATE crews SET def_json=?2, mode=?3, status=?4, flow_json=?5,
+        recorder_json=COALESCE(?6,recorder_json), runtime_json=?7, updated_at=?8 WHERE session_id=?1
+        AND (def_json<>?2 OR status<>?4 OR flow_json<>?5 OR (?6 IS NOT NULL AND recorder_json<>?6) OR runtime_json<>?7)",
+        params![session, serde_json::to_string(saved.def)?, saved.def.mode.as_str(), word(saved.state)?,
+            serde_json::to_string(saved.flow)?, saved.recorder.map(serde_json::to_string).transpose()?,
+            saved.runtime.to_string(), now_ms()])?;
     Ok(())
 }
 
-pub fn save_flow(conn: &Connection, session: &str, flow: &Flow) -> Result<()> { save(conn, session, "flow_json", flow) }
-
-pub fn save_recorder(conn: &Connection, session: &str, recorder: &Recorder) -> Result<()> { save(conn, session, "recorder_json", recorder) }
-
-pub fn save_def(conn: &Connection, session: &str, def: &CrewDef) -> Result<()> {
-    save(conn, session, "def_json", def)?;
-    conn.execute("UPDATE crews SET mode=?2 WHERE session_id=?1", [session, def.mode.as_str()])?;
-    Ok(())
+pub struct SavedState<'a> {
+    pub state: State,
+    pub def: &'a CrewDef,
+    pub flow: &'a Flow,
+    pub recorder: Option<&'a Recorder>,
+    pub runtime: Value,
 }
 
+#[cfg(test)]
 pub fn set_state(conn: &Connection, session: &str, state: State) -> Result<()> {
-    conn.execute("UPDATE crews SET status=?2, updated_at=?3 WHERE session_id=?1", params![session, word(state)?, now_ms()])?;
+    conn.execute("UPDATE crews SET status=?2 WHERE session_id=?1", params![session, word(state)?])?;
     Ok(())
 }
 
@@ -292,13 +297,57 @@ pub struct Job {
 pub struct Seen {
     pub facts: Facts,
     pub tokens: Tokens,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub interrupted: String,
+    #[serde(default)]
+    pub background_failures: std::collections::BTreeMap<String, String>,
+}
+
+impl Seen {
+    pub fn coordinator_items(&self) -> Vec<String> {
+        self.result(super::def::COORDINATOR, &Report { status: Outcome::Done, ..Report::from_last_message("") }).open_items()
+    }
+
+    fn result(&self, role: &str, declared: &Report) -> JobResult {
+        let mut result = JobResult { role: role.to_owned(), report: declared.clone(), facts: self.facts.clone(), tokens: self.tokens };
+        result.report.not_done.extend(self.background_failures.values().cloned());
+        if !self.interrupted.is_empty() {
+            result.report.status = Outcome::Partial;
+            if !result.report.why.is_empty() { result.report.why.push_str(". "); }
+            result.report.why.push_str(&self.interrupted);
+        }
+        result
+    }
 }
 
 impl Job {
-    /// The result of a job that has ended.
+    /// The observed result, with the original declaration kept in report_json.
     pub fn result(&self) -> Option<JobResult> {
-        Some(JobResult { role: self.role.clone(), report: self.report.clone()?, facts: self.seen.facts.clone(), tokens: self.seen.tokens })
+        let mut result = self.seen.result(&self.role, self.report.as_ref()?);
+        if result.report.status == Outcome::Done && !result.finished() { result.report.status = Outcome::Partial; }
+        Some(result)
     }
+
+    fn open_items(&self) -> Option<Vec<String>> {
+        Some(self.seen.result(&self.role, self.report.as_ref()?).open_items())
+    }
+
+    pub fn result_payload(&self) -> Option<Value> {
+        let result = self.result()?;
+        Some(json!({"status": result.report.status, "declared_status": self.report.as_ref()?.status, "open": self.open_items()?}))
+    }
+}
+
+pub fn refresh_job_result(conn: &Connection, session: &str, id: JobId) -> Result<()> {
+    let job = job(conn, session, id)?;
+    if matches!(job.state, JobState::Done | JobState::Partial | JobState::Blocked)
+        && let (Some(result), Some(payload)) = (job.result(), job.result_payload())
+    {
+        if job.state != JobState::from(result.report.status) { set_job(conn, session, id, result.report.status.into())?; }
+        conn.execute("UPDATE crew_events SET payload_json=?3 WHERE session_id=?1 AND task_id=?2 AND kind='result'",
+            params![session, id, payload.to_string()])?;
+    }
+    Ok(())
 }
 
 /// A round ends when the Coordinator gets results.
@@ -354,10 +403,18 @@ pub fn dismiss(conn: &Connection, session: &str, id: JobId) -> Result<()> {
     Ok(())
 }
 
-/// What the jobs left open, until it is solved or the user dismisses it.
+/// What the jobs and Coordinator left open. Zero identifies the Coordinator.
 pub fn open_items(conn: &Connection, session: &str) -> Result<Vec<(JobId, Vec<String>)>> {
-    Ok(jobs(conn, session)?.into_iter().filter(|job| !job.dismissed)
-        .filter_map(|job| Some((job.id, job.result()?.open_items()))).filter(|(_, items)| !items.is_empty()).collect())
+    let lead: Option<String> = conn.query_row("SELECT json_extract(runtime_json,'$.coordinator') FROM crews WHERE session_id=?1",
+        [session], |row| row.get(0))?;
+    let mut items = Vec::new();
+    if let Some(lead) = lead {
+        let open = serde_json::from_str::<Seen>(&lead)?.coordinator_items();
+        if !open.is_empty() { items.push((0, open)); }
+    }
+    items.extend(jobs(conn, session)?.into_iter().filter(|job| !job.dismissed)
+        .filter_map(|job| Some((job.id, job.open_items()?))).filter(|(_, items)| !items.is_empty()));
+    Ok(items)
 }
 
 // ---------- what waits for the user ----------
@@ -429,7 +486,7 @@ pub enum Command {
     Undo { turn: i64, path: PathBuf },
     /// A slash command of the Coordinator's agent.
     RunCommand { name: String, args: String },
-    StopTask(TaskId),
+    StopTask { role: String, task: TaskId },
     /// Changes a role, or turns it off.
     SetRole { name: String, role: Option<RoleDef> },
     Finish,
@@ -484,7 +541,10 @@ pub fn cancel(conn: &Connection, command: i64) -> Result<bool> {
 
 /// Commands that an earlier runner did not finish mean nothing to a new one.
 pub fn cancel_old(conn: &Connection, session: &str) -> Result<()> {
-    conn.execute("UPDATE crew_inbox SET status='cancelled' WHERE session_id=?1 AND kind='command' AND status IN ('waits','taken')", [session])?;
+    conn.execute("UPDATE crew_inbox SET status='cancelled' WHERE session_id=?1 AND kind='command' AND status='waits'", [session])?;
+    conn.execute("UPDATE crew_inbox SET status='refused',answer_json=?2,answered_at=?3
+        WHERE session_id=?1 AND kind='command' AND status='taken'",
+        params![session, json!("the crew runner is gone; unknown outcome").to_string(), now_ms()])?;
     Ok(())
 }
 

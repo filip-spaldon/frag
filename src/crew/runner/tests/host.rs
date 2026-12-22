@@ -219,7 +219,7 @@ fn a_background_task_keeps_the_host() {
     until("the answer", || crew.answers() == ["It runs."]);
     std::thread::sleep(Duration::from_millis(800));
     assert!(!host.ended());
-    crew.sends(Command::StopTask("b1".into()));
+    crew.sends(Command::StopTask { role: COORDINATOR.into(), task: "b1".into() });
     host.end().unwrap();
 }
 

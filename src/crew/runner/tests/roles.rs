@@ -111,8 +111,8 @@ fn a_background_task_ends_with_a_notice() {
     crew.agents.turn(COORDINATOR, [Step::Event(DriverEvent::BackgroundChanged), done("It runs.")]);
     crew.agents.turn(COORDINATOR, [done("ok")]);
     crew.say("start the server");
-    assert!(crew.refused(Command::StopTask("b2".into())).contains("b2"));
-    crew.tell(Command::StopTask("b1".into()));
+    assert!(crew.refused(Command::StopTask { role: COORDINATOR.into(), task: "b2".into() }).contains("b2"));
+    crew.tell(Command::StopTask { role: COORDINATOR.into(), task: "b1".into() });
     assert!(crew.texts(Kind::Notice).iter().any(|text| text.contains("npm run dev")));
     crew.say("thanks");
     assert!(crew.agents.sent(COORDINATOR)[1].contains("npm run dev"));

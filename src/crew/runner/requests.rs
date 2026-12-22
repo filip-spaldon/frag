@@ -3,6 +3,7 @@
 use super::turns::Item;
 use super::*;
 use crate::crew::db::{Card, Decision, Scope};
+use crate::crew::def::Access;
 use crate::crew::driver::{self as agents, Decided};
 use crate::crew::flow::Input;
 use crate::crew::policy::{self, OwnedKind, OwnedRequest, Verdict};
@@ -36,6 +37,7 @@ impl Grant {
 /// A request without an answer, and its card if the user has to give it.
 pub(super) struct Open {
     request: OwnedRequest,
+    escalated: bool,
     card: Option<i64>,
 }
 
@@ -57,76 +59,139 @@ impl Runner {
     pub(super) fn request(&mut self, role: &str, id: String, request: OwnedRequest, escalated: bool) -> Result<()> {
         let own = self.live(role).turn.as_ref().is_none_or(|turn| turn.item == Some(Item::Own));
         if !own && self.flow.stopped() {
-            return self.refuse(role, &id, &describe(&request), "the user stopped the crew", RefusedBy::User("stopped".into()));
+            return self.refuse(role, &id, &request, "the user stopped the crew", RefusedBy::User("stopped".into()));
         }
-        let def = &self.def.roles[role];
-        let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
-        let known = request.as_request(self.recorder.project());
-        let verdict = match judge(known) {
-            Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
-            verdict => verdict,
-        };
+        let verdict = self.permission(role, &request, escalated);
+        if let Verdict::Refuse(reason) = verdict {
+            return self.refuse(role, &id, &request, reason, policy_refusal(reason));
+        }
         let grants = if escalated { Vec::new() } else { Grant::of(&request) };
         let granted = !grants.is_empty() && grants.iter().all(|grant| self.live(role).grants.contains(grant));
-        let verdict = match verdict { Verdict::Card | Verdict::Agent if granted => Verdict::Allow, verdict => verdict };
-        if let Verdict::Refuse(reason) = verdict {
-            let by = if reason.contains("plan mode") { RefusedBy::Mode } else { RefusedBy::Access };
-            return self.refuse(role, &id, &describe(&request), reason, by);
-        }
-        // The agent's own check may let it run at once.
-        if verdict != Verdict::Card && !self.prepare(role, &id, &request)? { return Ok(()); }
-        let what = describe(&request);
-        match self.decide(role, &id, verdict.into())? {
-            Some(Decided::Card) => {
-                let lasting = !grants.is_empty();
-                let turn = self.turn_id(role);
-                let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: request.clone(), lasting })?;
-                if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id, Open { request, card: Some(card) }); }
+        match verdict {
+            // Nothing stands behind Antigravity, so there the user decides.
+            Verdict::Agent if !granted && self.agent(role) != AgentKind::Agy => self.release(role, id, request, agents::Decision::Agent),
+            Verdict::Card | Verdict::Agent if !granted => {
+                self.ask(role, &id, request, escalated)?;
+                self.answer_agent(role, id, agents::Decision::Ask)
             }
-            Some(Decided::Answered) => self.allowed(role, &what)?,
-            None => {}
+            _ => self.release(role, id, request, agents::Decision::Allow),
         }
-        Ok(())
+    }
+
+    /// What the present mode says. No mode lets through by itself what frag does not know.
+    fn permission(&self, role: &str, request: &OwnedRequest, escalated: bool) -> Verdict {
+        let def = &self.def.roles[role];
+        if request.kind == OwnedKind::Unknown && def.access != Access::Read { return Verdict::Card; }
+        let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
+        let known = request.as_request(self.recorder.project());
+        match judge(known) {
+            Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
+            verdict => verdict,
+        }
     }
 
     fn turn_id(&self, role: &str) -> i64 { self.roles.get(role).and_then(|live| live.turn.as_ref()).map_or(0, |turn| turn.id) }
 
-    /// Keeps what the action may change. Without that it does not run.
-    fn prepare(&mut self, role: &str, id: &str, request: &OwnedRequest) -> Result<bool> {
-        let paths = match &request.kind {
-            OwnedKind::Edit(paths) => paths.iter().map(|path| request.cwd.join(path)).collect(),
-            OwnedKind::Command(line) => paths_in_command(line, &request.cwd, &self.paths.home),
-            _ => return Ok(true),
-        };
-        let turn = self.turn_id(role);
-        let Err(error) = self.record(|recorder| recorder.before(turn, &paths)) else { return Ok(true) };
-        let reason = format!("frag could not record the files before the change: {error:#}");
-        self.event(Entry::new(Kind::Error, &reason).role(role).parent(turn))?;
-        self.refuse(role, id, &describe(request), &reason, RefusedBy::Frag(format!("{error:#}")))?;
-        Ok(false)
+    /// Shows a request to the user.
+    fn ask(&mut self, role: &str, id: &str, request: OwnedRequest, escalated: bool) -> Result<()> {
+        let (turn, what) = (self.turn_id(role), describe(&request));
+        let lasting = !escalated && !Grant::of(&request).is_empty();
+        let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: request.clone(), lasting })?;
+        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card) }); }
+        Ok(())
     }
 
-    /// Answers the agent. None when it does not wait for the answer any more.
-    fn decide(&mut self, role: &str, id: &str, decision: agents::Decision) -> Result<Option<Decided>> {
-        let process = self.live(role).process.as_mut().context("the agent does not run")?;
-        match process.driver.decide(&id.to_owned(), decision) {
-            Ok(decided) => Ok(Some(decided)),
-            Err(error) => {
-                self.event(Entry::new(Kind::Error, &format!("no answer was possible: {error:#}")).role(role))?;
-                Ok(None)
+    /// Lets an action run, once what it may change is kept. Without that it does not run.
+    fn release(&mut self, role: &str, id: String, request: OwnedRequest, decision: agents::Decision) -> Result<()> {
+        let paths: Vec<PathBuf> = match &request.kind {
+            OwnedKind::Edit(paths) => paths.iter().map(|path| request.cwd.join(path)).collect(),
+            OwnedKind::Command(line) => paths_in_command(line, &request.cwd, &self.paths.home),
+            _ => Vec::new(),
+        };
+        let (role, turn, named) = (role.to_owned(), self.turn_id(role), paths.clone());
+        self.with_record(move |recorder| if paths.is_empty() { Ok(()) } else { recorder.before(turn, &paths) }, move |this, kept| {
+            if let Err(error) = kept {
+                let reason = format!("frag could not record the files before the change: {error:#}");
+                this.event(Entry::new(Kind::Error, &reason).role(&role).parent(turn))?;
+                return this.refuse(&role, &id, &request, &reason, RefusedBy::Frag(format!("{error:#}")));
             }
+            this.command_allowed(&role, &request, &named);
+            if let Some(turn) = &mut this.live(&role).turn { turn.named.extend(named); }
+            if decision == agents::Decision::Agent { return this.leave_to_agent(&role, id, request); }
+            this.allowed(&role, &describe(&request))?;
+            this.answer_agent(&role, id, decision)
+        })
+    }
+
+    /// Gives the agent its answer once everything about it is written down.
+    fn answer_agent(&mut self, role: &str, id: String, decision: agents::Decision) -> Result<()> {
+        let role = role.to_owned();
+        self.after_commit(move |this| this.decide(&role, &id, decision).map(drop))
+    }
+
+    /// The agent's own sandbox or check decides. Where there is none it asks the user after all.
+    fn leave_to_agent(&mut self, role: &str, id: String, request: OwnedRequest) -> Result<()> {
+        let role = role.to_owned();
+        self.after_commit(move |this| match this.decide(&role, &id, agents::Decision::Agent)? {
+            Some(Decided::Card) => this.atomic(|this| this.ask(&role, &id, request, false)),
+            Some(Decided::Answered) => this.atomic(|this| this.allowed(&role, &describe(&request))),
+            None => Ok(()),
+        })
+    }
+
+    /// None when the agent does not wait for the answer any more.
+    fn decide(&mut self, role: &str, id: &str, decision: agents::Decision) -> Result<Option<Decided>> {
+        let process = self.live(role).process.as_mut().context("the agent does not run");
+        match process.and_then(|process| process.driver.decide(&id.to_owned(), decision)) {
+            Ok(decided) => Ok(Some(decided)),
+            Err(error) => self.atomic(|this| {
+                this.event(Entry::new(Kind::Error, &format!("no answer was possible: {error:#}")).role(role))?;
+                if let Some(open) = this.take_request(role, id) { this.withdraw(&open)?; }
+                Ok(None)
+            }),
         }
     }
 
-    fn refuse(&mut self, role: &str, id: &str, what: &str, reason: &str, by: RefusedBy) -> Result<()> {
+    fn refuse(&mut self, role: &str, id: &str, request: &OwnedRequest, reason: &str, by: RefusedBy) -> Result<()> {
         if let Some(turn) = &mut self.live(role).turn { turn.told.push(reason.into()); }
-        self.decide(role, id, agents::Decision::Deny { reason: reason.into() })?;
-        self.refused(role, what, by)
+        self.refused_request(role, &describe(request), by, request)?;
+        self.answer_agent(role, id.to_owned(), agents::Decision::Deny { reason: reason.into() })
     }
 
     fn allowed(&mut self, role: &str, what: &str) -> Result<()> {
         if let Some(turn) = &mut self.live(role).turn { turn.seen.facts.allowed(what); }
         self.keep_facts(role)
+    }
+
+    fn take_request(&mut self, role: &str, id: &str) -> Option<Open> {
+        self.live(role).turn.as_mut()?.requests.remove(id)
+    }
+
+    /// Settles every open permission that the new mode forbids.
+    pub(super) fn withdraw_forbidden_permissions(&mut self) -> Result<()> {
+        let mut forbidden = Vec::new();
+        for (role, live) in &self.roles {
+            let Some(turn) = &live.turn else { continue };
+            for (id, open) in &turn.requests {
+                if let Verdict::Refuse(reason) = self.permission(role, &open.request, open.escalated) {
+                    forbidden.push((role.clone(), id.clone(), reason));
+                }
+            }
+        }
+        for (role, id, reason) in forbidden {
+            if let Some(open) = self.take_request(&role, &id) {
+                self.withdraw_permission(&role, &id, &open, reason)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn withdraw_permission(&mut self, role: &str, id: &str, open: &Open, reason: &str) -> Result<()> {
+        self.refuse(role, id, &open.request, reason, policy_refusal(reason))?;
+        if let Some(card) = open.card {
+            self.settle(card, None, &format!("withdrawn: {reason}"))?;
+        }
+        Ok(())
     }
 
     /// Asks the user.
@@ -159,31 +224,33 @@ impl Runner {
                 }
                 self.settle(card, Some(&decision), if yes { "go on" } else { "stop" })?;
                 if !yes { self.notice("The crew stopped after three rounds of jobs. The jobs that waited will not run.")?; }
-                self.save_flow()
+                Ok(())
             }
             Card::Quota { .. } => self.lift(&role, Some(&decision)),
-            Card::Permission { what, lasting, .. } => {
+            Card::Permission { lasting, .. } => {
                 ensure!(!yes || scope == Scope::Once || lasting, "this can only be allowed once");
-                self.permit(&role, card, &what, decision, scope)
+                self.permit(&role, card, decision, scope)
             }
         }
     }
 
-    fn permit(&mut self, role: &str, card: i64, what: &str, decision: Decision, scope: Scope) -> Result<()> {
+    fn permit(&mut self, role: &str, card: i64, decision: Decision, scope: Scope) -> Result<()> {
         let turn = self.live(role).turn.as_mut().with_context(|| format!("no open question {card}"))?;
         let id = turn.requests.iter().find(|(_, open)| open.card == Some(card)).map(|(id, _)| id.clone());
         let id = id.with_context(|| format!("no open question {card}"))?;
         let Some(open) = turn.requests.remove(&id) else { return Ok(()) };
+        // The mode or the role may have changed since.
+        if let Verdict::Refuse(reason) = self.permission(role, &open.request, open.escalated) {
+            return self.withdraw_permission(role, &id, &open, reason);
+        }
         match &decision {
             Decision::Allow => {
-                if !self.prepare(role, &id, &open.request)? { return self.settle(card, None, "not possible"); }
-                if self.decide(role, &id, agents::Decision::Allow)?.is_none() { return self.withdraw(&open); }
-                self.allowed(role, what)?;
                 if scope == Scope::Crew { self.live(role).grants.extend(Grant::of(&open.request)); }
-                self.settle(card, Some(&decision), if scope == Scope::Crew { "allowed until the crew ends" } else { "allowed once" })
+                self.settle(card, Some(&decision), if scope == Scope::Crew { "allowed until the crew ends" } else { "allowed once" })?;
+                self.release(role, id, open.request, agents::Decision::Allow)
             }
             Decision::Deny { reason } => {
-                self.refuse(role, &id, what, reason, RefusedBy::User(reason.clone()))?;
+                self.refuse(role, &id, &open.request, reason, RefusedBy::User(reason.clone()))?;
                 self.settle(card, Some(&decision), &format!("refused: {reason}"))
             }
         }
@@ -193,4 +260,8 @@ impl Runner {
     pub(super) fn works(&self, role: &str) -> bool {
         self.roles.get(role).and_then(|live| live.turn.as_ref()).is_some_and(|turn| turn.item != Some(Item::Own))
     }
+}
+
+fn policy_refusal(reason: &str) -> RefusedBy {
+    if reason.contains("plan mode") { RefusedBy::Mode } else { RefusedBy::Access }
 }

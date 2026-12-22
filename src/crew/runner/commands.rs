@@ -15,11 +15,27 @@ use serde_json::json;
 const TITLE: usize = 80;
 
 impl Runner {
-    /// Takes the user's commands and gives what came of each. One that does not fit is refused and changes nothing.
-    pub(super) fn obey(&mut self) -> Result<Vec<(i64, Result<()>)>> {
-        let mut outcomes = Vec::new();
-        while let Some((id, command)) = db::take(&self.store.conn, &self.session)? { outcomes.push((id, self.apply(command))); }
-        Ok(outcomes)
+    /// Takes the user's commands. One that does not fit is refused and changes nothing.
+    pub(super) fn obey(&mut self) -> Result<bool> {
+        let mut moved = false;
+        while let Some((id, command)) = db::take(&self.store.conn, &self.session)? {
+            // Taken stays taken when the rest is not written: nobody does a command twice.
+            self.atomic(|this| {
+                this.store.conn.execute_batch("SAVEPOINT command")?;
+                let before = (this.def.clone(), this.flow.clone(), this.runtime.clone(), this.halted);
+                let outcome = this.apply(command);
+                if let Err(error) = &outcome {
+                    if is_lost(error) { return outcome; }
+                    this.store.conn.execute_batch("ROLLBACK TO command")?;
+                    (this.def, this.flow, this.runtime, this.halted) = before;
+                    this.effects.clear();
+                }
+                this.store.conn.execute_batch("RELEASE command")?;
+                db::finish(&this.store.conn, id, &outcome)
+            })?;
+            moved = true;
+        }
+        Ok(moved)
     }
 
     fn apply(&mut self, command: Command) -> Result<()> {
@@ -34,7 +50,10 @@ impl Runner {
                 let copies = files.iter().map(|file| images::keep(&self.paths, &self.session, file)).collect::<Result<_>>()?;
                 self.message(&text, copies)
             }
-            Command::Stop => self.stop(),
+            Command::Stop => {
+                self.stop()?;
+                self.after_commit(Self::interrupt)
+            }
             Command::Pause(true) => {
                 ensure!(self.halted.is_none(), "the crew does not run");
                 self.pause()
@@ -46,9 +65,16 @@ impl Runner {
             }
             Command::Mode(mode) => self.set_mode(mode),
             Command::Decide { request, decision, scope } => self.answer(request, decision, scope),
+            // The Coordinator's own items.
+            Command::Dismiss(0) => {
+                self.runtime.coordinator = db::Seen::default();
+                if let Some(turn) = &mut self.live(COORDINATOR).turn { turn.seen = db::Seen::default(); }
+                Ok(())
+            }
             Command::Dismiss(job) => db::dismiss(&self.store.conn, &self.session, job),
             Command::Undo { turn, path } => {
-                self.record(|recorder| recorder.undo(turn, &path))?;
+                self.recorder_dirty = true;
+                self.recorder.undo(turn, &path)?;
                 self.notice(&format!("The user brought back {} as it was before.", path.display()))
             }
             Command::RunCommand { name, args } => {
@@ -58,22 +84,17 @@ impl Runner {
                 self.halted = None;
                 self.begin(COORDINATOR, Todo::command(&name, &args))
             }
-            Command::StopTask(task) => {
-                let live = self.roles.values_mut().find(|live| live.tasks.iter().any(|known| known.id == task));
-                let process = live.and_then(|live| live.process.as_mut()).with_context(|| format!("no background task {task}"))?;
-                process.driver.stop_background(&task)
-            }
+            Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),
             Command::Finish => {
                 self.stop()?;
-                for role in self.roles.keys().cloned().collect::<Vec<_>>() {
-                    self.close(&role)?;
-                    self.end_turn(&role, End::Broken("the crew has ended".into()))?;
-                }
-                // What the user allowed ends with it.
-                self.roles.clear();
                 self.halted = Some(State::Done);
-                Ok(())
+                self.after_commit(|this| {
+                    this.close_all(|| End::Broken("the crew has ended".into()))?;
+                    // What the user allowed ends with it.
+                    this.roles.clear();
+                    Ok(())
+                })
             }
         }
     }
@@ -83,7 +104,6 @@ impl Runner {
         if self.halted == Some(State::Paused) { self.set_aside()?; }
         self.flow.apply(Input::User(text.into()))?;
         self.halted = None;
-        self.save_flow()?;
         for (id, _, card) in db::cards(&self.store.conn, &self.session)? {
             if matches!(card, Card::Rounds) { self.settle(id, None, "withdrawn")?; }
         }
@@ -93,7 +113,11 @@ impl Runner {
 
     fn set_mode(&mut self, mode: Mode) -> Result<()> {
         self.def.mode = mode;
-        db::save_def(&self.store.conn, &self.session, &self.def)?;
+        self.withdraw_forbidden_permissions()?;
+        self.after_commit(move |this| this.apply_mode(mode))
+    }
+
+    fn apply_mode(&mut self, mode: Mode) -> Result<()> {
         let mut later = Vec::new();
         for (role, live) in &mut self.roles {
             let Some(process) = &mut live.process else { continue };
@@ -125,7 +149,6 @@ impl Runner {
         self.close(name)?;
         if role.is_none() { self.hand_back(name)?; }
         self.def = def;
-        db::save_def(&self.store.conn, &self.session, &self.def)?;
         self.flow.set_after_changes(after_changes(&self.def));
         // The Coordinator's first text lists the roles.
         self.live(COORDINATOR).restart = true;
@@ -138,7 +161,7 @@ impl Runner {
             self.live(name).hits = 0;
             self.lift(name, None)?;
         }
-        self.save_flow()
+        Ok(())
     }
 
     /// The jobs of a role that is turned off go back to the Coordinator.
@@ -146,6 +169,11 @@ impl Runner {
         let jobs: Vec<(JobId, String)> = self.flow.open().filter(|(_, job)| job.role == name).map(|(id, job)| (id, job.instruction.clone())).collect();
         for (id, instruction) in jobs {
             self.flow.apply(Input::Cancel(id))?;
+            if self.runtime.todo.as_ref().is_some_and(|todo| todo.job == Some(id)) {
+                self.runtime.todo = None;
+                self.flow.apply(Input::JobDone { job: id, changed: false, finished: false, waits_for: Vec::new() })?;
+            }
+            self.runtime.given_up.remove(&id);
             self.drop_job(id)?;
             self.notice(&format!("The user turned off the role {name}. Its job was not done: {}", clip(&flat(&instruction), 1_000)))?;
         }

@@ -73,7 +73,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   ordinary session (`--session`). The Coordinator does small things itself and asks before it leaves the project; you allow
   a command once or until the crew ends, or say no with a reason, and what was refused or failed stays listed, until the same
   or a wider command passes in the same folder. One answer per
-  message. A crew survives crashes, kills and used up quotas and takes images. Its window follows.
+  message. A crew survives crashes, kills and used up quotas and takes images: nothing is lost, done twice or started again
+  after a stop. A job counts as done only when nothing it left open is known, a new mode takes back the questions it
+  forbids, and background tasks stay with the job that started them. Its window follows.
 - A crew works in a process of its own: it goes on when frag or the terminal closes, ends after 30 idle minutes, and the next
   message starts it again. The open dialog has a row `Crew` (`tab` crew, `shift+tab` mode); `enter` on a crew shows its log
   with a line to write to it, in herdr in a tab that reports the crew's state. A desktop notification says when a crew

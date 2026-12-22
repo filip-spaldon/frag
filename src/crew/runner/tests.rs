@@ -13,6 +13,7 @@ use std::process::Command as Program;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+mod background;
 mod cli;
 mod host;
 mod permissions;
@@ -242,7 +243,7 @@ fn a_failed_turn_is_an_error_and_no_answer() {
     crew.agents.turn("executor", fails("overloaded"));
     crew.agents.turn(COORDINATOR, []);
     crew.say("go");
-    assert_eq!(crew.open_items(), ["executor: partial: overloaded"]);
+    assert_eq!(crew.open_items(), ["coordinator: partial: API error 500", "executor: partial: overloaded"]);
     assert_eq!(crew.texts(Kind::Notice), ["The Coordinator ended without an answer."]);
 }
 

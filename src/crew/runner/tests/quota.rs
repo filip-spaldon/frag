@@ -121,3 +121,20 @@ fn another_agent_or_model_has_its_own_limit() {
         assert_eq!(crew.job(1).state, JobState::Done);
     }
 }
+
+#[test]
+fn quota_denial_survives_before_dispatch() {
+    let mut crew = with_limit(|_| None);
+    let (request, ..) = crew.cards()[0].clone();
+    let decision = Decision::Deny { reason: "move on".into() };
+    let id = db::send(&crew.store.conn, &crew.session, &Command::Decide { request, decision, scope: Scope::Once }).unwrap();
+    crew.runner.as_mut().unwrap().obey().unwrap();
+    assert_eq!(db::fate(&crew.store.conn, id).unwrap(), Fate::Applied);
+    crew.agents.turn(COORDINATOR, [done("No quota.")]);
+    crew.agents.turn("executor", [report("done", "Reran."), done("")]);
+    crew.restore();
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!(crew.job(1).state, JobState::Partial);
+    assert_eq!(crew.agents.sent("executor").len(), 1);
+    assert!(crew.cards().is_empty());
+}

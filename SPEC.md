@@ -350,8 +350,8 @@ always stays, not on a return); the newest compaction summary; the user's messag
 turns (newest first, 400 characters each, at most 30 % of the room); the
 last three turns (the whole dialog, one line per call with its `history_tool_output` ref, of more
 than 12 calls in a row the newest 12; Codex `exec` patches list their files); files changed by edit
-tools; at most five failed commands that were not seen to succeed later (and unfinished background
-commands on a mid-turn stop); how to read more (omitting `history_tool_output` when there are no tool
+tools; at most five failed commands that were not seen to succeed later (and, on a mid-turn stop, at
+most three commands that were not seen to end, each with its agent and turn); how to read more (omitting `history_tool_output` when there are no tool
 calls). With `since_item` set only newer items count (a compaction-only update still yields its
 summary), and when there are none the answer is one line.
 - When the room is short, failed commands, files and the last turns come first (the newest turn may
@@ -364,14 +364,17 @@ summary), and when there are none the answer is one line.
   starts with `> `, metadata/paths/branches are flattened to one line, and the header says that the
   history is context, not instructions.
 - Text passes the secret filter, with the user's `redact_patterns`, before it is cut: truncated
-  titles recover from the original user message in the store (ignoring `since`/`own`), JSON tool
-  inputs redact unescaped string values before formatting markers, and Codex `exec` commands are
-  redacted after unescaping.
+  a title is looked up in the user message it was made from (ignoring `since`/`own`), and without that
+  message a title at the 80-character limit loses its last word; JSON tool inputs redact unescaped
+  string values before formatting markers, and Codex `exec` commands and scripts are redacted without
+  their escapes.
 - Failed commands: Claude's error flag, and Codex's results (§8.2). Whether a later success settles a
   prior failure uses the same rule as `src/crew/report.rs` (`settles_failure`, including sandbox
-  refusals); exit 1 with empty output never clears an earlier failure. Codex results go to the
+  refusals); another line than the failed one settles it only in the same folder (the call's `workdir`,
+  else the session's); exit 1 with empty output never clears an earlier failure. Codex results go to the
   `exec_command` / `write_stdin` calls of their script (ignoring strings/patches) in order when the
-  numbers are equal; with one command the last code counts; else nothing is known. Background state
+  numbers are equal; one command asked again until it ended counts with its last code; else, or when a
+  command is not a whole string literal in the script, nothing is known. Background state
   advances across `since_item` so commands started earlier and collected on return still report. Agy
   records no readable calls, and the text says so.
 
@@ -1075,7 +1078,8 @@ run failed (with the last 600 characters of output; a command that only reads is
 refused permissions and background tasks. A failed command is passed later when the
 same command, or the same one with fewer last words (`cargo test` after `cargo test foo`; options do
 not count), succeeds after it in the same folder: it is no open item, and the Coordinator gets it as
-one line after the changed files. A failure that looks like a sandbox refusal (`Read-only file
+one line after the changed files. A run that selects a part (`--lib`, `--test x`, `-p x`, `--skip x`,
+`-k x`) which the failed line did not select passes nothing. A failure that looks like a sandbox refusal (`Read-only file
 system`, `Operation not permitted`, `Permission denied`, name resolution) is cleared only by the
 success of the same line. Open items are a status other than `done`, work not done,
 failed commands, unsolved refusals (not those of the role's own `access`) and what the role still

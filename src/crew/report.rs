@@ -114,7 +114,8 @@ pub(crate) fn sandbox_refused(output: &str) -> bool {
 
 /// Whether a succeeding command settles an earlier failing command. Returns the settling program
 /// words when it does (e.g. `cargo test` settles `cargo test foo`, while `cargo test bar` and
-/// `cargo` do not). A sandbox refusal is settled only by the exact same command line.
+/// `cargo` do not). A run that selects a part the failed line did not select settles nothing. A sandbox
+/// refusal is settled only by the exact same command line.
 pub(crate) fn settles_failure(success: &str, failed: &str, refused: bool) -> Option<String> {
     if refused {
         return (success == failed).then(|| success.to_string());
@@ -124,7 +125,29 @@ pub(crate) fn settles_failure(success: &str, failed: &str, refused: bool) -> Opt
     }
     let words = program_words(success)?;
     let prev = program_words(failed)?;
+    let selected = selections(failed);
+    if selections(success).iter().any(|part| !selected.contains(part)) {
+        return None;
+    }
     (prev == words || (words.len() > 1 && prev.starts_with(&words))).then(|| words.join(" "))
+}
+
+/// The options of a line that make a run do less than all, each with its value.
+fn selections(line: &str) -> Vec<(&str, &str)> {
+    const ALONE: [&str; 7] = ["--lib", "--bins", "--examples", "--tests", "--benches", "--doc", "--ignored"];
+    const WITH_VALUE: [&str; 13] = ["--bin", "--test", "--example", "--bench", "-p", "--package", "--exclude",
+        "--skip", "-k", "-m", "--filter", "--grep", "--run"];
+    let mut words = line.split_whitespace().map(|word| word.trim_matches(['"', '\''])).peekable();
+    let mut out = Vec::new();
+    while let Some(word) = words.next() {
+        let (option, value) = word.split_once('=').map_or((word, None), |(option, value)| (option, Some(value)));
+        if ALONE.contains(&option) {
+            out.push((option, ""));
+        } else if WITH_VALUE.contains(&option) {
+            out.push((option, value.or_else(|| words.next_if(|next| !next.starts_with('-'))).unwrap_or_default()));
+        }
+    }
+    out
 }
 
 impl Facts {
@@ -438,6 +461,21 @@ mod tests {
         ran(&mut facts, "cd a && cargo test", 101, "");
         ran(&mut facts, "cd a && cargo build", 0, "");
         assert_eq!(facts.failed[0].passed_later, None);
+    }
+
+    #[test]
+    fn a_run_of_a_selected_part_passes_nothing_else() {
+        let failed = "cargo test --offline --test two_windows";
+        for later in ["cargo test --lib", "cargo test --test other", "cargo test -p app", "cargo test --test=other",
+            "cargo test --offline -- --skip two_windows", "cargo test --doc", "cargo test --offline -- --ignored"] {
+            assert_eq!(settles_failure(later, failed, false), None, "{later}");
+        }
+        assert_eq!(settles_failure("cargo test --test two_windows", "cargo test two_windows", false), None);
+        assert_eq!(settles_failure("pytest -k fast", "pytest", false), None);
+        for (later, failed) in [("cargo test --offline", failed), ("cargo test --workspace", "cargo test"),
+            ("cargo test --lib", "cargo test --lib parser"), ("cargo test -p app", "cargo test -p app two_windows")] {
+            assert!(settles_failure(later, failed, false).is_some(), "{later} after {failed}");
+        }
     }
 
     #[test]

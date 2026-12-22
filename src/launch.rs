@@ -21,8 +21,20 @@ pub fn role_injection(frag_bin: PathBuf) -> Injection {
     }
 }
 
-/// Removes every `HERDR_*` variable from a crew role command so it never reports into the
-/// user's herdr pane. Leaves home variables untouched.
+/// What a role's program must not get from the user's shell: `HERDR_*`, so it never reports into the
+/// user's pane, and variables that let a command do something else than its text says, on which the
+/// permission policy relies (`crew::policy`). Home variables stay.
+fn withheld(key: &[u8]) -> bool {
+    key.starts_with(b"HERDR_")
+        || key.starts_with(b"GIT_CONFIG")
+        || matches!(
+            key,
+            b"CDPATH" | b"BASH_ENV" | b"ENV" | b"GIT_DIR" | b"GIT_WORK_TREE" | b"GIT_EXTERNAL_DIFF" | b"GIT_PAGER"
+                | b"RIPGREP_CONFIG_PATH"
+        )
+}
+
+/// Prepares the environment of a crew role's command.
 pub fn role_env(command: &mut std::process::Command) {
     role_env_with(command, std::env::vars_os().map(|(key, _)| key));
 }
@@ -30,14 +42,14 @@ pub fn role_env(command: &mut std::process::Command) {
 fn role_env_with(command: &mut std::process::Command, inherited: impl IntoIterator<Item = std::ffi::OsString>) {
     let configured: Vec<std::ffi::OsString> = command
         .get_envs()
-        .filter(|&(key, value)| value.is_some() && key.as_encoded_bytes().starts_with(b"HERDR_"))
+        .filter(|&(key, value)| value.is_some() && withheld(key.as_encoded_bytes()))
         .map(|(key, _)| key.to_os_string())
         .collect();
     for key in configured {
         command.env_remove(key);
     }
     for key in inherited {
-        if key.as_encoded_bytes().starts_with(b"HERDR_") {
+        if withheld(key.as_encoded_bytes()) {
             command.env_remove(key);
         }
     }
@@ -357,9 +369,10 @@ mod tests {
             .env("HERDR_SOCKET", "/tmp/herdr.sock")
             .env("HERDR_PANE_ID", "7")
             .env("KEEP_VAR", "ok");
-        role_env_with(&mut cmd, [std::ffi::OsString::from("HERDR_INHERITED"), std::ffi::OsString::from("PATH")]);
+        role_env_with(&mut cmd, ["HERDR_INHERITED", "GIT_DIR", "GIT_CONFIG_COUNT", "BASH_ENV", "PATH"].map(std::ffi::OsString::from));
         let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
-        for key in ["HERDR_ENV", "HERDR_SOCKET", "HERDR_PANE_ID", "HERDR_INHERITED"] {
+        assert!(!envs.contains_key(std::ffi::OsStr::new("PATH")));
+        for key in ["HERDR_ENV", "HERDR_SOCKET", "HERDR_PANE_ID", "HERDR_INHERITED", "GIT_DIR", "GIT_CONFIG_COUNT", "BASH_ENV"] {
             assert_eq!(envs.get(std::ffi::OsStr::new(key)), Some(&None), "{key} must be removed");
         }
         assert_eq!(envs.get(std::ffi::OsStr::new("KEEP_VAR")), Some(&Some(std::ffi::OsStr::new("ok"))));

@@ -9,6 +9,11 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   (`/v1/workspaces/{ws}/sessions/by-source/{source}`), unified text search over notes and session
   turns (`POST /v1/workspaces/{ws}/search`), and deterministic 6,000-character workspace project
   briefs (`POST /v1/workspaces/{ws}/brief`).
+- Crew permission policy (`src/crew/policy.rs`): shared request classification (`Read`, `OwnTool`,
+  `Delegate`, `EditInside`, `CommandInside`, `Unclear`, `Outside`, `Sensitive`), five-mode /
+  three-access decision table, symlink-aware project boundary checks, and `Access::Tests` test-file
+  matching. A command runs without a question only if its whole text is in a small plain grammar and
+  every program, option and operand is in a table; everything else asks.
 
 ### Changed
 - Create a fresh version 10 store with session links, a sync outbox and the rebuilt crew schema.

@@ -1,0 +1,2137 @@
+//! One permission policy for the crew roles of all agents (design §6.4).
+//!
+//! A command is allowed without a question only if its whole text is in a small plain grammar
+//! (`parse_plain`) and every program, option and operand is in a table (`RULES`). Everything else
+//! is `Unclear` or, after `scan`, stricter. frag does not imitate a shell: what it does not know
+//! becomes a question. The only I/O is following links and listing folders for `*` and `?`.
+
+use crate::crew::def::{Access, Mode};
+use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+const MAX_LINKS: usize = 40;
+/// A longer command is never plain, so nobody waits for its paths to be looked up.
+const MAX_PLAIN: usize = 32 * 1024;
+/// Results of one glob, and folder entries looked at for all globs of a command.
+const MAX_MATCHES: usize = 1_000;
+const MAX_ENTRIES: usize = 20_000;
+/// An unquoted `*` or `?` in `Word::glob`. No control character passes the grammar.
+const ANY: char = '\u{1}';
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnedKind {
+    Read(PathBuf),
+    Edit(Vec<PathBuf>),
+    Command(String),
+    Tool { server: String, name: String },
+    Network(String),
+    Delegate,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedRequest {
+    pub kind: OwnedKind,
+    pub cwd: PathBuf,
+    pub agent_note: Option<String>,
+}
+
+impl OwnedRequest {
+    pub fn as_request<'a>(&'a self, project: &'a Path) -> Request<'a> {
+        let kind = match &self.kind {
+            OwnedKind::Read(path) => Kind::Read(path),
+            OwnedKind::Edit(paths) => Kind::Edit(paths),
+            OwnedKind::Command(text) => Kind::Command(text),
+            OwnedKind::Tool { server, name } => Kind::Tool { server, name },
+            OwnedKind::Network(target) => Kind::Network(target),
+            OwnedKind::Delegate => Kind::Delegate,
+            OwnedKind::Unknown => Kind::Unknown,
+        };
+        Request { kind, cwd: &self.cwd, project }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind<'a> {
+    Read(&'a Path),
+    Edit(&'a [PathBuf]),
+    Command(&'a str),
+    Tool { server: &'a str, name: &'a str },
+    Network(&'a str),
+    /// Start a subagent.
+    Delegate,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request<'a> {
+    pub kind: Kind<'a>,
+    pub cwd: &'a Path,
+    pub project: &'a Path,
+}
+
+/// From harmless to strict; the strictest part of a command wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Class {
+    Read,
+    OwnTool,
+    Delegate,
+    EditInside,
+    CommandInside,
+    Unclear,
+    Outside,
+    Sensitive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Refuse(&'static str),
+    Card,
+    /// What the agent does with a command frag cannot judge: its sandbox or its own check.
+    Agent,
+}
+
+pub fn classify(request: &Request) -> Class {
+    judge(request).0
+}
+
+/// The table of design §6.4. Callers use `decide_request`, which also looks at the files.
+pub fn decide(mode: Mode, access: Access, class: Class) -> Verdict {
+    match (class, access, mode) {
+        (Class::Read | Class::OwnTool | Class::Delegate, ..) => Verdict::Allow,
+        (_, Access::Read, _) => Verdict::Refuse("role has read-only access"),
+        (_, _, Mode::Plan) => Verdict::Refuse("crew is in plan mode"),
+        (_, _, Mode::Bypass) => Verdict::Allow,
+        (Class::EditInside, _, Mode::Edits | Mode::Auto) => Verdict::Allow,
+        (Class::CommandInside, _, Mode::Auto) => Verdict::Allow,
+        (Class::Unclear, Access::Write, Mode::Auto) => Verdict::Agent,
+        _ => Verdict::Card,
+    }
+}
+
+/// Decides a request of a role; the one entry for callers.
+///
+/// A role with `Access::Tests` edits only test files itself, and an edit made by a command is always a
+/// card. Project commands (`CommandInside`) stay allowed: tests run the project's code anyway, and that
+/// code can write any file. The change recorder reports what a role really changed.
+pub fn decide_request(mode: Mode, access: Access, subagents: bool, request: &Request) -> Verdict {
+    let (class, edits_other_files) = judge(request);
+    if class == Class::Delegate && !subagents {
+        return Verdict::Refuse("subagents are disabled for this role");
+    }
+    match decide(mode, access, class) {
+        Verdict::Allow if access == Access::Tests && edits_other_files => Verdict::Card,
+        // No sandbox and no check of the agent stands behind a request frag does not know.
+        Verdict::Agent if request.kind == Kind::Unknown => Verdict::Card,
+        verdict => verdict,
+    }
+}
+
+/// Whether `path`, relative to the project, looks like a test file.
+pub fn test_file(path: &Path) -> bool {
+    let mut parts = Vec::new();
+    for part in path.components() {
+        match (part, part.as_os_str().to_str()) {
+            (Component::Normal(_), Some(name)) if name != ".git" => parts.push(name),
+            (Component::Normal(_) | Component::ParentDir, _) => return false,
+            _ => {}
+        }
+    }
+    let Some((name, folders)) = parts.split_last() else { return false };
+    let has_rest = |rest: Option<&str>| rest.is_some_and(|rest| !rest.is_empty());
+    folders.iter().any(|f| matches!(*f, "tests" | "test" | "__tests__" | "spec"))
+        || has_rest(name.strip_suffix("_tests.rs"))
+        || name.rsplit_once('.').is_some_and(|(stem, extension)| {
+            !extension.is_empty() && (has_rest(stem.strip_prefix("test_")) || has_rest(stem.strip_suffix("_test")))
+        })
+        || [".test.", ".spec."]
+            .iter()
+            .any(|mark| name.split_once(mark).is_some_and(|(before, after)| !before.is_empty() && !after.is_empty()))
+}
+
+/// The class, and whether the request is known to edit more than test files. An edit by a command
+/// always counts.
+fn judge(request: &Request) -> (Class, bool) {
+    let root = Path::new("");
+    let place = || Some(Place::new(resolve(root, request.cwd)?, resolve(root, request.project)?));
+    match request.kind {
+        Kind::Tool { server, name } => (classify_tool(server, name), false),
+        Kind::Delegate => (Class::Delegate, false),
+        Kind::Unknown => (Class::Unclear, false),
+        Kind::Network(_) => (Class::Outside, false),
+        Kind::Command(text) => place().map_or((Class::Outside, true), |place| place.command(text)),
+        Kind::Read(path) => {
+            let inside = !starts_with_tilde(path) && place().is_some_and(|place| place.inside(path).is_ok());
+            (if inside { Class::Read } else { Class::Outside }, false)
+        }
+        Kind::Edit([]) => (Class::Unclear, true),
+        Kind::Edit(paths) => {
+            let real = |place: Place| {
+                paths.iter().map(|p| place.inside(p).ok().filter(|r| !in_git(r) && !starts_with_tilde(p))).collect()
+            };
+            let real: Option<Vec<PathBuf>> = place().and_then(real);
+            real.map_or((Class::Outside, true), |real| (Class::EditInside, !real.iter().all(|p| test_file(p))))
+        }
+    }
+}
+
+/// Exact names (plan Tasks 9 and 25). An unknown one, also of frag's own servers, asks, and so do
+/// the tools that change the memory.
+fn classify_tool(server: &str, name: &str) -> Class {
+    match (server, name) {
+        ("", "Agent" | "Task" | "invoke_subagent" | "spawn_agent") => Class::Delegate,
+        (
+            "frag",
+            "session_handoff" | "project_brief" | "skill_read" | "history_search" | "history_show"
+            | "history_tool_output" | "memory_query" | "memory_read",
+        ) => Class::OwnTool,
+        ("frag-crew", "crew_run" | "crew_continue" | "crew_cancel" | "crew_ask" | "crew_report" | "crew_diff") => {
+            Class::OwnTool
+        }
+        _ => Class::Outside,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/// The real path: links are followed before `..` is applied, and parts may be missing.
+/// `base` is a real path already.
+fn resolve(base: &Path, path: &Path) -> Option<PathBuf> {
+    fn walk(real: &mut PathBuf, path: &Path, links: &mut usize) -> Option<()> {
+        for part in path.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => _ = real.pop(),
+                Component::Normal(name) => {
+                    real.push(name);
+                    // /proc/self and the links in it are different for every process.
+                    if real.as_path() == Path::new("/proc") {
+                        return None;
+                    }
+                    match fs::read_link(&*real) {
+                        Ok(target) => {
+                            *links += 1;
+                            if *links > MAX_LINKS {
+                                return None;
+                            }
+                            real.pop();
+                            walk(real, &target, links)?;
+                        }
+                        // InvalidInput: exists and is no link.
+                        Err(e) => match e.kind() {
+                            ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::NotADirectory => {}
+                            _ => return None,
+                        },
+                    }
+                }
+                root => real.push(root),
+            }
+        }
+        Some(())
+    }
+    let mut real = base.to_path_buf();
+    walk(&mut real, path, &mut 0)?;
+    real.is_absolute().then_some(real)
+}
+
+fn in_git(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
+/// An agent may expand it; in the plain grammar a leading `~` is always quoted, so literal.
+fn starts_with_tilde(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().starts_with(b"~")
+}
+
+/// Whether `name` can match, with `ANY` for any text. Taking `?` for `*` finds too much, never too
+/// little, whatever the shell's locale counts as one character.
+fn matches(pattern: &str, name: &str) -> bool {
+    let mut pieces: Vec<&str> = pattern.split(ANY).collect();
+    let last = pieces.pop().unwrap_or_default();
+    let mut rest = name;
+    for (i, piece) in pieces.iter().enumerate() {
+        match rest.find(piece) {
+            Some(at) if i > 0 || at == 0 => rest = &rest[at + piece.len()..],
+            _ => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+// ---------------------------------------------------------------------------
+// Plain grammar
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct Word {
+    text: String,
+    /// The text with `ANY` for each unquoted `*` and `?`, if there is one.
+    glob: Option<String>,
+    /// The command of a `<( )`.
+    inner: Option<Box<Simple>>,
+}
+
+impl Word {
+    fn fixed(&self) -> bool {
+        self.glob.is_none() && self.inner.is_none()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Simple {
+    words: Vec<Word>,
+    /// Files other than /dev/null: whether it is written, and which.
+    redirects: Vec<(bool, Word)>,
+    /// Joined to the next command by `&&`.
+    and: bool,
+}
+
+struct Parser<'a> {
+    rest: &'a str,
+    /// Whether quotes may hold a newline: only a script for `bash -c` may.
+    lines: bool,
+}
+
+/// The commands of a text that every shell reads the same way, or None.
+fn parse_plain(text: &str) -> Option<Vec<Simple>> {
+    if text.len() > MAX_PLAIN || text.chars().any(|c| c.is_control() && c != '\n') {
+        return None;
+    }
+    let list = |text: &str, lines| Parser { rest: text.trim_matches([' ', '\n']), lines }.list(false);
+    // Codex sends every command as `/usr/bin/bash -lc '…'`; this one shell is taken off.
+    if let [Simple { words, redirects, .. }] = &list(text, true)?[..]
+        && let ([shell, flag, script], []) = (&words[..], &redirects[..])
+        && SHELLS.contains(&shell.text.as_str())
+        && matches!(flag.text.as_str(), "-c" | "-lc")
+        && script.fixed()
+    {
+        return list(&script.text, false);
+    }
+    list(text, false)
+}
+
+impl Parser<'_> {
+    fn eat(&mut self, token: &str) -> bool {
+        let rest = self.rest.strip_prefix(token);
+        self.rest = rest.unwrap_or(self.rest);
+        rest.is_some()
+    }
+
+    /// Commands up to the end, or up to the `)` of a `<( )`.
+    fn list(&mut self, nested: bool) -> Option<Vec<Simple>> {
+        let mut commands = Vec::new();
+        let mut command = Simple::default();
+        loop {
+            self.rest = self.rest.trim_start_matches(' ');
+            let end = if nested { self.eat(")") } else { self.rest.is_empty() };
+            if end {
+                commands.push(command);
+                return commands.last().is_some_and(|c| !c.words.is_empty()).then_some(commands);
+            }
+            if let Some(joint) = ["\n", "&&", "||", ";", "|"].into_iter().find(|joint| self.eat(joint)) {
+                if !command.words.is_empty() {
+                    command.and = joint == "&&";
+                    commands.push(std::mem::take(&mut command));
+                } else if joint != "\n" || !command.redirects.is_empty() {
+                    return None;
+                }
+                continue;
+            }
+            if self.eat("<(") {
+                let inner = if nested { return None } else { self.list(true)? };
+                let [inner] = <[Simple; 1]>::try_from(inner).ok()?;
+                command.words.push(Word { text: "/dev/fd/63".into(), glob: None, inner: Some(Box::new(inner)) });
+            } else if self.eat("2>&1") {
+                // Both outputs together: nothing to check.
+            } else if let Some(arrow) = ["2>", "&>", ">>", ">", "<"].into_iter().find(|arrow| self.eat(arrow)) {
+                self.rest = self.rest.trim_start_matches(' ');
+                let file = self.word().filter(Word::fixed)?;
+                if file.text != "/dev/null" {
+                    if matches!(arrow, "2>" | "&>") {
+                        return None;
+                    }
+                    command.redirects.push((arrow != "<", file));
+                }
+            } else {
+                command.words.push(self.word()?);
+            }
+            // Tokens stand apart, so `a2>b` and `a<b` need no rules of their own.
+            if !self.rest.is_empty() && !self.rest.starts_with([' ', '\n', ';', '|', '&', ')']) {
+                return None;
+            }
+        }
+    }
+
+    fn word(&mut self) -> Option<Word> {
+        let (mut text, mut glob, mut last) = (String::new(), String::new(), None);
+        while let Some(c) = self.rest.chars().next() {
+            let mut rest = &self.rest[c.len_utf8()..];
+            match c {
+                '\'' | '"' => {
+                    let (body, after) = rest.split_once(c)?;
+                    if c == '"' && body.contains(['$', '`', '\\', '!']) || !self.lines && body.contains('\n') {
+                        return None;
+                    }
+                    text.push_str(body);
+                    glob.push_str(body);
+                    rest = after;
+                }
+                '*' | '?' => {
+                    text.push(c);
+                    glob.push(ANY);
+                }
+                // `~` expands at the start and, in bash, after `=` and `:`. zsh expands a leading `=`.
+                '~' if matches!(last, None | Some('=' | ':')) => return None,
+                '=' if last.is_none() => return None,
+                _ if c.is_alphanumeric() || "_./:=@%+,^-~".contains(c) => {
+                    text.push(c);
+                    glob.push(c);
+                }
+                _ => break,
+            }
+            last = Some(c);
+            self.rest = rest;
+        }
+        last?;
+        Some(Word { text, glob: glob.contains(ANY).then_some(glob), inner: None })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Operands {
+    Nothing,
+    /// Words that are only printed, compared or handed to the project's own code.
+    Text,
+    /// Text, also where a word looks like an option.
+    Raw,
+    Paths,
+    /// Paths of files, not folders: the program would follow the links in them.
+    Files,
+    /// At most one path: the program writes to a second one.
+    OnePath,
+    /// Git revisions, ranges and paths.
+    Revisions,
+    /// Revisions, only next to one of these options.
+    RevisionsWith(&'static [&'static str]),
+    /// Names of targets and scripts.
+    Names,
+    Only(&'static str),
+    /// Paths of files that are made, changed or removed, without globs.
+    Targets,
+    /// Targets, the last one being the place where the others go.
+    Copy,
+}
+
+struct Rule {
+    /// The program and its subcommand; `|` separates names with the same rule.
+    name: &'static str,
+    class: Class,
+    operands: Operands,
+    /// What may stand here. The last character is the kind: `=` text, `#` number and `@` path, each
+    /// joined or the next word; `?` text, only if joined; `!` a flag that makes the command an edit;
+    /// else a flag. `-#` is a number as an option (`head -20`).
+    options: &'static [&'static str],
+    /// Options are whole words, never joined letters.
+    whole: bool,
+    /// One of these must be given.
+    needs: &'static [&'static str],
+    /// The first operand is no path but a pattern or script that must pass this check …
+    first: Option<fn(&str) -> bool>,
+    /// … unless one of these options was given.
+    no_first: &'static [&'static str],
+}
+
+const fn rule(class: Class, name: &'static str, operands: Operands, options: &'static [&'static str]) -> Rule {
+    Rule { name, class, operands, options, whole: false, needs: &[], first: None, no_first: &[] }
+}
+
+const fn read(name: &'static str, operands: Operands, options: &'static [&'static str]) -> Rule {
+    rule(Class::Read, name, operands, options)
+}
+
+const fn first(check: fn(&str) -> bool, no_first: &'static [&'static str], rule: Rule) -> Rule {
+    Rule { first: Some(check), no_first, ..rule }
+}
+
+const SHELLS: &[&str] =
+    &["bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/bin/zsh", "/usr/bin/bash", "/usr/bin/sh", "/usr/bin/zsh"];
+const ASSIGNMENTS: &[&str] = &[
+    "LC_ALL=C", "LC_ALL=C.UTF-8", "LANG=C", "NO_COLOR=1", "RUST_BACKTRACE=0", "RUST_BACKTRACE=1", "RUST_BACKTRACE=full",
+    "CARGO_TERM_COLOR=never", "CARGO_TERM_COLOR=always",
+];
+
+const DIFF: &str = "-p -u --patch -s --no-patch -U? --unified? --stat? --numstat --shortstat --summary --name-only \
+    --name-status --color? --no-color --word-diff? --word-diff-regex= --no-renames -M? -C? -R -a --text -b -w -W \
+    --ignore-space-change --ignore-all-space --ignore-blank-lines --function-context --diff-filter= -S= -G= \
+    --pickaxe-regex --check --exit-code -q --quiet -z --raw --abbrev? --minimal --patience --histogram --no-ext-diff";
+const LOG: &str = "-# -n# --max-count# --skip# --oneline --format? --pretty? --abbrev-commit --decorate? --no-decorate \
+    --graph --all --not --branches? --tags? --remotes? --since= --until= --after= --before= --author= --committer= --grep= \
+    -i -E -F -P --invert-grep --all-match --merges --no-merges --first-parent --reverse --date= --date-order --topo-order \
+    --follow --full-history --ancestry-path? --left-right --left-only --right-only --cherry-pick --cherry-mark --boundary \
+    --no-walk? --notes? --parents --children --source -m -c --cc -g --walk-reflogs --count";
+const LISTS: &[&str] = &["-l", "--list", "--merged", "--no-merged", "--contains", "--no-contains"];
+const CARGO: &str = "--offline --locked --frozen -q --quiet -v --verbose -r --release --all-targets --all-features \
+    --no-default-features --workspace --all --lib --bins --tests --examples --benches --doc --no-run --no-fail-fast \
+    --keep-going --no-deps -p= --package= --bin= --test= --example= --bench= --features= -F= --profile= -j# --jobs# \
+    --message-format= --color= --exclude=";
+
+/// What may run without a question. Left out are options that write, run a program, take commands or
+/// file names from a file, follow links on their own (`grep -R`), open a pager or never end.
+const RULES: &[Rule] = &[
+    read("git status", Operands::Revisions, &["-s --short -b --branch --porcelain? -u? --untracked-files? --ignored? \
+        --long -v --verbose -z --show-stash --no-renames"]),
+    read("git log", Operands::Revisions, &[LOG, DIFF, "-L="]),
+    read("git show|rev-list", Operands::Revisions, &[LOG, DIFF]),
+    read("git diff", Operands::Revisions, &[DIFF, "--cached --staged --merge-base --base --ours --theirs"]),
+    read("git rev-parse", Operands::Revisions, &["--abbrev-ref? --short? --verify -q --quiet --show-toplevel \
+        --git-dir --absolute-git-dir --git-common-dir --is-inside-work-tree --is-bare-repository --show-prefix \
+        --symbolic-full-name --all --branches? --tags? --remotes?"]),
+    read("git merge-base", Operands::Revisions, &["-a --all --octopus --independent --is-ancestor --fork-point"]),
+    read("git show-ref", Operands::Revisions, &["--heads --branches --tags -d --dereference -s --hash? --verify -q \
+        --quiet --head"]),
+    read("git ls-files", Operands::Revisions, &["-c --cached -d --deleted -m --modified -o --others -i --ignored -s \
+        --stage -u --unmerged -t -v -z --exclude-standard --full-name --error-unmatch --directory -x= --exclude="]),
+    first(any, &["-e"], read("git grep", Operands::Revisions, &["-n --line-number -i --ignore-case -l \
+        --files-with-matches --name-only -L -c --count -w --word-regexp -v --invert-match -E --extended-regexp -G -F \
+        --fixed-strings -P --perl-regexp -h -H -o --only-matching -q --quiet -W --function-context -p --show-function \
+        -# -A# -B# -C# -m# --max-depth# -e= --and --or --not --all-match --cached --untracked -I --heading --break \
+        --color? --no-color --column"])),
+    read("git blame", Operands::Revisions, &["-L= -l -t -s -w -M? -C? -e --show-email -f --show-name -n --show-number \
+        -p --porcelain --line-porcelain --since= --date= --abbrev? --root --first-parent --reverse"]),
+    read("git check-ignore", Operands::Revisions, &["-q --quiet -v --verbose -n --non-matching --no-index"]),
+    Rule { needs: &["-l", "--list"], ..read("git tag", Operands::Revisions, &["-l --list -n? --sort= --format= \
+        --contains= --no-contains= --merged= --no-merged= --points-at= -i --ignore-case"]) },
+    read("git branch", Operands::RevisionsWith(LISTS), &[
+        "-a --all -r --remotes -v --verbose -l --list --show-current --merged? --no-merged? --contains? \
+        --no-contains? --points-at= --sort= --format= --color? --no-color --abbrev? -i --ignore-case"]),
+    read("ls", Operands::Paths, &["-a -A -l -h -1 -d -t -r -R -S -F -G -i -s -n -g -o -p -X -U -c -u -k -m -x -C -q \
+        -b -B -N -v --all --almost-all --color? --group-directories-first --human-readable --recursive --reverse \
+        --sort= --time= --time-style= --full-time --size --directory --classify? --inode --hide= --ignore="]),
+    read("cat", Operands::Paths, &["-n -b -s -A -E -T -v -e -t -u --number --number-nonblank --show-all \
+        --squeeze-blank"]),
+    read("head|tail", Operands::Paths, &["-# -n# -c# -q -v -z --lines# --bytes# --quiet --silent --verbose"]),
+    read("wc", Operands::Paths, &["-l -w -c -m -L --lines --words --bytes --chars --max-line-length"]),
+    first(any, &["-e", "-f", "--regexp", "--file"], read("grep", Operands::Paths, &["-n -i -l -L -c -v -w -x -E -F -G \
+        -P -o -r -h -H -q -s -a -I -b -T -# -A# -B# -C# -m# -e= -f@ --include= --exclude= --exclude-dir= --color? \
+        --line-number --ignore-case --files-with-matches --files-without-match --count --invert-match --word-regexp \
+        --line-regexp --extended-regexp --fixed-strings --perl-regexp --only-matching --recursive --no-filename \
+        --with-filename --quiet --no-messages --text --after-context# --before-context# --context# --max-count# \
+        --regexp= --file@"])),
+    first(any, &["-e", "-f", "--regexp", "--file", "--files", "--type-list"], read("rg", Operands::Paths, &["-n -N -i \
+        -S -s -l -c -v -w -x -o -q -F -P -U -u -a -I -H -p -. -0 -b -A# -B# -C# -m# -M# -j# -d# -e= -f@ -g= -t= -T= \
+        -r= --hidden --no-ignore --files --files-with-matches --files-without-match --count --count-matches \
+        --line-number --no-line-number --ignore-case --smart-case --case-sensitive --fixed-strings --word-regexp \
+        --line-regexp --invert-match --only-matching --multiline --multiline-dotall --pcre2 --json --heading \
+        --no-heading --color= --column --sort= --sortr= --stats --trim --vimgrep --glob= --iglob= --type= --type-not= \
+        --type-list --text --max-count# --max-depth# --max-columns# --after-context# --before-context# --context# \
+        --replace= --regexp= --file@ --null --no-filename --with-filename --passthru --quiet --no-messages \
+        --no-config"])),
+    Rule { whole: true, ..read("find", Operands::Paths, &["-name= -iname= -path= -type= -maxdepth# -mindepth# -size# \
+        -mtime# -newer@ -not -o -print"]) },
+    Rule { needs: &["-n", "--quiet", "--silent"], ..first(sed_script, &[], read("sed", Operands::Paths, &["-n -E -r \
+        -s -u -z --quiet --silent --regexp-extended"])) },
+    read("sort", Operands::Paths, &["-n -r -u -f -b -g -h -V -M -d -i -s -z -c -C -m -R -k= -t= --numeric-sort \
+        --reverse --unique --ignore-case --key= --field-separator= --stable --version-sort --human-numeric-sort \
+        --check?"]),
+    read("uniq", Operands::OnePath, &["-c -d -u -i -D -z -f# -s# -w# --count --repeated --unique --ignore-case"]),
+    read("cut", Operands::Paths, &["-d= -f= -c= -b= -s -n -z --delimiter= --fields= --characters= --complement \
+        --output-delimiter="]),
+    read("tr", Operands::Text, &["-d -s -c -C -t --delete --squeeze-repeats --complement"]),
+    read("diff", Operands::Files, &["-u -U# -c -C# -q -s -y -w -b -B -i -E -Z -N -a -t -T -p -W# --unified? \
+        --context? --brief --side-by-side --width# --ignore-all-space --ignore-space-change --ignore-blank-lines \
+        --ignore-case --strip-trailing-cr --new-file --color? --label= --suppress-common-lines"]),
+    read("cmp", Operands::Paths, &["-s -l -b -n# -i# --silent --quiet --verbose --print-bytes --bytes#"]),
+    read("stat", Operands::Paths, &["-c= -f -t --format= --printf= --file-system --terse"]),
+    read("file", Operands::Paths, &["-b -i -k -h --brief --mime --mime-type --mime-encoding"]),
+    read("du", Operands::Paths, &["-s -h -a -c -k -m -b -x -S -0 -d# --max-depth# --summarize --human-readable --all \
+        --total --bytes --apparent-size --exclude="]),
+    // `-Lx` is not `-L x` here: tree reads values from the next words and goes on with the letters.
+    Rule { whole: true, ..read("tree", Operands::Paths, &["-a -d -f -i -s -h -p -D -F -r -t -C -n -J -L# -I= -P= \
+        --dirsfirst --noreport --gitignore --prune --du"]) },
+    read("basename", Operands::Text, &["-a -z -s= --multiple --suffix="]),
+    read("dirname", Operands::Text, &["-z --zero"]),
+    read("realpath", Operands::Paths, &["-e -m -s -q -z -L -P --relative-to@ --relative-base@"]),
+    read("pwd", Operands::Nothing, &["-L -P"]),
+    read("echo|true|false", Operands::Raw, &[]),
+    first(printf_format, &[], read("printf", Operands::Text, &[])),
+    // No comparisons: zsh calculates their operands, which can set PATH.
+    Rule { whole: true, ..read("test", Operands::Nothing, &["-f@ -d@ -e@ -s@ -r@ -w@ -x@ -L@ -h@"]) },
+    first(|format| format.starts_with('+'), &[], read("date", Operands::Nothing, &["-u -R -I? -d= -r@ --utc \
+        --iso-8601? --rfc-3339= --date= --reference@"])),
+    read("which", Operands::Text, &["-a -s --all"]),
+    first(jq_filter, &[], read("jq", Operands::Paths, &["-r -c -e -s -n -S -a -j -M -C -R --raw-output \
+        --compact-output --exit-status --slurp --null-input --sort-keys --join-output --raw-input --tab --indent#"])),
+    rule(Class::CommandInside, "cargo build|test|check|run|bench|doc", Operands::Text, &[CARGO]),
+    rule(Class::CommandInside, "cargo clippy", Operands::Text, &[CARGO, "--fix! --allow-dirty --allow-staged"]),
+    rule(Class::CommandInside, "cargo tree|metadata", Operands::Nothing, &["--offline --locked --frozen -q --quiet -v \
+        --verbose --workspace --no-deps --all-features --no-default-features --features= -F= --format-version# -p= \
+        --package= -i= --invert= -e= --edges= --depth= --prefix= -d --duplicates"]),
+    rule(Class::CommandInside, "npm|pnpm|yarn test|run|build|lint", Operands::Names, &["-s --silent --if-present"]),
+    Rule { whole: true, ..rule(Class::CommandInside, "go build|test|vet|run", Operands::Paths, &["-v -x -n -a -race \
+        -short -cover -failfast -json -benchmem -trimpath -count# -parallel# -p# -run= -skip= -bench= -benchtime= \
+        -timeout= -tags= -list="]) },
+    rule(Class::CommandInside, "make", Operands::Names, &["-j? --jobs? -k --keep-going -s --silent --quiet -B \
+        --always-make -n --dry-run --no-print-directory"]),
+    rule(Class::CommandInside, "just", Operands::Names, &["-l --list -n --dry-run -q --quiet -v --verbose --summary"]),
+    rule(Class::CommandInside, "pytest", Operands::Paths, &["-q -v -x -s -l -r= -k= -m= -n= --quiet --verbose \
+        --exitfirst --lf --last-failed --ff --failed-first --sw --stepwise --maxfail# --tb= --durations# --co \
+        --collect-only --no-header --capture= --color= --strict-markers --disable-warnings --cov? --no-cov"]),
+    rule(Class::CommandInside, "ruff check", Operands::Paths, &["-q --quiet -v --verbose -s --silent -n --no-cache \
+        --fix! --fix-only! --unsafe-fixes --no-fix --show-fixes --diff --statistics --select= --ignore= \
+        --extend-select= --output-format= --preview --exit-zero"]),
+    rule(Class::EditInside, "ruff format", Operands::Paths, &["-q --quiet -v --verbose -n --no-cache --check --diff \
+        --preview"]),
+    rule(Class::EditInside, "cargo fmt", Operands::Only("--check"), &["--all --check -q --quiet -v --verbose -p= \
+        --package="]),
+    rule(Class::EditInside, "git add", Operands::Revisions, &["-A --all -u --update -N --intent-to-add -n --dry-run \
+        -v --verbose"]),
+    Rule { needs: &["-S", "--staged"], ..rule(Class::EditInside, "git restore", Operands::Revisions, &["-S --staged \
+        -q --quiet"]) },
+    rule(Class::EditInside, "mkdir", Operands::Targets, &["-p -v --parents --verbose"]),
+    rule(Class::EditInside, "touch", Operands::Targets, &["-a -c -m --no-create"]),
+    rule(Class::EditInside, "cp", Operands::Copy, &["-r -R -a -p -v -n -f -i -u --recursive --archive --verbose \
+        --no-clobber --force"]),
+    rule(Class::EditInside, "mv", Operands::Copy, &["-v -n -f -i --verbose --no-clobber --force"]),
+    // Whole folders are for the user to decide, also inside the project.
+    rule(Class::EditInside, "rm", Operands::Targets, &["-f -v -i --force --verbose"]),
+];
+
+impl Rule {
+    /// How many words name this rule, if they do.
+    fn names(&self, words: &[&Word]) -> Option<usize> {
+        let (programs, subcommands) = self.name.split_once(' ').unwrap_or((self.name, ""));
+        let is = |names: &str, i: usize| words.get(i).is_some_and(|w| names.split('|').any(|name| name == w.text));
+        let count = if subcommands.is_empty() { 1 } else { 2 };
+        (is(programs, 0) && (count == 1 || is(subcommands, 1))).then_some(count)
+    }
+
+    fn option(&self, name: &str) -> Option<(&'static str, char)> {
+        let split = |option: &'static str| match option.chars().last() {
+            Some(kind @ ('=' | '#' | '@' | '?' | '!')) => (&option[..option.len() - 1], kind),
+            _ => (option, ' '),
+        };
+        self.options.iter().flat_map(|list| list.split_whitespace()).map(split).find(|(known, _)| *known == name)
+    }
+
+    /// The options in one word, each with its kind and the value joined to it.
+    fn options_in<'w>(&self, word: &'w str) -> Option<Vec<(&'static str, char, Option<&'w str>)>> {
+        if word[1..].bytes().all(|b| b.is_ascii_digit()) && self.option("-").is_some() {
+            return Some(Vec::new());
+        }
+        if self.whole || word.starts_with("--") {
+            let (name, value) = word.split_once('=').map_or((word, None), |(name, value)| (name, Some(value)));
+            let (name, kind) = self.option(name)?;
+            return (value.is_none() || !matches!(kind, ' ' | '!')).then(|| vec![(name, kind, value)]);
+        }
+        let mut found = Vec::new();
+        let mut letters = word[1..].chars();
+        while let Some(letter) = letters.next() {
+            let (name, kind) = self.option(&format!("-{letter}"))?;
+            let rest = Some(letters.as_str()).filter(|rest| !rest.is_empty() && !matches!(kind, ' ' | '!'));
+            found.push((name, kind, rest));
+            if rest.is_some() {
+                break;
+            }
+        }
+        Some(found)
+    }
+}
+
+fn any(_: &str) -> bool {
+    true
+}
+
+fn number(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let unit = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+    unit.len() < digits.len() && unit.len() < 3 && unit.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Only the characters of numbers, `$`, `/regex/` and `p`: whatever they mean together, sed can only print.
+fn sed_script(script: &str) -> bool {
+    let mut regex = false;
+    let mut chars = script.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' => regex = !regex,
+            '\\' if regex => _ = chars.next(),
+            _ if regex || c.is_ascii_digit() || "$,;p ".contains(c) => {}
+            _ => return false,
+        }
+    }
+    !regex
+}
+
+/// `%n` sets a variable, and zsh calculates the operand of `%d`, which can set one too.
+fn printf_format(format: &str) -> bool {
+    let flags = |c: char| c.is_ascii_digit() || "-.".contains(c);
+    let plain = format.replace("%%", "");
+    plain.split('%').skip(1).all(|rest| rest.trim_start_matches(flags).starts_with(['s', 'b', 'q', 'c']))
+}
+
+/// No access to the environment and no modules, which are files anywhere.
+fn jq_filter(filter: &str) -> bool {
+    !["env", "ENV", "import", "include", "modulemeta"].iter().any(|word| filter.contains(word))
+}
+
+/// A name of a target or script that does not sound like it leaves the project.
+fn plain_name(name: &str) -> bool {
+    let far = ["publish", "release", "deploy", "push", "install", "upload"];
+    let plain = name.chars().all(|c| c.is_alphanumeric() || "_-.:".contains(c)) && !name.starts_with('-');
+    plain && !far.iter().any(|word| name.to_ascii_lowercase().contains(word))
+}
+
+// ---------------------------------------------------------------------------
+// Check of a command
+// ---------------------------------------------------------------------------
+
+const SENSITIVE: &[&str] = &[
+    "gh", "publish", "rm", "rmdir", "unlink", "shred", "truncate", "dd", "sudo", "doas", "pkexec", "su", "chmod",
+    "chown", "-delete", "release", "deploy",
+];
+const OUTSIDE: &[&str] = &[
+    "curl", "wget", "aria2c", "ssh", "scp", "sftp", "rsync", "ftp", "telnet", "nc", "ncat", "netcat", "socat", "nmap",
+    "ping", "dig", "nslookup", "docker", "podman", "kubectl", "helm", "terraform", "aws", "gcloud", "az", "npx",
+    "bunx", "uvx", "uv", "pip", "pip3", "pipx", "poetry", "conda", "brew", "apt", "apt-get", "dnf", "yum", "pacman",
+    "yay", "paru", "apk", "snap", "flatpak", "gem", "composer", "mise", "install", "uninstall", "systemctl",
+    "crontab",
+];
+/// Words that count once one of the programs came before them.
+const AFTER: [(&[&str], &[&str], Class); 4] = [
+    (&["git"], &["push", "reset", "clean", "checkout", "restore", "stash"], Class::Sensitive),
+    (&["docker", "podman"], &["push"], Class::Sensitive),
+    (&["git"], &[
+        "commit", "tag", "branch", "merge", "rebase", "cherry-pick", "revert", "am", "apply", "switch", "fetch",
+        "pull", "clone", "remote", "config", "submodule", "worktree", "update-ref", "update-index", "symbolic-ref",
+        "replace", "notes", "gc", "prune", "init", "bisect", "mv", "filter-branch", "reflog",
+    ], Class::Outside),
+    (&["cargo", "npm", "pnpm", "yarn", "bun", "go"], &[
+        "add", "i", "ci", "get", "update", "upgrade", "remove", "fetch", "dlx", "exec", "create", "login", "link",
+    ], Class::Outside),
+];
+
+fn refuse_if(bad: bool) -> Result<(), Class> {
+    if bad { Err(Class::Unclear) } else { Ok(()) }
+}
+
+struct Place {
+    /// Both are real paths.
+    cwd: PathBuf,
+    project: PathBuf,
+    /// What the commands do: edit anything, make files, move something that may be a link, and
+    /// whether an answer depends on which files there are.
+    edits: Cell<bool>,
+    makes: Cell<bool>,
+    links: Cell<bool>,
+    depends: Cell<bool>,
+    entries: Cell<usize>,
+}
+
+impl Place {
+    fn new(cwd: PathBuf, project: PathBuf) -> Self {
+        let no = || Cell::new(false);
+        Self { cwd, project, edits: no(), makes: no(), links: no(), depends: no(), entries: Cell::new(MAX_ENTRIES) }
+    }
+
+    fn command(mut self, text: &str) -> (Class, bool) {
+        let commands = parse_plain(text).ok_or(Class::Unclear);
+        let class = commands.and_then(|commands| self.plain(commands)).unwrap_or_else(|class| class);
+        let class = if class <= Class::CommandInside { class } else { class.max(self.scan(text)) };
+        (class, self.edits.get())
+    }
+
+    /// The strictest class of allowed commands, or why they are not.
+    fn plain(&mut self, mut commands: Vec<Simple>) -> Result<Class, Class> {
+        if let [Simple { words, redirects, and: true }, _, ..] = &commands[..]
+            && let ([cd, folder], []) = (&words[..], &redirects[..])
+            && cd.text == "cd"
+            && folder.fixed()
+        {
+            // For `cd link/..` the shell drops the link's name, the file system goes to its target.
+            let real = self.project.join(self.inside(Path::new(&folder.text))?);
+            if folder.text.starts_with('-') || folder.text.split('/').any(|part| part == "..") || !real.is_dir() {
+                return Err(Class::Unclear);
+            }
+            self.cwd = real;
+            commands.remove(0);
+        }
+        if !self.cwd.starts_with(&self.project) {
+            return Err(Class::Outside);
+        }
+        let mut strictest = Class::Read;
+        for command in &commands {
+            strictest = strictest.max(self.simple(command)?);
+        }
+        // The check saw the files as they are before the first command. A moved link leads elsewhere,
+        // and a new file can be found by a glob as an option or make a folder a repository.
+        let stale = self.links.get() || self.makes.get() && self.depends.get();
+        if stale && commands.len() > 1 { Err(Class::Unclear) } else { Ok(strictest) }
+    }
+
+    fn simple(&self, command: &Simple) -> Result<Class, Class> {
+        for inner in command.words.iter().filter_map(|w| w.inner.as_deref()) {
+            refuse_if(self.simple(inner)? != Class::Read)?;
+        }
+        let assigns = |word: &&Word| ASSIGNMENTS.contains(&word.text.as_str());
+        let mut words: Vec<&Word> = command.words.iter().skip_while(assigns).collect();
+        if words.len() > 1 && words[0].text == "git" && words[1].text == "--no-pager" {
+            words.remove(1);
+        }
+        let named = RULES.iter().find_map(|rule| Some((rule, rule.names(&words)?)));
+        let (rule, count) = named.ok_or(Class::Unclear)?;
+        let is_git = rule.name.starts_with("git ");
+        if is_git && !self.cwd.join(".git").exists() {
+            refuse_if(self.in_planted_repository())?;
+            self.depends.set(true);
+        }
+
+        let mut class = rule.class;
+        let mut operands = Vec::new();
+        self.options(rule, &words[count..], &mut operands, &mut class)?;
+        let write = class == Class::EditInside;
+        for word in &operands {
+            self.operand(rule, word, write)?;
+        }
+        if let Operands::Copy = rule.operands {
+            self.copy(&operands)?;
+        }
+        for (_, file) in command.redirects.iter().filter(|(write, _)| !write) {
+            self.path(&file.text, false)?;
+        }
+        let mut makes = write && !is_git;
+        for (_, file) in command.redirects.iter().filter(|(write, _)| *write) {
+            self.path(&file.text, true)?;
+            class = class.max(Class::EditInside);
+            makes = true;
+        }
+        self.edits.set(self.edits.get() || write || makes);
+        self.makes.set(self.makes.get() || makes);
+        Ok(class)
+    }
+
+    /// Checks the options and collects the operands that are left to check.
+    fn options<'w>(
+        &self,
+        rule: &Rule,
+        words: &[&'w Word],
+        operands: &mut Vec<&'w Word>,
+        class: &mut Class,
+    ) -> Result<(), Class> {
+        let mut given = Vec::new();
+        let mut open = !matches!(rule.operands, Operands::Raw);
+        let mut words = words.iter().copied();
+        while let Some(word) = words.next() {
+            if open && word.text == "--" {
+                // find goes on with its expression, `-delete` included.
+                refuse_if(rule.whole)?;
+                open = false;
+                continue;
+            }
+            if !open || word.text == "-" || !word.text.starts_with('-') {
+                operands.push(word);
+                continue;
+            }
+            for (name, kind, joined) in rule.options_in(&word.text).ok_or(Class::Unclear)? {
+                given.push(name);
+                if kind == '!' {
+                    *class = Class::EditInside;
+                }
+                if !matches!(kind, '=' | '#' | '@') {
+                    continue;
+                }
+                let source = if joined.is_some() { word } else { words.next().ok_or(Class::Unclear)? };
+                let value = joined.unwrap_or(&source.text);
+                // A glob joined to its option stays one word, whatever it finds.
+                refuse_if(source.glob.is_some() && (joined.is_none() || kind == '@'))?;
+                refuse_if(source.inner.is_some() && kind != '@')?;
+                refuse_if(kind == '#' && !number(value))?;
+                // If the program did not take this word as the value, it would be an option.
+                refuse_if(joined.is_none() && kind != '#' && value.starts_with('-'))?;
+                // BSD programs end their options at the first operand and would open the word.
+                let opened = kind == '=' && joined.is_none() && !operands.is_empty();
+                if (kind == '@' || opened) && source.inner.is_none() {
+                    self.path(value, false)?;
+                }
+            }
+        }
+
+        let has = |options: &[&str]| options.iter().any(|option| given.contains(option));
+        refuse_if(!rule.needs.is_empty() && !has(rule.needs))?;
+        if let (Some(check), Some(word)) = (rule.first, operands.first())
+            && !has(rule.no_first)
+        {
+            refuse_if(!word.fixed() || !check(&word.text))?;
+            operands.remove(0);
+        }
+        match rule.operands {
+            Operands::Nothing => refuse_if(!operands.is_empty()),
+            Operands::OnePath => refuse_if(operands.len() > 1 || operands.iter().any(|w| w.glob.is_some())),
+            Operands::RevisionsWith(options) => refuse_if(!operands.is_empty() && !has(options)),
+            _ => Ok(()),
+        }
+    }
+
+    fn operand(&self, rule: &Rule, word: &Word, write: bool) -> Result<(), Class> {
+        let text = word.text.as_str();
+        match rule.operands {
+            Operands::Nothing | Operands::Copy => Ok(()),
+            Operands::Text | Operands::Raw => {
+                refuse_if(word.inner.is_some())?;
+                if word.glob.is_some() { self.paths(word, false) } else { Ok(()) }
+            }
+            Operands::Paths | Operands::OnePath => {
+                if rule.class == Class::CommandInside {
+                    // `go run module@version` loads code, `pytest @file` options, and pytest looks for
+                    // `-p` also after `--`.
+                    refuse_if(text.contains('@') || text.starts_with('-'))?;
+                    self.path(text.split("::").next().unwrap_or(text), write)?;
+                }
+                self.paths(word, write)
+            }
+            Operands::Revisions | Operands::RevisionsWith(_) => {
+                if text.starts_with('/') || text.split(['/', ':']).any(|part| part == "..") {
+                    return Err(Class::Outside);
+                }
+                // `:/` and its relatives start at the top of the repository, which may be above the project.
+                refuse_if(word.inner.is_some() || text.starts_with('-') || write && text.starts_with(':'))?;
+                self.paths(word, write)
+            }
+            Operands::Files => {
+                refuse_if(word.glob.is_some() || self.cwd.join(text).is_dir())?;
+                self.paths(word, write)
+            }
+            Operands::Names => refuse_if(!word.fixed() || !plain_name(text)),
+            Operands::Only(only) => refuse_if(text != only),
+            Operands::Targets => self.target(word),
+        }
+    }
+
+    /// The real path, relative to the project.
+    fn inside(&self, path: &Path) -> Result<PathBuf, Class> {
+        let real = resolve(&self.cwd, path).ok_or(Class::Outside)?;
+        real.strip_prefix(&self.project).map(Path::to_path_buf).map_err(|_| Class::Outside)
+    }
+
+    fn path(&self, text: &str, write: bool) -> Result<(), Class> {
+        if !write && text == "/dev/null" {
+            return Ok(());
+        }
+        let real = self.inside(Path::new(text))?;
+        if write && in_git(&real) { Err(Class::Outside) } else { Ok(()) }
+    }
+
+    /// A path operand and everything its glob finds. The text itself counts too: a shell keeps a
+    /// glob that finds nothing.
+    fn paths(&self, word: &Word, write: bool) -> Result<(), Class> {
+        if word.inner.is_some() {
+            return if write { Err(Class::Unclear) } else { Ok(()) };
+        }
+        self.path(&word.text, write)?;
+        for name in word.glob.as_deref().map_or(Ok(Vec::new()), |glob| self.expand(glob))? {
+            if name.starts_with('-') {
+                return Err(Class::Unclear);
+            }
+            self.path(&name, write)?;
+        }
+        Ok(())
+    }
+
+    fn expand(&self, glob: &str) -> Result<Vec<String>, Class> {
+        self.depends.set(true);
+        let mut found = vec![String::new()];
+        for (i, part) in glob.split('/').enumerate() {
+            // Some shells search `**` in all folders below.
+            if part.len() > 1 && part.chars().all(|c| c == ANY) {
+                return Err(Class::Unclear);
+            }
+            let mut next = Vec::new();
+            for start in found {
+                let start = if i == 0 { start } else { start + "/" };
+                if !part.contains(ANY) {
+                    next.push(start + part);
+                    continue;
+                }
+                let Ok(entries) = fs::read_dir(self.cwd.join(&start)) else { continue };
+                // Older shells find `..` with `.*`.
+                let dots = if part.starts_with('.') { vec![".".into(), "..".into()] } else { Vec::new() };
+                for name in dots.into_iter().chain(entries.flatten().map(|entry| entry.file_name())) {
+                    self.entries.set(self.entries.get().checked_sub(1).ok_or(Class::Unclear)?);
+                    let name = name.into_string().map_err(|_| Class::Unclear)?;
+                    if matches(part, &name) {
+                        next.push(format!("{start}{name}"));
+                    }
+                }
+                if next.len() > MAX_MATCHES {
+                    return Err(Class::Unclear);
+                }
+            }
+            found = next;
+        }
+        found.retain(|name| self.cwd.join(name).symlink_metadata().is_ok());
+        Ok(found)
+    }
+
+    /// A file to make, change or remove. `rm` and `mv` act on a link itself, so its own place counts as
+    /// well as the file it leads to.
+    fn target(&self, word: &Word) -> Result<(), Class> {
+        if !word.fixed() {
+            return Err(Class::Unclear);
+        }
+        self.path(&word.text, true)?;
+        let path = self.cwd.join(&word.text);
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return Err(Class::Unclear) };
+        if in_git(&self.inside(folder)?.join(name)) {
+            return Err(Class::Outside);
+        }
+        // Neither the project itself nor a repository inside it, which is somebody's history.
+        if self.inside(&path)?.as_os_str().is_empty() || path.join(".git").symlink_metadata().is_ok() {
+            return Err(Class::Unclear);
+        }
+        Ok(())
+    }
+
+    fn copy(&self, operands: &[&Word]) -> Result<(), Class> {
+        let (to, sources) = operands.split_last().ok_or(Class::Unclear)?;
+        refuse_if(sources.is_empty() || !to.fixed())?;
+        let to_folder = self.cwd.join(&to.text).is_dir();
+        for source in sources {
+            self.target(source)?;
+            let path = self.cwd.join(&source.text);
+            let name = path.file_name().and_then(|name| name.to_str()).ok_or(Class::Unclear)?;
+            let text = if to_folder { format!("{}/{name}", to.text) } else { to.text.clone() };
+            // Merging into a folder would write through the links in it.
+            if self.cwd.join(&text).is_dir() {
+                return Err(Class::Unclear);
+            }
+            self.target(&Word { text, ..Word::default() })?;
+            if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                self.links.set(true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether git would take a folder below the project for a bare repository. Its config can name
+    /// programs that even `git status` runs, and unlike .git an agent may write it.
+    fn in_planted_repository(&self) -> bool {
+        let is_bare = |folder: &Path| folder.join("HEAD").symlink_metadata().is_ok() && folder.join("objects").is_dir();
+        self.cwd.ancestors().take_while(|folder| folder.starts_with(&self.project)).any(is_bare)
+    }
+
+    /// Crude on purpose: it sees words, not quotes or commands, and finds too much. It is asked only
+    /// about text that is not allowed, so it can only make the answer stricter.
+    fn scan(&self, text: &str) -> Class {
+        let mut worst = Class::Unclear;
+        for text in [text, &text.replace(['\'', '"', '\\'], "")] {
+            let mut seen = [false; AFTER.len()];
+            for word in text.split(|c: char| !c.is_alphanumeric() && !"_-./~".contains(c)).filter(|w| !w.is_empty()) {
+                let name = word.rsplit('/').next().unwrap_or(word);
+                if SENSITIVE.contains(&name) || name.starts_with("mkfs") {
+                    return Class::Sensitive;
+                }
+                for (seen, (programs, words, class)) in seen.iter_mut().zip(&AFTER) {
+                    if *seen && words.contains(&name) {
+                        worst = worst.max(*class);
+                    }
+                    *seen |= programs.contains(&name);
+                }
+                if worst == Class::Sensitive {
+                    return worst;
+                }
+                if worst == Class::Unclear && (OUTSIDE.contains(&name) || self.leads_outside(word)) {
+                    worst = Class::Outside;
+                }
+            }
+        }
+        worst
+    }
+
+    fn leads_outside(&self, word: &str) -> bool {
+        let mut path = word.chars();
+        if word.starts_with('-') {
+            path.nth(1); // the option letter of `-C../x`
+        }
+        let path = path.as_str();
+        path.starts_with('~')
+            || path.split('/').next() == Some("HOME")
+            || (path.starts_with('/') || path.contains("..")) && self.path(path, false).is_err()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, Instant};
+
+    const MODES: [Mode; 5] = [Mode::Ask, Mode::Edits, Mode::Auto, Mode::Plan, Mode::Bypass];
+
+    #[derive(Deserialize)]
+    struct FixtureFile {
+        project: PathBuf,
+        requests: Vec<FixtureEntry>,
+    }
+
+    /// One request as it was recorded, with one change: the old crew named its server
+    /// `frag_<hex>` and the reviewer's report `crew_review`. Both are history, so the two tool entries
+    /// carry today's names, `frag-crew` with `crew_diff` and `crew_report`.
+    #[derive(Deserialize)]
+    struct FixtureEntry {
+        event_id: i64,
+        summary: String,
+        kind: OwnedKind,
+        cwd: PathBuf,
+        agent_note: Option<String>,
+    }
+
+    fn project() -> &'static Path {
+        Path::new("/home/u/Projects/frag")
+    }
+
+    fn command<'a>(text: &'a str, project: &'a Path) -> Request<'a> {
+        Request { kind: Kind::Command(text), cwd: project, project }
+    }
+
+    fn cmd_class(text: &str) -> Class {
+        classify(&command(text, project()))
+    }
+
+    /// Asserts the exact class and the exact verdicts that follow from it.
+    fn assert_in(project: &Path, class: Class, texts: &[&str]) {
+        // Auto/Write, Auto/Tests, Ask/Write; a read role in every mode.
+        let (expected, reader) = match class {
+            Class::Read => (["allow", "allow", "allow"], "allow"),
+            Class::EditInside => (["allow", "card", "card"], "refuse"),
+            Class::CommandInside => (["allow", "allow", "card"], "refuse"),
+            Class::Unclear => (["agent", "card", "card"], "refuse"),
+            Class::Outside | Class::Sensitive => (["card", "card", "card"], "refuse"),
+            Class::OwnTool | Class::Delegate => unreachable!("not a class of a command"),
+        };
+        for text in texts {
+            let request = command(text, project);
+            assert_eq!(classify(&request), class, "class of {text:?}");
+            let verdict = |mode, access| match decide_request(mode, access, true, &request) {
+                Verdict::Allow => "allow",
+                Verdict::Refuse(_) => "refuse",
+                Verdict::Card => "card",
+                Verdict::Agent => "agent",
+            };
+            let got = [
+                verdict(Mode::Auto, Access::Write),
+                verdict(Mode::Auto, Access::Tests),
+                verdict(Mode::Ask, Access::Write),
+            ];
+            assert_eq!(got, expected, "verdicts of {text:?}");
+            for mode in MODES {
+                assert_eq!(verdict(mode, Access::Read), reader, "read role in {mode:?}: {text:?}");
+            }
+        }
+    }
+
+    fn assert_all(class: Class, texts: &[&str]) {
+        assert_in(project(), class, texts);
+    }
+
+    /// A project with folders, files and links, and a folder with a secret beside it.
+    fn sandbox() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonicalize");
+        let project = root.join("proj");
+        for folder in ["proj/src", "proj/docs", "proj/links", "proj/dashes", "proj/deep/er", "outside/sub"] {
+            fs::create_dir_all(root.join(folder)).expect("create folder");
+        }
+        for file in ["proj/src/lib.rs", "proj/src/main.rs", "proj/docs/a.md", "proj/links/plain", "outside/secret.txt"] {
+            fs::write(root.join(file), "x\n").expect("write file");
+        }
+        fs::write(project.join("dashes/-x"), "x\n").expect("write -x");
+        symlink(root.join("outside/secret.txt"), project.join("links/leak")).expect("symlink leak");
+        symlink(root.join("outside"), project.join("escape")).expect("symlink escape");
+        symlink("../../src", project.join("deep/er/up")).expect("symlink up");
+        (dir, project)
+    }
+
+    #[test]
+    fn recorded_reviewer_requests_need_no_card() {
+        let raw = include_str!("../../tests/fixtures/crew/reviewer-requests-2026-12-16.json");
+        let fixture: FixtureFile = serde_json::from_str(raw).expect("valid fixture json");
+        assert_eq!(fixture.requests.len(), 15, "expected all 15 recorded reviewer requests");
+
+        for entry in &fixture.requests {
+            let owned = OwnedRequest {
+                kind: entry.kind.clone(),
+                cwd: entry.cwd.clone(),
+                agent_note: entry.agent_note.clone(),
+            };
+            let request = owned.as_request(&fixture.project);
+            let class = classify(&request);
+            assert!(
+                matches!(class, Class::Read | Class::OwnTool),
+                "event {} ({}) classified as {:?}, expected Read or OwnTool",
+                entry.event_id, entry.summary, class
+            );
+            for mode in MODES {
+                assert_eq!(
+                    decide_request(mode, Access::Read, false, &request),
+                    Verdict::Allow,
+                    "event {} in mode {:?} must not require a card",
+                    entry.event_id, mode
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decision_table() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum V { A, R, C, G } // Allow, Refuse, Card, Agent
+        use V::{A, C, G, R};
+
+        let classes = [
+            Class::Read,
+            Class::OwnTool,
+            Class::Delegate,
+            Class::EditInside,
+            Class::CommandInside,
+            Class::Unclear,
+            Class::Outside,
+            Class::Sensitive,
+        ];
+        // Columns: Ask, Edits, Auto, Plan, Bypass. Rows: the classes above.
+        let read_table: [[V; 5]; 8] = [
+            [A, A, A, A, A],
+            [A, A, A, A, A],
+            [A, A, A, A, A],
+            [R, R, R, R, R],
+            [R, R, R, R, R],
+            [R, R, R, R, R],
+            [R, R, R, R, R],
+            [R, R, R, R, R],
+        ];
+        let tests_table: [[V; 5]; 8] = [
+            [A, A, A, A, A],
+            [A, A, A, A, A],
+            [A, A, A, A, A],
+            [C, A, A, R, A], // decide_request makes an edit of any other file a card
+            [C, C, A, R, A],
+            [C, C, C, R, A],
+            [C, C, C, R, A],
+            [C, C, C, R, A],
+        ];
+        let write_table: [[V; 5]; 8] = [
+            [A, A, A, A, A],
+            [A, A, A, A, A],
+            [A, A, A, A, A],
+            [C, A, A, R, A],
+            [C, C, A, R, A],
+            [C, C, G, R, A],
+            [C, C, C, R, A],
+            [C, C, C, R, A],
+        ];
+
+        for (access, table) in
+            [(Access::Read, &read_table), (Access::Tests, &tests_table), (Access::Write, &write_table)]
+        {
+            for (&class, row) in classes.iter().zip(table) {
+                for (mode, &expected) in MODES.into_iter().zip(row) {
+                    let got = match decide(mode, access, class) {
+                        Verdict::Allow => A,
+                        Verdict::Refuse(_) => R,
+                        Verdict::Card => C,
+                        Verdict::Agent => G,
+                    };
+                    assert_eq!(got, expected, "mode={mode:?} access={access:?} class={class:?}");
+                }
+            }
+        }
+
+        // A subagent starts only if the role may have them.
+        let delegate = Request { kind: Kind::Delegate, cwd: project(), project: project() };
+        for access in [Access::Read, Access::Tests, Access::Write] {
+            for mode in MODES {
+                assert_eq!(decide_request(mode, access, true, &delegate), Verdict::Allow);
+                assert!(matches!(decide_request(mode, access, false, &delegate), Verdict::Refuse(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_tests_role_edits_only_test_files() {
+        let edit = |mode, path: &str, project: &Path| {
+            let paths = [PathBuf::from(path)];
+            decide_request(mode, Access::Tests, true, &Request { kind: Kind::Edit(&paths), cwd: project, project })
+        };
+        for mode in [Mode::Edits, Mode::Auto, Mode::Bypass] {
+            assert_eq!(edit(mode, "tests/policy_test.rs", project()), Verdict::Allow, "{mode:?}");
+            assert_eq!(edit(mode, "src/lib.rs", project()), Verdict::Card, "{mode:?}");
+        }
+        assert_eq!(edit(Mode::Ask, "tests/policy_test.rs", project()), Verdict::Card);
+        assert!(matches!(edit(Mode::Plan, "tests/policy_test.rs", project()), Verdict::Refuse(_)));
+        assert!(matches!(edit(Mode::Plan, "src/lib.rs", project()), Verdict::Refuse(_)));
+
+        // A project below a folder named test: its other files are still no test files.
+        assert_eq!(edit(Mode::Auto, "/tmp/test/myproj/src/lib.rs", Path::new("/tmp/test/myproj")), Verdict::Card);
+
+        // The strictest class of a line hides an edit beside a project command.
+        for text in ["cargo test && echo x > src/lib.rs", "cargo test > src/lib.rs", "cargo clippy --fix && cargo test"] {
+            let request = command(text, project());
+            assert_eq!(classify(&request), Class::CommandInside, "{text}");
+            assert_eq!(decide_request(Mode::Auto, Access::Tests, true, &request), Verdict::Card, "{text}");
+            assert_eq!(decide_request(Mode::Auto, Access::Write, true, &request), Verdict::Allow, "{text}");
+        }
+        // In Bypass a command frag cannot judge follows the table; a known edit is still a card.
+        assert_eq!(decide_request(Mode::Bypass, Access::Tests, true, &command("python3 x.py", project())), Verdict::Allow);
+        assert_eq!(decide_request(Mode::Bypass, Access::Tests, true, &command("touch a", project())), Verdict::Card);
+    }
+
+    #[test]
+    fn everyday_reading_is_read() {
+        assert_all(Class::Read, &[
+            "git status",
+            "git status --short --branch",
+            "git --no-pager log --oneline -n 20",
+            "git log --oneline -20 --graph --all",
+            "git log -5 --format='%h %s' -- src/tui",
+            "git log --since='2 weeks ago' --author=Filip --stat",
+            "git log -S 'fn decide' --oneline",
+            "git log dev..HEAD --no-merges",
+            "git diff",
+            "git diff --stat HEAD~3",
+            "git diff --cached -U0 -- src/lib.rs",
+            "git diff master...dev --name-only",
+            "git diff --word-diff-regex '/[[:alnum:]]+' -- SPEC.md",
+            "git show HEAD:Cargo.toml",
+            "git show --stat HEAD^",
+            "git blame -L 10,20 src/lib.rs",
+            "git rev-parse --show-toplevel",
+            "git rev-parse --short HEAD",
+            "git merge-base HEAD dev",
+            "git ls-files 'src/*.rs'",
+            "git grep -n decide -- src",
+            "git branch",
+            "git branch -a",
+            "git branch --show-current",
+            "git branch --list 'feat/*'",
+            "git tag -l",
+            "git check-ignore -v target",
+            "ls",
+            "ls -la src",
+            "ls -1 src tests",
+            "cat Cargo.toml",
+            "cat 'my notes.txt' SPEC.md",
+            "head -n 50 SPEC.md",
+            "head -20 SPEC.md",
+            "tail -n +100 SPEC.md",
+            "tail -n50 CHANGELOG.md",
+            "wc -l src/lib.rs",
+            "grep -rn 'TODO' src --include=*.rs",
+            "grep -A2 -B 3 foo Cargo.toml",
+            "grep -e a -e b Cargo.toml",
+            "grep -n foo Cargo.toml /dev/null",
+            "rg -n 'fn \\w+' src -g '*.rs'",
+            "rg --files src",
+            "rg -tmd -C2 crew",
+            "rg -n -- '--no-pager' src",
+            "find . -type f -name '*.rs' -not -path './target/*'",
+            "find src -maxdepth 2 -mtime -7",
+            "sed -n '1,20p' SPEC.md",
+            "sed -n 5,10p SPEC.md",
+            "sed -n '/^## 16/,/^## 17/p;$p' SPEC.md",
+            "git status -s | grep '^??' | wc -l",
+            "cat a.txt | sort -k2,2 -t: | uniq -c | sort -rn | head -5",
+            "cut -d: -f1 names.txt | tr a-z A-Z",
+            "diff -u a.txt b.txt",
+            "cmp -s <(git show HEAD:Cargo.toml) Cargo.toml",
+            "stat -c '%s %n' Cargo.toml",
+            "file Cargo.toml",
+            "du -sh target",
+            "tree -L 2 -I 'target|node_modules' src",
+            "basename src/lib.rs .rs",
+            "realpath src/lib.rs",
+            "pwd",
+            "echo done",
+            "echo '--- $HOME is not expanded here ---'",
+            "printf '%s\\n' a b",
+            "test -f Cargo.toml && echo yes || echo no",
+            "date +%Y-%m-%d",
+            "which cargo git",
+            "jq -r '.name' package.json",
+            "LC_ALL=C sort names.txt",
+            "ls missing 2>/dev/null || true",
+            "ls -la 2>&1 | head",
+            "wc -l < SPEC.md",
+            "git log --oneline -3\ngit status",
+            "git status &&\n  git diff",
+            "bash -lc 'git status --short'",
+            "/usr/bin/bash -lc 'sed -n 1,5p SPEC.md\nrg -n crew src'",
+            "bash -lc \"rg -n 'a b' src\"",
+            "ls /home/u/Projects/frag/src",
+        ]);
+    }
+
+    #[test]
+    fn everyday_building_is_a_project_command() {
+        assert_all(Class::CommandInside, &[
+            "cargo build",
+            "cargo build --offline --release",
+            "cargo test --offline --quiet",
+            "cargo test crew::policy -- --nocapture --test-threads=1",
+            "cargo test -p frag-server --lib 2>&1 | tail -40",
+            "cargo check --all-targets",
+            "cargo clippy --offline --quiet --all-targets",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo run --release -- ls --json",
+            "cargo doc --no-deps",
+            "cargo tree -d",
+            "cargo metadata --format-version 1 --no-deps",
+            "RUST_BACKTRACE=1 cargo test",
+            "npm test",
+            "npm run build",
+            "npm run test:unit",
+            "pnpm lint",
+            "yarn build",
+            "go build ./...",
+            "go test -race -run 'TestX' ./pkg/x",
+            "go vet ./...",
+            "make",
+            "make -j4 test",
+            "just lint",
+            "pytest tests/",
+            "pytest -q -x tests/test_a.py::test_b -k 'a and not b'",
+            "ruff check src/",
+            "bash -lc 'cargo test --offline'",
+            "/bin/zsh -lc 'cargo build && cargo test'",
+        ]);
+    }
+
+    #[test]
+    fn edits_inside_the_project() {
+        assert_all(Class::EditInside, &[
+            "cat a > b",
+            "echo x >> notes.txt",
+            "git show HEAD:a.rs > a.rs",
+            "cargo fmt",
+            "cargo fmt --all -- --check",
+            "cargo clippy --fix --allow-dirty",
+            "ruff format src",
+            "ruff check --fix src",
+            "git add -A",
+            "git add src/lib.rs tests",
+            "git restore --staged src/lib.rs",
+            "mkdir -p src/new/deep",
+            "touch src/new.rs",
+            "cp Cargo.toml Cargo.toml.bak",
+            "mv src/a.rs src/b.rs",
+            "rm src/old.rs",
+            "rm -f target/debug.log",
+        ]);
+    }
+
+    #[test]
+    fn tricky_commands() {
+        assert_all(Class::EditInside, &["cat a > b"]);
+        assert_all(Class::Unclear, &[
+            "sed -i",
+            "echo `ls`",
+            "cat >(cat)",
+            "git log --output=x",
+            "git -c core.pager=less log",
+            "git --config-env=core.pager=X log",
+            "sed -n '1p;w evil.txt' a",
+            "sed -n '1e' a",
+            "find . -fprint out.txt",
+            "sort -o out.txt a",
+        ]);
+        assert_all(Class::Outside, &[
+            "git -C /other status",
+            "cat a > ../outside",
+            "cat a > .git/hooks/pre-commit",
+            "git grep -n foo /etc/passwd",
+            "git --exec-path=/tmp status",
+            "git --git-dir=/other/.git status",
+            "git --work-tree=/other status",
+            "git commit -m test",
+            "git tag v1.0",
+            "git merge dev",
+            "git branch new",
+            "git branch -D dev",
+            "git branch --sort -D",
+            "curl https://example.com",
+            "cargo install --offline --locked --path .",
+            "npm install",
+            "cargo build --manifest-path ../other/Cargo.toml",
+            "git add ../outside",
+            "cd / && ls",
+            "cat ~/notes",
+            "cat $HOME/notes",
+        ]);
+        assert_all(Class::Sensitive, &[
+            "find . -delete",
+            "find -- -delete",
+            "$(rm -rf ~)",
+            "env X=1 git push",
+            "bash -c 'git push'",
+            "sh -c 'git push origin main'",
+            "cd / && rm x",
+            "xargs rm",
+            "ls & rm x",
+            "cat <(rm x)",
+            "echo `rm x`",
+            "git -c alias.status='!rm x' status",
+            "git -c core.pager='rm x' log",
+            "find . -exec rm {} +",
+            "cd / && echo $(rm x)",
+            "echo \"$(echo \"$(rm -rf ~)\")\"",
+            "{ git push; }",
+            "if git push; then echo ok; fi",
+            "git push",
+            "git checkout main",
+            "git restore src/lib.rs",
+            "git stash",
+            "git reset --hard",
+            "git clean -fd",
+            "gh release create v1.0",
+            "gh pr create --title x",
+            "gh pr merge 1",
+            "cargo publish",
+            "npm publish",
+            "pnpm publish",
+            "docker push repo/img:latest",
+            "rm -rf /tmp/other",
+            "rm *.o",
+            "sudo ls",
+            "chmod +x build.sh",
+        ]);
+    }
+
+    /// The scan ignores quoting, so pieces of a word and escapes do not hide a name.
+    #[test]
+    fn quoting_and_escapes_hide_nothing() {
+        assert_all(Class::Sensitive, &[
+            "g'i't pu\"s\"h",
+            "git pu\\sh",
+            "\\rm x",
+            "r''m -rf ~",
+            "/bin/rm x",
+            "eval 'git push'",
+            "python3 -c 'import os; os.system(\"git push\")'",
+            "bash -c \"bash -c 'git push'\"",
+            "true; sh <<< 'rm x'",
+        ]);
+        assert_all(Class::Unclear, &[
+            "cat $'a'",
+            "cat $'\\x2e\\x2e/x'",
+            "cat \"$FILE\"",
+            "cat a\\ b",
+            "echo \"hi!\"",
+            "cat 'a",
+            "cat \"a",
+            "bash -c 'bash -c ls'",
+            "bash -xc ls",
+            "ls --al''l=x",
+            "git log --outpu=x",
+            "git log --out''put=x",
+        ]);
+    }
+
+    #[test]
+    fn everything_outside_the_grammar_asks() {
+        assert_all(Class::Unclear, &[
+            "",
+            "   ",
+            "ls &",
+            "ls & cat a",
+            "ls ;; cat a",
+            "ls ;",
+            "ls &&",
+            "&& ls",
+            "| ls",
+            "> a",
+            "ls # comment",
+            "# comment\nls",
+            "cat {a,b}",
+            "echo {1..3}",
+            "cat <<EOF\nx\nEOF",
+            "cat <<< x",
+            "(ls)",
+            "ls [ab]*",
+            "echo $((1+1))",
+            "! ls",
+            "ls\tsrc",
+            "ls\r",
+            "ls \u{7f}",
+            "grep 'a\nb' SPEC.md",
+            "ls >& a",
+            "ls >| a",
+            "ls <> a",
+            "ls 2> errors.txt",
+            "ls 3>&1",
+            "ls > *",
+            "cat <(cat <(ls))",
+            "cat <(ls; ls)",
+            "cat <(cat a > b)",
+            "echo <(ls)",
+            "cat =ls",
+            "ls src/** docs",
+        ]);
+        // A second command behind a newline, a carriage return or an operator counts.
+        assert_all(Class::Sensitive, &["ls\nrm -rf ~", "ls\r\nrm -rf ~", "ls |& rm x", "echo a # x\ngit push"]);
+        assert_all(Class::Outside, &["ls\ncurl x.example", "cat {/etc/passwd,a}", "ls\ncat ../x", "cat a=~", "cat a:~"]);
+        // Too strict, but the scan takes the "/" behind a glob for the root folder.
+        assert_all(Class::Outside, &["ls **/*.rs"]);
+    }
+
+    #[test]
+    fn only_harmless_assignments_and_no_wrappers() {
+        assert_all(Class::Read, &["LC_ALL=C LANG=C NO_COLOR=1 ls", "LC_ALL=C.UTF-8 ls | LC_ALL=C sort"]);
+        assert_all(Class::CommandInside, &["RUST_BACKTRACE=full CARGO_TERM_COLOR=never cargo test"]);
+        assert_all(Class::Unclear, &[
+            "PATH=. ls",
+            "LD_PRELOAD=./x.so ls",
+            "GIT_EXTERNAL_DIFF=./x git diff",
+            "RUSTFLAGS=-Clinker=./x cargo build",
+            "LC_ALL=C",
+            "X=1",
+            "env ls",
+            "command ls",
+            "timeout 5 ls",
+            "nohup ls",
+            "nice cargo test",
+            "ls | xargs cat",
+            "ls | sh",
+            "time ls",
+            "exec ls",
+        ]);
+    }
+
+    /// One writing, executing or never ending option per program, where it exists.
+    #[test]
+    fn dangerous_options_of_read_programs_ask() {
+        assert_all(Class::Unclear, &[
+            "git diff --output=x",
+            "git diff --output x",
+            "git diff --ext-diff",
+            "git diff --no-index a b",
+            "git diff -Oorder",
+            "git log --show-signature",
+            "git grep -Oless foo",
+            "git grep --open-files-in-pager foo",
+            "git grep -f patterns",
+            "git blame --contents x a",
+            "git ls-files -X x",
+            "git -p log",
+            "git log --word-diff-regex -- --output=x",
+            "ls --unknown",
+            "tail -f log.txt",
+            "tail -5f log.txt",
+            "tail --follow log.txt",
+            "tail --foll log.txt",
+            "wc --files0-from=list",
+            "grep -R foo src",
+            "grep --dereference-recursive foo src",
+            "rg --pre ./x foo",
+            "rg --pre=./x foo",
+            "rg -L foo",
+            "rg -z foo",
+            "rg --hostname-bin ./x foo",
+            "rg foo --unknown src",
+            "find . -exec cat a +",
+            "find . -ok cat a",
+            "find . -fls x",
+            "find . -- -exec cat a +",
+            "tree -- a",
+            "find -L . -name x",
+            "sed 's/a/b/' a",
+            "sed -n -i p a",
+            "sed -n --in-place p a",
+            "sed -n -f script a",
+            "sed -n 's/a/b/w x' a",
+            "sed -n 'r x' a",
+            "sed -n '$w x' a",
+            "sed p a",
+            "sort -ox a",
+            "sort --output=x a",
+            "sort --compress-program=./x a",
+            "sort -T x a",
+            "sort --files0-from=list",
+            "uniq a b",
+            "uniq a*",
+            "diff -r a b",
+            "diff -l a b",
+            "file -C -m x",
+            "file -f list",
+            "file -z a",
+            "du --files0-from=list",
+            "tree -o x",
+            "tree -L2 -o x",
+            "tree -Io x y",
+            "tree -R -H x -L 1",
+            "date -s 12:00",
+            "date 01011200",
+            "date -f list",
+            "jq -f script a.json",
+            "jq env",
+            "jq '$ENV.HOME' a.json",
+            "jq 'import \"a\" as $a; .' a.json",
+            "jq --slurpfile a b . c.json",
+            "printf -v PATH x",
+            "printf '%n' PATH",
+            "printf '%d' 'PATH=1'",
+            "test -v 'a[0]'",
+            "test 'PATH=1' -eq 1",
+            "stat -L a",
+            "awk '{print}' a",
+            "tee a",
+            "less a",
+        ]);
+        // An operand counts as a path as soon as the pattern came as an option.
+        assert_all(Class::Outside, &[
+            "grep -e foo /etc/passwd",
+            "grep /etc/passwd -e foo",
+            "grep -f /etc/passwd a",
+            "rg --files /etc",
+            "find . -newer /etc/passwd",
+            "cut -f1 a -d /etc/passwd",
+            "test -f /etc/passwd",
+            "date -r /etc/passwd",
+            "cat a /etc/passwd",
+            "wc -l < /etc/passwd",
+            "cat <(cat /etc/passwd)",
+            "git show HEAD:../x",
+            "git log -- ../x",
+        ]);
+    }
+
+    #[test]
+    fn project_commands_take_only_known_arguments() {
+        assert_all(Class::Unclear, &[
+            "cargo --config x=1 test",
+            "cargo test --config x=1",
+            "cargo test --manifest-path other/Cargo.toml",
+            "cargo build --target-dir out",
+            "cargo build -Z unstable",
+            "cargo +nightly build",
+            "cargo doc --open",
+            "cargo fmt -- src/lib.rs",
+            "cargo xtask",
+            "npm run build --prefix other",
+            "npm run build --script-shell=./x",
+            "go run example.com/x@latest",
+            "go build -o x .",
+            "go test -exec ./x ./...",
+            "go build -toolexec ./x .",
+            "make X=1",
+            "make -C sub",
+            "make -f other.mk",
+            "make --eval=x",
+            "make a/b",
+            "just --set a b",
+            "just -f x",
+            "pytest -p plugin",
+            "pytest --basetemp=x",
+            "pytest -c x.ini",
+            "pytest @args",
+            "pytest -- -pplugin",
+            "make -- X=1",
+            "ruff check --config x",
+            "ruff check --output-file x",
+        ]);
+        assert_all(Class::Outside, &[
+            "cargo build --target-dir /tmp/x",
+            "npm test ../x",
+            "make -C../other",
+            "make install",
+            "pytest ../other",
+            "pytest /tmp/x.py::test_a",
+            "ruff check /tmp",
+            "go run ../other",
+            "npx create-app",
+            "pip install x",
+        ]);
+        assert_all(Class::Sensitive, &["npm run publish", "make publish", "npm run release", "just deploy"]);
+    }
+
+    #[test]
+    fn edits_of_git_the_root_or_outside_ask() {
+        let (_dir, project) = sandbox();
+        assert_in(&project, Class::Outside, &[
+            "mkdir .git/hooks",
+            "touch .GIT/hooks/x",
+            "cp src/lib.rs .git/hooks/pre-commit",
+            "mv src/lib.rs ../x",
+            "mv . x",
+            "cp escape/secret.txt x",
+            "cp src/lib.rs escape/x",
+            "cp src/lib.rs escape",
+            "echo x > escape/x",
+            "echo x > links/leak",
+            "git add /tmp/x",
+            "git add ':/'",
+        ]);
+        // The link leak in the folder would be written through.
+        fs::write(project.join("leak"), "x").expect("write leak");
+        assert_in(&project, Class::Outside, &["cp leak links", "mv leak links"]);
+        assert_in(&project, Class::Sensitive, &["rm -rf .", "rm -rf ../proj", "rm .git", "rm src/*.rs", "rm -rf escape/sub", "rm -rf src", "rm -r src"]);
+        // Folders that would be merged, and links that would point elsewhere from their new place.
+        assert_in(&project, Class::Unclear, &[
+            "cp -r docs deep; cp -r deep/er src",
+            "mv deep/er/up up && cat up/lib.rs",
+            "cp -s src/lib.rs x",
+            "cp src/*.rs docs",
+            "cp src/lib.rs",
+            "git add ':(top)x'",
+        ]);
+        fs::create_dir_all(project.join("docs/src")).expect("create docs/src");
+        assert_in(&project, Class::Unclear, &["cp -r src docs"]);
+        assert_in(&project, Class::EditInside, &["cp -r docs copy", "mv deep/er/up up", "cp docs/a.md ."]);
+        // A nested repository is somebody's history.
+        fs::create_dir_all(project.join("vendor/.git")).expect("create vendor/.git");
+        assert_in(&project, Class::Sensitive, &["rm -rf vendor"]);
+
+        // A link beside the project that points into it is not a file of the project.
+        symlink(project.join("src"), project.join("../alias")).expect("symlink alias");
+        assert_in(&project, Class::Sensitive, &["rm ../alias"]);
+        assert_in(&project, Class::Outside, &["mv ../alias x"]);
+    }
+
+    #[test]
+    fn globs_are_expanded_on_the_file_system() {
+        let (_dir, project) = sandbox();
+        assert_in(&project, Class::Read, &[
+            "cat src/*.rs",
+            "ls */lib.rs",
+            "wc -l src/????rs",
+            "cat links/p*",
+            "diff links/plain docs/a.md",
+            "cat nothing*",
+            "cat 'links/*'",
+            "cat dashes/*",
+            "ls *.rs > /dev/null",
+        ]);
+        assert_in(&project, Class::EditInside, &["ls src/*.rs > list.txt"]);
+        assert_in(&project, Class::Outside, &[
+            "cat links/*",
+            "cat links/l??k",
+            "cat */leak",
+            "cat e*/secret.txt",
+            "cat escape/*",
+            "cat ../*",
+            "cat .*",
+            "echo links/*",
+        ]);
+        assert_in(&project, Class::Unclear, &["diff links docs", "diff links/p* docs/a.md", "cat links/** a", "grep s* src", "head -n * a", "l? src"]);
+        let dashes = project.join("dashes");
+        let request = Request { kind: Kind::Command("cat *"), cwd: &dashes, project: &project };
+        assert_eq!(classify(&request), Class::Unclear, "a file named -x is an option");
+        // A file made by the same line could be named like an option.
+        assert_in(&project, Class::Unclear, &["touch src/--pre=x && rg foo src/*", "rg foo src/* | cat > src/x"]);
+
+        for i in 0..=MAX_MATCHES {
+            fs::write(project.join(format!("docs/{i}")), "").expect("write file");
+        }
+        assert_in(&project, Class::Unclear, &["cat docs/*"]);
+    }
+
+    #[test]
+    fn cd_counts_only_as_the_first_command() {
+        let (_dir, project) = sandbox();
+        assert_in(&project, Class::Read, &["cd src && cat lib.rs", "cd src && cat ../docs/a.md | head", "cd ./src && ls; pwd"]);
+        let absolute = format!("cd {} && git status", project.join("src").display());
+        assert_in(&project, Class::Read, &[&absolute]);
+        assert_in(&project, Class::CommandInside, &["cd src && cargo test"]);
+        assert_in(&project, Class::Unclear, &[
+            "cd src",
+            "cd src; cat lib.rs",
+            "cd src || cat lib.rs",
+            "cd src | cat",
+            "cd missing && ls",
+            "cd src && cd ../docs && ls",
+            "ls && cd src && ls",
+            "cd -P src && ls",
+            "cd - && ls",
+            "cd && ls",
+            "cd s* && ls",
+            "cd src > x && ls",
+            "cd deep/er/up/.. && ls",
+            "LC_ALL=C cd src && ls",
+        ]);
+        assert_in(&project, Class::Outside, &["cd .. && ls", "cd escape && ls", "cd src && cat ../../outside/secret.txt", "cd /tmp && ls"]);
+
+        // Elsewhere only a change into the project helps.
+        let outside = project.join("../outside");
+        let at = |text| classify(&Request { kind: Kind::Command(text), cwd: &outside, project: &project });
+        assert_eq!(at("ls"), Class::Outside);
+        assert_eq!(at("cargo test"), Class::Outside);
+        assert_eq!(at(&absolute), Class::Read);
+    }
+
+    #[test]
+    fn a_planted_bare_repository_is_not_read_by_git() {
+        let (_dir, project) = sandbox();
+        fs::create_dir_all(project.join("docs/objects")).expect("create objects");
+        fs::write(project.join("docs/HEAD"), "ref: refs/heads/x\n").expect("write HEAD");
+        assert_in(&project, Class::Unclear, &["cd docs && git status"]);
+        assert_in(&project, Class::Read, &["git status", "cd src && git status", "cd docs && ls"]);
+        // The same line could make the folder a repository, unless it starts at the top of one.
+        let line = "echo 'ref: refs/heads/x' > HEAD && mkdir objects && git status";
+        assert_in(&project, Class::Unclear, &[line]);
+        assert_in(&project, Class::EditInside, &["git add a && git status"]);
+        fs::create_dir(project.join(".git")).expect("create .git");
+        assert_in(&project, Class::EditInside, &[line]);
+        assert_in(&project, Class::Unclear, &["cd src && touch HEAD && git status"]);
+    }
+
+    #[test]
+    fn long_and_foreign_text_is_safe() {
+        assert_all(Class::Read, &[
+            "grep -n 'žltučký kôň' SPEC.md",
+            "echo 'hotovo 🎉'",
+            "ls súbor.txt",
+            "rg -n '👩‍💻' src",
+            "bash -lc \"echo 'ďakujem 🎉'\"",
+        ]);
+        assert_all(Class::Unclear, &["ls -ž", "ls -lž", "ls --ž=á", "sed -n 'ž' a", "ls 🎉", "echo ž\\🎉", "head -n ž a"]);
+        assert_all(Class::Sensitive, &["echo 🎉$(rm ž)", "ž; git 🎉 push"]);
+
+        let started = Instant::now();
+        for piece in ["a", " ", "-", "- ", "'", "\"", "(", "$(", "<(", "ls;", "ls\n", "a|", "* ", "/a ", "../", "/", "ž🎉 ", "git "] {
+            let long = piece.repeat(100_000 / piece.len());
+            for text in [format!("ls {long}"), format!("bash -c '{long}'")] {
+                assert!(classify(&command(&text, project())) >= Class::Unclear, "100 KB of {piece:?}");
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn tools_are_known_by_exact_names() {
+        let class = |server, name| classify(&Request { kind: Kind::Tool { server, name }, cwd: project(), project: project() });
+        for name in ["session_handoff", "project_brief", "skill_read", "history_search", "history_show", "history_tool_output", "memory_query", "memory_read"] {
+            assert_eq!(class("frag", name), Class::OwnTool, "{name}");
+            assert_eq!(class("frag-crew", name), Class::Outside, "{name}");
+        }
+        for name in ["crew_run", "crew_continue", "crew_cancel", "crew_ask", "crew_report", "crew_diff"] {
+            assert_eq!(class("frag-crew", name), Class::OwnTool, "{name}");
+            assert_eq!(class("frag", name), Class::Outside, "{name}");
+        }
+        for name in ["Agent", "Task", "invoke_subagent", "spawn_agent"] {
+            assert_eq!(class("", name), Class::Delegate, "{name}");
+        }
+        for (server, name) in [
+            ("frag", "memory_write"),
+            ("frag", "memory_feedback"),
+            ("frag", "history_delete"),
+            ("frag", ""),
+            ("frag-crew", "crew_other"),
+            ("frag_b7b4dc94", "crew_diff"),
+            ("Frag", "memory_read"),
+            ("frag ", "memory_read"),
+            ("github", "history_search"),
+            ("", "Unknown"),
+        ] {
+            assert_eq!(class(server, name), Class::Outside, "{server}/{name}");
+            let request = Request { kind: Kind::Tool { server, name }, cwd: project(), project: project() };
+            assert_eq!(decide_request(Mode::Auto, Access::Write, true, &request), Verdict::Card);
+            assert!(matches!(decide_request(Mode::Bypass, Access::Read, true, &request), Verdict::Refuse(_)));
+        }
+    }
+
+    #[test]
+    fn new_build_files_are_not_tests() {
+        for path in [
+            "build.rs",
+            "Makefile",
+            ".git/hooks/pre-commit",
+            "conftest.py",
+            "Cargo.toml",
+            "src/lib.rs",
+            "tests/../build.rs",
+            "tests/.git/hooks/pre-commit",
+        ] {
+            assert!(!test_file(Path::new(path)), "must not be test_file: {path}");
+        }
+
+        for path in [
+            "tests/integration.rs",
+            "test/unit.py",
+            "src/__tests__/app.tsx",
+            "spec/user_spec.rb",
+            "src/policy_test.go",
+            "src/app.test.ts",
+            "src/app.spec.js",
+            "src/test_policy.py",
+            "src/policy_tests.rs",
+            "tests/conftest.py",
+        ] {
+            assert!(test_file(Path::new(path)), "must be test_file: {path}");
+        }
+    }
+
+    #[test]
+    fn unknown_is_never_allowed() {
+        let request = Request { kind: Kind::Unknown, cwd: project(), project: project() };
+        assert_eq!(classify(&request), Class::Unclear);
+        for mode in MODES {
+            for access in [Access::Read, Access::Tests, Access::Write] {
+                let verdict = decide_request(mode, access, true, &request);
+                match (mode, access) {
+                    (_, Access::Read) | (Mode::Plan, _) => assert!(matches!(verdict, Verdict::Refuse(_))),
+                    (Mode::Bypass, _) => assert_eq!(verdict, Verdict::Allow),
+                    // A card, never the agent's own judgment, also in Auto.
+                    _ => assert_eq!(verdict, Verdict::Card, "mode={mode:?} access={access:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paths_are_compared_after_resolving_symlinks_and_dots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonicalize");
+        let project = root.join("proj");
+        let outside = root.join("outside");
+        fs::create_dir_all(project.join("src")).expect("create proj/src");
+        fs::create_dir_all(outside.join("sub")).expect("create outside/sub");
+        fs::write(project.join("src/lib.rs"), "pub fn x() {}\n").expect("write lib.rs");
+        fs::write(outside.join("secret.txt"), "secret\n").expect("write secret.txt");
+        symlink(&outside, project.join("escape")).expect("symlink escape");
+        symlink(outside.join("sub"), project.join("sub_link")).expect("symlink sub_link");
+        symlink(outside.join("future.txt"), project.join("dangling")).expect("symlink dangling");
+        symlink("loop", project.join("loop")).expect("symlink loop");
+        let alias = root.join("proj_alias");
+        symlink(&project, &alias).expect("symlink proj_alias");
+
+        let read = |path: PathBuf| classify(&Request { kind: Kind::Read(&path), cwd: &project, project: &project });
+        let edit = |path: PathBuf| classify(&Request { kind: Kind::Edit(&[path]), cwd: &project, project: &project });
+        assert_eq!(read(project.join("escape/secret.txt")), Class::Outside);
+        assert_eq!(edit(project.join("escape/secret.txt")), Class::Outside);
+        assert_in(&project, Class::Outside, &["cat escape/secret.txt", "cat loop", "cat sub_link/../secret.txt"]);
+        // The link is followed before ".." is applied.
+        assert_eq!(read(project.join("sub_link/../secret.txt")), Class::Outside);
+        assert_eq!(edit(project.join("dangling")), Class::Outside);
+        assert_eq!(read(project.join("nonexistent/../src/./lib.rs")), Class::Read);
+        assert_eq!(edit(project.join("src/../tests/./new_test.rs")), Class::EditInside);
+        assert_eq!(read(project.join("src/../../outside/secret.txt")), Class::Outside);
+        assert_eq!(edit(PathBuf::from(".git/config")), Class::Outside);
+        assert_eq!(read(PathBuf::from("~/notes")), Class::Outside);
+        assert_eq!(read(PathBuf::from("/proc/self/cwd/Cargo.toml")), Class::Outside);
+
+        // The project through an alias is the same project.
+        let via_alias = alias.join("src/lib.rs");
+        assert_eq!(classify(&Request { kind: Kind::Read(&via_alias), cwd: &alias, project: &project }), Class::Read);
+        let paths = [via_alias];
+        assert_eq!(classify(&Request { kind: Kind::Edit(&paths), cwd: &project, project: &alias }), Class::EditInside);
+        assert_eq!(classify(&Request { kind: Kind::Edit(&[]), cwd: &project, project: &project }), Class::Unclear);
+        assert_eq!(classify(&Request { kind: Kind::Command("ls"), cwd: &project, project: Path::new("proj") }), Class::Outside);
+    }
+
+    /// Whatever is read without a question stays in the grammar and in the table, for random text
+    /// made of the table's programs, their options, foreign options and shell characters.
+    #[test]
+    fn random_text_never_leaves_grammar_and_table() {
+        struct Random(u64);
+        impl Random {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % n as u64) as usize
+            }
+            fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+                from[self.below(from.len())]
+            }
+        }
+        const FOREIGN: &[&str] = &[
+            "-o", "-i", "-f", "-O", "-L", "-R", "-T", "-exec", "-delete", "-fprint", "--output=x", "--output", "--pre=x",
+            "--follow", "--in-place", "--ext-diff", "--files0-from=x", "--compress-program=x", "--no-index", "-C", "-c", "--",
+        ];
+        const OPERANDS: &[&str] = &["a", "src/lib.rs", "HEAD", "1,5p", "'x y'", "\"q\"", "5", "+7", ".name", "-", "x*", "'$p'", "a..b"];
+        const SHELL: &[&str] = &[
+            "$", "`", "\\", "&", "(", ")", "{", "}", "[", "]", "#", "!", "~", "<", ">", "<<", "'", "\"", "\t", "\r", "\u{1b}",
+            "$(ls)", "<(ls)", "> a", "2>&1", ">/dev/null", "2>/dev/null", "&>/dev/null", "|", "||", "&&", ";", "\n", "=", "ž", "🎉",
+        ];
+        let marks: &[char] = &['=', '#', '@', '?', '!'];
+        let mut random = Random(0x5EED_2026_1222);
+        let mut accepted = 0;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for part in 0..1 + random.below(3) {
+                if part > 0 {
+                    text.push_str(random.pick(&[" | ", " && ", "; ", "\n", " || ", " & "]));
+                }
+                let rule = &RULES[random.below(RULES.len())];
+                let names: Vec<&str> = rule.name.split(' ').map(|names| names.split('|').next().unwrap_or(names)).collect();
+                text.push_str(&names.join(" "));
+                let options: Vec<&str> = rule.options.iter().flat_map(|list| list.split_whitespace()).collect();
+                for _ in 0..random.below(5) {
+                    let glue = if random.below(12) == 0 { "" } else { " " };
+                    text.push_str(glue);
+                    match random.below(20) {
+                        0..8 if !options.is_empty() => text.push_str(random.pick(&options).trim_end_matches(marks)),
+                        0..16 => text.push_str(random.pick(OPERANDS)),
+                        16..18 => text.push_str(random.pick(SHELL)),
+                        _ => text.push_str(random.pick(FOREIGN)),
+                    }
+                }
+            }
+            if cmd_class(&text) != Class::Read {
+                continue;
+            }
+            accepted += 1;
+
+            // Written apart from the parser: what is left once quotes and known tokens are gone.
+            let mut bare = String::new();
+            let mut quote = None;
+            for c in text.chars() {
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    Some(q) => assert!(q == '\'' || !"$`\\!".contains(c), "expansion in {text:?}"),
+                    None if c == '\'' || c == '"' => quote = Some(c),
+                    None => bare.push(c),
+                }
+            }
+            assert_eq!(quote, None, "open quote in {text:?}");
+            for token in ["2>&1", "&>/dev/null", "2>/dev/null", ">/dev/null", "&&", "<(ls)", "< "] {
+                bare = bare.replace(token, " ");
+            }
+            for c in bare.chars() {
+                assert!(c.is_alphanumeric() || " \n;|_./:=@%+,^-~*?<".contains(c), "{c:?} in {text:?}");
+            }
+            for command in parse_plain(&text).expect("read without being plain") {
+                let words: Vec<&str> = command.words.iter().map(|w| w.text.as_str()).collect();
+                let two = words.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+                let named = |rule: &&Rule| {
+                    let (programs, subs) = rule.name.split_once(' ').unwrap_or((rule.name, ""));
+                    programs.split('|').any(|p| subs.split('|').any(|s| if s.is_empty() { p == words[0] } else { two == format!("{p} {s}") }))
+                };
+                let rule = RULES.iter().find(named).unwrap_or_else(|| panic!("program of {text:?}"));
+                assert_eq!(rule.class, Class::Read, "{text:?}");
+                assert!(!rule.whole || !words.contains(&"--"), "{text:?}");
+                if matches!(rule.operands, Operands::Raw) {
+                    continue;
+                }
+                let known: Vec<&str> =
+                    rule.options.iter().flat_map(|list| list.split_whitespace()).map(|o| o.trim_end_matches(marks)).collect();
+                for word in words.iter().take_while(|w| **w != "--").filter(|w| w.len() > 1 && w.starts_with('-')) {
+                    let digits = word[1..].bytes().all(|b| b.is_ascii_digit());
+                    let name = match word.split_once('=') {
+                        Some((name, _)) if word.starts_with("--") || rule.whole => name.to_string(),
+                        _ if word.starts_with("--") || rule.whole => word.to_string(),
+                        _ => word.chars().take(2).collect(),
+                    };
+                    assert!(known.contains(&name.as_str()) || digits && known.contains(&"-"), "{word:?} in {text:?}");
+                }
+            }
+        }
+        assert!(accepted > 1_000, "only {accepted} texts were read, the test says little");
+    }
+}

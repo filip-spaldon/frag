@@ -57,15 +57,28 @@ fn cli_tests_use_only_fixture_homes_and_programs() {
 }
 
 #[test]
-fn crew_prints_rebuild_status() {
+fn a_crew_without_its_agent_says_so_and_stays() {
     let root = tempfile::tempdir().unwrap();
     for dir in ["bin", "home", "config/frag", "data", "state", "cache", "work"] {
         fs::create_dir_all(root.path().join(dir)).unwrap();
     }
-    let out = frag_cmd(root.path()).arg("crew").output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("the crew is being rebuilt"), "{stdout}");
+    fs::write(root.path().join("config/frag/config.toml"), "[agents.claude]\nbinary = \"no-such-claude\"\n").unwrap();
+    let crew = |args: &[&str]| {
+        let out = frag_cmd(root.path()).arg("crew").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(crew(&["ls"]), "no crews\n");
+    let out = crew(&["new", "hello"]);
+    assert!(out.contains("> hello") && out.contains("no-such-claude"), "{out}");
+    let id = out.lines().next().unwrap().strip_prefix("crew ").unwrap();
+    assert!(crew(&["ls"]).contains(id));
+    assert!(crew(&["say", id, "again"]).contains("> again"));
+    let log = crew(&["log", id]);
+    assert!(log.contains("> hello") && log.contains("> again"), "{log}");
+    crew(&["stop", id]);
+    let out = frag_cmd(root.path()).args(["crew", "answer", id, "7", "once"]).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no open question 7"), "{out:?}");
 }
 
 #[test]
@@ -160,7 +173,8 @@ fn no_code_path_writes_agent_configs() {
     let ok_commands: Vec<Vec<&str>> = vec![
         vec!["--help"],
         vec!["--version"],
-        vec!["crew"],
+        vec!["crew", "new"],
+        vec!["crew", "ls"],
         vec!["setup", "--undo"],
         vec!["index"],
         vec!["index", "--full"],

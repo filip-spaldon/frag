@@ -46,7 +46,11 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   agent, model, effort, access, run rule and job. The old `[crew]` table is ignored with a notice.
 - Crew drivers for Claude, Codex and Agy report permission prompts, refusals, command exit codes,
   background tasks and role token usage. Lean Claude and Codex roles keep frag's MCP tools and
-  suppress foreign servers. The rebuilt crew is still being wired up.
+  suppress foreign servers.
+- Crews run again: `frag crew new|open|say|answer|ls|log|stop` works with a crew in the terminal, also on top of an
+  ordinary session (`--session`). The Coordinator does small things itself and asks before it leaves the project; you allow
+  a command once or until the crew ends, or say no with a reason, and what was refused or failed stays listed. One answer per
+  message. A crew survives crashes, kills and used up quotas and takes images. Its window follows.
 - The five crew modes mean the same in Claude, Codex and Agy: frag decides before every tool. Settings → Crew and
   `frag doctor` list the user's own allow rules of Codex and Agy that no mode can stop, with a warning for those that
   publish or delete.
@@ -114,9 +118,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   cut. A handoff also names the background commands that were not seen to end.
 
 ### Removed
-- The old Crew engine, console, role settings and client-side crew snapshot sharing are paused
-  for the rebuild. `frag crew` prints the rebuild status. Ordinary sessions remain available,
-  in the new store.
+- The old Crew engine, console, role settings and client-side crew snapshot sharing. Ordinary sessions
+  remain available, in the new store.
 - Private frag agent-home syncing (`env.rs`), the shared-layer renderer (`render.rs`),
   `frag render`, `frag login`, `frag claude|codex|agy`, and the Settings tabs for Skills,
   Subagents, Plugins and MCP.

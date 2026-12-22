@@ -9,6 +9,8 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_LINE: usize = 4 << 20;
+/// A message to the agent, with ten images of 5 MB in base64.
+const MAX_SENT: usize = 72 << 20;
 const MAX_STDERR: usize = 16 << 10;
 /// Stderr read at once. A program that never stops writing must not hold up its role.
 const MAX_DRAIN: usize = 1 << 20;
@@ -83,7 +85,7 @@ impl JsonChild {
 
     pub fn send(&mut self, value: &Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(value)?;
-        ensure!(bytes.len() < MAX_LINE, "outgoing role frame exceeds {MAX_LINE} bytes");
+        ensure!(bytes.len() < MAX_SENT, "outgoing role frame exceeds {MAX_SENT} bytes");
         bytes.push(b'\n');
         let result = self.write(&bytes);
         if let Err(error) = &result { self.fail(format!("{error:#}")); }

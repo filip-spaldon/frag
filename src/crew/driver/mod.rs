@@ -3,13 +3,15 @@
 mod agy;
 mod claude;
 mod codex;
+mod limits;
+#[cfg(test)]
 pub mod mock;
 mod process;
 
 #[cfg(test)]
 mod tests;
 
-use super::{Tokens, def::{Mode, RoleDef}, policy::{OwnedKind, OwnedRequest, Verdict}};
+use super::{Tokens, images, def::{Mode, RoleDef}, policy::{OwnedKind, OwnedRequest, Verdict}};
 use crate::config::{Config, Paths};
 use crate::model::AgentKind;
 use anyhow::{Context, Result, ensure};
@@ -17,7 +19,7 @@ use process::{Item, JsonChild};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub type RequestId = String;
@@ -85,7 +87,21 @@ pub struct BackgroundTask {
 pub struct AgentCommand { pub name: String, pub about: String }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TurnInput { pub text: String }
+pub struct TurnInput {
+    pub text: String,
+    /// Copies made by `images::keep`.
+    pub images: Vec<PathBuf>,
+}
+
+impl<T: Into<String>> From<T> for TurnInput {
+    fn from(text: T) -> Self { Self { text: text.into(), images: Vec::new() } }
+}
+
+/// A turn's text behind what frag adds to it, marked so that the history shows only the text.
+fn prefaced(notes: [&str; 2], text: &str) -> String {
+    let notes = notes.into_iter().filter(|note| !note.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+    if notes.is_empty() { text.into() } else { format!("{}\n\n{text}", crate::noise::crew_note(&notes)) }
+}
 
 /// When a new mode is in force. frag's own policy uses it from the next request in any case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,13 +138,16 @@ pub enum DriverEvent {
     Thinking(String),
     ToolStart { id: String, name: String, summary: String },
     ToolEnd { id: String, ok: bool, summary: String },
-    FileChange { path: String },
+    /// `content`: all that an edit tool wrote, if the agent says so.
+    FileChange { path: String, content: Option<String> },
     SubagentStarted { native_id: String, name: String },
     Request { id: RequestId, request: OwnedRequest },
     PermissionCancelled { id: RequestId },
     Refused { what: String, reason: String },
     CommandEnd { line: String, exit: i32, tail: String },
     BackgroundChanged,
+    /// The turn ended because the quota is used up, until then (seconds since 1970) if the agent says so.
+    RateLimited { resets_at: Option<i64> },
     Usage { new: u64, cached: u64, out: u64 },
     TurnDone { text: String, refused: bool },
     Exited { code: Option<i32>, error: Option<String> },
@@ -167,7 +186,7 @@ pub fn models(agent: AgentKind) -> Result<Vec<crate::live::ModelInfo>> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RoleServers { pub program: std::path::PathBuf }
+pub(crate) struct RoleServers { pub program: PathBuf }
 
 impl RoleServers {
     pub(crate) fn stdio(&self, role: &RoleStart<'_>) -> Value {

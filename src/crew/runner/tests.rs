@@ -1,0 +1,483 @@
+use super::*;
+use crate::crew::db::{Card, Command, Decision, Event, Fate, JobState, Kind, Scope};
+use crate::crew::def::{COORDINATOR, Mode, RoleDef, RunRule};
+use crate::crew::driver::mock::{Agents, Step, command, done, ended, say};
+use crate::crew::driver::{self as agents, BackgroundTask, DriverEvent};
+use crate::crew::policy::OwnedKind;
+use crate::model::AgentKind;
+use crate::noise;
+use serde_json::json;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command as Program;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+mod cli;
+mod permissions;
+mod quota;
+mod restart;
+mod roles;
+
+const MINUTE: i64 = 60_000;
+
+/// A crew of scripted agents in a git project of a temporary home.
+struct Crew {
+    _home: Option<tempfile::TempDir>,
+    paths: Paths,
+    project: PathBuf,
+    agents: Agents,
+    clock: Arc<AtomicI64>,
+    store: Store,
+    runner: Option<Runner>,
+    session: String,
+}
+
+/// The default crew with the given mode, and without the roles that check changes.
+fn crew_without_checks(mode: Mode) -> CrewDef {
+    let mut def = CrewDef { mode, ..CrewDef::built_in() };
+    def.roles.retain(|_, role| role.run == RunRule::OnRequest);
+    def
+}
+
+impl Crew {
+    fn new() -> Self { Self::with(crew_without_checks(Mode::Auto)) }
+
+    fn with(def: CrewDef) -> Self {
+        let mut crew = Self::home();
+        crew.open(def, None).unwrap();
+        crew
+    }
+
+    /// The home and the project, before any crew.
+    fn home() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let project = root.join("Projects/app");
+        fs::create_dir_all(project.join("tests")).unwrap();
+        for (file, text) in [("lib.rs", "fn one() {}\n"), ("tests/one.rs", "// one\n")] { fs::write(project.join(file), text).unwrap(); }
+        for args in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "start"]] {
+            assert!(Program::new("git").args(args).current_dir(&project).env("GIT_CONFIG_GLOBAL", "/dev/null").status().unwrap().success());
+        }
+        Self::at(&root, Some(home))
+    }
+
+    fn at(root: &Path, home: Option<tempfile::TempDir>) -> Self {
+        let (paths, project) = (Paths::with_home(root), root.join("Projects/app"));
+        paths.ensure().unwrap();
+        let (store, agents) = (Store::open(&paths.db).unwrap(), Agents::new(&paths.db));
+        let clock = Arc::new(AtomicI64::new(crate::model::now_ms()));
+        Crew { _home: home, paths, project, agents, clock, store, runner: None, session: String::new() }
+    }
+
+    fn open(&mut self, def: CrewDef, session: Option<&str>) -> Result<()> {
+        let runner = Runner::create(Store::open(&self.paths.db)?, &self.paths, def, "default", session, &self.project)?;
+        self.hold(runner);
+        Ok(())
+    }
+
+    fn hold(&mut self, mut runner: Runner) {
+        let (agents, clock) = (self.agents.clone(), self.clock.clone());
+        runner.start = Box::new(move |role| agents.start(role));
+        runner.clock = Box::new(move || clock.load(Ordering::Relaxed));
+        self.session = runner.session().to_owned();
+        self.runner = Some(runner);
+    }
+
+    /// frag dies: nothing is written any more.
+    fn kill(&mut self) { self.runner = None; }
+
+    fn restore(&mut self) {
+        self.kill();
+        let runner = Runner::restore(Store::open(&self.paths.db).unwrap(), &self.paths, &self.session).unwrap();
+        self.hold(runner);
+    }
+
+    /// Steps until nothing moves any more.
+    fn run(&mut self) -> State {
+        for _ in 0..500 {
+            if let Progress::Rests(state) = self.runner.as_mut().expect("a runner").step().unwrap() { return state; }
+        }
+        panic!("the crew never rests");
+    }
+
+    fn tell(&mut self, command: Command) -> State {
+        let id = db::send(&self.store.conn, &self.session, &command).unwrap();
+        let state = self.run();
+        assert_eq!(db::fate(&self.store.conn, id).unwrap(), Fate::Applied, "{command:?}");
+        state
+    }
+
+    fn refused(&mut self, command: Command) -> String {
+        let id = db::send(&self.store.conn, &self.session, &command).unwrap();
+        self.run();
+        match db::fate(&self.store.conn, id).unwrap() {
+            Fate::Refused(why) => why,
+            other => panic!("{command:?} was {other:?}"),
+        }
+    }
+
+    fn say(&mut self, text: &str) -> State { self.tell(Command::Message(text.into())) }
+
+    fn events(&self, kind: Kind) -> Vec<Event> {
+        db::events(&self.store.conn, &self.session, 0).unwrap().into_iter().filter(|event| event.kind == kind).collect()
+    }
+
+    fn texts(&self, kind: Kind) -> Vec<String> { self.events(kind).into_iter().map(|event| event.text).collect() }
+
+    fn answers(&self) -> Vec<String> { self.texts(Kind::Answer) }
+
+    fn cards(&self) -> Vec<(i64, String, Card)> { db::cards(&self.store.conn, &self.session).unwrap() }
+
+    /// The one open card, with what the role wants.
+    fn card(&self) -> (i64, String, String) {
+        match &self.cards()[..] {
+            [(id, role, Card::Permission { what, .. })] => (*id, role.clone(), what.clone()),
+            other => panic!("expected one permission card: {other:?}"),
+        }
+    }
+
+    fn allow(&mut self, scope: Scope) -> State {
+        let (request, ..) = self.card();
+        self.tell(Command::Decide { request, decision: Decision::Allow, scope })
+    }
+
+    fn deny(&mut self, reason: &str) -> State {
+        let (request, ..) = self.card();
+        self.tell(Command::Decide { request, decision: Decision::Deny { reason: reason.into() }, scope: Scope::Once })
+    }
+
+    fn job(&self, id: i64) -> db::Job { db::job(&self.store.conn, &self.session, id).unwrap() }
+
+    fn jobs(&self) -> usize { db::jobs(&self.store.conn, &self.session).unwrap().len() }
+
+    fn open_items(&self) -> Vec<String> {
+        db::open_items(&self.store.conn, &self.session).unwrap().into_iter().flat_map(|(_, items)| items).collect()
+    }
+
+    /// Writes a file when the agent gets there.
+    fn writes(&self, file: impl AsRef<Path>, text: &'static str) -> Step {
+        let path = self.project.join(file);
+        Step::Do(Box::new(move || fs::write(path, text).unwrap()))
+    }
+
+    fn pass(&self, ms: i64) { self.clock.fetch_add(ms, Ordering::Relaxed); }
+}
+
+fn give(role: &str, instruction: &str) -> Step { Step::Call("crew_run", json!({"role":role,"instruction":instruction})) }
+
+fn report(status: &str, did: &str) -> Step {
+    let why = if status == "done" { "" } else { "it stopped there" };
+    Step::Call("crew_report", json!({"status":status,"did":did,"why":why}))
+}
+
+fn changed(path: &Path) -> Step { Step::Event(DriverEvent::FileChange { path: path.to_string_lossy().into_owned(), content: None }) }
+
+/// The text without what frag marks as its own.
+fn own_words(text: &str) -> String { noise::user_text(text) }
+
+#[test]
+fn a_question_is_answered_without_other_roles() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [say("I look."), say("Two files."), done("Two files.")]);
+    assert_eq!(crew.say("how many files?"), State::Idle);
+    assert_eq!(crew.answers(), ["Two files."]);
+    assert_eq!(crew.texts(Kind::Said), ["I look."]);
+    assert_eq!(crew.jobs(), 0);
+    let world = crew.agents.world();
+    assert_eq!(world.started.len(), 1);
+    assert_eq!(world.sent[0].1.text, "how many files?");
+}
+
+/// The user got one result in three roles, in two languages.
+#[test]
+fn all_results_come_in_one_message_and_get_one_answer() {
+    let mut crew = Crew::with(CrewDef::built_in());
+    crew.agents.turn(COORDINATOR, [give("executor", "add the function"), say("I gave it to the Executor."), done("I gave it to the Executor.")]);
+    crew.agents.turn("executor", [crew.writes("lib.rs", "fn one() {}\nfn two() {}\n"), changed(&crew.project.join("lib.rs")),
+        report("done", "Added two()."), done("Done, in English.")]);
+    crew.agents.turn("tester", [report("done", "All tests pass."), done("")]);
+    crew.agents.turn("reviewer", [report("done", "No findings."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Hotovo, testy presli.")]);
+    assert_eq!(crew.say("pridaj funkciu two"), State::Idle);
+    assert_eq!(crew.answers(), ["Hotovo, testy presli."]);
+    let results = crew.agents.sent(COORDINATOR).pop().unwrap();
+    for part in ["executor: done", "Added two().", "M ", "lib.rs", "All tests pass.", "No findings.", "pridaj funkciu two"] {
+        assert!(results.contains(part), "{part} is missing: {results}");
+    }
+    assert!(noise::only_crew_notes(&results));
+    let job = &crew.agents.sent("executor")[0];
+    assert!(job.contains("pridaj funkciu two") && job.contains("add the function"), "{job}");
+    assert!(crew.agents.sent("tester")[0].contains("crew_diff"));
+    assert_eq!(crew.texts(Kind::Result), ["Added two().", "No findings.", "All tests pass."]);
+}
+
+#[test]
+fn a_role_without_a_report_counts_as_partial() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+    crew.agents.turn("executor", [Step::Event(DriverEvent::TextDelta("I did ".into())), Step::Event(DriverEvent::TextDelta("half.".into()))]);
+    crew.agents.turn(COORDINATOR, [done("Half of it.")]);
+    crew.say("go");
+    let job = crew.job(1);
+    assert_eq!(job.state, JobState::Partial);
+    assert_eq!(job.report.unwrap().did, "I did half.");
+    assert_eq!(crew.open_items(), ["executor: partial"]);
+}
+
+#[test]
+fn a_failed_turn_is_an_error_and_no_answer() {
+    let fails = |why: &str| [Step::Event(DriverEvent::ProtocolError(why.into())), done(why)];
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, fails("API error 500"));
+    assert_eq!(crew.say("hello"), State::Idle);
+    assert_eq!((crew.answers().len(), crew.texts(Kind::Error)), (0, vec!["API error 500".to_owned()]));
+    crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+    crew.agents.turn("executor", fails("overloaded"));
+    crew.agents.turn(COORDINATOR, []);
+    crew.say("go");
+    assert_eq!(crew.open_items(), ["executor: partial: overloaded"]);
+    assert_eq!(crew.texts(Kind::Notice), ["The Coordinator ended without an answer."]);
+}
+
+#[test]
+fn messages_reach_the_next_turn_once_and_word_for_word() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![done("one")])]);
+    crew.agents.turn(COORDINATOR, [done("two")]);
+    assert_eq!(crew.say("first"), State::NeedsYou);
+    crew.say("  same\ntext ");
+    crew.say("  same\ntext ");
+    assert_eq!(crew.agents.sent(COORDINATOR).len(), 1);
+    crew.allow(Scope::Once);
+    assert_eq!(crew.agents.sent(COORDINATOR)[1], "  same\ntext \n\n  same\ntext ");
+    assert_eq!(crew.answers(), ["one", "two"]);
+}
+
+#[test]
+fn a_message_holds_the_waiting_jobs_and_names_them() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "first part"), give("planner", "second part")]);
+    crew.agents.turn("executor", [Step::Ask(command("cargo install x"), vec![report("done", "One."), done("")])]);
+    crew.agents.turn(COORDINATOR, [Step::Call("crew_continue", json!({})), done("It goes on.")]);
+    crew.agents.turn("planner", [report("done", "Two."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Both are done.")]);
+    crew.say("build it");
+    crew.say("how far is it?");
+    assert_eq!(crew.allow(Scope::Once), State::Idle);
+    let text = &crew.agents.sent(COORDINATOR)[1];
+    assert_eq!(own_words(text), "how far is it?");
+    assert!(text.contains("2") && text.contains("planner") && text.contains("second part"), "{text}");
+    // The job keeps the message it was given for.
+    assert!(crew.agents.sent("planner")[0].contains("build it"));
+    assert_eq!(crew.answers(), ["Both are done."]);
+}
+
+#[test]
+fn stop_ends_the_turn_and_says_what_was_not_sent() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "first"), give("planner", "second")]);
+    crew.agents.turn("executor", [Step::Wait]);
+    crew.agents.turn(COORDINATOR, [done("Yes.")]);
+    assert_eq!(crew.say("build it"), State::Works);
+    crew.say("and also this");
+    assert_eq!(crew.tell(Command::Stop), State::Idle);
+    let (sent, not_sent) = (crew.events(Kind::User), crew.events(Kind::NotSent));
+    assert_eq!(not_sent.iter().map(|event| event.parent).collect::<Vec<_>>(), [Some(sent[1].id)]);
+    assert_eq!([crew.job(1).state, crew.job(2).state], [JobState::Stopped, JobState::Stopped]);
+    crew.say("are you there?");
+    let text = &crew.agents.sent(COORDINATOR)[1];
+    assert_eq!(own_words(text), "are you there?");
+    assert!(text.contains("stopped") && text.contains("first"), "{text}");
+    assert_eq!(crew.answers(), ["Yes."]);
+}
+
+#[test]
+fn the_user_decides_about_a_fourth_round() {
+    let mut crew = Crew::new();
+    for round in 0..4 {
+        crew.agents.turn(COORDINATOR, [give("executor", "again"), done("")]);
+        if round < 3 { crew.agents.turn("executor", [report("done", "Once more."), done("")]); }
+    }
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    let cards = crew.cards();
+    let [(request, _, Card::Rounds)] = &cards[..] else { panic!("{cards:?}") };
+    crew.agents.turn("executor", [report("done", "The last time."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Enough.")]);
+    assert_eq!(crew.tell(Command::Decide { request: *request, decision: Decision::Allow, scope: Scope::Once }), State::Idle);
+    assert_eq!(crew.answers(), ["Enough."]);
+}
+
+#[test]
+fn a_question_of_the_coordinator_waits_for_the_user() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [Step::Call("crew_ask", json!({"question":"Which one?","options":["a","b"]})), done("I asked.")]);
+    crew.agents.turn(COORDINATOR, [done("a it is.")]);
+    assert_eq!(crew.say("take one"), State::NeedsYou);
+    let question = crew.events(Kind::Question).pop().unwrap();
+    assert_eq!((question.text.as_str(), &question.payload["options"]), ("Which one?", &json!(["a", "b"])));
+    assert!(crew.answers().is_empty());
+    assert_eq!(crew.say("a"), State::Idle);
+    assert_eq!(crew.answers(), ["a it is."]);
+}
+
+#[test]
+fn a_question_of_a_role_goes_to_the_coordinator() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "name the file")]);
+    crew.agents.turn("executor", [Step::Call("crew_ask", json!({"question":"Which name?"})), report("done", "I wait."), done("")]);
+    crew.agents.turn(COORDINATOR, [give("executor", "name it lib.rs")]);
+    crew.agents.turn("executor", [report("done", "Named."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("It is lib.rs.")]);
+    assert_eq!(crew.say("name it"), State::Idle, "the user is not asked");
+    assert_eq!([crew.job(1).state, crew.job(2).state], [JobState::Partial, JobState::Done]);
+    assert!(crew.agents.sent(COORDINATOR)[1].contains("Which name?"));
+    assert!(crew.texts(Kind::Question).is_empty());
+    assert_eq!(crew.answers(), ["It is lib.rs."]);
+    let started = crew.agents.world().started.iter().filter(|start| start.role == "executor").count();
+    assert_eq!(started, 1, "the same agent goes on");
+}
+
+#[test]
+fn images_go_with_their_message_as_private_copies() {
+    let mut crew = Crew::new();
+    let shot = crew.project.join("shot.gif");
+    fs::write(&shot, b"GIF89a\x01\0\x01\0").unwrap();
+    crew.agents.turn(COORDINATOR, [done("A pixel.")]);
+    crew.agents.turn(COORDINATOR, [done("Nothing new.")]);
+    crew.tell(Command::Images { text: "what is this?".into(), images: vec![shot.clone()] });
+    fs::remove_file(&shot).unwrap();
+    crew.say("and now?");
+    let sent: Vec<Vec<PathBuf>> = crew.agents.world().sent.iter().map(|(_, turn)| turn.images.clone()).collect();
+    assert_eq!((sent[0].len(), sent[1].len()), (1, 0));
+    assert!(sent[0][0].starts_with(&crew.paths.data_dir) && sent[0][0].exists());
+    let many = vec![shot; 11];
+    assert!(crew.refused(Command::Images { text: String::new(), images: many }).contains("10"));
+}
+
+#[test]
+fn only_a_silent_turn_is_a_stall() {
+    let tool = |end: bool| Step::Event(if end { DriverEvent::ToolEnd { id: "1".into(), ok: true, summary: String::new() } }
+        else { DriverEvent::ToolStart { id: "1".into(), name: "Bash".into(), summary: "cargo test".into() } });
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [tool(false), Step::Wait]);
+    assert_eq!(crew.say("test it"), State::Works);
+    // A running tool may take as long as it wants.
+    crew.pass(600 * MINUTE);
+    assert_eq!(crew.run(), State::Works);
+    crew.tell(Command::Stop);
+
+    crew.agents.turn(COORDINATOR, [Step::Wait]);
+    crew.say("again");
+    // A computer that slept has not waited.
+    crew.pass(600 * MINUTE);
+    assert_eq!(crew.run(), State::Works);
+    let rests: Vec<State> = (0..10).map(|_| { crew.pass(MINUTE); crew.run() }).collect();
+    assert_eq!((rests[7], rests[9]), (State::Works, State::Paused));
+    assert!(crew.texts(Kind::Notice).last().unwrap().contains("10 minutes"));
+    assert!(crew.agents.world().alive.is_empty());
+    crew.agents.turn(COORDINATOR, [done("Now it is.")]);
+    assert_eq!(crew.tell(Command::Pause(false)), State::Idle);
+    assert!(crew.agents.sent(COORDINATOR).last().unwrap().contains("again"));
+    assert_eq!(crew.answers().last().unwrap(), "Now it is.");
+}
+
+#[test]
+fn a_turn_the_agent_starts_itself_is_a_turn_of_the_role() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [done("Started."), Step::Event(DriverEvent::TurnStarted), say("The build passed."), done("The build passed.")]);
+    assert_eq!(crew.say("build in the background"), State::Idle);
+    assert_eq!(crew.answers(), ["Started.", "The build passed."]);
+    crew.agents.turn(COORDINATOR, [done("Yes.")]);
+    crew.say("still there?");
+    assert_eq!(crew.answers().len(), 3);
+}
+
+#[test]
+fn a_job_goes_on_when_the_task_it_waits_for_ends() {
+    let task = |running| BackgroundTask { id: "b1".into(), title: "cargo test".into(), running, ok: Some(true) };
+    let mut crew = Crew::new();
+    crew.agents.world().tasks.insert("executor".into(), vec![task(true)]);
+    let changed = || Step::Event(DriverEvent::BackgroundChanged);
+    let waits = json!({"status":"partial","did":"Started the tests.","why":"they run","waits_for":["b1", "unknown"]});
+    let agents = crew.agents.clone();
+    let end = Step::Do(Box::new(move || { agents.world().tasks.insert("executor".into(), vec![task(false)]); }));
+    crew.agents.turn(COORDINATOR, [give("executor", "test it")]);
+    crew.agents.turn("executor", [changed(), Step::Call("crew_report", waits), done(""), end, changed()]);
+    crew.agents.turn("executor", [report("done", "Tests passed."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Passed.")]);
+    assert_eq!(crew.say("go"), State::Idle);
+    assert!(crew.agents.sent("executor")[1].contains("b1"));
+    assert_eq!(crew.job(1).state, JobState::Done);
+    assert_eq!(crew.answers(), ["Passed."]);
+}
+
+#[test]
+fn tokens_are_counted_and_never_stop_a_crew() {
+    let usage = || Step::Event(DriverEvent::Usage { new: 900_000_000, cached: 7, out: 5 });
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [usage(), give("executor", "a lot")]);
+    crew.agents.turn("executor", [usage(), usage(), report("done", "A lot."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Fine.")]);
+    assert_eq!(crew.say("go"), State::Idle);
+    let tokens = crew.job(1).seen.tokens;
+    assert_eq!((tokens.new, tokens.cached, tokens.out), (1_800_000_000, 14, 10));
+    let total: i64 = crew.store.conn.query_row("SELECT SUM(tokens_new) FROM crew_roles WHERE session_id=?1", [&crew.session], |row| row.get(0)).unwrap();
+    assert_eq!(total, 2_700_000_000);
+}
+
+#[test]
+fn commands_of_an_earlier_runner_are_not_applied() {
+    let mut crew = Crew::new();
+    let old = db::send(&crew.store.conn, &crew.session, &Command::Message("old".into())).unwrap();
+    crew.restore();
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!(db::fate(&crew.store.conn, old).unwrap(), Fate::Cancelled);
+    assert!(crew.agents.world().sent.is_empty());
+    let back = db::send(&crew.store.conn, &crew.session, &Command::Message("no".into())).unwrap();
+    assert!(db::cancel(&crew.store.conn, back).unwrap());
+    crew.run();
+    assert!(!db::cancel(&crew.store.conn, back).unwrap());
+    assert!(crew.agents.world().sent.is_empty());
+    // Taken once, whatever happens next.
+    let taken = db::send(&crew.store.conn, &crew.session, &Command::Stop).unwrap();
+    assert_eq!(db::take(&crew.store.conn, &crew.session).unwrap(), Some((taken, Command::Stop)));
+    assert_eq!(db::take(&crew.store.conn, &crew.session).unwrap(), None);
+}
+
+#[test]
+fn finish_and_drop_end_every_agent() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "wait")]);
+    crew.agents.turn("executor", [Step::Wait]);
+    crew.say("go");
+    assert_eq!(crew.agents.world().alive.len(), 2);
+    assert_eq!(crew.tell(Command::Finish), State::Done);
+    assert!(crew.agents.world().alive.is_empty());
+    crew.agents.turn(COORDINATOR, [Step::Wait]);
+    crew.restore();
+    crew.say("once more");
+    assert_eq!(crew.agents.world().alive.len(), 1);
+    crew.kill();
+    assert!(crew.agents.world().alive.is_empty());
+}
+
+#[test]
+fn undo_brings_a_file_outside_git_back() {
+    let mut crew = Crew::new();
+    let file = crew.paths.home.join(".profile");
+    fs::write(&file, "old\n").unwrap();
+    let edit = OwnedKind::Edit(vec![file.clone()]);
+    let wrote = Step::Event(DriverEvent::FileChange { path: file.to_string_lossy().into_owned(), content: Some("new\n".into()) });
+    crew.agents.turn(COORDINATOR, [Step::Ask(edit, vec![crew.writes(&file, "new\n"), wrote, done("Changed.")])]);
+    assert_eq!(crew.say("change my profile"), State::NeedsYou);
+    crew.allow(Scope::Once);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
+    let changes = crew.events(Kind::Changes).pop().unwrap();
+    assert_eq!(changes.payload["files"][0]["path"], json!(file));
+    assert_eq!(changes.payload["files"][0]["undo"], "Yes", "an edit tool wrote it");
+    let turn = changes.parent.unwrap();
+    crew.tell(Command::Undo { turn, path: file.clone() });
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
+    assert!(crew.refused(Command::Undo { turn, path: crew.project.join("lib.rs") }).contains("git"));
+}

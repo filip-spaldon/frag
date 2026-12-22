@@ -47,8 +47,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Crew rebuild status
-    Crew,
+    /// Work with crews: roles of several agents behind one Coordinator
+    Crew {
+        #[command(subcommand)]
+        command: crew::cli::CrewCmd,
+    },
     /// List sessions
     Ls {
         #[arg(long)]
@@ -457,10 +460,7 @@ pub fn run() -> Result<()> {
     }));
     let cli = Cli::parse();
     match cli.cmd {
-        Some(Cmd::Crew) => {
-            println!("the crew is being rebuilt");
-            Ok(())
-        }
+        Some(Cmd::Crew { command }) => crew::cli::run(command),
         Some(Cmd::Index { full }) => cli::index(full),
         Some(Cmd::Import { agent, list, all, id }) => {
             if !list && id.is_none() {

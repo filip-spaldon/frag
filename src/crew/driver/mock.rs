@@ -1,88 +1,209 @@
-//! Recorded driver events for runner tests. No subprocess or agent home is needed.
+//! Agents made of scripts, for the tests of the runner: no process and no agent home.
 
 use super::*;
+use crate::crew::calls::{self, Caller};
+use crate::store::Store;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct Script(pub BTreeMap<String, Vec<Vec<DriverEvent>>>);
+pub enum Step {
+    Event(DriverEvent),
+    /// A permission request, and what the agent does once it is allowed.
+    Ask(OwnedKind, Vec<Step>),
+    /// A tool of `frag mcp --crew`, called as the role's process does it.
+    Call(&'static str, Value),
+    /// What the agent does on the disk.
+    Do(Box<dyn FnOnce() + Send>),
+    /// Nothing more, until the turn is interrupted.
+    Wait,
+}
+
+pub fn say(text: &str) -> Step { Step::Event(DriverEvent::Message(text.into())) }
+
+pub fn done(text: &str) -> Step { Step::Event(DriverEvent::TurnDone { text: text.into(), refused: false }) }
+
+pub fn command(line: &str) -> OwnedKind { OwnedKind::Command(line.into()) }
+
+pub fn ended(line: &str, exit: i32, tail: &str) -> Step {
+    Step::Event(DriverEvent::CommandEnd { line: line.into(), exit, tail: tail.into() })
+}
+
+/// How the process of a role was started.
+#[derive(Clone, Debug)]
+pub struct Started {
+    pub role: String,
+    pub def: RoleDef,
+    pub mode: Mode,
+    pub resume: Option<String>,
+    pub prompt: String,
+}
 
 #[derive(Default)]
-pub struct MockDriver {
-    turns: VecDeque<Vec<DriverEvent>>,
-    events: VecDeque<DriverEvent>,
+pub struct World {
+    turns: BTreeMap<String, VecDeque<Vec<Step>>>,
+    pub started: Vec<Started>,
+    pub sent: Vec<(String, TurnInput)>,
+    pub decisions: Vec<Decision>,
+    /// What the tools of the crew answered.
+    pub replies: Vec<Result<String, String>>,
+    /// The roles whose process runs.
+    pub alive: Vec<String>,
+    /// Native sessions that cannot be resumed.
+    pub gone: BTreeSet<String>,
+    pub tasks: BTreeMap<String, Vec<BackgroundTask>>,
+    sessions: usize,
+}
+
+#[derive(Clone)]
+pub struct Agents {
+    world: Arc<Mutex<World>>,
+    db: PathBuf,
+}
+
+impl Agents {
+    pub fn new(db: &Path) -> Self { Self { world: Arc::default(), db: db.to_owned() } }
+
+    pub fn world(&self) -> MutexGuard<'_, World> { self.world.lock().unwrap() }
+
+    /// What a role does in its next turn that has no script yet.
+    pub fn turn(&self, role: &str, steps: impl IntoIterator<Item = Step>) {
+        self.world().turns.entry(role.into()).or_default().push_back(steps.into_iter().collect());
+    }
+
+    /// The texts of a role's turns.
+    pub fn sent(&self, role: &str) -> Vec<String> {
+        self.world().sent.iter().filter(|(name, _)| name == role).map(|(_, turn)| turn.text.clone()).collect()
+    }
+
+    pub fn start(&self, role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
+        let mut world = self.world();
+        world.started.push(Started { role: role.role.into(), def: role.def.clone(), mode: role.mode,
+            resume: role.resume.map(str::to_owned), prompt: role.prompt.into() });
+        ensure!(!role.resume.is_some_and(|id| world.gone.contains(id)), "no such session");
+        world.alive.push(role.role.into());
+        world.sessions += 1;
+        let native_id = role.resume.map_or_else(|| format!("mock-{}-{}", role.role, world.sessions), str::to_owned);
+        let caller = Caller { session: role.session.into(), role: role.role.into(), driver: role.driver_id.into() };
+        Ok(Box::new(MockDriver { agents: self.clone(), agent: role.def.agent, caller, cwd: role.cwd.to_owned(),
+            steps: [Step::Event(DriverEvent::Ready { native_id: native_id.clone() })].into(), native_id, active: false,
+            pending: None, asked: 0 }))
+    }
+}
+
+struct MockDriver {
+    agents: Agents,
+    agent: AgentKind,
+    caller: Caller,
+    cwd: PathBuf,
     native_id: String,
-    pending: Option<(RequestId, OwnedRequest)>,
-    refused: bool,
+    steps: VecDeque<Step>,
+    active: bool,
+    pending: Option<(RequestId, Vec<Step>)>,
+    asked: usize,
 }
 
 impl MockDriver {
-    pub fn from_script(script: &Script, role: &str, cursor: usize) -> Self {
-        Self {
-            turns: script.0.get(role).into_iter().flatten().skip(cursor).cloned().collect(),
-            native_id: format!("mock-{role}"),
-            ..Self::default()
-        }
+    fn begin(&mut self, turn: TurnInput) -> Result<()> {
+        ensure!(!self.active, "mock turn is still active");
+        let mut world = self.agents.world();
+        let steps = world.turns.get_mut(&self.caller.role).and_then(VecDeque::pop_front)
+            .with_context(|| format!("no script for this turn of {}: {}", self.caller.role, turn.text))?;
+        world.sent.push((self.caller.role.clone(), turn));
+        self.active = true;
+        self.steps.push_back(Step::Event(DriverEvent::TurnStarted));
+        self.steps.extend(steps);
+        Ok(())
+    }
+
+    fn event(&mut self, event: DriverEvent) -> DriverEvent {
+        if matches!(event, DriverEvent::TurnDone { .. } | DriverEvent::Exited { .. }) { self.active = false; }
+        event
     }
 }
 
 impl Driver for MockDriver {
-    fn send(&mut self, _: TurnInput) -> Result<()> {
-        ensure!(self.events.is_empty() && self.pending.is_none(), "mock turn is still active");
-        let events = self.turns.pop_front().context("mock script exhausted")?;
-        self.refused = false;
-        self.events.push_back(DriverEvent::Ready { native_id: self.native_id.clone() });
-        self.events.push_back(DriverEvent::TurnStarted);
-        self.events.extend(events);
-        if !matches!(self.events.back(), Some(DriverEvent::TurnDone { .. } | DriverEvent::Exited { .. })) {
-            self.events.push_back(DriverEvent::TurnDone { text: String::new(), refused: false });
-        }
-        Ok(())
-    }
+    fn send(&mut self, turn: TurnInput) -> Result<()> { self.begin(turn) }
 
     fn interrupt(&mut self) -> Result<()> {
-        self.events.clear();
-        if let Some((id, _)) = self.pending.take() {
-            self.events.push_back(DriverEvent::PermissionCancelled { id });
-        }
-        self.events.push_back(DriverEvent::TurnDone { text: String::new(), refused: self.refused });
+        if !self.active { return Ok(()); }
+        self.steps.clear();
+        if let Some((id, _)) = self.pending.take() { self.steps.push_back(Step::Event(DriverEvent::PermissionCancelled { id })); }
+        self.steps.push_back(done(""));
         Ok(())
     }
 
     fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
-        let Some((pending, _)) = &self.pending else { anyhow::bail!("no pending mock request") };
-        ensure!(pending == id, "unknown mock request {id}");
-        if decision == Decision::Ask { return Ok(Decided::Card); }
-        let (_, request) = self.pending.take().context("mock request disappeared")?;
+        ensure!(self.pending.as_ref().is_some_and(|(pending, _)| pending == id), "no open request {id}");
+        self.agents.world().decisions.push(decision.clone());
+        if decision == Decision::Ask || decision == Decision::Agent && self.agent == AgentKind::Agy { return Ok(Decided::Card); }
+        let (_, then) = self.pending.take().context("mock request disappeared")?;
         if let Decision::Deny { reason } = decision {
-            self.refused = true;
-            self.events.push_front(DriverEvent::Refused { what: format!("{:?}", request.kind), reason });
+            // A refusal ends Antigravity's turn.
+            if self.agent == AgentKind::Agy {
+                self.steps = [Step::Event(DriverEvent::TurnDone { text: String::new(), refused: true })].into();
+            }
+            self.steps.push_front(Step::Event(DriverEvent::Refused { what: id.clone(), reason }));
+        } else {
+            for step in then.into_iter().rev() { self.steps.push_front(step); }
         }
         Ok(Decided::Answered)
     }
 
-    fn set_mode(&mut self, _: Mode) -> Result<Applied> { Ok(Applied::Now) }
+    fn set_mode(&mut self, _: Mode) -> Result<Applied> {
+        Ok(match self.agent { AgentKind::Claude => Applied::Now, AgentKind::Codex => Applied::NextTurn, AgentKind::Agy => Applied::Restart })
+    }
 
-    fn background(&mut self) -> Result<Vec<BackgroundTask>> { Ok(Vec::new()) }
+    fn background(&mut self) -> Result<Vec<BackgroundTask>> {
+        Ok(self.agents.world().tasks.get(&self.caller.role).cloned().unwrap_or_default())
+    }
 
-    fn stop_background(&mut self, id: &str) -> Result<()> { anyhow::bail!("unknown mock task {id}") }
+    fn stop_background(&mut self, id: &str) -> Result<()> {
+        let mut world = self.agents.world();
+        let task = world.tasks.get_mut(&self.caller.role).and_then(|tasks| tasks.iter_mut().find(|task| task.id == id));
+        task.context("unknown mock task")?.running = false;
+        self.steps.push_back(Step::Event(DriverEvent::BackgroundChanged));
+        Ok(())
+    }
 
     fn commands(&mut self) -> Result<Vec<AgentCommand>> { Ok(Vec::new()) }
 
-    fn run_command(&mut self, name: &str, _: &str) -> Result<()> { anyhow::bail!("unknown mock command {name}") }
+    fn run_command(&mut self, name: &str, args: &str) -> Result<()> { self.begin(format!("/{name} {args}").into()) }
 
     fn native_id(&self) -> Option<&str> { Some(&self.native_id) }
 
     fn poll(&mut self) -> Result<Option<DriverEvent>> {
-        if self.pending.is_some() { return Ok(None); }
-        let mut event = self.events.pop_front();
-        match &mut event {
-            Some(DriverEvent::Request { id, request }) => self.pending = Some((id.clone(), request.clone())),
-            Some(DriverEvent::TurnDone { refused, .. }) => *refused |= self.refused,
-            _ => {}
+        while self.pending.is_none() {
+            match self.steps.pop_front() {
+                Some(Step::Event(event)) => return Ok(Some(self.event(event))),
+                Some(Step::Ask(kind, then)) => {
+                    self.asked += 1;
+                    let id = format!("request {}", self.asked);
+                    self.pending = Some((id.clone(), then));
+                    let request = OwnedRequest { kind, cwd: self.cwd.clone(), agent_note: None };
+                    return Ok(Some(DriverEvent::Request { id, request }));
+                }
+                Some(Step::Call(name, args)) => {
+                    let reply = calls::call(&Store::open(&self.agents.db)?, &self.caller, name, &args);
+                    self.agents.world().replies.push(reply.map_err(|error| format!("{error:#}")));
+                }
+                Some(Step::Do(act)) => act(),
+                Some(Step::Wait) => {
+                    self.steps.push_front(Step::Wait);
+                    return Ok(None);
+                }
+                None if self.active => return Ok(Some(self.event(DriverEvent::TurnDone { text: String::new(), refused: false }))),
+                None => return Ok(None),
+            }
         }
-        Ok(event)
+        Ok(None)
     }
 
     fn shutdown(self: Box<Self>) -> Result<()> { Ok(()) }
+}
+
+impl Drop for MockDriver {
+    fn drop(&mut self) {
+        let mut world = self.agents.world();
+        if let Some(at) = world.alive.iter().position(|role| *role == self.caller.role) { world.alive.remove(at); }
+    }
 }

@@ -5,7 +5,6 @@ use crate::adapters::codex::{role_mode, turn_mode};
 use crate::crew::def::Access;
 use anyhow::bail;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::process::Command;
 
 const RECENT: usize = 512;
@@ -42,6 +41,8 @@ pub(super) struct CodexDriver {
     subagents: bool,
     resume_usage: bool,
     totals: BTreeMap<String, Tokens>,
+    /// The user's quota windows, as Codex reports them between its other messages.
+    quota: Value,
     turn: Option<Turn>,
     control: BTreeSet<u64>,
     /// The start of a turn that ended before Codex confirmed it.
@@ -71,8 +72,11 @@ impl CodexDriver {
         let reply = rpc.call(method, params, START_TIMEOUT)?;
         let thread = nonempty(&reply["thread"]["id"]).context("Codex did not return a thread id")?;
         ensure!(role.resume.is_none_or(|id| id == thread), "Codex resumed another thread");
-        rpc.call("thread/name/set", json!({"threadId":thread,"name":format!("crew {} · {}", role.session, role.role)}),
-            CONTROL_TIMEOUT)?;
+        // A resumed thread keeps its name: it can be one of the user's.
+        if role.resume.is_none() {
+            rpc.call("thread/name/set", json!({"threadId":thread,"name":format!("crew {} · {}", role.session, role.role)}),
+                CONTROL_TIMEOUT)?;
+        }
         let mut driver = Self::new(rpc, thread.into(), cwd, role);
         if role.resume.is_some() { driver.resume_prompt = role.prompt.into(); }
         driver.events.push_back(DriverEvent::Ready { native_id: thread.into() });
@@ -83,7 +87,7 @@ impl CodexDriver {
         Self { rpc, thread, cwd, children: BTreeMap::new(), access: role.def.access, mode: role.mode,
             limits: role_mode(role.mode, role.def.access),
             subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
-            turn: None, control: BTreeSet::new(), late_start: None, events: VecDeque::new(), pending: BTreeMap::new(),
+            quota: Value::Null, turn: None, control: BTreeSet::new(), late_start: None, events: VecDeque::new(), pending: BTreeMap::new(),
             requests: VecDeque::new(), completed: VecDeque::new(), edits: BTreeMap::new(),
             terminals: BTreeMap::new(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new() }
     }
@@ -144,6 +148,9 @@ impl CodexDriver {
                     self.events.push_back(DriverEvent::PermissionCancelled { id });
                 }
             }
+            "account/rateLimits/updated" => self.quota = params["rateLimits"].clone(),
+            // The end of the turn says it again.
+            "error" if limited(&params["error"]) => {}
             "error" if params["willRetry"] != true => {
                 if let Some(message) = nonempty(&params["error"]["message"]) {
                     self.events.push_back(DriverEvent::ProtocolError(message.into()));
@@ -214,7 +221,11 @@ impl CodexDriver {
             }
             self.events.push_back(DriverEvent::PermissionCancelled { id });
         }
-        if frame["status"] == "failed" {
+        if frame["status"] == "failed" && limited(&frame["error"]) {
+            let now = chrono::Utc::now().timestamp();
+            let resets_at = limits::exhausted(&self.quota).filter(|at| *at > now);
+            self.events.push_back(DriverEvent::RateLimited { resets_at });
+        } else if frame["status"] == "failed" {
             let error = nonempty(&frame["error"]["message"]).unwrap_or("Codex turn failed");
             self.events.push_back(DriverEvent::ProtocolError(error.into()));
         }
@@ -311,7 +322,11 @@ impl CodexDriver {
             }
             "fileChange" if ok && status == "completed" => {
                 for path in file_paths(&item["changes"]).into_iter().flatten() {
-                    self.events.push_back(DriverEvent::FileChange { path: path.to_string_lossy().into_owned() });
+                    let path = path.to_string_lossy().into_owned();
+                    // For a new file the diff is the file.
+                    let new = rows(&item["changes"]).find(|change| change["path"] == path.as_str() && change["kind"]["type"] == "add");
+                    let content = new.and_then(|change| change["diff"].as_str()).map(str::to_owned);
+                    self.events.push_back(DriverEvent::FileChange { path, content });
                 }
             }
             _ => {}
@@ -380,8 +395,7 @@ impl CodexDriver {
 
     fn input(&mut self, mut input: Vec<Value>, text: String) -> Result<()> {
         ensure!(self.turn.is_none(), "Codex turn is already active");
-        let text = [self.resume_prompt.as_str(), self.refusal.trim(), &text].into_iter()
-            .filter(|section| !section.is_empty()).collect::<Vec<_>>().join("\n\n");
+        let text = prefaced([&self.resume_prompt, self.refusal.trim()], &text);
         input.push(json!({"type":"text","text":text,"text_elements":[]}));
         let limits = role_mode(self.mode, self.access);
         let mut params = if limits == self.limits { json!({}) } else { turn_mode(self.mode, self.access) };
@@ -420,7 +434,13 @@ impl CodexDriver {
 }
 
 impl Driver for CodexDriver {
-    fn send(&mut self, turn: TurnInput) -> Result<()> { self.input(Vec::new(), turn.text) }
+    fn send(&mut self, turn: TurnInput) -> Result<()> {
+        let images = turn.images.iter().map(|image| {
+            images::data(image)?;
+            Ok(json!({"type":"localImage","path":image}))
+        }).collect::<Result<_>>()?;
+        self.input(images, turn.text)
+    }
 
     fn interrupt(&mut self) -> Result<()> {
         if self.turn.is_none() { return Ok(()); }
@@ -623,6 +643,12 @@ fn command_kind(params: &Value, command: Option<&str>) -> OwnedKind {
         return OwnedKind::Unknown;
     }
     command.map_or(OwnedKind::Unknown, |command| OwnedKind::Command(command.into()))
+}
+
+fn limited(error: &Value) -> bool {
+    let known = &error["codexErrorInfo"];
+    matches!(known.as_str(), Some("usageLimitExceeded" | "rateLimitExceeded")) || known.get("usageLimitExceeded").is_some()
+        || limits::limited(strings(&error["message"]))
 }
 
 fn fields(value: &Value, known: &[&str]) -> bool {

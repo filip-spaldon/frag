@@ -32,6 +32,8 @@ pub enum Input {
     CoordinatorDone,
     JobDone { job: JobId, changed: bool, finished: bool, waits_for: Vec<TaskId> },
     TaskEnded { task: TaskId },
+    /// An agent began a turn by itself: the Coordinator, or the role of a job that waits for a task.
+    Woke(Option<JobId>),
     Notice(String),
     Stop,
     MoreRounds(bool),
@@ -154,6 +156,7 @@ impl Flow {
                 self.job_done(job, changed, finished, waits_for)?
             }
             Input::TaskEnded { task } => self.task_ended(task),
+            Input::Woke(job) => self.woke(job)?,
             Input::Notice(text) => self.notices.push(text),
             Input::Stop => self.stop(),
             Input::MoreRounds(more) => {
@@ -210,6 +213,31 @@ impl Flow {
     /// An open job. A check has no instruction and no files of its own.
     pub fn job(&self, id: JobId) -> Option<&NewJob> {
         self.jobs.get(&id).map(|j| &j.spec)
+    }
+
+    /// The open jobs in the order they were given.
+    pub fn open(&self) -> impl Iterator<Item = (JobId, &NewJob)> {
+        self.jobs.iter().map(|(id, job)| (*id, &job.spec))
+    }
+
+    /// The tasks that open jobs wait for, with their jobs.
+    pub fn waits(&self) -> Vec<(JobId, TaskId)> {
+        self.jobs.iter().flat_map(|(id, job)| job.waits.iter().map(|task| (*id, task.clone()))).collect()
+    }
+
+    /// What runs now: a job, or the Coordinator (`None`).
+    pub fn running(&self) -> Option<Option<JobId>> {
+        self.running.as_ref().map(|slot| slot.job)
+    }
+
+    /// Whether the running item was stopped or cancelled, and only has to end.
+    pub fn stopped(&self) -> bool {
+        self.running.as_ref().is_some_and(|slot| slot.dropped)
+    }
+
+    /// The roles of the crew have changed.
+    pub fn set_after_changes(&mut self, roles: Vec<String>) {
+        self.after_changes = roles;
     }
 
     /// The tasks whose output the job runs again for; empty on its first run.
@@ -304,6 +332,21 @@ impl Flow {
         } else if self.running.as_ref().is_some_and(|s| s.job.is_some()) {
             self.early.insert(task);
         }
+    }
+
+    fn woke(&mut self, id: Option<JobId>) -> Result<()> {
+        if self.running.is_some() {
+            bail!("another item runs");
+        }
+        if let Some(id) = id {
+            let Some(job) = self.jobs.get_mut(&id).filter(|job| !job.waits.is_empty() || !job.ended.is_empty()) else {
+                bail!("job {id} does not wait");
+            };
+            job.ended.extend(std::mem::take(&mut job.waits));
+            self.queue.retain(|queued| *queued != id);
+        }
+        self.running = Some(Slot { job: id, dropped: false });
+        Ok(())
     }
 
     fn stop(&mut self) {
@@ -825,6 +868,11 @@ mod tests {
                         self.rounds = 0;
                     }
                 }
+                Input::Woke(job) => {
+                    assert_eq!(self.running, None, "two running items");
+                    assert!(job.is_none_or(|id| self.open.contains(&id)), "a job that is not open woke");
+                    self.running = Some(job);
+                }
                 Input::TaskEnded { .. } | Input::Notice(_) => {}
             }
         }
@@ -889,6 +937,7 @@ mod tests {
                     7 => Input::Notice("n".into()),
                     8 if rng.below(3) == 0 => Input::Stop,
                     9 => Input::MoreRounds(rng.below(4) > 0),
+                    14 => Input::Woke((rng.below(3) > 0).then(|| any(&mut rng, &w.jobs))),
                     10..=13 => match w.running {
                         Some(Some(job)) => Input::JobDone {
                             job,
@@ -941,5 +990,48 @@ mod tests {
             }
             assert!(f.jobs.is_empty() && f.results.is_empty(), "seed {seed} leaves work behind: {f:?}");
         }
+    }
+
+    #[test]
+    fn the_flow_tells_what_is_open() {
+        let mut f = flow();
+        start(&mut f, "build");
+        assert_eq!(f.running(), Some(None));
+        let (a, b) = (run(&mut f, "executor"), run(&mut f, "planner"));
+        end_turn(&mut f);
+        assert_eq!(f.running(), None);
+        assert_eq!(next_job(&mut f).0, a);
+        assert_eq!(f.running(), Some(Some(a)));
+        done(&mut f, a, true, false, &["build"]);
+        assert_eq!(f.waits(), [(a, "build".into())]);
+        assert_eq!(f.open().map(|(id, job)| (id, job.role.as_str())).collect::<Vec<_>>(), [(a, "executor"), (b, "planner")]);
+        f.set_after_changes(vec!["reviewer".into()]);
+        assert_eq!(next_job(&mut f).0, b);
+        done(&mut f, b, false, true, &[]);
+        ended(&mut f, "build");
+        assert_eq!(next_job(&mut f).0, a);
+        done(&mut f, a, false, true, &[]);
+        assert_eq!(next_job(&mut f).1, "reviewer");
+    }
+
+    #[test]
+    fn an_agent_that_begins_by_itself_takes_the_free_slot() {
+        let mut f = flow();
+        f.apply(Input::Woke(None)).unwrap();
+        let (a, b) = (run(&mut f, "executor"), run(&mut f, "planner"));
+        assert!(f.apply(Input::Woke(None)).is_err());
+        end_turn(&mut f);
+        assert_eq!(next_job(&mut f).0, a);
+        done(&mut f, a, false, false, &["build"]);
+        assert!(f.apply(Input::Woke(Some(b))).is_err(), "it does not wait");
+        f.apply(Input::Woke(Some(a))).unwrap();
+        ended(&mut f, "build");
+        done(&mut f, a, false, true, &[]);
+        assert_eq!(next_job(&mut f).0, b);
+        assert!(!f.stopped());
+        f.apply(Input::Stop).unwrap();
+        assert!(f.stopped());
+        done(&mut f, b, false, true, &[]);
+        assert_eq!(f.next(), Action::Idle);
     }
 }

@@ -276,7 +276,7 @@ fn is_interpreter(word: &str) -> bool {
 }
 
 /// The path under its real folder, and what it leads to if it is a symlink. Empty when not even its folder is there.
-pub(super) fn resolved(path: &Path) -> Vec<PathBuf> {
+pub fn resolved(path: &Path) -> Vec<PathBuf> {
     let own = match (path.parent().map(Path::canonicalize), path.file_name()) {
         (Some(Ok(folder)), Some(name)) if folder.is_dir() && name.len() < 256 => folder.join(name),
         (_, None) => match path.canonicalize() { Ok(path) => path, Err(_) => return Vec::new() },

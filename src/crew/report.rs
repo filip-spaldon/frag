@@ -62,7 +62,7 @@ impl Report {
 }
 
 /// A command whose last run failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedCommand {
     pub line: String,
     pub exit: i32,
@@ -79,16 +79,18 @@ const SANDBOX: [&str; 9] = ["read-only file system", "operation not permitted", 
     "could not resolve", "name resolution", "name or service not known", "failed to lookup address", "enotfound", "eai_again"];
 
 /// Who refused a permission, with the reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefusedBy {
     User(String),
     Agent(String),
     /// The role's own access: it is told to the role and stays open for nobody.
     Access,
     Mode,
+    /// frag could not record the action, so it did not let it run.
+    Frag(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     pub what: String,
     pub by: RefusedBy,
@@ -96,7 +98,7 @@ pub struct Refusal {
 }
 
 /// What frag saw of a job.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
     pub changed: Vec<ChangedFile>,
     pub refs: Vec<RefMove>,
@@ -104,6 +106,8 @@ pub struct Facts {
     pub refused: Vec<Refusal>,
     /// Tasks still in the background.
     pub background: Vec<String>,
+    /// What a role that may only change tests changed besides.
+    pub no_tests: Vec<PathBuf>,
 }
 
 /// Whether command output indicates a sandbox refusal (settled only by the exact same line).
@@ -169,6 +173,31 @@ impl Facts {
                 cwd: cwd.to_path_buf(), refused: sandbox_refused(output), passed_later: None });
         }
     }
+
+    /// A refused action that was allowed later is no open item any more.
+    pub fn allowed(&mut self, what: &str) {
+        for refusal in self.refused.iter_mut().filter(|refusal| refusal.what == what) { refusal.solved = true; }
+    }
+
+    /// Adds the changes of a turn. A job can have several.
+    pub fn changes(&mut self, files: Vec<ChangedFile>, refs: Vec<RefMove>) {
+        for file in files {
+            match self.changed.iter_mut().find(|known| known.path == file.path) {
+                Some(known) => {
+                    let status = if known.status == 'A' && file.status == 'M' { 'A' } else { file.status };
+                    *known = ChangedFile { status, added: known.added + file.added, removed: known.removed + file.removed,
+                        named: known.named || file.named, ..file };
+                }
+                None => self.changed.push(file),
+            }
+        }
+        for moved in refs {
+            match self.refs.iter_mut().find(|known| known.name == moved.name) {
+                Some(known) => known.to = moved.to,
+                None => self.refs.push(moved),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +242,7 @@ impl JobResult {
                 RefusedBy::User(reason) => ("you", reason.as_str()),
                 RefusedBy::Agent(reason) => ("the agent", reason.as_str()),
                 RefusedBy::Mode => ("the mode", ""),
+                RefusedBy::Frag(reason) => ("frag", reason.as_str()),
                 RefusedBy::Access => return None,
             };
             let reason = line(reason);
@@ -220,6 +250,10 @@ impl JobResult {
             Some(format!("refused by {by}: {}{colon}{reason}", line(&refusal.what)))
         }).collect();
         add("refused permissions", refused.len(), &mut refused.into_iter());
+        let no_tests = &self.facts.no_tests;
+        add("files that are no tests", no_tests.len(), &mut no_tests.iter().map(|path| {
+            format!("may only change tests, but changed {}", line(&path.to_string_lossy()))
+        }));
         add("waited for", report.waits_for.len(), &mut report.waits_for.iter().map(|task| format!("waits for: {}", line(task))));
         open
     }
@@ -549,5 +583,34 @@ mod tests {
         let text = result.for_coordinator(4_000);
         assert!(!text.contains('\u{1b}') && !text.contains("\n- nothing") && !text.contains("\nopen:\n- nothing"), "{text}");
         assert!(text.chars().count() < 4_000 + 8_000);
+    }
+
+    #[test]
+    fn an_action_allowed_later_is_no_open_item() {
+        let mut result = job(Outcome::Done);
+        result.facts.refused = vec![refusal(RefusedBy::User("not now".into()), false), Refusal { what: "git tag v1".into(), ..refusal(RefusedBy::Mode, false) }];
+        result.facts.allowed("git push origin dev");
+        assert_eq!(result.open_items(), ["executor: refused by the mode: git tag v1"]);
+    }
+
+    #[test]
+    fn a_role_for_tests_cannot_hide_other_changes() {
+        let mut result = job(Outcome::Done);
+        result.facts.no_tests.push("/p/src/lib.rs".into());
+        assert!(!result.finished());
+        assert_eq!(result.open_items(), ["executor: may only change tests, but changed /p/src/lib.rs"]);
+    }
+
+    #[test]
+    fn the_changes_of_several_turns_add_up() {
+        let file = |status, added, removed| ChangedFile { path: "a.rs".into(), status, added, removed, named: true, undo: Undo::Yes };
+        let moved = |from: &str, to: &str| RefMove { name: "HEAD".into(), from: Some(from.into()), to: Some(to.into()) };
+        let mut facts = Facts::default();
+        facts.changes(vec![file('A', 5, 0)], vec![moved("1", "2")]);
+        facts.changes(vec![file('M', 2, 1)], vec![moved("2", "3")]);
+        assert_eq!(facts.changed, [file('A', 7, 1)]);
+        assert_eq!(facts.refs, [moved("1", "3")]);
+        let saved = serde_json::to_string(&facts).unwrap();
+        assert_eq!(serde_json::from_str::<Facts>(&saved).unwrap(), facts);
     }
 }

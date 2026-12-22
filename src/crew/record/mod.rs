@@ -151,6 +151,15 @@ impl Recorder {
         Ok(recorder)
     }
 
+    /// The folder the crew was opened in.
+    pub fn cwd(&self) -> &Path { &self.cwd }
+
+    /// The folder whose files are the crew's work: the repository, or the folder the crew was opened in.
+    pub fn project(&self) -> &Path { self.project.as_ref().map_or(&self.cwd, |project| project.top()) }
+
+    /// The turns that have begun and not ended.
+    pub fn open_turns(&self) -> Vec<JobId> { self.jobs.iter().filter(|(_, job)| job.running).map(|(id, _)| *id).collect() }
+
     /// Folders with too many files, where changes can be missed. The window has to say so.
     pub fn left_out(&self) -> BTreeSet<&Path> {
         let large = self.subfolders.iter().filter(|(_, small)| !**small).map(|(folder, _)| folder);

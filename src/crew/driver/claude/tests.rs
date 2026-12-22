@@ -128,7 +128,7 @@ fn command_end_has_the_exit_code() {
 #[test]
 fn claude_turn_started_by_itself() {
     let mut driver = parser();
-    driver.send(TurnInput { text: "start tasks".into() }).unwrap();
+    driver.send("start tasks".into()).unwrap();
     for frame in frames(BG) { driver.frame(&frame).unwrap(); }
     let turns: Vec<_> = driver.events.iter().filter_map(|e| match e {
         DriverEvent::TurnStarted => Some("start"), DriverEvent::TurnDone { .. } => Some("done"), _ => None,
@@ -171,7 +171,7 @@ fn subagent_requests_and_tokens_belong_to_the_role() {
 fn a_result_ends_a_turn_once() {
     let mut driver = parser();
     let result = json!({"type":"result","subtype":"success","result":"done"});
-    driver.send(TurnInput { text: "go".into() }).unwrap();
+    driver.send("go".into()).unwrap();
     driver.frame(&result).unwrap();
     driver.frame(&result).unwrap();
     assert!(matches!(driver.events.make_contiguous(),
@@ -282,7 +282,7 @@ fn a_session_has_its_id_before_the_first_turn() {
 fn an_interrupt_answers_open_requests() {
     let home = tempfile::tempdir().unwrap();
     let mut driver = launch_stub(home.path(), None);
-    driver.send(TurnInput { text: "tag it".into() }).unwrap();
+    driver.send("tag it".into()).unwrap();
     driver.frame(&frames(REQUESTS).nth(2).unwrap()).unwrap();
     driver.events.clear();
     driver.interrupt().unwrap();
@@ -507,4 +507,60 @@ fn stdio_roundtrip_sends_sdk_ask_and_denial_reason() {
     assert_eq!(sent[1]["message"]["content"], "/checks alpha beta");
     assert_eq!(sent[2]["response"]["response"]["hookSpecificOutput"]["permissionDecision"], "ask");
     assert_eq!(sent[3]["response"]["response"], json!({"behavior":"deny","message":"needs review"}));
+}
+
+#[test]
+fn a_turn_takes_the_images_of_the_user() {
+    let home = tempfile::tempdir().unwrap();
+    let image = home.path().join("shot.gif");
+    std::fs::write(&image, b"GIF89a\x01\0\x01\0").unwrap();
+    let mut driver = echo();
+    driver.send(TurnInput { text: "What is this?".into(), images: vec![image] }).unwrap();
+    let Some(Item::Json(frame)) = driver.child.read_until(Instant::now() + CONTROL_TIMEOUT) else { panic!("nothing was sent") };
+    assert_eq!(frame["message"]["content"], json!([{"type":"text","text":"What is this?"},
+        {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlhAQABAA=="}}]));
+}
+
+#[test]
+fn a_used_up_quota_is_no_failure_of_the_turn() {
+    let limit = json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1_800_000_000}});
+    let failed = |text: &str| json!({"type":"result","subtype":"success","is_error":true,"result":text});
+    for (frames, reset) in [(vec![limit.clone(), failed("Your limit is reached")], Some(Some(1_800_000_000))),
+        (vec![failed("You've hit your usage limit")], Some(None)),
+        (vec![limit, json!({"type":"result","subtype":"success","result":"finished"})], None)]
+    {
+        let mut driver = parser();
+        driver.begin_turn();
+        for frame in frames { driver.frame(&frame).unwrap(); }
+        let limited = driver.events.iter().find_map(|event| if let DriverEvent::RateLimited { resets_at } = event { Some(*resets_at) } else { None });
+        assert_eq!(limited, reset);
+        assert!(!driver.events.iter().any(|event| matches!(event, DriverEvent::ProtocolError(_))));
+        assert!(matches!(driver.events.back(), Some(DriverEvent::TurnDone { .. })));
+    }
+}
+
+#[test]
+fn the_role_text_of_a_resumed_session_is_marked_as_frags() {
+    let mut driver = ClaudeDriver { child: echo().child, ..ClaudeDriver::new(
+        JsonChild::spawn(&mut Command::new("cat")).unwrap(), &role(&def(), Some(NATIVE)), NATIVE.into()) };
+    driver.send("Go on".into()).unwrap();
+    let Some(Item::Json(frame)) = driver.child.read_until(Instant::now() + CONTROL_TIMEOUT) else { panic!("nothing was sent") };
+    let text = frame["message"]["content"].as_str().unwrap();
+    assert!(text.contains("Check tests"));
+    assert_eq!(crate::noise::user_text(text), "Go on");
+}
+
+#[test]
+fn an_edit_tells_what_it_wrote() {
+    let edit = |all: bool| json!({"filePath":"/project/a","originalFile":"one two two","oldString":"two","newString":"three","replaceAll":all});
+    let by_the_user = json!({"filePath":"/project/a","content":"all","userModified":true});
+    let results = [(json!({"filePath":"/project/a","content":"all\n"}), Some("all\n")), (edit(true), Some("one three three")),
+        (edit(false), Some("one three two")), (by_the_user, None), (json!("The file was changed"), None)];
+    for (result, wrote) in results {
+        let mut driver = parser();
+        driver.frame(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Write","input":{"file_path":"/project/a"}}]}})).unwrap();
+        driver.frame(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]},"tool_use_result":result})).unwrap();
+        let content = driver.events.iter().find_map(|event| if let DriverEvent::FileChange { path, content } = event { Some((path.as_str(), content.as_deref())) } else { None });
+        assert_eq!(content, Some(("/project/a", wrote)), "{result}");
+    }
 }

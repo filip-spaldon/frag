@@ -29,6 +29,8 @@ pub struct AgentRun {
     pub session: Option<String>,
     pub link: Option<String>,
     pub agent: Option<AgentKind>,
+    /// The native session, when it is known before the start.
+    pub native: Option<String>,
     pub title: String,
     /// The terminal size until a client attaches.
     pub rows: u16,
@@ -105,12 +107,21 @@ impl Drop for Program {
 pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     let guard = super::upgrade_guard(&paths.data_dir)?;
     let schema = super::schema(&paths.db)?;
+    // One program per session and agent: the second start fails here.
+    let lock = match (&run.session, run.agent) {
+        (Some(sid), Some(agent)) => Some(crate::launch::ActiveSessionLock::try_acquire_agent(paths, sid, agent)?),
+        _ => None,
+    };
     let mut host = Host::bind(dir, id)?;
     let mut screen = Screen::new(run.rows, run.cols);
     let (rows, cols) = screen.resize(run.rows, run.cols);
     let (master, slave) = pty::open_pty(rows, cols)?;
     let (program, args) = run.command.split_first().context("no command to run")?;
     let mut cmd = Command::new(program);
+    // Its terminal is no pane of herdr, also when frag runs in one: nothing to report there.
+    for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"HERDR_")) {
+        cmd.env_remove(key);
+    }
     pty::attach_slave(cmd.args(args), slave.as_raw_fd());
     let mut program = Program(cmd.spawn().with_context(|| format!("starting {}", program.display()))?);
     // Closed here, so that the master notices when the program closes its side.
@@ -118,7 +129,8 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     let (pid, start_ticks) = super::own_process()?;
     let mut info = HostInfo {
         id: id.into(), kind: HostKind::Agent, pid, start_ticks, session: run.session, link: run.link, agent: run.agent,
-        cwd: std::env::current_dir()?, title: run.title, schema, state: RunState::Works,
+        native: run.native, cwd: std::env::current_dir()?, title: run.title, started_at: crate::model::now_ms(),
+        attached: false, schema, state: RunState::Works,
     };
     host.publish(&info)?;
     // Uploads the session's turns while the agent works. Never waited for: a host ends without it.
@@ -130,7 +142,7 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     info.state = RunState::Done;
     // Only the list shows it; the index matters more.
     let _ = host.publish(&info);
-    drop(guard);
+    drop((guard, lock));
     if info.agent.is_some() {
         sync(paths).context("indexing the session")?;
     }
@@ -214,13 +226,16 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &mut Program, master: &O
             host.send(&HostMsg::Screen(screen.paint()));
         }
         let state = activity.state(now);
-        if state != info.state {
-            info.state = state;
+        if (state, activity.attached) != (info.state, info.attached) {
+            let changed = state != info.state;
+            (info.state, info.attached) = (state, activity.attached);
             // A wrong state in the list is no reason to end the agent.
             if let Err(e) = host.publish(info) {
                 eprintln!("frag: {e:#}");
             }
-            host.send(&HostMsg::State(state));
+            if changed {
+                host.send(&HostMsg::State(state));
+            }
         }
     }
 }
@@ -273,7 +288,7 @@ mod tests {
             drop(Store::open(&paths.db).unwrap()); // frag has made it before it starts a host
             let script = script.replace("$HERE", home.path().to_str().unwrap());
             let run = AgentRun {
-                session: None, link: Some("9c1e44d0".into()), agent, title: "stub".into(), rows: 24, cols: 80,
+                session: None, link: Some("9c1e44d0".into()), agent, native: None, title: "stub".into(), rows: 24, cols: 80,
                 command: ["/bin/sh", "-c", &script].map(OsString::from).to_vec(),
             };
             let dir = home.path().join("frag");
@@ -445,7 +460,7 @@ mod tests {
         let paths = Paths::with_home(home.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let run = AgentRun {
-            session: None, link: None, agent: None, title: String::new(), rows: 24, cols: 80,
+            session: None, link: None, agent: None, native: None, title: String::new(), rows: 24, cols: 80,
             command: vec!["/nonexistent/agent".into()],
         };
         let err = super::run(&paths, home.path(), "h1", run).unwrap_err();

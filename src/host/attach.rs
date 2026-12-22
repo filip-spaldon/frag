@@ -36,16 +36,37 @@ pub enum AttachEnd {
     Replaced,
 }
 
-/// Shows a host on this terminal, which is in raw mode and which nobody else draws on or reads.
+/// Shows a host on this terminal, which nobody else draws on or reads meanwhile. The terminal is
+/// in raw mode and on its alternate screen for that time, and as before afterwards.
 pub fn attach(host: &HostInfo, key: DetachKey) -> Result<AttachEnd> {
-    let stream = match UnixStream::connect(super::file(&super::dir()?, &host.id, "sock")) {
+    let dir = super::dir()?;
+    let stream = match UnixStream::connect(super::file(&dir, &host.id, "sock")) {
         Ok(stream) => stream,
         Err(_) if !host.alive() => return Ok(AttachEnd::Exited(None)),
         Err(e) => return Err(e).with_context(|| format!("connecting to '{}'", host.name())),
     };
     let winch = SigwinchGuard::install()?;
-    let end = forward(&stream, key, libc::STDIN_FILENO, libc::STDOUT_FILENO, winch.reader.as_raw_fd());
+    let raw = crossterm::terminal::is_raw_mode_enabled()?;
+    crossterm::terminal::enable_raw_mode().context("setting the terminal up")?;
+    let end = pty::write_all(libc::STDOUT_FILENO, b"\x1b[?1049h").context("writing to the terminal")
+        .and_then(|()| forward(&stream, key, libc::STDIN_FILENO, libc::STDOUT_FILENO, winch.reader.as_raw_fd()));
     let _ = pty::write_all(libc::STDOUT_FILENO, RESET);
+    let _ = pty::write_all(libc::STDOUT_FILENO, b"\x1b[?1049l");
+    // Replies to the program's last queries are not the user's keys.
+    // SAFETY: plain syscall on the standard input.
+    unsafe {
+        libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+    }
+    if !raw {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+    if matches!(end, Ok(AttachEnd::Detached)) {
+        // The list must not read "open in another window" for this one.
+        let until = Instant::now() + DETACH_WAIT;
+        while super::read_state(&dir, &host.id).is_some_and(|h| h.attached) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     end
 }
 
@@ -195,6 +216,11 @@ pub struct DetachKey {
 }
 
 impl DetachKey {
+    /// The one the user set (`[keys] detach`).
+    pub fn of(cfg: &crate::config::Config) -> Result<Self> {
+        Self::parse(&cfg.keys.detach).context("keys.detach in config.toml")
+    }
+
     /// Parses "ctrl+<letter>" (also "C-<letter>", case-insensitive). Reserved letters are refused.
     pub fn parse(spec: &str) -> Result<Self> {
         let s = spec.trim();

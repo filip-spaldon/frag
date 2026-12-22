@@ -155,7 +155,7 @@ fn obsolete_transfer_warning(paths: &Paths) -> Option<String> {
     ))
 }
 
-/// Config keys of the removed interactive launch; they are ignored, the warning names them once.
+/// A config key of the removed interactive launch; it is ignored, the warning names it once.
 fn obsolete_launch_keys(paths: &Paths) -> Option<String> {
     let text = fs::read_to_string(paths.config_dir.join("config.toml")).ok()?;
     let table = toml::from_str::<toml::Table>(&text).ok()?;
@@ -164,9 +164,6 @@ fn obsolete_launch_keys(paths: &Paths) -> Option<String> {
         if table.get("agents").and_then(|a| a.get(agent)).and_then(|a| a.get("allow_bypass_permissions")).is_some() {
             found.push(format!("[agents.{agent}] allow_bypass_permissions"));
         }
-    }
-    if table.get("keys").and_then(|k| k.get("detach")).is_some() {
-        found.push("[keys] detach".to_string());
     }
     (!found.is_empty()).then(|| format!("{} in config.toml no longer do anything (frag has no interactive agent launch) and can be removed", found.join(", ")))
 }
@@ -321,10 +318,10 @@ mod tests {
         let file = paths.config_dir.join("config.toml");
         fs::write(&file, "[keys]\nquit = \"q\"\n").unwrap();
         assert_eq!(obsolete_launch_keys(&paths), None);
-        fs::write(&file, "[agents.claude]\nallow_bypass_permissions = true\n[keys]\ndetach = \"ctrl+]\"\n").unwrap();
-        crate::config::Config::load(&paths).unwrap();
+        fs::write(&file, "[agents.claude]\nallow_bypass_permissions = true\n[keys]\ndetach = \"ctrl+g\"\n").unwrap();
+        assert_eq!(crate::config::Config::load(&paths).unwrap().keys.detach, "ctrl+g");
         let warning = obsolete_launch_keys(&paths).unwrap();
-        assert!(warning.contains("[agents.claude] allow_bypass_permissions, [keys] detach"), "{warning}");
+        assert!(warning.contains("[agents.claude] allow_bypass_permissions") && !warning.contains("detach"), "{warning}");
     }
 
     #[test]

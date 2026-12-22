@@ -87,6 +87,7 @@ pub fn run() -> Result<()> {
         app.live = crate::live::Live::start(&app.ctx.paths);
         app.start_sync();
         app.hosts = crate::host::dir_of(&app.ctx.paths.data_dir).ok();
+        app.herdr = crate::herdr::Herdr::current();
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         app.offer_setup();
         let res = event_loop(&mut term, &mut app, previous);
@@ -157,6 +158,14 @@ fn event_loop(term: &mut Term, app: &mut App, previous: libc::sighandler_t) -> R
             continue;
         }
         if let Some(p) = app.pending.take() {
+            // Starting a host draws nothing: the list stays, and says what it does.
+            if matches!(p, app::Pending::Open(_)) {
+                app.busy = Some(if app.herdr.is_some() { "starting a herdr tab…" } else { "starting the agent…" }.to_string());
+                draw(term, app)?;
+                app.execute(p);
+                app.busy = None;
+                continue;
+            }
             // Suspend: normal screen, cooked mode, visible cursor.
             app.mouse.reset();
             leave();

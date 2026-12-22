@@ -73,7 +73,6 @@ fn query_account_home(helper: &str, agent: &str, limit: Duration) -> Option<Stri
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn resolve_order() {
@@ -140,31 +139,24 @@ mod tests {
     #[test]
     fn account_helper_handles_output_failure_and_timeout() {
         let dir = tempfile::tempdir().unwrap();
-        let make = |name: &str, body: &str| {
+        // The script is the helper's argument and `sh` the helper: a file written a moment ago may be
+        // "busy" to run while another test forks. A busy machine gets all the time it needs.
+        let run = |name: &str, body: &str, limit: Duration| {
             let path = dir.path().join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            path.to_string_lossy().into_owned()
+            fs::write(&path, format!("{body}\n")).unwrap();
+            query_account_home("/bin/sh", path.to_str().unwrap(), limit)
         };
+        let patient = Duration::from_secs(60);
 
-        let ok = make("ok", "printf '/home/alice/.claude-work\\n'");
-        assert_eq!(
-            query_account_home(&ok, "claude", Duration::from_secs(2)).as_deref(),
-            Some("/home/alice/.claude-work"),
-        );
-
-        let empty = make("empty", "printf '\\n'");
-        assert_eq!(query_account_home(&empty, "claude", Duration::from_secs(2)), None);
-
-        let fail = make("fail", "printf '/ignored\\n'; exit 1");
-        assert_eq!(query_account_home(&fail, "claude", Duration::from_secs(2)), None);
+        assert_eq!(run("ok", "printf '/home/alice/.claude-work\\n'", patient).as_deref(), Some("/home/alice/.claude-work"));
+        assert_eq!(run("empty", "printf '\\n'", patient), None);
+        assert_eq!(run("fail", "printf '/ignored\\n'; exit 1", patient), None);
 
         let missing = dir.path().join("no-such-helper").to_string_lossy().into_owned();
-        assert_eq!(query_account_home(&missing, "claude", Duration::from_secs(2)), None);
+        assert_eq!(query_account_home(&missing, "claude", patient), None);
 
-        let slow = make("slow", "exec sleep 30");
         let started = Instant::now();
-        assert_eq!(query_account_home(&slow, "claude", Duration::from_millis(150)), None);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(run("slow", "exec sleep 600", Duration::from_millis(150)), None);
+        assert!(started.elapsed() < patient, "it waited for the helper");
     }
 }

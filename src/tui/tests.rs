@@ -2,6 +2,7 @@
 
 use super::app::*;
 use super::ui;
+use crate::host::{AttachEnd, HostInfo, RunState};
 use crate::cli::Ctx;
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, SideQa, ToolCall, ToolOutput};
@@ -117,7 +118,7 @@ fn list_renders_columns() {
     let out = render(&mut f.app, 120, 14);
     assert!(out.contains("Session") && out.contains("Tokens") && out.contains("Last active"), "{out}");
     assert!(out.contains("Fix the pelican bug") && out.contains("Write docs"), "{out}");
-    assert!(out.contains("State") && out.contains("native"), "{out}");
+    assert!(out.contains("State") && !out.contains("native"), "{out}");
     assert!(out.contains("<1k") && !out.contains("<1k tok") && out.contains("/work/beta"), "{out}");
     assert!(out.contains("Active 2") && out.contains("Archived 0") && out.contains("Trash 0"), "tab counts: {out}");
 }
@@ -186,7 +187,7 @@ fn detail_labels_native_workspace_imports() {
     store.mark_imported_prefix(&segments[1].id, 10).unwrap();
     f.app.open_detail(&f.mixed_sid, None);
     let shown = render(&mut f.app, 120, 30);
-    assert!(shown.contains("workspace import") && shown.contains("native session"), "{shown}");
+    assert!(shown.contains("workspace import") && shown.contains("session"), "{shown}");
     assert!(!shown.contains("transfer"), "{shown}");
 }
 
@@ -234,7 +235,7 @@ fn detail_renders_dialog_and_tool_outputs() {
     assert!(out.contains("You  #1") && out.contains("find the pelican bug"), "{out}");
     assert!(out.contains("Claude") && out.contains("looking at it now"), "{out}");
     assert!(out.contains("▸ Bash  ls"), "tool call: {out}");
-    assert!(out.contains("m-1") && out.contains("native session"), "segments: {out}");
+    assert!(out.contains("m-1") && out.contains("session"), "segments: {out}");
     assert!(out.contains("Dialog size") && out.contains("Tool I/O"), "{out}");
     assert!(!out.contains("Cargo.toml"), "outputs hidden by default: {out}");
     f.app.on_key(ch('o'));
@@ -403,7 +404,7 @@ fn delete_trashes_frag_record_only() {
     let n = f.app.sessions.len();
     f.app.on_key(ch('d'));
     let out = render(&mut f.app, 110, 24);
-    assert!(out.contains("native transcripts stay untouched"), "{out}");
+    assert!(out.contains("the transcripts stay untouched"), "{out}");
     f.app.on_key(code(KeyCode::Enter));
     assert_eq!(f.app.sessions.len(), n - 1);
     f.app.on_key(ch('A'));
@@ -2567,7 +2568,7 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
     f.app.sel = f.app.sessions.iter().position(|s| s.id == p_sid).unwrap();
 
     let personal_out = render(&mut f.app, 120, 20);
-    assert!(personal_out.contains("[open]"), "expected [open] badge in Personal list:\n{personal_out}");
+    assert!(personal_out.contains("open in another window"), "{personal_out}");
 
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none(), "must not open already-open Personal session");
@@ -3700,22 +3701,264 @@ fn second_agent_while_one_works_warns() {
     assert_eq!(planned(&f.app).agent, AgentKind::Codex);
     drop(lock);
 
-    // A background host that works counts too.
+    // An agent that works in the background counts too.
     f.app.pending = None;
-    let hosts = f.dir.path().join("hosts");
-    std::fs::create_dir_all(&hosts).unwrap();
-    let (pid, start_ticks) = crate::host::own_process().unwrap();
-    let info = crate::host::HostInfo {
-        id: "h1".into(), kind: crate::host::HostKind::Agent, pid, start_ticks, session: Some(sid.clone()),
-        link: None, agent: Some(AgentKind::Agy), cwd: folder, title: "login flow".into(), schema: 1,
-        state: crate::host::RunState::Works,
-    };
-    std::fs::write(hosts.join("h1.json"), serde_json::to_string(&info).unwrap()).unwrap();
-    f.app.hosts = Some(hosts);
-    f.app.on_key(code(KeyCode::Enter)); // the dialog
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Agy, &folder, RunState::Works);
+    f.app.open_detail(&sid, None);
+    f.app.on_key(code(KeyCode::Enter)); // the dialog, from the history
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Agy      continue") && out.contains("works"), "{out}");
     f.app.on_key(code(KeyCode::Enter)); // Claude, the one used last
     assert!(f.app.pending.is_none());
     assert!(render(&mut f.app, 120, 30).contains("Agy is working in this session"));
+}
+
+/// A host as its state file shows it, in the app's own folder of hosts.
+fn hosted(f: &mut Fx, id: &str, sid: Option<&str>, agent: AgentKind, cwd: &std::path::Path, state: RunState) {
+    let dir = f.dir.path().join("hosts");
+    crate::running::tests::put(&dir, &HostInfo { state, ..crate::running::tests::info(id, sid, agent, cwd) });
+    f.app.hosts = Some(dir);
+    f.app.poll_running();
+    f.app.reload();
+}
+
+fn select(app: &mut App, sid: &str) {
+    app.sel = app.sessions.iter().position(|s| s.id == sid).unwrap();
+}
+
+fn attaching(app: &App) -> &str {
+    match &app.pending {
+        Some(Pending::Attach(host)) => &host.id,
+        other => panic!("not attaching: {other:?}, {:?}", app.msg.as_ref().map(|m| &m.text)),
+    }
+}
+
+#[test]
+fn state_column_says_what_runs_in_plain_words() {
+    let (mut f, sid, folder) = login_flow();
+    select(&mut f.app, &sid);
+    let row = |app: &mut App, w: u16| render(app, w, 16).lines().find(|l| l.contains("login flow")).unwrap().to_string();
+    assert!(!render(&mut f.app, 120, 16).contains("native"));
+    for (state, word) in [(RunState::Works, "works"), (RunState::NeedsYou, "needs you"), (RunState::Idle, "idle"),
+                          (RunState::Done, "done in the background")] {
+        hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, state);
+        for w in [120, 60] {
+            assert!(row(&mut f.app, w).contains(word), "{w}: {}", row(&mut f.app, w));
+        }
+    }
+    // With two agents the one that asks comes first.
+    hosted(&mut f, "h2", Some(&sid), AgentKind::Agy, &folder, RunState::NeedsYou);
+    assert!(row(&mut f.app, 120).contains("needs you"));
+    std::fs::remove_dir_all(f.dir.path().join("hosts")).unwrap();
+    f.app.follow_running();
+    assert!(row(&mut f.app, 120).contains("done in the background"), "it ended while nobody looked");
+    let lock = crate::launch::ActiveSessionLock::try_acquire(&f.app.ctx.paths, &sid).unwrap();
+    f.app.finished.clear();
+    f.app.reload();
+    assert!(row(&mut f.app, 120).contains("open in another window"));
+    drop(lock);
+}
+
+#[test]
+fn enter_attaches_to_a_running_agent() {
+    let (mut f, sid, folder) = login_flow();
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Idle);
+    select(&mut f.app, &sid);
+    assert!(render(&mut f.app, 120, 30).contains("x Stop"));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(attaching(&f.app), "h1");
+
+    // With two the dialog asks which; its row switches, and takes no message.
+    f.app.pending = None;
+    hosted(&mut f, "h2", Some(&sid), AgentKind::Agy, &folder, RunState::Works);
+    select(&mut f.app, &sid);
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Down));
+    type_str(&mut f.app, "go");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    assert!(render(&mut f.app, 120, 30).contains("Agy already runs this session"));
+    f.app.on_key(code(KeyCode::Backspace));
+    f.app.on_key(code(KeyCode::Backspace));
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(attaching(&f.app), "h2");
+}
+
+#[test]
+fn an_agent_without_a_session_has_a_row_until_it_is_indexed() {
+    let (mut f, _, folder) = login_flow();
+    let before = f.app.sessions.len();
+    hosted(&mut f, "h9", None, AgentKind::Codex, &folder, RunState::Works);
+    assert_eq!(f.app.sessions.len(), before + 1);
+    select(&mut f.app, "new:h9");
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.lines().any(|l| l.contains("stub") && l.contains("Codex") && l.contains("works")), "{out}");
+    for key in ['d', 'e', 'v', 'a', 'm'] {
+        f.app.on_key(ch(key));
+        assert!(f.app.dialog.is_none() && matches!(f.app.screen, Screen::List), "{key}");
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(attaching(&f.app), "h9");
+
+    // Its native session appears: the row becomes that session, and stays selected.
+    f.app.pending = None;
+    let meta = SegmentMeta { title: Some("new work".into()), started_at: Some(20_000), ..Default::default() };
+    let segment = f.app.ctx.store.upsert_segment(&SegmentUpsert {
+        agent: AgentKind::Codex, native_id: "n9", transcript_path: "n9", cwd: &folder.to_string_lossy(), meta: &meta,
+    }).unwrap();
+    let new = f.app.ctx.store.ensure_session_for_segment(&segment).unwrap();
+    f.app.follow_running();
+    f.app.reload();
+    assert_eq!(f.app.sessions.len(), before + 1);
+    assert_eq!(f.app.selected().unwrap().id, new);
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(attaching(&f.app), "h9");
+}
+
+#[test]
+fn a_running_session_is_listed_even_when_the_rules_hide_it() {
+    let (mut f, _, folder) = login_flow();
+    let meta = SegmentMeta::default();
+    let segment = f.app.ctx.store.upsert_segment(&SegmentUpsert {
+        agent: AgentKind::Codex, native_id: "empty", transcript_path: "empty", cwd: &folder.to_string_lossy(), meta: &meta,
+    }).unwrap();
+    let sid = f.app.ctx.store.ensure_session_for_segment(&segment).unwrap();
+    f.app.ctx.store.refresh_hidden(&sid).unwrap();
+    f.app.reload();
+    assert!(f.app.sessions.iter().all(|s| s.id != sid), "the rules hide it");
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Codex, &folder, RunState::Idle);
+    assert!(f.app.sessions.iter().any(|s| s.id == sid));
+}
+
+#[test]
+fn enter_on_a_running_session_focuses_it() {
+    let (mut f, sid, _) = login_flow();
+    let stub = crate::herdr::tests::Stub::new();
+    let name = format!("frag-{}-claude", &sid[..8]);
+    stub.list(&[(2, &name, "working", None), (3, "someone-elses-claude", "idle", None)]);
+    f.app.herdr = Some(stub.herdr());
+    f.app.poll_running();
+    f.app.reload();
+    select(&mut f.app, &sid);
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("works") && !out.contains("x Stop"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none() && f.app.dialog.is_none(), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    let calls = stub.calls();
+    assert_eq!(calls.last().unwrap(), "tab focus w1:t2");
+    assert!(!calls.iter().any(|c| c.starts_with("tab create") || c.starts_with("agent start")), "{calls:?}");
+
+    // frag stops no tab and says where to.
+    f.app.on_key(ch('x'));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "Claude runs in a herdr tab; close it there");
+    // herdr keeps its tabs: nothing to ask on the way out.
+    f.app.on_key(ch('q'));
+    assert!(f.app.quit);
+
+    // Unknown is no state.
+    stub.list(&[(2, &name, "unknown", None)]);
+    f.app.poll_running();
+    assert_eq!(f.app.state_word(&sid), "");
+    // Gone from herdr: it ended while nobody looked.
+    stub.list(&[]);
+    f.app.poll_running();
+    assert_eq!(f.app.state_word(&sid), "done in the background");
+
+    // herdr gives no answer: the list stays, quietly, and nothing is deleted on a guess.
+    stub.answer("agent.list.err", "gone");
+    f.app.msg = None;
+    f.app.follow_running();
+    assert!(f.app.msg.is_none());
+    f.app.on_key(ch('d'));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "herdr: gone");
+}
+
+#[test]
+fn inside_herdr_the_dialog_starts_a_tab_and_stays() {
+    let (mut f, sid, folder) = login_flow();
+    f.app.cwd = folder.to_string_lossy().into_owned();
+    let stub = crate::herdr::tests::Stub::new();
+    f.app.herdr = Some(stub.herdr());
+    f.app.hosts = Some(f.dir.path().join("hosts"));
+    select(&mut f.app, &sid);
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(!render(&mut f.app, 120, 30).contains("in the agent returns"));
+    f.app.on_key(code(KeyCode::Enter));
+    let pending = f.app.pending.take().unwrap();
+    f.app.execute(pending);
+    assert!(f.app.pending.is_none(), "no terminal is taken");
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "Claude runs in a herdr tab");
+    assert!(stub.calls().iter().any(|c| c == "tab focus w1:t2"), "{:?}", stub.calls());
+
+    // A new one has a row as soon as herdr lists it, though no transcript names it yet.
+    f.app.on_key(ch('n'));
+    f.app.on_key(code(KeyCode::Enter));
+    let pending = f.app.pending.take().unwrap();
+    f.app.execute(pending);
+    let call = stub.calls().into_iter().rfind(|c| c.starts_with("agent start")).unwrap();
+    let name = call.split(' ').nth(2).unwrap().to_string();
+    stub.list(&[(9, &name, "working", None)]);
+    f.app.follow_running();
+    let row = f.app.sessions.iter().find(|s| s.title == "new Claude session").expect("no row");
+    assert_eq!(f.app.state_word(&row.id), "works");
+}
+
+#[test]
+fn a_running_session_is_not_deleted() {
+    let (mut f, sid, folder) = login_flow();
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Idle);
+    select(&mut f.app, &sid);
+    f.app.on_key(ch('d'));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "Claude still runs this session; stop it first");
+
+    // It started while the question was open.
+    std::fs::remove_dir_all(f.dir.path().join("hosts")).unwrap();
+    f.app.on_key(ch('d'));
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Idle);
+    f.app.on_key(ch('y'));
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().status, "active");
+}
+
+#[test]
+fn stop_and_quit_ask_first() {
+    let (mut f, sid, folder) = login_flow();
+    select(&mut f.app, &sid);
+    f.app.on_key(ch('x'));
+    assert!(f.app.dialog.is_none(), "nothing runs");
+
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Idle);
+    f.app.on_key(ch('x'));
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("Stop Claude in “login flow”?") && out.contains("esc"), "{out}");
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none());
+
+    // What is idle needs no word.
+    f.app.on_key(ch('q'));
+    assert!(f.app.quit);
+    f.app.quit = false;
+
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Works);
+    f.app.on_key(ch('q'));
+    assert!(!f.app.quit);
+    for (w, h) in [(120, 30), (60, 16)] {
+        let out = render(&mut f.app, w, h);
+        for text in ["These go on in the background", "login flow · Claude · works", "enter", "Pause", "esc"] {
+            assert!(out.contains(text), "{w}x{h} misses {text}:\n{out}");
+        }
+    }
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none() && !f.app.quit);
+    f.app.on_key(ch('q'));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.quit);
 }
 
 #[test]
@@ -3745,21 +3988,31 @@ fn new_session_has_a_folder_field() {
 }
 
 #[test]
-fn opening_runs_the_agent_and_returns_to_the_list() {
-    use std::os::unix::fs::PermissionsExt;
+fn back_from_an_agent_the_list_says_how_it_ended() {
     let (mut f, sid, folder) = login_flow();
-    let stub = f.dir.path().join("agent");
-    std::fs::write(&stub, "#!/bin/sh\n: > ran\nexit 7\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
-    f.app.ctx.cfg.agents.claude.binary = stub.to_string_lossy().into_owned();
-    f.app.on_key(code(KeyCode::Enter));
-    f.app.on_key(code(KeyCode::Enter));
-    let plan = f.app.pending.take().unwrap();
-    f.app.execute(plan);
-    assert!(folder.join("ran").exists());
-    let msg = f.app.msg.as_ref().unwrap();
-    assert!(msg.err && msg.text.contains("Claude ended with"), "{}", msg.text);
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Idle);
+    let host = crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder);
+    f.app.came_back(&host, Ok(AttachEnd::Detached));
+    assert!(f.app.msg.is_none());
     assert_eq!(f.app.selected().unwrap().id, sid);
+    // The host may still be indexing: it is gone for the list, which saw the end.
+    f.app.came_back(&host, Ok(AttachEnd::Exited(Some(7))));
+    let msg = f.app.msg.as_ref().unwrap();
+    assert!(msg.err && msg.text == "Claude ended with exit code 7", "{}", msg.text);
+    assert_eq!(f.app.state_word(&sid), "");
+}
+
+#[test]
+fn starting_without_a_folder_for_hosts_is_an_error() {
+    let (mut f, _, _) = login_flow();
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Enter));
+    let pending = f.app.pending.take().unwrap();
+    f.app.execute(pending);
+    assert!(f.app.pending.is_none());
+    assert!(f.app.msg.as_ref().unwrap().text.contains("no folder for background agents"));
+    let links: i64 = f.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM agent_links", [], |r| r.get(0)).unwrap();
+    assert_eq!(links, 0);
 }
 
 #[test]

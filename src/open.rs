@@ -1,16 +1,16 @@
 //! How a frag session opens in an agent (design §4): the arguments of the agent's own program,
-//! the link to its native session, and the run in the user's terminal.
+//! the link to its native session, and its start in a host of its own.
 
 use crate::config::{Config, Paths};
+use crate::herdr::{Herdr, PaneAgent, Started};
+use crate::host::HostInfo;
 use crate::model::{AgentKind, now_ms};
 use crate::store::{Store, segment_id};
-use crate::{launch, setup};
+use crate::{launch, running, setup};
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
 
 /// Why a plan with a handoff or news and no message is refused; the dialog then asks for one.
 pub const NEEDS_MESSAGE: &str = "write a first message to hand over";
@@ -140,7 +140,7 @@ fn codex_instructions(paths: &Paths) -> Result<Option<String>> {
 
 impl OpenPlan {
     /// The native session the agent will run, when it is known before the start.
-    fn native_id(&self) -> Option<&str> {
+    pub(crate) fn native_id(&self) -> Option<&str> {
         match &self.kind {
             OpenKind::Continue { native_id, .. } => Some(native_id),
             OpenKind::New { .. } if self.agent == AgentKind::Claude => self.args.get(1).and_then(|id| id.to_str()),
@@ -173,80 +173,101 @@ fn store_link(store: &Store, plan: &OpenPlan) -> Result<()> {
     Ok(())
 }
 
-/// Runs the agent in this terminal until it ends, then gives the terminal back as it was. The
-/// program is started from PATH with the environment frag has, as a terminal would.
-pub fn run(paths: &Paths, store: &Store, cfg: &Config, plan: &OpenPlan) -> Result<ExitStatus> {
-    let _open = match &plan.session {
-        Some(sid) => {
-            if launch::is_session_active(paths, sid) {
-                bail!("session is already open in another frag window");
-            }
-            Some(launch::ActiveSessionLock::try_acquire_agent(paths, sid, plan.agent)?)
+/// What `launch` made of a plan.
+pub enum Launched {
+    /// A host runs it. The line says why it did not get a herdr tab.
+    Host(HostInfo, Option<String>),
+    /// herdr runs it, and shows its tab now.
+    Tab(PaneAgent),
+}
+
+/// Starts the plan: in a herdr tab when frag runs in herdr, else in a host.
+pub fn launch(paths: &Paths, store: &Store, cfg: &Config, herdr: Option<&Herdr>, plan: &OpenPlan, size: (u16, u16),
+              spawn: impl FnOnce(&[OsString], &Path) -> Result<HostInfo>) -> Result<Launched> {
+    let mut notice = None;
+    if let Some(herdr) = herdr {
+        free(paths, plan)?;
+        // One start of a session at a time; a new one has no session to guard.
+        let lock = plan.session.as_deref().map(|sid| launch::ActiveSessionLock::try_acquire_agent(paths, sid, plan.agent)).transpose()?;
+        let id = plan.session.as_deref().or(plan.native_id()).map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_string);
+        let name = running::tab_name(&id, plan.agent);
+        // Asked first: without an answer nothing is started.
+        let has_it = |a: &PaneAgent| {
+            a.name == name || (a.agent == Some(plan.agent) && plan.native_id().is_some() && a.native_id.as_deref() == plan.native_id())
+        };
+        if let Some(tab) = herdr.agents()?.into_iter().find(|a| has_it(a)) {
+            herdr.focus(&tab.tab)?;
+            return Ok(Launched::Tab(tab));
         }
-        None => None,
-    };
-    let binary = &cfg.agent(plan.agent).binary;
+        // Stored first: the agent asks for its handoff as soon as it runs.
+        store_link(store, plan)?;
+        let label: String = title(store, plan)?.chars().take(40).collect();
+        match herdr.open_agent(plan, &name, &label)? {
+            Started::Tab(tab) => {
+                herdr.focus(&tab.tab).context("the agent runs in its new tab, but it could not be shown")?;
+                return Ok(Launched::Tab(tab));
+            }
+            Started::Nothing(why) => {
+                drop_link(store, plan)?;
+                notice = Some(format!("herdr started no agent ({why}); it runs in frag's background: enter opens it"));
+            }
+        }
+        drop(lock);
+    }
+    start(paths, store, cfg, plan, size, spawn).map(|host| Launched::Host(host, notice))
+}
+
+/// Refuses a session that another window, or another start of the same agent, holds.
+fn free(paths: &Paths, plan: &OpenPlan) -> Result<()> {
+    let Some(sid) = &plan.session else { return Ok(()) };
+    if launch::is_session_active(paths, sid) {
+        bail!("session is already open in another frag window");
+    }
+    if launch::running_agents(paths, sid).contains(&plan.agent) {
+        bail!("{} already runs this session", plan.agent.name());
+    }
+    Ok(())
+}
+
+fn title(store: &Store, plan: &OpenPlan) -> Result<String> {
+    Ok(match &plan.session {
+        Some(sid) => store.session(sid)?.title,
+        None => format!("new {} session", plan.agent.name()),
+    })
+}
+
+fn drop_link(store: &Store, plan: &OpenPlan) -> Result<()> {
+    store.conn.execute("DELETE FROM agent_links WHERE link=?1", [&plan.link])?;
+    Ok(())
+}
+
+/// Starts the plan in a host of its own, where the agent goes on whatever frag does. `spawn` is
+/// `host::spawn` into the hosts' folder. The program is started from PATH with the environment frag
+/// has, as a terminal would.
+pub fn start(paths: &Paths, store: &Store, cfg: &Config, plan: &OpenPlan, (rows, cols): (u16, u16),
+             spawn: impl FnOnce(&[OsString], &Path) -> Result<HostInfo>) -> Result<HostInfo> {
+    free(paths, plan)?;
+    let title = title(store, plan)?;
+    let mut args: Vec<OsString> = vec!["agent".into()];
+    let options = [
+        ("session", plan.session.as_deref()),
+        ("link", plan.link.as_deref()),
+        ("agent", Some(plan.agent.as_str())),
+        ("native", plan.native_id()),
+        // `=` keeps a title that starts with a dash a value.
+        ("title", Some(title.as_str())),
+    ];
+    args.extend(options.into_iter().filter_map(|(name, value)| value.map(|v| format!("--{name}={v}").into())));
+    args.extend([format!("--rows={rows}"), format!("--cols={cols}"), "--".into()].map(OsString::from));
+    args.push((&cfg.agent(plan.agent).binary).into());
+    args.extend(plan.args.iter().cloned());
     // Stored first: the agent asks for its handoff as soon as it runs.
     store_link(store, plan)?;
-    let terminal = Terminal::save();
-    let status = Command::new(binary).args(&plan.args).current_dir(&plan.cwd).spawn().and_then(|mut child| child.wait());
-    terminal.restore();
-    if status.is_err() {
-        store.conn.execute("DELETE FROM agent_links WHERE link=?1", [&plan.link])?;
+    let started = spawn(&args, &plan.cwd);
+    if started.is_err() {
+        drop_link(store, plan)?;
     }
-    status.with_context(|| format!("starting {binary}"))
-}
-
-/// What an agent may leave behind when it ends or crashes: modes of the terminal driver, the
-/// foreground group, and escape modes of the emulator.
-struct Terminal {
-    modes: Option<libc::termios>,
-    flags: libc::c_int,
-    previous: [libc::sighandler_t; 2],
-}
-
-/// Alternate screen (without moving the cursor), mouse, focus and paste reports, keyboard
-/// protocols, application keys, charset, scroll region, attributes and cursor.
-const RESET: &str = "\x1b[?1047l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l\
-    \x1b[?2004l\x1b[?2026l\x1b[<u\x1b[>4m\x1b[?1l\x1b>\x1b(B\x1b7\x1b[r\x1b8\x1b[0m\x1b[0 q\x1b[?25h";
-
-extern "C" fn keep_running(_: libc::c_int) {}
-
-impl Terminal {
-    fn save() -> Self {
-        // ctrl+c and ctrl+\\ are for the agent. A handler, not SIG_IGN: the agent gets the default.
-        let handler = keep_running as *const () as libc::sighandler_t;
-        // SAFETY: plain calls on the standard input; the handler does nothing.
-        unsafe {
-            let previous = [libc::signal(libc::SIGINT, handler), libc::signal(libc::SIGQUIT, handler)];
-            let mut modes: libc::termios = std::mem::zeroed();
-            let modes = (libc::tcgetattr(libc::STDIN_FILENO, &mut modes) == 0).then_some(modes);
-            Terminal { modes, flags: libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL), previous }
-        }
-    }
-
-    fn restore(self) {
-        // SAFETY: as above; SIGTTOU is ignored while the foreground group is taken back.
-        unsafe {
-            if let Some(modes) = &self.modes {
-                let ttou = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-                libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, modes);
-                libc::signal(libc::SIGTTOU, ttou);
-                if self.flags >= 0 {
-                    libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, self.flags);
-                }
-                // Replies to the agent's last queries are not the user's keys.
-                libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
-            }
-            libc::signal(libc::SIGINT, self.previous[0]);
-            libc::signal(libc::SIGQUIT, self.previous[1]);
-        }
-        if std::io::stdout().is_terminal() {
-            let mut out = std::io::stdout().lock();
-            let _ = out.write_all(RESET.as_bytes()).and_then(|()| out.flush());
-        }
-    }
+    started
 }
 
 #[cfg(test)]
@@ -254,7 +275,6 @@ mod tests {
     use super::*;
     use crate::model::SegmentMeta;
     use crate::store::SegmentUpsert;
-    use std::os::unix::fs::PermissionsExt;
 
     const OLD: &str = "019f0000-0000-7000-8000-000000000001";
     const NEW: &str = "019f0000-0000-7000-8000-000000000002";
@@ -516,35 +536,151 @@ mod tests {
             source_ref: "1".into(), kind: crate::model::ItemKind::User, text: Some("hi".into()),
             tool: None, ts: Some(10), starts_turn: true,
         }]).unwrap();
-        let stub = fx.dir.path().join("agent");
-        std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > ran\nexit 3\n").unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut cfg = Config::default();
-        cfg.agents.codex.binary = fx.dir.path().join("missing").to_string_lossy().into_owned();
-        cfg.agents.claude.binary = stub.to_string_lossy().into_owned();
+        cfg.agents.claude.binary = "my-claude".into();
+        let launched = std::cell::RefCell::new(Vec::new());
+        let start = |p: &OpenPlan, works: bool| {
+            super::start(&fx.paths, &fx.store, &cfg, p, (30, 100), |args, cwd| {
+                assert_eq!(cwd, p.cwd);
+                *launched.borrow_mut() = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                anyhow::ensure!(works, "starting failed");
+                Ok(crate::running::tests::info("h1", Some(&sid), p.agent, cwd))
+            })
+        };
 
         let p = fx.plan(Some(&sid), AgentKind::Codex, None, false).unwrap();
-        let err = run(&fx.paths, &fx.store, &cfg, &p).unwrap_err();
-        assert!(err.to_string().starts_with("starting "), "{err:#}");
+        assert_eq!(start(&p, false).unwrap_err().to_string(), "starting failed");
         assert_eq!(fx.links(), 0);
 
         fx.native(Some(&sid), AgentKind::Codex, NEW, 20);
         let p = fx.plan(Some(&sid), AgentKind::Claude, Some("go"), true).unwrap();
-        assert_eq!(run(&fx.paths, &fx.store, &cfg, &p).unwrap().code(), Some(3));
+        start(&p, true).unwrap();
         let row: (String, String, String, i64) = fx.store.conn.query_row(
             "SELECT session_id, agent, native_id, since_item FROM agent_links WHERE link=?1", [&p.link],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
         assert_eq!((row.0.as_str(), row.1.as_str(), row.2.as_str()), (sid.as_str(), "claude", OLD));
         assert!(row.3 > 0, "news starts after the last item of this session");
-        let ran = std::fs::read_to_string(fx.dir.path().join("ran")).unwrap();
-        assert!(ran.starts_with(&format!("{}\n--resume\n{OLD}\n--\n[frag:", fx.folder())), "{ran}");
+        let title = fx.store.session(&sid).unwrap().title;
+        let head = [
+            "agent".to_string(), format!("--session={sid}"), format!("--link={}", p.link.as_deref().unwrap()),
+            "--agent=claude".into(), format!("--native={OLD}"), format!("--title={title}"), "--rows=30".into(),
+            "--cols=100".into(), "--".into(), "my-claude".into(), "--resume".into(), OLD.into(),
+        ];
+        assert_eq!(launched.borrow()[..head.len()], head);
 
         let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
         let held = launch::ActiveSessionLock::try_acquire_agent(&fx.paths, &sid, AgentKind::Claude).unwrap();
         assert_eq!(launch::running_agents(&fx.paths, &sid), [AgentKind::Claude]);
         assert!(launch::active_session_ids(&fx.paths).contains(&sid));
-        let err = run(&fx.paths, &fx.store, &cfg, &p).unwrap_err();
-        assert!(err.to_string().contains("already open in another frag window"), "{err:#}");
+        assert_eq!(start(&p, true).unwrap_err().to_string(), "Claude already runs this session");
+        drop(held);
+    }
+
+    /// `launch` with a stub herdr; a host start is only noted.
+    fn launch_in(fx: &Fx, stub: &crate::herdr::tests::Stub, plan: &OpenPlan, hosted: &std::cell::Cell<u32>) -> Result<Launched> {
+        launch(&fx.paths, &fx.store, &Config::default(), Some(&stub.herdr()), plan, (30, 100), |_, cwd| {
+            hosted.set(hosted.get() + 1);
+            Ok(crate::running::tests::info("h1", None, plan.agent, cwd))
+        })
+    }
+
+    fn herdr_fx() -> (Fx, String, crate::herdr::tests::Stub, String) {
+        let fx = Fx::new();
+        let sid = fx.native(None, AgentKind::Claude, OLD, 10);
+        let name = format!("frag-{}-claude", &sid[..8]);
+        (fx, sid, crate::herdr::tests::Stub::new(), name)
+    }
+
+    #[test]
+    fn opens_a_tab_with_resume_arguments() {
+        let (fx, sid, stub, name) = herdr_fx();
+        let hosted = Default::default();
+        let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
+        let Launched::Tab(pane) = launch_in(&fx, &stub, &p, &hosted).unwrap() else { panic!("no tab") };
+        assert_eq!((pane.tab.as_str(), pane.pane.as_str(), pane.name.as_str()), ("w1:t2", "w1:p2", name.as_str()));
+        let title = fx.store.session(&sid).unwrap().title;
+        assert_eq!(stub.calls(), [
+            "agent list".to_string(),
+            format!("tab create --workspace w1 --cwd {} --label {title} --no-focus", fx.folder()),
+            format!("agent start {name} --kind claude --pane w1:p2 -- --resume {OLD}"),
+            "tab focus w1:t2".into(),
+        ]);
+        assert_eq!(hosted.get(), 0);
+    }
+
+    #[test]
+    fn a_tab_that_has_the_session_is_focused_not_started_again() {
+        let (fx, sid, stub, name) = herdr_fx();
+        let hosted = Default::default();
+        let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
+        // By its name, or by the native session herdr reports.
+        for agent in [(7, name.as_str(), "idle", None), (7, "", "idle", Some(OLD))] {
+            stub.list(&[agent]);
+            let before = stub.calls().len();
+            assert!(matches!(launch_in(&fx, &stub, &p, &hosted).unwrap(), Launched::Tab(pane) if pane.tab == "w1:t7"));
+            assert_eq!(stub.calls()[before..], ["agent list", "tab focus w1:t7"]);
+        }
+    }
+
+    #[test]
+    fn agent_not_ready_still_focuses_the_tab() {
+        let (fx, sid, stub, _) = herdr_fx();
+        let hosted = Default::default();
+        stub.answer("agent.start.err", r#"{"id":"cli","error":{"code":"agent_not_ready","message":"blocked at startup"}}"#);
+        let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
+        assert!(matches!(launch_in(&fx, &stub, &p, &hosted).unwrap(), Launched::Tab(_)));
+        let calls = stub.calls();
+        assert_eq!(calls.iter().filter(|c| c.starts_with("agent start")).count(), 1);
+        assert_eq!(calls.last().unwrap(), "tab focus w1:t2");
+        assert_eq!(hosted.get(), 0);
+    }
+
+    #[test]
+    fn fallback_only_when_no_agent_started() {
+        let (fx, sid, stub, _) = herdr_fx();
+        fx.native(Some(&sid), AgentKind::Codex, NEW, 20);
+        let p = fx.plan(Some(&sid), AgentKind::Claude, Some("go"), true).unwrap();
+        let failed = r#"{"id":"cli","error":{"code":"timeout","message":"timed out waiting for agent startup"}}"#;
+        let hosted = std::cell::Cell::new(0);
+
+        // herdr gave up, but the agent is in the pane: that tab, no host.
+        stub.answer("agent.start.err", failed);
+        stub.answer("agent.list.after.json", &crate::herdr::tests::Stub::listing(&[(2, "", "working", None)]));
+        assert!(matches!(launch_in(&fx, &stub, &p, &hosted).unwrap(), Launched::Tab(_)));
+        assert_eq!((hosted.get(), fx.links()), (0, 1));
+
+        // Certainly nothing there: a host, one line, one link.
+        fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
+        stub.answer("agent.list.after.json", &crate::herdr::tests::Stub::listing(&[]));
+        let p = fx.plan(Some(&sid), AgentKind::Claude, Some("go"), true).unwrap();
+        let Launched::Host(_, Some(why)) = launch_in(&fx, &stub, &p, &hosted).unwrap() else { panic!("no host") };
+        assert_eq!(why, "herdr started no agent (timed out waiting for agent startup); it runs in frag's background: enter opens it");
+        assert_eq!((hosted.get(), fx.links()), (1, 1));
+
+        // herdr cannot say: nothing else is started, and the link stays for the agent that may run.
+        fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
+        std::fs::remove_file(stub.path("started")).unwrap();
+        stub.answer("agent.list.after.err", "gone");
+        let err = launch_in(&fx, &stub, &p, &hosted).err().unwrap().to_string();
+        assert!(err.contains("did not say whether the agent started"), "{err}");
+        assert_eq!((hosted.get(), fx.links()), (1, 1));
+
+        // No tab, so no agent: a host.
+        fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
+        std::fs::remove_file(stub.path("started")).unwrap();
+        stub.answer("tab.create.err", r#"{"id":"cli","error":{"code":"workspace_not_found","message":"no workspace"}}"#);
+        assert!(matches!(launch_in(&fx, &stub, &p, &hosted).unwrap(), Launched::Host(_, Some(_))));
+        assert_eq!(hosted.get(), 2);
+    }
+
+    #[test]
+    fn one_start_of_a_session_at_a_time() {
+        let (fx, sid, stub, _) = herdr_fx();
+        let hosted = Default::default();
+        let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
+        let held = launch::ActiveSessionLock::try_acquire_agent(&fx.paths, &sid, AgentKind::Claude).unwrap();
+        assert_eq!(launch_in(&fx, &stub, &p, &hosted).err().unwrap().to_string(), "Claude already runs this session");
+        assert_eq!(stub.calls(), Vec::<String>::new());
         drop(held);
     }
 }

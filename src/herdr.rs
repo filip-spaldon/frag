@@ -1,0 +1,268 @@
+//! herdr (SPEC §16.6). Inside it frag hosts nothing: the agent runs in a tab of the workspace frag
+//! is in, and herdr says what it does. frag only adds tabs and switches to them.
+
+use crate::host::RunState;
+use crate::model::AgentKind;
+use crate::open::OpenPlan;
+use crate::query_child::QueryChild;
+use anyhow::{Result, anyhow, bail};
+use serde_json::Value;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// How long herdr has to answer.
+const ASK: Duration = Duration::from_secs(5);
+/// `agent start` returns once the agent is ready; herdr itself gives it 30 s.
+const START: Duration = Duration::from_secs(40);
+
+#[derive(Clone, Debug)]
+pub struct Herdr {
+    bin: PathBuf,
+    workspace: String,
+    ask: Duration,
+    start: Duration,
+}
+
+/// An agent in a pane of herdr.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneAgent {
+    pub pane: String,
+    pub tab: String,
+    /// The name it was started with; empty for one nobody named.
+    pub name: String,
+    pub agent: Option<AgentKind>,
+    pub cwd: PathBuf,
+    pub native_id: Option<String>,
+    /// `None` when herdr cannot tell.
+    pub state: Option<RunState>,
+}
+
+/// What came of a start.
+#[derive(Debug)]
+pub enum Started {
+    Tab(PaneAgent),
+    /// herdr certainly started no agent, for this reason.
+    Nothing(String),
+}
+
+/// A call that failed, with herdr's error code when it gave one.
+struct Failure {
+    code: String,
+    why: String,
+}
+
+impl Herdr {
+    /// The herdr this frag runs in.
+    pub fn current() -> Option<Self> {
+        Self::from_env(|name| std::env::var(name).ok(), "herdr".into())
+    }
+
+    fn from_env(var: impl Fn(&str) -> Option<String>, bin: PathBuf) -> Option<Self> {
+        if var("HERDR_ENV").as_deref() != Some("1") {
+            return None;
+        }
+        let workspace = var("HERDR_WORKSPACE_ID").filter(|w| !w.is_empty())?;
+        Some(Herdr { bin, workspace, ask: ASK, start: START })
+    }
+
+    fn call(&self, args: &[&OsStr], limit: Duration) -> Result<Value, Failure> {
+        let failed = |why: String| Failure { code: String::new(), why };
+        let output = QueryChild::output(Command::new(&self.bin).args(args), &[], Instant::now() + limit)
+            .map_err(|e| failed(match e.kind() {
+                std::io::ErrorKind::TimedOut => "it did not answer in time".to_string(),
+                _ => e.to_string(),
+            }))?;
+        if !output.status.success() {
+            let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let error = serde_json::from_str::<Value>(&said).ok().map(|v| v["error"].clone());
+            let field = |name: &str| error.as_ref().and_then(|e| e[name].as_str()).map(str::to_string);
+            return Err(Failure {
+                code: field("code").unwrap_or_default(),
+                why: field("message").unwrap_or(if said.is_empty() { output.status.to_string() } else { said }),
+            });
+        }
+        if output.stdout.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&output.stdout).map_err(|e| failed(format!("its answer is not JSON: {e}")))
+    }
+
+    fn ask(&self, args: &[&str]) -> Result<Value> {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        self.call(&args, self.ask).map_err(|f| anyhow!("herdr: {}", f.why))
+    }
+
+    /// The agents in all panes.
+    pub fn agents(&self) -> Result<Vec<PaneAgent>> {
+        let answer = self.ask(&["agent", "list"])?;
+        let Some(agents) = answer["result"]["agents"].as_array() else { bail!("herdr: its list of agents is not readable") };
+        Ok(agents.iter().filter_map(pane_agent).collect())
+    }
+
+    pub fn focus(&self, tab: &str) -> Result<()> {
+        self.ask(&["tab", "focus", tab]).map(drop)
+    }
+
+    /// Opens a tab for the plan and starts the agent there under `name`. It never starts twice: when
+    /// herdr does not say that no agent came up, the tab is taken to have it.
+    pub fn open_agent(&self, plan: &OpenPlan, name: &str, label: &str) -> Result<Started> {
+        let tab_args: [&OsStr; 9] = ["tab".as_ref(), "create".as_ref(), "--workspace".as_ref(), self.workspace.as_ref(),
+            "--cwd".as_ref(), plan.cwd.as_os_str(), "--label".as_ref(), label.as_ref(), "--no-focus".as_ref()];
+        let answer = match self.call(&tab_args, self.ask) {
+            Ok(answer) => answer,
+            Err(f) => return Ok(Started::Nothing(f.why)),
+        };
+        let id = |of: &str, name: &str| answer["result"][of][name].as_str().map(str::to_string);
+        let (Some(tab), Some(pane)) = (id("tab", "tab_id"), id("root_pane", "pane_id")) else {
+            return Ok(Started::Nothing("it named no tab".into()));
+        };
+        let started = PaneAgent {
+            pane: pane.clone(), tab, name: name.to_string(), agent: Some(plan.agent), cwd: plan.cwd.clone(),
+            native_id: plan.native_id().map(str::to_string), state: None,
+        };
+        let mut args: Vec<&OsStr> = ["agent", "start", name, "--kind", plan.agent.as_str(), "--pane", &pane, "--"]
+            .into_iter().map(OsStr::new).collect();
+        args.extend(plan.args.iter().map(|a| a.as_os_str()));
+        match self.call(&args, self.start) {
+            Ok(_) => Ok(Started::Tab(started)),
+            // It is there and asks something first.
+            Err(f) if f.code == "agent_not_ready" => Ok(Started::Tab(started)),
+            Err(f) => match self.agents() {
+                Ok(agents) if agents.iter().any(|a| a.pane == pane) => Ok(Started::Tab(started)),
+                Ok(_) => Ok(Started::Nothing(f.why)),
+                Err(e) => bail!("herdr did not say whether the agent started, look at its tab ({}; {e:#})", f.why),
+            },
+        }
+    }
+}
+
+fn pane_agent(agent: &Value) -> Option<PaneAgent> {
+    let text = |name: &str| agent[name].as_str().unwrap_or_default().to_string();
+    let name = text("name");
+    let kind = AgentKind::parse(&text("agent")).or_else(|| name.rsplit_once('-').and_then(|(_, a)| AgentKind::parse(a)));
+    let session = &agent["agent_session"];
+    Some(PaneAgent {
+        pane: agent["pane_id"].as_str()?.to_string(),
+        tab: agent["tab_id"].as_str()?.to_string(),
+        agent: kind,
+        cwd: Path::new(agent["cwd"].as_str().or(agent["foreground_cwd"].as_str()).unwrap_or_default()).to_path_buf(),
+        native_id: (session["kind"] == "id").then(|| session["value"].as_str().map(str::to_string)).flatten(),
+        state: match agent["agent_status"].as_str() {
+            Some("working") => Some(RunState::Works),
+            Some("blocked") => Some(RunState::NeedsYou),
+            Some("idle") => Some(RunState::Idle),
+            Some("done") => Some(RunState::Done),
+            _ => None,
+        },
+        name,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A `herdr` that logs what it is asked and answers from files (`tests/fixtures/herdr`).
+    pub(crate) struct Stub {
+        dir: tempfile::TempDir,
+    }
+
+    impl Stub {
+        /// Answers as herdr does: no agent runs, a new tab is `w1:t2` with the pane `w1:p2`.
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/herdr");
+            std::os::unix::fs::symlink(fixture, dir.path().join("herdr")).unwrap();
+            let stub = Stub { dir };
+            stub.list(&[]);
+            stub.answer("tab.create.json", r#"{"id":"cli","result":{"type":"tab_created",
+                "tab":{"tab_id":"w1:t2","workspace_id":"w1","agent_status":"unknown"},
+                "root_pane":{"pane_id":"w1:p2","tab_id":"w1:t2","agent_status":"unknown"}}}"#);
+            stub
+        }
+
+        pub(crate) fn path(&self, file: &str) -> PathBuf {
+            self.dir.path().join(file)
+        }
+
+        pub(crate) fn herdr(&self) -> Herdr {
+            let env = |name: &str| match name {
+                "HERDR_ENV" => Some("1".to_string()),
+                "HERDR_WORKSPACE_ID" => Some("w1".to_string()),
+                _ => None,
+            };
+            Herdr::from_env(env, self.dir.path().join("herdr")).unwrap()
+        }
+
+        pub(crate) fn answer(&self, file: &str, text: &str) {
+            std::fs::write(self.dir.path().join(file), text).unwrap();
+        }
+
+        /// What `agent list` says from now on: (tab number, name, status, native id).
+        pub(crate) fn list(&self, agents: &[(u8, &str, &str, Option<&str>)]) {
+            self.answer("agent.list.json", &Self::listing(agents));
+        }
+
+        pub(crate) fn listing(agents: &[(u8, &str, &str, Option<&str>)]) -> String {
+            let agents: Vec<_> = agents.iter().map(|(n, name, status, native)| {
+                let mut agent = serde_json::json!({"terminal_id": format!("term_{n}"), "workspace_id": "w1",
+                    "tab_id": format!("w1:t{n}"), "pane_id": format!("w1:p{n}"), "focused": false, "revision": 1,
+                    "agent_status": status, "cwd": "/w"});
+                if !name.is_empty() {
+                    agent["name"] = (*name).into();
+                    agent["agent"] = name.rsplit('-').next().unwrap().into();
+                }
+                if let Some(id) = native {
+                    agent["agent"] = "claude".into();
+                    agent["agent_session"] = serde_json::json!({"source": "herdr", "agent": "claude", "kind": "id", "value": id});
+                }
+                agent
+            }).collect();
+            serde_json::json!({"id": "cli", "result": {"type": "agent_list", "agents": agents}}).to_string()
+        }
+
+        /// The calls so far. frag closes nothing of herdr's, ever.
+        pub(crate) fn calls(&self) -> Vec<String> {
+            let log = std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default();
+            assert!(!log.lines().any(|l| l.contains("close") || l.starts_with("server")), "{log}");
+            log.lines().map(str::to_string).collect()
+        }
+    }
+
+    #[test]
+    fn outside_herdr_there_is_no_herdr() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            Herdr::from_env(move |name| pairs.iter().find(|p| p.0 == name).map(|p| p.1.to_string()), "herdr".into())
+        };
+        assert!(env(&[]).is_none());
+        assert!(env(&[("HERDR_WORKSPACE_ID", "w1")]).is_none());
+        assert!(env(&[("HERDR_ENV", "0"), ("HERDR_WORKSPACE_ID", "w1")]).is_none());
+        assert!(env(&[("HERDR_ENV", "1")]).is_none());
+        assert!(env(&[("HERDR_ENV", "1"), ("HERDR_WORKSPACE_ID", "w1")]).is_some());
+    }
+
+    #[test]
+    fn the_listed_agents_and_their_states() {
+        let stub = Stub::new();
+        stub.list(&[(2, "frag-0123abcd-claude", "working", Some("n1")), (3, "frag-0123abcd-codex", "blocked", None),
+            (4, "a-agy", "idle", None), (5, "b-claude", "done", None), (6, "c-claude", "unknown", None), (7, "", "idle", None)]);
+        let agents = stub.herdr().agents().unwrap();
+        let states: Vec<_> = agents.iter().map(|a| a.state).collect();
+        use RunState::{Done, Idle, NeedsYou, Works};
+        assert_eq!(states, [Some(Works), Some(NeedsYou), Some(Idle), Some(Done), None, Some(Idle)]);
+        let first = &agents[0];
+        assert_eq!((first.pane.as_str(), first.tab.as_str(), first.name.as_str()), ("w1:p2", "w1:t2", "frag-0123abcd-claude"));
+        assert_eq!((first.agent, first.native_id.as_deref()), (Some(AgentKind::Claude), Some("n1")));
+        assert_eq!((agents[1].agent, agents[5].agent, agents[5].name.as_str()), (Some(AgentKind::Codex), None, ""));
+    }
+
+    #[test]
+    fn an_error_of_herdr_is_told() {
+        let stub = Stub::new();
+        stub.answer("tab.focus.err", r#"{"id":"cli","error":{"code":"tab_not_found","message":"no such tab"}}"#);
+        assert_eq!(stub.herdr().focus("w1:t9").unwrap_err().to_string(), "herdr: no such tab");
+        assert_eq!(stub.calls(), ["tab focus w1:t9"]);
+    }
+}

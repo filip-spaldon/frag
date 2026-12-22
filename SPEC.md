@@ -230,8 +230,10 @@ cleans up stale unlocked `mcp-*.json` files.
 
 ### 9.1 Opening a session in an agent
 
-`open::plan` decides how a frag session opens and `open::run` runs it (`frag open [SESSION]
---agent A [--message M] [--no-news]`, in the current terminal). The agent's program comes from
+`open::plan` decides how a frag session opens and `open::start` starts it in a host of its own
+(§16.6); `frag open [SESSION] --agent A [--message M] [--no-news]` then attaches the current
+terminal, which it needs. A session that the agent already runs is switched to, without a message.
+The agent's program comes from
 `PATH` (`[agents.<a>] binary`) with frag's own environment: no home variable is set or removed.
 
 The current native session of an agent is the newest segment of that agent in the frag session, as
@@ -255,11 +257,10 @@ handoff. A folder that does not exist is an error.
   one with their native id, `since_item` 0 for a handoff and for news the last item of the native
   session (lower when another agent's later work was indexed before it). Ingest strips the line
   from every user message.
-- While the agent runs, `active_sessions/<session>.<agent>.lock` is held: the list shows the session
-  as open, and the same agent cannot open it twice.
-- When the agent ends or crashes, frag restores the terminal modes, takes the foreground back and
-  turns off the alternate screen, mouse, focus and paste reports and the keyboard protocols.
-  `ctrl+c` belongs to the agent.
+- The host holds `active_sessions/<session>.<agent>.lock` while the agent runs, so the same agent
+  cannot start twice in a session.
+- The agent's terminal is a PTY of the host: what it does to its modes ends there. `ctrl+c` belongs
+  to the agent.
 
 ## 10. Transcript classification
 
@@ -471,7 +472,8 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | open dialog: choose the agent (see below), or open a remote snapshot |
+| `enter` | switch to the agent that runs the session; else the open dialog (see below), or a remote snapshot |
+| `x` | stop the agents that run the session in the background (confirmation) |
 | `n` | new session: the open dialog with a folder field |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | make a team session private, share a session, or recover after a secret stop (list and detail) |
@@ -484,19 +486,53 @@ shows a hidden session for good.
 | `d` | delete (confirmation) |
 | `m` | move a segment into another session |
 | `R` | re-index native transcripts (and sync active remote workspace) |
-| `?` / `q` | help / quit |
+| `?` / `q` | help / close the list (see below) |
 
 **Open dialog** (`enter` on a session, in the list, the search or Detail; a shared `rw` session
 follows the workspace rules below). The title and, on the right, the folder and branch; one row per
 enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
-`· gets what changed since`, `· working`); an optional message. The agent used last is
+`· gets what changed since`, and the state of an agent that runs it); an optional message. The agent used last is
 preselected. `↑↓` moves over the folder (new session only), the agents and the message; `x` on an
 agent leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
-needed the cursor goes to it. An agent that already runs the session (a frag window, or a host
-reporting work) cannot open it again; another agent then asks for a second `enter`.
+needed the cursor goes to it. An agent that runs the session is switched to (without a message);
+another agent beside one that works or asks takes a second `enter`.
 
-The agent runs in the foreground: frag leaves its screen, waits, restores the terminal, indexes the
-new transcript and shows the list again, with a message if the agent failed.
+**Agents in the background.** Outside herdr, frag starts an agent in a host (§16.6) and attaches: the agent has
+the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where it works on.
+`enter` switches back; with two agents in one session, and from Detail, the dialog asks which.
+When the agent ends, frag indexes its transcript and says so if it failed.
+
+- State says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
+  not show it) or `open in another window`, and is empty when nothing runs. The column grows for a
+  long one. Of two agents the one that asks, then the one that works, is named.
+- A running session is listed under Active even when the curation rules hide it. Trash, both ways,
+  is refused while an agent runs it (also `frag rm`).
+- A new Claude session is told by its id. A Codex or Agy one belongs to the host when exactly one
+  session of that agent appeared in that folder since the host started, and no second host could
+  claim it. Until a session is known the agent has a row of its own, "new <Agent> session", which
+  can only be opened and stopped.
+- `q` closes only the list. When an agent works or needs you, frag names it first: `enter` closes,
+  `k` stops them too, `esc` stays.
+- The list asks the hosts every second (in herdr, every two).
+
+**In herdr** (`HERDR_ENV=1` with `HERDR_WORKSPACE_ID`) frag hosts nothing (`src/herdr.rs`):
+
+- A start is `tab create --workspace W --cwd DIR --label TITLE --no-focus`, `agent start
+  frag-<8 characters of the session>-<agent> --kind claude|codex|agy --pane P -- ARGS` (the
+  arguments of §9.1) and `tab focus T`. IDs come only from herdr's answers. A new Claude session is
+  named after its id, a new Codex or Agy one after a random one. `frag open` does the same.
+- A running session is switched to with `tab focus`; before a start frag asks `agent list` for its
+  name or native session, and one start of a session and agent runs at a time.
+- `agent_not_ready` shows the tab; there is never a second start. After another error or a timeout
+  `agent list` is asked for the pane: an agent there is shown; only a certain "none", or a tab that
+  was not created, starts a frag host, which is not attached: one line says so. When herdr cannot
+  say, nothing more is started and the error says to look at the tab.
+- States come from `agent list`: `working` is `works`, `blocked` `needs you`, `idle`, `done`
+  `done in the background`, `unknown` none. An agent belongs to a session by frag's name, by its
+  native session, or (opened by this frag, not yet indexed) by folder and start time.
+- frag closes and stops nothing of herdr's: `x` says to close the tab there, `q` does not ask about
+  tabs. A session in a tab cannot be trashed, and when `agent list` gives no answer nothing is.
+  herdr's configuration is not touched.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
 and never written to `config.toml`, so concurrent terminals stay isolated. When remote workspaces
@@ -596,8 +632,9 @@ stdin.
 list action can be rebound interactively (`enter` captures the next key, rejects duplicates, `x`
 resets to default) and takes effect immediately across dispatch, footer hints, and the Help modal.
 
-Old `[keys] detach` and `[agents.<agent>] allow_bypass_permissions` entries are ignored without
-error; `frag doctor` warns once that they can be removed.
+`[keys] detach` is the key that returns from an agent to the list: `ctrl+<letter>`, `ctrl+]`
+(default) or `ctrl+\`; set in the file only. Old `[agents.<agent>] allow_bypass_permissions` entries
+are ignored without error; `frag doctor` warns once that they can be removed.
 
 ## 15. CLI
 
@@ -614,7 +651,7 @@ frag archive <session> | frag reopen <session>
 frag rename <session> <title...>       # set session title in frag (sets named=1)
 frag rm <session> [--native]           # to trash; --native also moves native files (interactive confirmation)
 frag attach <segment> <session>
-frag open [<session>] --agent A [--message M] [--no-news]  # run the agent in this terminal (§9.1)
+frag open [<session>] --agent A [--message M] [--no-news]  # start or switch to the agent, attach (§9.1)
 frag index [--full]                    # rescan native transcripts
 frag import [--agent A] [--list [--all]] [ID]  # bring an older native session into frag
 frag usage [agent] [--json]            # live subscription quotas + local frag.db stats
@@ -931,8 +968,8 @@ never in the open items or in what passed later. Every list and string of a role
 ### 16.6 Background processes
 
 Every running item is one host process of its own (`src/host/`), detached from the terminal with
-`setsid`, so it goes on when frag closes, and a crash or an upgrade touches one item. The TUI does
-not start hosts yet.
+`setsid`, so it goes on when frag closes, and a crash or an upgrade touches one item. The TUI and
+`frag open` start agents this way (§14).
 
 - A host has the files `<id>.json` (state), `<id>.sock` and `<id>.log` in one private directory
   (§7). The state file counts only while the process with its pid and start time lives. Listing the
@@ -956,13 +993,14 @@ not start hosts yet.
   the kitty keyboard flags and focus reporting. While nobody is attached it answers the terminal
   queries of the program. A stop is `SIGTERM` to the process group of the program, `SIGKILL` after 3 s.
 - `host::attach` gives the user's terminal to the program: the size of that terminal, the whole
-  screen painted again, then its output without switches of the alternate screen, which is frag's.
+  screen painted again (raw mode and the alternate screen for that time), then its output without switches of the alternate screen, which is frag's.
   It ends with the detach key (default `ctrl+]`, recognized as control byte, in the kitty protocol
   and as modifyOtherKeys, never inside a paste), with the end of the program or when another window
   attaches; then the terminal modes of the program are taken back.
 - State from the output alone: `works`, `idle` after 5 quiet seconds, `needs you` after a bell or
   a desktop notification (OSC 9, 99, 777) while nobody is attached, until somebody attaches. Output
   in the first 1.5 s after a detach is a repaint, not work.
+- The program gets no `HERDR_*` variable: its terminal is no pane, also when frag runs in herdr.
 - When the program ends, the client gets its exit code, the state is `done` while the session of an
   agent is indexed, and then the files of the host go.
 

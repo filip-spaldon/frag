@@ -38,7 +38,7 @@ for line in sys.stdin:
         config[params["configId"]] = params["value"]
         result = dict(configOptions=[dict(id=key, currentValue=value) for key,value in config.items()])
     elif method == "session/prompt":
-        send(dict(method="fixture/prompt", params=dict(text=params["prompt"][0]["text"])))
+        send(dict(method="fixture/prompt", params=dict(text=params["prompt"][0]["text"], images=params["prompt"][1:])))
         continue
     elif method == "session/cancel" or method == "session/close":
         continue
@@ -73,8 +73,10 @@ fn frames(name: &str) -> Vec<Value> {
 }
 
 fn prompt(driver: &mut AgyDriver) -> Result<()> {
-    driver.send(TurnInput { text: "first turn".into() })?;
-    assert_eq!(echo(driver)["text"], "Role brief.\n\nfirst turn");
+    driver.send("first turn".into())?;
+    let text = echo(driver)["text"].as_str().unwrap().to_owned();
+    assert!(text.contains("Role brief."));
+    assert_eq!(crate::noise::user_text(&text), "first turn");
     Ok(())
 }
 
@@ -205,8 +207,8 @@ fn refusal_ends_turn_and_keeps_reason_for_the_next_prompt() -> Result<()> {
     driver.run_command("checks", "all")?;
     assert_eq!(echo(&mut driver)["text"], "/checks all");
     assert!(!end_turn(&mut driver)?);
-    driver.send(TurnInput { text: "second turn".into() })?;
-    assert_eq!(echo(&mut driver)["text"], "Previous permission refused: outside edits are forbidden.\n\nsecond turn");
+    driver.send("second turn".into())?;
+    assert_eq!(echo(&mut driver)["text"], "<frag-crew>\nPrevious permission refused: outside edits are forbidden.\n</frag-crew>\n\nsecond turn");
     Ok(())
 }
 
@@ -238,7 +240,7 @@ fn a_refused_subagent_does_not_refuse_the_turn() -> Result<()> {
     assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { reason, .. }) if reason == "not outside"));
     echo(&mut driver);
     assert!(!end_turn(&mut driver)?);
-    driver.send(TurnInput { text: "next".into() })?;
+    driver.send("next".into())?;
     assert_eq!(echo(&mut driver)["text"], "next");
     Ok(())
 }
@@ -255,7 +257,7 @@ fn an_interrupt_answers_the_open_request_and_forgets_the_refusal() -> Result<()>
     assert_eq!(echo(&mut driver)["reply"], json!({"jsonrpc":"2.0","id":"52","result":{"outcome":{"outcome":"cancelled"}}}));
     assert!(matches!(driver.events.back(), Some(DriverEvent::PermissionCancelled { id }) if *id == open));
     assert!(!end_turn(&mut driver)?);
-    driver.send(TurnInput { text: "next".into() })?;
+    driver.send("next".into())?;
     assert_eq!(echo(&mut driver)["text"], "next");
     Ok(())
 }
@@ -270,8 +272,8 @@ fn the_role_text_and_a_refusal_go_out_together() -> Result<()> {
     driver.decide(&id, deny("not outside"))?;
     echo(&mut driver);
     assert!(end_turn(&mut driver)?);
-    driver.send(TurnInput { text: "go on".into() })?;
-    assert_eq!(echo(&mut driver)["text"], "Role brief.\n\nPrevious permission refused: not outside\n\ngo on");
+    driver.send("go on".into())?;
+    assert_eq!(echo(&mut driver)["text"], "<frag-crew>\nRole brief.\n\nPrevious permission refused: not outside\n</frag-crew>\n\ngo on");
     Ok(())
 }
 
@@ -317,7 +319,7 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
 
     // Two subagents one after the other: each has its own name.
     driver.preamble.clear();
-    driver.send(TurnInput { text: "again".into() })?;
+    driver.send("again".into())?;
     for (number, name) in [("3", "Searcher"), ("4", "Checker")] {
         let mut started = frames("task23-agy-subagent.jsonl")[0].clone();
         started["params"]["update"]["toolCallId"] = json!(format!("call_{number}"));
@@ -362,5 +364,34 @@ fn malformed_permission_and_repeated_reply_raise_events() -> Result<()> {
     assert_eq!(driver.events.iter().filter(|e| matches!(e, DriverEvent::TurnDone { .. })).count(), 1);
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::ProtocolError(message)
         if message.contains("repeated ACP reply"))));
+    Ok(())
+}
+
+#[test]
+fn a_turn_takes_the_images_of_the_user() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let image = home.path().join("shot.gif");
+    std::fs::write(&image, b"GIF89a\x01\0\x01\0")?;
+    let mut driver = stub(None)?;
+    let turn = || TurnInput { text: "What is this?".into(), images: vec![image.clone()] };
+    driver.images = false;
+    assert!(driver.send(turn()).is_err_and(|error| error.to_string().contains("images")));
+    driver.images = true;
+    driver.send(turn())?;
+    assert_eq!(echo(&mut driver)["images"], json!([{"type":"image","mimeType":"image/gif","data":"R0lGODlhAQABAA=="}]));
+    Ok(())
+}
+
+#[test]
+fn a_used_up_quota_is_no_failure_of_the_turn() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    driver.events.clear();
+    let id = driver.active.unwrap();
+    let before = chrono::Utc::now().timestamp();
+    driver.frame(json!({"id":id,"error":{"code":429,"message":"Individual quota reached. Resets in 4h33m."}}))?;
+    let Some(DriverEvent::RateLimited { resets_at: Some(at) }) = driver.events.pop_front() else { panic!("no limit") };
+    assert!((before + 16_380..before + 16_400).contains(&at));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TurnDone { .. })));
     Ok(())
 }

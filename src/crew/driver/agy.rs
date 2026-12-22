@@ -4,7 +4,6 @@ use super::*;
 use crate::adapters::agy::acp_options;
 use anyhow::bail;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::process::Command;
 
 const MAX_TEXT: usize = 64 * 1024;
@@ -33,6 +32,7 @@ pub(super) struct AgyDriver {
     rpc: Rpc,
     session: String,
     cwd: PathBuf,
+    images: bool,
     preamble: String,
     active: Option<u64>,
     latest_usage: Option<Tokens>,
@@ -97,7 +97,7 @@ impl AgyDriver {
         }
         let events = VecDeque::from([DriverEvent::Ready { native_id: session.clone() }]);
         Ok(Self {
-            rpc, session, cwd: role.cwd.to_owned(),
+            rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
             preamble: role.prompt.into(),
             active: None, latest_usage: None, refused: false, refusal_reason: None,
             text: String::new(), progress: String::new(), commands: Vec::new(), permissions: BTreeMap::new(),
@@ -297,7 +297,7 @@ impl AgyDriver {
             if std::mem::take(&mut tool.running) { self.events.push_back(DriverEvent::BackgroundChanged); }
             if ok {
                 self.events.extend(std::mem::take(&mut tool.files).into_iter().map(|path| DriverEvent::FileChange {
-                    path: path.to_string_lossy().into_owned(),
+                    path: path.to_string_lossy().into_owned(), content: None,
                 }));
             }
         }
@@ -322,7 +322,10 @@ impl AgyDriver {
             self.events.push_back(tokens.into());
         }
         let error = nonempty(&frame["error"]["message"]);
-        if let Some(error) = error {
+        if let Some(error) = error.filter(|error| limits::limited(error)) {
+            let resets_at = limits::reset_in(error, chrono::Utc::now().timestamp());
+            self.events.push_back(DriverEvent::RateLimited { resets_at });
+        } else if let Some(error) = error {
             self.events.push_back(DriverEvent::ProtocolError(clipped_tail(error).into()));
         }
         let text = std::mem::take(&mut self.text);
@@ -337,12 +340,16 @@ impl AgyDriver {
         self.events.push_back(DriverEvent::TurnDone { text, refused });
     }
 
-    fn prompt(&mut self, text: &str) -> Result<()> {
+    fn prompt(&mut self, text: &str, images: &[PathBuf]) -> Result<()> {
         ensure!(self.active.is_none(), "Antigravity turn is already active");
         ensure!(self.permissions.is_empty(), "Antigravity has pending permission requests");
-        self.active = Some(self.rpc.request("session/prompt", json!({
-            "sessionId":self.session, "prompt":[{"type":"text","text":text}],
-        }))?);
+        ensure!(images.is_empty() || self.images, "Antigravity takes no images");
+        let mut prompt = vec![json!({"type":"text","text":text})];
+        for image in images {
+            let (mime, data) = images::data(image)?;
+            prompt.push(json!({"type":"image","mimeType":mime,"data":data}));
+        }
+        self.active = Some(self.rpc.request("session/prompt", json!({"sessionId":self.session, "prompt":prompt}))?);
         self.seen_requests.clear();
         self.invocation = None;
         self.overlapping_children = false;
@@ -356,9 +363,8 @@ impl AgyDriver {
 impl Driver for AgyDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
         let refusal = self.refusal_reason.as_ref().map(|reason| format!("Previous permission refused: {reason}"));
-        let text = [self.preamble.as_str(), refusal.as_deref().unwrap_or_default(), &turn.text].into_iter()
-            .filter(|section| !section.is_empty()).collect::<Vec<_>>().join("\n\n");
-        self.prompt(&text)?;
+        let text = prefaced([&self.preamble, refusal.as_deref().unwrap_or_default()], &turn.text);
+        self.prompt(&text, &turn.images)?;
         self.preamble.clear();
         self.refusal_reason = None;
         Ok(())
@@ -450,7 +456,7 @@ impl Driver for AgyDriver {
         let name = name.strip_prefix('/').unwrap_or(name);
         ensure!(self.commands.iter().any(|command| command.name == name), "unknown Antigravity command");
         let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
-        self.prompt(&text)
+        self.prompt(&text, &[])
     }
 
     fn native_id(&self) -> Option<&str> { Some(&self.session) }

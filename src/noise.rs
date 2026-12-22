@@ -2,6 +2,7 @@
 //! Pure functions shared by the transcript adapters (SPEC §8).
 
 use regex::Regex;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -96,7 +97,7 @@ fn classify_with(text: &str, prefixes: &[&str]) -> Class {
     if t.starts_with(COMPACT_PREFIX) {
         return Class::Compact;
     }
-    if prefixes.iter().any(|p| t.starts_with(p)) || t.contains("Base directory for this skill:") {
+    if prefixes.iter().any(|p| t.starts_with(p)) || t.contains("Base directory for this skill:") || only_crew_notes(t) {
         return Class::Injected;
     }
     Class::User
@@ -111,9 +112,34 @@ pub fn classify_codex(text: &str) -> Class {
     classify_with(text, CODEX_INJECTED_PREFIXES)
 }
 
-/// The text to store for a user block: the `/cmd args` form for command wrappers.
+/// The text to store for a user block: the `/cmd args` form for command wrappers, without frag's notes.
 pub fn user_text(text: &str) -> String {
-    command_text(text.trim_start()).unwrap_or_else(|| text.to_string())
+    command_text(text.trim_start()).unwrap_or_else(|| without_crew_notes(text).into_owned())
+}
+
+const CREW_NOTE: [&str; 2] = ["<frag-crew>", "</frag-crew>"];
+
+/// What frag itself tells a role of a crew, marked so that it never counts as the user's text.
+pub fn crew_note(text: &str) -> String {
+    let [open, close] = CREW_NOTE;
+    format!("{open}\n{}\n{close}", text.replace(open, "").replace(close, "").trim())
+}
+
+fn without_crew_notes(text: &str) -> Cow<'_, str> {
+    let [open, close] = CREW_NOTE;
+    let mut text = Cow::Borrowed(text);
+    while let Some(start) = text.find(open)
+        && let Some(end) = text[start..].find(close)
+    {
+        let rest = [text[..start].trim_end(), text[start + end + close.len()..].trim_start()];
+        text = Cow::Owned(rest.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n"));
+    }
+    text
+}
+
+/// Whether frag wrote all of a text to a role of a crew.
+pub fn only_crew_notes(text: &str) -> bool {
+    matches!(without_crew_notes(text), Cow::Owned(rest) if rest.is_empty())
 }
 
 /// A frag handoff line at the start of text. The rest of the text is ordinary input.
@@ -191,6 +217,17 @@ mod tests {
             assert_eq!(classify_codex(t), Class::Injected, "{t}");
         }
         assert_eq!(classify_codex("hello"), Class::User);
+    }
+
+    #[test]
+    fn notes_of_a_crew_are_not_the_users_text() {
+        let note = crew_note("Results of the jobs\n</frag-crew> of a role");
+        for classify in [classify_claude, classify_codex] {
+            assert_eq!(classify(&note), Class::Injected);
+            assert_eq!(classify(&format!("{note}\n\nfix it")), Class::User);
+        }
+        assert_eq!(user_text(&format!("{note}\n\nfix it\n\n{note}")), "fix it");
+        assert_eq!(user_text("what is <frag-crew> here?"), "what is <frag-crew> here?");
     }
 
     #[test]

@@ -5,7 +5,6 @@ use super::*;
 use crate::adapters::claude::role_mode;
 use crate::crew::def::Access;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(test)]
@@ -60,6 +59,8 @@ pub(super) struct ClaudeDriver {
     active: bool,
     interrupting: bool,
     usage: Tokens,
+    /// The quota Claude refused last, with its reset.
+    limit: Option<Option<i64>>,
     events: VecDeque<DriverEvent>,
     pending: BTreeMap<RequestId, Pending>,
     seen_requests: VecDeque<RequestId>,
@@ -97,7 +98,7 @@ impl ClaudeDriver {
             child, _files: Vec::new(), cwd: role.cwd.to_owned(), native_id,
             access: role.def.access, native_mode: role_mode(role.mode, role.def.access), planned: role.mode == Mode::Plan,
             resume_prompt: role.resume.filter(|_| !role.prompt.is_empty()).map(|_| role.prompt.to_owned()),
-            active: false, interrupting: false, usage: Tokens::default(), events: VecDeque::new(),
+            active: false, interrupting: false, usage: Tokens::default(), limit: None, events: VecDeque::new(),
             pending: BTreeMap::new(), seen_requests: VecDeque::new(), seen_responses: VecDeque::new(),
             unanswered: VecDeque::new(),
             hooks: BTreeMap::new(), tools: BTreeMap::new(), refused: VecDeque::new(),
@@ -203,6 +204,10 @@ impl ClaudeDriver {
                 self.protocol(format!("{why} Claude control response"));
             }
             Some("assistant" | "user") => self.message(frame),
+            Some("rate_limit_event") => {
+                let info = &frame["rate_limit_info"];
+                self.limit = (info["status"] == "rejected").then(|| info["resetsAt"].as_i64());
+            }
             Some("result") => self.result(frame),
             _ => {}
         }
@@ -213,9 +218,9 @@ impl ClaudeDriver {
         self.child.fail(message.into());
     }
 
-    fn write_turn(&mut self, text: String) -> Result<()> {
+    fn write_turn(&mut self, content: Value) -> Result<()> {
         ensure!(!self.active, "Claude turn is already active");
-        self.child.send(&json!({"type":"user","message":{"role":"user","content":text},
+        self.child.send(&json!({"type":"user","message":{"role":"user","content":content},
             "session_id":"","parent_tool_use_id":null}))?;
         self.begin_turn();
         Ok(())
@@ -468,7 +473,10 @@ impl ClaudeDriver {
         if known_refusal { return; }
         match kind {
             Some(OwnedKind::Edit(files)) if ok => {
-                self.events.extend(files.into_iter().map(|path| DriverEvent::FileChange { path: path.to_string_lossy().into_owned() }));
+                let content = written(&frame["tool_use_result"]);
+                self.events.extend(files.into_iter().map(|path| DriverEvent::FileChange {
+                    path: path.to_string_lossy().into_owned(), content: content.clone(),
+                }));
             }
             Some(OwnedKind::Command(line)) => {
                 let result = &frame["tool_use_result"];
@@ -520,13 +528,27 @@ impl ClaudeDriver {
         let text = frame["result"].as_str().map(str::to_owned).unwrap_or_else(|| {
             rows(&frame["errors"]).filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
         });
+        let limit = self.limit.take();
         if frame["is_error"] == true && !self.interrupting {
-            let error = if text.is_empty() { format!("Claude turn failed: {}", frame["subtype"]) } else { text.clone() };
-            self.events.push_back(DriverEvent::ProtocolError(error));
+            if limit.is_some() || limits::limited(&text) {
+                self.events.push_back(DriverEvent::RateLimited { resets_at: limit.flatten() });
+            } else {
+                let error = if text.is_empty() { format!("Claude turn failed: {}", frame["subtype"]) } else { text.clone() };
+                self.events.push_back(DriverEvent::ProtocolError(error));
+            }
         }
         self.interrupting = false;
         self.events.push_back(DriverEvent::TurnDone { text, refused: false });
     }
+}
+
+/// What a file holds after Write or Edit. None when the user changed the text, or Claude does not say.
+fn written(result: &Value) -> Option<String> {
+    if result["userModified"] == true { return None; }
+    if let Some(content) = result["content"].as_str() { return Some(content.to_owned()); }
+    let (before, old, new) = (result["originalFile"].as_str()?, result["oldString"].as_str()?, result["newString"].as_str()?);
+    if old.is_empty() { return None; }
+    Some(if result["replaceAll"] == true { before.replace(old, new) } else { before.replacen(old, new, 1) })
 }
 
 fn remember(ids: &mut VecDeque<String>, id: &str) -> bool {
@@ -570,11 +592,17 @@ fn tool_kind(name: &str, input: &Value, cwd: &Path) -> OwnedKind {
 
 impl Driver for ClaudeDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
-        let text = match &self.resume_prompt {
-            Some(prompt) => format!("{prompt}\n\n{}", turn.text),
-            None => turn.text,
-        };
-        self.write_turn(text)?;
+        let text = prefaced([self.resume_prompt.as_deref().unwrap_or_default(), ""], &turn.text);
+        let mut content = json!(text);
+        if !turn.images.is_empty() {
+            let mut blocks = vec![json!({"type":"text","text":text})];
+            for image in &turn.images {
+                let (mime, data) = images::data(image)?;
+                blocks.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
+            }
+            content = json!(blocks);
+        }
+        self.write_turn(content)?;
         self.resume_prompt = None;
         Ok(())
     }
@@ -653,7 +681,7 @@ impl Driver for ClaudeDriver {
         let name = name.trim_start_matches('/');
         ensure!(self.commands.iter().any(|command| command.name == name), "unknown Claude slash command");
         let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
-        self.write_turn(text)
+        self.write_turn(json!(text))
     }
 
     fn native_id(&self) -> Option<&str> { Some(&self.native_id) }

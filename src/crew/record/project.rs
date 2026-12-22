@@ -56,6 +56,8 @@ impl Project {
         (!home.starts_with(&top)).then_some(Self { top, objects, format, log })
     }
 
+    pub fn top(&self) -> &Path { &self.top }
+
     /// Whether a path is part of the project itself: not in `.git` and not in a repository inside it.
     pub fn holds(&self, path: &Path) -> bool {
         path.strip_prefix(&self.top).is_ok_and(|inside| inside.components().all(|part| part.as_os_str() != ".git"))

@@ -5,8 +5,9 @@ use crate::config::{Config, Paths};
 use crate::herdr::{Herdr, PaneAgent, Started};
 use crate::host::HostInfo;
 use crate::model::{AgentKind, now_ms};
-use crate::store::{Store, segment_id};
-use crate::{launch, noise, running, setup};
+use crate::store::{SharedSessionCacheRow, Store, new_session_id, segment_id};
+use crate::teammate::{self, Teammate};
+use crate::{launch, noise, private_start, running, setup, sync, workspace};
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
 use std::ffi::OsString;
@@ -32,6 +33,10 @@ pub struct OpenPlan {
     pub kind: OpenKind,
     /// Stored as a link when the agent starts.
     pub link: Option<String>,
+    /// The teammate's session that `session` continues: it is created when the agent starts.
+    pub from: Option<Box<Teammate>>,
+    /// A new session stays on this machine, also in a team's folder.
+    pub private: bool,
     /// The workspace the row of a new session belongs to until it is indexed.
     pub workspace: String,
     pub args: Vec<OsString>,
@@ -91,13 +96,27 @@ pub fn plan(paths: &Paths, store: &Store, session: Option<&str>, agent: AgentKin
             cwd = folder.into();
         }
     }
-    if !cwd.is_dir() {
-        bail!("folder does not exist: {}", cwd.display());
-    }
     let kind = match native {
         Some(n) => OpenKind::Continue { news: news && n.news, native_id: n.native_id },
         None => OpenKind::New { handoff },
     };
+    assemble(paths, session.map(str::to_string), agent, cwd, kind, message)
+}
+
+/// Continues the cached session of a teammate as a new one of the user's own. Reads only.
+pub fn plan_teammate(paths: &Paths, cfg: &Config, from: &SharedSessionCacheRow, agent: AgentKind, cwd: &Path, message: Option<&str>) -> Result<OpenPlan> {
+    teammate::dialog(from)?;
+    let kind = OpenKind::New { handoff: true };
+    let mut plan = assemble(paths, Some(new_session_id()), agent, cwd.to_path_buf(), kind, message)?;
+    let team = workspace::workspace_of_new_session(cfg, paths, cwd, now_ms()).as_ref() == Some(&from.workspace);
+    plan.from = Some(Box::new(Teammate { session: from.clone(), team }));
+    Ok(plan)
+}
+
+fn assemble(paths: &Paths, session: Option<String>, agent: AgentKind, cwd: PathBuf, kind: OpenKind, message: Option<&str>) -> Result<OpenPlan> {
+    if !cwd.is_dir() {
+        bail!("folder does not exist: {}", cwd.display());
+    }
     let linked = matches!(kind, OpenKind::New { handoff: true } | OpenKind::Continue { news: true, .. });
     if linked && !setup::registered(paths, agent) {
         bail!("frag is not set up in {}: run frag setup", agent.name());
@@ -143,7 +162,7 @@ pub fn plan(paths: &Paths, store: &Store, session: Option<&str>, agent: AgentKin
         }
         (None, None) => {}
     }
-    Ok(OpenPlan { session: session.map(str::to_string), agent, cwd, kind, link, workspace: "personal".into(), args })
+    Ok(OpenPlan { session, agent, cwd, kind, link, from: None, private: false, workspace: "personal".into(), args })
 }
 
 /// The user's own `developer_instructions` as the active profile has them: the start option
@@ -177,6 +196,24 @@ impl OpenPlan {
     }
 }
 
+/// What a start finds stored when its agent runs: the user's copy of a teammate's session, the
+/// link, and the wish that a new session stays private, whose id this returns. All or nothing.
+fn store_start(store: &Store, plan: &OpenPlan, before: &[String], started_at: i64) -> Result<Option<i64>> {
+    let stored = (|| {
+        if let (Some(from), Some(sid)) = (&plan.from, &plan.session) {
+            teammate::copy(store, sid, &from.session, &plan.cwd)?;
+        }
+        store_link(store, plan)?;
+        // A known session has its own mode.
+        (plan.private && plan.session.is_none())
+            .then(|| private_start::record(store, plan.agent, plan.native_id(), &plan.cwd, before, started_at)).transpose()
+    })();
+    if stored.is_err() {
+        drop_start(store, plan, None)?;
+    }
+    stored
+}
+
 fn store_link(store: &Store, plan: &OpenPlan) -> Result<()> {
     let (Some(link), Some(session)) = (&plan.link, &plan.session) else { return Ok(()) };
     // The receiving agent's last turn: its time, and its id for what has no time.
@@ -207,6 +244,8 @@ pub struct Prepared {
     _lock: Option<launch::ActiveSessionLock>,
     before: Vec<String>,
     started_at: i64,
+    /// The stored wish of a private start.
+    private: Option<i64>,
     /// What herdr is asked, on a thread of its own when frag shows a screen.
     pub request: Option<TabRequest>,
 }
@@ -247,6 +286,8 @@ pub fn prepare(paths: &Paths, store: &Store, plan: &OpenPlan, herdr: bool) -> Re
     // One start of a session at a time; a new one has no session to guard.
     let lock = plan.session.as_deref().map(|sid| launch::ActiveSessionLock::try_acquire_start(paths, sid, plan.agent)
         .map_err(|_| anyhow::anyhow!("{} already runs this session", plan.agent.name()))).transpose()?;
+    let (before, started_at) = (running::natives_in(store, plan.agent, &plan.cwd)?, now_ms());
+    let mut private = None;
     let request = if herdr {
         let panes = match &plan.session {
             Some(sid) => running::tab_starts(store, sid, plan.agent)?.into_iter().map(|s| s.id).collect(),
@@ -255,20 +296,19 @@ pub fn prepare(paths: &Paths, store: &Store, plan: &OpenPlan, herdr: bool) -> Re
         let id = plan.session.as_deref().or(plan.native_id()).map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_string);
         let label: String = title(store, plan)?.chars().take(40).collect();
         // Stored first: the agent asks for its handoff as soon as it runs.
-        store_link(store, plan)?;
+        private = store_start(store, plan, &before, started_at)?;
         Some(TabRequest { plan: plan.clone(), name: running::tab_name(&id, plan.agent), label, panes })
     } else {
         None
     };
-    let before = running::natives_in(store, plan.agent, &plan.cwd)?;
-    Ok(Prepared { plan: plan.clone(), _lock: lock, before, started_at: now_ms(), request })
+    Ok(Prepared { plan: plan.clone(), _lock: lock, before, started_at, private, request })
 }
 
 /// Ends a start with what herdr answered, or without herdr: records the tab, or starts a host.
 pub fn finish(paths: &Paths, store: &Store, cfg: &Config, prepared: Prepared, found: Option<Result<Found>>, size: (u16, u16),
               spawn: impl FnOnce(&[OsString], &Path) -> Result<HostInfo>) -> Result<Launched> {
     let plan = &prepared.plan;
-    let record = |tab: &PaneAgent| running::record(store, &running::Start {
+    let record = |tab: &PaneAgent| started(store, plan, prepared.private, &running::Start {
         id: tab.pane.clone(), session: plan.session.clone(), agent: plan.agent, native: plan.native_id().map(str::to_string),
         cwd: plan.cwd.clone(), tab: Some(tab.tab.clone()), before: prepared.before.clone(), workspace: plan.workspace.clone(),
         started_at: prepared.started_at,
@@ -277,11 +317,11 @@ pub fn finish(paths: &Paths, store: &Store, cfg: &Config, prepared: Prepared, fo
     match found {
         None => {}
         Some(Err(e)) => {
-            drop_link(store, plan)?;
+            drop_start(store, plan, prepared.private)?;
             return Err(e);
         }
         Some(Ok(Found::Running(tab))) => {
-            drop_link(store, plan)?;
+            drop_start(store, plan, prepared.private)?;
             return Ok(Launched::Tab(tab));
         }
         Some(Ok(Found::Started(Started::Tab(tab)))) => {
@@ -294,7 +334,7 @@ pub fn finish(paths: &Paths, store: &Store, cfg: &Config, prepared: Prepared, fo
             bail!("herdr started no agent and its tab did not close, so nothing else was started; look at the tab ({why})");
         }
         Some(Ok(Found::Started(Started::Nothing(why)))) => {
-            drop_link(store, plan)?;
+            drop_start(store, plan, prepared.private)?;
             notice = Some(format!("herdr started no agent ({why}); it runs in frag's background: enter opens it"));
         }
     }
@@ -326,15 +366,35 @@ fn free(paths: &Paths, plan: &OpenPlan) -> Result<()> {
 }
 
 fn title(store: &Store, plan: &OpenPlan) -> Result<String> {
-    Ok(match &plan.session {
-        Some(sid) => store.session(sid)?.title,
-        None => format!("new {} session", plan.agent.name()),
+    Ok(match (&plan.from, &plan.session) {
+        (Some(from), _) => from.session.title.clone(),
+        (None, Some(sid)) => store.session(sid)?.title,
+        (None, None) => format!("new {} session", plan.agent.name()),
     })
 }
 
-fn drop_link(store: &Store, plan: &OpenPlan) -> Result<()> {
+/// Records what runs now, and only then queues a session the team reads.
+fn started(store: &Store, plan: &OpenPlan, private: Option<i64>, start: &running::Start) -> Result<()> {
+    running::record(store, start)?;
+    if let Some(id) = private {
+        private_start::runs(store, id, &start.id)?;
+    }
+    match (&plan.from, &plan.session) {
+        (Some(from), Some(sid)) if from.team && !plan.private => sync::share(store, sid, &from.session.workspace),
+        _ => Ok(()),
+    }
+}
+
+/// Takes back what `store_start` stored: no agent came up.
+fn drop_start(store: &Store, plan: &OpenPlan, private: Option<i64>) -> Result<()> {
     store.conn.execute("DELETE FROM agent_links WHERE link=?1", [&plan.link])?;
-    Ok(())
+    if let Some(id) = private {
+        private_start::drop(store, id)?;
+    }
+    match (&plan.from, &plan.session) {
+        (Some(_), Some(sid)) => store.purge_session(sid),
+        _ => Ok(()),
+    }
 }
 
 /// Starts the plan in a host of its own, where the agent goes on whatever frag does. `spawn` is
@@ -363,16 +423,16 @@ pub fn start(paths: &Paths, store: &Store, cfg: &Config, plan: &OpenPlan, (rows,
     args.extend(plan.args.iter().cloned());
     let (before, started_at) = (running::natives_in(store, plan.agent, &plan.cwd)?, now_ms());
     // Stored first: the agent asks for its handoff as soon as it runs.
-    store_link(store, plan)?;
-    let started = spawn(&args, &plan.cwd);
-    match &started {
-        Ok(host) => running::record(store, &running::Start {
+    let private = store_start(store, plan, &before, started_at)?;
+    let host = spawn(&args, &plan.cwd);
+    match &host {
+        Ok(host) => started(store, plan, private, &running::Start {
             id: host.id.clone(), session: plan.session.clone(), agent: plan.agent, native: plan.native_id().map(str::to_string),
             cwd: plan.cwd.clone(), tab: None, before, workspace: plan.workspace.clone(), started_at,
         })?,
-        Err(_) => drop_link(store, plan)?,
+        Err(_) => drop_start(store, plan, private)?,
     }
-    started
+    host
 }
 
 #[cfg(test)]

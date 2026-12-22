@@ -67,6 +67,8 @@ pub struct SegmentRow {
     pub started_at: Option<i64>,
     pub last_activity_at: Option<i64>,
     pub turns: i64,
+    /// The teammate who wrote it, when it is a copy of their shared session.
+    pub author: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,10 +92,10 @@ pub struct SessionRow {
     pub workspace: String,
     pub share_mode: String,
     pub remote_snap_id: Option<String>,
-    pub remote_version: i64,
-    pub last_synced_item_id: i64,
     pub sync_status: String,
     pub redact_on_push: bool,
+    /// Private until frag knows whether it came from a private start.
+    pub held: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +103,8 @@ pub struct ItemRow {
     pub id: i64,
     pub segment_id: String,
     pub agent: AgentKind,
+    /// The teammate whose turn it is; `None` is the user's own.
+    pub author: Option<String>,
     /// Session-global turn number (the turns of all segments by the time they began).
     pub turn: i64,
     pub kind: ItemKind,
@@ -125,8 +129,20 @@ pub struct SearchHit {
     pub snippet: String,
     /// Agent of the segment the item belongs to.
     pub agent: AgentKind,
+    /// The teammate whose turn it is; `None` is the user's own.
+    pub author: Option<String>,
     pub tool_name: Option<String>,
     pub ts: Option<i64>,
+}
+
+impl SearchHit {
+    /// The kind for a list; the words of a teammate are not the user's.
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            ItemKind::User if self.author.is_some() => "teammate",
+            kind => kind.as_str(),
+        }
+    }
 }
 
 /// A side question (`side_questions`) placed in its session.
@@ -163,9 +179,7 @@ pub struct SharedSessionCacheRow {
     pub summary: String,
     pub topics_json: String,
     pub shared_by: String,
-    pub access_mode: String,
-    pub locked_by: Option<String>,
-    pub lock_expires_at: Option<i64>,
+    pub agent: String,
     pub version: i64,
     pub turns_json: String,
     pub tools_included: bool,
@@ -693,6 +707,7 @@ impl Store {
                     id: r.get(0)?,
                     segment_id: r.get(1)?,
                     agent: seg.agent,
+                    author: seg.author.clone(),
                     // Segment-local here; made session-global below.
                     turn: r.get(2)?,
                     kind: ItemKind::parse(&r.get::<_, String>(3)?).unwrap_or(ItemKind::Injected),
@@ -720,6 +735,13 @@ impl Store {
         // Stable: a block keeps its items in order.
         out.sort_by_key(|(block, _)| *block);
         Ok(out.into_iter().map(|(_, it)| it).collect())
+    }
+
+    /// `session_items` without what a teammate wrote.
+    pub fn own_items(&self, session_id: &str, with_io: bool) -> Result<Vec<ItemRow>> {
+        let mut items = self.session_items(session_id, with_io)?;
+        items.retain(|i| i.author.is_none());
+        Ok(items)
     }
 
     /// Session-global turn and block order (`layout`) of each (segment id, segment-local turn).
@@ -916,22 +938,27 @@ impl Store {
 
     pub fn create_session_in(&self, title: &str, cwd: &str, origin: &str, workspace: &str, share_mode: &str) -> Result<String> {
         let id = new_session_id();
-        let now = now_ms();
+        self.insert_session(&id, title, cwd, origin, workspace, share_mode)?;
+        Ok(id)
+    }
+
+    /// `create_session_in` with an id that was chosen before.
+    pub fn insert_session(&self, id: &str, title: &str, cwd: &str, origin: &str, workspace: &str, share_mode: &str) -> Result<()> {
         let ws = normalize_workspace_col(workspace);
         let sm = normalize_share_mode(share_mode)?;
         self.conn.execute(
             "INSERT INTO sessions (id, title, cwd, origin, created_at, updated_at, workspace, share_mode)
              VALUES (?1,?2,?3,?4,?5,?5,?6,?7)",
-            params![id, title, cwd, origin, now, ws, sm],
+            params![id, title, cwd, origin, now_ms(), ws, sm],
         )?;
-        Ok(id)
+        Ok(())
     }
 
     pub fn set_session_workspace(&self, sid: &str, workspace: &str, share_mode: &str) -> Result<()> {
         let ws = normalize_workspace_col(workspace);
         let sm = normalize_share_mode(share_mode)?;
         let n = self.conn.execute(
-            "UPDATE sessions SET workspace=?2, share_mode=?3, updated_at=?4 WHERE id=?1",
+            "UPDATE sessions SET workspace=?2, share_mode=?3, updated_at=?4, held_by=NULL WHERE id=?1",
             params![sid, ws, sm, now_ms()],
         )?;
         if n == 0 {
@@ -940,11 +967,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_session_workspace_sync(&self, sid: &str, share_mode: &str, remote_snap_id: Option<&str>, remote_version: i64, last_synced_item_id: i64) -> Result<()> {
-        let sm = normalize_share_mode(share_mode)?;
+    /// Keeps a session on this machine and forgets its copy on the server.
+    pub fn set_session_private(&self, sid: &str) -> Result<()> {
         let n = self.conn.execute(
-            "UPDATE sessions SET share_mode=?2, remote_snap_id=?3, remote_version=?4, last_synced_item_id=?5, updated_at=?6 WHERE id=?1",
-            params![sid, sm, remote_snap_id, remote_version, last_synced_item_id, now_ms()],
+            "UPDATE sessions SET share_mode='private', remote_snap_id=NULL, updated_at=?2, held_by=NULL WHERE id=?1",
+            params![sid, now_ms()],
         )?;
         if n == 0 {
             bail!("session not found: {sid}");
@@ -972,24 +999,6 @@ impl Store {
             bail!("session not found: {sid}");
         }
         Ok(())
-    }
-
-    pub fn session_by_remote_snap(&self, workspace: &str, snap_id: &str) -> Result<Option<SessionRow>> {
-        let mut rows = self.query_sessions(
-            "WHERE s.workspace = ?1 AND s.remote_snap_id = ?2 AND s.status != 'trashed'",
-            &[&workspace, &snap_id],
-            Some(1),
-        )?;
-        Ok(rows.pop())
-    }
-
-    pub fn session_max_item_id(&self, sid: &str) -> Result<i64> {
-        let max_id: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(i.id), 0) FROM items i JOIN segments g ON g.id = i.segment_id WHERE g.session_id = ?1",
-            [sid],
-            |r| r.get(0),
-        )?;
-        Ok(max_id)
     }
 
     pub fn view_counts_for_workspace(&self, workspace: Option<&str>) -> Result<[usize; 4]> {
@@ -1344,7 +1353,7 @@ impl Store {
     /// The agent used last, in any session.
     pub fn last_agent(&self) -> Result<Option<AgentKind>> {
         let agent: Option<String> = self.conn.query_row(
-            "SELECT agent FROM segments ORDER BY COALESCE(last_activity_at, started_at, 0) DESC LIMIT 1", [], |r| r.get(0),
+            "SELECT agent FROM segments WHERE author IS NULL ORDER BY COALESCE(last_activity_at, started_at, 0) DESC LIMIT 1", [], |r| r.get(0),
         ).optional()?;
         Ok(agent.as_deref().and_then(AgentKind::parse))
     }
@@ -1395,10 +1404,9 @@ impl Store {
                     s.workspace,
                     s.share_mode,
                     s.remote_snap_id,
-                    s.remote_version,
-                    s.last_synced_item_id,
                     s.sync_status,
-                    s.redact_on_push
+                    s.redact_on_push,
+                    s.held_by IS NOT NULL
              FROM sessions s {where_}
              ORDER BY COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) DESC{limit}",
         );
@@ -1427,10 +1435,9 @@ impl Store {
                 workspace: r.get(14)?,
                 share_mode: r.get(15)?,
                 remote_snap_id: r.get(16)?,
-                remote_version: r.get(17)?,
-                last_synced_item_id: r.get(18)?,
-                sync_status: r.get(19)?,
-                redact_on_push: r.get::<_, i64>(20)? != 0,
+                sync_status: r.get(17)?,
+                redact_on_push: r.get::<_, i64>(18)? != 0,
+                held: r.get(19)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1495,7 +1502,7 @@ impl Store {
         }
         let sql = format!(
             "SELECT i.id, g.session_id, s.title, i.segment_id, i.turn, i.kind,
-                    snippet(items_fts, -1, '«', '»', '…', 16), g.agent, i.tool_name, i.ts
+                    snippet(items_fts, -1, '«', '»', '…', 16), g.agent, i.tool_name, i.ts, g.author
              FROM items_fts
              JOIN items i ON i.id = items_fts.rowid
              JOIN segments g ON g.id = i.segment_id
@@ -1521,6 +1528,7 @@ impl Store {
                 agent: AgentKind::parse(&r.get::<_, String>(7)?).unwrap_or(AgentKind::Claude),
                 tool_name: r.get(8)?,
                 ts: r.get(9)?,
+                author: r.get(10)?,
             })
         };
         let mut hits: Vec<SearchHit> = st
@@ -1632,14 +1640,13 @@ fn normalize_share_mode(mode: &str) -> Result<&'static str> {
     match mode.trim().to_ascii_lowercase().as_str() {
         "" | "private" => Ok("private"),
         "ro" => Ok("ro"),
-        "rw" => Ok("rw"),
-        other => bail!("invalid share_mode '{other}' (expected 'private', 'ro', or 'rw')"),
+        other => bail!("invalid share_mode '{other}' (expected 'private' or 'ro')"),
     }
 }
 
 const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, transcript_path, cwd, origin,
     transferred_from, import_bytes, title, model, effort, git_branch, started_at, last_activity_at,
-    turns FROM segments";
+    turns, author FROM segments";
 
 fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
     Ok(SegmentRow {
@@ -1659,6 +1666,7 @@ fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
         started_at: r.get(13)?,
         last_activity_at: r.get(14)?,
         turns: r.get(15)?,
+        author: r.get(16)?,
     })
 }
 
@@ -1686,7 +1694,7 @@ impl Store {
             "SELECT g.model, COALESCE(g.last_activity_at, g.started_at), g.dialog_chars + g.marker_chars, g.turns
              FROM segments g
              LEFT JOIN sessions s ON s.id = g.session_id
-             WHERE g.agent = ?1 AND COALESCE(s.status, 'active') != 'trashed'",
+             WHERE g.agent = ?1 AND g.author IS NULL AND COALESCE(s.status, 'active') != 'trashed'",
         )?;
         let rows = stmt.query_map([agent.as_str()], |r| {
             Ok((
@@ -1758,18 +1766,16 @@ impl Store {
     pub fn upsert_shared_session_cache(&self, row: &SharedSessionCacheRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO shared_sessions_cache (
-               id, workspace, title, summary, topics_json, shared_by, access_mode,
-               locked_by, lock_expires_at, version, turns_json, tools_included, updated_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+               id, workspace, title, summary, topics_json, shared_by, agent,
+               version, turns_json, tools_included, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(id) DO UPDATE SET
                workspace = excluded.workspace,
                title = excluded.title,
                summary = excluded.summary,
                topics_json = excluded.topics_json,
                shared_by = excluded.shared_by,
-               access_mode = excluded.access_mode,
-               locked_by = excluded.locked_by,
-               lock_expires_at = excluded.lock_expires_at,
+               agent = excluded.agent,
                version = excluded.version,
                turns_json = excluded.turns_json,
                tools_included = excluded.tools_included,
@@ -1781,9 +1787,7 @@ impl Store {
                 row.summary,
                 row.topics_json,
                 row.shared_by,
-                row.access_mode,
-                row.locked_by,
-                row.lock_expires_at,
+                row.agent,
                 row.version,
                 row.turns_json,
                 i64::from(row.tools_included),
@@ -1847,7 +1851,7 @@ impl Store {
 }
 
 const SHARED_SESSION_SELECT: &str = "SELECT id, workspace, title, summary, topics_json, shared_by,
-    access_mode, locked_by, lock_expires_at, version, turns_json, tools_included, updated_at
+    agent, version, turns_json, tools_included, updated_at
     FROM shared_sessions_cache";
 
 fn shared_session_from_row(r: &rusqlite::Row) -> rusqlite::Result<SharedSessionCacheRow> {
@@ -1858,13 +1862,11 @@ fn shared_session_from_row(r: &rusqlite::Row) -> rusqlite::Result<SharedSessionC
         summary: r.get(3)?,
         topics_json: r.get(4)?,
         shared_by: r.get(5)?,
-        access_mode: r.get(6)?,
-        locked_by: r.get(7)?,
-        lock_expires_at: r.get(8)?,
-        version: r.get(9)?,
-        turns_json: r.get(10)?,
-        tools_included: r.get::<_, i64>(11)? != 0,
-        updated_at: r.get(12)?,
+        agent: r.get(6)?,
+        version: r.get(7)?,
+        turns_json: r.get(8)?,
+        tools_included: r.get::<_, i64>(9)? != 0,
+        updated_at: r.get(10)?,
     })
 }
 
@@ -1934,7 +1936,7 @@ mod tests {
         assert_eq!(version, 10);
         for name in [
             "meta", "sessions", "segments", "items", "ingest_state", "items_fts",
-            "agent_links", "starts", "outbox", "crews", "crew_roles", "crew_jobs", "crew_events",
+            "agent_links", "starts", "private_starts", "outbox", "crews", "crew_roles", "crew_jobs", "crew_events",
             "crew_inbox", "crew_native_sessions", "memory_pages", "memory_file_hashes",
             "memory_tags", "memory_projects", "memory_links", "memory_access_log",
             "memory_capture", "memory_fts", "memory_topics", "shared_sessions_cache",
@@ -2248,7 +2250,7 @@ mod tests {
         st.insert_items(&g_pers, &[item("u1", ItemKind::User, "albatross personal prompt", true)]).unwrap();
         st.attach_segment(&g_pers, &s_pers).unwrap();
 
-        let s_a = st.create_session_in("Team A work", "/w", "frag", "team-a", "rw").unwrap();
+        let s_a = st.create_session_in("Team A work", "/w", "frag", "team-a", "ro").unwrap();
         let g_a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a1", transcript_path: "/a1", cwd: "/w", meta: &meta }).unwrap();
         let call = ToolCall { call_id: "c1".into(), name: "Bash".into(), input: "{}".into(), marker: "Bash pelican-tool".into(), ..Default::default() };
         st.insert_items(&g_a, &[

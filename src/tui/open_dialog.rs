@@ -6,7 +6,10 @@ use super::theme::{self, accent, plain};
 use super::ui;
 use crate::model::{AgentKind, now_ms};
 use crate::running::{self, Running};
-use crate::{git, launch, open};
+use crate::cli::Ctx;
+use crate::config::KeyAction;
+use crate::store::SharedSessionCacheRow;
+use crate::{git, launch, open, teammate, workspace};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Span};
 use std::path::{Path, PathBuf};
@@ -33,10 +36,15 @@ pub struct AgentRow {
 pub struct OpenForm {
     /// `None`: a new session, in the folder typed.
     pub session: Option<String>,
+    /// The teammate's session a new one continues.
+    pub from: Option<SharedSessionCacheRow>,
     pub name: String,
-    /// The session's folder and branch.
+    /// The session's folder and branch; who wrote a teammate's.
     pub place: String,
     pub folder: Input,
+    /// The team that reads a new session in that folder, unless it is `private`.
+    pub team: Option<String>,
+    pub private: bool,
     /// A new agent gets a handoff.
     pub handoff: bool,
     pub rows: Vec<AgentRow>,
@@ -97,6 +105,17 @@ impl OpenForm {
         }
     }
 
+    /// Looks up the team again after the folder changed.
+    pub fn set_team(&mut self, ctx: &Ctx) {
+        let paths = &ctx.paths;
+        let team = folder_path(&paths.home, &self.folder)
+            .filter(|folder| self.session.is_none() && folder.is_dir())
+            .and_then(|folder| workspace::workspace_of_new_session(&ctx.cfg, paths, &folder, now_ms()))
+            // What a teammate wrote for one team is not for another.
+            .filter(|team| self.from.as_ref().is_none_or(|from| from.workspace == *team));
+        self.team = team;
+    }
+
     fn has_news(&self) -> bool {
         self.rows.iter().any(|row| row.native.as_ref().is_some_and(|n| n.news))
     }
@@ -115,6 +134,21 @@ impl App {
     pub(super) fn open_dialog(&mut self, session: Option<&str>) {
         self.poll_running();
         match self.open_form(session) {
+            Ok(form) => self.dialog = Some(Dialog::Open(Box::new(form))),
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    /// Continues a teammate's session as a new one, in a folder of the user.
+    pub(super) fn open_teammate(&mut self, from: &SharedSessionCacheRow) {
+        let form = teammate::dialog(from).and_then(|_| {
+            let mut form = self.open_form(None)?;
+            (form.name, form.place) = (from.title.clone(), format!("by {}", teammate::author(from)));
+            (form.handoff, form.from) = (true, Some(from.clone()));
+            form.set_team(&self.ctx);
+            Ok(form)
+        });
+        match form {
             Ok(form) => self.dialog = Some(Dialog::Open(Box::new(form))),
             Err(e) => self.error(format!("{e:#}")),
         }
@@ -144,11 +178,14 @@ impl App {
             let folder = crate::cli::home_rel(&self.ctx.paths, &s.cwd);
             branch(&s.cwd).map_or(folder.clone(), |b| format!("{folder} · {b}"))
         });
-        Ok(OpenForm {
+        let mut form = OpenForm {
             session: session.map(str::to_string),
+            from: None,
             name: row.as_ref().map_or(String::new(), |s| s.title.clone()),
             place,
             folder: if session.is_none() { crate::cli::home_rel(&self.ctx.paths, &self.cwd).into() } else { Input::default() },
+            team: None,
+            private: false,
             handoff: row.as_ref().is_some_and(|s| !s.chain.is_empty()),
             rows,
             sel,
@@ -158,7 +195,9 @@ impl App {
             error: None,
             warned: None,
             compact: Default::default(),
-        })
+        };
+        form.set_team(&self.ctx);
+        Ok(form)
     }
 
     /// Which of the agents run this session now.
@@ -171,6 +210,7 @@ impl App {
     }
 
     pub(super) fn open_key(&mut self, mut f: Box<OpenForm>, k: KeyEvent) {
+        let share = f.team.is_some() && self.ctx.cfg.keys.matches(KeyAction::Share, k);
         match k.code {
             KeyCode::Esc => return,
             KeyCode::Enter => return self.open_chosen(f),
@@ -181,7 +221,11 @@ impl App {
                     if input.key_line(k) {
                         f.error = None;
                     }
+                    if f.focus == Focus::Folder {
+                        f.set_team(&self.ctx);
+                    }
                 }
+                None if share => f.private = !f.private,
                 None => match code {
                     KeyCode::Char('k') => f.step(false),
                     KeyCode::Char('j') => f.step(true),
@@ -242,8 +286,13 @@ impl App {
                 folder_path(home, &f.folder).unwrap_or_else(|| Path::new(f.folder.text()).to_path_buf())
             }
         };
-        let mut plan = open::plan(&self.ctx.paths, &self.ctx.store, f.session.as_deref(), agent, &cwd, Some(f.message.text()), f.news)?;
+        let message = Some(f.message.text());
+        let mut plan = match &f.from {
+            Some(from) => open::plan_teammate(&self.ctx.paths, &self.ctx.cfg, from, agent, &cwd, message)?,
+            None => open::plan(&self.ctx.paths, &self.ctx.store, f.session.as_deref(), agent, &cwd, message, f.news)?,
+        };
         plan.workspace = self.workspace.clone();
+        plan.private = f.private && f.team.is_some();
         let mut warning = f.rows.iter().find(|r| r.working)
             .map(|other| format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name()));
         // Outside herdr nobody can ask it whether its tab is still there.
@@ -266,7 +315,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
     let w = width.min(WIDTH);
     let iw = usize::from(w).saturating_sub(6);
     // The name on the left of the top border, folder and branch on its right.
-    let title = if f.session.is_none() {
+    let title = if f.session.is_none() && f.from.is_none() {
         "New session".to_string()
     } else {
         let room = iw.saturating_sub(1);
@@ -316,12 +365,23 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         cursor = column.map(|column| (lines.len(), column));
     }
     lines.push(line);
+    if let Some(team) = &f.team {
+        lines.push(if f.private {
+            Line::raw("Private: stays on this machine")
+        } else {
+            Line::styled(format!("The team {team} reads this session"), theme::ok())
+        });
+    }
     if let Some(e) = &f.error {
         lines.extend(ui::wrap_line(&Line::styled(e.clone(), theme::warn()), iw.max(1)));
     }
     let mut keys = vec![("enter", "open", 0u8), ("esc", "back", 0)];
     if f.has_news() && f.focus == Focus::Agent {
         keys.push(("x", if f.news { "leave out changes" } else { "add changes" }, 1));
+    }
+    let share = app.ctx.cfg.keys.get(KeyAction::Share);
+    if f.team.is_some() && f.focus == Focus::Agent {
+        keys.push((share, if f.private { "share" } else { "private" }, 0));
     }
     let detach = app.ctx.cfg.keys.detach.clone();
     if app.herdr.is_none() {

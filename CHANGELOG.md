@@ -78,6 +78,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   longer inherit `work` / `path:~/Work` project keys; the stricter of local and server
   `auto_publish` applies everywhere.
 
+- A teammate's session opens like any other, also offline: it becomes a session of your own that
+  starts with a handoff from theirs and says `continues <title> by <author>`. Theirs does not change.
+- A new session in a team's folder can be private from the start: `p` in the open dialog, or
+  `frag open --private`. Sessions frag cannot tell apart from it stay private until it can.
 - `frag memory merge [--apply]`: report, then merge frag's, OpenCode's, Claude's and Codex's memory
   notes into the shared memory, with a pick for every conflict. Sources are not changed.
 
@@ -105,6 +109,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   cut. A handoff also says which background commands were still running.
 
 ### Removed
+- Read-write sharing of sessions: locks, leases, `rw` pulls and their dialogs, `frag session
+  lock|unlock`, and the lock routes of `frag-server`. `frag session pull` makes a private copy.
 - The old Crew engine, console, role settings and client-side crew snapshot sharing are paused
   for the rebuild. `frag crew` prints the rebuild status. Ordinary sessions remain available,
   in the new store.

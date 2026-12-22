@@ -1,10 +1,10 @@
 //! Remote team workspace client (`frag-server`), Gate 1 privacy firewall pre-flight,
-//! local SQLite note/session cache, exclusive rw session lock leases, and `frag server init`.
+//! local SQLite note/session cache, and `frag server init`.
 
 use crate::adapters;
 use crate::config::{self, AccessRole, AutoPublishMode, Config, Paths, RemoteWorkspaceCfg};
 use crate::memory::{frontmatter, slugify};
-use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, now_ms};
+use crate::model::{ItemKind, now_ms};
 use crate::store::{SharedSessionCacheRow, Store};
 use crate::sync;
 use anyhow::{Context, Result, bail};
@@ -190,11 +190,8 @@ pub struct RemoteSessionSummary {
     pub topics: Vec<String>,
     #[serde(default)]
     pub shared_by: String,
-    pub access_mode: String,
     #[serde(default)]
-    pub locked_by: Option<String>,
-    #[serde(default)]
-    pub lock_expires_at: Option<String>,
+    pub agent: String,
     pub version: i64,
     pub turn_count: usize,
     #[serde(default)]
@@ -214,11 +211,8 @@ pub struct RemoteSessionRecord {
     pub topics: Vec<String>,
     #[serde(default)]
     pub shared_by: String,
-    pub access_mode: String,
     #[serde(default)]
-    pub locked_by: Option<String>,
-    #[serde(default)]
-    pub lock_expires_at: Option<String>,
+    pub agent: String,
     pub version: i64,
     #[serde(default)]
     pub turns: Vec<RemoteSessionTurn>,
@@ -251,14 +245,6 @@ impl SharedSessionCacheRow {
     pub(crate) fn snapshot(&self) -> Result<Vec<RemoteSessionTurn>> {
         serde_json::from_str(&self.turns_json).context("decoding cached session snapshot")
     }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct RemoteLockGrant {
-    pub lock_token: String,
-    pub locked_by: String,
-    pub lock_expires_at: String,
-    pub version: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,17 +304,7 @@ pub struct WorkspaceAssetsMeta {
     pub skills: Vec<WorkspaceSkillMeta>,
 }
 
-/* ==================== LOCAL STATE & LOCK LEASES (0600) ==================== */
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionLockLease {
-    pub workspace: String,
-    pub session_id: String,
-    pub lock_token: String,
-    pub locked_by: String,
-    pub lock_expires_at: String,
-    pub version: i64,
-}
+/* ==================== LOCAL STATE (0600) ==================== */
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -347,16 +323,8 @@ pub struct WorkspaceRuntimeMeta {
     pub share_notice_seen: bool,
 }
 
-pub fn lock_leases_file(paths: &Paths) -> PathBuf {
-    paths.data_dir.join("session-locks.json")
-}
-
 fn workspace_state_file(paths: &Paths) -> PathBuf {
     paths.data_dir.join("workspaces-state.json")
-}
-
-fn lease_key(workspace: &str, session_id: &str) -> String {
-    format!("{workspace}:{session_id}")
 }
 
 fn write_atomic_mode(path: &Path, content: &str, mode: u32) -> Result<()> {
@@ -414,87 +382,6 @@ fn write_private_0600(path: &Path, content: &str) -> Result<()> {
 
 fn write_public_0644(path: &Path, content: &str) -> Result<()> {
     write_atomic_mode(path, content, 0o644)
-}
-
-pub fn load_lock_leases(paths: &Paths) -> Result<BTreeMap<String, SessionLockLease>> {
-    let file = lock_leases_file(paths);
-    if !file.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-    if text.trim().is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let leases: BTreeMap<String, SessionLockLease> =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
-    Ok(leases)
-}
-
-fn lock_lease_updates(paths: &Paths) -> Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let file = fs::OpenOptions::new().create(true).truncate(false).write(true)
-        .mode(0o600).custom_flags(libc::O_NOFOLLOW)
-        .open(paths.data_dir.join("session-locks.guard"))?;
-    file.lock()?;
-    Ok(file)
-}
-
-pub fn save_lock_lease(paths: &Paths, lease: SessionLockLease) -> Result<()> {
-    let _guard = lock_lease_updates(paths)?;
-    let mut leases = load_lock_leases(paths)?;
-    let key = lease_key(&lease.workspace, &lease.session_id);
-    leases.insert(key, lease);
-    let json = serde_json::to_string_pretty(&leases)?;
-    write_private_0600(&lock_leases_file(paths), &json)
-}
-
-pub fn get_lock_lease(
-    paths: &Paths,
-    workspace: &str,
-    session_id: &str,
-) -> Result<Option<SessionLockLease>> {
-    let leases = load_lock_leases(paths)?;
-    Ok(leases.get(&lease_key(workspace, session_id)).cloned())
-}
-
-#[cfg(test)]
-pub fn has_active_lock_lease(paths: &Paths, workspace: &str, session_id: &str) -> bool {
-    let Ok(Some(lease)) = get_lock_lease(paths, workspace, session_id) else {
-        return false;
-    };
-    parse_rfc3339_ms(&lease.lock_expires_at) > Some(now_ms())
-}
-
-pub fn remove_lock_lease(paths: &Paths, workspace: &str, session_id: &str) -> Result<bool> {
-    let _guard = lock_lease_updates(paths)?;
-    let file = lock_leases_file(paths);
-    if !file.exists() {
-        return Ok(false);
-    }
-    let mut leases = load_lock_leases(paths)?;
-    let removed = leases.remove(&lease_key(workspace, session_id)).is_some();
-    if removed {
-        let json = serde_json::to_string_pretty(&leases)?;
-        write_private_0600(&file, &json)?;
-    }
-    Ok(removed)
-}
-
-fn remove_workspace_leases(paths: &Paths, workspace: &str) -> Result<()> {
-    let _guard = lock_lease_updates(paths)?;
-    let file = lock_leases_file(paths);
-    if !file.exists() {
-        return Ok(());
-    }
-    let mut leases = load_lock_leases(paths)?;
-    let before = leases.len();
-    leases.retain(|_, v| v.workspace != workspace);
-    if leases.len() != before {
-        let json = serde_json::to_string_pretty(&leases)?;
-        write_private_0600(&file, &json)?;
-    }
-    Ok(())
 }
 
 pub fn load_workspace_states(paths: &Paths) -> BTreeMap<String, WorkspaceRuntimeMeta> {
@@ -855,13 +742,6 @@ fn parse_api_error(status: u16, body: &str) -> anyhow::Error {
                     message: format!("rejected by server Gate 2 firewall (422 secret_detected): {summary}"),
                 }
                 .into();
-            }
-            423 => {
-                let holder = val.get("locked_by").and_then(Value::as_str).unwrap_or("another user");
-                let until = val.get("lock_expires_at").and_then(Value::as_str).unwrap_or("unknown");
-                return anyhow::anyhow!(
-                    "session is locked (423) by @{holder} until {until}"
-                );
             }
             _ => {
                 if !msg.is_empty() {
@@ -1471,13 +1351,6 @@ pub fn sync_workspace_with_token(
             let rec: RemoteSessionRecord =
                 serde_json::from_str(&d_body).context("parsing shared session detail")?;
             cache_remote_session_record(store, &ws_id, &rec)?;
-        } else if let Some(mut row) = existing {
-            row.locked_by = sum.locked_by;
-            row.lock_expires_at = sum
-                .lock_expires_at
-                .as_deref()
-                .and_then(parse_rfc3339_ms);
-            store.upsert_shared_session_cache(&row)?;
         }
         sessions_synced += 1;
     }
@@ -1531,7 +1404,6 @@ pub fn remove_workspace(store: &Store, paths: &Paths, cfg: &Config, name: &str) 
 
     config::remove_remote_workspace(paths, trimmed)?;
     config::remove_workspace_token(paths, trimmed)?;
-    remove_workspace_leases(paths, trimmed)?;
     remove_workspace_state(paths, trimmed)?;
     if let Ok(ws_id) = validate_ws_name(trimmed) {
         let _ = remove_path_if_exists(&paths.workspace_dir(&ws_id));
@@ -1547,8 +1419,7 @@ pub fn remove_workspace(store: &Store, paths: &Paths, cfg: &Config, name: &str) 
          SET workspace = 'personal',
              share_mode = 'private',
              remote_snap_id = NULL,
-             remote_version = 0,
-             last_synced_item_id = 0,
+             held_by = NULL,
              sync_status = ''
          WHERE workspace = ?1",
         [trimmed],
@@ -1686,12 +1557,7 @@ pub fn cache_remote_session_record(
         summary: rec.summary.clone(),
         topics_json: serde_json::to_string(&rec.topics)?,
         shared_by: rec.shared_by.clone(),
-        access_mode: rec.access_mode.clone(),
-        locked_by: rec.locked_by.clone(),
-        lock_expires_at: rec
-            .lock_expires_at
-            .as_deref()
-            .and_then(parse_rfc3339_ms),
+        agent: rec.agent.clone(),
         version: rec.version,
         turns_json: serde_json::to_string(&rec.turns)?,
         tools_included: rec.tools_included,
@@ -2094,7 +1960,7 @@ pub fn local_topics_summary(store: &Store, workspace: Option<&str>) -> Result<Ve
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/* ==================== SHARED SESSIONS (SHARE / LS / PULL / LOCK / UNLOCK / PUSH) ==================== */
+/* ==================== SHARED SESSIONS (SHARE / LS / PULL) ==================== */
 
 #[derive(Clone, Debug)]
 pub struct ShareSessionOpts {
@@ -2115,12 +1981,6 @@ pub struct ShareSessionOutcome {
     pub flushed: Option<sync::Flushed>,
 }
 
-#[derive(Clone, Debug)]
-pub struct PullSessionResult {
-    pub local_session_id: String,
-    pub record: RemoteSessionRecord,
-}
-
 pub(crate) fn build_session_turns_from_store(
     store: &Store,
     sid: &str,
@@ -2130,7 +1990,12 @@ pub(crate) fn build_session_turns_from_store(
     if sess.status == "trashed" {
         bail!("session '{}' is in the trash", &sid[..8.min(sid.len())]);
     }
-    let items = store.session_items(sid, false)?;
+    let items = store.own_items(sid, false)?;
+    // The part of a teammate is on the server under their name.
+    let (from, asked) = match crate::teammate::line_of(&store.session_segments(sid)?) {
+        Some(line) => (line, items.iter().map(|i| i.turn).collect::<HashSet<_>>().len() as i64),
+        None => (sess.title.clone(), sess.turns),
+    };
     let mut turns = Vec::new();
     for it in items {
         let ts = it
@@ -2162,7 +2027,7 @@ pub(crate) fn build_session_turns_from_store(
             _ => {}
         }
     }
-    let summary = format!("{} ({} turns)", sess.title, sess.turns);
+    let summary = format!("{from} ({asked} turns)");
     Ok((sess.title, summary, turns))
 }
 
@@ -2299,7 +2164,6 @@ pub fn list_remote_sessions(
     let sessions = list_remote_sessions_readonly(paths, cfg, ws_name, topic)?;
 
     for sum in &sessions {
-        let locked_ms = sum.lock_expires_at.as_deref().and_then(parse_rfc3339_ms);
         if let Some(mut existing) = store.get_shared_session_cache(&sum.id)? {
             let has_turns = existing.workspace == ws_id && !existing.is_crew()
                 && !turns_json_is_empty(&existing.turns_json);
@@ -2308,9 +2172,7 @@ pub fn list_remote_sessions(
             existing.summary = sum.summary.clone();
             existing.topics_json = serde_json::to_string(&sum.topics)?;
             existing.shared_by = sum.shared_by.clone();
-            existing.access_mode = sum.access_mode.clone();
-            existing.locked_by = sum.locked_by.clone();
-            existing.lock_expires_at = locked_ms;
+            existing.agent = sum.agent.clone();
             existing.tools_included = sum.tools_included;
             if !has_turns {
                 existing.turns_json = "[]".into();
@@ -2326,9 +2188,7 @@ pub fn list_remote_sessions(
                 summary: sum.summary.clone(),
                 topics_json: serde_json::to_string(&sum.topics)?,
                 shared_by: sum.shared_by.clone(),
-                access_mode: sum.access_mode.clone(),
-                locked_by: sum.locked_by.clone(),
-                lock_expires_at: locked_ms,
+                agent: sum.agent.clone(),
                 version: 0,
                 turns_json: "[]".into(),
                 tools_included: sum.tools_included,
@@ -2378,262 +2238,24 @@ pub fn fetch_remote_session(
     Ok(rec)
 }
 
+/// Fetches a teammate's session and copies it into a new private one of the user's own in `cwd`.
 pub fn pull_session(
     store: &Store,
     paths: &Paths,
     cfg: &Config,
     ws_name: &str,
     snap_id: &str,
-) -> Result<PullSessionResult> {
+    cwd: &Path,
+) -> Result<String> {
+    anyhow::ensure!(!ws_name.eq_ignore_ascii_case("personal"), "the workspace name 'personal' is reserved for local sessions");
     let rec = fetch_remote_session(store, paths, cfg, ws_name, snap_id)?;
-    pull_session_from_record(store, paths, cfg, ws_name, rec, None, None)
-}
-
-fn pull_session_from_record(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    ws_name: &str,
-    rec: RemoteSessionRecord,
-    agent: Option<AgentKind>,
-    cwd: Option<&Path>,
-) -> Result<PullSessionResult> {
-    let ws_id = validate_ws_name(ws_name)?;
-    anyhow::ensure!(!ws_id.eq_ignore_ascii_case("personal"), "the workspace name 'personal' is reserved for local sessions");
-    let cwd = cwd
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .unwrap_or_else(|_| paths.home.clone())
-                .to_string_lossy()
-                .into_owned()
-        });
-    let agent = agent.unwrap_or_else(|| {
-        cfg.enabled_agents()
-            .into_iter()
-            .next()
-            .unwrap_or(AgentKind::Claude)
-    });
-
-    let share_mode = match rec.access_mode.as_str() {
-        "rw" => "rw",
-        "ro" => "ro",
-        _ => "private",
-    };
-    let sid = store.create_session_in(&rec.title, &cwd, "frag", &ws_id, share_mode)?;
-    store.set_named(&sid)?;
-
-    let now = now_ms();
-    // The pulled history lives in frag's DB only: no native transcript file, so no path.
-    let native_id = format!("pull-{}", uuid::Uuid::new_v4().simple());
-    let seg_meta = SegmentMeta {
-        native_id: Some(native_id.clone()),
-        cwd: Some(cwd.clone()),
-        title: Some(rec.title.clone()),
-        started_at: Some(now),
-        last_activity_at: Some(now),
-        ..Default::default()
-    };
-    let seg_id = store.upsert_segment(&crate::store::SegmentUpsert {
-        agent,
-        native_id: &native_id,
-        transcript_path: "",
-        cwd: &cwd,
-        meta: &seg_meta,
-    })?;
-    store.attach_segment(&seg_id, &sid)?;
-
-    let parsed_items: Vec<ParsedItem> = rec
-        .turns
-        .iter()
-        .enumerate()
-        .map(|(idx, t)| {
-            let is_user = t.role.eq_ignore_ascii_case("user");
-            let kind = if is_user {
-                ItemKind::User
-            } else {
-                ItemKind::Assistant
-            };
-            let ts = t.ts.as_ref().and_then(TurnTimestamp::millis);
-            let text = if t.role.eq_ignore_ascii_case("tool") {
-                format!("[tool]\n{}", t.text)
-            } else {
-                t.text.clone()
-            };
-            ParsedItem {
-                source_ref: format!("pull:{}:{idx}", rec.id),
-                kind,
-                text: Some(text),
-                tool: None,
-                ts,
-                starts_turn: is_user,
-            }
-        })
-        .collect();
-    store.insert_items(&seg_id, &parsed_items)?;
-    store.refresh_segment_stats(&seg_id)?;
-
-    let max_item_id = store.session_max_item_id(&sid)?;
-    store.set_session_workspace_sync(&sid, share_mode, Some(&rec.id), rec.version, max_item_id)?;
-
-    Ok(PullSessionResult {
-        local_session_id: sid,
-        record: rec,
-    })
-}
-
-struct LockConflict {
-    locked_by: Option<String>,
-    lock_expires_at: Option<String>,
-}
-
-fn lock_session_raw(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    ws_name: &str,
-    snap_id: &str,
-    ttl_secs: u64,
-) -> Result<std::result::Result<RemoteLockGrant, LockConflict>> {
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
-    if AccessRole::parse(&ws.role) == Some(AccessRole::Ro) {
-        bail!(
-            "workspace '{}' has read-only (ro) role; cannot acquire session locks",
-            ws.name
-        );
+    let from = store.get_shared_session_cache(&rec.id)?.context("the session was not cached")?;
+    let sid = crate::store::new_session_id();
+    if let Err(e) = crate::teammate::copy(store, &sid, &from, cwd) {
+        store.purge_session(&sid)?;
+        return Err(e);
     }
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
-    let clean_id = validate_path_segment("session id", snap_id)?;
-    let existing = get_lock_lease(paths, &ws_id, &clean_id)?;
-    let req_body = json!({
-        "ttl_secs": ttl_secs.clamp(1, 86_400),
-        "lock_token": existing.map(|l| l.lock_token),
-    });
-
-    let path = format!(
-        "/v1/workspaces/{}/sessions/{}/lock",
-        pct_encode(&ws_id),
-        pct_encode(&clean_id)
-    );
-    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
-    let (status, body) = curl_request(target, "POST", &path, Some(&req_body))?;
-    if status == 423 {
-        let _ = remove_lock_lease(paths, &ws_id, &clean_id);
-        let val = serde_json::from_str::<Value>(&body).ok();
-        let locked_by = val
-            .as_ref()
-            .and_then(|v| v.get("locked_by").and_then(Value::as_str))
-            .map(str::to_string);
-        let lock_expires_at = val
-            .as_ref()
-            .and_then(|v| v.get("lock_expires_at").and_then(Value::as_str))
-            .map(str::to_string);
-        return Ok(Err(LockConflict {
-            locked_by,
-            lock_expires_at,
-        }));
-    }
-    ensure_success(status, &body)?;
-
-    let grant: RemoteLockGrant =
-        serde_json::from_str(&body).context("parsing lock grant response")?;
-
-    if let Err(err) = save_lock_lease(
-        paths,
-        SessionLockLease {
-            workspace: ws_id.clone(),
-            session_id: clean_id.clone(),
-            lock_token: grant.lock_token.clone(),
-            locked_by: grant.locked_by.clone(),
-            lock_expires_at: grant.lock_expires_at.clone(),
-            version: grant.version,
-        },
-    ) {
-        let path = format!(
-            "/v1/workspaces/{}/sessions/{}/unlock",
-            pct_encode(&ws_id),
-            pct_encode(&clean_id),
-        );
-        let _ = curl_request(
-            target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS),
-            "POST",
-            &path,
-            Some(&json!({"lock_token": grant.lock_token, "force": false})),
-        );
-        return Err(err);
-    }
-
-    if let Ok(Some(mut cached)) = store.get_shared_session_cache(&clean_id)
-        && cached.workspace == ws_id
-    {
-        cached.locked_by = Some(grant.locked_by.clone());
-        cached.lock_expires_at = parse_rfc3339_ms(&grant.lock_expires_at);
-        cached.version = grant.version;
-        let _ = store.upsert_shared_session_cache(&cached);
-    }
-
-    Ok(Ok(grant))
-}
-
-pub fn lock_session(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    ws_name: &str,
-    snap_id: &str,
-    ttl_secs: u64,
-) -> Result<RemoteLockGrant> {
-    match lock_session_raw(store, paths, cfg, ws_name, snap_id, ttl_secs)? {
-        Ok(grant) => Ok(grant),
-        Err(c) => {
-            let holder = c.locked_by.as_deref().unwrap_or("another user");
-            let until = c.lock_expires_at.as_deref().unwrap_or("unknown");
-            bail!("session is locked (423) by @{holder} until {until}");
-        }
-    }
-}
-
-pub fn unlock_session(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    ws_name: &str,
-    snap_id: &str,
-    force: bool,
-) -> Result<()> {
-    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
-    let clean_id = validate_path_segment("session id", snap_id)?;
-    let lease = get_lock_lease(paths, &ws_id, &clean_id)?;
-    if !force && lease.is_none() {
-        bail!(
-            "no local lock lease found for session '{clean_id}' in workspace '{ws_id}' (pass --force if workspace admin)"
-        );
-    }
-
-    let req_body = json!({
-        "lock_token": lease.map(|l| l.lock_token),
-        "force": force,
-    });
-    let path = format!(
-        "/v1/workspaces/{}/sessions/{}/unlock",
-        pct_encode(&ws_id),
-        pct_encode(&clean_id)
-    );
-    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
-    let (status, body) = curl_request(target, "POST", &path, Some(&req_body))?;
-    ensure_success(status, &body)?;
-
-    remove_lock_lease(paths, &ws_id, &clean_id)?;
-    if let Some(mut cached) = store.get_shared_session_cache(&clean_id)?
-        && cached.workspace == ws_id
-    {
-        cached.locked_by = None;
-        cached.lock_expires_at = None;
-        let _ = store.upsert_shared_session_cache(&cached);
-    }
-
-    Ok(())
+    Ok(sid)
 }
 
 /* ==================== WORKSPACE ASSETS & QUARANTINE ==================== */
@@ -3289,119 +2911,6 @@ pub(crate) fn extract_server_422_findings(body: &str) -> Vec<String> {
     findings
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PullOrResumeOutcome {
-    Ready {
-        session_id: String,
-        remote_snap_id: String,
-        remote_version: i64,
-        acquired_lock: bool,
-        fast_forwarded: bool,
-    },
-    LockedByOther {
-        locked_by: String,
-        lock_expires_at: Option<String>,
-    },
-    Diverged {
-        local_session_id: String,
-        local_version: i64,
-        remote_version: i64,
-    },
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn pull_or_fast_forward_session(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    ws_name: &str,
-    snap_id: &str,
-    agent: AgentKind,
-    cwd: &Path,
-    acquire_rw_lock: bool,
-    force_replace_local: bool,
-) -> Result<PullOrResumeOutcome> {
-    let ws_id = validate_ws_name(ws_name)?;
-    let clean_id = validate_path_segment("session id", snap_id)?;
-    crate::launch::check_workspace_links(store, paths, &ws_id, &clean_id, None)?;
-    let remote = fetch_remote_session(store, paths, cfg, &ws_id, &clean_id)?;
-    let local = store.session_by_remote_snap(&ws_id, &clean_id)?;
-
-    if let Some(ref l) = local {
-        let has_unsynced = store.session_max_item_id(&l.id)? > l.last_synced_item_id;
-        if remote.version > l.remote_version && has_unsynced && !force_replace_local {
-            return Ok(PullOrResumeOutcome::Diverged {
-                local_session_id: l.id.clone(),
-                local_version: l.remote_version,
-                remote_version: remote.version,
-            });
-        }
-    }
-
-    let mut acquired_lock = false;
-    if acquire_rw_lock {
-        match lock_session_raw(store, paths, cfg, &ws_id, &clean_id, 900)? {
-            Ok(_) => acquired_lock = true,
-            Err(c) => {
-                return Ok(PullOrResumeOutcome::LockedByOther {
-                    locked_by: c.locked_by.unwrap_or_else(|| "another user".into()),
-                    lock_expires_at: c.lock_expires_at,
-                });
-            }
-        }
-    }
-
-    if let Some(ref l) = local
-        && remote.version <= l.remote_version
-    {
-        return Ok(PullOrResumeOutcome::Ready {
-            session_id: l.id.clone(),
-            remote_snap_id: clean_id,
-            remote_version: remote.version,
-            acquired_lock,
-            fast_forwarded: false,
-        });
-    }
-
-    let result = (|| {
-        let pulled = pull_session_from_record(
-            store,
-            paths,
-            cfg,
-            &ws_id,
-            remote,
-            Some(agent),
-            Some(cwd),
-        )?;
-
-        let mut fast_forwarded = false;
-        if let Some(l) = local {
-            store.set_session_workspace_sync(
-                &l.id,
-                "private",
-                None,
-                l.remote_version,
-                l.last_synced_item_id,
-            )?;
-            store.set_session_sync_status(&l.id, "")?;
-            store.set_status(&l.id, "archived")?;
-            fast_forwarded = true;
-        }
-
-        Ok(PullOrResumeOutcome::Ready {
-            session_id: pulled.local_session_id,
-            remote_snap_id: pulled.record.id,
-            remote_version: pulled.record.version,
-            acquired_lock,
-            fast_forwarded,
-        })
-    })();
-    if result.is_err() && acquired_lock {
-        let _ = unlock_session(store, paths, cfg, &ws_id, &clean_id, false);
-    }
-    result
-}
-
 /* ==================== SERVER INIT (COMPOSE + .ENV) ==================== */
 
 #[derive(Clone, Debug)]
@@ -3817,40 +3326,7 @@ mod tests {
         assert!(ext_compose.contains("FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}"));
     }
 
-    #[test]
-    fn lock_lease_store_roundtrip_and_0600_permissions() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(dir.path());
-        paths.ensure().unwrap();
-
-        assert!(get_lock_lease(&paths, "eng", "s1").unwrap().is_none());
-
-        let lease = SessionLockLease {
-            workspace: "eng".into(),
-            session_id: "s1".into(),
-            lock_token: "lock_tok_secret".into(),
-            locked_by: "alice".into(),
-            lock_expires_at: "2026-12-08T23:00:00Z".into(),
-            version: 3,
-        };
-        save_lock_lease(&paths, lease.clone()).unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(lock_leases_file(&paths))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        assert_eq!(get_lock_lease(&paths, "eng", "s1").unwrap(), Some(lease));
-        assert!(remove_lock_lease(&paths, "eng", "s1").unwrap());
-        assert!(get_lock_lease(&paths, "eng", "s1").unwrap().is_none());
-        assert!(!remove_lock_lease(&paths, "eng", "s1").unwrap());
-    }
+    use crate::model::AgentKind;
 
     struct MockHttpServer {
         addr: std::net::SocketAddr,
@@ -3983,16 +3459,16 @@ mod tests {
 
         // A remote that is configured as `personal` anyway never pulls into the local name.
         let server = MockHttpServer::spawn(|_, _| (200, json!({"id":"snap","workspace_id":"personal","title":"Session",
-            "access_mode":"ro","version":1,"turns":[],"updated_at":"2026-12-12T09:00:00Z"}).to_string()));
+            "version":1,"turns":[],"updated_at":"2026-12-12T09:00:00Z"}).to_string()));
         config::save_remote_workspace(&paths, &RemoteWorkspaceCfg {
             name: "personal".into(), url: format!("http://{}", server.addr), role: "ro".into(),
             allow_insecure_http: true, ..Default::default()
         })?;
         config::save_workspace_token(&paths, "personal", "frag_ws_testtoken1234567890")?;
         let cfg = Config::load(&paths)?;
-        let error = pull_session(&store, &paths, &cfg, "personal", "snap").unwrap_err();
+        let error = pull_session(&store, &paths, &cfg, "personal", "snap", dir.path()).unwrap_err();
         assert!(error.to_string().contains("reserved"), "{error:#}");
-        assert!(store.session_by_remote_snap("personal", "snap")?.is_none());
+        assert!(store.list_sessions(&Default::default())?.is_empty());
         drop(server.finish());
         Ok(())
     }
@@ -4080,7 +3556,7 @@ mod tests {
     }
 
     #[test]
-    fn try_auto_publish_note_detailed_skips_non_secret_errors_and_active_lease_checks_expiry() {
+    fn try_auto_publish_note_detailed_skips_non_secret_errors() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(dir.path());
         paths.ensure().unwrap();
@@ -4144,63 +3620,6 @@ mod tests {
         );
         let _ = server.finish();
         assert_eq!(non_secret_422, AutoPublishDetail::Skipped);
-
-        // has_active_lock_lease distinguishes expired vs active leases.
-        save_lock_lease(
-            &paths,
-            SessionLockLease {
-                workspace: "eng".into(),
-                session_id: "snap-exp".into(),
-                lock_token: "tok-exp".into(),
-                locked_by: "alice".into(),
-                lock_expires_at: "2020-01-01T00:00:00Z".into(),
-                version: 1,
-            },
-        )
-        .unwrap();
-        save_lock_lease(
-            &paths,
-            SessionLockLease {
-                workspace: "eng".into(),
-                session_id: "snap-act".into(),
-                lock_token: "tok-act".into(),
-                locked_by: "alice".into(),
-                lock_expires_at: "2099-01-01T00:00:00Z".into(),
-                version: 1,
-            },
-        )
-        .unwrap();
-        assert!(!has_active_lock_lease(&paths, "eng", "snap-exp"));
-        assert!(has_active_lock_lease(&paths, "eng", "snap-act"));
-        assert!(!has_active_lock_lease(&paths, "eng", "snap-missing"));
-
-        // lock_session on 423 Locked must evict any stale local lease.
-        let srv_423 = MockHttpServer::spawn(|method, path| {
-            if method == "POST" && path == "/v1/workspaces/eng/sessions/snap-act/lock" {
-                (
-                    423,
-                    r#"{"error":"session_locked","locked_by":"bob","lock_expires_at":"2099-01-01T00:00:00Z"}"#
-                        .to_string(),
-                )
-            } else {
-                (404, "{}".to_string())
-            }
-        });
-        let ws_423 = RemoteWorkspaceCfg {
-            name: "eng".into(),
-            url: format!("http://{}", srv_423.addr),
-            role: "rw".into(),
-            allow_insecure_http: true,
-            ..Default::default()
-        };
-        config::save_remote_workspace(&paths, &ws_423).unwrap();
-        let cfg_423 = Config::load(&paths).unwrap();
-        assert!(lock_session(&store, &paths, &cfg_423, "eng", "snap-act", 900).is_err());
-        let _ = srv_423.finish();
-        assert!(
-            get_lock_lease(&paths, "eng", "snap-act").unwrap().is_none(),
-            "423 from lock_session must evict local lease"
-        );
     }
 
     #[test]
@@ -4264,9 +3683,6 @@ mod tests {
                             "summary": "sum",
                             "topics": ["rust"],
                             "shared_by": "alice",
-                            "access_mode": "rw",
-                            "locked_by": null,
-                            "lock_expires_at": null,
                             "version": ver,
                             "turn_count": 2,
                             "tools_included": false,
@@ -4286,9 +3702,6 @@ mod tests {
                         "summary": "sum",
                         "topics": ["rust"],
                         "shared_by": "alice",
-                        "access_mode": "rw",
-                        "locked_by": null,
-                        "lock_expires_at": null,
                         "version": ver,
                         "turns": [
                             {"role": "user", "text": format!("hello v{ver}")},
@@ -4829,7 +4242,7 @@ mod tests {
         let store = Store::open_in_memory()?;
         let mut record = json!({
             "id": "snap", "workspace_id": "eng", "title": "Ordinary session",
-            "access_mode": "ro", "version": 1, "updated_at": "2026-12-12T09:00:00Z",
+            "version": 1, "updated_at": "2026-12-12T09:00:00Z",
             "turns": [{"role": "user", "text": "Test ordinary workspace history"}]
         });
         cache_remote_session_record(&store, "eng", &serde_json::from_value(record.clone())?)?;
@@ -4858,192 +4271,33 @@ mod tests {
     }
 
     #[test]
-    fn pull_or_fast_forward_session_handles_clean_ff_divergence_and_locks() {
-        use std::sync::{Arc, Mutex};
-
-        let dir = tempfile::tempdir().unwrap();
+    fn pulling_makes_a_private_copy_and_a_failed_pull_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let paths = Paths::with_home(dir.path());
-        paths.ensure().unwrap();
-        let store = Store::open_in_memory().unwrap();
-
-        let remote_ver = Arc::new(Mutex::new(1i64));
-        let lock_holder = Arc::new(Mutex::new(Option::<String>::None));
-        let rv_bg = Arc::clone(&remote_ver);
-        let lh_bg = Arc::clone(&lock_holder);
-
-        let server = MockHttpServer::spawn(move |method, path| {
-            let ver = *rv_bg.lock().unwrap();
-            let holder = lh_bg.lock().unwrap().clone();
-            if method == "GET" && path == "/v1/workspaces/eng/sessions/snap_1" {
-                (
-                    200,
-                    json!({
-                        "id": "snap_1",
-                        "workspace_id": "eng",
-                        "title": "Team Work",
-                        "summary": "Summary",
-                        "topics": ["rust"],
-                        "shared_by": "bob",
-                        "access_mode": "rw",
-                        "locked_by": holder,
-                        "lock_expires_at": holder.as_ref().map(|_| "2099-12-09T12:00:00Z"),
-                        "version": ver,
-                        "turns": [
-                            {"role": "user", "text": format!("turn at v{ver}")},
-                            {"role": "assistant", "text": "ack"}
-                        ],
-                        "tools_included": false,
-                        "created_at": "2026-12-09T10:00:00Z",
-                        "updated_at": "2026-12-09T10:00:00Z"
-                    })
-                    .to_string(),
-                )
-            } else if method == "POST" && path == "/v1/workspaces/eng/sessions/snap_1/lock" {
-                if let Some(h) = holder {
-                    (
-                        423,
-                        json!({
-                            "error": "session_locked",
-                            "locked_by": h,
-                            "lock_expires_at": "2099-12-09T12:00:00Z"
-                        })
-                        .to_string(),
-                    )
-                } else {
-                    (
-                        200,
-                        json!({
-                            "lock_token": "tok_ff",
-                            "locked_by": "alice",
-                            "lock_expires_at": "2099-12-09T12:00:00Z",
-                            "version": ver
-                        })
-                        .to_string(),
-                    )
-                }
-            } else {
-                (404, "{}".into())
-            }
+        paths.ensure()?;
+        let store = Store::open_in_memory()?;
+        let server = MockHttpServer::spawn(|_, path| match path {
+            "/v1/workspaces/eng/sessions/snap" => (200, json!({"id":"snap","workspace_id":"eng","title":"Fix the login","shared_by":"anna",
+                "agent":"codex","version":2,"updated_at":"2026-12-12T09:00:00Z",
+                "turns":[{"role":"user","text":"why does it fail"},{"role":"assistant","text":"the clock is late"}]}).to_string()),
+            _ => (404, "{}".into()),
         });
-
-        let ws = RemoteWorkspaceCfg {
-            name: "eng".into(),
-            url: format!("http://{}", server.addr),
-            role: "rw".into(),
-            ..Default::default()
-        };
-        config::save_remote_workspace(&paths, &ws).unwrap();
-        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
-        let cfg = Config::load(&paths).unwrap();
-        let cwd = dir.path().join("proj");
-        fs::create_dir_all(&cwd).unwrap();
-
-        // 1. Initial pull (unlinked) acquires lock & links session.
-        let r1 = pull_or_fast_forward_session(
-            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, false,
-        )
-        .unwrap();
-        let sid1 = match r1 {
-            PullOrResumeOutcome::Ready { session_id, remote_version: 1, acquired_lock: true, fast_forwarded: false, .. } => session_id,
-            other => panic!("unexpected r1: {other:?}"),
-        };
-        let segments = store.session_segments(&sid1).unwrap();
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].origin, "native");
-        // The pulled history lives in frag's DB only: no native transcript file.
-        assert!(segments[0].transcript_path.is_empty());
-        assert_eq!(store.session_items(&sid1, false).unwrap().len(), 2, "the two remote items");
-
-        // 2. Re-open at same version -> reuses sid1 without fast-forward.
-        let r2 = pull_or_fast_forward_session(
-            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, false,
-        )
-        .unwrap();
-        assert_eq!(
-            r2,
-            PullOrResumeOutcome::Ready {
-                session_id: sid1.clone(),
-                remote_snap_id: "snap_1".into(),
-                remote_version: 1,
-                acquired_lock: true,
-                fast_forwarded: false,
-            }
-        );
-
-        // 3. Server advances to v2 while local has NO unsynced turns -> clean fast-forward archives sid1.
-        *remote_ver.lock().unwrap() = 2;
-        let r3 = pull_or_fast_forward_session(
-            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, false,
-        )
-        .unwrap();
-        let sid2 = match r3 {
-            PullOrResumeOutcome::Ready { session_id, remote_version: 2, acquired_lock: true, fast_forwarded: true, .. } => session_id,
-            other => panic!("unexpected r3: {other:?}"),
-        };
-        assert_ne!(sid2, sid1);
-        let old = store.session(&sid1).unwrap();
-        assert_eq!(old.status, "archived");
-        assert_eq!(old.share_mode, "private");
-        assert_eq!(old.remote_snap_id, None);
-
-        // 4. Add unsynced local turn to sid2 while server advances to v3 -> Diverged!
-        let seg2 = store.session_segments(&sid2).unwrap().pop().unwrap();
-        store.insert_items(&seg2.id, &[ParsedItem {
-            source_ref: "local-unsynced".into(),
-            kind: ItemKind::User,
-            text: Some("offline edit".into()),
-            tool: None,
-            ts: None,
-            starts_turn: true,
-        }]).unwrap();
-        *remote_ver.lock().unwrap() = 3;
-        let r4 = pull_or_fast_forward_session(
-            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, false,
-        )
-        .unwrap();
-        assert_eq!(
-            r4,
-            PullOrResumeOutcome::Diverged {
-                local_session_id: sid2.clone(),
-                local_version: 2,
-                remote_version: 3,
-            }
-        );
-
-        // 5. If locked by another actor -> LockedByOther (when force_replace_local = true bypasses divergence).
-        *lock_holder.lock().unwrap() = Some("bob".into());
-        let r5 = pull_or_fast_forward_session(
-            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, true,
-        )
-        .unwrap();
-        assert_eq!(
-            r5,
-            PullOrResumeOutcome::LockedByOther {
-                locked_by: "bob".into(),
-                lock_expires_at: Some("2099-12-09T12:00:00Z".into()),
-            }
-        );
-        // Old session sid2 must NOT be archived if lock failed.
-        assert_eq!(store.session(&sid2).unwrap().status, "active");
-
-        // 6. Once unlocked, force_replace_local = true replaces & archives sid2 and clears sync_status.
-        store.set_session_sync_status(&sid2, "conflict").unwrap();
-        *lock_holder.lock().unwrap() = None;
-        let r6 = pull_or_fast_forward_session(
-            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, true,
-        )
-        .unwrap();
-        match r6 {
-            PullOrResumeOutcome::Ready { session_id, remote_version: 3, fast_forwarded: true, .. } => {
-                assert_ne!(session_id, sid2);
-                let archived = store.session(&sid2).unwrap();
-                assert_eq!(archived.status, "archived");
-                assert_eq!(archived.sync_status, "");
-            }
-            other => panic!("unexpected r6: {other:?}"),
-        }
-
-        let _ = server.finish();
+        config::save_remote_workspace(&paths, &RemoteWorkspaceCfg {
+            name: "eng".into(), url: format!("http://{}", server.addr), role: "ro".into(), allow_insecure_http: true, ..Default::default()
+        })?;
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890")?;
+        let cfg = Config::load(&paths)?;
+        let first = pull_session(&store, &paths, &cfg, "eng", "snap", dir.path())?;
+        let second = pull_session(&store, &paths, &cfg, "eng", "snap", dir.path())?;
+        assert_ne!(first, second);
+        let session = store.session(&first)?;
+        assert_eq!((session.workspace.as_str(), session.share_mode.as_str(), session.chain), ("eng", "private", vec![AgentKind::Codex]));
+        let segments = store.session_segments(&first)?;
+        assert_eq!(crate::teammate::line_of(&segments).as_deref(), Some("continues Fix the login by anna"));
+        assert!(pull_session(&store, &paths, &cfg, "eng", "gone", dir.path()).is_err());
+        assert_eq!(store.list_sessions(&Default::default())?.len(), 2);
+        drop(server.finish());
+        Ok(())
     }
 
     #[test]
@@ -5267,8 +4521,6 @@ mod tests {
         assert_eq!(after.workspace, "personal");
         assert_eq!(after.share_mode, "private");
         assert_eq!(after.remote_snap_id, None);
-        assert_eq!(after.remote_version, 0);
-        assert_eq!(after.last_synced_item_id, 0);
         assert_eq!(after.sync_status, "");
 
         // User adds private turns while disconnected, then re-joins eng without --project.

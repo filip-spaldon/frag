@@ -322,7 +322,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                     ("↑↓", "Scroll", 1),
                     ("PgUp PgDn", "Page", 3),
                     ("g G", "Start/End", 4),
-                    ("f", "Fork private", 0),
+                    ("enter", "Open", 0),
                     ("o", "Tool outputs", 2),
                     ("esc", "Back", 0),
                 ],
@@ -333,14 +333,11 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("↑↓", "Scroll", 1),
                 ("PgUp PgDn", "Page", 3),
                 ("g G", "Start/End", 4),
+                ("enter", "Open", 1),
                 ("o", "Tool outputs", 2),
                 ("e", "Rename", 3),
             ];
             let s = &d.session;
-            // A shared session with `rw` opens through its workspace, not from here.
-            if s.share_mode != "rw" {
-                items.insert(3, ("enter", "Open", 1));
-            }
             if s.workspace != "personal" {
                 let action = match s.sync_status.as_str() {
                     "secret_blocked" => "Recover",
@@ -578,7 +575,6 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
 enum WsCol {
     Hidden,
     Mode,
-    Lock,
     Agent,
     LastActive,
 }
@@ -588,7 +584,6 @@ impl WsCol {
         match self {
             WsCol::Hidden => "Hidden because",
             WsCol::Mode => "STATE",
-            WsCol::Lock => "LOCK",
             WsCol::Agent => "AGENT",
             WsCol::LastActive => "LAST ACTIVE",
         }
@@ -598,7 +593,6 @@ impl WsCol {
             WsCol::Hidden => 16,
             // `not shared: secret`
             WsCol::Mode => 18,
-            WsCol::Lock => 14,
             WsCol::Agent => 12,
             WsCol::LastActive => 13,
         }
@@ -608,7 +602,7 @@ impl WsCol {
             WsCol::Hidden => Some(SortCol::Hidden),
             WsCol::Agent => Some(SortCol::Agent),
             WsCol::LastActive => Some(SortCol::LastActive),
-            WsCol::Mode | WsCol::Lock => None,
+            WsCol::Mode => None,
         }
     }
 }
@@ -627,13 +621,13 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
     let w = inner.width as usize;
 
     let min_title = 18usize;
-    let mut cols: Vec<WsCol> = [WsCol::Hidden, WsCol::Mode, WsCol::Lock, WsCol::Agent, WsCol::LastActive]
+    let mut cols: Vec<WsCol> = [WsCol::Hidden, WsCol::Mode, WsCol::Agent, WsCol::LastActive]
         .into_iter()
         .filter(|c| *c != WsCol::Hidden || hidden)
         .collect();
     let session_w_for = |cols: &[WsCol]| w.saturating_sub(cols.iter().map(|c| c.width() + 2).sum());
     // The state stays: it says whether the team reads the session.
-    for drop in [WsCol::Hidden, WsCol::Lock, WsCol::Agent, WsCol::LastActive] {
+    for drop in [WsCol::Hidden, WsCol::Agent, WsCol::LastActive] {
         if drop.sort_col() == Some(app.sort.col) {
             continue;
         }
@@ -667,7 +661,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
         .map(|(i, row)| {
             let on = i == app.sel;
             let (title_cell, cells_tail) = match row {
-                ListRow::Local { session: s, locked_by, lock_expires_at } => {
+                ListRow::Local(s) => {
                     let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
                     let badge = session_badge(app, &s.id);
                     let badge_w = badge.map_or(0, |(b, _)| b.chars().count());
@@ -695,13 +689,6 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                                 _ if s.sync_status == "secret_blocked" => Span::styled("not shared: secret", theme::err()),
                                 _ => Span::styled("team", theme::ok()),
                             }),
-                            WsCol::Lock => {
-                                if let Some(actor) = active_lock_actor(locked_by.as_deref(), *lock_expires_at, now) {
-                                    Cell::from(Span::styled(truncate(&format!("@{actor}"), 13), theme::warn()))
-                                } else {
-                                    Cell::from(Span::styled("—", theme::dim()))
-                                }
-                            }
                             WsCol::Agent => Cell::from(Line::from(theme::agent_codes(&s.chain))),
                             WsCol::LastActive => Cell::from(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)),
                         })
@@ -719,24 +706,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                         .iter()
                         .map(|c| match c {
                             WsCol::Hidden => Cell::from(""),
-                            WsCol::Mode => {
-                                let (m_label, m_style) = if snap.access_mode == "rw" {
-                                    ("rw", theme::ok())
-                                } else {
-                                    ("ro", accent())
-                                };
-                                Cell::from(Line::from(vec![
-                                    Span::styled(m_label, m_style),
-                                    Span::styled("·srv", theme::dim()),
-                                ]))
-                            }
-                            WsCol::Lock => {
-                                if let Some(actor) = active_lock_actor(snap.locked_by.as_deref(), snap.lock_expires_at, now) {
-                                    Cell::from(Span::styled(truncate(&format!("@{actor}"), 13), theme::warn()))
-                                } else {
-                                    Cell::from(Span::styled("—", theme::dim()))
-                                }
-                            }
+                            WsCol::Mode => Cell::from(Span::styled("team", theme::ok())),
                             WsCol::Agent => Cell::from(Span::styled(truncate(&format!("@{author}"), 11), theme::dim())),
                             WsCol::LastActive => Cell::from(theme::last_active(Some(snap.updated_at), now)),
                         })
@@ -765,7 +735,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
     let first = table_state.offset();
     mouse::hit(inner, Target::Wheel);
     for (i, row) in app.list_rows.iter().enumerate().skip(first).take(visible) {
-        let id = match row { ListRow::Local { session, .. } => &session.id, ListRow::Remote(s) => &s.id };
+        let id = match row { ListRow::Local(session) => &session.id, ListRow::Remote(s) => &s.id };
         mouse::hit(mouse::row(inner, usize::from(inner.height) - visible + i - first), Target::Row(i, id.clone()));
     }
     selection::register(Region::Preview, Rect { y: inner.bottom() - visible as u16,
@@ -917,7 +887,7 @@ fn group_head(
     if let Some(r) = r {
         let author = if r.shared_by.trim().is_empty() { "member" } else { r.shared_by.trim() };
         right.push(Span::styled("[remote]", accent().add_modifier(Modifier::BOLD)));
-        right.push(Span::raw(format!(" {} · @{author} · ", r.access_mode)));
+        right.push(Span::raw(format!(" @{author} · ")));
     } else if let Some(s) = s {
         right.extend(theme::agents(&s.chain));
         right.push(Span::raw(format!(" · {} · ", home_rel(paths, &s.cwd))));
@@ -940,7 +910,7 @@ fn group_head(
 /// Prompt, time, who wrote it, and the snippet with the matches highlighted.
 fn hit_line(h: &SearchHit, on: bool, w: usize, now: i64) -> Line<'static> {
     let (from, from_style) = match h.kind {
-        ItemKind::User => ("You".to_string(), theme::you()),
+        ItemKind::User => (h.author.clone().unwrap_or_else(|| "You".into()), theme::you()),
         ItemKind::Assistant => (h.agent.name().to_string(), theme::agent(h.agent)),
         ItemKind::Tool => (format!("▸ {}", h.tool_name.as_deref().unwrap_or("tool")), plain()),
         ItemKind::CompactSummary => ("summary".to_string(), plain()),
@@ -993,6 +963,10 @@ fn sharing_line(app: &App, s: &SessionRow) -> Option<Line<'static>> {
                 format!("Private here, still shared on the server: {}.", reason.trim_end_matches('.')),
                 theme::err(),
             ),
+            None if s.held => {
+                let key = app.ctx.cfg.keys.get(KeyAction::Share);
+                Line::styled(format!("private · may be the one you started as private · {key} shares it"), theme::warn())
+            }
             None => Line::styled("private · this session stays on this machine", theme::dim()),
         },
         _ if s.sync_status == "secret_blocked" => {
@@ -1020,7 +994,8 @@ fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detai
     ];
     f.render_widget(Paragraph::new(spread(left, hints(&[("esc", "Back")]), top.width as usize)), top);
 
-    let body = if let Some(banner) = &d.read_only_banner {
+    let body = if d.remote_snap.is_some() {
+        let banner = "a teammate's session, read-only · enter continues it as your own session";
         let [ban_area, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -1035,18 +1010,22 @@ fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detai
     };
 
     // Whether the team reads this session, on every screen size.
-    let body = match sharing_line(app, s).filter(|_| d.remote_snap.is_none()) {
-        Some(line) => {
-            let lines = wrap_line(&line, (body.width as usize).saturating_sub(2));
-            let [state, rest] = Layout::vertical([Constraint::Length(lines.len().min(3) as u16), Constraint::Min(1)]).areas(body);
-            let lines: Vec<Line> = lines.into_iter().map(|mut l| { l.spans.insert(0, Span::raw("  ")); l }).collect();
-            f.render_widget(Paragraph::new(lines), state);
-            rest
-        }
-        None => body,
+    let about: Vec<Line> = if d.remote_snap.is_some() {
+        Vec::new()
+    } else {
+        let from = crate::teammate::line_of(&d.segs).map(Line::raw);
+        from.into_iter().chain(sharing_line(app, s)).collect()
+    };
+    let body = if about.is_empty() {
+        body
+    } else {
+        let lines: Vec<Line> = about.iter().flat_map(|line| wrap_line(line, (body.width as usize).saturating_sub(2))).collect();
+        let [state, rest] = Layout::vertical([Constraint::Length(lines.len().min(3) as u16), Constraint::Min(1)]).areas(body);
+        let lines: Vec<Line> = lines.into_iter().map(|mut l| { l.spans.insert(0, Span::raw("  ")); l }).collect();
+        f.render_widget(Paragraph::new(lines), state);
+        rest
     };
 
-    // Overview and segments give way to the conversation on short terminals.
     let has_segs = d.remote_snap.is_none() && !d.segs.is_empty();
     let seg_h = if has_segs {
         (d.segs.len().min(6) + 3 + usize::from(d.segs.len() > 6)) as u16
@@ -1075,14 +1054,10 @@ fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detai
         let v = |t: String| vec![Span::styled(t, bold())];
         let pairs = if let Some(snap) = &d.remote_snap {
             let author = if snap.shared_by.trim().is_empty() { "member" } else { snap.shared_by.trim() };
-            let lock = active_lock_actor(snap.locked_by.as_deref(), snap.lock_expires_at, now)
-                .map(|a| format!("@{a}"))
-                .unwrap_or_else(|| "unlocked".into());
-            let ws_val = format!("ws:{} · {} · v{}", snap.workspace, snap.access_mode, snap.version);
             [
-                (("Author", v(format!("@{author}"))), ("Workspace", v(ws_val))),
-                (("Lock", v(lock)), ("Last active", v(theme::last_active(Some(snap.updated_at), now)))),
-                (("Prompts", v(s.turns.to_string())), ("Mode", v(snap.access_mode.clone()))),
+                (("Author", v(format!("@{author}"))), ("Workspace", v(snap.workspace.clone()))),
+                (("Agent", theme::agents(&s.chain)), ("Last active", v(theme::last_active(Some(snap.updated_at), now)))),
+                (("Prompts", v(s.turns.to_string())), ("Version", v(snap.version.to_string()))),
                 (("Dialog size", v(theme::tokens(total))), ("Tools", v(if snap.tools_included { "included" } else { "omitted" }.into()))),
             ]
         } else {
@@ -1411,63 +1386,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 .collect();
             ("Keys", false, lines, 78, n + 3)
         }
-        Dialog::PullRemote(p) => {
-            let state = folder_state(&app.ctx.paths.home, &p.cwd);
-            let iw = (76u16.min(area.width) as usize).saturating_sub(6);
-            let (field_line, column) = folder_field(&p.cwd, state, p.field == 1 && !p.create, iw);
-            cursor = column.map(|column| (3, column));
-            let author = if p.snap.shared_by.trim().is_empty() { "member" } else { p.snap.shared_by.trim() };
-            let mut v = vec![
-                Line::from(vec![
-                    Span::styled(truncate(&p.snap.title, iw.saturating_sub(24)), bold()),
-                    Span::styled(format!("  @{author} · v{} · {}", p.snap.version, p.snap.access_mode), theme::dim()),
-                ]),
-                Line::raw(""),
-                field("Agent", p.agent.name().to_string(), p.field == 0),
-                field_line,
-                Line::raw(""),
-            ];
-            let action_lbl = if p.share_as_private { "Fork & Open" } else { "Pull & Open" };
-            if p.create {
-                let fp = folder_path(&app.ctx.paths.home, &p.cwd).map(|p| p.display().to_string()).unwrap_or_default();
-                v.push(Line::styled(format!("Folder {} does not exist. Create it?", truncate_left(&fp, iw.saturating_sub(34).clamp(8, 50))), bold()));
-                v.push(Line::from(fit_hints(&[("y enter", "Create and open", 0), ("n esc", "Back", 0)], iw)));
-            } else {
-                v.push(Line::from(fit_hints(&[("tab ↑↓", "Field", 1), ("←→", "Agent", 2), ("enter", action_lbl, 0), ("esc", "Cancel", 0)], iw)));
-            }
-            if let Some(e) = &p.error {
-                v.push(Line::raw(""));
-                v.push(Line::styled(truncate(e, iw), theme::err()));
-            }
-            let title = if p.share_as_private { "Fork shared session (private)" } else { "Pull shared session" };
-            let h = v.len() as u16 + 3;
-            (title, false, v, 76, h)
-        }
-        Dialog::Divergence(d) => {
-            let iw = (80u16.min(area.width) as usize).saturating_sub(6);
-            let mut v = vec![
-                Line::styled(
-                    format!(
-                        "“{}” diverged (local v{} vs remote v{}):",
-                        truncate(&d.title, iw.saturating_sub(42).max(12)),
-                        d.local_version,
-                        d.remote_version
-                    ),
-                    bold(),
-                ),
-                Line::raw(""),
-                row_line(vec![Span::raw("Pull latest remote & archive local")], d.sel == 0, iw),
-                row_line(vec![Span::raw("Keep local as private fork")], d.sel == 1, iw),
-                Line::raw(""),
-                Line::from(fit_hints(&[("↑↓", "Choose", 1), ("enter", "Confirm", 0), ("esc", "Cancel", 0)], iw)),
-            ];
-            if let Some(e) = &d.error {
-                v.push(Line::raw(""));
-                v.push(Line::styled(truncate(e, iw), theme::err()));
-            }
-            let h = v.len() as u16 + 3;
-            ("Session diverged", true, v, 80, h)
-        }
         Dialog::ShareSession(s) => {
             let iw = (78u16.min(area.width) as usize).saturating_sub(6);
             match &s.kind {
@@ -1707,12 +1625,6 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
             }
             Dialog::Rename(d) => if let Some(col) = col { d.title.mouse_line(area, *col); },
             Dialog::Delete(d) => if let Some(col) = col { d.typed.mouse_line(area, *col); },
-            Dialog::PullRemote(d) if !d.create && *source == 2 => select(0),
-            Dialog::PullRemote(d) if !d.create && *source == 3 => {
-                select(1);
-                if let Some(column) = col { d.cwd.mouse_line(area, *column); }
-            }
-            Dialog::Divergence(_) if (2..4).contains(source) => select(*source - 2),
             Dialog::ShareSession(d) => match &d.kind {
                 ShareSessionMode::Recovery { .. } if (4..6).contains(source) => select(*source - 4),
                 ShareSessionMode::Share { .. } if (1..=2).contains(source) => select(*source - 1),
@@ -1730,9 +1642,7 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     let lines: Vec<_> = body.into_iter().map(|(line, _, _)| line).chain(tail).collect();
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(block), r);
-    if let Some((row, column)) = cursor
-        && !matches!(dialog, Dialog::PullRemote(p) if p.field != 1 || p.create)
-    {
+    if let Some((row, column)) = cursor {
         input::place_cursor(f, inner, Some(column), row);
     }
 }

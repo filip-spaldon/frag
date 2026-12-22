@@ -431,7 +431,7 @@ impl Server {
         }
         Ok(hits
             .iter()
-            .map(|h| format!("{} t{} {}: {}", short_id(&h.session_id), h.turn, h.kind.as_str(), snippet(&h.snippet)))
+            .map(|h| format!("{} t{} {}: {}", short_id(&h.session_id), h.turn, h.label(), snippet(&h.snippet)))
             .chain(side.iter().map(|h| format!("{} t{} btw: {}", short_id(&h.session_id), h.turn, snippet(&h.snippet))))
             .collect::<Vec<_>>()
             .join("\n"))
@@ -732,6 +732,7 @@ impl Server {
             let rows = st.query_map(rusqlite::params![seg.id, lo, hi], |r| {
                 Ok(TurnItem {
                     turn: r.get(0)?,
+                    teammate: seg.author.is_some(),
                     kind: r.get(1)?,
                     text: r.get(2)?,
                     tool: r.get(3)?,
@@ -802,7 +803,13 @@ impl Server {
             }
             match it.kind.as_str() {
                 "user" | "assistant" | "compact_summary" => {
-                    let who = if it.kind == "assistant" { "agent" } else if it.kind == "user" { "user" } else { "summary" };
+                    let who = match (it.kind.as_str(), it.teammate) {
+                        ("assistant", false) => "agent",
+                        ("assistant", true) => "teammate's agent",
+                        ("user", false) => "user",
+                        ("user", true) => "teammate",
+                        _ => "summary",
+                    };
                     let line = format!("t{} {who}: {}", it.turn, clip(it.text.as_deref().unwrap_or(""), 6000));
                     used += line.chars().count() + 1;
                     lines.push((line, None));
@@ -1305,6 +1312,8 @@ fn string_list(v: &Value, field: &str) -> Result<Vec<String>> {
 
 struct TurnItem {
     turn: i64,
+    /// Written by a teammate, or by their agent.
+    teammate: bool,
     kind: String,
     text: Option<String>,
     tool: Option<String>,
@@ -2557,7 +2566,7 @@ mod tests {
         let share = |s: &Server, ws: &str, id: &str, title: &str, body: &str| {
             workspace::cache_remote_session_record(s.store().unwrap(), ws, &RemoteSessionRecord {
                 id: id.into(), title: title.into(), summary: "Fixed the <locks>.".into(), topics: vec![], shared_by: "bob".into(),
-                access_mode: "ro".into(), locked_by: None, lock_expires_at: None, version: 3,
+                agent: "claude".into(), version: 3,
                 turns: vec![
                     RemoteSessionTurn { role: "user".into(), text: body.into(), ts: None },
                     RemoteSessionTurn { role: "assistant".into(), text: "Použi zámky v poradí.".into(), ts: None },
@@ -2581,7 +2590,7 @@ mod tests {
         // Seen in a list, never fetched: listed, and an error to read, not an empty session.
         let row = SharedSessionCacheRow {
             id: "snap-l".into(), workspace: "acme".into(), title: "Only listed".into(), summary: String::new(), topics_json: "[]".into(),
-            shared_by: "bob".into(), access_mode: "ro".into(), locked_by: None, lock_expires_at: None, version: 0, turns_json: "[]".into(),
+            shared_by: "bob".into(), agent: "claude".into(), version: 0, turns_json: "[]".into(),
             tools_included: false, updated_at: 0,
         };
         s.store().unwrap().upsert_shared_session_cache(&row).unwrap();
@@ -3000,7 +3009,6 @@ mod tests {
                         "summary": "From server",
                         "topics": [],
                         "shared_by": "alice",
-                        "access_mode": "ro",
                         "version": 1,
                         "turns": [{"role":"user","text":"hello live"}],
                         "tools_included": false,
@@ -3013,7 +3021,6 @@ mod tests {
                         "summary": "From server",
                         "topics": [],
                         "shared_by": "alice",
-                        "access_mode": "ro",
                         "version": 1,
                         "turn_count": 1,
                         "tools_included": false,
@@ -3101,7 +3108,7 @@ mod tests {
         let share = |ws: &str, id: &str, title: &str, body: &str| {
             workspace::cache_remote_session_record(s.store().unwrap(), ws, &RemoteSessionRecord {
                 id: id.into(), title: title.into(), summary: "sum".into(), topics: vec![], shared_by: "bob".into(),
-                access_mode: "ro".into(), locked_by: None, lock_expires_at: None, version: 1,
+                agent: "claude".into(), version: 1,
                 turns: vec![RemoteSessionTurn { role: "user".into(), text: body.into(), ts: None }],
                 crew: None, tools_included: false, updated_at: "2026-12-01T00:00:00Z".into(),
             }).unwrap();

@@ -268,7 +268,7 @@ pub(crate) mod tests {
         let message = format!("Before\n\n\t'quoted' \"text\" {}\n", "x".repeat(90_000));
         let plan = OpenPlan {
             session: None, agent: AgentKind::Codex, cwd: "/a folder".into(),
-            kind: OpenKind::New { handoff: false }, link: None,
+            kind: OpenKind::New { handoff: false }, link: None, from: None, private: false,
             args: vec!["--".into(), message.into(), "".into()], workspace: "personal".into(),
         };
         assert!(matches!(stub.herdr().open_agent(&plan, "label", "A label").unwrap(), Started::Tab(_)));

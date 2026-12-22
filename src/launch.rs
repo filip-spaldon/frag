@@ -4,7 +4,6 @@ use crate::adapters;
 use crate::crew::driver::RoleServers;
 use crate::config::Paths;
 use crate::model::AgentKind;
-use crate::store;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -68,8 +67,7 @@ fn live_exe(exe: PathBuf) -> PathBuf {
 }
 
 /// Exclusive OS-level advisory lock held while an interactive frag window has a session open.
-/// Prevents opening the same session (Personal or Workspace) in two frag windows concurrently,
-/// and prevents a second window from reusing or unlocking the first window's remote `rw` lease.
+/// Prevents opening the same session in two frag windows concurrently.
 /// The kernel releases the flock automatically if the owning process exits or crashes.
 #[derive(Debug)]
 pub struct ActiveSessionLock {
@@ -89,13 +87,6 @@ fn agent_lock_path(paths: &Paths, sid: &str, agent: AgentKind) -> Result<PathBuf
 
 fn valid_lock_component(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn workspace_lock_path(paths: &Paths, workspace: &str, snap_id: &str) -> Result<PathBuf> {
-    if !valid_lock_component(workspace) || !valid_lock_component(snap_id) {
-        bail!("invalid workspace or shared session id for active lock");
-    }
-    Ok(paths.active_sessions_dir().join(format!("{workspace}.{snap_id}.lock")))
 }
 
 fn ensure_active_sessions_dir(paths: &Paths) -> Result<()> {
@@ -128,10 +119,6 @@ impl ActiveSessionLock {
         Self::acquire(paths, agent_lock_path(paths, sid, agent)?.with_extension("start.lock"))
     }
 
-    pub fn try_acquire_workspace(paths: &Paths, workspace: &str, snap_id: &str) -> Result<Self> {
-        Self::acquire(paths, workspace_lock_path(paths, workspace, snap_id)?)
-    }
-
     fn acquire(paths: &Paths, path: PathBuf) -> Result<Self> {
         ensure_active_sessions_dir(paths)?;
         let file = open_session_lock(&path, true)
@@ -155,10 +142,6 @@ impl Drop for ActiveSessionLock {
 /// Returns `true` iff another live frag process currently holds the active lock for `sid`.
 pub fn is_session_active(paths: &Paths, sid: &str) -> bool {
     active_session_lock_path(paths, sid).is_ok_and(|path| is_lock_held(&path))
-}
-
-pub fn is_workspace_session_active(paths: &Paths, workspace: &str, snap_id: &str) -> bool {
-    workspace_lock_path(paths, workspace, snap_id).is_ok_and(|path| is_lock_held(&path))
 }
 
 fn open_session_lock(path: &Path, create: bool) -> Result<std::fs::File> {
@@ -209,24 +192,6 @@ pub fn active_session_ids(paths: &Paths) -> std::collections::HashSet<String> {
         }
     }
     out
-}
-
-/// A session can publish its snapshot after taking its local session lock.
-pub fn check_workspace_links(
-    store: &store::Store,
-    paths: &Paths,
-    workspace: &str,
-    snap_id: &str,
-    except: Option<&str>,
-) -> Result<()> {
-    let mut stmt = store.conn.prepare("SELECT id FROM sessions WHERE workspace=?1 AND remote_snap_id=?2")?;
-    for sid in stmt.query_map([workspace, snap_id], |row| row.get::<_, String>(0))? {
-        let sid = sid?;
-        if Some(sid.as_str()) != except && is_session_active(paths, &sid) {
-            bail!("session is already open in another frag window");
-        }
-    }
-    Ok(())
 }
 
 /// A private launch file (0600), locked while this guard lives and removed on drop.

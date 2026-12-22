@@ -827,7 +827,7 @@
       </button>
       <button type="button" class="nav-item" data-view="sessions">
         <div class="nav-row"><span>Shared Sessions</span><span id="nav-sess-count" class="nav-count">0</span></div>
-        <div class="nav-desc">Opt-in RO/RW snapshots &amp; locks</div>
+        <div class="nav-desc">What teammates did with their agents</div>
       </button>
       <button type="button" class="nav-item" data-view="assets">
         <div class="nav-row"><span>Assets</span><span id="nav-skill-count" class="nav-count">0</span></div>
@@ -892,7 +892,7 @@
           <div class="metric">
             <div class="metric-label">Shared sessions</div>
             <div class="metric-val" id="m-sessions">—</div>
-            <div class="metric-note" id="m-sessions-sub">RO &amp; RW snapshots</div>
+            <div class="metric-note" id="m-sessions-sub">Dialogs of the team</div>
           </div>
           <div class="metric">
             <div class="metric-label">Vector index</div>
@@ -1300,12 +1300,6 @@
     return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
   }
 
-  function fmtHHMM(ts) {
-    const d = parseTimestamp(ts);
-    if (!d) return ts ? String(ts) : '—';
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  }
-
   function roleRank(role) {
     if (role === 'admin') return 3;
     if (role === 'rw') return 2;
@@ -1374,7 +1368,7 @@
   const VIEW_META = {
     overview:  ['Overview', 'Workspace health, shared topics, and privacy boundary'],
     knowledge: ['Knowledge & Topics', 'Distilled team notes served to agents via MCP'],
-    sessions:  ['Shared Sessions', 'Opt-in RO/RW snapshots with timed editing locks'],
+    sessions:  ['Shared Sessions', 'Dialogs of teammates with their agents, read-only'],
     assets:    ['Assets', 'Workspace instructions & skills layered over personal config'],
     firewall:  ['Secret Filter', 'Gate 2 server scanner blocking secrets and stripping local paths'],
     tokens:    ['Access & Tokens', 'Scoped ro / rw / admin tokens for teammates'],
@@ -1398,8 +1392,6 @@
     sessions: [],
     activeSessId: null,
     activeSessionDetail: null,
-    sessionEditing: false,
-    sessionLocks: {},
     assets: null,
     assetsLoadError: null,
     skillModal: { open: false, mode: 'create', skillName: '', extraFiles: [] },
@@ -1541,7 +1533,6 @@
   function clearTransientSecrets() {
     if ($('tok-cmd')) $('tok-cmd').textContent = '';
     if ($('tok-created')) $('tok-created').classList.add('hidden');
-    state.sessionLocks = {};
   }
 
   function showLoginScreen(bannerMsg) {
@@ -1781,7 +1772,6 @@
     state.noteFindings = null;
     state.activeSessId = null;
     state.activeSessionDetail = null;
-    state.sessionEditing = false;
     state.assets = null;
     state.assetsLoadError = null;
     if ($('nav-skill-count')) $('nav-skill-count').textContent = '0';
@@ -1857,10 +1847,7 @@
     $('nav-note-count').textContent = String(state.notes.length);
 
     const sessCount = wsObj.session_count ?? state.sessions.length;
-    const rwCount = state.sessions.filter((s) => s.access_mode === 'rw').length;
-    const roCount = state.sessions.length - rwCount;
     $('m-sessions').textContent = String(sessCount);
-    $('m-sessions-sub').textContent = `${roCount} RO · ${rwCount} RW`;
     $('nav-sess-count').textContent = String(state.sessions.length);
 
     const sys = state.system || state.health || {};
@@ -2281,23 +2268,6 @@
     }
   }
 
-  function isSessionLocked(s) {
-    if (!s || !s.locked_by) return false;
-    if (!s.lock_expires_at) return true;
-    const exp = parseTimestamp(s.lock_expires_at);
-    return !exp || exp.getTime() > Date.now();
-  }
-
-  function sessionLockBadgeHtml(s) {
-    const mode = (s.access_mode || 'ro').toLowerCase();
-    if (mode !== 'rw') return '';
-    if (isSessionLocked(s)) {
-      const until = s.lock_expires_at ? ` until ${fmtHHMM(s.lock_expires_at)}` : '';
-      return `<span class="tag warn">Locked by @${esc(s.locked_by)}${esc(until)}</span>`;
-    }
-    return '<span class="tag ok">Unlocked</span>';
-  }
-
   function renderSessionList() {
     const el = $('sess-rows');
     if (!state.sessions.length) {
@@ -2305,8 +2275,6 @@
       return;
     }
     el.innerHTML = state.sessions.map((s) => {
-      const mode = (s.access_mode || 'ro').toUpperCase();
-      const modeCls = mode === 'RW' ? 'accent' : 'ok';
       const topic = s.topic || (Array.isArray(s.topics) ? s.topics[0] : '') || '';
       const by = s.shared_by || s.owner || 'unknown';
       const upd = fmtTime(s.updated_at || s.shared_at);
@@ -2314,8 +2282,6 @@
         <div class="note-row ${s.id === state.activeSessId ? 'active' : ''}" data-sess-id="${esc(s.id)}">
           <div class="note-row-title">${esc(s.title || s.id)}</div>
           <div class="note-row-meta">
-            <span class="tag ${modeCls}">${esc(mode)}</span>
-            ${sessionLockBadgeHtml(s)}
             ${topic ? `<span class="mono">${esc(topic)}</span>` : ''}
             <span>@${esc(by)}</span>
             <span>${esc(upd)}</span>
@@ -2327,7 +2293,6 @@
 
   async function loadSessionDetail(id) {
     state.activeSessId = id;
-    state.sessionEditing = false;
     renderSessionList();
     const det = $('sess-detail');
     det.innerHTML = '<div style="color:var(--ink-3)">Loading session turns...</div>';
@@ -2359,61 +2324,31 @@
       det.innerHTML = '<div class="empty-state">Select a shared session to inspect its turns.</div>';
       return;
     }
-    const mode = (sess.access_mode || 'ro').toLowerCase();
-    const locked = isSessionLocked(sess);
-    const lockedByMe = locked && sess.locked_by === currentUser();
     const turns = parseSessionTurns(sess);
     const turnsCount = sess.turns_count ?? turns.length;
     const topic = sess.topic || (Array.isArray(sess.topics) ? sess.topics.join(', ') : '') || 'general';
     const by = sess.shared_by || sess.owner || 'unknown';
     const upd = fmtTime(sess.updated_at || sess.shared_at);
 
-    const canLock = canEdit() && mode === 'rw' && !locked;
-    const canRelease = canEdit() && mode === 'rw' && lockedByMe;
-    const canForceUnlock = isWorkspaceAdmin() && locked;
-    const canEditSess = canEdit() && mode === 'rw' && (!locked || lockedByMe);
-    const hasLocalLock = Boolean(state.sessionLocks[sess.id] && state.sessionLocks[sess.id].lock_token);
-
     det.innerHTML = `
       <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap">
         <div>
           <h2 style="margin:0 0 6px; font-size:17px">${esc(sess.title || sess.id)}</h2>
           <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12.5px; color:var(--ink-3)">
-            <span class="tag ${mode === 'rw' ? 'accent' : 'ok'}">${esc(mode.toUpperCase())}</span>
-            ${sessionLockBadgeHtml(sess)}
             <span class="tag mono">${esc(topic)}</span>
             <span>Shared by @${esc(by)} (${esc(upd)})</span>
             <span>${esc(turnsCount)} turn${turnsCount === 1 ? '' : 's'}${sess.tools_included ? '' : ' · raw tools stripped'}</span>
             <span class="mono">${esc(sess.id)}</span>
           </div>
         </div>
-        <div style="display:flex; gap:6px; flex-wrap:wrap">
-          ${canLock ? `<button type="button" class="btn sm" id="btn-sess-lock">Acquire lock</button>` : ''}
-          ${canRelease ? `<button type="button" class="btn sm" id="btn-sess-unlock">Release lock</button>` : ''}
-          ${canForceUnlock ? `<button type="button" class="btn danger sm" id="btn-sess-force-unlock">Force unlock</button>` : ''}
-          ${canEditSess ? `<button type="button" class="btn primary sm" id="btn-sess-edit-toggle">${state.sessionEditing ? 'Cancel edit' : 'Edit summary'}</button>` : ''}
-        </div>
       </div>
 
-      ${state.sessionEditing ? `
-        <div class="note-card-mini" style="display:flex; flex-direction:column; gap:10px">
-          ${!hasLocalLock ? `<div class="alert warn" style="margin-bottom:0">Acquire the session lock first before saving changes.</div>` : ''}
-          <div id="sess-edit-err" class="alert err hidden" style="margin-bottom:0"></div>
-          <div class="field" style="margin:0"><label>Title</label><input type="text" id="sess-ed-title" value="${esc(sess.title || '')}"></div>
-          <div class="field" style="margin:0"><label>Summary</label><textarea id="sess-ed-summary" style="min-height:90px">${esc(sess.summary || '')}</textarea></div>
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px">
-            <label style="font-size:12px; color:var(--ink-2); display:flex; align-items:center; gap:6px; cursor:pointer">
-              <input type="checkbox" id="sess-ed-redact"> Auto-redact detected secrets
-            </label>
-            <button type="button" class="btn primary sm" id="btn-sess-save">Save session</button>
-          </div>
-        </div>
-      ` : (sess.summary ? `
+      ${sess.summary ? `
         <div class="note-card-mini">
           <strong>Summary</strong>
           <div style="color:var(--ink-2); white-space:pre-wrap">${esc(sess.summary)}</div>
         </div>
-      ` : '')}
+      ` : ''}
 
       <div style="display:flex; flex-direction:column; gap:8px">
         ${turns.length ? turns.map((t, idx) => {
@@ -2424,97 +2359,6 @@
       </div>
     `;
 
-    if ($('btn-sess-lock')) $('btn-sess-lock').addEventListener('click', () => lockSession(sess.id));
-    if ($('btn-sess-unlock')) $('btn-sess-unlock').addEventListener('click', () => unlockSession(sess.id, false));
-    if ($('btn-sess-force-unlock')) $('btn-sess-force-unlock').addEventListener('click', () => unlockSession(sess.id, true));
-    if ($('btn-sess-edit-toggle')) {
-      $('btn-sess-edit-toggle').addEventListener('click', () => {
-        state.sessionEditing = !state.sessionEditing;
-        renderSessionDetail();
-      });
-    }
-    if ($('btn-sess-save')) $('btn-sess-save').addEventListener('click', () => saveSessionEdit(sess.id));
-  }
-
-  async function lockSession(id) {
-    try {
-      const existingToken = state.sessionLocks[id] && state.sessionLocks[id].lock_token;
-      const grant = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}/lock`, {
-        method: 'POST',
-        body: existingToken ? { lock_token: existingToken } : {}
-      });
-      if (grant && grant.lock_token) {
-        state.sessionLocks[id] = {
-          lock_token: grant.lock_token,
-          version: grant.version
-        };
-      }
-      toast('Lock acquired');
-      await loadSessions();
-    } catch (err) {
-      toast('Lock failed: ' + err.message);
-    }
-  }
-
-  async function unlockSession(id, force) {
-    try {
-      const body = force
-        ? { force: true }
-        : { lock_token: state.sessionLocks[id]?.lock_token || null, force: false };
-      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}/unlock`, {
-        method: 'POST',
-        body
-      });
-      delete state.sessionLocks[id];
-      toast(force ? 'Session force-unlocked' : 'Lock released');
-      await loadSessions();
-    } catch (err) {
-      toast('Unlock failed: ' + err.message);
-    }
-  }
-
-  async function saveSessionEdit(id) {
-    const lock = state.sessionLocks[id];
-    const errEl = $('sess-edit-err');
-    if (errEl) errEl.classList.add('hidden');
-    if (!lock || !lock.lock_token) {
-      const msg = 'Acquire the session lock first before saving changes.';
-      if (errEl) {
-        errEl.textContent = msg;
-        errEl.classList.remove('hidden');
-      }
-      toast(msg);
-      return;
-    }
-
-    const sess = state.activeSessionDetail || state.sessions.find((s) => s.id === id) || {};
-    const turns = parseSessionTurns(sess);
-    const redact = Boolean($('sess-ed-redact') && $('sess-ed-redact').checked);
-    try {
-      const updated = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}`, {
-        method: 'PUT',
-        body: {
-          lock_token: lock.lock_token,
-          expected_version: lock.version ?? sess.version,
-          title: $('sess-ed-title').value.trim(),
-          summary: $('sess-ed-summary').value,
-          turns,
-          redact
-        }
-      });
-      if (updated && updated.version !== undefined && state.sessionLocks[id]) {
-        state.sessionLocks[id].version = updated.version;
-      }
-      state.sessionEditing = false;
-      toast('Session updated');
-      await loadSessions();
-    } catch (err) {
-      if (errEl) {
-        errEl.textContent = err.message || 'Update failed';
-        errEl.classList.remove('hidden');
-      }
-      toast('Update failed: ' + err.message);
-    }
   }
 
   /* ==================== ASSETS (INSTRUCTIONS & SKILLS) ==================== */
@@ -3055,7 +2899,7 @@
   /* ==================== AUDIT LOG ==================== */
   const AUDIT_FILTER_GROUPS = {
     notes: new Set(['note_created', 'note_confirmed', 'note_updated', 'note_verified', 'note_archived']),
-    sessions: new Set(['session_shared', 'session_locked', 'session_unlocked', 'session_force_unlocked', 'session_updated']),
+    sessions: new Set(['session_shared', 'session_updated']),
     tokens: new Set(['token_created', 'token_revoked']),
     workspaces: new Set(['workspace_created', 'workspace_updated', 'instructions.update', 'skill.upsert', 'skill.delete'])
   };
@@ -3090,7 +2934,7 @@
       const actor = r.actor || r.username || r.user || 'system';
       const action = r.action || r.event || 'event';
       const detail = r.detail || r.metadata || r.message || '';
-      const cls = action === 'secret_rejected' || action.includes('reject') || action.includes('secret') || action.includes('revok') || action.includes('force_unlock')
+      const cls = action === 'secret_rejected' || action.includes('reject') || action.includes('secret') || action.includes('revok')
         ? 'err'
         : (action.startsWith('note_') || action === 'session_shared' || action === 'session_updated' || action === 'workspace_created')
           ? 'ok'

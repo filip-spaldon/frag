@@ -10,7 +10,7 @@ use super::open_dialog::OpenForm;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
-use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event};
+use crate::config::{AccessRole, KeyAction, format_key_event};
 use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
 use crate::setup;
@@ -21,7 +21,8 @@ use crate::live::{Live, Need, State};
 use crate::running::{self, Place, Running};
 use crate::usage::{self, AgentUsage};
 use crate::sync;
-use crate::workspace::{self, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
+use crate::teammate;
+use crate::workspace::{self, PublishNoteInput, ShareSessionOpts, TurnTimestamp};
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -156,26 +157,11 @@ impl Default for Sort {
     }
 }
 
-/// A row in the main session list: either a local frag session or an unpulled remote snapshot.
+/// A row in the main session list: either a local frag session or one a teammate shared.
 #[derive(Clone, Debug)]
 pub enum ListRow {
-    Local {
-        session: SessionRow,
-        locked_by: Option<String>,
-        lock_expires_at: Option<i64>,
-    },
+    Local(SessionRow),
     Remote(SharedSessionCacheRow),
-}
-
-pub fn active_lock_actor(locked_by: Option<&str>, lock_expires_at: Option<i64>, now: i64) -> Option<&str> {
-    let actor = locked_by?.trim();
-    if actor.is_empty() {
-        return None;
-    }
-    if lock_expires_at.is_some_and(|exp| exp <= now) {
-        return None;
-    }
-    Some(actor)
 }
 
 fn parse_turn_ts_ms(ts: Option<&TurnTimestamp>) -> Option<i64> {
@@ -200,18 +186,18 @@ fn remote_turn_kind(role: &str) -> ItemKind {
 /// Sorts unified list rows; ties keep the most recently active first.
 pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx) {
     let active = |r: &ListRow| match r {
-        ListRow::Local { session, .. } => session.last_activity_at.unwrap_or(session.updated_at),
+        ListRow::Local(session) => session.last_activity_at.unwrap_or(session.updated_at),
         ListRow::Remote(snap) => snap.updated_at,
     };
     let text = |r: &ListRow| -> String {
         match (sort.col, r) {
-            (SortCol::Session, ListRow::Local { session, .. }) => session.title.to_lowercase(),
+            (SortCol::Session, ListRow::Local(session)) => session.title.to_lowercase(),
             (SortCol::Session, ListRow::Remote(snap)) => snap.title.to_lowercase(),
-            (SortCol::Hidden, ListRow::Local { session, .. }) => theme::hidden_label(session.hidden.as_deref().unwrap_or("")).to_lowercase(),
+            (SortCol::Hidden, ListRow::Local(session)) => theme::hidden_label(session.hidden.as_deref().unwrap_or("")).to_lowercase(),
             (SortCol::Hidden, ListRow::Remote(_)) => String::new(),
-            (SortCol::Agent, ListRow::Local { session, .. }) => theme::agents(&session.chain).iter().map(|x| x.content.to_lowercase()).collect(),
+            (SortCol::Agent, ListRow::Local(session)) => theme::agents(&session.chain).iter().map(|x| x.content.to_lowercase()).collect(),
             (SortCol::Agent, ListRow::Remote(snap)) => snap.shared_by.to_lowercase(),
-            (SortCol::Folder, ListRow::Local { session, .. }) => cli::home_rel(&ctx.paths, &session.cwd).to_lowercase(),
+            (SortCol::Folder, ListRow::Local(session)) => cli::home_rel(&ctx.paths, &session.cwd).to_lowercase(),
             (SortCol::Folder, ListRow::Remote(_)) => String::new(),
             _ => String::new(),
         }
@@ -220,22 +206,22 @@ pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx) {
         let o = match sort.col {
             SortCol::Prompts => {
                 let ta = match a {
-                    ListRow::Local { session, .. } => session.turns,
+                    ListRow::Local(session) => session.turns,
                     ListRow::Remote(snap) => snap.snapshot().map_or(0, |turns| turns.len()) as i64,
                 };
                 let tb = match b {
-                    ListRow::Local { session, .. } => session.turns,
+                    ListRow::Local(session) => session.turns,
                     ListRow::Remote(snap) => snap.snapshot().map_or(0, |turns| turns.len()) as i64,
                 };
                 ta.cmp(&tb)
             }
             SortCol::Size => {
                 let sa = match a {
-                    ListRow::Local { session, .. } => cli::size_tokens(&ctx.cfg, session),
+                    ListRow::Local(session) => cli::size_tokens(&ctx.cfg, session),
                     ListRow::Remote(_) => 0,
                 };
                 let sb = match b {
-                    ListRow::Local { session, .. } => cli::size_tokens(&ctx.cfg, session),
+                    ListRow::Local(session) => cli::size_tokens(&ctx.cfg, session),
                     ListRow::Remote(_) => 0,
                 };
                 sa.cmp(&sb)
@@ -520,48 +506,6 @@ pub fn folder_state(home: &Path, raw: &str) -> FolderState {
     }
 }
 
-pub struct PullRemoteForm {
-    pub ws_name: String,
-    pub snap: SharedSessionCacheRow,
-    pub agent: AgentKind,
-    pub cwd: Input,
-    pub field: usize,
-    pub acquire_rw_lock: bool,
-    pub share_as_private: bool,
-    pub error: Option<String>,
-    pub create: bool,
-}
-
-impl PullRemoteForm {
-    fn new(ctx: &Ctx, ws_name: &str, snap: SharedSessionCacheRow, cwd: &str, acquire_rw_lock: bool, share_as_private: bool) -> Self {
-        let agent = AgentKind::ALL.into_iter().find(|&a| ctx.cfg.agent_enabled(a)).unwrap_or(AgentKind::Claude);
-        PullRemoteForm {
-            ws_name: ws_name.to_string(),
-            snap,
-            agent,
-            cwd: cwd.into(),
-            field: 0,
-            acquire_rw_lock,
-            share_as_private,
-            error: None,
-            create: false,
-        }
-    }
-}
-
-pub struct DivergenceForm {
-    pub ws_name: String,
-    pub snap_id: String,
-    pub local_session_id: String,
-    pub title: String,
-    pub local_version: i64,
-    pub remote_version: i64,
-    pub agent: AgentKind,
-    pub cwd: PathBuf,
-    pub sel: usize,
-    pub error: Option<String>,
-}
-
 pub enum ShareSessionMode {
     Share {
         workspaces: Vec<String>,
@@ -704,8 +648,6 @@ pub enum Dialog {
     Setup(Box<SetupForm>),
     Publish(PublishForm),
     Usage(Box<UsageForm>),
-    PullRemote(PullRemoteForm),
-    Divergence(DivergenceForm),
     ShareSession(ShareSessionForm),
     Rename(RenameForm),
     Delete(DeleteForm),
@@ -778,7 +720,6 @@ pub struct Detail {
     /// Side questions (`/btw`, `/side`), shown after the turn they were asked in.
     pub sides: Vec<SideRow>,
     pub remote_snap: Option<SharedSessionCacheRow>,
-    pub read_only_banner: Option<String>,
     pub show_tools: bool,
     pub lines: Vec<DLine>,
     pub(super) document: std::sync::Arc<super::selection::Document>,
@@ -879,7 +820,7 @@ impl Detail {
                     lines.push(DLine::new(LineKind::Blank, it.turn, Vec::new()));
                 }
                 let mut head = match who {
-                    None => DLine::new(LineKind::Head, it.turn, vec![("You".into(), Tone::You), (format!("  #{}", it.turn), Tone::Plain)]),
+                    None => DLine::new(LineKind::Head, it.turn, vec![(it.author.clone().unwrap_or_else(|| "You".into()), Tone::You), (format!("  #{}", it.turn), Tone::Plain)]),
                     Some(a) => DLine::new(LineKind::Head, it.turn, vec![(a.name().into(), Tone::Agent(a))]),
                 };
                 head.right = it.ts.map(|t| theme::head_time(t, &mut day, now));
@@ -1035,20 +976,6 @@ pub enum Screen {
     Detail(Box<Detail>),
 }
 
-struct WorkspaceOpen {
-    workspace: String,
-    snap_id: String,
-    reservation: launch::ActiveSessionLock,
-}
-
-/// Gives the server lease of a pulled `rw` session back (if still held), then the reservation.
-fn release_open(ctx: &Ctx, open: WorkspaceOpen) {
-    if workspace::get_lock_lease(&ctx.paths, &open.workspace, &open.snap_id).ok().flatten().is_some() {
-        let _ = workspace::unlock_session(&ctx.store, &ctx.paths, &ctx.cfg, &open.workspace, &open.snap_id, false);
-    }
-    drop(open.reservation);
-}
-
 /// The row of an agent that frag has no session for yet.
 /// frag can stop what its own host runs and no other window shows.
 pub(super) fn pausable(r: &Running) -> bool {
@@ -1061,8 +988,8 @@ fn unlisted_row(r: &Running) -> SessionRow {
         id: r.row_id(), title: r.title.clone(), cwd: r.cwd.to_string_lossy().into_owned(), origin: "frag".into(),
         status: "active".into(), created_at: started, updated_at: started, chain: vec![r.agent], last_activity_at: Some(started),
         dialog_chars: 0, marker_chars: 0, io_chars: 0, turns: 0, hidden: None, workspace: r.workspace.clone().unwrap_or_else(|| "personal".into()),
-        share_mode: "private".into(), remote_snap_id: None, remote_version: 0, last_synced_item_id: 0,
-        sync_status: String::new(), redact_on_push: false,
+        share_mode: "private".into(), remote_snap_id: None,
+        sync_status: String::new(), redact_on_push: false, held: false,
     }
 }
 
@@ -1106,7 +1033,7 @@ pub struct App {
     pub filter: Filter,
     pub sort: Sort,
     pub sessions: Vec<SessionRow>,
-    /// Unified rows for the current view/workspace (`Local` + unpulled `Remote` in remote workspaces).
+    /// Unified rows for the current view/workspace (`Local` + theirs `Remote` in remote workspaces).
     pub list_rows: Vec<ListRow>,
     /// Sessions per view (`View::ALL` order) under the current filter, for the tabs.
     pub counts: [usize; 4],
@@ -1127,7 +1054,6 @@ pub struct App {
     /// Sessions currently open in any live frag window on this machine (OS `flock`).
     pub active_sessions: std::collections::HashSet<String>,
     active_sessions_checked: Instant,
-    workspace_open: Option<WorkspaceOpen>,
     /// Live quotas and model catalogs; off until `tui::run` starts it.
     pub live: Live,
     /// The team sync; off until `tui::run` starts it.
@@ -1183,7 +1109,6 @@ impl App {
             cwd,
             active_sessions: std::collections::HashSet::new(),
             active_sessions_checked: Instant::now(),
-            workspace_open: None,
             live: Live::off(),
             auto: None,
             agents: HashMap::new(),
@@ -1211,18 +1136,6 @@ impl App {
 
     pub fn is_remote_workspace(&self) -> bool {
         self.workspace != "personal"
-    }
-
-    pub fn active_remote_workspace(&self) -> Option<&RemoteWorkspaceCfg> {
-        if self.workspace == "personal" {
-            return None;
-        }
-        self.ctx
-            .cfg
-            .workspaces
-            .remote
-            .iter()
-            .find(|w| w.name == self.workspace)
     }
 
     pub fn list_len(&self) -> usize {
@@ -1268,7 +1181,7 @@ impl App {
             self.sessions.get(self.sel)
         } else {
             match self.list_rows.get(self.sel) {
-                Some(ListRow::Local { session, .. }) => Some(session),
+                Some(ListRow::Local(session)) => Some(session),
                 _ => None,
             }
         }
@@ -1285,7 +1198,7 @@ impl App {
             self.selected().map(|s| SelKey::Local(s.id.clone()))
         } else {
             match self.selected_list_row() {
-                Some(ListRow::Local { session, .. }) => Some(SelKey::Local(session.id.clone())),
+                Some(ListRow::Local(session)) => Some(SelKey::Local(session.id.clone())),
                 Some(ListRow::Remote(snap)) => Some(SelKey::Remote(snap.id.clone())),
                 None => None,
             }
@@ -1367,11 +1280,7 @@ impl App {
             self.list_rows = rows
                 .iter()
                 .cloned()
-                .map(|session| ListRow::Local {
-                    session,
-                    locked_by: None,
-                    lock_expires_at: None,
-                })
+                .map(ListRow::Local)
                 .collect();
             self.sessions = rows;
             self.counts = counts;
@@ -1392,10 +1301,6 @@ impl App {
                 .store
                 .list_shared_sessions_cache(Some(&self.workspace))
                 .unwrap_or_default();
-            let cache_map: HashMap<String, SharedSessionCacheRow> = remote_cache
-                .iter()
-                .map(|r| (r.id.clone(), r.clone()))
-                .collect();
 
             let linked_filter = SessionFilter {
                 statuses: vec!["active".into(), "archived".into()],
@@ -1411,7 +1316,7 @@ impl App {
                 .into_iter()
                 .filter_map(|s| s.remote_snap_id)
                 .collect();
-            let unpulled: Vec<SharedSessionCacheRow> = if self.filter == Filter::All {
+            let theirs: Vec<SharedSessionCacheRow> = if self.filter == Filter::All {
                 remote_cache
                     .into_iter()
                     .filter(|r| !linked_snaps.contains(&r.id))
@@ -1419,25 +1324,15 @@ impl App {
             } else {
                 Vec::new()
             };
-            counts[0] += unpulled.len();
+            counts[0] += theirs.len();
 
             let mut list_rows: Vec<ListRow> = local_rows
                 .iter()
                 .cloned()
-                .map(|session| {
-                    let cached = session
-                        .remote_snap_id
-                        .as_deref()
-                        .and_then(|id| cache_map.get(id));
-                    ListRow::Local {
-                        session,
-                        locked_by: cached.and_then(|c| c.locked_by.clone()),
-                        lock_expires_at: cached.and_then(|c| c.lock_expires_at),
-                    }
-                })
+                .map(ListRow::Local)
                 .collect();
             if self.view == View::Active && self.filter == Filter::All {
-                list_rows.extend(unpulled.into_iter().map(ListRow::Remote));
+                list_rows.extend(theirs.into_iter().map(ListRow::Remote));
             }
             sort_list_rows(&mut list_rows, self.sort, &self.ctx);
             let mut sorted_local = local_rows;
@@ -1447,7 +1342,7 @@ impl App {
             self.counts = counts;
             self.sel = keep
                 .and_then(|k| match k {
-                    SelKey::Local(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Local { session, .. } if session.id == id)),
+                    SelKey::Local(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Local(session) if session.id == id)),
                     SelKey::Remote(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Remote(s) if s.id == id)),
                 })
                 .unwrap_or(self.sel);
@@ -1848,15 +1743,13 @@ impl App {
         } else {
             self.list_key(k);
         }
-        if self.dialog.is_none() && self.pending.is_none() {
-            self.release_workspace_open();
-        }
     }
 
     pub(super) fn on_paste(&mut self, text: &str) {
         match &mut self.dialog {
             Some(Dialog::Open(form)) => {
                 if let Some(input) = form.input() && input.paste(text) { form.error = None; }
+                form.set_team(&self.ctx);
             }
             Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) if form.field == Field::Job => form.paste(text),
             Some(Dialog::Settings(SettingsForm { name: Some(form), .. })) => _ = form.input.paste(text.trim()),
@@ -1865,9 +1758,6 @@ impl App {
                     form.error = None;
                     form.recompute_scan(&self.ctx);
                 }
-            }
-            Some(Dialog::PullRemote(form)) if form.field == 1 && !form.create => {
-                if form.cwd.paste(text) { form.error = None; }
             }
             Some(Dialog::Rename(form)) => {
                 if form.title.paste(text) { form.error = None; }
@@ -2048,7 +1938,7 @@ impl App {
                 Remote(String),
             }
             let keep = match self.selected_list_row() {
-                Some(ListRow::Local { session, .. }) => Some(Keep::Local(session.id.clone())),
+                Some(ListRow::Local(session)) => Some(Keep::Local(session.id.clone())),
                 Some(ListRow::Remote(s)) => Some(Keep::Remote(s.id.clone())),
                 None => None,
             };
@@ -2057,7 +1947,7 @@ impl App {
             self.list_rows = rows;
             self.sel = keep
                 .and_then(|k| match k {
-                    Keep::Local(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Local { session, .. } if session.id == id)),
+                    Keep::Local(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Local(session) if session.id == id)),
                     Keep::Remote(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Remote(s) if s.id == id)),
                 })
                 .unwrap_or(0);
@@ -2072,8 +1962,8 @@ impl App {
         }
         let Some(row) = self.selected_list_row().cloned() else { return };
         match row {
-            ListRow::Local { session, .. } => self.open_local_session(&session),
-            ListRow::Remote(snap) => self.open_remote_row(&snap),
+            ListRow::Local(session) => self.open_local_session(&session),
+            ListRow::Remote(snap) => self.open_teammate(&snap),
         }
     }
 
@@ -2086,46 +1976,10 @@ impl App {
         }
         let Some(row) = self.selected_list_row().cloned() else { return };
         match row {
-            ListRow::Local { session, locked_by, lock_expires_at } => {
-                let my_actor = workspace::load_workspace_state(&self.ctx.paths, &self.workspace).actor;
-                let locker = active_lock_actor(locked_by.as_deref(), lock_expires_at, now_ms());
-                let locked_by_other = locker.is_some_and(|h| my_actor.as_deref().is_none_or(|me| me != h));
-                let banner = if locked_by_other {
-                    Some(format!("locked by @{} — read-only", locker.unwrap_or("another user")))
-                } else {
-                    None
-                };
-                self.open_detail_with_banner(&session.id, None, banner);
-            }
-            ListRow::Remote(snap) => {
-                let banner = self.remote_preview_banner(&snap);
-                self.open_remote_detail(&snap, None, banner);
-            }
+            ListRow::Local(session) => self.open_detail(&session.id, None),
+            ListRow::Remote(snap) => self.open_remote_detail(&snap, None),
         }
     }
-
-    fn remote_preview_banner(&self, snap: &SharedSessionCacheRow) -> String {
-        let my_actor = workspace::load_workspace_state(&self.ctx.paths, &snap.workspace).actor;
-        let locker = active_lock_actor(snap.locked_by.as_deref(), snap.lock_expires_at, now_ms());
-        let can_write = self
-            .ctx
-            .cfg
-            .workspaces
-            .remote
-            .iter()
-            .find(|w| w.name == snap.workspace)
-            .is_some_and(|w| matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin)));
-        if let Some(holder) = locker.filter(|h| my_actor.as_deref().is_none_or(|me| me != *h)) {
-            format!("locked by @{holder} — read-only (press f to fork private)")
-        } else if snap.access_mode == "ro" {
-            "read-only (ro) — press f to fork a private local copy".to_string()
-        } else if can_write {
-            "remote rw preview — press Enter on list to pull, or f to fork privately".to_string()
-        } else {
-            "read-only workspace role — press f to fork a private local copy".to_string()
-        }
-    }
-
 
     fn open_local_session(&mut self, s: &SessionRow) {
         if s.status == "trashed" {
@@ -2147,108 +2001,14 @@ impl App {
             self.active_sessions.insert(s.id.clone());
             return self.error("session is already open in another frag window");
         }
-        if self.workspace != "personal"
-            && s.share_mode == "rw"
-            && let Some(snap_id) = s.remote_snap_id.as_deref()
-        {
-            let agent = s
-                .chain
-                .last()
-                .copied()
-                .or_else(|| AgentKind::ALL.into_iter().find(|&a| self.ctx.cfg.agent_enabled(a)))
-                .unwrap_or(AgentKind::Claude);
-            let cwd = if s.cwd.trim().is_empty() {
-                PathBuf::from(&self.cwd)
-            } else {
-                PathBuf::from(&s.cwd)
-            };
-            match self.pull_workspace_session(
-                &s.workspace,
-                snap_id,
-                agent,
-                &cwd,
-                true,
-                false,
-            ) {
-                Ok(PullOrResumeOutcome::Ready {
-                    session_id,
-                    fast_forwarded,
-                    remote_version,
-                    ..
-                }) => {
-                    if fast_forwarded {
-                        self.reload();
-                        self.info(format!("fast-forwarded to v{remote_version}"));
-                    }
-                    match self.ctx.store.session(&session_id) {
-                        Ok(target) => self.open_detail(&target.id, None),
-                        Err(e) => self.error(format!("{e:#}")),
-                    }
-                }
-                Ok(PullOrResumeOutcome::LockedByOther { locked_by, .. }) => {
-                    self.open_detail_with_banner(
-                        &s.id,
-                        None,
-                        Some(format!("locked by @{locked_by} — read-only")),
-                    );
-                }
-                Ok(PullOrResumeOutcome::Diverged { local_session_id, local_version, remote_version }) => {
-                    self.dialog = Some(Dialog::Divergence(DivergenceForm {
-                        ws_name: self.workspace.clone(),
-                        snap_id: snap_id.to_string(),
-                        local_session_id,
-                        title: s.title.clone(),
-                        local_version,
-                        remote_version,
-                        agent,
-                        cwd,
-                        sel: 0,
-                        error: None,
-                    }));
-                }
-                Err(e) => self.error(format!("remote sync failed: {e:#}")),
-            }
-            return;
-        }
         self.open_dialog(Some(&s.id));
-    }
-
-    fn open_remote_row(&mut self, snap: &SharedSessionCacheRow) {
-        if launch::is_workspace_session_active(&self.ctx.paths, &self.workspace, &snap.id) {
-            return self.error("session is already open in another frag window");
-        }
-        if let Ok(Some(local)) = self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id)
-            && launch::is_session_active(&self.ctx.paths, &local.id)
-        {
-            self.active_sessions.insert(local.id);
-            return self.error("session is already open in another frag window");
-        }
-        let can_write = self
-            .active_remote_workspace()
-            .is_some_and(|w| matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin)));
-        let my_actor = workspace::load_workspace_state(&self.ctx.paths, &self.workspace).actor;
-        let locker = active_lock_actor(snap.locked_by.as_deref(), snap.lock_expires_at, now_ms());
-        let locked_by_other = locker.is_some_and(|h| my_actor.as_deref().is_none_or(|me| me != h));
-        if snap.access_mode == "rw" && can_write && !locked_by_other {
-            self.dialog = Some(Dialog::PullRemote(PullRemoteForm::new(
-                &self.ctx,
-                &self.workspace,
-                snap.clone(),
-                &self.cwd,
-                true,
-                false,
-            )));
-        } else {
-            let banner = self.remote_preview_banner(snap);
-            self.open_remote_detail(snap, None, banner);
-        }
     }
 
     fn open_share_session(&mut self) {
         if self.workspace != "personal"
             && matches!(self.selected_list_row(), Some(ListRow::Remote(_)))
         {
-            self.info("remote session is already shared; press enter to open or fork");
+            self.info("a teammate's session; enter continues it as your own");
             return;
         }
         let Some(s) = self.selected().cloned() else { return };
@@ -2332,38 +2092,6 @@ impl App {
         };
         form.recompute_scan(&self.ctx);
         self.dialog = Some(Dialog::ShareSession(form));
-    }
-
-    fn release_workspace_open(&mut self) {
-        if let Some(open) = self.workspace_open.take() {
-            release_open(&self.ctx, open);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn pull_workspace_session(
-        &mut self,
-        ws: &str,
-        snap_id: &str,
-        agent: AgentKind,
-        cwd: &Path,
-        acquire_rw_lock: bool,
-        force_replace_local: bool,
-    ) -> Result<PullOrResumeOutcome> {
-        // Reserve the snapshot before reading or requesting its cached remote lease.
-        let reservation = launch::ActiveSessionLock::try_acquire_workspace(&self.ctx.paths, ws, snap_id)?;
-        let outcome = workspace::pull_or_fast_forward_session(
-            &self.ctx.store, &self.ctx.paths, &self.ctx.cfg, ws, snap_id, agent, cwd,
-            acquire_rw_lock, force_replace_local,
-        )?;
-        if matches!(&outcome, PullOrResumeOutcome::Ready { acquired_lock: true, .. }) {
-            self.workspace_open = Some(WorkspaceOpen {
-                workspace: ws.to_string(),
-                snap_id: snap_id.to_string(),
-                reservation,
-            });
-        }
-        Ok(outcome)
     }
 
     fn open_rename(&mut self) {
@@ -2453,10 +2181,6 @@ impl App {
     }
 
     pub fn open_detail(&mut self, sid: &str, jump: Option<i64>) {
-        self.open_detail_with_banner(sid, jump, None);
-    }
-
-    pub fn open_detail_with_banner(&mut self, sid: &str, jump: Option<i64>, read_only_banner: Option<String>) {
         let built = (|| -> Result<Detail> {
             let session = self.ctx.store.session(sid)?;
             let segs = self.ctx.store.session_segments(sid)?;
@@ -2468,7 +2192,6 @@ impl App {
                 items,
                 sides,
                 remote_snap: None,
-                read_only_banner,
                 show_tools: false,
                 lines: Vec::new(),
                 document: Default::default(),
@@ -2503,8 +2226,9 @@ impl App {
         }
     }
 
-    pub fn open_remote_detail(&mut self, snap: &SharedSessionCacheRow, jump: Option<i64>, banner: String) {
+    pub fn open_remote_detail(&mut self, snap: &SharedSessionCacheRow, jump: Option<i64>) {
         let turns = snap.snapshot().unwrap_or_default();
+        let agent = AgentKind::parse(&snap.agent);
         let mut items = Vec::with_capacity(turns.len());
         let mut turn_no = 0i64;
         let mut dialog_chars = 0i64;
@@ -2521,7 +2245,8 @@ impl App {
             items.push(ItemRow {
                 id: idx as i64 + 1,
                 segment_id: format!("remote:{}", snap.id),
-                agent: AgentKind::Claude,
+                agent: agent.unwrap_or(AgentKind::Claude),
+                author: Some(teammate::author(snap).to_string()),
                 turn: cur_turn,
                 kind,
                 text: (kind != ItemKind::Tool).then(|| t.text.clone()),
@@ -2541,7 +2266,7 @@ impl App {
             status: "active".into(),
             created_at: snap.updated_at,
             updated_at: snap.updated_at,
-            chain: Vec::new(),
+            chain: agent.into_iter().collect(),
             last_activity_at: Some(snap.updated_at),
             dialog_chars,
             marker_chars: 0,
@@ -2549,12 +2274,11 @@ impl App {
             turns: turn_no,
             hidden: None,
             workspace: snap.workspace.clone(),
-            share_mode: snap.access_mode.clone(),
+            share_mode: "ro".into(),
             remote_snap_id: Some(snap.id.clone()),
-            remote_version: snap.version,
-            last_synced_item_id: 0,
             sync_status: String::new(),
             redact_on_push: false,
+            held: false,
         };
         if self.search.is_some() {
             self.search_back = self.search.take();
@@ -2565,7 +2289,6 @@ impl App {
             items,
             sides: Vec::new(),
             remote_snap: Some(snap.clone()),
-            read_only_banner: Some(banner),
             show_tools: false,
             lines: Vec::new(),
             document: Default::default(),
@@ -2579,9 +2302,10 @@ impl App {
     fn detail_key(&mut self, k: KeyEvent) {
         if k.code == KeyCode::Enter
             && let Screen::Detail(d) = &self.screen
-            && d.remote_snap.is_none()
-            && d.session.share_mode != "rw"
         {
+            if let Some(snap) = d.remote_snap.clone() {
+                return self.open_teammate(&snap);
+            }
             let session = d.session.clone();
             self.poll_running();
             // From the history the user chooses: a running agent is one of the rows.
@@ -2635,21 +2359,9 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('f') if d.remote_snap.is_some() => {
-                let snap = d.remote_snap.clone().unwrap();
-                let ws_name = snap.workspace.clone();
-                self.dialog = Some(Dialog::PullRemote(PullRemoteForm::new(
-                    &self.ctx,
-                    &ws_name,
-                    snap,
-                    &self.cwd,
-                    false,
-                    true,
-                )));
-            }
             KeyCode::Char('e') => {
                 if d.remote_snap.is_some() {
-                    self.info("remote session is not pulled locally yet; press f to fork");
+                    self.info("a teammate's session keeps its title; enter continues it as your own");
                 } else {
                     let id = d.session.id.clone();
                     self.select_session(&id);
@@ -2672,17 +2384,13 @@ impl App {
         } else if let Some(i) = self
             .list_rows
             .iter()
-            .position(|r| matches!(r, ListRow::Local { session, .. } if session.id == id))
+            .position(|r| matches!(r, ListRow::Local(session) if session.id == id))
         {
             self.sel = i;
         } else if let Ok(s) = self.ctx.store.session(id) {
             self.list_rows.insert(
                 0,
-                ListRow::Local {
-                    session: s,
-                    locked_by: None,
-                    lock_expires_at: None,
-                },
+                ListRow::Local(s),
             );
             self.sel = 0;
         }
@@ -2756,7 +2464,8 @@ impl App {
                                     turn: turn_no.max(1),
                                     kind,
                                     snippet: highlight_snippet(&t.text, &terms),
-                                    agent: AgentKind::Claude,
+                                    agent: AgentKind::parse(&row.agent).unwrap_or(AgentKind::Claude),
+                                    author: Some(teammate::author(&row).to_string()),
                                     tool_name: None,
                                     ts: parse_turn_ts_ms(t.ts.as_ref()).or(Some(row.updated_at)),
                                 });
@@ -2782,7 +2491,8 @@ impl App {
                                     turn: 1,
                                     kind: ItemKind::User,
                                     snippet: highlight_snippet(basis, &terms),
-                                    agent: AgentKind::Claude,
+                                    agent: AgentKind::parse(&row.agent).unwrap_or(AgentKind::Claude),
+                                    author: Some(teammate::author(&row).to_string()),
                                     tool_name: None,
                                     ts: Some(row.updated_at),
                                 });
@@ -2824,7 +2534,7 @@ impl App {
             KeyCode::Enter => {
                 let Some(h) = s.hits.get(s.sel).cloned() else { return };
                 if let Some(snap) = s.remote_snaps.get(&h.session_id).cloned() {
-                    self.open_remote_row(&snap);
+                    self.open_teammate(&snap);
                 } else {
                     match self.ctx.store.session(&h.session_id) {
                         Ok(row) => self.open_local_session(&row),
@@ -2837,8 +2547,7 @@ impl App {
                 let remote = s.remote_snaps.get(&h.session_id).cloned();
                 self.search_back = self.search.take();
                 if let Some(snap) = remote {
-                    let banner = self.remote_preview_banner(&snap);
-                    self.open_remote_detail(&snap, Some(h.turn), banner);
+                    self.open_remote_detail(&snap, Some(h.turn));
                 } else {
                     // `Store::search` already returns session-global turns.
                     self.open_detail(&h.session_id, Some(h.turn));
@@ -2900,8 +2609,6 @@ impl App {
                     Outcome::Keep
                 }
             }
-            Dialog::PullRemote(f) => pull_remote_key(f, k, &self.ctx),
-            Dialog::Divergence(f) => divergence_key(f, k),
             Dialog::ShareSession(f) => share_session_key(f, k, &self.ctx),
             Dialog::Rename(f) => rename_key(f, k),
             Dialog::Delete(f) => delete_key(f, k),
@@ -2916,162 +2623,9 @@ impl App {
 
     fn confirm(&mut self, d: Dialog) {
         match d {
-            Dialog::PullRemote(mut f) => {
-                let home = self.ctx.paths.home.clone();
-                if folder_state(&home, &f.cwd) == FolderState::Missing {
-                    if !f.create {
-                        f.create = true;
-                        self.dialog = Some(Dialog::PullRemote(f));
-                        return;
-                    }
-                    f.create = false;
-                    if let Some(p) = folder_path(&home, &f.cwd)
-                        && let Err(e) = std::fs::create_dir_all(&p)
-                    {
-                        f.error = Some(format!("creating {}: {e}", p.display()));
-                        self.dialog = Some(Dialog::PullRemote(f));
-                        return;
-                    }
-                }
-                let cwd = match folder_path(&home, &f.cwd).and_then(|p| p.canonicalize().ok()) {
-                    Some(p) if p.is_dir() => p,
-                    _ => {
-                        f.error = Some("enter a valid folder".into());
-                        self.dialog = Some(Dialog::PullRemote(f));
-                        return;
-                    }
-                };
-                match self.pull_workspace_session(
-                    &f.ws_name,
-                    &f.snap.id,
-                    f.agent,
-                    &cwd,
-                    f.acquire_rw_lock,
-                    false,
-                ) {
-                    Ok(PullOrResumeOutcome::Ready { session_id, .. }) => {
-                        if f.share_as_private {
-                            let _ = self.ctx.store.set_session_workspace_sync(&session_id, "private", None, 0, 0);
-                        }
-                        self.screen = Screen::List;
-                        self.search = None;
-                        self.search_back = None;
-                        self.reload();
-                        self.select_session(&session_id);
-                        match self.ctx.store.session(&session_id) {
-                            Ok(row) => self.open_detail(&row.id, None),
-                            Err(e) => self.error(format!("{e:#}")),
-                        }
-                    }
-                    Ok(PullOrResumeOutcome::LockedByOther { locked_by, .. }) => {
-                        let banner = format!("locked by @{locked_by} — read-only (press f to fork private)");
-                        self.open_remote_detail(&f.snap, None, banner);
-                    }
-                    Ok(PullOrResumeOutcome::Diverged { local_session_id, local_version, remote_version }) => {
-                        self.dialog = Some(Dialog::Divergence(DivergenceForm {
-                            ws_name: f.ws_name,
-                            snap_id: f.snap.id,
-                            local_session_id,
-                            title: f.snap.title,
-                            local_version,
-                            remote_version,
-                            agent: f.agent,
-                            cwd,
-                            sel: 0,
-                            error: None,
-                        }));
-                    }
-                    Err(e) => {
-                        f.error = Some(format!("{e:#}"));
-                        self.dialog = Some(Dialog::PullRemote(f));
-                    }
-                }
-            }
-            Dialog::Divergence(mut f) => {
-                if f.sel == 0 {
-                    match self.pull_workspace_session(
-                        &f.ws_name,
-                        &f.snap_id,
-                        f.agent,
-                        &f.cwd,
-                        true,
-                        true,
-                    ) {
-                        Ok(PullOrResumeOutcome::Ready { session_id, .. }) => {
-                            self.reload();
-                            self.select_session(&session_id);
-                            self.info("pulled latest remote & archived local");
-                            match self.ctx.store.session(&session_id) {
-                                Ok(row) => self.open_detail(&row.id, None),
-                                Err(e) => self.error(format!("{e:#}")),
-                            }
-                        }
-                        Ok(PullOrResumeOutcome::LockedByOther { locked_by, .. }) => {
-                            self.open_detail_with_banner(
-                                &f.local_session_id,
-                                None,
-                                Some(format!("locked by @{locked_by} — read-only")),
-                            );
-                        }
-                        Ok(PullOrResumeOutcome::Diverged { .. }) => {
-                            f.error = Some("session still diverged".into());
-                            self.dialog = Some(Dialog::Divergence(f));
-                        }
-                        Err(e) => {
-                            f.error = Some(format!("{e:#}"));
-                            self.dialog = Some(Dialog::Divergence(f));
-                        }
-                    }
-                } else {
-                    let _snapshot = match launch::ActiveSessionLock::try_acquire_workspace(
-                        &self.ctx.paths, &f.ws_name, &f.snap_id,
-                    ) {
-                        Ok(guard) => guard,
-                        Err(e) => {
-                            f.error = Some(format!("{e:#}"));
-                            self.dialog = Some(Dialog::Divergence(f));
-                            return;
-                        }
-                    };
-                    let local = match launch::ActiveSessionLock::try_acquire(&self.ctx.paths, &f.local_session_id) {
-                        Ok(guard) => guard,
-                        Err(e) => {
-                            f.error = Some(format!("{e:#}"));
-                            self.dialog = Some(Dialog::Divergence(f));
-                            return;
-                        }
-                    };
-                    if let Err(e) = self
-                        .ctx
-                        .store
-                        .set_session_workspace_sync(&f.local_session_id, "private", None, 0, 0)
-                        .and_then(|_| self.ctx.store.set_session_sync_status(&f.local_session_id, ""))
-                    {
-                        f.error = Some(format!("{e:#}"));
-                        self.dialog = Some(Dialog::Divergence(f));
-                        return;
-                    }
-                    self.reload();
-                    drop(local);
-                    self.info("kept local as private fork");
-                    if let Ok(row) = self.ctx.store.session(&f.local_session_id) {
-                        self.open_detail(&row.id, None);
-                    }
-                }
-            }
             Dialog::ShareSession(mut f) => {
-                let locks = (|| {
-                    let local = launch::ActiveSessionLock::try_acquire(&self.ctx.paths, &f.sid)?;
-                    let row = self.ctx.store.session(&f.sid)?;
-                    let shared = row.remote_snap_id.as_deref().map(|snap| {
-                        let guard = launch::ActiveSessionLock::try_acquire_workspace(&self.ctx.paths, &row.workspace, snap)?;
-                        launch::check_workspace_links(&self.ctx.store, &self.ctx.paths, &row.workspace, snap, Some(&f.sid))?;
-                        Ok::<_, anyhow::Error>(guard)
-                    }).transpose()?;
-                    Ok::<_, anyhow::Error>((local, shared))
-                })();
-                let _locks = match locks {
-                    Ok(guards) => guards,
+                let _lock = match launch::ActiveSessionLock::try_acquire(&self.ctx.paths, &f.sid) {
+                    Ok(guard) => guard,
                     Err(e) => {
                         f.error = Some(format!("{e:#}"));
                         self.dialog = Some(Dialog::ShareSession(f));
@@ -3931,10 +3485,8 @@ impl App {
         }
     }
 
-    /// Releases the workspace reservation before quitting.
     pub fn shutdown(&mut self) {
         self.mouse.clipboard.shutdown();
-        self.release_workspace_open();
     }
 
     /// Queues the upload; the background thread does the network.
@@ -4019,14 +3571,6 @@ pub(super) fn nav(field: &mut usize, n: usize, k: KeyEvent) -> bool {
     true
 }
 
-fn cycle_agent(ctx: &Ctx, current: AgentKind, step: i32) -> AgentKind {
-    let count = AgentKind::ALL.len() as i32;
-    (1..=count)
-        .map(|n| AgentKind::ALL[(current.index() as i32 + step * n).rem_euclid(count) as usize])
-        .find(|&agent| ctx.cfg.agent_enabled(agent))
-        .unwrap_or(current)
-}
-
 fn highlight_snippet(text: &str, terms: &[String]) -> String {
     let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let chars: Vec<char> = flat.chars().collect();
@@ -4071,56 +3615,6 @@ fn highlight_snippet(text: &str, terms: &[String]) -> String {
         out.push('…');
     }
     out
-}
-
-fn pull_remote_key(f: &mut PullRemoteForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
-    f.error = None;
-    if f.create {
-        return match k.code {
-            KeyCode::Char('y') | KeyCode::Enter => Outcome::Done,
-            KeyCode::Char('n') | KeyCode::Esc => {
-                f.create = false;
-                Outcome::Keep
-            }
-            _ => Outcome::Keep,
-        };
-    }
-    match k.code {
-        KeyCode::Esc => return Outcome::Close,
-        KeyCode::Enter => return Outcome::Done,
-        _ => {}
-    }
-    if nav(&mut f.field, 2, k) {
-        return Outcome::Keep;
-    }
-    let step = match k.code {
-        KeyCode::Left => -1,
-        KeyCode::Right => 1,
-        _ => 0,
-    };
-    match f.field {
-        0 if step != 0 => {
-            f.agent = cycle_agent(ctx, f.agent, step);
-        }
-        1 => {
-            f.cwd.key_line(k);
-        }
-        _ => {}
-    }
-    Outcome::Keep
-}
-
-fn divergence_key(f: &mut DivergenceForm, k: KeyEvent) -> Outcome {
-    match k.code {
-        KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
-        KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab | KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-            f.sel = 1 - f.sel;
-            f.error = None;
-            Outcome::Keep
-        }
-        KeyCode::Enter => Outcome::Done,
-        _ => Outcome::Keep,
-    }
 }
 
 fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcome {

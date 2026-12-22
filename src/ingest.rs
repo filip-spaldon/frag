@@ -3,6 +3,7 @@
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem};
+use crate::private_start::{self, Claim};
 use crate::{curation, noise, sync, workspace};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail, ensure};
@@ -223,7 +224,15 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         && !store.was_purged(&seg_id)?
         && let Some(ws) = workspace::workspace_of_new_session(cfg, paths, Path::new(cwd), started)
     {
-        sync::share(store, &session_id, &ws)?;
+        match private_start::claim(store, agent, &native_id, Path::new(cwd), started)? {
+            None => sync::share(store, &session_id, &ws)?,
+            Some(claim) => {
+                store.set_session_workspace(&session_id, &ws, "private")?;
+                if let Claim::MayBe(start) = claim {
+                    private_start::hold(store, &session_id, start)?;
+                }
+            }
+        }
     }
     if !preserve_title && let Some(title) = parsed.meta.title.as_deref()
         && (seg.as_ref().and_then(|s| s.title.as_deref()) != Some(title)

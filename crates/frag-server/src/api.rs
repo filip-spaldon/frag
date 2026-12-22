@@ -4,7 +4,7 @@
 use crate::auth::{
     LoginRateLimiter, SESSION_COOKIE_NAME, SESSION_TTL_SECS, build_clear_session_cookie,
     build_session_cookie, client_ip_from_request, constant_time_eq, extract_bearer, extract_cookie,
-    generate_lock_token, generate_session_token, generate_workspace_token, hash_password,
+    generate_session_token, generate_workspace_token, hash_password,
     sha256_hex, verify_dummy_password, verify_password,
 };
 use crate::embed::Embedder;
@@ -45,9 +45,6 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 const ADMIN_HTML: &str = include_str!("../assets/admin.html");
-const DEFAULT_LOCK_TTL_SECS: u64 = 900;
-const MIN_LOCK_TTL_SECS: u64 = 1;
-const MAX_LOCK_TTL_SECS: u64 = 86_400;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 
 /// Shared application state injected into every Axum handler.
@@ -249,7 +246,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/workspaces/{ws}/topics/{slug}/brief",
             get(topic_brief_handler),
         )
-        // Shared sessions API with exclusive single-editor lease locks
+        // Shared sessions
         .route(
             "/v1/workspaces/{ws}/sessions",
             get(list_sessions_handler).post(create_session_handler),
@@ -261,14 +258,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/workspaces/{ws}/sessions/{id}",
             get(get_session_handler).put(update_session_handler),
-        )
-        .route(
-            "/v1/workspaces/{ws}/sessions/{id}/lock",
-            post(lock_session_handler),
-        )
-        .route(
-            "/v1/workspaces/{ws}/sessions/{id}/unlock",
-            post(unlock_session_handler),
         )
         // Workspace assets (instructions + skills)
         .route(
@@ -364,18 +353,6 @@ impl From<StoreError> for ApiError {
                     "error": "version_conflict",
                     "message": format!("version conflict (current version: {current_version})"),
                     "current_version": current_version
-                }),
-                retry_after: None,
-            },
-            StoreError::SessionLocked {
-                locked_by,
-                lock_expires_at,
-            } => Self {
-                status: StatusCode::LOCKED,
-                body: json!({
-                    "error": "session_locked",
-                    "locked_by": locked_by,
-                    "lock_expires_at": lock_expires_at
                 }),
                 retry_after: None,
             },
@@ -2468,8 +2445,6 @@ struct CreateSessionRequest {
     #[serde(default)]
     topics: Vec<String>,
     #[serde(default)]
-    access_mode: Option<String>,
-    #[serde(default)]
     turns: Vec<SessionTurn>,
     #[serde(default)]
     crew: Option<Value>,
@@ -2656,15 +2631,6 @@ async fn create_session_handler(
         return Err(ApiError::bad_request("title is required"));
     }
 
-    let access_mode = match req.access_mode.as_deref().map(str::trim) {
-        None | Some("") | Some("ro") => "ro".to_string(),
-        Some("rw") => "rw".to_string(),
-        Some(_) => return Err(ApiError::bad_request("access_mode must be 'ro' or 'rw'")),
-    };
-
-    if req.crew.is_some() && access_mode != "ro" {
-        return Err(ApiError::forbidden("crew snapshots are read-only"));
-    }
     let policy = effective_scan_policy(&workspace, req.redact);
     let turns = crate::crew::canonical_turns(&req.turns)
         .map_err(|message| ApiError::unprocessable("invalid_turn", message))?;
@@ -2710,10 +2676,6 @@ async fn create_session_handler(
             projects: Vec::new(),
             topics: scanned.topics,
             shared_by: auth.actor.clone(),
-            access_mode: access_mode.clone(),
-            locked_by: None,
-            lock_token: None,
-            lock_expires_at: None,
             version: 1,
             rev: 0,
             turns: scanned.turns,
@@ -2731,122 +2693,17 @@ async fn create_session_handler(
             &auth.actor,
             "session_shared",
             Some(&record.id),
-            json!({
-                "access_mode": access_mode,
-                "turn_count": record.turns.len()
-            }),
+            json!({ "turn_count": record.turns.len() }),
         )
         .await;
 
     Ok((StatusCode::CREATED, Json(json!(record))))
 }
 
-#[derive(Deserialize, Default)]
-struct LockSessionRequest {
-    #[serde(default)]
-    ttl_secs: Option<u64>,
-    #[serde(default)]
-    lock_token: Option<String>,
-}
-
-async fn lock_session_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((ws, id)): Path<(String, String)>,
-    body: Option<Json<LockSessionRequest>>,
-) -> Result<Json<Value>, ApiError> {
-    let auth = require_auth(&state, &headers).await?;
-    require_ws_write(&auth, &ws)?;
-    let _ = load_workspace(&state, &ws).await?;
-
-    let req = body.map(|Json(b)| b).unwrap_or_default();
-    let ttl_secs = req
-        .ttl_secs
-        .unwrap_or(DEFAULT_LOCK_TTL_SECS)
-        .clamp(MIN_LOCK_TTL_SECS, MAX_LOCK_TTL_SECS);
-    let new_token = generate_lock_token();
-
-    let grant = state
-        .store
-        .acquire_session_lock(
-            &ws,
-            &id,
-            &auth.actor,
-            req.lock_token.as_deref(),
-            &new_token,
-            ttl_secs,
-        )
-        .await?;
-
-    let _ = state
-        .store
-        .record_audit(
-            Some(&ws),
-            &auth.actor,
-            "session_locked",
-            Some(&id),
-            json!({ "ttl_secs": ttl_secs, "version": grant.version }),
-        )
-        .await;
-
-    Ok(Json(json!(grant)))
-}
-
-#[derive(Deserialize, Default)]
-struct UnlockSessionRequest {
-    #[serde(default)]
-    lock_token: Option<String>,
-    #[serde(default)]
-    force: bool,
-}
-
-async fn unlock_session_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((ws, id)): Path<(String, String)>,
-    body: Option<Json<UnlockSessionRequest>>,
-) -> Result<Json<Value>, ApiError> {
-    let auth = require_auth(&state, &headers).await?;
-    require_ws_write(&auth, &ws)?;
-    let _ = load_workspace(&state, &ws).await?;
-
-    let req = body.map(|Json(b)| b).unwrap_or_default();
-    if req.force && !auth.role.is_admin() {
-        return Err(ApiError::forbidden("admin role required for force unlock"));
-    }
-
-    state
-        .store
-        .unlock_session(
-            &ws,
-            &id,
-            &auth.actor,
-            req.lock_token.as_deref(),
-            req.force,
-        )
-        .await?;
-
-    let action = if req.force {
-        "session_force_unlocked"
-    } else {
-        "session_unlocked"
-    };
-    let _ = state
-        .store
-        .record_audit(Some(&ws), &auth.actor, action, Some(&id), json!({}))
-        .await;
-
-    Ok(Json(json!({ "ok": true })))
-}
-
 #[derive(Deserialize)]
 struct UpdateSessionRequest {
     #[serde(default)]
-    lock_token: Option<String>,
-    #[serde(default)]
     expected_version: Option<i64>,
-    #[serde(default)]
-    access_mode: Option<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -2879,53 +2736,15 @@ async fn update_session_handler(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("session '{id}' not found")))?;
 
-    // Check access_mode and lock/owner authorization before running firewall scans so
-    // unauthorized actors receive 403/423 cleanly without generating spurious firewall audit noise.
-    if existing.access_mode == "ro" {
-        let allowed =
-            auth.role.is_admin() || (auth.role == Role::Rw && existing.shared_by == auth.actor);
-        if !allowed {
-            return Err(ApiError::forbidden(
-                "only the session owner or an admin can update a read-only session",
-            ));
-        }
-    } else if existing.access_mode == "rw" {
-        match (&existing.locked_by, existing.lock_expires_at) {
-            (Some(holder), Some(exp)) if holder != &auth.actor => {
-                return Err(ApiError::from(StoreError::SessionLocked {
-                    locked_by: holder.clone(),
-                    lock_expires_at: exp,
-                }));
-            }
-            (None, _) => {
-                return Err(ApiError::forbidden(
-                    "active session lock required before editing",
-                ));
-            }
-            _ => {}
-        }
-        if req.lock_token.as_deref().is_none_or(str::is_empty) {
-            return Err(ApiError::forbidden("invalid lock_token"));
-        }
-        if req.expected_version.is_none() {
-            return Err(ApiError::bad_request(
-                "expected_version is required for rw session updates",
-            ));
-        }
-    } else {
-        return Err(ApiError::forbidden("session is read-only"));
-    }
-
-    if (existing.crew.is_some() || req.crew.is_some())
-        && req.access_mode.as_deref().is_some_and(|mode| mode.trim() != "ro")
-    {
-        return Err(ApiError::forbidden("crew snapshots are read-only"));
+    // Before the firewall scan, so that a refused caller leaves no firewall audit noise.
+    if !auth.role.is_admin() && existing.shared_by != auth.actor {
+        return Err(ApiError::forbidden("only the session owner or an admin can update a session"));
     }
     if existing.crew.is_some() != req.crew.is_some() {
         return Err(ApiError::bad_request("crew updates require a crew snapshot and cannot change session kind"));
     }
-    if req.crew.is_some() && (req.turns.is_none() || req.expected_version.is_none() || req.lock_token.is_some()) {
-        return Err(ApiError::bad_request("crew updates require turns and expected_version, without a lock token"));
+    if req.crew.is_some() && (req.turns.is_none() || req.expected_version.is_none()) {
+        return Err(ApiError::bad_request("crew updates require turns and expected_version"));
     }
 
     let policy = effective_scan_policy(&workspace, req.redact);
@@ -2959,7 +2778,6 @@ async fn update_session_handler(
             &id,
             &auth.actor,
             SessionUpdateInput {
-                lock_token: req.lock_token,
                 expected_version: req.expected_version,
                 caller_role: auth.role,
                 title: req.title.map(|_| scanned.title),
@@ -3754,7 +3572,7 @@ mod tests {
         let ro_auth = format!("Bearer {ro_tok}");
         let rw_auth = format!("Bearer {rw_tok}");
 
-        // Editor creates a note and an rw shared session
+        // Editor creates a note and a shared session
         let (st, _, note) = send(
             &app,
             Method::POST,
@@ -3783,7 +3601,6 @@ mod tests {
                 "title": "Migration debugging",
                 "summary": "Tracked down pool timeouts",
                 "topics": ["database"],
-                "access_mode": "rw",
                 "turns": [{ "role": "user", "text": "Why did pool time out?", "ts": 1700000000 }]
             })),
         )
@@ -3870,7 +3687,7 @@ mod tests {
             StatusCode::OK
         );
 
-        // ro CANNOT POST/PUT/DELETE notes, verify, POST sessions, or acquire session locks
+        // ro CANNOT POST/PUT/DELETE notes, verify, or change sessions
         assert_eq!(
             send(
                 &app,
@@ -3913,11 +3730,11 @@ mod tests {
         assert_eq!(
             send(
                 &app,
-                Method::POST,
-                &format!("/v1/workspaces/eng/sessions/{sess_id}/lock"),
+                Method::PUT,
+                &format!("/v1/workspaces/eng/sessions/{sess_id}"),
                 Some(&ro_auth),
                 None,
-                Some(json!({}))
+                Some(json!({ "title": "mutated" }))
             )
             .await
             .0,
@@ -3962,7 +3779,6 @@ mod tests {
             None,
             Some(json!({
                 "title": "DB debug",
-                "access_mode": "ro",
                 "turns": [
                     { "role": "user", "text": "Connecting to DB", "ts": 1 },
                     { "role": "assistant", "text": format!("Used {pg_dsn}"), "ts": 2 }
@@ -4024,7 +3840,6 @@ mod tests {
             None,
             Some(json!({
                 "title": "Sanitized Session",
-                "access_mode": "ro",
                 "turns": [
                     { "role": "user", "text": format!("DSN {pg_dsn} in /home/alice/app") }
                 ],
@@ -4054,7 +3869,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crew_snapshots_are_scanned_capped_and_versioned_without_a_lock() {
+    async fn crew_snapshots_are_scanned_capped_and_versioned() {
         let app = test_app(false);
         let cookie = setup_admin_and_ws(&app, "team").await;
         let (owner, _) = create_token(&app, &cookie, "team", "alice", "rw").await;
@@ -4065,16 +3880,12 @@ mod tests {
         let detail = "/v1/workspaces/team/sessions/snapshot";
         let secret = "frag_ws_testsecret1234567890";
         let mut create = json!({
-            "id": "snapshot", "title": "Shared crew", "access_mode": "rw",
+            "id": "snapshot", "title": "Shared crew",
             "turns": [{"role":"executor","text":"Work done"}],
             "crew": crew_fixture(json!([{"number":1,"title":"Task","description":"Do it","verification":"Check",
                 "status":"accepted","tries":1,"executor_summary":format!("Open /home/alice/project {secret}"),
                 "diff":format!("+credential: {secret}")}]), "Plan", true)
         });
-        let (status, _, error) = send(&app, Method::POST, list, Some(&owner), None, Some(create.clone())).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(error["message"].as_str().unwrap().contains("read-only"));
-        create["access_mode"] = json!("ro");
         let (status, _, error) = send(&app, Method::POST, list, Some(&owner), None, Some(create.clone())).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error["error"], "secret_detected");
@@ -4098,20 +3909,10 @@ mod tests {
         assert!(summary.get("crew").is_none());
         let (_, _, read) = send(&app, Method::GET, detail, Some(&member), None, None).await;
         assert_eq!(read["crew"], created["crew"]);
-        let (status, _, _) = send(&app, Method::POST, &format!("{detail}/lock"), Some(&owner), None, Some(json!({}))).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
 
         let mut update = json!({"expected_version":1,"turns":[],"crew":crew_fixture(json!([]), "Updated", false)});
         let (status, _, _) = send(&app, Method::PUT, detail, Some(&member), None, Some(update.clone())).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        update["access_mode"] = json!("rw");
-        let (status, _, _) = send(&app, Method::PUT, detail, Some(&owner), None, Some(update.clone())).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        update.as_object_mut().unwrap().remove("access_mode");
-        update["lock_token"] = json!("rw-token");
-        let (status, _, _) = send(&app, Method::PUT, detail, Some(&owner), None, Some(update.clone())).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        update.as_object_mut().unwrap().remove("lock_token");
         let clean = update.clone();
         update["crew"][secret] = json!("secret in an opaque key");
         let (status, _, error) = send(&app, Method::PUT, detail, Some(&owner), None, Some(update)).await;
@@ -4168,7 +3969,7 @@ mod tests {
         let (app, owner, _) = crew_app().await;
         let good = crew_fixture(json!([task(1, None)]), "Plan", false);
         let turns = json!([{"role":"user","text":"Goal"},{"role":"executor","text":"Done"},{"role":"tool:executor","text":"ls"}]);
-        let create = |crew: Value, turns: Value| json!({"title":"Crew","access_mode":"ro","turns":turns,"crew":crew});
+        let create = |crew: Value, turns: Value| json!({"title":"Crew","turns":turns,"crew":crew});
         let (status, created) = post_session(&app, &owner, create(good.clone(), turns.clone())).await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
 
@@ -4218,7 +4019,7 @@ mod tests {
     #[tokio::test]
     async fn crew_diffs_share_one_budget_after_redaction() {
         let (app, owner, _) = crew_app().await;
-        let create = |tasks: Vec<Value>, redact: bool| json!({"title":"Crew","access_mode":"ro","redact":redact,
+        let create = |tasks: Vec<Value>, redact: bool| json!({"title":"Crew","redact":redact,
             "crew":crew_fixture(Value::Array(tasks), "p", true)});
         let part = "+line\n".repeat(20_000); // 120000 bytes
         let (status, _) = post_session(&app, &owner, create(vec![task(1, Some(part.clone())), task(2, Some(part.clone()))], false)).await;
@@ -4241,7 +4042,7 @@ mod tests {
         task["executor_summary"] = json!("password: \"hunter2\"");
         task["tester_verdict"] = json!("failures:\ntoken: abc123");
         let crew = crew_fixture(json!([task]), "p", false);
-        let body = |redact| json!({"title":"Crew","access_mode":"ro","redact":redact,"crew":crew.clone()});
+        let body = |redact| json!({"title":"Crew","redact":redact,"crew":crew.clone()});
         let (status, error) = post_session(&app, &owner, body(false)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error["error"], "secret_detected");
@@ -4253,10 +4054,10 @@ mod tests {
         // The same value under an object key.
         let mut keyed = crew.clone();
         keyed["extra"] = json!({"password":"hunter2"});
-        let (status, created) = post_session(&app, &owner, json!({"title":"K","access_mode":"ro","redact":true,"crew":keyed.clone()})).await;
+        let (status, created) = post_session(&app, &owner, json!({"title":"K","redact":true,"crew":keyed.clone()})).await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(created["crew"]["extra"]["password"], "[REDACTED:env_secret]");
-        let (status, _) = post_session(&app, &owner, json!({"title":"K","access_mode":"ro","crew":keyed})).await;
+        let (status, _) = post_session(&app, &owner, json!({"title":"K","crew":keyed})).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
@@ -4273,219 +4074,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_6_exclusive_single_editor_session_locks() {
+    async fn test_6_shared_sessions_have_no_locks() {
         let app = test_app(false);
         let admin_cookie = setup_admin_and_ws(&app, "team").await;
-        let (tok_a, _) = create_token(&app, &admin_cookie, "team", "alice", "rw").await;
-        let (tok_b, _) = create_token(&app, &admin_cookie, "team", "bob", "rw").await;
-        let (tok_admin, _) = create_token(&app, &admin_cookie, "team", "carol", "admin").await;
-        let auth_a = format!("Bearer {tok_a}");
-        let auth_b = format!("Bearer {tok_b}");
-        let auth_admin = format!("Bearer {tok_admin}");
-
-        // Create rw session and ro session
-        let (st, _, rw_sess) = send(
+        let (tok, _) = create_token(&app, &admin_cookie, "team", "alice", "rw").await;
+        let auth = format!("Bearer {tok}");
+        let (st, _, sess) = send(
             &app,
             Method::POST,
             "/v1/workspaces/team/sessions",
-            Some(&auth_a),
+            Some(&auth),
             None,
-            Some(json!({
-                "title": "Pair debug",
-                "summary": "Initial",
-                "access_mode": "rw",
-                "turns": [{ "role": "user", "text": "Start", "ts": 1 }]
-            })),
+            Some(json!({ "title": "Pair debug", "turns": [{ "role": "user", "text": "Start", "ts": 1 }] })),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
-        let rw_id = rw_sess["id"].as_str().unwrap();
-
-        let (st, _, ro_sess) = send(
-            &app,
-            Method::POST,
-            "/v1/workspaces/team/sessions",
-            Some(&auth_a),
-            None,
-            Some(json!({
-                "title": "Readonly snapshot",
-                "access_mode": "ro",
-                "turns": []
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
-        let ro_id = ro_sess["id"].as_str().unwrap();
-
-        // ro session rejects lock with 403
-        let (st, _, _) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/team/sessions/{ro_id}/lock"),
-            Some(&auth_a),
-            None,
-            Some(json!({})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-
-        // User A acquires lock
-        let (st, _, grant_a) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/team/sessions/{rw_id}/lock"),
-            Some(&auth_a),
-            None,
-            Some(json!({ "ttl_secs": 300 })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let lock_token_a = grant_a["lock_token"].as_str().unwrap().to_string();
-        assert_eq!(grant_a["locked_by"], "alice");
-        assert_eq!(grant_a["version"], 1);
-
-        // User B gets 423 Locked
-        let (st, _, locked_resp) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/team/sessions/{rw_id}/lock"),
-            Some(&auth_b),
-            None,
-            Some(json!({ "ttl_secs": 300 })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::LOCKED);
-        assert_eq!(locked_resp["error"], "session_locked");
-        assert_eq!(locked_resp["locked_by"], "alice");
-
-        // User B cannot PUT
-        let (st, _, _) = send(
-            &app,
-            Method::PUT,
-            &format!("/v1/workspaces/team/sessions/{rw_id}"),
-            Some(&auth_b),
-            None,
-            Some(json!({
-                "lock_token": lock_token_a,
-                "expected_version": 1,
-                "title": "Hijacked"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::LOCKED);
-
-        // User A PUTs with valid lock_token + expected_version -> bumps version to 2
-        let (st, _, updated) = send(
-            &app,
-            Method::PUT,
-            &format!("/v1/workspaces/team/sessions/{rw_id}"),
-            Some(&auth_a),
-            None,
-            Some(json!({
-                "lock_token": lock_token_a,
-                "expected_version": 1,
-                "title": "Pair debug (updated)",
-                "summary": "Found root cause",
-                "turns": [
-                    { "role": "user", "text": "Start", "ts": 1 },
-                    { "role": "assistant", "text": "Fixed", "ts": 2 }
-                ]
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(updated["version"], 2);
-        assert_eq!(updated["turns"].as_array().unwrap().len(), 2);
-
-        // Stale expected_version returns 409 Conflict
-        let (st, _, conflict) = send(
-            &app,
-            Method::PUT,
-            &format!("/v1/workspaces/team/sessions/{rw_id}"),
-            Some(&auth_a),
-            None,
-            Some(json!({
-                "lock_token": lock_token_a,
-                "expected_version": 1,
-                "title": "Stale"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CONFLICT);
-        assert_eq!(conflict["current_version"], 2);
-
-        // User B cannot unlock User A's lock (403)
-        let (st, _, _) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/team/sessions/{rw_id}/unlock"),
-            Some(&auth_b),
-            None,
-            Some(json!({ "lock_token": "wrong", "force": false })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-
-        // User A unlocks with valid lock_token -> 200
-        let (st, _, _) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/team/sessions/{rw_id}/unlock"),
-            Some(&auth_a),
-            None,
-            Some(json!({ "lock_token": lock_token_a, "force": false })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-
-        // User B now acquires lock -> 200
-        let (st, _, grant_b) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/team/sessions/{rw_id}/lock"),
-            Some(&auth_b),
-            None,
-            Some(json!({ "ttl_secs": 300 })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(grant_b["locked_by"], "bob");
-
-        // Non-admin cannot force unlock -> 403
-        let (st, _, _) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/team/sessions/{rw_id}/unlock"),
-            Some(&auth_a),
-            None,
-            Some(json!({ "force": true })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-
-        // Admin force unlock works -> 200
-        let (st, _, _) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/team/sessions/{rw_id}/unlock"),
-            Some(&auth_admin),
-            None,
-            Some(json!({ "force": true })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-
-        // User A can acquire again after admin force unlock
-        let (st, _, _) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/team/sessions/{rw_id}/lock"),
-            Some(&auth_a),
-            None,
-            Some(json!({})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+        let path = format!("/v1/workspaces/team/sessions/{}", sess["id"].as_str().unwrap());
+        for route in ["lock", "unlock"] {
+            let (st, _, _) = send(&app, Method::POST, &format!("{path}/{route}"), Some(&auth), None, Some(json!({}))).await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+        }
+        let (_, _, read) = send(&app, Method::GET, &path, Some(&auth), None, None).await;
+        let (_, _, listed) = send(&app, Method::GET, "/v1/workspaces/team/sessions", Some(&auth), None, None).await;
+        for shown in [&sess, &read, &listed["sessions"][0]] {
+            for gone in ["access_mode", "locked_by", "lock_expires_at"] {
+                assert!(shown.get(gone).is_none(), "{gone}: {shown}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -4726,49 +4341,11 @@ mod tests {
             "/v1/workspaces/ops/sessions",
             Some(&rw_auth),
             None,
-            Some(json!({ "title": "Live debug", "access_mode": "rw", "turns": [] })),
+            Some(json!({ "title": "Live debug", "turns": [] })),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
         let sess_id = sess["id"].as_str().unwrap();
-
-        let (st, _, lock) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/ops/sessions/{sess_id}/lock"),
-            Some(&rw_auth),
-            None,
-            Some(json!({ "ttl_secs": 300 })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let lock_tok = lock["lock_token"].as_str().unwrap().to_string();
-
-        // Renewing lock with same lock_token preserves token
-        let (st, _, renewed) = send(
-            &app,
-            Method::POST,
-            &format!("/v1/workspaces/ops/sessions/{sess_id}/lock"),
-            Some(&rw_auth),
-            None,
-            Some(json!({ "ttl_secs": 600, "lock_token": lock_tok })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(renewed["lock_token"], lock_tok);
-
-        // GET session detail NEVER leaks lock_token
-        let (st, _, detail) = send(
-            &app,
-            Method::GET,
-            &format!("/v1/workspaces/ops/sessions/{sess_id}"),
-            Some(&rw_auth),
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(!detail.to_string().contains(&lock_tok));
 
         // PUT with secret in updated turn -> 422
         let (st, _, _) = send(
@@ -4778,7 +4355,6 @@ mod tests {
             Some(&rw_auth),
             None,
             Some(json!({
-                "lock_token": lock_tok,
                 "expected_version": 1,
                 "turns": [{ "role": "user", "text": "ACME-SECRET-1234" }]
             })),
@@ -5943,7 +5519,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ro_session_owner_can_update_others_get_403() {
+    async fn session_owner_can_update_others_get_403() {
         let app = test_app(false);
         let admin_cookie = setup_admin_and_ws(&app, "collab").await;
         let (alice_tok, _) = create_token(&app, &admin_cookie, "collab", "alice", "rw").await;
@@ -5958,7 +5534,7 @@ mod tests {
         let reader_auth = format!("Bearer {reader_tok}");
         let ws_admin_auth = format!("Bearer {ws_admin_tok}");
 
-        // alice (rw) shares an ro session
+        // alice (rw) shares a session
         let (st, _, sess) = send(
             &app,
             Method::POST,
@@ -5969,20 +5545,18 @@ mod tests {
                 "title": "Design walkthrough",
                 "summary": "Initial notes",
                 "topics": ["arch"],
-                "access_mode": "ro",
                 "turns": [
                     { "role": "user", "text": "Step 1", "ts": 100 }
                 ]
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::CREATED, "create ro session: {sess}");
-        assert_eq!(sess["access_mode"], "ro");
+        assert_eq!(st, StatusCode::CREATED, "create session: {sess}");
         assert_eq!(sess["shared_by"], "alice");
         assert_eq!(sess["version"], 1);
         let sess_id = sess["id"].as_str().unwrap();
 
-        // alice updates turns via PUT without lock_token -> 200, version increments to 2
+        // alice updates turns via PUT -> 200, version increments to 2
         let (st, _, updated) = send(
             &app,
             Method::PUT,
@@ -6000,13 +5574,13 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "alice ro update: {updated}");
+        assert_eq!(st, StatusCode::OK, "alice update: {updated}");
         assert_eq!(updated["version"], 2);
         assert_eq!(updated["title"], "Design walkthrough (v2)");
         assert_eq!(updated["summary"], "Added follow-up");
         assert_eq!(updated["turns"].as_array().unwrap().len(), 2);
 
-        // Gate 2 secret firewall still enforced on ro owner update
+        // Gate 2 secret firewall still enforced on the owner's update
         let (st, _, fw_resp) = send(
             &app,
             Method::PUT,
@@ -6053,7 +5627,7 @@ mod tests {
             assert_eq!(st, StatusCode::FORBIDDEN);
         }
 
-        // workspace admin updates ro session without lock_token -> 200, version increments to 3
+        // workspace admin updates it -> 200, version increments to 3
         let (st, _, admin_updated) = send(
             &app,
             Method::PUT,
@@ -6074,7 +5648,7 @@ mod tests {
         assert_eq!(admin_updated["version"], 3);
         assert_eq!(admin_updated["turns"].as_array().unwrap().len(), 3);
 
-        // global admin updates ro session without lock_token -> 200, version increments to 4
+        // global admin updates it -> 200, version increments to 4
         let (st, _, root_updated) = send(
             &app,
             Method::PUT,
@@ -6090,7 +5664,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "global admin update: {root_updated}");
         assert_eq!(root_updated["version"], 4);
 
-        // Stale expected_version on ro session returns 409 Conflict
+        // Stale expected_version returns 409 Conflict
         let (st, _, conflict) = send(
             &app,
             Method::PUT,
@@ -6578,6 +6152,32 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "retry from have: {ok}");
         assert_eq!(ok["turns"], 3);
+    }
+
+    async fn run_owner_updates_by_id(store: Arc<dyn HubStore>) {
+        let ws = setup_isolated_ws(&store, "byid").await;
+        let alice = issue_test_token(&store, &ws, "alice", Role::Rw).await;
+        let bob = issue_test_token(&store, &ws, "bob", Role::Rw).await;
+        let app = build_router(test_state_with_store(store));
+        let list = format!("/v1/workspaces/{ws}/sessions");
+        let (st, _, made) = send(
+            &app, Method::POST, &list, Some(&alice), None,
+            Some(json!({ "title": "Walkthrough", "summary": "Start", "topics": ["arch"], "turns": [{ "role": "user", "text": "Step 1", "ts": 100 }] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{made}");
+        assert_eq!((&made["title"], &made["summary"], &made["shared_by"]), (&json!("Walkthrough"), &json!("Start"), &json!("alice")));
+        assert_eq!((&made["topics"], &made["version"]), (&json!(["arch"]), &json!(1)));
+        let path = format!("{list}/{}", made["id"].as_str().unwrap());
+        let edit = Some(json!({ "expected_version": 1, "title": "Walkthrough 2" }));
+        let (st, _, _) = send(&app, Method::PUT, &path, Some(&bob), None, edit.clone()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _, updated) = send(&app, Method::PUT, &path, Some(&alice), None, edit.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{updated}");
+        assert_eq!((&updated["title"], &updated["summary"], &updated["version"]), (&json!("Walkthrough 2"), &json!("Start"), &json!(2)));
+        assert_eq!(updated["turns"], made["turns"]);
+        let (st, _, conflict) = send(&app, Method::PUT, &path, Some(&alice), None, edit).await;
+        assert_eq!((st, &conflict["current_version"]), (StatusCode::CONFLICT, &json!(2)));
     }
 
     async fn run_other_member_cannot_overwrite(store: Arc<dyn HubStore>) {
@@ -7688,6 +7288,11 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn owner_updates_by_id() {
+            run_owner_updates_by_id(Arc::new(InMemoryStore::new())).await;
+        }
+
+        #[tokio::test]
         async fn other_member_cannot_overwrite() {
             run_other_member_cannot_overwrite(Arc::new(InMemoryStore::new())).await;
         }
@@ -7768,6 +7373,12 @@ mod tests {
         #[ignore = "needs FRAG_TEST_DATABASE_URL"]
         async fn gap_gives_409() {
             run_gap_gives_409(pg_store().await).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FRAG_TEST_DATABASE_URL"]
+        async fn owner_updates_by_id() {
+            run_owner_updates_by_id(pg_store().await).await;
         }
 
         #[tokio::test]

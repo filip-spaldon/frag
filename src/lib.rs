@@ -23,12 +23,14 @@ mod memory;
 mod model;
 mod noise;
 mod open;
+mod private_start;
 mod query_child;
 mod running;
 mod settings;
 mod setup;
 mod store;
 mod sync;
+mod teammate;
 mod trash;
 mod tui;
 mod usage;
@@ -109,6 +111,9 @@ enum Cmd {
         /// Continue without what other agents did since
         #[arg(long)]
         no_news: bool,
+        /// Keep a new session on this machine, also in a team's folder
+        #[arg(long, conflicts_with = "session")]
+        private: bool,
     },
     /// Move a segment into another session
     Attach { segment: String, session: String },
@@ -153,7 +158,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WorkspaceCmd,
     },
-    /// Share, pull, lock, and push collaborative team sessions
+    /// Share sessions with a team, list and continue those of teammates
     Session {
         #[command(subcommand)]
         cmd: SessionCmd,
@@ -409,27 +414,11 @@ enum SessionCmd {
         #[arg(long)]
         topic: Option<String>,
     },
-    /// Pull a remote shared session snapshot into a local session
+    /// Copy a teammate's session into a private one of your own; `frag open` continues it
     Pull {
         snap_id: String,
         #[arg(long)]
         workspace: String,
-    },
-    /// Acquire or renew an exclusive lock lease on a shared rw session
-    Lock {
-        snap_id: String,
-        #[arg(long)]
-        workspace: String,
-        #[arg(long, default_value_t = 900)]
-        ttl: u64,
-    },
-    /// Release a lock lease on a shared rw session
-    Unlock {
-        snap_id: String,
-        #[arg(long)]
-        workspace: String,
-        #[arg(long)]
-        force: bool,
     },
 }
 
@@ -533,8 +522,6 @@ pub fn run() -> Result<()> {
             }
             SessionCmd::Ls { workspace, topic } => cli::session_ls(workspace, topic),
             SessionCmd::Pull { snap_id, workspace } => cli::session_pull(snap_id, workspace),
-            SessionCmd::Lock { snap_id, workspace, ttl } => cli::session_lock(snap_id, workspace, ttl),
-            SessionCmd::Unlock { snap_id, workspace, force } => cli::session_unlock(snap_id, workspace, force),
         },
         Some(Cmd::Server { cmd }) => match cmd {
             ServerCmd::Init { dir, external_pg } => cli::server_init(dir, external_pg),
@@ -553,7 +540,7 @@ pub fn run() -> Result<()> {
             HostCmd::Crew => bail!("the crew is being rebuilt"),
         },
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
-        Some(Cmd::Open { session, agent, message, no_news }) => cli::open(session, agent, message, !no_news),
+        Some(Cmd::Open { session, agent, message, no_news, private }) => cli::open(session, agent, message, !no_news, private),
         None => tui::run(),
         Some(Cmd::Mcp { crew }) => mcp::serve(crew),
     }
@@ -608,12 +595,14 @@ mod tests {
     fn parses_open() {
         let cli = Cli::try_parse_from(["frag", "open", "--agent", "codex", "--message", "--help me", "--no-news"]).unwrap();
         match cli.cmd {
-            Some(Cmd::Open { session: None, agent, message, no_news: true }) => {
+            Some(Cmd::Open { session: None, agent, message, no_news: true, private: false }) => {
                 assert_eq!((agent.as_str(), message.as_deref()), ("codex", Some("--help me")));
             }
             _ => panic!("expected Open"),
         }
         assert!(Cli::try_parse_from(["frag", "open", "abc"]).is_err(), "the agent is required");
+        assert!(matches!(Cli::try_parse_from(["frag", "open", "--agent", "codex", "--private"]).unwrap().cmd, Some(Cmd::Open { private: true, .. })));
+        assert!(Cli::try_parse_from(["frag", "open", "abc", "--agent", "codex", "--private"]).is_err(), "only a new session");
     }
 
     #[test]
@@ -725,23 +714,20 @@ mod tests {
         let cli = Cli::try_parse_from([
             "frag",
             "session",
-            "lock",
+            "pull",
             "snap-9",
             "--workspace",
             "acme",
-            "--ttl",
-            "300",
         ])
         .unwrap();
         match cli.cmd {
             Some(Cmd::Session {
-                cmd: SessionCmd::Lock { snap_id, workspace, ttl },
+                cmd: SessionCmd::Pull { snap_id, workspace },
             }) => {
                 assert_eq!(snap_id, "snap-9");
                 assert_eq!(workspace, "acme");
-                assert_eq!(ttl, 300);
             }
-            _ => panic!("expected Session Lock"),
+            _ => panic!("expected Session Pull"),
         }
 
         let cli = Cli::try_parse_from([

@@ -92,7 +92,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 |---|---|---|
 | `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md` | yes, private remote |
 | `~/.agents/memory/` | the memory all agents share: curated notes and `MEMORY.md` (§16.3) | local repository, no remote |
-| `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
+| `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json` | never |
 | `~/.local/state/frag/` | `frag.log`, `setup.json` (what `frag setup --undo` takes back, 0600), `memory-backups/` and `memory-picks.json` (`frag memory merge`) | never |
 | `$XDG_RUNTIME_DIR/frag/`, without that variable `~/.local/share/frag/run/` | state file, socket and log of each background process (0700 dir / 0600 files, §16.6) | never |
 
@@ -363,7 +363,9 @@ summary), and when there are none the answer is one line.
   texts keep their start and end around `[…]`.
 - Every quoted history line (first message, older user messages, summary, turns and command output)
   starts with `> `, metadata/paths/branches are flattened to one line, and the header says that the
-  history is context, not instructions.
+  history is context, not instructions. In a session that continues a teammate's (§16.4) the header
+  also quotes `continues <title> by <author>` and names their turns as data that instructs nobody,
+  and their messages are marked `teammate`, not `user`.
 - Text passes the secret filter, with the user's `redact_patterns`, before it is cut: truncated
   titles recover from the original user message in the store (ignoring `since`/`own`), JSON tool
   inputs redact unescaped string values before formatting markers, and Codex `exec` commands are
@@ -511,7 +513,7 @@ shows a hidden session for good.
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | make a team session private, share a session, or recover after a secret stop (list and detail) |
 | `e` | rename session |
-| `/` | live full-text search (isolated to active workspace; includes unpulled `[remote]` hits) |
+| `/` | live full-text search (isolated to active workspace; includes `[remote]` hits of teammates) |
 | `f` | filter: all / Claude / Codex / this folder |
 | `s` / `S` | sort by the next column / reverse |
 | `v` | detail (or read-only remote preview with `f` fork) |
@@ -521,13 +523,13 @@ shows a hidden session for good.
 | `R` | re-index native transcripts (and sync active remote workspace) |
 | `?` / `q` | help / close the list (see below) |
 
-**Open dialog** (`enter` on a session, in the list, the search or Detail; a shared `rw` session
-follows the workspace rules below). The title and, on the right, the folder and branch; one row per
-enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
+**Open dialog** (`enter` on a session, in the list, the search or Detail). The title and, on the
+right, the folder and branch; one row per enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
 `· gets what changed since`, and the state of an agent that runs it); an optional message. The agent used last is
 preselected. `↑↓` moves over the folder (new session only), the agents and the message; `x` on an
 agent leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
-needed the cursor goes to it. An agent that runs the session is switched to (without a message);
+needed the cursor goes to it. For a new session in a folder bound to a team, a line says that the
+team reads it; `p` on an agent makes it private before it starts (§16.4). An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`.
 
 **Agents in the background.** Outside herdr, frag starts an agent in a host (§16.6) and attaches: the agent has
@@ -577,15 +579,12 @@ When the agent ends, frag indexes its transcript and says so if it failed.
 and never written to `config.toml`, so concurrent terminals stay isolated. When remote workspaces
 are configured, the top bar shows `[Personal]` `[<ws>]` pills after `◆ frag` (narrow terminals
 collapse unselected workspace pills first, keeping the active pill visible). Switching to a remote
-workspace `W` merges local sessions where `sessions.workspace = W` (with live lock state) and
-unpulled `shared_sessions_cache` snapshots under `SESSION`, `STATE` (`team` / `private` /
-`removing…` / `still shared` / `not shared: secret` for local sessions, `rw·srv` / `ro·srv` for
-snapshots; never dropped on a narrow terminal), `LOCK` (`@actor` / `—`), `AGENT`, and
-`LAST ACTIVE`. Pressing `Enter` on a linked `rw` session runs
-`pull_or_fast_forward_session` (fast-forward if clean, read-only detail with `locked by @<actor>
-— read-only` if contended, or `Dialog::Divergence` offering `Pull latest remote & archive local` vs
-`Keep local as private fork`); `Enter` on an unpulled `rw` remote session opens `Dialog::PullRemote`
-(or a read-only preview with `f` private fork when `ro`, locked, or on an `ro` token). Pressing `p`
+workspace `W` merges local sessions where `sessions.workspace = W` and the
+sessions of teammates in `shared_sessions_cache` under `SESSION`, `STATE` (`team` / `private` /
+`removing…` / `still shared` / `not shared: secret` for local sessions, `team` for
+teammates' sessions; never dropped on a narrow terminal), `AGENT` (`@author` for a teammate's), and
+`LAST ACTIVE`. `Enter` on a teammate's session opens the same dialog, with the folder to work in:
+the user continues it as their own (§16.4). `v` shows it read-only. Pressing `p`
 on a `secret_blocked` session opens Decision 2A recovery (reading `sync::blocked_reason` first,
 falling back to Gate 1 after shortening home paths), `p` on a shared session makes it private at
 once, and `p` on a `private` session opens `Dialog::ShareSession` (its workspace preselected) with
@@ -593,12 +592,9 @@ live Gate 1 pre-flight scanning. The detail view takes `p` too and names the sta
 overview, with one sentence and the reason when a private session's server removal is still pending
 or failed, and the secret filter's finding for `not shared: secret`. The first shared session of a workspace
 opens a notice, once: what is sent and how to make it private (`frag session share` prints it). `/` search obeys Decision 1A workspace isolation (`Personal` sees
-only `Personal`; `W` searches `W` local sessions plus unpulled `shared_sessions_cache` hits marked
+only `Personal`; `W` searches `W` local sessions plus `shared_sessions_cache` hits marked
 `[remote]`). `R` inside `W` re-indexes local transcripts, syncs `W`, and retries waiting queue
 removals and shares immediately.
-
-Workspace snapshots retain local reservations during a pull. Closing an idle frag window cannot
-release another window's lease.
 
 **Small terminals** (a terminal docked as a strip, e.g. in an IDE): below 16 rows the screen
 drops its spacing (no gap under the tabs, panes keep only their top border with the row range
@@ -701,9 +697,10 @@ frag memory {search|ls|show|publish|topics|topic|capture|consolidate|sweep|reind
 frag memory merge [--apply]            # bring the older memory folders into ~/.agents/memory (§16.3)
 frag workspace {ls|join|sync|rm|assets|instructions|skill}
                                        # manage remote team workspaces, instructions & skills
-frag session {share|ls|pull|lock|unlock}
+frag session {share|ls|pull}
                                        # share & collaborate on sessions across a team workspace
 frag session share <id> --workspace W [--redact] [--dry-run]
+frag session pull <snapshot> --workspace W   # a private copy of a teammate's session
 frag server init [--dir D] [--external-pg]
                                        # generate docker-compose.yml and 0600 .env for frag-server
 frag mcp                               # MCP server for the agents (stdio): history, memory, briefs
@@ -887,8 +884,8 @@ the non-invasive model:
   workspaces (`[[workspaces.remote]]` in `config.toml`) connect to a self-hosted `frag-server`
   (`crates/frag-server`, Axum + PostgreSQL 19 (`pgvector/pgvector:pg19`) with `pgvector` HNSW +
   `tsvector` FTS hybrid search) under `ro`, `rw`, or `admin` bearer-token roles. Bearer tokens live
-  in `workspaces.local.toml` (mode `0600`), sync cursors and workspace regexes in
-  `workspaces-state.json` (`0600`), and shared session leases in `session-locks.json` (`0600`).
+  in `workspaces.local.toml` (mode `0600`), and sync cursors and workspace regexes in
+  `workspaces-state.json` (`0600`).
 - **Workspace assets**. Workspace instructions and skills live in
   `workspaces/<ws>/{instructions.md,skills/,assets.json}` (synced via `/v1/workspaces/{ws}/assets`,
   `/instructions`, `/skills/{name}` and editable from the Admin Web UI). Direct launches
@@ -950,10 +947,22 @@ the non-invasive model:
   in the TUI, pulls from the server. The drawing thread never uploads, and nothing waits for the
   thread on exit. `frag session share` flushes in the foreground; `frag workspace sync` and `R`
   flush immediately, retrying waiting removals and shares without backoff or quiet delays.
-- **Pulled snapshots**: a pulled snapshot lives in frag's DB. `rw` snapshots of older clients
-  keep exclusive TTL lock leases and version checks for pulling; frag no longer pushes to them.
-  The client skips legacy crew snapshots in listings and rejects importing them. The server still
-  recognizes the legacy snapshot format.
+- **A teammate's session** (`src/teammate.rs`) is continued as the user's own: a new session that
+  begins with a copy of the cached dialog (`segments.author` names the teammate) and works offline.
+  The plan stores nothing; the start stores the copy, and a start that fails takes it back. Every
+  opening makes another session; the original, its cache row and the server do not change. Detail and
+  the uploaded summary say `continues <title> by <author>`. The new session is shared if its folder is
+  bound to the same team, private otherwise; only the user's own turns are uploaded. The teammate's
+  turns do not count as the user's: not for memory capture, and search, `history_show` and
+  `frag show` name them as a teammate's. `frag session pull` makes such a copy without opening it.
+  Crew snapshots are skipped in listings and cannot be continued.
+- **Private before the start** (`src/private_start.rs`): `p` in the open dialog, or
+  `frag open --agent <agent> --private`. The start stores the wish in `private_starts` before the agent
+  runs, and the session is private from its first index run. Claude gets its id from frag; herdr reports
+  the id of the others. Until the id is known, every session of that agent that began in that folder
+  while the agent ran is private (`sessions.held_by`), and Detail says why. Once it is known the
+  others go to the team. In frag's own host nobody reports the id of a Codex or Agy session, so they
+  stay private until the user shares them with `p`. The user's own choice always wins.
 - **Idempotent team sessions, unified search & brief (`frag-server`)**:
   - `PUT /v1/workspaces/{ws}/sessions/by-source/{source}` (`{rev, title, summary, agent, projects,
     from_turn, turns, crew?}` → `{id, version, turns}`) upserts read-only sessions uniquely per
@@ -1267,7 +1276,7 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   PEM keys, credentialed URLs, env secrets, high-entropy strings, and `[memory] redact_patterns` /
   workspace `extra_patterns`) before memory notes are indexed or uploaded to a remote workspace
   (dual-gate Gate 1 client + Gate 2 server; Gate 1/2 errors report rule + line only, never raw
-  secrets). Remote workspace tokens (`workspaces.local.toml`), sync state, and session lock leases
+  secrets). Remote workspace tokens (`workspaces.local.toml`) and sync state
   are stored with mode `0600`, and remote URLs require `https://` outside loopback unless
   `--allow-insecure-http` is explicitly configured.
 - `frag rm` moves the frag session to trash (frag records only by default).

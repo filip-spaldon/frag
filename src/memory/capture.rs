@@ -99,12 +99,15 @@ pub fn capture_session_zero_llm(
     if session.status == "trashed" || session.hidden.is_some() {
         return Ok(None);
     }
-    if session.turns < cfg.memory.min_turns as i64 {
+    // A teammate's words are no source for the user's memory.
+    let items = store.own_items(session_id, true)?;
+    let (theirs, segments): (Vec<SegmentRow>, Vec<SegmentRow>) = store.session_segments(session_id)?.into_iter().partition(|s| s.author.is_some());
+    let turns: i64 = segments.iter().map(|s| s.turns).sum();
+    if turns < cfg.memory.min_turns as i64 {
         return Ok(None);
     }
 
     let prev = load_capture_row(store, session_id)?;
-    let items = store.session_items(session_id, true)?;
     if items.is_empty() {
         return Ok(None);
     }
@@ -130,13 +133,12 @@ pub fn capture_session_zero_llm(
 
     if let Some(ref prev_row) = prev
         && max_item_id <= prev_row.last_item_id
-        && session.turns <= prev_row.last_turns
+        && turns <= prev_row.last_turns
         && existing_ep.is_some()
     {
         return Ok(None);
     }
 
-    let segments = store.session_segments(session_id)?;
     let scrubber = privacy::Scrubber::new(&cfg.memory.redact_patterns);
     let short_id = short_session_id(&session.id);
 
@@ -161,7 +163,7 @@ pub fn capture_session_zero_llm(
     }
 
     let git_branch = latest_git_branch(&segments).map(|b| scrub_text(&scrubber, b));
-    let agents = collect_agents(&session, &segments);
+    let agents = collect_agents(&segments);
 
     // Filter out injected harness context and raw reasoning blocks.
     let visible_items: Vec<&ItemRow> = items
@@ -180,7 +182,8 @@ pub fn capture_session_zero_llm(
         &scrubber,
     );
 
-    let raw_title = if !session.title.trim().is_empty() && session.title.trim() != "untitled" {
+    let named_by_other = theirs.iter().any(|s| s.title.as_deref() == Some(&session.title));
+    let raw_title = if !session.title.trim().is_empty() && session.title.trim() != "untitled" && !named_by_other {
         session.title.trim().to_string()
     } else if let Some(ref fp) = first_prompt {
         truncate_chars(fp, 80)
@@ -191,7 +194,7 @@ pub fn capture_session_zero_llm(
     let description = first_prompt
         .as_deref()
         .map(|fp| truncate_chars(fp, 160))
-        .unwrap_or_else(|| format!("Session {short_id} ({} turns)", session.turns));
+        .unwrap_or_else(|| format!("Session {short_id} ({turns} turns)"));
 
     let episode_path = match existing_ep {
         Some(path) => path,
@@ -241,7 +244,7 @@ pub fn capture_session_zero_llm(
     let body = render_episode_body(EpisodeBodyArgs {
         title: &title,
         short_id: &short_id,
-        turns: session.turns,
+        turns,
         agents: &agents,
         proj_slug: if is_global { "global" } else { &proj_slug },
         cwd: &scrubbed_cwd,
@@ -267,7 +270,7 @@ pub fn capture_session_zero_llm(
                last_item_id = excluded.last_item_id,
                last_turns = excluded.last_turns,
                episode_path = excluded.episode_path",
-            params![session.id, max_item_id, session.turns, ep_path_str],
+            params![session.id, max_item_id, turns, ep_path_str],
         )?;
         tx.commit()?;
     }
@@ -298,20 +301,20 @@ pub fn capture_all_pending(
     let pending: Vec<PendingSession> = {
         let mut st = store.conn.prepare(
             "SELECT s.id,
-                    COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) AS total_turns,
+                    COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) AS total_turns,
                     mc.method
              FROM sessions s
              LEFT JOIN memory_capture mc ON mc.session_id = s.id
              WHERE s.status != 'trashed'
                AND s.hidden IS NULL
-               AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?1
+               AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) >= ?1
                AND (
                  mc.session_id IS NULL
                  OR mc.episode_path IS NULL
-                 OR COALESCE((SELECT MAX(i.id) FROM items i JOIN segments g ON g.id = i.segment_id WHERE g.session_id = s.id), 0) > mc.last_item_id
-                 OR COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) > mc.last_turns
+                 OR COALESCE((SELECT MAX(i.id) FROM items i JOIN segments g ON g.id = i.segment_id WHERE g.session_id = s.id AND g.author IS NULL), 0) > mc.last_item_id
+                 OR COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) > mc.last_turns
                  OR (?2 = 1 AND mc.method != 'llm'
-                     AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?3)
+                     AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) >= ?3)
                )
              ORDER BY s.updated_at DESC, s.id ASC",
         )?;
@@ -477,7 +480,7 @@ pub fn extract_session_llm(
         index::sync(store, paths, cfg)?;
     }
 
-    let items = store.session_items(session_id, true)?;
+    let items = store.own_items(session_id, true)?;
     if items.is_empty() {
         report.skipped += 1;
         return Ok(report);
@@ -523,7 +526,8 @@ pub fn extract_session_llm(
     );
 
     if !dry_run {
-        record_llm_capture_watermark(store, &session.id, max_item_id, session.turns)?;
+        let turns = store.session_segments(session_id)?.iter().filter(|s| s.author.is_none()).map(|s| s.turns).sum();
+        record_llm_capture_watermark(store, &session.id, max_item_id, turns)?;
     }
 
     Ok(report)
@@ -1117,10 +1121,7 @@ fn latest_git_branch(segments: &[SegmentRow]) -> Option<&str> {
         .map(|(_, b)| b)
 }
 
-fn collect_agents(session: &SessionRow, segments: &[SegmentRow]) -> Vec<AgentKind> {
-    if !session.chain.is_empty() {
-        return session.chain.clone();
-    }
+fn collect_agents(segments: &[SegmentRow]) -> Vec<AgentKind> {
     segments.iter().map(|s| s.agent).collect()
 }
 
@@ -2924,7 +2925,7 @@ mod tests {
         crate::config::save_workspace_token(&paths, "team-a", "frag_ws_team_a").unwrap();
 
         let sid = store
-            .create_session_in("Team WAL discussion", &cwd, "frag", "team-a", "rw")
+            .create_session_in("Team WAL discussion", &cwd, "frag", "team-a", "ro")
             .unwrap();
         let meta = SegmentMeta { title: Some("Team WAL discussion".into()), ..Default::default() };
         let seg = store

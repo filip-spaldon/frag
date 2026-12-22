@@ -13,10 +13,10 @@ CREATE TABLE sessions (
   workspace           TEXT NOT NULL DEFAULT 'personal',
   share_mode          TEXT NOT NULL DEFAULT 'private',
   remote_snap_id      TEXT,
-  remote_version      INTEGER NOT NULL DEFAULT 0,
-  last_synced_item_id INTEGER NOT NULL DEFAULT 0,
   sync_status         TEXT NOT NULL DEFAULT '',
-  redact_on_push      INTEGER NOT NULL DEFAULT 0
+  redact_on_push      INTEGER NOT NULL DEFAULT 0,
+  -- The private start (`private_starts`) this session may have come from: not shared until frag knows.
+  held_by             INTEGER
 );
 CREATE TABLE segments (
   id               TEXT PRIMARY KEY,
@@ -40,6 +40,8 @@ CREATE TABLE segments (
   io_chars         INTEGER NOT NULL DEFAULT 0,
   turns            INTEGER NOT NULL DEFAULT 0,
   source           TEXT,
+  -- The teammate who wrote it: a copy of their shared session. NULL is the user's own.
+  author           TEXT,
   UNIQUE (agent, native_id)
 );
 CREATE INDEX segments_session ON segments(session_id, position);
@@ -197,9 +199,7 @@ CREATE TABLE shared_sessions_cache (
   summary         TEXT NOT NULL DEFAULT '',
   topics_json     TEXT NOT NULL DEFAULT '[]',
   shared_by       TEXT NOT NULL DEFAULT '',
-  access_mode     TEXT NOT NULL DEFAULT 'ro' CHECK (access_mode IN ('ro','rw')),
-  locked_by       TEXT,
-  lock_expires_at INTEGER,
+  agent           TEXT NOT NULL DEFAULT '',
   version         INTEGER NOT NULL DEFAULT 1,
   turns_json      TEXT NOT NULL DEFAULT '[]',
   tools_included  INTEGER NOT NULL DEFAULT 0,
@@ -260,6 +260,16 @@ CREATE TABLE starts (
   workspace TEXT NOT NULL DEFAULT 'personal',
   started_at INTEGER NOT NULL,
   recorded_at INTEGER NOT NULL
+);
+-- A start of a new session the user wanted private. Kept, as its session may be indexed much later.
+CREATE TABLE private_starts (
+  id INTEGER PRIMARY KEY,
+  agent TEXT NOT NULL, native_id TEXT,
+  cwd TEXT NOT NULL,
+  before TEXT NOT NULL DEFAULT '[]',
+  started_at INTEGER NOT NULL,
+  -- The row of `starts` while the agent runs, and when it was seen to be gone.
+  start TEXT, ended_at INTEGER
 );
 CREATE TABLE outbox (
   workspace TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('session','note')), key TEXT NOT NULL,

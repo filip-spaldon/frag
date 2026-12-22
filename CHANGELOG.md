@@ -65,6 +65,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   `workspace_session_read`, and `frag mcp --session/--workspace`.
 
 ### Fixed
+- Failed commands of Codex are marked as failed in the history (MCP, `frag show`, TUI) and count as
+  errors in memory capture.
 - Note search in a team workspace no longer returns shared sessions as notes.
 - CI: git-mode test fixtures get a Git identity, macOS uses a short canonical `TMPDIR`, and the
   process test no longer reads `/proc`.

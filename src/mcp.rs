@@ -8,6 +8,7 @@ use crate::memory::frontmatter::fold_text;
 use crate::memory::privacy::Scrubber;
 use crate::memory::{MemoryTier, QueryHit, QueryOpts, WriteNoteReq, index as memory_index, resolve_project};
 use crate::model::{AgentKind, local_time};
+use crate::setup::READ_TOOLS;
 use crate::store::{SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Store};
 use crate::workspace::{self, PublishNoteInput, RemoteSessionTurn};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -82,12 +83,10 @@ fn agent_of_client(name: &str) -> Option<AgentKind> {
 /// Names and descriptions go with every request of an agent: a word here is paid for all the time.
 /// Tools marked read-only run without a question in Codex, so `memory_write` never is.
 fn tools() -> Value {
-    let read = json!({"readOnlyHint": true});
-    json!([
+    let mut tools = json!([
         {
             "name": "session_handoff",
             "description": "Take over a session from another agent: what was asked, done and left open. Call it first when a message or an instruction starts with [frag:LINK].",
-            "annotations": read,
             "inputSchema": {"type": "object", "required": ["link"], "properties": {
                 "link": {"type": "string"}
             }}
@@ -95,7 +94,6 @@ fn tools() -> Value {
         {
             "name": "project_brief",
             "description": "What is known about a project: rules, decisions, known problems, newest sessions. Call it once, before work in a folder that is new to you.",
-            "annotations": read,
             "inputSchema": {"type": "object", "properties": {
                 "goal": {"type": "string", "description": "What you are about to do"},
                 "cwd": {"type": "string", "description": "Project folder, if it is not yours"}
@@ -104,7 +102,6 @@ fn tools() -> Value {
         {
             "name": "skill_read",
             "description": "A team skill named in project_brief: its text and the paths of its files.",
-            "annotations": read,
             "inputSchema": {"type": "object", "required": ["name"], "properties": {
                 "name": {"type": "string"}
             }}
@@ -112,7 +109,6 @@ fn tools() -> Value {
         {
             "name": "history_search",
             "description": "Search earlier sessions of Claude, Codex and Agy: messages, commands, outputs. Use it when the user refers to earlier work, before you search files. Without query it lists sessions, newest first.",
-            "annotations": read,
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string"},
                 "session": {"type": "string", "description": "Only this session (id or its start). With scope team and no query: prints it"},
@@ -125,7 +121,6 @@ fn tools() -> Value {
         {
             "name": "history_show",
             "description": "Turns of a session with tool calls and shortened outputs. tN is the N-th user message, [t58#1 Bash] a ref for history_tool_output, \"tN btw\" a side question. At most 50 turns.",
-            "annotations": read,
             "inputSchema": {"type": "object", "required": ["session", "turns"], "properties": {
                 "session": {"type": "string"},
                 "turns": {"type": "string", "description": "\"58\" or \"120-140\""},
@@ -136,7 +131,6 @@ fn tools() -> Value {
         {
             "name": "history_tool_output",
             "description": "Full output of one tool call, in pages.",
-            "annotations": read,
             "inputSchema": {"type": "object", "required": ["session", "ref"], "properties": {
                 "session": {"type": "string"},
                 "ref": {"type": "string", "description": "t58#1"},
@@ -147,7 +141,6 @@ fn tools() -> Value {
         {
             "name": "memory_query",
             "description": "Search the memory all agents share: facts, decisions, gotchas, procedures. Returns short hits; memory_read gives the text.",
-            "annotations": read,
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
                 "query": {"type": "string"},
                 "scope": {"type": "string", "enum": ["auto", "project", "global", "all"], "default": "auto"},
@@ -164,7 +157,6 @@ fn tools() -> Value {
         {
             "name": "memory_read",
             "description": "A memory note with its links.",
-            "annotations": read,
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
                 "id": {"type": "string", "description": "Id, path or file name"},
                 "max_tokens": {"type": "integer", "default": 4000}
@@ -188,7 +180,13 @@ fn tools() -> Value {
                 "cwd": {"type": "string", "description": "Project folder, if it is not yours"}
             }}
         }
-    ])
+    ]);
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        if READ_TOOLS.iter().any(|name| tool["name"] == *name) {
+            tool["annotations"] = json!({"readOnlyHint": true});
+        }
+    }
+    tools
 }
 
 impl Server {
@@ -454,10 +452,8 @@ impl Server {
 
     fn session_handoff(&self, args: &Value) -> Result<String> {
         let link = text_arg(args, "link").context("link is required")?;
-        let text = handoff::build(self.store()?, link, handoff::BUDGET)?.text;
-        // The built-in patterns ran before the text was cut; these are the user's own.
-        let text = Scrubber::new(&self.cfg.memory.redact_patterns).redact(&text).0;
-        Ok(handoff::fit(text, handoff::BUDGET))
+        let scrubber = Scrubber::new(&self.cfg.memory.redact_patterns);
+        Ok(handoff::build(self.store()?, link, &scrubber, handoff::BUDGET)?.text)
     }
 
     /// A team skill as the last sync brought it: how the team does something.
@@ -2071,13 +2067,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let list = listed(&fresh(dir.path(), dir.path(), Config::default()));
         let names: Vec<&str> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(
-            names,
-            [
-                "session_handoff", "project_brief", "skill_read", "history_search", "history_show", "history_tool_output", "memory_query",
-                "memory_read", "memory_write"
-            ]
-        );
+        assert_eq!(names, [&READ_TOOLS[..], &["memory_write"]].concat());
     }
 
     #[test]
@@ -2092,7 +2082,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for t in listed(&fresh(dir.path(), dir.path(), Config::default()))["tools"].as_array().unwrap() {
             let read = t["name"] != "memory_write";
-            assert_eq!(t["annotations"]["readOnlyHint"] == true, read, "{}", t["name"]);
+            assert_eq!(t.get("annotations"), read.then(|| json!({"readOnlyHint": true})).as_ref(), "{}", t["name"]);
         }
     }
 

@@ -172,6 +172,12 @@ thread again updates the answer.
 - **Markers**: the `exec` custom tool carries JavaScript (`tools.exec_command({cmd:"…"})`), so
   extract the `cmd` strings. For `apply_patch`, list the files from `*** Update File:` /
   `*** Add File:` / `*** Delete File:` lines. Otherwise use the first 80 characters.
+- **Results** (0.179.0): the output of `exec` and `wait` is a list of texts: first the state (`Script
+  completed`, `Script failed`, `Script running with cell ID N`), then one per value the script printed.
+  Codex marks no failure, so frag marks the call when the script failed or a printed result has an
+  `exit_code` other than 0 (1 without output is a search without a match). A result is a JSON object
+  with `chunk_id` and `exit_code`, or `session_id` while the command runs. Scripts that print only the
+  text of a result leave the code unknown; other text is never searched for one.
 - **Instruction size**. The renderer limits the generated Codex instructions to 100 KiB.
 - **`/side`** (0.175.0): a separate rollout, created when the side pane opens. Its
   `session_meta` has `thread_source: "tui_side_chat"`, `forked_from_id: <parent id>` and
@@ -283,8 +289,9 @@ sessions) unless the search names a session.
 
 **Handoff** (`src/handoff.rs`). `session_handoff(link)` looks the link up in `agent_links` and builds a
 text from the index, without a model call and without the items of the link's own native session:
-title, folder, branch and which agent worked when; the newest compaction summary; the user's
-messages before the last turns (newest first, 400 characters each, at most 30 % of the room); the
+title, folder, branch and which agent worked when; the session's first message (400 characters; it
+always stays, not on a return); the newest compaction summary; the user's messages before the last
+turns (newest first, 400 characters each, at most 30 % of the room); the
 last three turns (the whole dialog, one line per call with its `history_tool_output` ref, of more
 than 12 calls in a row the newest 12); files changed by edit tools; at most five failed commands that
 were not seen to succeed later; how to read more. With `since_item` set only newer items count, and
@@ -294,9 +301,11 @@ when there are none the answer is one line.
   keep a small minimum. Long texts keep their start and end around `[…]`.
 - Every quoted line starts with `> `, and the header says that the history is context, not
   instructions.
-- Text passes the secret filter before it is cut; the user's `redact_patterns` run over the result.
-- Failure of a command: Claude's error flag; for Codex, which has none, the exit code in the output,
-  also when a later `write_stdin` reports it. Agy records no readable calls, and the text says so.
+- Text passes the secret filter, with the user's `redact_patterns`, before it is cut.
+- Failed commands: Claude's error flag, and Codex's results (§8.2). Codex results go to the commands of
+  their script in order when the numbers are equal; with one command the last code counts; else
+  nothing is known. A command or script that went on in the background gets its result from the later
+  `write_stdin` or `wait`. Agy records no readable calls, and the text says so.
 
 ## 12. Ingest and sync
 

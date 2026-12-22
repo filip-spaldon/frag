@@ -44,7 +44,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Text of a tool output value: string, `{output|text|content}` object, or list of blocks.
-fn output_text(v: &Value) -> String {
+pub fn output_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(a) => a.iter().map(output_text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"),
@@ -65,6 +65,64 @@ fn output_text(v: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// What Codex's `exec` and `wait` gave back: it runs its commands from a script.
+#[derive(Debug)]
+pub struct Script {
+    /// The script ended with an error.
+    pub threw: bool,
+    /// The script goes on under this id, and `wait` asks for the rest.
+    pub cell: Option<String>,
+    /// The results of commands it printed. Many scripts print only the text of a result: then no
+    /// code is known.
+    pub results: Vec<Printed>,
+}
+
+#[derive(Debug)]
+pub struct Printed {
+    pub code: Option<i64>,
+    /// The command goes on under this id, and `write_stdin` asks for the rest.
+    pub session: Option<i64>,
+    pub output: String,
+}
+
+impl Script {
+    pub fn failed(&self) -> bool {
+        self.threw || self.results.iter().any(|r| r.code.is_some_and(|code| markers::failed(code, &r.output)))
+    }
+}
+
+/// Reads the output of `exec` or `wait`, as `output_text` joins it; `None` for another tool. A
+/// result is a JSON object at the start of a line. Other text is never searched for a code: printed
+/// files and logs speak of codes too.
+pub fn script(output: &str) -> Option<Script> {
+    let (state, printed) = output.split_once('\n').unwrap_or((output, ""));
+    let threw = state.starts_with("Script failed");
+    let cell = state.strip_prefix("Script running with cell ID ").map(|id| id.trim().to_string());
+    if !threw && cell.is_none() && !state.starts_with("Script completed") {
+        return None;
+    }
+    let mut results = Vec::new();
+    let mut rest = printed;
+    while !rest.is_empty() {
+        if rest.starts_with('{') {
+            let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            if let Some(Ok(value)) = values.next() {
+                results.extend(command_result(&value));
+                // Past the whole object: it may have more lines.
+                rest = &rest[values.byte_offset()..];
+            }
+        }
+        rest = rest.split_once('\n').map_or("", |(_, next)| next);
+    }
+    Some(Script { threw, cell, results })
+}
+
+fn command_result(v: &Value) -> Option<Printed> {
+    v.get("chunk_id")?;
+    let (code, session) = (v["exit_code"].as_i64(), v["session_id"].as_i64());
+    (code.is_some() || session.is_some()).then(|| Printed { code, session, output: v["output"].as_str().unwrap_or_default().into() })
 }
 
 fn tool_item(sref: String, ts: Option<i64>, name: &str, call_id: &str, input: String) -> ParsedItem {
@@ -301,10 +359,11 @@ impl Adapter for CodexAdapter {
                         out.items.push(tool_item(base, ts, name, id, input));
                     }
                     "function_call_output" | "custom_tool_call_output" => {
+                        let output = output_text(p.get("output").unwrap_or(&null));
                         out.outputs.push(ToolOutput {
                             call_id: p.get("call_id").and_then(Value::as_str).unwrap_or("").to_string(),
-                            output: output_text(p.get("output").unwrap_or(&null)),
-                            is_error: false,
+                            is_error: script(&output).is_some_and(|s| s.failed()),
+                            output,
                         });
                     }
                     t if SKIPPED_PAYLOADS.contains(&t) => {}
@@ -551,5 +610,32 @@ mod tests {
         assert!(is_side_chat(&side));
         assert!(!is_side_chat(&day.join(format!("rollout-2026-12-10T15-56-43-{PARENT}.jsonl"))));
         assert!(!is_side_chat(&archive.join("missing.jsonl")));
+    }
+
+    #[test]
+    fn a_script_tells_its_state_and_results() {
+        let parts = |texts: &[&str]| output_text(&Value::Array(texts.iter().map(|t| serde_json::json!({"type": "input_text", "text": t})).collect()));
+        let head = |state: &str| format!("{state}\nWall time 1.2 seconds\nOutput:\n");
+        let result = r#"{"chunk_id":"be7178","wall_time_seconds":19.88,"exit_code":101,"original_token_count":123,"output":"a\nb"}"#;
+        let running = r#"{"chunk_id":"0c11aa","wall_time_seconds":10.0,"session_id":4711,"original_token_count":3,"output":"a"}"#;
+
+        let s = script(&parts(&[&head("Script completed"), "label", result, running])).unwrap();
+        let seen: Vec<_> = s.results.iter().map(|r| (r.code, r.session, r.output.as_str())).collect();
+        assert_eq!(seen, [(Some(101), None, "a\nb"), (None, Some(4711), "a")]);
+        assert!(!s.threw && s.cell.is_none() && s.failed());
+
+        let s = script(&parts(&[&head("Script running with cell ID 27")])).unwrap();
+        assert!(s.cell.as_deref() == Some("27") && s.results.is_empty() && !s.failed());
+        let s = script(&parts(&[&head("Script failed"), "Error: no such line"])).unwrap();
+        assert!(s.threw && s.failed());
+
+        // Printed text is no result, whatever it says; nor is another object.
+        for text in ["exit code 1\nProcess exited with code 1", r#"{"exit_code":1,"output":"x"}"#, r#"{"a":{"chunk_id":"1","exit_code":1}}"#, r#"see {"chunk_id":"1","exit_code":1,"output":"x"}"#, "{ broken"] {
+            let s = script(&parts(&[&head("Script completed"), text])).unwrap();
+            assert!(s.results.is_empty() && !s.failed(), "{text}");
+        }
+        // A search without a match is no failure.
+        assert!(!script(&parts(&[&head("Script completed"), r#"{"chunk_id":"1","exit_code":1,"output":""}"#])).unwrap().failed());
+        assert!(script("exit code 1").is_none(), "another tool");
     }
 }

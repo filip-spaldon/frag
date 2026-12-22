@@ -16,7 +16,10 @@ CREATE TABLE sessions (
   sync_status         TEXT NOT NULL DEFAULT '',
   redact_on_push      INTEGER NOT NULL DEFAULT 0,
   -- The private start (`private_starts`) this session may have come from: not shared until frag knows.
-  held_by             INTEGER
+  held_by             INTEGER,
+  -- The folder and start time the hold was decided by; what the session says later does not count.
+  held_cwd            TEXT,
+  held_since          INTEGER
 );
 CREATE TABLE segments (
   id               TEXT PRIMARY KEY,

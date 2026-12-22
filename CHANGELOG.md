@@ -5,6 +5,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- A session held back by a private start is no longer shared because its agent changed folder, and
+  one you trashed meanwhile is never shared.
+- A teammate's words are quoted and named as data also in the history tools and `frag show`; their
+  tool turns stay tool turns, and the summary of a continued session counts only your own turns.
 - A session started as new in a herdr tab is found again by its session: no second start, a warning
   outside herdr, and native deletion is refused while the tab runs it.
 - A new agent is no longer matched to the session another agent took over.

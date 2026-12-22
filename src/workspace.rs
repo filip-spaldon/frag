@@ -2312,7 +2312,7 @@ pub(crate) fn build_session_turns_from_store(
     let items = store.own_items(sid, false)?;
     // The part of a teammate is on the server under their name.
     let (from, asked) = match crate::teammate::line_of(&store.session_segments(sid)?) {
-        Some(line) => (line, items.iter().map(|i| i.turn).collect::<HashSet<_>>().len() as i64),
+        Some(line) => (line, store.session_segments(sid)?.iter().filter(|s| s.author.is_none()).map(|s| s.turns).sum()),
         None => (sess.title.clone(), sess.turns),
     };
     let mut turns = Vec::new();

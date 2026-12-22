@@ -1293,7 +1293,9 @@ impl Store {
     pub fn set_status(&self, session_id: &str, status: &str) -> Result<()> {
         let trashed_at = (status == "trashed").then(now_ms);
         self.conn.execute(
-            "UPDATE sessions SET status=?2, trashed_at=?3, updated_at=?4 WHERE id=?1",
+            // A trashed session stays private: a start found later does not share it.
+            "UPDATE sessions SET status=?2, trashed_at=?3, updated_at=?4,
+                 held_by=CASE WHEN ?2='trashed' THEN NULL ELSE held_by END WHERE id=?1",
             params![session_id, status, trashed_at, now_ms()],
         )?;
         Ok(())

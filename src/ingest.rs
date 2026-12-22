@@ -232,7 +232,7 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
             Some(claim) => {
                 store.set_session_workspace(&session_id, &ws, "private")?;
                 if let Claim::MayBe(start) = claim {
-                    private_start::hold(store, &session_id, start)?;
+                    private_start::hold(store, &session_id, start, Path::new(cwd), started)?;
                 }
             }
         }

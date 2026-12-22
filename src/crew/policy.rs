@@ -316,16 +316,19 @@ fn parse_plain(text: &str) -> Option<Vec<Simple>> {
     list(text, false)
 }
 
-/// The words of a text that is one plain command, without options and assignments, at most two:
-/// the program and what it does. None for any other text.
+/// The words of a text that is one plain command, without options and assignments. None for any
+/// other text, and for a command that only shows what it would do.
 pub(super) fn program_words(line: &str) -> Option<Vec<String>> {
     let commands = parse_plain(line)?;
     let [command] = &commands[..] else { return None };
     let assignment = |word: &str| word.split_once('=')
         .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    let words = command.words.iter().map(|word| word.text.as_str())
-        .filter(|word| !word.starts_with('-') && !assignment(word));
-    let words: Vec<String> = words.take(2).map(str::to_string).collect();
+    let shows = ["--no-run", "--dry-run", "--list", "--collect-only", "--help", "--version", "-h", "-V"];
+    if command.words.iter().any(|word| shows.contains(&word.text.as_str())) {
+        return None;
+    }
+    let words: Vec<String> = command.words.iter().map(|word| word.text.as_str())
+        .filter(|word| !word.starts_with('-') && !assignment(word)).map(str::to_string).collect();
     (!words.is_empty()).then_some(words)
 }
 

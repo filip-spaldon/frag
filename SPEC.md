@@ -742,10 +742,10 @@ Results (`src/crew/report.rs`, not wired yet). A role's report has a status (`do
 `blocked`), what it did and did not, why, its checks and what it waits for; without one its last
 message is a `partial` report. frag adds what it saw: changed files, moved refs, commands whose last
 run failed (with the last 600 characters of output; a command that only reads is not listed),
-refused permissions and background tasks. A failed command is passed later when a command with the
-same program and subcommand (the first two words that are not options or assignments, in a single
-plain command) succeeds after it in the same folder: it is no open item, and the Coordinator gets it
-as one line after the changed files. A failure that looks like a sandbox refusal (`Read-only file
+refused permissions and background tasks. A failed command is passed later when the
+same command, or the same one with fewer last words (`cargo test` after `cargo test foo`; options do
+not count), succeeds after it in the same folder: it is no open item, and the Coordinator gets it as
+one line after the changed files. A failure that looks like a sandbox refusal (`Read-only file
 system`, `Operation not permitted`, `Permission denied`, name resolution) is cleared only by the
 success of the same line. Open items are a status other than `done`, work not done,
 failed commands, unsolved refusals (not those of the role's own `access`) and what the role still

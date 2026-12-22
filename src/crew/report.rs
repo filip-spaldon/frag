@@ -100,15 +100,17 @@ pub struct Facts {
 
 impl Facts {
     /// Notes the end of a command: a failure stays until the same line succeeds. A later success of
-    /// the same program and subcommand in the same folder marks it as passed later, unless a sandbox
-    /// refused it. A command that only reads is not listed, as a search that finds nothing also ends
+    /// the same command without its last words, in the same folder, marks it as passed later, unless a
+    /// sandbox refused it. A command that only reads is not listed, as a search that finds nothing also ends
     /// with an error.
     pub fn ran(&mut self, line: &str, cwd: &Path, project: &Path, exit: i32, output: &str) {
         self.failed.retain(|failed| failed.line != line);
         if exit == 0 {
             let Some(words) = program_words(line) else { return };
+            // At least as wide: `cargo test` covers `cargo test foo`, but `cargo test bar` and `cargo` do not.
+            let covers = |failed: &[String]| failed == words || words.len() > 1 && failed.starts_with(&words);
             let similar = self.failed.iter_mut().filter(|failed| !failed.refused && failed.cwd == cwd);
-            for failed in similar.filter(|failed| program_words(&failed.line).as_ref() == Some(&words)) {
+            for failed in similar.filter(|failed| program_words(&failed.line).is_some_and(|failed| covers(&failed))) {
                 failed.passed_later = Some(words.join(" "));
             }
         } else if classify(&Request { kind: Kind::Command(line), cwd, project }) != Class::Read {
@@ -365,7 +367,7 @@ mod tests {
         ran(&mut result.facts, "bash -lc 'npm run lint -- --fix'", 1, "");
         ran(&mut result.facts, "cargo build", 101, "error");
         ran(&mut result.facts, "RUST_BACKTRACE=1 cargo --locked test", 0, "ok");
-        ran(&mut result.facts, "npm run other", 0, "");
+        ran(&mut result.facts, "npm run lint", 0, "");
         assert_eq!(result.open_items().len(), 1, "{:?}", result.open_items());
         assert!(result.open_items()[0].contains("cargo build"));
         result.facts.changed.push(ChangedFile { path: "src/lib.rs".into(), status: 'M', added: 1, removed: 0, named: true, undo: Undo::Yes });
@@ -374,7 +376,7 @@ mod tests {
         let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}\n{text}"));
         assert!(at("src/lib.rs") < at("failed first, a later cargo test passed: cargo test foo\n"));
         assert!(at("passed: cargo test foo") < at("moved refs"));
-        assert!(at("failed first, a later npm run passed: bash -lc") > 0);
+        assert!(at("failed first, a later npm run lint passed: bash -lc") > 0);
         ran(&mut result.facts, "cargo build", 0, "");
         assert!(result.finished());
     }
@@ -395,7 +397,7 @@ mod tests {
     #[test]
     fn only_a_similar_command_in_the_same_folder_passes_it() {
         let project = Path::new("/nonexistent/project");
-        for later in ["cargo build", "cargo", "cargo test | tail", "cargo test && true", "make test"] {
+        for later in ["cargo build", "cargo", "cargo test bar", "cargo test --no-run", "cargo test | tail", "cargo test && true", "make test"] {
             let mut facts = Facts::default();
             ran(&mut facts, "cargo test foo", 101, "");
             ran(&mut facts, later, 0, "");

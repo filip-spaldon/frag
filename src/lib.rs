@@ -25,6 +25,7 @@ mod query_child;
 mod settings;
 mod setup;
 mod store;
+mod sync;
 mod trash;
 mod tui;
 mod usage;
@@ -150,8 +151,12 @@ enum Cmd {
     },
     /// Keep the index live (long-running)
     Watch,
-    /// Setup rebuild status
-    Setup,
+    /// Register frag in the agents' own configs: shows each change and asks first
+    Setup {
+        /// Take back what setup added
+        #[arg(long)]
+        undo: bool,
+    },
     /// One running agent or crew; started by frag itself (`host::spawn`)
     #[command(hide = true)]
     Host {
@@ -267,6 +272,11 @@ enum MemoryCmd {
         #[arg(long)]
         apply: bool,
     },
+    /// Merge the older memory folders into ~/.agents/memory (report only unless --apply is passed)
+    Merge {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Rebuild the memory SQLite FTS5 index from Markdown files
     Reindex,
     /// Print memory index statistics and broken wikilinks
@@ -358,17 +368,11 @@ enum WorkspaceSkillCmd {
 
 #[derive(Subcommand)]
 enum SessionCmd {
-    /// Share a local session snapshot to a remote workspace
+    /// Share a local session with a remote workspace; it is kept up to date
     Share {
         sid: String,
         #[arg(long)]
         workspace: String,
-        #[arg(long, default_value = "ro")]
-        mode: String,
-        #[arg(long = "topic", value_delimiter = ',')]
-        topic: Vec<String>,
-        #[arg(long)]
-        include_tools: bool,
         #[arg(long)]
         redact: bool,
         #[arg(long)]
@@ -402,16 +406,6 @@ enum SessionCmd {
         workspace: String,
         #[arg(long)]
         force: bool,
-    },
-    /// Push updated turns from a locked local session back to a shared rw session (or recover a secret_blocked first push)
-    Push {
-        snap_id: String,
-        #[arg(long)]
-        workspace: String,
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long)]
-        redact: bool,
     },
 }
 
@@ -477,6 +471,7 @@ pub fn run() -> Result<()> {
             MemoryCmd::Capture { session, all, llm, dry_run, quiet } => cli::memory_capture(session, all, llm, dry_run, quiet),
             MemoryCmd::Consolidate { project, llm, dry_run } => cli::memory_consolidate(project, llm, dry_run),
             MemoryCmd::Sweep { apply } => cli::memory_sweep(apply),
+            MemoryCmd::Merge { apply } => cli::memory_merge(apply),
             MemoryCmd::Reindex => cli::memory_reindex(),
             MemoryCmd::Stats => cli::memory_stats(),
         },
@@ -507,25 +502,22 @@ pub fn run() -> Result<()> {
             },
         },
         Some(Cmd::Session { cmd }) => match cmd {
-            SessionCmd::Share { sid, workspace, mode, topic, include_tools, redact, dry_run } => {
+            SessionCmd::Share { sid, workspace, redact, dry_run } => {
                 cli::session_share(workspace::ShareSessionOpts {
-                    session: sid, workspace, mode, topics: topic, include_tools, redact, dry_run,
+                    session: sid, workspace, redact, dry_run,
                 })
             }
             SessionCmd::Ls { workspace, topic } => cli::session_ls(workspace, topic),
             SessionCmd::Pull { snap_id, workspace } => cli::session_pull(snap_id, workspace),
             SessionCmd::Lock { snap_id, workspace, ttl } => cli::session_lock(snap_id, workspace, ttl),
             SessionCmd::Unlock { snap_id, workspace, force } => cli::session_unlock(snap_id, workspace, force),
-            SessionCmd::Push { snap_id, workspace, session, redact } => {
-                cli::session_push(snap_id, workspace, session, redact)
-            }
         },
         Some(Cmd::Server { cmd }) => match cmd {
             ServerCmd::Init { dir, external_pg } => cli::server_init(dir, external_pg),
         },
         Some(Cmd::Doctor { protected }) => doctor::run(protected),
         Some(Cmd::Watch) => cli::watch(),
-        Some(Cmd::Setup) => setup::cmd(),
+        Some(Cmd::Setup { undo }) => setup::cmd(undo),
         Some(Cmd::Host { dir, id, cmd }) => match cmd {
             HostCmd::Agent { session, link, agent, title, rows, cols, command } => {
                 let agent = agent.map(|a| model::AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}'"))).transpose()?;
@@ -669,11 +661,6 @@ mod tests {
             "sess-1",
             "--workspace",
             "acme",
-            "--mode",
-            "rw",
-            "--topic",
-            "deploy",
-            "--include-tools",
             "--redact",
             "--dry-run",
         ])
@@ -684,18 +671,12 @@ mod tests {
                     SessionCmd::Share {
                         sid,
                         workspace,
-                        mode,
-                        topic,
-                        include_tools,
                         redact,
                         dry_run,
                     },
             }) => {
                 assert_eq!(sid, "sess-1");
                 assert_eq!(workspace, "acme");
-                assert_eq!(mode, "rw");
-                assert_eq!(topic, vec!["deploy"]);
-                assert!(include_tools);
                 assert!(redact);
                 assert!(dry_run);
             }

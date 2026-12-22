@@ -1,7 +1,6 @@
 //! Known places outside a project, where programs keep their settings.
 
-use crate::fs_safe::private;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,26 +9,42 @@ pub fn places(home: &Path) -> Vec<PathBuf> {
     vec![home.join(".config"), home.join(".local/bin"), home.join(".agents"), home.into(), "/usr/local".into()]
 }
 
-/// The files in the known places, and the folders and files they were found under: a symlink to something in the
-/// home (dotfiles) is followed. A place with more than `max` files is left out.
-pub(super) fn scan(home: &Path, max: usize, avoid: impl Fn(&Path) -> bool) -> (Vec<PathBuf>, BTreeSet<PathBuf>) {
-    let (mut files, mut roots) = (Vec::new(), BTreeSet::new());
-    let mut waiting: Vec<_> = places(home).iter().filter_map(|place| place.canonicalize().ok()).collect();
-    while let Some(root) = waiting.pop() {
-        if avoid(&root) || roots.iter().any(|known| root.starts_with(known)) { continue; }
-        let found = if root.is_file() {
-            vec![root.clone()]
-        } else {
-            let skip = |path: &Path| root == home || is_skipped(path) || avoid(path);
-            let Some(found) = walk(&root, max, skip) else { continue };
-            found
+#[derive(Default)]
+pub(super) struct Scan {
+    pub files: Vec<PathBuf>,
+    /// The folders and files they were found under, with their real paths.
+    pub roots: BTreeSet<PathBuf>,
+    /// The symlinks that were followed, with what they lead to.
+    pub links: Vec<(PathBuf, PathBuf)>,
+    /// Folders that would bring more than `max` files together.
+    pub left_out: BTreeSet<PathBuf>,
+}
+
+/// Looks through the known places. A symlink to something in the home (dotfiles) is followed, unless it is private.
+/// Directly in the home only links to files are: a folder there is a shortcut, not a setting.
+pub(super) fn scan(home: &Path, max: usize, avoid: impl Fn(&Path) -> bool, private: impl Fn(&Path) -> bool) -> Scan {
+    let mut scan = Scan::default();
+    // One that does not exist yet is an empty place.
+    let mut waiting: VecDeque<_> = places(home).into_iter().map(|place| place.canonicalize().unwrap_or(place)).collect();
+    while let Some(root) = waiting.pop_front() {
+        let known = |known: &PathBuf| *known == root || known != home && root.starts_with(known);
+        if avoid(&root) || scan.roots.iter().chain(&scan.left_out).any(known) { continue; }
+        let skip = |path: &Path| root == home || is_skipped(path) || avoid(path) || scan.roots.contains(path);
+        let left = max.saturating_sub(scan.files.len());
+        let Some(found) = (if root.is_file() { Some(vec![root.clone()]) } else { walk(&root, left, skip) }) else {
+            scan.left_out.insert(root);
+            continue;
         };
-        waiting.extend(found.iter().filter(|path| path.is_symlink()).filter_map(|path| path.canonicalize().ok())
-            .filter(|real| real.starts_with(home) && real != home && !private(real)));
-        if root != home { roots.insert(root); }
-        files.extend(found);
+        for link in found.iter().filter(|path| path.is_symlink()) {
+            let Some(real) = link.canonicalize().ok().filter(|real| real.starts_with(home) && real != home && !private(real)) else { continue };
+            if root == home && !real.is_file() { continue; }
+            scan.links.push((link.clone(), real.clone()));
+            waiting.push_back(real);
+        }
+        scan.files.extend(found);
+        scan.roots.insert(root);
     }
-    (files, roots)
+    scan
 }
 
 /// The files and links below a folder, without folders to skip. None if there are more than `max`.

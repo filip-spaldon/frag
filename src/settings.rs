@@ -1,8 +1,9 @@
 //! Settings (SPEC §16.1): shared instructions, memory, remote workspaces, keybindings and frag's
-//! own config. frag edits only its own files (`~/.config/frag`); the agents' own configs are never
-//! written here.
+//! own config. frag edits only its own files (`~/.config/frag`) here; the row for the agents' own
+//! configs opens the dialog of `frag setup`.
 
 use crate::config::{Config, KeyAction, Paths};
+use crate::crew::def::{COORDINATOR, CrewDef, RunRule};
 use crate::memory::{self, MemoryTier};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
@@ -14,15 +15,17 @@ pub enum Tab {
     Instructions,
     Memory,
     Workspaces,
+    Crew,
     Keys,
     Config,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Instructions,
         Tab::Memory,
         Tab::Workspaces,
+        Tab::Crew,
         Tab::Keys,
         Tab::Config,
     ];
@@ -32,6 +35,7 @@ impl Tab {
             Tab::Instructions => "Instructions",
             Tab::Memory => "Memory",
             Tab::Workspaces => "Workspaces",
+            Tab::Crew => "Crew",
             Tab::Keys => "Keys",
             Tab::Config => "Config",
         }
@@ -70,6 +74,12 @@ impl MemoryFilter {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     File,
+    /// `frag setup`: what frag has in the agents' own configs.
+    Setup,
+    /// A crew of `config.toml` or the built-in one, with its mode.
+    Crew { crew: String },
+    /// One role of a crew; `enter` opens its form.
+    CrewRole { crew: String, role: String },
     /// An indexed shared memory page (curated note or episode).
     Memory {
         id: String,
@@ -457,6 +467,53 @@ pub fn workspace_entries(store: &Store, paths: &Paths, cfg: &Config) -> Vec<Entr
         .collect()
 }
 
+/// Each crew with its mode, then its roles, the Coordinator first. A crew that does not load
+/// shows why and opens `config.toml`.
+fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for name in CrewDef::names(cfg) {
+        let row = |detail: String, path: Option<PathBuf>| Entry {
+            name: name.clone(),
+            detail,
+            path,
+            kind: Kind::Crew { crew: name.clone() },
+            note: None,
+        };
+        let crew = match CrewDef::load(cfg, &name) {
+            Ok(crew) => crew,
+            Err(error) => {
+                out.push(row(one_line(&format!("{:#}", error.root_cause())), Some(paths.config_dir.join("config.toml"))));
+                continue;
+            }
+        };
+        out.push(row(format!("mode {} · {} roles", crew.mode.as_str(), crew.roles.len()), None));
+        let mut roles: Vec<_> = crew.roles.iter().collect();
+        roles.sort_by_key(|(role, _)| *role != COORDINATOR);
+        for (role, def) in roles {
+            let model = if def.model.is_empty() { "default model" } else { &def.model };
+            let mut parts = vec![def.agent.name(), model];
+            if !def.effort.is_empty() {
+                parts.push(&def.effort);
+            }
+            parts.push(def.access.as_str());
+            if def.run == RunRule::AfterChanges {
+                parts.push("after changes");
+            }
+            if !def.subagents {
+                parts.push("no subagents");
+            }
+            out.push(Entry {
+                name: format!("  {role}"),
+                detail: parts.join(" · "),
+                path: None,
+                kind: Kind::CrewRole { crew: name.clone(), role: role.clone() },
+                note: None,
+            });
+        }
+    }
+    out
+}
+
 /// The rows of a tab.
 pub fn entries(paths: &Paths, cfg: &Config, tab: Tab) -> Vec<Entry> {
     let c = &paths.config_dir;
@@ -466,6 +523,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab) -> Vec<Entry> {
         ],
         Tab::Memory => raw_memory_entries(paths),
         Tab::Workspaces => Vec::new(),
+        Tab::Crew => crew_entries(paths, cfg),
         Tab::Keys => KeyAction::ALL
             .into_iter()
             .map(|action| {
@@ -487,6 +545,13 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab) -> Vec<Entry> {
             .collect(),
         Tab::Config => vec![
             Entry::file("config.toml", "agents, memory, keys, trash", c.join("config.toml")),
+            Entry {
+                name: "Set up agents".into(),
+                detail: crate::setup::status(paths, &cfg.enabled_agents()),
+                path: None,
+                kind: Kind::Setup,
+                note: None,
+            },
         ],
     }
 }
@@ -553,8 +618,9 @@ mod tests {
         assert_eq!(inst.len(), 1);
         assert_eq!(inst[0].name, "AGENTS.md");
         let cfg_entries = entries(&paths, &cfg, Tab::Config);
-        assert_eq!(cfg_entries.len(), 1);
+        assert_eq!(cfg_entries.len(), 2);
         assert_eq!(cfg_entries[0].name, "config.toml");
+        assert_eq!((&cfg_entries[1].kind, cfg_entries[1].detail.as_str()), (&Kind::Setup, "not in Claude, Codex"));
         let keys = entries(&paths, &cfg, Tab::Keys);
         assert!(!keys.is_empty());
     }

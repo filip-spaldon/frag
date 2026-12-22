@@ -5,6 +5,13 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Added
+- `frag setup` registers frag once in the agents' own configs: the MCP server, approval of its read
+  tools, the shared memory and the shared skills. It shows every change, asks once and backs up each
+  file. `frag setup --undo` takes back exactly what it added. The TUI offers it on the first start
+  and in Settings → Config, and `frag doctor` shows which agents are set up.
+- Crews defined as data (`[crews.<name>]` in `config.toml`) with a built-in `default` crew, and a
+  Settings tab `Crew` to add, copy and remove crews and roles and to change the mode and each role's
+  agent, model, effort, access, run rule and job. The old `[crew]` table is ignored with a notice.
 - `frag-server`: idempotent session upload and tombstone deletion by source
   (`/v1/workspaces/{ws}/sessions/by-source/{source}`), unified text search over notes and session
   turns (`POST /v1/workspaces/{ws}/search`), and deterministic 6,000-character workspace project
@@ -20,8 +27,19 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - MCP tools `project_brief` (what is known about a project, at most 6,000 characters) and `skill_read`
   (a team skill and its files). `history_search` lists sessions without a query and covers sessions
   shared by teammates with `scope: "team"`.
+- Team sync runs by itself: a shared session is kept up to date in the background (open TUI and
+  running sessions), works offline through a queue, and follows rewinds. Making a session private
+  removes it from the server.
+
+- `frag memory merge [--apply]`: report, then merge frag's, OpenCode's, Claude's and Codex's memory
+  notes into the shared memory, with a pick for every conflict. Sources are not changed.
 
 ### Changed
+- Memory notes now live in `~/.agents/memory`, shared by all agents (was `~/.config/frag/memory`).
+  Older notes show up after `frag memory merge --apply`.
+- Sharing a session never waits for the server. Only the dialog is sent.
+  `frag session share` lost `--mode`, `--topic` and `--include-tools`, the share dialog lost
+  `Mode`, and `frag session push` is gone.
 - Create a fresh version 10 store with session links, a sync outbox and the rebuilt crew schema.
   Older databases stay in place and the error points to `frag reset`.
 - Index only sessions used since the store was created. `frag import` lists and brings older ones.
@@ -42,8 +60,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   in the new store.
 - Private frag agent-home syncing (`env.rs`), the shared-layer renderer (`render.rs`),
   `frag render`, `frag login`, `frag claude|codex|agy`, and the Settings tabs for Skills,
-  Subagents, Plugins and MCP. `frag setup` prints `frag setup is being rebuilt` until native
-  registration is built.
+  Subagents, Plugins and MCP.
 - MCP tools `history_sessions`, `memory_feedback`, `memory_topic`, `workspace_sessions` and
   `workspace_session_read`, and `frag mcp --session/--workspace`.
 

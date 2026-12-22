@@ -17,7 +17,13 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    fn open(&self, cwd: &Path) -> Recorder { Recorder::open(cwd, &self.home, &self.data, "s1").unwrap() }
+    fn paths(&self) -> Paths {
+        let mut paths = Paths::with_home(&self.home);
+        paths.data_dir = self.data.clone();
+        paths
+    }
+
+    fn open(&self, cwd: &Path) -> Recorder { Recorder::open(cwd, &self.paths(), "s1").unwrap() }
 
     fn folder(&self, files: &[(&str, &str)]) -> PathBuf {
         let folder = self.home.join("Work/notes");
@@ -200,7 +206,7 @@ fn works_without_commits_and_in_a_worktree() {
     let repo = f.repo();
     let tree = f.home.join("Work/tree");
     git(&repo, &["worktree", "add", "-q", "-b", "side", tree.to_str().unwrap()]);
-    let mut recorder = Recorder::open(&tree, &f.home, &f.data, "s2").unwrap();
+    let mut recorder = Recorder::open(&tree, &f.paths(), "s2").unwrap();
     let (files, moves) = whole_job(&mut recorder, 1, &[], || {
         put(&tree.join("a.txt"), "side\n");
         commit(&tree, "side");
@@ -228,6 +234,7 @@ fn submodules_show_their_commit_and_the_files_named() {
     let (files, _) = whole_job(&mut recorder, 2, &[], || { git(&repo.join("lib"), &["commit", "-qam", "b"]); });
     assert_eq!(names(&repo, &files), ["M lib"]);
     assert!(diff(&recorder, 2, &repo.join("lib")).contains("+Subproject commit"));
+    git(&repo.join("lib"), &["config", "status.showUntrackedFiles", "no"]);
     let (files, _) = whole_job(&mut recorder, 3, &[], || put(&repo.join("lib/new.c"), "int c;\n"));
     assert_eq!(names(&repo, &files), ["M lib"], "a change nobody named inside is at least told");
 }
@@ -401,6 +408,10 @@ fn diff_pages_and_spans_jobs() {
     whole_job(&mut recorder, 2, &[], || put(&folder.join("a.txt"), "last\n"));
     let all = recorder.diff(None, None, 0, usize::MAX).unwrap();
     assert!(all.contains("-a\n+last\n") && !all.contains("b.txt"), "the net change of the files the jobs changed: {all}");
+    whole_job(&mut recorder, 3, &[], || put(&folder.join("b.txt"), "crew\n"));
+    recorder.diff(None, Some(&folder.join("a.txt")), 0, 100).unwrap();
+    let kept = recorder.outside().diff(&recorder.reference("all"), None).unwrap();
+    assert!(kept.contains("b.txt"), "a diff of one file leaves the shared snapshot whole");
     let whole = recorder.diff(Some(1), None, 0, usize::MAX).unwrap();
     assert!(whole.contains(&format!("+++ {}", folder.join("a.txt").display())), "{whole}");
     let (mut pages, mut offset) = (String::new(), 0);
@@ -520,7 +531,7 @@ fn symlinked_config_folder() {
     let link = f.home.join(".config/hypr/bindings.lua");
     let notes = f.folder(&[("a.txt", "a\n")]);
     for (session, cwd) in [("home", &f.home), ("notes", &notes)] {
-        let mut recorder = Recorder::open(cwd, &f.home, &f.data, session).unwrap();
+        let mut recorder = Recorder::open(cwd, &f.paths(), session).unwrap();
         let (files, _) = whole_job(&mut recorder, 1, std::slice::from_ref(&link), || {
             put(&link, "new\n");
             put(&f.home.join(".bashrc"), "new\n");
@@ -547,7 +558,7 @@ fn secret_files_have_no_content() {
     put(&home(".config/app/later.txt"), "harmless\n");
     symlink(home(".netrc"), home(".config/app/link")).unwrap();
     for (session, cwd) in [("home", f.home.clone()), ("repo", repo.clone())] {
-        let mut recorder = Recorder::open(&cwd, &f.home, &f.data, session).unwrap();
+        let mut recorder = Recorder::open(&cwd, &f.paths(), session).unwrap();
         let mut paths: Vec<_> = [".netrc", ".config/app/token.json", ".config/app/notes.txt", ".config/app/later.txt", ".config/app/link"].map(home).into();
         paths.extend([".env", "config.txt", "new.pem"].map(|name| repo.join(name)));
         let (files, _) = whole_job(&mut recorder, 1, &paths, || {
@@ -600,7 +611,7 @@ fn prune_waits_for_a_capture_of_another_crew() {
     let lock = store.lock().unwrap();
     let (done, opened) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        scope.spawn(|| { Recorder::open(&repo, &f.home, &f.data, "s2").unwrap(); done.send(()).unwrap(); });
+        scope.spawn(|| { Recorder::open(&repo, &f.paths(), "s2").unwrap(); done.send(()).unwrap(); });
         put(&f.home.join("new"), "in the middle of a capture\n");
         let dir = store.dir.to_str().unwrap();
         let id = git(&f.home, &["--git-dir", dir, "hash-object", "-w", "new"]);
@@ -635,7 +646,7 @@ fn snapshots_are_deleted_after_30_days() {
     fs::create_dir_all(&foreign).unwrap();
     for folder in [&old, &foreign] { fs::File::open(folder).unwrap().set_modified(long_ago).unwrap(); }
     assert!(stored(&f).contains("first words"));
-    Recorder::open(&f.home, &f.home, &f.data, "s2").unwrap();
+    Recorder::open(&f.home, &f.paths(), "s2").unwrap();
     assert!(!stored(&f).contains("words") && !old.exists() && f.data.join("snapshots/s1").exists());
     assert!(foreign.exists(), "the old crews' snapshots are not this recorder's to delete");
     assert!(format!("{:#}", recorder.diff(Some(1), None, 0, 100).unwrap_err()).contains("30 days"));
@@ -728,7 +739,7 @@ fn the_opened_folder_comes_before_places_and_agents_homes_stay_out() {
     let (files, _) = whole_job(&mut recorder, 1, &[], || put(&dots.join("hypr/a.conf"), "new\n"));
     assert_eq!((names(&dots, &files), files[0].named), (vec!["M hypr/a.conf".into()], true));
     for (session, limit) in [("s2", MAX_FILES), ("s3", 2)] {
-        let mut recorder = Recorder::open(&f.home, &f.home, &f.data, session).unwrap();
+        let mut recorder = Recorder::open(&f.home, &f.paths(), session).unwrap();
         recorder.max_files = limit;
         let (files, _) = whole_job(&mut recorder, 1, std::slice::from_ref(&settings), || {
             for file in [&transcript, &settings] { put(file, session); }
@@ -747,10 +758,12 @@ fn an_exact_edit_survives_the_next_job() {
     recorder.begin(1).unwrap();
     recorder.before(1, std::slice::from_ref(&file)).unwrap();
     put(&file, "crew\nuser\n");
+    // Old enough that frag need not read it again.
+    fs::File::open(&file).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)).unwrap();
     recorder.wrote(1, &file, b"crew\n").unwrap();
     recorder.end(1).unwrap();
     recorder.begin(2).unwrap();
-    Recorder::open(&f.home, &f.home, &f.data, "s2").unwrap();
+    Recorder::open(&f.home, &f.paths(), "s2").unwrap();
     act(&mut recorder, 2, std::slice::from_ref(&file), || put(&file, "last\n"));
     recorder.end(2).unwrap();
     assert!(diff(&recorder, 2, &file).contains("-crew\n-user\n+last\n"), "the prune kept what the crew still needs");
@@ -771,4 +784,281 @@ fn a_missing_object_does_not_stop_the_end() {
     assert!(diff(&recorder, 1, &repo.join("a.txt")).contains("M ") && files[0].added == 0, "named, with the reason");
     fs::remove_dir_all(f.data.join("snapshots/s1")).unwrap();
     assert_eq!(names(&repo, &whole_job(&mut recorder, 2, &[], || put(&repo.join("b.txt"), "crew\n")).0), ["M b.txt"]);
+}
+
+/// The same recorder after a restart of frag.
+fn restarted(recorder: &Recorder) -> Recorder { serde_json::from_str(&serde_json::to_string(recorder).unwrap()).unwrap() }
+
+/// Files older than a job must not carry the time of its start.
+fn settle() { std::thread::sleep(std::time::Duration::from_millis(50)); }
+
+fn pipe(path: &Path) {
+    let _ = fs::remove_file(path);
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// Fails instead of waiting for ever when frag opens a pipe.
+fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(work()));
+    result.recv_timeout(std::time::Duration::from_secs(10)).expect("frag waits for a pipe")
+}
+
+#[test]
+fn a_restart_keeps_the_captured_subfolder() {
+    let f = fixture();
+    let folder = f.folder(&[("sub/a.txt", "a\n"), ("sub/b.txt", "b\n")]);
+    for n in 0..60 { put(&folder.join(format!("big/{n}")), "x\n"); }
+    let mut recorder = f.open(&folder);
+    recorder.max_files = 50;
+    recorder.begin(1).unwrap();
+    recorder.before(1, &[folder.join("sub/a.txt")]).unwrap();
+    let mut recorder = restarted(&recorder);
+    put(&folder.join("sub/a.txt"), "crew\n");
+    let (files, _) = recorder.end(1).unwrap();
+    assert_eq!(names(&folder, &files), ["M sub/a.txt"], "files that were there are not new");
+}
+
+#[test]
+fn a_lost_record_is_an_error_for_the_job() {
+    for damage in ["none", "missing", "broken", "store"] {
+        let f = fixture();
+        let [named, unnamed, untouched] = ["named", "unnamed", "untouched"].map(|name| f.home.join(".config").join(name));
+        for file in [&named, &unnamed, &untouched] { put(file, &format!("old {}\n", file.display())); }
+        settle();
+        let mut recorder = f.open(&f.home);
+        recorder.begin(1).unwrap();
+        act(&mut recorder, 1, std::slice::from_ref(&named), || put(&named, "crew\n"));
+        put(&unnamed, "crew\n");
+        let mut recorder = restarted(&recorder);
+        let record = f.data.join("snapshots/s1/seen.json");
+        match damage {
+            "missing" => fs::remove_file(record).unwrap(),
+            "broken" => fs::write(record, "{\"/a").unwrap(),
+            "store" => fs::remove_dir_all(f.data.join("snapshots/places.git")).unwrap(),
+            _ => {}
+        }
+        let (files, _) = recorder.end(1).unwrap();
+        assert_eq!(names(&f.home, &files), ["M .config/named", "M .config/unnamed"], "{damage}");
+        assert_eq!(files.iter().all(|file| matches!(file.undo, Undo::No(_))), damage != "none", "{damage}: {files:?}");
+        if damage == "none" { continue; }
+        assert!(recorder.undo(1, &unnamed).is_err() && fs::read(&unnamed).unwrap() == b"crew\n");
+        let (files, _) = whole_job(&mut recorder, 2, &[], || put(&unnamed, "again\n"));
+        assert_eq!(names(&f.home, &files), ["M .config/unnamed"], "{damage}");
+        assert!(diff(&recorder, 2, &unnamed).contains("-crew\n+again\n"), "{damage}: the next job is recorded again");
+    }
+}
+
+#[test]
+fn undo_and_exact_edits_do_not_wait_for_a_pipe() {
+    let f = fixture();
+    let folder = f.folder(&[("a.txt", "old\n"), ("b.txt", "old\n")]);
+    let (a, b) = (folder.join("a.txt"), folder.join("b.txt"));
+    let mut recorder = f.open(&folder);
+    whole_job(&mut recorder, 1, std::slice::from_ref(&a), || put(&a, "crew\n"));
+    pipe(&a);
+    let file = a.clone();
+    let (result, mut recorder) = in_time(move || (recorder.undo(1, &file), recorder));
+    assert!(result.unwrap_err().to_string().contains("changed") && !fs::symlink_metadata(&a).unwrap().is_file());
+    recorder.begin(2).unwrap();
+    recorder.before(2, std::slice::from_ref(&b)).unwrap();
+    pipe(&b);
+    let (result, mut recorder) = in_time(move || (recorder.wrote(2, &b, b"crew\n"), recorder));
+    result.unwrap();
+    assert!(recorder.end(2).unwrap().0.iter().all(|file| matches!(file.undo, Undo::No(_))));
+}
+
+#[test]
+fn a_file_swapped_for_something_else_is_not_read() {
+    let f = fixture();
+    let file = f.home.join("a.txt");
+    for swap in [pipe, |path: &Path| { fs::remove_file(path).unwrap(); symlink("/dev/zero", path).unwrap(); }] {
+        let _ = fs::remove_file(&file);
+        put(&file, "old\n");
+        let meta = file.symlink_metadata().unwrap();
+        swap(&file);
+        let (seen, bytes) = f.open(&f.home).outside().look(&file, &meta, 100);
+        assert_eq!((seen.hidden, bytes), (Some(Hidden::Unreadable), None));
+    }
+}
+
+#[test]
+fn every_agent_home_is_private() {
+    let f = fixture();
+    let account = f.home.join("accounts/work");
+    let files = [account.join("notes.md"), f.home.join(".codex-two/notes.md"), f.home.join(".claude.json.bak.1"), f.home.join("dots/ssh/config")];
+    for file in &files { put(file, "private words\n"); }
+    symlink(&account, f.home.join(".agent-home")).unwrap();
+    symlink(f.home.join("dots/ssh"), f.home.join(".ssh")).unwrap();
+    let paths = f.paths().with_agent_root(crate::model::AgentKind::Claude, f.home.join(".agent-home"));
+    let mut recorder = Recorder::open(&f.home, &paths, "s1").unwrap();
+    let (changed, _) = whole_job(&mut recorder, 1, &files, || for file in &files { put(file, "private words again\n"); });
+    assert_eq!(changed.len(), files.len(), "listed by name");
+    assert!(changed.iter().all(|file| matches!(&file.undo, Undo::No(why) if why.contains("secret"))), "{changed:?}");
+    assert!(!stored(&f).contains("private words") && !recorder.diff(None, None, 0, usize::MAX).unwrap().contains("private words"));
+}
+
+#[test]
+fn places_have_one_limit_and_tell_what_is_left_out() {
+    let f = fixture();
+    let (project, bashrc) = (f.home.join("Work/project/a.txt"), f.home.join("dots/bashrc"));
+    for file in [&project, &bashrc] { put(file, "old\n"); }
+    symlink(f.home.join("Work/project"), f.home.join("current")).unwrap();
+    symlink(&bashrc, f.home.join(".bashrc")).unwrap();
+    for n in 0..30 { for place in [".config/a", ".agents/b"] { put(&f.home.join(place).join(n.to_string()), "x\n"); } }
+    settle();
+    let mut recorder = f.open(&f.repo());
+    recorder.max_files = 50;
+    recorder.begin(1).unwrap();
+    assert!(recorder.left_out().contains(f.home.join(".agents").as_path()));
+    for file in [&project, &bashrc, &f.home.join(".config/a/1"), &f.home.join(".agents/b/1")] { put(file, "new\n"); }
+    // Now it fits, but frag did not see its files before.
+    for n in 2..25 { fs::remove_file(f.home.join(".agents/b").join(n.to_string())).unwrap(); }
+    let (files, _) = recorder.end(1).unwrap();
+    assert_eq!(names(&f.home, &files), ["M .agents/b/1", "M .config/a/1", "M dots/bashrc"], "a link to a folder in home is not followed");
+    assert!(matches!(&files[0].undo, Undo::No(why) if why.contains("did not see")));
+    assert!(!recorder.left_out().contains(f.home.join(".agents").as_path()));
+}
+
+#[test]
+fn files_that_only_come_into_view_are_not_new() {
+    let f = fixture();
+    let (library, moved) = (f.home.join("library/a.txt"), f.home.join("Downloads/b.conf"));
+    for file in [&library, &moved, &f.home.join(".config/x")] { put(file, "the user's\n"); }
+    settle();
+    let mut recorder = f.open(&f.repo());
+    let target = f.home.join(".config/b.conf");
+    let (files, _) = whole_job(&mut recorder, 1, &[f.home.join(".config/lib"), target.clone()], || {
+        symlink(library.parent().unwrap(), f.home.join(".config/lib")).unwrap();
+        fs::rename(&moved, &target).unwrap();
+    });
+    assert_eq!(names(&f.home, &files), ["A .config/b.conf", "A .config/lib"]);
+    assert!(recorder.undo(1, &target).unwrap_err().to_string().contains("older than the job") && target.exists());
+}
+
+#[test]
+fn undo_refuses_other_permissions_and_makes_no_folder() {
+    let f = fixture();
+    let folder = f.folder(&[("a.txt", "old\n"), ("sub/b.txt", "old\n")]);
+    let (a, b) = (folder.join("a.txt"), folder.join("sub/b.txt"));
+    let mut recorder = f.open(&folder);
+    whole_job(&mut recorder, 1, &[a.clone(), b.clone()], || for file in [&a, &b] { put(file, "crew\n"); });
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_dir_all(folder.join("sub")).unwrap();
+    for file in [&a, &b] { assert!(recorder.undo(1, file).unwrap_err().to_string().contains("changed")); }
+    assert_eq!((fs::metadata(&a).unwrap().permissions().mode() & 0o777, folder.join("sub").exists()), (0o600, false));
+}
+
+#[test]
+fn exact_edits_keep_the_limits() {
+    let f = fixture();
+    let (repo, library) = (f.repo(), f.home.join("library"));
+    put(&library.join("lib.c"), "int a;\n");
+    git(&library, &["init", "-q", "-b", "main"]);
+    commit(&library, "library");
+    git(&repo, &["submodule", "--quiet", "add", library.to_str().unwrap(), "lib"]);
+    commit(&repo, "with a library");
+    let (large, plain, link, inside) = (f.home.join("large"), f.home.join("plain.txt"), f.home.join("token.txt"), repo.join("lib/lib.c"));
+    for file in [&large, &plain] { put(file, "old\n"); }
+    symlink(&plain, &link).unwrap();
+    let mut recorder = f.open(&repo);
+    recorder.begin(1).unwrap();
+    let much = "crew words\n".repeat(MAX_FILE as usize / 11 + 1);
+    for (file, content) in [(&large, much.as_str()), (&link, "secret words\n"), (&inside, "int b;\n")] {
+        recorder.before(1, std::slice::from_ref(file)).unwrap();
+        fs::write(file, "someone else\n").unwrap();
+        recorder.wrote(1, file, content.as_bytes()).unwrap();
+    }
+    let (files, _) = recorder.end(1).unwrap();
+    assert_eq!(names(&f.home, &files), ["M Projects/app/lib/lib.c", "M large", "M plain.txt"]);
+    assert!(matches!(&files[1].undo, Undo::No(why) if why.contains("too large")), "{files:?}");
+    assert!(matches!(&files[2].undo, Undo::No(why) if why.contains("secret")), "{files:?}");
+    let text = stored(&f);
+    assert!(!text.contains("crew words") && !text.contains("secret words"));
+    assert!(diff(&recorder, 1, &inside).contains("-int a;\n+int b;\n"), "only what the agent wrote, also in a submodule");
+}
+
+#[test]
+fn commits_that_equal_the_first_branch_and_odd_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = fixture();
+    let repo = f.repo();
+    let mut recorder = f.open(&repo);
+    let (files, _) = whole_job(&mut recorder, 1, &[], || {
+        git(&repo, &["switch", "-q", "other"]);
+        put(&repo.join("other.txt"), "one\n");
+        fs::write(repo.join(std::ffi::OsStr::from_bytes(b"\xff.txt")), "odd\n").unwrap();
+        commit(&repo, "as on main");
+    });
+    assert_eq!(names(&repo, &files), ["M other.txt"]);
+    assert!(diff(&recorder, 1, &repo.join("other.txt")).contains("-two\n+one\n"));
+    assert!(serde_json::to_string(&recorder).is_ok());
+}
+
+#[test]
+fn a_committed_secret_is_not_shown_in_pieces() {
+    let f = fixture();
+    let repo = f.repo();
+    let key = |middle: &str| {
+        let lines: String = (0..20).map(|n| format!("MIIEpAIBAAKCAQEA{n:02}{}\n", if n == 10 { middle } else { "abcdefgh" })).collect();
+        format!("-----BEGIN RSA PRIVATE KEY-----\n{lines}-----END RSA PRIVATE KEY-----\n")
+    };
+    let header = |last: &str| format!("text\ndiff --git API_KEY=abcdef1234567890\n{last}\n");
+    let (notes, odd) = (repo.join("notes.txt"), repo.join("odd.txt"));
+    put(&notes, &key("old"));
+    put(&odd, &header("old"));
+    commit(&repo, "secrets");
+    let mut recorder = f.open(&repo);
+    whole_job(&mut recorder, 1, &[], || {
+        put(&notes, &key("new"));
+        put(&odd, &header("new"));
+        commit(&repo, "more secrets");
+    });
+    let text = recorder.diff(Some(1), None, 0, usize::MAX).unwrap() + &recorder.diff(None, None, 0, usize::MAX).unwrap();
+    assert!(text.contains("notes.txt: it may hold a secret") && !text.contains("MIIE") && !text.contains("abcdef"), "{text}");
+}
+
+#[test]
+fn odd_folders_and_an_interrupted_start() {
+    let f = fixture();
+    let (plain, repo) = (f.repo(), f.home.join("Projects/two\nlines \"x\""));
+    fs::rename(plain, &repo).unwrap();
+    fs::create_dir_all(f.data.join("snapshots/s1/project.git")).unwrap();
+    fs::create_dir_all(f.data.join("snapshots/places.git")).unwrap();
+    let mut recorder = f.open(&repo);
+    let outside = f.home.join("letter.txt");
+    let (files, _) = whole_job(&mut recorder, 1, std::slice::from_ref(&outside), || {
+        put(&repo.join("a.txt"), "crew\n");
+        put(&outside, "crew\n");
+    });
+    assert_eq!(files.iter().map(|file| file.undo == Undo::No("use git".into())).collect::<Vec<_>>(), [true, false]);
+    assert!(diff(&recorder, 1, &repo.join("a.txt")).contains("-a\n+crew\n"));
+}
+
+#[test]
+fn a_folder_that_was_closed_is_not_deleted() {
+    if unsafe { libc::geteuid() } == 0 { return; }
+    let f = fixture();
+    let folder = f.folder(&[("sub/a.txt", "a\n")]);
+    let mode = |mode| fs::set_permissions(folder.join("sub"), fs::Permissions::from_mode(mode)).unwrap();
+    let mut recorder = f.open(&folder);
+    let (files, _) = whole_job(&mut recorder, 1, &[], || mode(0o000));
+    assert_eq!(names(&folder, &files), ["M sub/a.txt"]);
+    assert!(matches!(&files[0].undo, Undo::No(why) if why.contains("cannot read")));
+    let (files, _) = whole_job(&mut recorder, 2, &[], || {});
+    assert!(files.is_empty());
+    mode(0o755);
+}
+
+#[test]
+fn a_subfolder_that_outgrows_the_limit_is_told() {
+    let f = fixture();
+    let folder = f.folder(&[("sub/a.txt", "a\n")]);
+    for n in 0..60 { put(&folder.join(format!("big/{n}")), "x\n"); }
+    let mut recorder = f.open(&folder);
+    recorder.max_files = 50;
+    let sub = folder.join("sub");
+    whole_job(&mut recorder, 1, &[sub.join("a.txt")], || for n in 0..60 { put(&sub.join(n.to_string()), "x\n"); });
+    assert!(recorder.left_out().contains(sub.as_path()));
 }

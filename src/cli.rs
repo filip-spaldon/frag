@@ -6,11 +6,13 @@ use crate::ingest;
 use crate::launch;
 use crate::memory::{self, MemoryTier, QueryOpts};
 use crate::trash;
+use crate::sync;
 use crate::workspace::{self, JoinOpts, PublishNoteInput, ShareSessionOpts};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{SessionFilter, SessionRow, Store, Visibility};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -797,6 +799,85 @@ pub fn memory_sweep(apply: bool) -> Result<()> {
     Ok(())
 }
 
+/// The older memory folders: frag's, OpenCode's, Claude's per project and Codex's.
+fn merge_sources(paths: &Paths) -> Vec<(memory::merge::Source, PathBuf)> {
+    use memory::merge::Source;
+    let mut sources = vec![(Source::Frag, paths.config_dir.join("memory"))];
+    if let Some(data) = paths.data_dir.parent() {
+        sources.push((Source::OpenCode, data.join("opencode/files/memory")));
+    }
+    sources.extend(memory::merge::claude_sources(&paths.agent_root(AgentKind::Claude).join("projects")));
+    sources.push((Source::Codex, paths.agent_root(AgentKind::Codex).join("memories")));
+    sources
+}
+
+/// Asks which version of each conflict to keep. Anything but a listed number stops the merge.
+fn ask_picks(
+    entries: &BTreeMap<PathBuf, memory::merge::Entry>,
+    scrubber: &memory::privacy::Scrubber,
+) -> Result<BTreeMap<PathBuf, memory::merge::Source>> {
+    use std::io::Write;
+    let mut picks = BTreeMap::new();
+    for (key, entry) in entries {
+        let memory::merge::Entry::Conflict(versions) = entry else { continue };
+        println!("\nconflict: {}", plain(&key.display().to_string()));
+        print!("{}", memory::merge::side_by_side(versions, scrubber));
+        print!("keep which version [1-{}], anything else stops: ", versions.len());
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        let version = answer.trim().parse::<usize>().ok().and_then(|n| versions.get(n.checked_sub(1)?));
+        let Some((source, _)) = version else { bail!("merge stopped, nothing was written") };
+        picks.insert(key.clone(), source.clone());
+    }
+    Ok(picks)
+}
+
+pub fn memory_merge(apply: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    // No `Ctx`: the report must not create or upgrade frag's database.
+    let paths = Paths::from_env()?;
+    let cfg = Config::load(&paths)?;
+    let scrubber = memory::privacy::Scrubber::new(&cfg.memory.redact_patterns);
+    let target = paths.memory_dir();
+    let sources = merge_sources(&paths);
+    let mut entries = memory::merge::scan(&sources, &target)?;
+    let secrets = memory::merge::screen(&mut entries, &sources, &target, &scrubber)?;
+    let decided = memory::merge::forget_decided(&mut entries, &paths.state_dir)?;
+    let claude = paths.agent_root(AgentKind::Claude).join("projects");
+    print!("{}", memory::merge::source_report(&sources, &target, &claude, &scrubber)?);
+    if decided > 0 {
+        println!("conflicts decided earlier, unchanged since: {decided}");
+    }
+    print!("{}", memory::merge::report(&entries, &target, &scrubber));
+    for (source, path) in &secrets {
+        println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
+    }
+    for (_, dir) in &sources {
+        let index = dir.join("MEMORY.md");
+        if index.is_file() {
+            println!("index not merged, copy what you need by hand: {}", plain(&index.display().to_string()));
+        }
+    }
+    if !apply {
+        println!("nothing written; run `frag memory merge --apply` to merge");
+        return Ok(());
+    }
+    let picks = if std::io::stdin().is_terminal() { ask_picks(&entries, &scrubber)? } else { BTreeMap::new() };
+    let done = memory::merge::apply(&entries, &picks, &target, &sources, &paths.state_dir)?;
+    for (source, path) in &done.secrets {
+        println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
+    }
+    println!("written {} file(s){}", done.written.len(), if done.committed { ", committed" } else { "" });
+    if let Some(repo) = done.outer_repo {
+        println!("not committed: the folder lies inside the git repository {}", plain(&repo.display().to_string()));
+    }
+    if let Some(dir) = done.backup {
+        println!("previous folder copied to {}", plain(&dir.display().to_string()));
+    }
+    Ok(())
+}
+
 pub fn memory_reindex() -> Result<()> {
     let ctx = Ctx::open()?;
     let rep = memory::index::reindex(&ctx.store, &ctx.paths, &ctx.cfg)?;
@@ -978,6 +1059,10 @@ pub fn workspace_sync(name: Option<String>) -> Result<()> {
             r.notes_synced,
             r.sessions_synced,
         );
+        let queue = sync::flush(&ctx.store, &ctx.paths, &ctx.cfg, &r.workspace)?;
+        for problem in queue.stopped.iter().chain(&queue.problems) {
+            println!("  {}", plain(problem));
+        }
     }
     Ok(())
 }
@@ -1401,18 +1486,17 @@ pub fn session_share(opts: ShareSessionOpts) -> Result<()> {
         );
         return Ok(());
     }
-    let rec = out.record.context("missing created shared session record")?;
-    println!(
-        "shared session {} -> workspace '{}' as {} (mode={}, v{}, turns={}, redacted={}, stripped={})",
-        id,
-        plain(&ws_name),
-        plain(&rec.id),
-        plain(&rec.access_mode),
-        rec.version,
-        out.turn_count,
-        out.redacted_count,
-        out.stripped_count,
-    );
+    let ws = plain(&ws_name);
+    match sync::waiting(&ctx.store, &ws_name, &out.session_id)? {
+        None => println!(
+            "shared session {id} -> workspace '{ws}' (turns={}, redacted={}, stripped={}); it is kept up to date",
+            out.turn_count, out.redacted_count, out.stripped_count
+        ),
+        Some(why) => {
+            let why = out.flushed.and_then(|f| f.stopped).unwrap_or(why);
+            println!("session {id} is queued for workspace '{ws}', not uploaded yet: {}", plain(&why));
+        }
+    }
     Ok(())
 }
 
@@ -1494,52 +1578,6 @@ pub fn session_unlock(snap_id: String, ws_name: String, force: bool) -> Result<(
     Ok(())
 }
 
-pub fn session_push(snap_id: String, ws_name: String, session_id: Option<String>, redact: bool) -> Result<()> {
-    let mut ctx = Ctx::open()?;
-    ctx.refresh()?;
-    let (effective_snap, resolved) = match session_id {
-        Some(local_arg) => (snap_id, ctx.store.resolve_session(&local_arg)?),
-        None => {
-            if let Ok(local_sid) = ctx.store.resolve_session(&snap_id)
-                && let Ok(sess) = ctx.store.session(&local_sid)
-                && sess.workspace.eq_ignore_ascii_case(&ws_name)
-            {
-                let target_snap = sess.remote_snap_id.clone().unwrap_or_else(|| local_sid.clone());
-                (target_snap, local_sid)
-            } else if let Some(linked) = ctx.store.session_by_remote_snap(&ws_name, &snap_id)? {
-                (snap_id, linked.id)
-            } else {
-                bail!(
-                    "cannot resolve local session for '{}' in workspace '{}'; pass --session <local_sid>",
-                    plain(&snap_id),
-                    plain(&ws_name),
-                );
-            }
-        }
-    };
-    let _local = launch::ActiveSessionLock::try_acquire(&ctx.paths, &resolved)?;
-    let _snapshot = launch::ActiveSessionLock::try_acquire_workspace(&ctx.paths, &ws_name, &effective_snap)?;
-    launch::check_workspace_links(&ctx.store, &ctx.paths, &ws_name, &effective_snap, Some(&resolved))?;
-    let updated = workspace::push_session(
-        &ctx.store,
-        &ctx.paths,
-        &ctx.cfg,
-        &ws_name,
-        &effective_snap,
-        &resolved,
-        redact,
-    )?;
-    println!(
-        "pushed local session {} -> {} in workspace '{}' (v{}, {} turns)",
-        short(&resolved),
-        plain(&updated.id),
-        plain(&ws_name),
-        updated.version,
-        updated.turns.len(),
-    );
-    Ok(())
-}
-
 pub fn server_init(dir: Option<PathBuf>, external_pg: bool) -> Result<()> {
     let target = dir.unwrap_or_else(|| PathBuf::from("frag-server"));
     let report = workspace::server_init(&target, external_pg)?;
@@ -1554,6 +1592,19 @@ pub fn server_init(dir: Option<PathBuf>, external_pg: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_reads_the_older_memory_folders_where_the_agents_keep_them() {
+        use memory::merge::Source;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        // Listed also when missing, so that a wrong path shows up in the report.
+        assert_eq!(merge_sources(&paths), [
+            (Source::Frag, d.path().join(".config/frag/memory")),
+            (Source::OpenCode, d.path().join(".local/share/opencode/files/memory")),
+            (Source::Codex, d.path().join(".codex/memories")),
+        ]);
+    }
 
     #[test]
     fn plain_escapes_terminal_controls() {

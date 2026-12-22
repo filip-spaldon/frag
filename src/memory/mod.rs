@@ -7,6 +7,7 @@ pub mod capture;
 pub mod embed;
 pub mod frontmatter;
 pub mod index;
+pub mod merge;
 pub mod privacy;
 
 use std::fmt;

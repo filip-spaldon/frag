@@ -1400,6 +1400,7 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
     let s2 = f.app.ctx.store.create_session_in("Downgrade team session", "/work/team", "frag", "frag-team", "rw").unwrap();
     f.app.ctx.store.attach_segment(&s2_seg, &s2).unwrap();
     f.app.ctx.store.set_session_sync_status(&s2, "secret_blocked").unwrap();
+    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &s2, crate::sync::Want::Shared).unwrap();
 
     f.app.on_key(ch('w'));
     assert_eq!(f.app.workspace, "frag-team");
@@ -1436,6 +1437,8 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
     assert_eq!(row2.remote_snap_id, None);
     assert_eq!(row2.sync_status, "");
     assert_eq!(f.app.msg.as_ref().map(|m| m.text.as_str()), Some("session downgraded to private"));
+    let wish: String = f.app.ctx.store.conn.query_row("SELECT want FROM outbox WHERE key=?1", [&s2], |r| r.get(0)).unwrap();
+    assert_eq!(wish, "removed");
 
     // 3. Share mode on a private session with a secret: Gate 1 blocks until 'x' enables redact.
     f.app.on_key(ch('w')); // back to personal
@@ -1456,7 +1459,7 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
     f.app.sel = f.app.sessions.iter().position(|s| s.id == priv_sid).unwrap();
     f.app.on_key(ch('p'));
     let share_out = render(&mut f.app, 100, 24);
-    assert!(share_out.contains("Gate 1 BLOCKED") && share_out.contains("Workspace") && share_out.contains("Mode"), "{share_out}");
+    assert!(share_out.contains("Gate 1 BLOCKED") && share_out.contains("Workspace") && share_out.contains("Redact") && !share_out.contains("Mode"), "{share_out}");
     assert!(!share_out.contains("sk-ant-api03"), "{share_out}");
     f.app.on_key(ch('x'));
     let redacted_out = render(&mut f.app, 100, 24);
@@ -1779,6 +1782,52 @@ impl Drop for TestMockServer {
 }
 
 #[test]
+fn interface_never_waits_for_the_network() {
+    use std::sync::{Arc, Mutex};
+
+    // A server that takes every connection and never answers.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let held = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            held.lock().unwrap().push(stream);
+        }
+    });
+    let mut f = fx();
+    let paths = f.app.ctx.paths.clone();
+    // The thread has its own connection: it needs a database on disk.
+    f.app.ctx.store = Store::open(&paths.db).unwrap();
+    let turns = vec![item("1", ItemKind::User, "slow server", true)];
+    let segment = seg(&f.app.ctx.store, AgentKind::Claude, "s1", "/nonexistent/s1.jsonl", "/work/alpha", "Slow share", turns);
+    f.app.ctx.store.ensure_session_for_segment(&segment).unwrap();
+    add_remote_ws(&mut f.app, "frag-team", &url, "rw");
+    crate::config::save_remote_workspace(&paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
+    crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
+    f.app.reload();
+    f.app.start_sync();
+    let waiting = std::time::Instant::now();
+    while asked.lock().unwrap().is_empty() {
+        assert!(waiting.elapsed() < std::time::Duration::from_secs(10), "the sync never asked the server");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let start = std::time::Instant::now();
+    f.app.on_key(ch('p'));
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.tick();
+    let out = render(&mut f.app, 120, 24);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    assert!(out.contains("uploading in the background"), "{out}");
+    // The session is the team's now, and the list still draws while the server is silent.
+    f.app.on_key(ch('w'));
+    let list = render(&mut f.app, 120, 24);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    assert!(list.contains("Slow share"), "{list}");
+}
+
+#[test]
 fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
@@ -1856,25 +1905,8 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
             }).to_string())
         } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-div-1/lock" {
             (200, json!({"lock_token":"lk1","locked_by":"alice","lock_expires_at":"2099-12-09T12:00:00Z","version":ver}).to_string())
-        } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions" {
-            (200, json!({
-                "id": "snap-new-1",
-                "workspace_id": "frag-team",
-                "title": "Fix the pelican bug",
-                "summary": "Fix the pelican bug (2 turns)",
-                "topics": [],
-                "shared_by": "alice",
-                "access_mode": "rw",
-                "locked_by": "alice",
-                "lock_expires_at": "2099-12-09T12:00:00Z",
-                "version": 1,
-                "turns": [{"role":"user","text":"find the pelican bug"}],
-                "tools_included": false,
-                "created_at": "2026-12-09T10:00:00Z",
-                "updated_at": "2026-12-09T10:00:00Z"
-            }).to_string())
-        } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-new-1/lock" {
-            (200, json!({"lock_token":"lk2","locked_by":"alice","lock_expires_at":"2099-12-09T12:00:00Z","version":1}).to_string())
+        } else if method == "PUT" && path.starts_with("/v1/workspaces/frag-team/sessions/by-source/") {
+            (200, json!({"id": "snap-new-1", "version": 1, "turns": 4}).to_string())
         } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-div-1/unlock" {
             (200, r#"{"ok":true}"#.into())
         } else {
@@ -1898,15 +1930,18 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("synced frag-team: 1 note(s), 1 session(s)")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
     f.app.on_key(code(KeyCode::Esc));
 
-    // 2. Share a personal session via 'p' -> Share mode -> Enter moves it to frag-team and pushes snapshot.
+    // 2. Share a personal session via 'p' -> Share mode -> Enter moves it to frag-team and queues it.
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.on_key(ch('p'));
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.dialog.is_none());
     let shared_row = f.app.ctx.store.session(&f.claude_sid).unwrap();
     assert_eq!(shared_row.workspace, "frag-team");
-    assert_eq!(shared_row.share_mode, "rw");
-    assert_eq!(shared_row.remote_snap_id.as_deref(), Some("snap-new-1"));
+    assert_eq!(shared_row.share_mode, "ro");
+    assert_eq!(shared_row.remote_snap_id, None, "the keys never wait for the server");
+    let ctx = &f.app.ctx;
+    assert_eq!(crate::sync::flush(&ctx.store, &ctx.paths, &ctx.cfg, "frag-team").unwrap().sent, 1);
+    assert_eq!(ctx.store.session(&f.claude_sid).unwrap().remote_snap_id.as_deref(), Some("snap-new-1"));
 
     // 3. Switch to frag-team, create a local diverged rw session linked to snap-div-1 (remote v2 > local v1, unsynced local item).
     f.app.on_key(ch('w'));
@@ -3012,4 +3047,433 @@ fn detail_enter_is_ignored_and_preserves_scroll() {
     f.app.on_key(code(KeyCode::Enter));
     let Screen::Detail(d) = &f.app.screen else { panic!("expected Detail") };
     assert_eq!(d.scroll, 3, "Enter in Detail must be ignored until the new open dialog exists");
+}
+
+// ---------- setup ----------
+
+/// Homes of Claude and Codex with little in them, one shared skill.
+fn setup_homes(f: &Fx) {
+    let home = f.dir.path();
+    for (rel, text) in [
+        (".claude/settings.json", "{\n  \"theme\": \"dark\"\n}\n"),
+        (".codex/config.toml", "model = \"gpt-6\"\n"),
+        (".agents/AGENTS.md", "# Rules\n"),
+        (".agents/skills/review/SKILL.md", "review\n"),
+    ] {
+        std::fs::create_dir_all(home.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(home.join(rel), text).unwrap();
+    }
+}
+
+#[test]
+fn setup_dialog_on_the_first_start_shows_everything_and_writes_after_y() {
+    let mut f = fx();
+    f.app.offer_setup();
+    assert!(f.app.dialog.is_none(), "no agent was ever started: nothing to ask");
+    setup_homes(&f);
+    f.app.offer_setup();
+    assert!(matches!(f.app.dialog, Some(Dialog::Setup(_))));
+    for (w, h) in [(120, 30), (60, 16)] {
+        f.app.on_key(ch('g'));
+        let mut seen = String::new();
+        let mut last = String::new();
+        loop {
+            let out = render(&mut f.app, w, h);
+            assert!(out.contains("Set up frag") && out.contains("y Write") && out.contains("esc Not now"), "{w}x{h}: {out}");
+            if out == last { break; }
+            seen.push_str(&out);
+            last = out;
+            f.app.on_key(ch('j'));
+        }
+        for line in ["~/.claude.json (new)", "+   \"mcpServers\": {", "mcp__frag__history_show", "~/.codex/config.toml",
+            "+ [mcp_servers.frag]", "~/.claude/skills/review ->", "Codex does not read the shared rules"] {
+            assert!(seen.contains(line), "{w}x{h}: {line:?} in {seen}");
+        }
+        assert!(!seen.contains("\"theme\""), "unchanged lines are not shown");
+    }
+    // enter opens sessions in the list, so it does not count as a yes here.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(!f.dir.path().join(".claude.json").exists());
+    f.app.on_key(ch('y'));
+    assert!(f.app.dialog.is_none());
+    assert!(f.app.msg.as_ref().is_some_and(|m| !m.err && m.text.contains("frag is set up")));
+    let paths = &f.app.ctx.paths;
+    assert!(crate::setup::registered(paths, AgentKind::Claude) && crate::setup::registered(paths, AgentKind::Codex));
+}
+
+#[test]
+fn setup_dialog_is_offered_once_and_esc_writes_nothing() {
+    let mut f = fx();
+    setup_homes(&f);
+    f.app.offer_setup();
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none());
+    f.app.offer_setup();
+    assert!(f.app.dialog.is_none(), "asked once");
+    assert!(!f.dir.path().join(".claude.json").exists() && !f.app.ctx.paths.state_dir.join("setup.json").exists());
+
+    // Settings still leads there, and back.
+    f.app.on_key(ch(','));
+    f.app.on_key(code(KeyCode::Left));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Set up") && out.contains("not in Claude, Codex"), "{out}");
+    f.app.on_key(ch('j'));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.dialog, Some(Dialog::Setup(_))));
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Config && st.sel == 1));
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('y'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("in Claude, Codex") && !out.contains("not in"), "{out}");
+}
+
+#[test]
+fn setup_dialog_shows_the_new_plan_when_a_file_changed_meanwhile() {
+    let mut f = fx();
+    setup_homes(&f);
+    let settings = f.dir.path().join(".claude/settings.json");
+    f.app.offer_setup();
+    std::fs::write(&settings, "{\n  \"theme\": \"light\"\n}\n").unwrap();
+    f.app.on_key(ch('y'));
+    for (w, h) in [(120, 30), (60, 16)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("meanwhile") && out.contains("y Write"), "{w}x{h}: {out}");
+    }
+    assert!(!f.dir.path().join(".claude.json").exists());
+    f.app.on_key(ch('y'));
+    assert!(f.app.dialog.is_none(), "{}", render(&mut f.app, 120, 30));
+    let text = std::fs::read_to_string(settings).unwrap();
+    assert!(text.contains("light") && text.contains("mcp__frag__memory_read"), "{text}");
+}
+
+fn open_crew_tab(app: &mut App) {
+    app.on_key(ch(','));
+    while !matches!(&app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Crew) {
+        app.on_key(code(KeyCode::Right));
+    }
+}
+
+fn select_row(app: &mut App, name: &str) {
+    let Some(Dialog::Settings(st)) = &mut app.dialog else { panic!("expected settings") };
+    st.sel = st.entries.iter().position(|e| e.name.trim() == name).unwrap();
+}
+
+/// Ticks until the catalog the open form asked for has arrived.
+fn catalog(app: &mut App, agent: AgentKind) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut now = 1_800_000_000_000;
+    while matches!(app.live.models(agent), crate::live::State::Loading) {
+        assert!(std::time::Instant::now() < end, "no catalog");
+        app.tick_live(now);
+        now += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn saved_crew(app: &App) -> crate::crew::def::CrewDef {
+    crate::crew::def::CrewDef::load(&Config::load(&app.ctx.paths).unwrap(), "default").unwrap()
+}
+
+#[test]
+fn settings_crew_tab_lists_crews_and_changes_the_mode() {
+    use crate::crew::def::Mode;
+    let mut f = fx();
+    open_crew_tab(&mut f.app);
+    let out = render(&mut f.app, 120, 30);
+    for text in ["default", "mode auto", "coordinator", "planner", "executor", "tester", "reviewer", "after changes"] {
+        assert!(out.contains(text), "{text}:\n{out}");
+    }
+    f.app.on_key(ch('m'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    // Bypass is only set after a yes; 'n' goes on to the next mode.
+    f.app.on_key(ch('m'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Bypass"), "{out}");
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    assert!(matches!(f.app.dialog, Some(Dialog::Settings(_))));
+    f.app.on_key(ch('m'));
+    f.app.on_key(ch('y'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Bypass);
+    f.app.on_key(ch('m'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Ask);
+    for (w, h) in [(60, 16), (160, 8), (50, 30)] {
+        render(&mut f.app, w, h);
+    }
+}
+
+#[test]
+fn crew_role_form_takes_models_and_efforts_from_the_agent() {
+    use crate::live::{ModelInfo, tests::Fake};
+    let mut f = fx();
+    let fake = std::sync::Arc::new(Fake::default());
+    fake.catalogs.lock().unwrap().insert(AgentKind::Codex, vec![
+        ModelInfo { id: "gpt-a".into(), efforts: vec!["low".into(), "high".into()], default: true, ..Default::default() },
+        ModelInfo { id: "gpt-b".into(), efforts: vec!["medium".into()], ..Default::default() },
+    ]);
+    f.app.live = crate::live::Live::with(fake);
+    open_crew_tab(&mut f.app);
+    select_row(&mut f.app, "executor");
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Model") && out.contains("loading"), "{out}");
+    catalog(&mut f.app, AgentKind::Codex);
+    // Model, then the efforts of that model.
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("gpt-b") && out.contains("medium"), "{out}");
+    // The job is typed; 'q' and ',' are text there, and a paste lands there.
+    for _ in 0..8 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    f.app.on_key(ch('q'));
+    f.app.on_key(ch(','));
+    f.app.on_paste(" now");
+    for (w, h) in [(60, 16), (160, 8), (50, 30)] {
+        render(&mut f.app, w, h);
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    let role = saved_crew(&f.app).roles["executor"].clone();
+    assert_eq!((role.model.as_str(), role.effort.as_str()), ("gpt-b", "medium"));
+    assert!(role.job.ends_with("q, now"), "{}", role.job);
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.role.is_none()));
+}
+
+#[test]
+fn crew_role_form_shows_unavailable_and_refuses_an_invalid_role() {
+    use crate::live::tests::Fake;
+    let mut f = fx();
+    let fake = std::sync::Arc::new(Fake::default());
+    *fake.models.lock().unwrap() = Some("not signed in".into());
+    f.app.live = crate::live::Live::with(fake);
+    open_crew_tab(&mut f.app);
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    catalog(&mut f.app, AgentKind::Claude);
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("unavailable"), "{out}");
+    // Access 'write' on a role that runs after changes is refused and nothing is written.
+    for _ in 0..3 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("after_changes"), "{out}");
+    assert!(!f.app.ctx.paths.config_dir.join("config.toml").exists());
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.role.is_none()));
+}
+
+#[test]
+fn a_broken_crew_is_shown_and_the_old_table_is_announced() {
+    let f = fx();
+    let Fx { app, dir, .. } = f;
+    let paths = app.ctx.paths.clone();
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(paths.config_dir.join("config.toml"), "[crew]\n[crews.default]\nmode = \"fast\"\n").unwrap();
+    let ctx = Ctx { cfg: Config::load(&paths).unwrap(), paths, store: Store::open_in_memory().unwrap() };
+    let mut app = App::with_cwd(ctx, "/work".into());
+    assert!(app.msg.as_ref().is_some_and(|m| m.text.contains("[crew]")));
+    open_crew_tab(&mut app);
+    let out = render(&mut app, 120, 30);
+    assert!(out.contains("fast"), "{out}");
+    app.on_key(ch('m'));
+    assert!(app.msg.as_ref().is_some_and(|m| m.err));
+    drop(dir);
+}
+
+const COMMENTED: &str = "# mine\n[frag]\nagents = [\"claude\", \"codex\"] # two\n\n[crews.default]\nmode = \"ask\" # careful\n\n[crews.default.roles.coordinator]\nagent = \"claude\"\n\n# checks\n[crews.default.roles.tester]\nagent = \"claude\"\naccess = \"tests\"\nrun = \"after_changes\"\n\n# last\n[trash]\npurge_after_days = 7\n";
+
+fn crew_fx(text: &str) -> Fx {
+    let mut f = fx();
+    std::fs::create_dir_all(&f.app.ctx.paths.config_dir).unwrap();
+    std::fs::write(config_file(&f.app), text).unwrap();
+    f.app.ctx.cfg = Config::load(&f.app.ctx.paths).unwrap();
+    open_crew_tab(&mut f.app);
+    f
+}
+
+fn config_file(app: &App) -> std::path::PathBuf {
+    app.ctx.paths.config_dir.join("config.toml")
+}
+
+fn config_text(app: &App) -> String {
+    std::fs::read_to_string(config_file(app)).unwrap()
+}
+
+fn kept(text: &str) {
+    for part in ["# mine", "# two", "# last", "[trash]", "purge_after_days = 7"] {
+        assert!(text.contains(part), "{part}:\n{text}");
+    }
+}
+
+fn settings_form(app: &App) -> &SettingsForm {
+    match &app.dialog {
+        Some(Dialog::Settings(st)) => st,
+        _ => panic!("expected settings"),
+    }
+}
+
+#[test]
+fn crew_tab_adds_a_role_with_defaults() {
+    use crate::crew::def::{Access, RunRule};
+    let mut f = crew_fx(COMMENTED);
+    f.app.on_key(ch('n'));
+    type_str(&mut f.app, "Docs");
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("a-z, 0-9"), "{out}");
+    assert!(out.contains("enter Create") && !out.contains("esc Close"), "{out}");
+    // Not accepted, and 'q' and 'x' are only letters here.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).role.is_none());
+    for _ in 0..4 {
+        f.app.on_key(code(KeyCode::Backspace));
+    }
+    type_str(&mut f.app, "tester");
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("exists"), "{out}");
+    for _ in 0..6 {
+        f.app.on_key(code(KeyCode::Backspace));
+    }
+    type_str(&mut f.app, "qx-docs");
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("qx-docs") && out.contains("Codex") && out.contains("on request"), "{out}");
+    assert_eq!(config_text(&f.app), COMMENTED, "nothing is written before the form is saved");
+    f.app.on_key(code(KeyCode::Enter));
+    let role = saved_crew(&f.app).roles["qx-docs"].clone();
+    assert_eq!((role.agent, role.access, role.run), (AgentKind::Codex, Access::Read, RunRule::OnRequest));
+    kept(&config_text(&f.app));
+    let st = settings_form(&f.app);
+    assert_eq!(st.entries[st.sel].name.trim(), "qx-docs");
+}
+
+#[test]
+fn crew_tab_copies_a_crew_under_a_new_name() {
+    let mut f = crew_fx(COMMENTED);
+    f.app.on_key(ch('c'));
+    type_str(&mut f.app, "default");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).name.is_some());
+    for _ in 0..7 {
+        f.app.on_key(code(KeyCode::Backspace));
+    }
+    f.app.on_paste("fast");
+    f.app.on_key(code(KeyCode::Enter));
+    let cfg = Config::load(&f.app.ctx.paths).unwrap();
+    let load = |name| crate::crew::def::CrewDef::load(&cfg, name).unwrap();
+    assert_eq!(load("fast"), load("default"));
+    kept(&config_text(&f.app));
+    let st = settings_form(&f.app);
+    assert_eq!(st.entries[st.sel].name, "fast");
+}
+
+#[test]
+fn crew_tab_removes_roles_and_crews_after_a_yes() {
+    let more = "\n[crews.fast.roles.coordinator]\nagent = \"codex\"\n";
+    let mut f = crew_fx(&format!("{COMMENTED}{more}"));
+    let before = config_text(&f.app);
+    select_row(&mut f.app, "coordinator");
+    let out = render(&mut f.app, 60, 16);
+    assert!(!out.contains("x Remove"), "{out}");
+    f.app.on_key(ch('x'));
+    assert!(settings_form(&f.app).ask.is_none() && f.app.msg.as_ref().is_some_and(|m| m.err));
+    select_row(&mut f.app, "tester");
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("x Remove") && out.contains("enter Edit"), "{out}");
+    f.app.on_key(ch('x'));
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("Remove role tester"), "{out}");
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!(config_text(&f.app), before);
+    f.app.on_key(ch('x'));
+    f.app.on_key(ch('y'));
+    assert!(!saved_crew(&f.app).roles.contains_key("tester"));
+    kept(&config_text(&f.app));
+
+    select_row(&mut f.app, "fast");
+    let out = render(&mut f.app, 60, 16);
+    for hint in ["m Mode", "n Role", "c Copy", "x Remove", "esc Close"] {
+        assert!(out.contains(hint), "{hint}:\n{out}");
+    }
+    f.app.on_key(ch('x'));
+    f.app.on_key(ch('y'));
+    assert!(!config_text(&f.app).contains("fast"));
+
+    select_row(&mut f.app, "default");
+    f.app.on_key(ch('x'));
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("built-in"), "{out}");
+    f.app.on_key(ch('y'));
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("built-in")));
+    assert!(!config_text(&f.app).contains("crews"), "{}", config_text(&f.app));
+    kept(&config_text(&f.app));
+    // Nothing is left to remove.
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("planner") && !out.contains("x Remove"), "{out}");
+    f.app.on_key(ch('x'));
+    assert!(settings_form(&f.app).ask.is_none());
+}
+
+#[test]
+fn crew_form_does_not_overwrite_a_change_on_disk() {
+    let mut f = crew_fx(COMMENTED);
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    let changed = COMMENTED.replace("access = \"tests\"", "access = \"tests\"\njob = \"by hand\"");
+    std::fs::write(config_file(&f.app), &changed).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).role.as_ref().is_some_and(|form| form.error.as_ref().is_some_and(|e| e.contains("changed"))));
+    assert_eq!(config_text(&f.app), changed);
+    // A change elsewhere is kept, and the save goes through.
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(ch('m'));
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    let other = config_text(&f.app).replace("purge_after_days = 7", "purge_after_days = 9");
+    std::fs::write(config_file(&f.app), &other).unwrap();
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).role.is_none());
+    assert!(config_text(&f.app).contains("purge_after_days = 9"));
+}
+
+#[test]
+fn crew_job_is_edited_as_text_of_its_own() {
+    let job = "Checks the change. ".repeat(12);
+    let text = format!("[crews.default.roles.coordinator]\nagent = \"claude\"\n[crews.default.roles.writer]\nagent = \"codex\"\njob = \"{}\"\n", job.trim());
+    let mut f = crew_fx(&text);
+    select_row(&mut f.app, "writer");
+    f.app.on_key(code(KeyCode::Enter));
+    for _ in 0..8 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.matches("the change.").count() >= 3 && out.contains("alt+enter Newline"), "{out}");
+    let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+    f.app.on_key(alt(KeyCode::Enter));
+    type_str(&mut f.app, "Last line.");
+    // Up stays in the text while there is a line above.
+    f.app.on_key(code(KeyCode::Up));
+    f.app.on_key(code(KeyCode::Home));
+    type_str(&mut f.app, ">");
+    for _ in 0..40 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    f.app.on_key(code(KeyCode::End));
+    f.app.on_paste("\r\nPasted.");
+    for (w, h) in [(160, 8), (50, 30), (20, 6)] {
+        render(&mut f.app, w, h);
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    let saved = saved_crew(&f.app).roles["writer"].job.clone();
+    assert!(saved.contains(">Checks") && saved.ends_with("\nLast line.\nPasted."), "{saved}");
 }

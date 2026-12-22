@@ -1,5 +1,6 @@
 //! XDG paths and `~/.config/frag/config.toml`.
 
+use crate::crew::def::{Access, COORDINATOR, CrewDef, RunRule};
 use crate::model::AgentKind;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -100,8 +101,9 @@ impl Paths {
         Ok(())
     }
 
+    /// The memory all agents share. Write into it only through `fs_safe::memory_file`.
     pub fn memory_dir(&self) -> PathBuf {
-        self.config_dir.join("memory")
+        self.home.join(".agents/memory")
     }
 
     pub fn memory_episodes_dir(&self) -> PathBuf {
@@ -162,6 +164,11 @@ pub struct Config {
     pub keys: KeysCfg,
     #[serde(default)]
     pub workspaces: WorkspacesCfg,
+    /// `[crews.<name>]` as written; `CrewDef::load` reads one, so a bad crew breaks only itself.
+    pub crews: toml::Table,
+    /// `config.toml` still has the `[crew]` table of earlier versions.
+    #[serde(skip)]
+    old_crew: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -791,12 +798,18 @@ impl Config {
                 }
             }
         }
+        cfg.old_crew = table.contains_key("crew");
         // Agent sections given partially fall back to the per-agent defaults, not Claude's.
         let defaults = AgentsCfg::default();
         fill_agent(&mut cfg.agents.codex, &defaults.codex, &table, "codex");
         fill_agent(&mut cfg.agents.claude, &defaults.claude, &table, "claude");
         fill_agent(&mut cfg.agents.agy, &defaults.agy, &table, "agy");
         Ok(cfg)
+    }
+
+    /// What to tell the user once about `config.toml`.
+    pub fn crew_notice(&self) -> Option<&'static str> {
+        self.old_crew.then_some("config.toml: the old [crew] table is ignored; crews are [crews.<name>] (Settings, Crew)")
     }
 
     /// Model and effort default to the agent's most recent segment (a pick in frag or a
@@ -910,6 +923,72 @@ pub fn set_mouse(paths: &Paths, enabled: bool) -> Result<()> {
         frag.as_table_like_mut().context("invalid frag table")?.insert("mouse", toml_edit::value(enabled));
         Ok(())
     })
+}
+
+/// Writes the crew to `[crews.<name>]`. Only values that differ are touched, so comments stay.
+pub fn save_crew(paths: &Paths, name: &str, crew: &CrewDef) -> Result<()> {
+    crew.validate()?;
+    edit_config(paths, |doc| {
+        let crews = doc.entry("crews").or_insert_with(implicit_table);
+        let table = crews.as_table_like_mut().context("`crews` is not a table")?
+            .entry(name).or_insert_with(toml_edit::table)
+            .as_table_like_mut().context("the crew is not a table")?;
+        set_value(table, "mode", Some(crew.mode.as_str().into()));
+        let roles = table.entry("roles").or_insert_with(implicit_table)
+            .as_table_like_mut().context("`roles` is not a table")?;
+        let gone: Vec<String> = roles.iter().map(|(key, _)| key.to_string())
+            .filter(|key| !crew.roles.contains_key(key)).collect();
+        for key in gone {
+            roles.remove(&key);
+        }
+        for (role_name, role) in &crew.roles {
+            let new = !roles.contains_key(role_name);
+            let table = roles.entry(role_name).or_insert_with(toml_edit::table)
+                .as_table_like_mut().context("the role is not a table")?;
+            let text = |value: &str| (!value.is_empty()).then(|| value.into());
+            set_value(table, "agent", Some(role.agent.as_str().into()));
+            set_value(table, "model", text(&role.model));
+            set_value(table, "effort", text(&role.effort));
+            // Missing keys mean these defaults; a new table says them all the same.
+            let default_access = if role_name == COORDINATOR { Access::Write } else { Access::Read };
+            let say = |key: &str, default: bool| new || table.contains_key(key) || !default;
+            let access = say("access", role.access == default_access);
+            let run = say("run", role.run == RunRule::OnRequest);
+            set_value(table, "access", access.then(|| role.access.as_str().into()));
+            set_value(table, "run", run.then(|| role.run.as_str().into()));
+            set_value(table, "subagents", (!role.subagents).then(|| false.into()));
+            set_value(table, "lean", role.lean.map(Into::into));
+            set_value(table, "job", text(&role.job));
+        }
+        Ok(())
+    })
+}
+
+/// Removes `[crews.<name>]` with its roles. Without its table `default` is the built-in crew.
+pub fn remove_crew(paths: &Paths, name: &str) -> Result<()> {
+    edit_config(paths, |doc| {
+        let crews = doc.get_mut("crews").and_then(toml_edit::Item::as_table_like_mut);
+        crews.and_then(|crews| crews.remove(name)).with_context(|| format!("config.toml has no crew '{name}' now"))?;
+        Ok(())
+    })
+}
+
+fn implicit_table() -> toml_edit::Item {
+    let mut table = toml_edit::Table::new();
+    table.set_implicit(true);
+    toml_edit::Item::Table(table)
+}
+
+fn set_value(table: &mut dyn toml_edit::TableLike, key: &str, value: Option<toml_edit::Value>) {
+    let Some(value) = value else {
+        table.remove(key);
+        return;
+    };
+    let old = table.get(key).and_then(toml_edit::Item::as_value);
+    let same = old.is_some_and(|old| old.as_str() == value.as_str() && old.as_bool() == value.as_bool());
+    if !same {
+        table.insert(key, toml_edit::Item::Value(value));
+    }
 }
 
 pub(crate) fn backup_text(path: &Path, text: &str) -> Result<()> {

@@ -31,13 +31,15 @@ Antigravity.
 
 frag must not change how Claude Code or Codex behave, and must not change their settings.
 
-- **N1** frag never creates, edits or deletes agent configuration or global agent state. Protected
-  paths include: `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.claude/skills/`,
+- **N1** Only `frag setup` (§16.2) writes agent configuration: only the keys and links in its table,
+  after a shown diff and a yes. All other code never creates, edits or deletes agent configuration
+  or global agent state. Protected paths include: `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.claude/skills/`,
   `~/.claude/agents/`, `~/.claude/projects/*/memory/`, `~/.claude.json` (MCP registrations),
   `~/.codex/config.toml`, `~/.codex/hooks.json`, `~/.codex/AGENTS.md`, `~/.codex/skills/`,
-  `~/.agents/skills/`. No hooks are installed.
+  `~/.agents/skills/`. No hooks are installed. The one exception is the shared memory
+  `~/.agents/memory/` (§16.3).
 - **N2** Launching `claude` or `codex` directly works exactly as it does without frag.
-- **N3** frag writes nothing into agent homes; role injection (`launch::role_injection`, §9)
+- **N3** Apart from setup, frag writes nothing into agent homes; role injection (`launch::role_injection`, §9)
   only carries frag's MCP server and private launch files. Rules are loaded by the agents
   themselves.
 - **N4** Agent data is read-only for frag, with one exception: native session files may be
@@ -45,11 +47,12 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   or writes an agent transcript, and never writes an agent database (e.g.
   `~/.codex/state_5.sqlite`, `~/.codex/thread_history_1.sqlite`). Shared workspace pulls import
   into the frag store.
-- **N5** `frag setup` is being rebuilt for native-home registration (§16.2).
-- **N6** `frag doctor --protected` checksums the protected paths and reports any change.
+- **N5** `frag setup --undo` removes exactly what setup added and leaves what the user changed later.
+- **N6** `frag doctor --protected` checksums the protected paths and reports any change, also one
+  that setup made.
   It hashes file contents and directory entries (never `.`/`..`, whose mtimes
   change whenever an agent writes into its home). `~/.claude.json` is excluded because Claude
-  rewrites it itself on every run; frag still never writes it. Claude also creates
+  rewrites it itself on every run; of frag only setup writes it. Claude also creates
   `~/.claude/projects/<slug>/memory/` itself on the first run in a new cwd; that is not frag.
 
 ## 5. Concepts
@@ -87,9 +90,10 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 
 | Path | Content | Git |
 |---|---|---|
-| `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md`, `memory/` | yes, private remote |
+| `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md` | yes, private remote |
+| `~/.agents/memory/` | the memory all agents share: curated notes and `MEMORY.md` (§16.3) | local repository, no remote |
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
-| `~/.local/state/frag/` | `frag.log` | never |
+| `~/.local/state/frag/` | `frag.log`, `setup.json` (what `frag setup --undo` takes back, 0600), `memory-backups/` and `memory-picks.json` (`frag memory merge`) | never |
 | `$XDG_RUNTIME_DIR/frag/`, without that variable `~/.local/share/frag/run/` | state file, socket and log of each background process (0700 dir / 0600 files, §16.6) | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store uses the resolved directory. Opening another connection preserves process locks.
@@ -333,7 +337,8 @@ Sessions group native segments and their transcript items. The displayed folder 
 most recently active segment with a known folder. The index stores character counts for
 dialog, tool markers and tool I/O. Workspace imports record an indexed prefix on the segment.
 FTS indexes dialog, side questions and memory. `agent_links` maps native conversations to
-frag sessions. `outbox` records the desired sharing state and its revision. Crew definitions,
+frag sessions. `outbox` records the desired sharing state, its revision and what the server holds
+(16, team sync). Crew definitions,
 roles, jobs, events, inbox and native session registrations have dedicated tables.
 
 ### Hidden sessions
@@ -441,8 +446,8 @@ and never written to `config.toml`, so concurrent terminals stay isolated. When 
 are configured, the top bar shows `[Personal]` `[<ws>]` pills after `◆ frag` (narrow terminals
 collapse unselected workspace pills first, keeping the active pill visible). Switching to a remote
 workspace `W` merges local sessions where `sessions.workspace = W` (with live lock state) and
-unpulled `shared_sessions_cache` snapshots under `SESSION` (with `[secret blocked]` / `[conflict]`
-badges), `MODE` (`rw` / `ro` / `priv` / `rw·srv` / `ro·srv`), `LOCK` (`@actor` / `—`), `AGENT`, and
+unpulled `shared_sessions_cache` snapshots under `SESSION` (with a `[secret blocked]`
+badge), `MODE` (`rw` / `ro` / `priv` / `rw·srv` / `ro·srv`), `LOCK` (`@actor` / `—`), `AGENT`, and
 `LAST ACTIVE`. Pressing `Enter` on a linked `rw` session runs
 `pull_or_fast_forward_session` (fast-forward if clean, read-only detail with `locked by @<actor>
 — read-only` if contended, or `Dialog::Divergence` offering `Pull latest remote & archive local` vs
@@ -537,7 +542,7 @@ error; `frag doctor` warns once that they can be removed.
 ```
 frag                                   # TUI
 frag crew                              # prints the crew rebuild status
-frag setup                             # prints the setup rebuild status
+frag setup [--undo]                    # register frag in the agents' own configs: diff, one yes, write
 frag watch                             # keep the index live, capture memory after idle
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
                                        # --all: also archived and hidden sessions
@@ -552,12 +557,12 @@ frag import [--agent A] [--list [--all]] [ID]  # bring an older native session i
 frag usage [agent] [--json]            # live subscription quotas + local frag.db stats
 frag memory {search|ls|show|publish|topics|topic|capture|consolidate|sweep|reindex|stats}
                                        # shared memory search, team publish, capture, decay & index
+frag memory merge [--apply]            # bring the older memory folders into ~/.agents/memory (§16.3)
 frag workspace {ls|join|sync|rm|assets|instructions|skill}
                                        # manage remote team workspaces, instructions & skills
-frag session {share|ls|pull|lock|unlock|push}
+frag session {share|ls|pull|lock|unlock}
                                        # share & collaborate on sessions across a team workspace
-frag session share <id> --workspace W [--mode ro|rw] [--include-tools] [--redact] [--dry-run]
-frag session push <snapshot> --workspace W --session <id> [--redact]
+frag session share <id> --workspace W [--redact] [--dry-run]
 frag server init [--dir D] [--external-pg]
                                        # generate docker-compose.yml and 0600 .env for frag-server
 frag mcp                               # MCP server for the agents (stdio): history, memory, briefs
@@ -566,21 +571,24 @@ frag doctor [--protected]              # versions, unknown records, protected-pa
 
 ## 16. Shared layer
 
-- Lives in `~/.config/frag/` (git, private remote): `AGENTS.md` (shared rules), `memory/`.
+- `~/.config/frag/` (git, private remote): `AGENTS.md` (shared rules). The shared memory lives in
+  `~/.agents/memory/` (§16.3).
 - Rules are not rendered or injected by frag; agents load their own rules and configuration.
-- frag never writes into `~/.claude`, `~/.codex`, `~/.gemini` or `~/.agents`.
+- Only `frag setup` (§16.2) writes into `~/.claude`, `~/.codex` and `~/.gemini`. In `~/.agents` frag
+  writes only into `memory/`.
 
 ### 16.1 Settings (`,` in the TUI)
 
 Tabs: Instructions (`AGENTS.md`), Memory (indexed curated notes and episodes, `MEMORY.md` first),
 Workspaces (configured remote team workspaces with URL, role, `auto_publish`, sync timestamp,
-cached note/session/skill counts, synced skill names, instructions preview, and `R` sync), Keys
-(custom TUI keybindings), and Config (`config.toml`). `enter` opens file entries in `$VISUAL` /
-`$EDITOR` (default `vi`); afterwards frag reloads `config.toml`.
+cached note/session/skill counts, synced skill names, instructions preview, and `R` sync), Crew
+(crews and roles, see below), Keys (custom TUI keybindings), and Config (`config.toml`, and `Set up
+agents` with the agents that have frag). `enter` opens file entries in `$VISUAL` / `$EDITOR` (default
+`vi`); afterwards frag reloads `config.toml`. On `Set up agents` it opens the setup dialog (§16.2).
 
 On the **Memory** tab, `f` cycles the view filter (`curated` -> `all (+episodes)` -> `team` ->
 `stale/archived`), `p` toggles `pinned` on a personal note, `P` promotes a local episode into
-git-tracked curated memory, `x` archives or restores a personal note, `S` opens the Publish
+curated memory, `x` archives or restores a personal note, `S` opens the Publish
 modal (workspace selector, topics input, live Gate 1 `frag-privacy` secret scan with `x`
 `--redact` toggle) when an `rw`/`admin` workspace is configured, and `R` syncs remote team
 workspaces into the local `frag.db` cache. Selecting a note renders a read-only preview with its
@@ -589,10 +597,54 @@ outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an a
 `memory_access_log`. Remote notes (`team` filter) show `[ws:<workspace>]` (plus `[RULE]` and
 `★` badges) and are read-only locally (`path: None`).
 
+On the **Crew** tab each crew has a row with its mode, followed by its roles, the Coordinator first.
+On a crew row `n` adds a role (a name, then its form, with agent Codex, access `read`, run on request;
+nothing is written before the form is saved) and `c` copies the crew under a new name. Names are
+checked while typed against the rule of role names, also for crews, and must be new. `x` removes a
+role or a crew after `y` (`esc` keeps it); the Coordinator cannot be removed, and removing
+`[crews.default]` brings the built-in crew back.
+`m` changes the mode of the crew (`ask`, `edits`, `auto`, `plan`, `bypass`); Bypass asks first
+(`y` set, `n` next mode, `esc` stay). `enter` on a role opens its form: agent, model, effort,
+access, run, subagents (Claude only), lean and job; the Coordinator has no access, run or lean field.
+`↑↓` choose the field, `←→` change it, `enter` saves, `esc` goes back. The focused job field opens
+into its own wrapped text: `↑↓` move in it, `alt+enter` or `ctrl+j` break the line, a paste keeps its
+lines. Models and
+efforts come live from the agent; a failed fetch shows `unavailable` with its reason. Saving writes
+the whole crew to `config.toml` and keeps comments and other tables; an invalid crew is not written.
+A role that changed in `config.toml` while its form was open is not overwritten; every other change
+is made to the file as it is then. A crew that does not load shows why, and `enter` opens
+`config.toml`.
+
 ### 16.2 Setup (`frag setup`)
 
-`frag setup` is paused for the rework and prints `frag setup is being rebuilt`. It does not
-write into any agent home.
+Setup registers frag once in the active home of each enabled agent. It adds only what is missing:
+
+| Agent | File | Added |
+|---|---|---|
+| Claude | `.claude.json` | `mcpServers.frag` (`frag mcp`) |
+| Claude | `settings.json` | `permissions.allow`: `mcp__frag__<tool>` per read tool; `autoMemoryDirectory` = `~/.agents/memory` |
+| Claude | `skills/<name>` | a link to each skill in `~/.agents/skills` |
+| Codex | `config.toml` | `[mcp_servers.frag]`, `features.memories = false` |
+| Agy | `config/mcp_config.json` | `mcpServers.frag` |
+| Agy | `antigravity-cli/settings.json` | `permissions.allow`: `mcp(frag/<tool>)` per read tool |
+| Agy | `config/skills.json` | the entry `~/.agents/skills` |
+
+- The read tools are `setup::READ_TOOLS`; `memory_write` is not one, so the agent asks for it.
+- **Diff and yes**: the terminal and the TUI show the changed lines of every file, never the lines
+  around them, and ask once for all files. Without a terminal `frag setup` prints the plan, writes
+  nothing and exits 1; with nothing to do it exits 0.
+- **Writing**: JSON and TOML are edited in place, so order, comments and spacing stay. Each file gets
+  a backup `<file>.bak.<time>`, then a new file beside it is renamed over it with the same mode and
+  owner. A linked config is written at its target. If any file changed since the plan was shown,
+  nothing is written; the bytes are compared again right before each rename.
+- **Undo**: `setup.json` records what was added and what it replaced. A key the user changed later
+  stays and is named, and so are the files of an agent home that is not active now.
+- **Left alone**: a skill folder or link of the user's own, and rules files. Setup names each agent
+  whose rules file does not lead to `~/.agents/AGENTS.md` and shows the command that links it. An
+  agent whose home does not exist is skipped.
+- **TUI**: the dialog opens on the first start if there is something to set up, once per store
+  (`meta.setup_offered`), and from Settings → Config. `y` writes, `esc` closes. `frag doctor` shows
+  which agents are set up.
 
 ### 16.3 Memory system
 
@@ -600,11 +652,33 @@ frag shares a structured, searchable memory layer across all agents without rely
 agent hooks (N1):
 
 - **Two-tier storage**:
-  - *Curated wiki* (`~/.config/frag/memory/**/*.md`, git-tracked): durable facts, decisions,
+  - *Curated wiki* (`~/.agents/memory/**/*.md`): durable facts, decisions,
     gotchas, procedures, rules, and `MEMORY.md` index; default `pinned: true`.
   - *Local episodes* (`~/.local/share/frag/memory/episodes/`, mode `0700`, outside git):
     auto-captured session episodes; default `pinned: false`. Setting `episodes_in_config = true`
-    stores them under `~/.config/frag/memory/auto/episodes` instead.
+    stores them under `~/.agents/memory/auto/episodes` instead.
+- **Writing into `~/.agents/memory`** (`fs_safe::memory_file`): `memory_write`, feedback, capture and
+  the merge reach only files inside this folder, without `..`, `.git` or a link below it. The folder
+  itself may be a link (dotfiles), but not into the rest of `~/.agents` or a protected place. Every
+  other frag writer still refuses all of `~/.agents`.
+- **Merge** (`frag memory merge [--apply]`): brings the older folders into the shared memory:
+  `~/.config/frag/memory` and OpenCode's `~/.local/share/opencode/files/memory` (`XDG_DATA_HOME`;
+  same relative paths), each Claude project's `memory/` (to `projects/<slug>/` of the folder its
+  name encodes, the home folder to `global/`) and Codex's `memories/` (to `global/`). Only `.md`
+  notes; hidden names and source `MEMORY.md` files are left out. Notes already in the target are a
+  version of their own and stay byte for byte unless another version is picked. Without `--apply`
+  frag only reports: every source folder with its number of notes or `not found`; links, source
+  notes that are not UTF-8 and notes holding a secret by name (none of them is merged, links are
+  never followed); counts, notes found in one place and conflicts side by side. Sources are never
+  changed. `--apply` asks for each conflict and writes nothing while one has no pick. Picks are
+  kept in `~/.local/state/frag/memory-picks.json` with a hash of each version, and a conflict is
+  asked again only when a version changed. Before the first write, and before any later one that
+  replaces a file, the folder is copied to `~/.local/state/frag/memory-backups/`. The text of
+  `MEMORY.md` above the marker `<!-- frag index: rebuilt below this line -->` is kept; the list of
+  notes below it is rebuilt. The folder is a git repository without a remote; each apply that
+  changes something makes one commit, without notes that hold a secret. A repository that was
+  already there gets only the files just written, so the user's staged and unstaged changes stay.
+  A folder inside another repository gets no repository and no commit, and frag says so.
 - **YAML frontmatter & links**: optional leading YAML frontmatter supports `id`, `name`,
   `description`, `kind` (`fact|decision|gotcha|procedure|rule|episode`), `scope`
   (`global|project|project:<slug>`), `projects`, `tags`, `agent` (`any|claude|codex|agy`),
@@ -629,7 +703,7 @@ agent hooks (N1):
   episodes, `2x` for curated notes; `cold_threshold = 0.20`). Archived local episodes older
   than `hard_delete_after_days = 180` are eligible for hard deletion during `frag memory sweep
   --apply`; `pinned`, `rule`, and `procedure` notes are exempt from decay and archiving, and
-  curated git-tracked files are never hard-deleted.
+  curated files are never hard-deleted.
 - **Privacy scrubber (`src/memory/privacy.rs`)**: redacts provider keys (`sk-ant-`, `sk-`, `gh*`,
   `github_pat_`, `AIza`, `xox*`, `AKIA`), `Bearer`/`Basic` authorization headers, PEM private
   keys, credentialed URLs, env/config secrets, and custom `[memory] redact_patterns` before
@@ -671,7 +745,7 @@ the non-invasive model:
   - *Gate 2 (server)*: `frag-server` independently re-scans every write and rejects unredacted
     secrets with `422 secret_detected` plus an audit/quarantine log entry.
   - *Quarantine (`0600`)*: blocked auto-captured notes or MCP `memory_write` payloads never touch
-    `~/.config/frag/memory/`; they are written symlink-safely to `~/.local/share/frag/quarantine/`
+    `~/.agents/memory/`; they are written symlink-safely to `~/.local/share/frag/quarantine/`
     (`0700` dir, `0600` files).
 - **Decision 1A history isolation & Decision 2A recovery**: History searches (`/` in TUI,
   `frag ls --workspace`, MCP `history_search`) are strictly isolated to the active
@@ -686,12 +760,26 @@ the non-invasive model:
   with that name (any case), and a pull never imports into it. When `auto_publish` is `live` or `review` on a writable project-matched
   workspace, background extraction runs Gate 1 `Strict` before publishing, silently quarantining
   notes with secrets.
-- **RO/RW shared session snapshots**: `frag session share <sid> --workspace <ws>` defaults to
-  `ro`. Use `--mode rw` for collaborative transcript handoff. A pulled snapshot lives in frag's
-  DB. Collaborative `rw` sessions enforce exclusive TTL lock leases and version checks. The
-  client skips legacy crew snapshots in listings and rejects importing them. The server still
-  recognizes the legacy snapshot format. `--include-tools` adds public tool summaries (up to
-  2 KiB per row and 64 KiB total).
+- **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
+  `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
+  `removed`, to `outbox`: one row per session, never a copy of the text. `rev` grows with every
+  change of the wish or the dialog and is never reused. A flush builds the text from the index at
+  that moment (the user's and the agent's text only, no tool output, through the secret filter and
+  the workspace's patterns) and sends it from the first turn that changed since the last upload
+  (a hash per turn), so turns taken back in the agent leave the server too. A turn is sent after
+  10 quiet seconds. `409` goes back to what the server has; `410` raises the local `rev`, or,
+  when someone else removed the session, keeps it removed and makes it private here. A failed send
+  is repeated after 1, 5, 15, then every 60 minutes; a user action tries at once. `401`/`403` stop
+  all uploads of the workspace until `frag workspace join` or a successful `frag workspace sync`.
+  A file lock (`workspaces/<ws>/sync.lock`) lets one process at a time upload for a workspace.
+  A background thread flushes every 10 seconds in the open TUI and in a running host of a session
+  of that workspace; every `auto_sync_mins` (5, `0` = off) it also indexes new transcripts and,
+  in the TUI, pulls from the server. The drawing thread never uploads, and nothing waits for the
+  thread on exit. `frag session share` and `frag workspace sync` flush in the foreground.
+- **Pulled snapshots**: a pulled snapshot lives in frag's DB. `rw` snapshots of older clients
+  keep exclusive TTL lock leases and version checks for pulling; frag no longer pushes to them.
+  The client skips legacy crew snapshots in listings and rejects importing them. The server still
+  recognizes the legacy snapshot format.
 - **Idempotent team sessions, unified search & brief (`frag-server`)**:
   - `PUT /v1/workspaces/{ws}/sessions/by-source/{source}` (`{rev, title, summary, agent, projects,
     from_turn, turns, crew?}` → `{id, version, turns}`) upserts read-only sessions uniquely per
@@ -726,6 +814,17 @@ the non-invasive model:
 
 The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Version 10 has tables for the rebuilt crew and skips native transcripts registered to crew roles.
 
+A crew is data (`src/crew/def.rs`): `[crews.<name>]` with `mode` (default `auto`) and
+`[crews.<name>.roles.<role>]` with `agent`, `model` and `effort` (empty: the agent's default),
+`job`, `access` (`read`, `tests`, `write`; default `write` for `coordinator`, else `read`), `run`
+(`on_request` by default, `after_changes`), `subagents` (default `true`) and `lean` (default: every
+role without `write`). Unknown keys are errors. A crew needs the role `coordinator` with access
+`write`, which is never lean; it has at most 8 roles with names matching `[a-z][a-z0-9-]{0,23}`;
+`after_changes` with `write` is refused (it could loop); `subagents = false` works only for Claude.
+Without a `[crews.default]` table the built-in crew `default` applies: coordinator (Claude), planner
+(Claude, read), executor (Codex, write), tester (Claude, tests, after changes) and reviewer (Agy,
+read, after changes). The `[crew]` table of earlier versions is ignored; the TUI says so at start.
+
 The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs one item at a time:
 
 - A user message waits for the running item, then goes to the Coordinator before anything else.
@@ -741,6 +840,20 @@ The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs on
   Other background tasks start no turn; their notices go with the next Coordinator message.
 - Stop interrupts the running turn and drops jobs, checks, undelivered results and the messages
   still waiting. Messages sent after it are delivered once the interrupted turn has ended.
+
+Results (`src/crew/report.rs`, not wired yet). A role's report has a status (`done`, `partial`,
+`blocked`), what it did and did not, why, its checks and what it waits for; without one its last
+message is a `partial` report. frag adds what it saw: changed files, moved refs, commands whose last
+run failed (with the last 600 characters of output; a command that only reads is not listed),
+refused permissions and background tasks. A failed command is passed later when the
+same command, or the same one with fewer last words (`cargo test` after `cargo test foo`; options do
+not count), succeeds after it in the same folder: it is no open item, and the Coordinator gets it as
+one line after the changed files. A failure that looks like a sandbox refusal (`Read-only file
+system`, `Operation not permitted`, `Permission denied`, name resolution) is cleared only by the
+success of the same line. Open items are a status other than `done`, work not done,
+failed commands, unsolved refusals (not those of the role's own `access`) and what the role still
+waits for; a job is finished only without any. The text for the Coordinator is cut to the room it has,
+never in the open items or in what passed later. Every list and string of a role is limited, and items are one line each.
 
 ### 16.6 Background processes
 
@@ -784,10 +897,16 @@ not start hosts yet.
 - `paths.rs` finds the files a command may touch: up to 200 paths it names, or that a script it runs names
   (first 64 KiB, one level). It follows quotes, `~`, variables set in the same line, `cd`, `*` and `?`, and a copy
   into a folder. Symlinks are resolved; `/proc`, `/sys`, `/dev` and `/usr/lib` are left out.
-- `store_allowed` is the one filter before any content is stored. It refuses logins, keys, shell histories, the
-  agents' homes and frag's own folders by name, also behind a symlink, and content the privacy filter flags.
+- `store_allowed` is the one filter before any content is stored or shown. It refuses logins, keys, shell histories, the
+  agents' homes and frag's own folders by name, also behind a symlink, and content the privacy filter flags. The
+  agents' homes are the active ones when the crew is opened, and all `~/.claude-*` and `~/.codex-*`. What a link with a
+  secret name leads to is secret too. Contents that only the user's git holds are checked whole, up to 5 MB, before a
+  job's changes are listed.
+- `fs_safe::read_regular` is the only way to open a file a command named: no links, pipes or devices, and a size limit.
 - `Recorder` (`mod.rs`) follows a job: `begin`, `before` an allowed action and `after` it, `end` with the changed
-  files and moved refs. `wrote` replaces `after` for an edit tool whose exact text is known.
+  files and moved refs. `wrote` replaces `after` for an edit tool whose exact text is known. What it knows of the files
+  is on disk for a restart (`seen.json`, replaced whole). If that cannot be read while a job runs, the job's files are
+  listed as not seen before, without undo. A file counts as new only where frag had looked before the job.
 - **Project in git** (`project.rs`): the files that differ from HEAD, before and after, read with plumbing that
   never writes to `.git`. New contents go to `<data>/snapshots/<session>/project.git`, which reads the repository's
   objects as an alternate. If HEAD moved, the list holds what differs from the new HEAD and what commits made during
@@ -800,16 +919,19 @@ not start hosts yet.
 - **Outside the project**: named paths are captured wherever they are, also from a git project. A named folder with
   more than 1,000 files is only listed, one with more than 20,000 not looked at.
 - **Known places** (`places.rs`): `~/.config`, `~/.local/bin`, `~/.agents`, files directly in home, `/usr/local`, and what
-  symlinks in them lead to inside home, under the real path. Browsers, caches and logs are skipped. For a crew opened
+  symlinks in them lead to inside home, under the real path; directly in home only links to files are followed.
+  Browsers, caches and logs are skipped. All places together hold at most 20,000 files; a place that does not fit is
+  left out. `Recorder::left_out` names every folder where changes can be missed. For a crew opened
   outside git their content is kept up to 1 MB per file; from a git project only names, sizes and times are compared.
   A change there that no action named has `named` false ("also changed").
 - **Store**: everything outside git goes to `<data>/snapshots/places.git`, shared by all crews. A file lock is held from a
   new object until a ref leads to it, and by the prune. When a crew opens, snapshots older than 30 days are deleted
   with their objects.
-- **Undo** outside git restores content and mode of one file, only while it still is what the crew left. It checks
-  that before and after it moves the file aside. An edit between two actions of the job, after it or during the undo
-  is a refusal. A file changed by a command can hold someone else's text too, so frag asks first. Where frag cannot
-  write (root) or never writes (`~/.agents`), it gives the shell command that restores the file.
+- **Undo** outside git restores content and mode of one file, only while it still is what the crew left, with the same
+  permissions. It checks that before and after it moves the file aside. It never deletes a file older than the job. An
+  edit between two actions of the job, after it or during the undo is a refusal. A file changed by a command can hold
+  someone else's text too, so frag asks first. Where frag cannot write (root) or never writes (`~/.agents`), it gives
+  the shell command that restores the file.
 
 - **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one classifier and decision table
   for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`: `read`, `tests`,

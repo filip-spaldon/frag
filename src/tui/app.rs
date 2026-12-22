@@ -8,13 +8,18 @@ use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
 use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event};
+use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
+use crate::setup;
+use super::role_form::{Ask, Field, NameForm, NewName, RoleForm};
 use crate::live::{Live, Need, State};
 use crate::usage::{self, AgentUsage};
-use crate::workspace::{self, LivePushOutcome, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
+use crate::sync;
+use crate::workspace::{self, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -281,6 +286,12 @@ pub struct SettingsForm {
     pub memory_filter: settings::MemoryFilter,
     /// When `Some`, the next key press replaces this action's keybinding.
     pub capturing_key: Option<KeyAction>,
+    /// The open form of a crew role.
+    pub role: Option<RoleForm>,
+    /// The Crew step that waits for a yes.
+    pub ask: Option<Ask>,
+    /// The name being typed for a new role or crew.
+    pub name: Option<NameForm>,
 }
 
 /// Live Gate 1 (`frag-privacy`) pre-flight status shown in the Publish dialog.
@@ -392,9 +403,15 @@ impl SettingsForm {
     }
 
     pub fn with_filter(ctx: &Ctx, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) -> Self {
-        let mut f = SettingsForm { tab, sel, entries: Vec::new(), memory_filter, capturing_key: None };
+        let mut f = SettingsForm { tab, sel, entries: Vec::new(), memory_filter, capturing_key: None, role: None, ask: None, name: None };
         f.reload(ctx);
         f
+    }
+
+    fn select(&mut self, row: impl Fn(&settings::Kind) -> bool) {
+        if let Some(at) = self.entries.iter().position(|e| row(&e.kind)) {
+            self.sel = at;
+        }
     }
 
     pub(super) fn reload(&mut self, ctx: &Ctx) {
@@ -539,7 +556,6 @@ pub enum ShareSessionMode {
     Share {
         workspaces: Vec<String>,
         ws_sel: usize,
-        share_mode: String,
         redact: bool,
         field: usize,
         scan: Gate1Status,
@@ -569,16 +585,14 @@ impl ShareSessionForm {
     }
 
     pub fn recompute_scan(&mut self, ctx: &Ctx) {
-        let ShareSessionMode::Share { workspaces, ws_sel, share_mode, scan, .. } = &mut self.kind else {
+        let ShareSessionMode::Share { workspaces, ws_sel, scan, .. } = &mut self.kind else {
             return;
         };
         let ws_name = workspaces.get(*ws_sel).map(String::as_str).unwrap_or("");
         let meta = workspace::load_workspace_state(&ctx.paths, ws_name);
         let fw = workspace::build_firewall(&meta.extra_patterns, &ctx.cfg.memory.redact_patterns);
         let mut opts = ShareSessionOpts {
-            session: self.sid.clone(), workspace: ws_name.to_owned(), mode: share_mode.clone(),
-            topics: Vec::new(), include_tools: false,
-            redact: false, dry_run: true,
+            session: self.sid.clone(), workspace: ws_name.to_owned(), redact: false, dry_run: true,
         };
         match workspace::scan_local_snapshot_detailed(&ctx.store, &fw, &self.sid, &opts) {
             Ok(Ok(s)) => {
@@ -639,8 +653,35 @@ pub struct PickForm {
     pub sel: usize,
 }
 
+/// The plan of `frag setup` to read, and one yes for all of it.
+pub struct SetupForm {
+    plan: setup::SetupPlan,
+    pub lines: Vec<(setup::Mark, String)>,
+    pub scroll: usize,
+    /// Rows on a page and the last scroll position, as drawn.
+    pub view: Cell<(usize, usize)>,
+    pub error: Option<String>,
+    /// Opened from Settings; `esc` leads back there.
+    pub settings: bool,
+}
+
+impl SetupForm {
+    fn new(ctx: &Ctx, settings: bool) -> Result<Self> {
+        let agents = ctx.cfg.enabled_agents();
+        let plan = setup::plan(&ctx.paths, &agents, false)?;
+        let mut lines = setup::show(&ctx.paths, &plan);
+        lines.extend(setup::notes(&ctx.paths, &agents).into_iter().map(|note| (setup::Mark::File, note)));
+        Ok(SetupForm { plan, lines, scroll: 0, view: Cell::default(), error: None, settings })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plan.is_empty()
+    }
+}
+
 pub enum Dialog {
     Settings(SettingsForm),
+    Setup(Box<SetupForm>),
     Publish(PublishForm),
     Usage(Box<UsageForm>),
     PullRemote(PullRemoteForm),
@@ -1019,6 +1060,8 @@ pub struct App {
     workspace_open: Option<WorkspaceOpen>,
     /// Live quotas and model catalogs; off until `tui::run` starts it.
     pub live: Live,
+    /// The team sync; off until `tui::run` starts it.
+    auto: Option<sync::Auto>,
 }
 
 impl App {
@@ -1028,6 +1071,7 @@ impl App {
     }
 
     pub fn with_cwd(ctx: Ctx, cwd: String) -> Self {
+        let msg = ctx.cfg.crew_notice().map(|text| Msg { text: text.into(), err: false });
         let mut a = App {
             mouse: Default::default(),
             ctx,
@@ -1044,7 +1088,7 @@ impl App {
             search_back: None,
             search: None,
             dialog: None,
-            msg: None,
+            msg,
             busy: None,
             quit: false,
             pending: None,
@@ -1054,6 +1098,7 @@ impl App {
             active_sessions_checked: Instant::now(),
             workspace_open: None,
             live: Live::off(),
+            auto: None,
         };
         a.reload();
         a
@@ -1283,6 +1328,7 @@ impl App {
     /// Refreshes local transcripts and syncs the active remote workspace (`R` in remote workspace).
     pub fn refresh_with_workspace_sync(&mut self) {
         self.refresh();
+        self.nudge_sync();
         if self.workspace == "personal" {
             return;
         }
@@ -1344,6 +1390,8 @@ impl App {
 
     pub(super) fn on_paste(&mut self, text: &str) {
         match &mut self.dialog {
+            Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) if form.field == Field::Job => form.paste(text),
+            Some(Dialog::Settings(SettingsForm { name: Some(form), .. })) => _ = form.input.paste(text.trim()),
             Some(Dialog::Publish(form)) if form.field == 1 => {
                 if form.topics_input.paste(text) {
                     form.error = None;
@@ -1716,19 +1764,10 @@ impl App {
             let findings_summary = {
                 let meta = workspace::load_workspace_state(&self.ctx.paths, &s.workspace);
                 let fw = workspace::build_firewall(&meta.extra_patterns, &self.ctx.cfg.memory.redact_patterns);
-                let existing_cache = s
-                    .remote_snap_id
-                    .as_deref()
-                    .and_then(|id| self.ctx.store.get_shared_session_cache(id).ok().flatten());
-                let include_tools = existing_cache.as_ref().is_some_and(|c| c.tools_included);
-                let topics: Vec<String> = existing_cache
-                    .as_ref()
-                    .and_then(|c| serde_json::from_str(&c.topics_json).ok())
-                    .unwrap_or_default();
-                workspace::build_session_turns_from_store(&self.ctx.store, &s.id, include_tools)
+                workspace::build_session_turns_from_store(&self.ctx.store, &s.id)
                     .ok()
                     .and_then(|(title, summary, turns)| {
-                        workspace::scan_session_gate1_detailed(&fw, &title, &summary, &topics, &turns, false)
+                        workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, false)
                             .ok()
                             .and_then(Result::err)
                     })
@@ -1745,11 +1784,7 @@ impl App {
             return;
         }
         if s.share_mode != "private" {
-            if s.sync_status == "conflict" {
-                self.info("sync conflict: press enter to pull latest or keep private fork");
-            } else {
-                self.info(format!("already shared in {} ({})", s.workspace, s.share_mode));
-            }
+            self.info(format!("already shared in {} ({})", s.workspace, s.share_mode));
             return;
         }
         let workspaces: Vec<String> = self
@@ -1773,7 +1808,6 @@ impl App {
             kind: ShareSessionMode::Share {
                 workspaces,
                 ws_sel,
-                share_mode: "rw".into(),
                 redact: false,
                 field: 0,
                 scan: Gate1Status::default(),
@@ -2277,11 +2311,12 @@ impl App {
             Some(Dialog::Settings(f)) => return self.settings_key(f, k),
             Some(Dialog::Publish(f)) => return self.publish_key(f, k),
             Some(Dialog::Usage(f)) => return self.usage_key(f, k),
+            Some(Dialog::Setup(f)) => return self.setup_key(f, k),
             Some(d) => d,
             None => return,
         };
         let out = match &mut d {
-            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => Outcome::Keep,
+            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -2480,23 +2515,22 @@ impl App {
                                 self.dialog = Some(Dialog::ShareSession(f));
                                 return;
                             }
-                            self.finish_share_sync(&f.sid, true);
+                            self.finish_share_sync(&f.sid, &f.workspace, true);
                         } else {
-                            if let Err(e) = self
-                                .ctx
-                                .store
-                                .set_session_workspace_sync(&f.sid, "private", None, 0, 0)
+                            if let Err(e) = sync::withdraw(&self.ctx.store, &f.sid)
+                                .and_then(|_| self.ctx.store.set_session_workspace_sync(&f.sid, "private", None, 0, 0))
                                 .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
                             {
                                 f.error = Some(format!("{e:#}"));
                                 self.dialog = Some(Dialog::ShareSession(f));
                                 return;
                             }
+                            self.nudge_sync();
                             self.reload();
                             self.info("session downgraded to private");
                         }
                     }
-                    ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, scan, .. } => {
+                    ShareSessionMode::Share { workspaces, ws_sel, redact, scan, .. } => {
                         if let Some(error) = &scan.error {
                             f.error = Some(format!("cannot share: {error}"));
                             self.dialog = Some(Dialog::ShareSession(f));
@@ -2512,12 +2546,11 @@ impl App {
                             self.dialog = Some(Dialog::ShareSession(f));
                             return;
                         };
-                        let mode = share_mode.clone();
                         let redact = *redact;
                         if let Err(e) = self
                             .ctx
                             .store
-                            .set_session_workspace(&f.sid, &ws_name, &mode)
+                            .set_session_workspace(&f.sid, &ws_name, "ro")
                             .and_then(|_| self.ctx.store.set_session_redact_on_push(&f.sid, redact))
                             .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
                         {
@@ -2525,7 +2558,7 @@ impl App {
                             self.dialog = Some(Dialog::ShareSession(f));
                             return;
                         }
-                        self.finish_share_sync(&f.sid, false);
+                        self.finish_share_sync(&f.sid, &ws_name, false);
                     }
                 }
             }
@@ -2566,7 +2599,7 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::Help | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => {}
+            Dialog::Help | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => {}
         }
     }
 
@@ -2602,6 +2635,57 @@ impl App {
         self.dialog = Some(Dialog::Usage(f));
     }
 
+    /// Offers `frag setup` on the first start, once, when there is something to set up.
+    pub fn offer_setup(&mut self) {
+        if self.ctx.store.setup_offered().unwrap_or(true) {
+            return;
+        }
+        match SetupForm::new(&self.ctx, false) {
+            Ok(f) if f.is_empty() => {}
+            Ok(f) => self.dialog = Some(Dialog::Setup(Box::new(f))),
+            Err(e) => self.error(format!("setup: {e:#}")),
+        }
+    }
+
+    fn setup_key(&mut self, mut f: Box<SetupForm>, k: KeyEvent) {
+        self.mouse.selection.offset = None;
+        let (page, max) = f.view.get();
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') => f.scroll = (f.scroll + 1).min(max),
+            KeyCode::Up | KeyCode::Char('k') => f.scroll = f.scroll.saturating_sub(1),
+            KeyCode::PageDown => f.scroll = (f.scroll + page).min(max),
+            KeyCode::PageUp => f.scroll = f.scroll.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => f.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => f.scroll = max,
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => return self.close_setup(&f),
+            // Not `enter`: on the first start the dialog comes up where `enter` opens a session.
+            KeyCode::Char('y') if !f.is_empty() => match setup::apply(&self.ctx.paths, &f.plan) {
+                Ok(()) => {
+                    self.info(setup::done(false));
+                    return self.close_setup(&f);
+                }
+                Err(e) => {
+                    let error = format!("{e:#}. This is the plan as of now.");
+                    match SetupForm::new(&self.ctx, f.settings) {
+                        Ok(new) => *f = SetupForm { error: Some(error), ..new },
+                        Err(e) => f.error = Some(format!("{e:#}")),
+                    }
+                }
+            },
+            _ => {}
+        }
+        self.dialog = Some(Dialog::Setup(f));
+    }
+
+    fn close_setup(&mut self, f: &SetupForm) {
+        if f.settings {
+            self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.ctx, Tab::Config, 1)));
+        }
+        if let Err(e) = self.ctx.store.set_setup_offered() {
+            self.error(format!("{e:#}"));
+        }
+    }
+
     fn settings_key(&mut self, mut f: SettingsForm, k: KeyEvent) {
         if let Some(action) = f.capturing_key {
             if k.code == KeyCode::Esc {
@@ -2625,7 +2709,22 @@ impl App {
             self.dialog = Some(Dialog::Settings(f));
             return;
         }
+        if f.role.is_some() {
+            self.role_key(&mut f, k);
+            self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
+        if f.name.is_some() {
+            self.name_key(&mut f, k);
+            self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
+        if let Some(ask) = f.ask.take() {
+            self.answer(&mut f, ask, k.code);
             self.dialog = Some(Dialog::Settings(f));
             return;
         }
@@ -2639,6 +2738,13 @@ impl App {
         };
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char(',') => return,
+            KeyCode::Char('m') if f.tab == Tab::Crew => self.next_mode(&mut f),
+            KeyCode::Char('n') if f.tab == Tab::Crew => self.name_role(&mut f),
+            KeyCode::Char('c') if f.tab == Tab::Crew => self.name_copy(&mut f),
+            KeyCode::Char('x') if f.tab == Tab::Crew => self.ask_removal(&mut f),
+            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewRole { .. })) => {
+                self.open_role(&mut f);
+            }
             KeyCode::Char('m') if f.tab == Tab::Config => {
                 let enabled = !self.ctx.cfg.frag.mouse;
                 match crate::config::set_mouse(&self.ctx.paths, enabled) {
@@ -2668,6 +2774,13 @@ impl App {
                         f.capturing_key = Some(action);
                     }
                 }
+                Some(e) if e.kind == settings::Kind::Setup => match SetupForm::new(&self.ctx, true) {
+                    Ok(form) => {
+                        self.dialog = Some(Dialog::Setup(Box::new(form)));
+                        return;
+                    }
+                    Err(e) => self.error(format!("setup: {e:#}")),
+                },
                 Some(e) if e.path.is_some() => {
                     self.pending = Some(Pending::Edit {
                         path: e.path.clone().unwrap(),
@@ -2859,6 +2972,179 @@ impl App {
         self.dialog = Some(Dialog::Settings(f));
     }
 
+    fn next_mode(&mut self, f: &mut SettingsForm) {
+        let Some(settings::Kind::Crew { crew } | settings::Kind::CrewRole { crew, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) else { return };
+        match CrewDef::load(&self.ctx.cfg, &crew) {
+            Ok(def) => {
+                let at = Mode::ALL.iter().position(|m| *m == def.mode).unwrap_or(0);
+                match Mode::ALL[(at + 1) % Mode::ALL.len()] {
+                    Mode::Bypass => f.ask = Some(Ask::Bypass(crew)),
+                    mode => self.set_mode(f, &crew, mode),
+                }
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    fn set_mode(&mut self, f: &mut SettingsForm, crew: &str, mode: Mode) {
+        match self.change_crew(crew, |def| {
+            def.mode = mode;
+            Ok(())
+        }) {
+            Ok(()) => {
+                f.reload(&self.ctx);
+                self.info(format!("{crew}: mode {}", mode.as_str()));
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    /// Changes the crew as `config.toml` has it now and saves it.
+    fn change_crew(&mut self, crew: &str, change: impl FnOnce(&mut CrewDef) -> Result<()>) -> Result<()> {
+        self.reload_config()?;
+        let mut def = CrewDef::load(&self.ctx.cfg, crew)?;
+        change(&mut def)?;
+        crate::config::save_crew(&self.ctx.paths, crew, &def)?;
+        self.reload_config()
+    }
+
+    fn name_role(&mut self, f: &mut SettingsForm) {
+        let Some(settings::Kind::Crew { crew }) = f.entries.get(f.sel).map(|e| e.kind.clone()) else { return };
+        match CrewDef::load(&self.ctx.cfg, &crew) {
+            Ok(def) if def.roles.len() >= MAX_ROLES => self.error(format!("a crew has at most {MAX_ROLES} roles")),
+            Ok(def) => f.name = Some(NameForm::new(NewName::Role(crew), def.roles.into_keys().collect())),
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    fn name_copy(&mut self, f: &mut SettingsForm) {
+        let Some(settings::Kind::Crew { crew }) = f.entries.get(f.sel).map(|e| e.kind.clone()) else { return };
+        match CrewDef::load(&self.ctx.cfg, &crew) {
+            Ok(_) => f.name = Some(NameForm::new(NewName::Copy(crew), CrewDef::names(&self.ctx.cfg))),
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    fn name_key(&mut self, f: &mut SettingsForm, k: KeyEvent) {
+        let Some(mut form) = f.name.take() else { return };
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter if form.problem().is_none() => {
+                let name = form.input.text().to_string();
+                match form.what {
+                    NewName::Role(crew) => f.role = Some(RoleForm::added(crew, name)),
+                    NewName::Copy(from) => self.copy_crew(f, &from, &name),
+                }
+                return;
+            }
+            _ => _ = form.input.key_line(k),
+        }
+        f.name = Some(form);
+    }
+
+    fn copy_crew(&mut self, f: &mut SettingsForm, from: &str, name: &str) {
+        let copy = |app: &mut Self| -> Result<()> {
+            app.reload_config()?;
+            anyhow::ensure!(!CrewDef::names(&app.ctx.cfg).iter().any(|taken| taken == name), "crew '{name}' exists already");
+            let def = CrewDef::load(&app.ctx.cfg, from)?;
+            crate::config::save_crew(&app.ctx.paths, name, &def)?;
+            app.reload_config()
+        };
+        match copy(self) {
+            Ok(()) => {
+                f.reload(&self.ctx);
+                f.select(|kind| matches!(kind, settings::Kind::Crew { crew } if crew == name));
+                self.info(format!("copied {from} to {name}"));
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    fn ask_removal(&mut self, f: &mut SettingsForm) {
+        match f.entries.get(f.sel).map(|e| e.kind.clone()) {
+            Some(settings::Kind::CrewRole { role, .. }) if role == COORDINATOR => self.error("the coordinator cannot be removed"),
+            Some(settings::Kind::CrewRole { crew, role }) => f.ask = Some(Ask::RemoveRole { crew, role }),
+            Some(settings::Kind::Crew { crew }) if self.ctx.cfg.crews.contains_key(&crew) => f.ask = Some(Ask::RemoveCrew(crew)),
+            Some(settings::Kind::Crew { .. }) => self.info("default is the built-in crew; there is nothing to remove"),
+            _ => {}
+        }
+    }
+
+    /// `y` does what was asked; for Bypass `n` goes on to the next mode.
+    fn answer(&mut self, f: &mut SettingsForm, ask: Ask, key: KeyCode) {
+        match (ask, key) {
+            (Ask::Bypass(crew), KeyCode::Char('y')) => self.set_mode(f, &crew, Mode::Bypass),
+            (Ask::Bypass(crew), KeyCode::Char('n')) => self.set_mode(f, &crew, Mode::Ask),
+            (Ask::RemoveRole { crew, role }, KeyCode::Char('y')) => {
+                let removed = self.change_crew(&crew, |def| {
+                    def.roles.remove(&role).with_context(|| format!("crew '{crew}' has no role '{role}' now"))?;
+                    Ok(())
+                });
+                match removed {
+                    Ok(()) => {
+                        f.reload(&self.ctx);
+                        self.info(format!("removed {role} from crew {crew}"));
+                    }
+                    Err(error) => self.error(format!("{error:#}")),
+                }
+            }
+            (Ask::RemoveCrew(crew), KeyCode::Char('y')) => {
+                match crate::config::remove_crew(&self.ctx.paths, &crew).and_then(|()| self.reload_config()) {
+                    Ok(()) => {
+                        f.reload(&self.ctx);
+                        self.info(if crew == "default" {
+                            "removed [crews.default]: the built-in crew is back".to_string()
+                        } else {
+                            format!("removed crew {crew}")
+                        });
+                    }
+                    Err(error) => self.error(format!("{error:#}")),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_role(&mut self, f: &mut SettingsForm) {
+        let Some(settings::Kind::CrewRole { crew, role }) = f.entries.get(f.sel).map(|e| e.kind.clone()) else { return };
+        match CrewDef::load(&self.ctx.cfg, &crew) {
+            Ok(mut def) => {
+                if let Some(def) = def.roles.remove(&role) {
+                    f.role = Some(RoleForm::new(crew, role, def));
+                }
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    fn role_key(&mut self, f: &mut SettingsForm, k: KeyEvent) {
+        let Some(mut form) = f.role.take() else { return };
+        match k.code {
+            KeyCode::Esc => return,
+            // `alt+enter` is a line break in the job.
+            KeyCode::Enter if !k.modifiers.contains(KeyModifiers::ALT) => {
+                let (name, role, original) = (form.role.clone(), form.result(), form.original.clone());
+                let saved = self.change_crew(&form.crew, |def| {
+                    anyhow::ensure!(def.roles.get(&name) == original.as_ref(),
+                        "config.toml changed this role meanwhile; esc and open it again");
+                    def.roles.insert(name.clone(), role);
+                    Ok(())
+                });
+                match saved {
+                    Ok(()) => {
+                        f.reload(&self.ctx);
+                        f.select(|kind| matches!(kind, settings::Kind::CrewRole { crew, role } if *crew == form.crew && *role == form.role));
+                        self.info(format!("saved {} of crew {}", form.role, form.crew));
+                        return;
+                    }
+                    Err(error) => form.error = Some(format!("{}", error.root_cause())),
+                }
+            }
+            _ => form.key(k, &self.ctx.cfg.enabled_agents(), self.live.models(form.agent())),
+        }
+        f.role = Some(form);
+    }
+
     fn publish_key(&mut self, mut f: PublishForm, k: KeyEvent) {
         match k.code {
             KeyCode::Esc => {
@@ -2968,6 +3254,7 @@ impl App {
             self.refresh_active_sessions();
         }
         self.tick_live(now_ms());
+        self.take_sync_news();
         match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
             _ => false,
@@ -2989,6 +3276,9 @@ impl App {
         {
             need.models.push(agy);
         }
+        if let Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) = &self.dialog {
+            need.models.push(form.agent());
+        }
         need.quota.retain(|agent| enabled.contains(agent));
         self.live.tick(&self.ctx.paths, &self.ctx.cfg, &need, now);
         if let State::Ready(models, _) = self.live.models(agy) {
@@ -3002,36 +3292,43 @@ impl App {
         self.release_workspace_open();
     }
 
-    fn finish_share_sync(&mut self, sid: &str, recovery: bool) {
-        match workspace::sync_local_shared_session(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, sid) {
-            Ok(LivePushOutcome::Pushed { snap_id, version, created }) => {
-                let verb = if created { "shared" } else { "synced" };
-                let suffix = if recovery { " with redact-on-push" } else { "" };
-                self.info(format!("{verb} {} (v{version}){suffix}", cli::short(&snap_id)));
-            }
-            Ok(LivePushOutcome::UpToDate) => {
+    /// Queues the upload; the background thread does the network.
+    fn finish_share_sync(&mut self, sid: &str, ws: &str, recovery: bool) {
+        match sync::want(&self.ctx.store, ws, sync::Kind::Session, sid, sync::Want::Shared) {
+            Ok(()) => {
+                self.nudge_sync();
                 self.info(if recovery {
-                    "redact-on-push enabled; session is up to date"
+                    "redact-on-push enabled; uploading in the background".to_string()
                 } else {
-                    "session shared; up to date"
+                    format!("session shared with {ws}; uploading in the background")
                 });
             }
-            Ok(LivePushOutcome::SecretBlocked { findings }) => {
-                self.error(format!("secret_blocked: {}", findings.join(", ")));
-            }
-            Ok(LivePushOutcome::Conflict { remote_version, locked_by }) => {
-                let by = locked_by.unwrap_or_else(|| "another user".into());
-                self.error(format!("sync conflict at v{remote_version} (locked by @{by})"));
-            }
-            Ok(LivePushOutcome::SkippedPrivate) => {
-                self.info("session is private");
-            }
-            Err(e) => {
-                let prefix = if recovery { "redact-on-push enabled; sync failed" } else { "shared locally; sync failed" };
-                self.error(format!("{prefix}: {e:#}"));
-            }
+            Err(e) => self.error(format!("queueing the upload: {e:#}")),
         }
         self.reload();
+    }
+
+    /// Starts the automatic team sync. It runs on its own thread for as long as the app.
+    pub fn start_sync(&mut self) {
+        self.auto = Some(sync::spawn(self.ctx.paths.clone(), sync::Scope::All));
+    }
+
+    fn nudge_sync(&self) {
+        if let Some(auto) = &self.auto {
+            auto.nudge();
+        }
+    }
+
+    /// Takes over what the background sync changed and found.
+    fn take_sync_news(&mut self) {
+        while let Some(news) = self.auto.as_ref().and_then(sync::Auto::news) {
+            if news.changed {
+                self.reload();
+            }
+            if let Some(problem) = news.problems.first() {
+                self.error(problem.clone());
+            }
+        }
     }
 
     // ---------- derived data for the UI ----------
@@ -3181,7 +3478,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
             KeyCode::Enter => Outcome::Done,
             _ => Outcome::Keep,
         },
-        ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, field, .. } => {
+        ShareSessionMode::Share { workspaces, ws_sel, redact, field, .. } => {
             match k.code {
                 KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
                 KeyCode::Enter => Outcome::Done,
@@ -3189,7 +3486,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
                     *redact = !*redact;
                     Outcome::Keep
                 }
-                _ if nav(field, 3, k) => Outcome::Keep,
+                _ if nav(field, 2, k) => Outcome::Keep,
                 KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
                     let step = match k.code {
                         KeyCode::Left => -1i32,
@@ -3201,10 +3498,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
                             *ws_sel = ((*ws_sel as i32 + step).rem_euclid(n)) as usize;
                             recompute = true;
                         }
-                        1 if k.code != KeyCode::Char(' ') => {
-                            *share_mode = if share_mode == "rw" { "ro".into() } else { "rw".into() };
-                        }
-                        2 => {
+                        1 => {
                             *redact = !*redact;
                         }
                         _ => {}

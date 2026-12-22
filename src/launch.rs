@@ -122,6 +122,12 @@ impl ActiveSessionLock {
         Self::acquire(paths, agent_lock_path(paths, sid, agent)?)
     }
 
+    /// Held while a start of this session is under way, until the host has its own lock, and while
+    /// its transcripts move.
+    pub fn try_acquire_start(paths: &Paths, sid: &str, agent: AgentKind) -> Result<Self> {
+        Self::acquire(paths, agent_lock_path(paths, sid, agent)?.with_extension("start.lock"))
+    }
+
     pub fn try_acquire_workspace(paths: &Paths, workspace: &str, snap_id: &str) -> Result<Self> {
         Self::acquire(paths, workspace_lock_path(paths, workspace, snap_id)?)
     }

@@ -9,6 +9,8 @@ pub struct Input {
     cursor: usize,
     // Prefix width at the last layout, before the horizontally scrolling value.
     prefix: std::cell::Cell<usize>,
+    /// A message: line breaks and tabs stay, at any length; several lines show as one, shortened.
+    whole: bool,
 }
 
 impl From<&str> for Input {
@@ -26,6 +28,10 @@ impl std::ops::Deref for Input {
 }
 
 impl Input {
+    pub(super) fn whole() -> Self { Self { whole: true, ..Self::default() } }
+
+    fn folded(&self) -> bool { self.whole && self.text.contains('\n') }
+
     pub(super) fn place(&mut self, at: usize) {
         if at <= self.text.len() && self.text.is_char_boundary(at) { self.cursor = at; }
     }
@@ -37,6 +43,7 @@ impl Input {
 
     pub(super) fn map_line(&self, area: Rect, cursor: usize, target: impl Fn(usize) -> super::mouse::Target) {
         use super::mouse::{hit, part};
+        if self.folded() { return; }
         let cells = super::ui::grapheme_cells(&self.text);
         let before: usize = cells.iter().take_while(|(i, _)| *i < self.cursor).map(|(_, w)| w).sum();
         let mut x = cursor as isize - before as isize;
@@ -71,7 +78,8 @@ impl Input {
 
     /// The edit can join clusters across either edge (e.g. inserting a ZWJ).
     pub fn replace(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
-        let room = 16_000usize.saturating_sub(self.text.len() - range.len());
+        let limit = if self.whole { usize::MAX } else { 16_000 };
+        let room = limit.saturating_sub(self.text.len() - range.len());
         let end = text.grapheme_indices(true).map(|(i, g)| i + g.len())
             .take_while(|&end| end <= room).last().unwrap_or(0);
         let text = &text[..end];
@@ -86,6 +94,8 @@ impl Input {
     pub fn paste(&mut self, text: &str) -> bool {
         let text = text.replace("\r\n", "\n");
         let text: String = text.chars().filter_map(|c| match c {
+            '\n' | '\r' if self.whole => Some('\n'),
+            '\t' if self.whole => Some('\t'),
             '\n' | '\r' | '\t' => Some(' '),
             c if c.is_control() => None,
             c => Some(c),
@@ -138,6 +148,19 @@ impl Input {
         let left = prefix.width();
         self.prefix.set(left);
         let room = width - left;
+        if self.folded() {
+            let count = format!("… ({} lines)", self.text.lines().count());
+            let first = self.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+            let mut value = String::new();
+            for g in first.graphemes(true).map(printable) {
+                if value.width() + g.width() + count.width() + 1 > room { break; }
+                value.push_str(g);
+            }
+            value.push_str(&count);
+            let end = value.width();
+            prefix.spans.push(Span::styled(value, style));
+            return (prefix, Some(left + end.min(room.saturating_sub(1))));
+        }
         let cells = super::ui::grapheme_cells(&self.text);
         let split = cells.partition_point(|(i, _)| *i < self.cursor);
         let mut column = cells[..split].iter().map(|(_, w)| w).sum::<usize>();

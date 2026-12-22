@@ -4,6 +4,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod support;
+
 fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         h ^= b as u64;
@@ -37,16 +39,21 @@ fn tree_fingerprint(root: &Path) -> BTreeMap<String, (String, u64)> {
 }
 
 fn frag_cmd(root: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_frag"));
-    cmd.env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display()))
-        .env("HOME", root.join("home"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_STATE_HOME", root.join("state"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .current_dir(root.join("work"));
+    let mut cmd = support::isolated(env!("CARGO_BIN_EXE_frag"), root, &root.join("home"));
+    cmd.current_dir(root.join("work"));
     cmd
+}
+
+#[test]
+fn cli_tests_use_only_fixture_homes_and_programs() {
+    let root = tempfile::tempdir().unwrap();
+    let command = frag_cmd(root.path());
+    let env: BTreeMap<_, _> = command.get_envs().collect();
+    for (name, dir) in [("CLAUDE_CONFIG_DIR", "home/.claude"), ("CODEX_HOME", "home/.codex"),
+        ("PATH", "bin"), ("XDG_RUNTIME_DIR", "runtime")] {
+        assert_eq!(env.get(std::ffi::OsStr::new(name)).copied().flatten(),
+            Some(root.path().join(dir).as_os_str()), "{name}");
+    }
 }
 
 #[test]
@@ -202,7 +209,7 @@ fn no_code_path_writes_agent_configs() {
 #[cfg(target_os = "linux")]
 fn suspend_requires_job_control_and_restores_mouse() {
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new("python3").args(["-B", "-c", r#"
+    let output = support::isolated("/usr/bin/python3", root.path(), root.path()).args(["-B", "-c", r#"
 import os, pathlib, pty, select, signal, sys, termios, time
 
 frag, root = sys.argv[1:]
@@ -210,10 +217,8 @@ root = pathlib.Path(root)
 config = root / 'config' / 'frag'
 config.mkdir(parents=True)
 (config / 'config.toml').write_text('[frag]\nconfigured = true\nagents = []\n')
-env = dict(os.environ, HOME=str(root), TERM='xterm-256color', NO_COLOR='1', FRAG_BIN=frag,
-           PATH='/usr/bin:/bin', PS1='ready> ', HISTFILE='/dev/null',
-           XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
-           XDG_STATE_HOME=str(root / 'state'), XDG_CACHE_HOME=str(root / 'cache'))
+env = dict(os.environ, TERM='xterm-256color', NO_COLOR='1', FRAG_BIN=frag,
+           PS1='ready> ', HISTFILE='/dev/null')
 
 def expect(marker):
     global data
@@ -227,9 +232,9 @@ def expect(marker):
         data += chunk
     data = data.split(marker, 1)[1]
 
-for mode, argv in [('direct', [frag]), ('sh', ['sh', '-c', '"$FRAG_BIN"; exit $?']),
-                   ('interactive', ['bash', '--noprofile', '--norc', '-i']),
-                   ('wrapped', ['bash', '--noprofile', '--norc', '-i'])]:
+for mode, argv in [('direct', [frag]), ('sh', ['/bin/sh', '-c', '"$FRAG_BIN"; exit $?']),
+                   ('interactive', ['/bin/bash', '--noprofile', '--norc', '-i']),
+                   ('wrapped', ['/bin/bash', '--noprofile', '--norc', '-i'])]:
     data = b''
     pid, fd = pty.fork()
     if not pid:
@@ -240,7 +245,7 @@ for mode, argv in [('direct', [frag]), ('sh', ['sh', '-c', '"$FRAG_BIN"; exit $?
         interactive = mode in ('interactive', 'wrapped')
         if interactive:
             expect(b'ready> ')
-            command = b'"$FRAG_BIN"' if mode == 'interactive' else b"""sh -c '"$FRAG_BIN"; exit $?'"""
+            command = b'"$FRAG_BIN"' if mode == 'interactive' else b"""/bin/sh -c '"$FRAG_BIN"; exit $?'"""
             os.write(fd, command + b'\n')
         expect(b'\x1b[?1002h')
         os.write(fd, b'\x1a')
@@ -351,20 +356,15 @@ fn server_starts_without_session_or_database() {
     use std::time::{Duration, Instant};
 
     let root = tempfile::tempdir().unwrap();
-    for dir in ["bin", "home", "config", "data", "state", "cache", "run", "work"] {
+    for dir in ["bin", "home", "config", "data", "state", "cache", "runtime", "work"] {
         fs::create_dir_all(root.path().join(dir)).unwrap();
     }
-    // Asking for the agents' accounts takes longer than the server may.
-    let helper = root.path().join("bin/omarchy-agent-account-home");
-    fs::write(&helper, "#!/bin/sh\nsleep 1\n").unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
     let before = tree_fingerprint(root.path());
 
     let mut fastest = Duration::MAX;
     for _ in 0..5 {
         let start = Instant::now();
         let mut child = frag_cmd(root.path())
-            .env("XDG_RUNTIME_DIR", root.path().join("run"))
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

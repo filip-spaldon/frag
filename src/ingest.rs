@@ -128,15 +128,22 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         Some(s) => store.segment_user_texts(&s.id, 1)?.is_empty(),
         None => true,
     };
+    // Only a line frag stored a link for is its own; any other stays part of the message.
+    let stored = |link: &str| store.conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM agent_links WHERE link=?1)", [link], |r| r.get::<_, bool>(0))
+        .unwrap_or(false);
     let marker = if at_first_user {
-        let user_link = strip_first_user_link(&mut parsed);
+        // Even an unknown one marks a continuation, which is never shared by its folder.
+        let user_link = parsed.items.iter().find(|item| item.kind == ItemKind::User)
+            .and_then(|item| noise::split_link_line(item.text.as_deref()?)).map(|(link, _)| link.to_string());
+        strip_first_user_link(&mut parsed, &stored);
         parsed.developer_link.take().or(user_link)
     } else {
         None
     };
     // A return with news sends the line again, later in a session that is already linked.
     for item in parsed.items.iter_mut().filter(|item| item.kind == ItemKind::User) {
-        strip_link(item);
+        strip_link(item, &stored);
     }
 
     for it in &mut parsed.items {
@@ -229,11 +236,16 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
     Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records })
 }
 
-/// Takes the handoff line off a user item and returns its link.
-fn strip_link(item: &mut ParsedItem) -> Option<String> {
-    let (link, prompt) = noise::split_link_line(item.text.as_deref()?)?;
+/// Takes the handoff line and the empty line after it off a user item, when its link is stored.
+fn strip_link(item: &mut ParsedItem, stored: &dyn Fn(&str) -> bool) -> Option<String> {
+    let text = item.text.as_deref()?;
+    let (link, _) = noise::split_link_line(text)?;
+    let prompt = text.strip_prefix(&noise::handoff_line(link)).filter(|_| stored(link))?;
+    let prompt = match prompt {
+        "" => "",
+        more => more.strip_prefix("\n\n")?,
+    };
     let link = link.to_string();
-    let prompt = prompt.trim_start_matches('\n');
     if prompt.trim().is_empty() {
         item.kind = ItemKind::Injected;
         item.starts_turn = false;
@@ -244,8 +256,8 @@ fn strip_link(item: &mut ParsedItem) -> Option<String> {
     Some(link)
 }
 
-fn strip_first_user_link(parsed: &mut ParseOutput) -> Option<String> {
-    let link = strip_link(parsed.items.iter_mut().find(|item| item.kind == ItemKind::User)?)?;
+fn strip_first_user_link(parsed: &mut ParseOutput, stored: &dyn Fn(&str) -> bool) -> Option<String> {
+    let link = strip_link(parsed.items.iter_mut().find(|item| item.kind == ItemKind::User)?, stored)?;
     if !parsed.meta.custom_title {
         parsed.meta.title = curation::title_source(&parsed.items).map(|t| noise::one_line(t, 80)).filter(|t| !t.is_empty());
     }
@@ -319,7 +331,7 @@ pub fn older_sessions(store: &Store, paths: &Paths, agent: Option<AgentKind>, cw
             {
                 continue;
             }
-            strip_first_user_link(&mut parsed);
+            strip_first_user_link(&mut parsed, &|_| true);
             let prompt = parsed.items.iter().find(|i| i.kind == ItemKind::User)
                 .and_then(|i| i.text.as_deref()).and_then(|t| t.lines().next()).unwrap_or("");
             sessions.push(ImportCandidate {
@@ -542,6 +554,69 @@ mod tests {
     }
 
     #[test]
+    fn indexed_link_preserves_a_user_move() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = nid("move");
+        let path = dir.path().join(format!("{id}.jsonl"));
+        let adapter = adapters::claude::ClaudeAdapter::new(dir.path().into());
+        let store = Store::open_in_memory()?;
+        store.set_index_since(0)?;
+        let original = store.create_session("original", "/w", "frag")?;
+        let chosen = store.create_session("chosen", "/w", "external")?;
+        store.conn.execute(
+            "INSERT INTO agent_links(link, session_id, agent, native_id, created_at) VALUES('9c1e44d0', ?1, 'claude', ?2, 0)",
+            rusqlite::params![original, id],
+        )?;
+        std::fs::write(&path, format!("{U1}\n"))?;
+        ingest_file(&store, &adapter, &path)?;
+        let seg = segment_id(AgentKind::Claude, &id);
+        assert_eq!(store.segment(&seg)?.unwrap().session_id.as_deref(), Some(original.as_str()));
+        store.attach_segment(&seg, &chosen)?;
+
+        let later = U1.replace("u1", "u2").replace("hello pelican", "work after moving");
+        std::fs::OpenOptions::new().append(true).open(&path)?.write_all(format!("{later}\n").as_bytes())?;
+        ingest_file(&store, &adapter, &path)?;
+        assert_eq!(store.segment(&seg)?.unwrap().session_id.as_deref(), Some(chosen.as_str()));
+        assert!(store.session_items(&chosen, false)?.iter().any(|i| i.text.as_deref() == Some("work after moving")));
+        Ok(())
+    }
+
+    #[test]
+    fn index_strips_only_our_stored_link_and_separator() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = nid("marker");
+        let path = dir.path().join(format!("{id}.jsonl"));
+        let adapter = adapters::claude::ClaudeAdapter::new(dir.path().into());
+        let store = Store::open_in_memory()?;
+        store.set_index_since(0)?;
+        let sid = store.create_session("linked", "/w", "frag")?;
+        store.conn.execute(
+            "INSERT INTO agent_links(link, session_id, agent, native_id, created_at) VALUES('9c1e44d0', ?1, 'claude', ?2, 0)",
+            rusqlite::params![sid, id],
+        )?;
+        let prompts = [
+            ("[frag:aaaaaaaa] Call the frag tool session_handoff with link \"aaaaaaaa\" first.\n\nUnknown link", false),
+            ("[frag:9c1e44d0] ordinary mention\n\nKnown link", false),
+            ("[frag:9c1e44d0] Call the frag tool session_handoff with link \"9c1e44d0\" first.\n\n\n\tExact prompt\n", true),
+        ];
+        let mut lines = String::new();
+        for (i, (prompt, _)) in prompts.iter().enumerate() {
+            let mut record: serde_json::Value = serde_json::from_str(U1)?;
+            record["uuid"] = format!("prompt-{i}").into();
+            record["message"]["content"] = (*prompt).into();
+            lines.push_str(&format!("{record}\n"));
+        }
+        std::fs::write(&path, lines)?;
+        ingest_file(&store, &adapter, &path)?;
+        let found: Vec<String> = store.session_items(&sid, false)?.into_iter().filter_map(|i| i.text).collect();
+        for (prompt, wrapped) in prompts {
+            let expected = if wrapped { "\n\tExact prompt\n" } else { prompt };
+            assert!(found.iter().any(|text| text == expected), "{found:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn link_line_attaches_the_native_session() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let paths = Paths::with_home(dir.path());
@@ -561,7 +636,7 @@ mod tests {
             };
             std::fs::create_dir_all(path.parent().unwrap())?;
             let lines = if agent == AgentKind::Claude {
-                U1.replace("hello pelican", &format!("[frag:{link}] Call handoff first.\\nActual prompt"))
+                U1.replace("hello pelican", &format!("[frag:{link}] Call the frag tool session_handoff with link \\\"{link}\\\" first.\\n\\nActual prompt"))
             } else {
                 use serde_json::json;
                 [
@@ -584,7 +659,7 @@ mod tests {
         // A return with news sends the line again, later in the same native session.
         let id = nid("link");
         let path = paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
-        let later = U1.replace("u1", "u9").replace("hello pelican", "[frag:9c1e44d0] Call handoff first.\\n\\nAnd the news");
+        let later = U1.replace("u1", "u9").replace("hello pelican", "[frag:9c1e44d0] Call the frag tool session_handoff with link \\\"9c1e44d0\\\" first.\\n\\nAnd the news");
         std::fs::OpenOptions::new().append(true).open(&path)?.write_all(format!("{later}\n").as_bytes())?;
         run(&store, &paths, &cfg, false)?;
         let sid = store.segment(&segment_id(AgentKind::Claude, &id))?.unwrap().session_id.unwrap();
@@ -597,7 +672,7 @@ mod tests {
         std::fs::write(path, format!("{}\n", U1.replace("hello pelican", r"[frag:aaaaaaaa]\nUnlinked prompt")))?;
         run(&store, &paths, &cfg, true)?;
         let sid = store.segment(&segment_id(AgentKind::Claude, &id))?.unwrap().session_id.unwrap();
-        assert_eq!(store.session(&sid)?.title, "Unlinked prompt");
+        assert!(store.session(&sid)?.title.starts_with("[frag:aaaaaaaa]"), "a line frag stored no link for stays");
         Ok(())
     }
 

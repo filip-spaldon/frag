@@ -13,10 +13,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   State column says `works`, `needs you`, `idle`, `done in the background` or `open in another
   window`. A running session cannot be trashed.
 - In herdr, frag opens agents in new tabs of the workspace instead: `enter` on a running session
-  shows its tab, the list shows herdr's states, and frag never closes a tab.
+  shows its tab, the list shows herdr's states, and frag closes only a tab of its own in which no
+  agent started. Outside herdr, a session that was opened in a tab asks for a second `enter`.
 - `frag open [session] --agent claude|codex|agy [--message ...] [--no-news]` opens a session in any
   agent and attaches: the agent's own resume, or a new session with a handoff. A return after
-  another agent's work gets what changed since.
+  another agent's work gets what changed since. A first message keeps its line breaks and tabs
+  (at most 100 KiB); a session of another account is not continued.
 - `frag setup` registers frag once in the agents' own configs: the MCP server, approval of its read
   tools, the shared memory and the shared skills. It shows each planned key/item edit directly
   (never reading neighbour lines), asks once, refuses read-only/BOM/CRLF-multiline/non-dir-skills

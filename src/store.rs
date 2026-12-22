@@ -1021,22 +1021,32 @@ impl Store {
             [sid], |r| r.get(0))?)
     }
 
-    /// Claims a link for this native id and moves the segment in the same transaction.
+    /// Claims a link for this native id and moves the segment in the same transaction. The segment
+    /// moves once, and only when it is in no session yet or alone in its own new one: where the user
+    /// put it since, it stays. Returns the link's session when the segment is in it.
     pub fn attach_agent_link(&self, agent: AgentKind, native_id: &str, marker: Option<&str>, segment: &str) -> Result<Option<String>> {
         let tx = self.immediate_tx()?;
-        let matched: Option<(String, String)> = tx.query_row(
-            "SELECT link, session_id FROM agent_links WHERE agent=?1
+        let matched: Option<(String, String, bool)> = tx.query_row(
+            "SELECT link, session_id, applied FROM agent_links WHERE agent=?1
              AND (native_id=?2 OR (link=?3 AND native_id IS NULL))
              ORDER BY native_id IS NOT NULL DESC, created_at DESC, link LIMIT 1",
-            params![agent.as_str(), native_id, marker], |r| Ok((r.get(0)?, r.get(1)?)),
+            params![agent.as_str(), native_id, marker], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?;
-        let Some((link, session)) = matched else { return Ok(None) };
-        tx.execute("UPDATE agent_links SET native_id=?2 WHERE link=?1 AND native_id IS NULL", params![link, native_id])?;
-        if !tx.query_row("SELECT session_id IS ?2 FROM segments WHERE id=?1", params![segment, session], |r| r.get::<_, bool>(0))? {
+        let Some((link, session, applied)) = matched else { return Ok(None) };
+        tx.execute("UPDATE agent_links SET native_id=?2, applied=1 WHERE link=?1", params![link, native_id])?;
+        let (mut there, free): (bool, bool) = tx.query_row(
+            "SELECT g.session_id IS ?2, g.session_id IS NULL OR EXISTS (
+                SELECT 1 FROM sessions s WHERE s.id=g.session_id AND s.origin='external' AND s.named=0
+                    AND (SELECT COUNT(*) FROM segments o WHERE o.session_id=s.id)=1)
+             FROM segments g WHERE g.id=?1",
+            params![segment, session], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if !there && !applied && free {
             self.attach_segment(segment, &session)?;
+            there = true;
         }
         tx.commit()?;
-        Ok(Some(session))
+        Ok(there.then_some(session))
     }
 
     /// Moves a segment to the end of a session. An external session left empty is deleted.
@@ -1924,7 +1934,7 @@ mod tests {
         assert_eq!(version, 10);
         for name in [
             "meta", "sessions", "segments", "items", "ingest_state", "items_fts",
-            "agent_links", "outbox", "crews", "crew_roles", "crew_jobs", "crew_events",
+            "agent_links", "starts", "outbox", "crews", "crew_roles", "crew_jobs", "crew_events",
             "crew_inbox", "crew_native_sessions", "memory_pages", "memory_file_hashes",
             "memory_tags", "memory_projects", "memory_links", "memory_access_log",
             "memory_capture", "memory_fts", "memory_topics", "shared_sessions_cache",

@@ -239,7 +239,9 @@ The agent's program comes from
 
 The current native session of an agent is the newest segment of that agent in the frag session, as
 long as its file exists. It is continued in its own folder; without it a new one starts with a
-handoff. A folder that does not exist is an error.
+handoff. A transcript outside the agent home that will be used belongs to another account: it is not
+continued and the dialog says so. A folder that does not exist is an error. A message keeps its line
+breaks and tabs; over 100 KiB it is refused before the start.
 
 | | new | continue |
 |---|---|---|
@@ -251,15 +253,20 @@ handoff. A folder that does not exist is an error.
   `[frag:<link>] Call the frag tool session_handoff with link "<link>" first.`, an empty line and
   the message. Both need frag set up in the agent (`frag setup`).
 - A handoff without a message spends no turn: the line goes into `--append-system-prompt`
-  (Claude) or `-c developer_instructions=` (Codex, after the user's own from its `config.toml`;
-  one set in a Codex profile is not read). Agy, and news for a session that continues, need a
-  message: `write a first message to hand over`.
+  (Claude) or `-c developer_instructions=` (Codex, after the user's own from its `config.toml`,
+  as the active profile has them). Agy, news for a session that continues, and a Codex config whose
+  value cannot be told need a message: `write a first message to hand over`.
 - The `agent_links` row is stored only when the agent starts: a new Claude session and a continued
-  one with their native id, `since_item` 0 for a handoff and for news the last item of the native
-  session (lower when another agent's later work was indexed before it). Ingest strips the line
-  from every user message.
+  one with their native id; for news `since_ts` and `since_item` are the time and id of the native
+  session's last item. An item is news when it is later than that time, one without a time when its
+  id is higher. Ingest takes off only the line and empty line frag added, and only when the link is
+  stored. A link attaches its native session once, when it is in no session yet or alone in its own
+  new one; a move by the user stays.
 - The host holds `active_sessions/<session>.<agent>.lock` while the agent runs, so the same agent
-  cannot start twice in a session.
+  cannot start twice in a session. A start holds `<session>.<agent>.start.lock` until the host has
+  its own; native trash takes it for every agent and checks again under it.
+- Each start is a row of `starts` (session, agent, native id, folder, host or tab and pane, the
+  native sessions that were there before, workspace, time), kept while the host or pane is listed.
 - The agent's terminal is a PTY of the host: what it does to its modes ends there. `ctrl+c` belongs
   to the agent.
 
@@ -529,17 +536,19 @@ the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where
 When the agent ends, frag indexes its transcript and says so if it failed.
 
 - State says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
-  not show it) or `open in another window`, and is empty when nothing runs. The column grows for a
+  not show it), `stopped` (its host went without reporting an end), `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
   long one. Of two agents the one that asks, then the one that works, is named.
 - A running session is listed under Active even when the curation rules hide it. Trash, both ways,
   is refused while an agent runs it (also `frag rm`).
-- A new Claude session is told by its id. A Codex or Agy one belongs to the host when exactly one
-  session of that agent appeared in that folder since the host started, and no second host could
-  claim it. Until a session is known the agent has a row of its own, "new <Agent> session", which
-  can only be opened and stopped.
-- `q` closes only the list. When an agent works or needs you, frag names it first: `enter` closes,
-  `k` stops them too, `esc` stays.
-- The list asks the hosts every second (in herdr, every two).
+- A new Claude session is told by its id. A Codex or Agy one is the first native session of that
+  agent and folder that was not there before the start; the match is stored and stays. Two new ones
+  at once, or two starts for one, give none. Until a session is known the agent has a row of its own
+  in the workspace it started in, "new <Agent> session", which can only be opened and stopped.
+- `q` closes only the list. frag first names every agent that works or needs you, also one in a herdr
+  tab or another window: `enter` closes, `k` stops those frag's hosts run and no window shows (marked
+  when there are others), `esc` stays. An agent that did not stop stays listed with the reason.
+- The list asks the hosts every second. herdr is asked every two seconds and for each action on a
+  thread of its own, so a slow herdr holds up neither keys nor the hosts.
 
 **In herdr** (`HERDR_ENV=1` with `HERDR_WORKSPACE_ID`) frag hosts nothing (`src/herdr.rs`):
 
@@ -547,17 +556,21 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   frag-<8 characters of the session>-<agent> --kind claude|codex|agy --pane P -- ARGS` (the
   arguments of §9.1) and `tab focus T`. IDs come only from herdr's answers. A new Claude session is
   named after its id, a new Codex or Agy one after a random one. `frag open` does the same.
-- A running session is switched to with `tab focus`; before a start frag asks `agent list` for its
-  name or native session, and one start of a session and agent runs at a time.
-- `agent_not_ready` shows the tab; there is never a second start. After another error or a timeout
-  `agent list` is asked for the pane: an agent there is shown; only a certain "none", or a tab that
-  was not created, starts a frag host, which is not attached: one line says so. When herdr cannot
-  say, nothing more is started and the error says to look at the tab.
+- A running session is switched to with `tab focus`; before a start frag asks `agent list` for a
+  pane it recorded for the session, or its native session. The name is only for show.
+- `agent_not_ready` shows the tab; there is never a second start. After another error `agent list` is
+  asked for the pane, and an agent there is shown. Otherwise, and when herdr does not answer in time,
+  frag runs `tab close` on the tab it made. A confirmed close, or a tab that was not created, starts a
+  frag host, which is not attached: one line says so. Without the confirmation nothing is started and
+  the error says to look at the tab. An entry of `agent list` that cannot be read is an error.
+- Outside herdr, opening a session with a recorded tab warns ("… was opened in a herdr tab 12 min
+  ago; if it still runs, go there") and needs a second `enter`; it is no refusal. The delete question
+  and `frag rm --native` say the same.
 - States come from `agent list`: `working` is `works`, `blocked` `needs you`, `idle`, `done`
-  `done in the background`, `unknown` none. An agent belongs to a session by frag's name, by its
-  native session, or (opened by this frag, not yet indexed) by folder and start time.
-- frag closes and stops nothing of herdr's: `x` says to close the tab there, `q` does not ask about
-  tabs. A session in a tab cannot be trashed, and when `agent list` gives no answer nothing is.
+  `done in the background`, `unknown` none. An agent belongs to a session by its native session or
+  by frag's record of the pane.
+- frag stops nothing of herdr's and closes only a tab it made that got no agent: `x` says to close the
+  tab there. A session in a tab cannot be trashed, and when `agent list` gives no answer nothing is.
   herdr's configuration is not touched.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local

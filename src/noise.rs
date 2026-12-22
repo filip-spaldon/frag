@@ -116,6 +116,11 @@ pub fn user_text(text: &str) -> String {
     command_text(text.trim_start()).unwrap_or_else(|| text.to_string())
 }
 
+/// The line frag puts before a first message, and takes off again.
+pub fn handoff_line(link: &str) -> String {
+    format!("[frag:{link}] Call the frag tool session_handoff with link \"{link}\" first.")
+}
+
 /// A frag handoff line at the start of text. The rest of the text is ordinary input.
 pub fn split_link_line(text: &str) -> Option<(&str, &str)> {
     let (line, rest) = text.split_once('\n').unwrap_or((text, ""));

@@ -242,7 +242,24 @@ CREATE TABLE agent_links (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   agent TEXT NOT NULL, native_id TEXT,
   since_item INTEGER NOT NULL DEFAULT 0,
+  -- The receiving agent's last turn at the start; items with a time are compared with it.
+  since_ts INTEGER,
+  -- The native session was attached once; where the user moves it later, it stays.
+  applied INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
+);
+-- One start of an agent, kept while its host or herdr pane is there. `id` is the host's or the pane's.
+CREATE TABLE starts (
+  id TEXT PRIMARY KEY,
+  session_id TEXT,
+  agent TEXT NOT NULL, native_id TEXT,
+  cwd TEXT NOT NULL,
+  tab TEXT,
+  -- Native sessions of the agent in that folder before the start (JSON).
+  before TEXT NOT NULL DEFAULT '[]',
+  workspace TEXT NOT NULL DEFAULT 'personal',
+  started_at INTEGER NOT NULL,
+  recorded_at INTEGER NOT NULL
 );
 CREATE TABLE outbox (
   workspace TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('session','note')), key TEXT NOT NULL,

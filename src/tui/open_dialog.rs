@@ -46,8 +46,10 @@ pub struct OpenForm {
     /// Continue with what other agents did since.
     pub news: bool,
     pub error: Option<String>,
-    /// The agent the warning about a working one was shown for.
+    /// The agent the user was warned about and may now open with another enter.
     warned: Option<AgentKind>,
+    /// The screen is too short for every agent: only the chosen one shows.
+    pub compact: std::cell::Cell<bool>,
 }
 
 impl OpenForm {
@@ -120,19 +122,18 @@ impl App {
 
     fn open_form(&self, session: Option<&str>) -> anyhow::Result<OpenForm> {
         let row = session.map(|sid| self.ctx.store.session(sid)).transpose()?;
-        let locked = session.map(|sid| launch::running_agents(&self.ctx.paths, sid)).unwrap_or_default();
-        let rows = self.ctx.cfg.enabled_agents().into_iter().map(|agent| {
-            let running = session.and_then(|sid| running::find(&self.running, sid, agent)).cloned();
+        let mut rows = self.ctx.cfg.enabled_agents().into_iter().map(|agent| {
             Ok(AgentRow {
                 agent,
                 native: match session {
-                    Some(sid) => open::current(&self.ctx.store, sid, agent)?,
+                    Some(sid) => open::current(&self.ctx.paths, &self.ctx.store, sid, agent)?,
                     None => None,
                 },
-                working: running.as_ref().map_or(locked.contains(&agent), Running::busy),
-                running,
+                working: false,
+                running: None,
             })
         }).collect::<anyhow::Result<Vec<_>>>()?;
+        self.read_running(session, &mut rows);
         anyhow::ensure!(!rows.is_empty(), "no agent is enabled");
         let last = match session {
             Some(sid) => self.agents.get(sid).and_then(|a| a.first().copied()),
@@ -152,11 +153,21 @@ impl App {
             rows,
             sel,
             focus: Focus::Agent,
-            message: Input::default(),
+            message: Input::whole(),
             news: true,
             error: None,
             warned: None,
+            compact: Default::default(),
         })
+    }
+
+    /// Which of the agents run this session now.
+    fn read_running(&self, session: Option<&str>, rows: &mut [AgentRow]) {
+        let locked = session.map(|sid| launch::running_agents(&self.ctx.paths, sid)).unwrap_or_default();
+        for row in rows {
+            row.running = session.and_then(|sid| running::find(&self.running, sid, row.agent)).cloned();
+            row.working = row.running.as_ref().map_or(locked.contains(&row.agent), Running::busy);
+        }
     }
 
     pub(super) fn open_key(&mut self, mut f: Box<OpenForm>, k: KeyEvent) {
@@ -183,6 +194,9 @@ impl App {
     }
 
     fn open_chosen(&mut self, mut f: Box<OpenForm>) {
+        // The dialog may have been open for a while.
+        self.poll_running();
+        self.read_running(f.session.as_deref(), &mut f.rows);
         let chosen = &f.rows[f.sel];
         if let Some(r) = &chosen.running {
             if f.message.text().trim().is_empty() {
@@ -228,12 +242,19 @@ impl App {
                 folder_path(home, &f.folder).unwrap_or_else(|| Path::new(f.folder.text()).to_path_buf())
             }
         };
-        let plan = open::plan(&self.ctx.paths, &self.ctx.store, f.session.as_deref(), agent, &cwd, Some(f.message.text()), f.news)?;
-        if let Some(other) = f.rows.iter().find(|r| r.working)
+        let mut plan = open::plan(&self.ctx.paths, &self.ctx.store, f.session.as_deref(), agent, &cwd, Some(f.message.text()), f.news)?;
+        plan.workspace = self.workspace.clone();
+        let mut warning = f.rows.iter().find(|r| r.working)
+            .map(|other| format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name()));
+        // Outside herdr nobody can ask it whether its tab is still there.
+        if warning.is_none() && self.herdr.is_none() && let Some(sid) = &f.session {
+            warning = running::tab_warning(&self.ctx.store, sid, agent)?.map(|w| format!("{w} · enter again to open it here"));
+        }
+        if let Some(warning) = warning
             && f.warned != Some(agent)
         {
             f.warned = Some(agent);
-            f.error = Some(format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name()));
+            f.error = Some(warning);
             return Ok(None);
         }
         Ok(Some(plan))
@@ -241,7 +262,7 @@ impl App {
 }
 
 /// Title, body and cursor of the dialog, for a screen `width` columns wide.
-pub(super) fn view(app: &App, f: &OpenForm, width: u16) -> (String, Vec<Line<'static>>, Option<(usize, usize)>) {
+pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String, Vec<Line<'static>>, Option<(usize, usize)>) {
     let w = width.min(WIDTH);
     let iw = usize::from(w).saturating_sub(6);
     // The name on the left of the top border, folder and branch on its right.
@@ -265,6 +286,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16) -> (String, Vec<Line<'st
     for (i, row) in f.rows.iter().enumerate() {
         let on = i == f.sel;
         let mut text = match &row.native {
+            Some(n) if n.foreign => "belongs to another account".to_string(),
             Some(n) => format!(
                 "continue · {} · {}",
                 ui::plural(n.turns as usize, "turn", "turns"),
@@ -273,7 +295,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16) -> (String, Vec<Line<'st
             None if f.handoff => "new · gets a handoff".to_string(),
             None => "new".to_string(),
         };
-        if f.news && row.native.as_ref().is_some_and(|n| n.news) {
+        if f.news && row.native.as_ref().is_some_and(|n| n.news && !n.foreign) {
             text.push_str(" · gets what changed since");
         }
         match &row.running {
@@ -295,7 +317,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16) -> (String, Vec<Line<'st
     }
     lines.push(line);
     if let Some(e) = &f.error {
-        lines.push(Line::styled(e.clone(), theme::warn()));
+        lines.extend(ui::wrap_line(&Line::styled(e.clone(), theme::warn()), iw.max(1)));
     }
     let mut keys = vec![("enter", "open", 0u8), ("esc", "back", 0)];
     if f.has_news() && f.focus == Focus::Agent {
@@ -306,6 +328,17 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16) -> (String, Vec<Line<'st
         keys.push((&detach, "in the agent returns", 2));
     }
     lines.push(Line::from(ui::fit_hints(&keys, iw)));
+    // Too short: the chosen agent, the message and the error stay together.
+    let rows: usize = lines.iter().map(|line| ui::wrap_line(line, iw.max(1)).len()).sum();
+    f.compact.set(rows + 2 > usize::from(height));
+    if f.compact.get() {
+        let first = usize::from(f.session.is_none());
+        let others = f.rows.len() - 1;
+        lines = lines.into_iter().enumerate()
+            .filter(|&(i, _)| i < first || i == first + f.sel || i >= first + f.rows.len())
+            .map(|(_, line)| line).collect();
+        cursor = cursor.map(|(row, column)| (if row >= first + f.rows.len() { row - others } else { row }, column));
+    }
     (title, lines, cursor)
 }
 

@@ -43,13 +43,15 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   merge/rebase.
 - Crews defined as data (`[crews.<name>]` in `config.toml`) with a built-in `default` crew, and a
   Settings tab `Crew` to add, copy and remove crews and roles and to change the mode and each role's
-  agent, model, effort, access, run rule and job. The old `[crew]` table is ignored with a notice.
+  agent, model, effort, access, run rule and job; saving keeps the comments of `config.toml`. The old
+  `[crew]` table is ignored with a notice.
 - Crew drivers for Claude, Codex and Agy report permission prompts, refusals, command exit codes,
   background tasks and role token usage. Lean Claude and Codex roles keep frag's MCP tools and
   suppress foreign servers.
 - Crews run again: `frag crew new|open|say|answer|ls|log|stop` works with a crew in the terminal, also on top of an
   ordinary session (`--session`). The Coordinator does small things itself and asks before it leaves the project; you allow
-  a command once or until the crew ends, or say no with a reason, and what was refused or failed stays listed. One answer per
+  a command once or until the crew ends, or say no with a reason, and what was refused or failed stays listed, until the same
+  or a wider command passes in the same folder. One answer per
   message. A crew survives crashes, kills and used up quotas and takes images. Its window follows.
 - The five crew modes mean the same in Claude, Codex and Agy: frag decides before every tool. Settings → Crew and
   `frag doctor` list the user's own allow rules of Codex and Agy that no mode can stop, with a warning for those that

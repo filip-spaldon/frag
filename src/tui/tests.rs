@@ -3480,6 +3480,137 @@ fn crew_job_is_edited_as_text_of_its_own() {
     assert!(saved.contains(">Checks") && saved.ends_with("\nLast line.\nPasted."), "{saved}");
 }
 
+#[test]
+fn crew_form_without_agents_keeps_the_agent() {
+    let mut f = crew_fx(&COMMENTED.replace("[\"claude\", \"codex\"]", "[]"));
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    for key in [KeyCode::Left, KeyCode::Right, KeyCode::Char(' ')] {
+        f.app.on_key(code(key));
+    }
+    assert_eq!(settings_form(&f.app).role.as_ref().unwrap().agent(), AgentKind::Claude);
+}
+
+#[test]
+fn settings_tabs_wait_for_the_answer_of_the_crew_tab() {
+    use crate::settings::Tab;
+    let mut f = crew_fx(COMMENTED);
+    for key in ['x', 'n'] {
+        select_row(&mut f.app, "default");
+        f.app.on_key(ch(key));
+        let at = locate(&mut f.app, "Memory");
+        click(&mut f.app, at);
+        let st = settings_form(&f.app);
+        assert!(st.tab == Tab::Crew && (st.ask.is_some() || st.name.is_some()), "{key}");
+        // Another tab never shows the question.
+        let Some(Dialog::Settings(st)) = &mut f.app.dialog else { panic!() };
+        st.reload(&f.app.ctx);
+        assert!(st.ask.is_none() && st.name.is_none(), "{key}");
+    }
+    let at = locate(&mut f.app, "Memory");
+    click(&mut f.app, at);
+    assert!(settings_form(&f.app).tab == Tab::Memory);
+    assert_eq!(config_text(&f.app), COMMENTED);
+}
+
+#[test]
+fn crew_tab_reads_the_file_before_it_acts() {
+    use crate::crew::def::Mode;
+    let mut f = crew_fx(COMMENTED);
+    let write = |f: &Fx, text: &str| std::fs::write(config_file(&f.app), text).unwrap();
+    // The next mode comes after the one on disk.
+    write(&f, &COMMENTED.replace("\"ask\"", "\"auto\""));
+    f.app.on_key(ch('m'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    // A form opens with the role as the file has it, also when a role before it is new.
+    select_row(&mut f.app, "tester");
+    let more = COMMENTED.replace("access = \"tests\"", "access = \"tests\"\njob = \"by hand\"");
+    let more = format!("{more}\n[crews.default.roles.docs]\nagent = \"codex\"\n");
+    write(&f, &more);
+    f.app.on_key(code(KeyCode::Enter));
+    let st = settings_form(&f.app);
+    assert_eq!(st.entries[st.sel].name.trim(), "tester");
+    assert_eq!(st.role.as_ref().unwrap().original.as_ref().unwrap().job, "by hand");
+    // The role is gone: the save is refused, and so is its row after esc.
+    let none = COMMENTED.replace("[crews.default.roles.tester]", "[crews.other.roles.coordinator]")
+        .replace("access = \"tests\"\nrun = \"after_changes\"\n", "");
+    write(&f, &none);
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).role.as_ref().unwrap().error.is_some());
+    f.app.on_key(code(KeyCode::Esc));
+    let st = settings_form(&f.app);
+    assert!(st.role.is_none() && !st.entries.iter().any(|e| e.name.trim() == "tester"));
+    // Gone before the form opens: said, not ignored.
+    write(&f, COMMENTED);
+    f.app.reload_config().unwrap();
+    let Some(Dialog::Settings(st)) = &mut f.app.dialog else { panic!() };
+    st.reload(&f.app.ctx);
+    select_row(&mut f.app, "tester");
+    write(&f, &none);
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).role.is_none() && f.app.msg.as_ref().is_some_and(|m| m.err && m.text.contains("tester")));
+}
+
+#[test]
+fn crew_form_ignores_keys_with_modifiers() {
+    let mut f = crew_fx(COMMENTED);
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    let role = |f: &Fx| settings_form(&f.app).role.as_ref().map(|form| (form.field, form.result()));
+    let before = role(&f);
+    for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+        for key in [KeyCode::Left, KeyCode::Right, KeyCode::Char(' '), KeyCode::Enter, KeyCode::Down] {
+            f.app.on_key(KeyEvent::new(key, modifiers));
+            assert_eq!(role(&f), before, "{modifiers} {key}");
+        }
+    }
+    f.app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    assert_eq!(role(&f), before);
+    for _ in 0..8 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    type_str(&mut f.app, "One.");
+    f.app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    type_str(&mut f.app, "Two.");
+    f.app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    type_str(&mut f.app, "Three.");
+    assert_eq!(config_text(&f.app), COMMENTED);
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(saved_crew(&f.app).roles["tester"].job, "One.\nTwo.\nThree.");
+}
+
+#[test]
+fn a_reopened_role_form_asks_again_after_a_failure() {
+    use crate::live::{Live, State, tests::Fake};
+    let mut f = crew_fx(COMMENTED);
+    let fake = std::sync::Arc::new(Fake::default());
+    *fake.models.lock().unwrap() = Some("not signed in".into());
+    f.app.live = Live::with(fake.clone());
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    catalog(&mut f.app, AgentKind::Claude);
+    assert!(matches!(f.app.live.models(AgentKind::Claude), State::Unavailable(_)));
+    *fake.models.lock().unwrap() = None;
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(code(KeyCode::Enter));
+    catalog(&mut f.app, AgentKind::Claude);
+    assert!(matches!(f.app.live.models(AgentKind::Claude), State::Ready(..)));
+    // A catalog that is there is not asked for again.
+    let asked = fake.calls.lock().unwrap().len();
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.tick_live(1_800_000_000_100);
+    assert_eq!(fake.calls.lock().unwrap().len(), asked);
+}
+
+#[test]
+fn the_hints_of_bypass_say_what_its_keys_do() {
+    let mut f = crew_fx(&COMMENTED.replace("\"ask\"", "\"plan\""));
+    f.app.on_key(ch('m'));
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("y Set") && out.contains("n Next") && out.contains("esc Stay") && !out.contains("esc No"), "{out}");
+}
+
 fn close_share_notice(app: &mut App) {
     assert!(matches!(&app.dialog, Some(Dialog::ShareNotice(_))));
     app.on_key(code(KeyCode::Enter));

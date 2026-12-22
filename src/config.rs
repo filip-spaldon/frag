@@ -977,20 +977,20 @@ pub fn save_crew(paths: &Paths, name: &str, crew: &CrewDef) -> Result<()> {
             let new = !roles.contains_key(role_name);
             let table = roles.entry(role_name).or_insert_with(toml_edit::table)
                 .as_table_like_mut().context("the role is not a table")?;
-            let text = |value: &str| (!value.is_empty()).then(|| value.into());
             set_value(table, "agent", Some(role.agent.as_str().into()));
-            set_value(table, "model", text(&role.model));
-            set_value(table, "effort", text(&role.effort));
+            set_text(table, "model", &role.model);
+            set_text(table, "effort", &role.effort);
             // Missing keys mean these defaults; a new table says them all the same.
             let default_access = if role_name == COORDINATOR { Access::Write } else { Access::Read };
             let say = |key: &str, default: bool| new || table.contains_key(key) || !default;
             let access = say("access", role.access == default_access);
             let run = say("run", role.run == RunRule::OnRequest);
+            let subagents = table.contains_key("subagents") || !role.subagents;
             set_value(table, "access", access.then(|| role.access.as_str().into()));
             set_value(table, "run", run.then(|| role.run.as_str().into()));
-            set_value(table, "subagents", (!role.subagents).then(|| false.into()));
+            set_value(table, "subagents", subagents.then(|| role.subagents.into()));
             set_value(table, "lean", role.lean.map(Into::into));
-            set_value(table, "job", text(&role.job));
+            set_text(table, "job", &role.job);
         }
         Ok(())
     })
@@ -1011,14 +1011,22 @@ fn implicit_table() -> toml_edit::Item {
     toml_edit::Item::Table(table)
 }
 
+/// An empty text is a missing key, unless the file says it is empty.
+fn set_text(table: &mut dyn toml_edit::TableLike, key: &str, text: &str) {
+    let said = table.get(key).and_then(toml_edit::Item::as_str) == Some(text);
+    set_value(table, key, (said || !text.is_empty()).then(|| text.into()));
+}
+
 fn set_value(table: &mut dyn toml_edit::TableLike, key: &str, value: Option<toml_edit::Value>) {
-    let Some(value) = value else {
+    let Some(mut value) = value else {
         table.remove(key);
         return;
     };
     let old = table.get(key).and_then(toml_edit::Item::as_value);
     let same = old.is_some_and(|old| old.as_str() == value.as_str() && old.as_bool() == value.as_bool());
     if !same {
+        // With the spaces and the comment around the old value.
+        if let Some(old) = old { *value.decor_mut() = old.decor().clone(); }
         table.insert(key, toml_edit::Item::Value(value));
     }
 }
@@ -1264,6 +1272,28 @@ fn fill_agent(agent: &mut AgentCfg, def: &AgentCfg, table: &toml::Table, name: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_a_crew_keeps_the_comments_of_its_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("config.toml");
+        let text = "[crews.default]\nmode = \"ask\" # careful\n\n[crews.default.roles.coordinator]\nagent = \"claude\"\n\n\
+            [crews.default.roles.executor]\nagent = \"codex\"\nmodel = \"\"   # the agent's own\naccess = \"write\"          # read | tests | write\n\
+            subagents = true          # may use its own subagents\n";
+        fs::write(&file, text).unwrap();
+        let mut crew = CrewDef::load(&Config::load(&paths).unwrap(), "default").unwrap();
+        save_crew(&paths, "default", &crew).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        crew.mode = crate::crew::def::Mode::Edits;
+        let role = crew.roles.get_mut("executor").unwrap();
+        (role.agent, role.access, role.subagents) = (AgentKind::Claude, Access::Read, false);
+        save_crew(&paths, "default", &crew).unwrap();
+        let changed = text.replace("\"ask\"", "\"edits\"").replace("codex", "claude").replace("\"write\" ", "\"read\" ")
+            .replace("subagents = true", "subagents = false");
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+    }
 
     #[test]
     fn memory_commands_fall_back_to_legacy_keys_independently() {

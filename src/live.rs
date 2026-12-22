@@ -288,6 +288,14 @@ impl Live {
     /// The models `agent` offers now. Fetched while a dialog or tab that shows models is open.
     pub fn models(&self, agent: AgentKind) -> &State<Vec<ModelInfo>> { &self.models[&agent].state }
 
+    /// Forgets the failed answers about models, so that a tick that needs them asks again.
+    pub fn retry_models(&mut self) {
+        if self.fetch.is_none() { return; }
+        for slot in self.models.values_mut().filter(|slot| !slot.running && matches!(slot.state, State::Unavailable(_))) {
+            *slot = Slot::new(State::Loading);
+        }
+    }
+
     /// A quota fetch of one of `agents` is running.
     pub fn refreshing(&self, agents: &[AgentKind]) -> bool { agents.iter().any(|agent| self.quotas[agent].running) }
 

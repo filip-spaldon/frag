@@ -362,20 +362,16 @@ fn parse_plain(text: &str) -> Result<Vec<Simple>, String> {
     list(text, false)
 }
 
-/// The words of a text that is one plain command, without options and assignments. None for any
-/// other text, and for a command that only shows what it would do.
+/// The words of a text that is one plain command. None for any other text, and for a command that
+/// only shows what it would do.
 pub(super) fn program_words(line: &str) -> Option<Vec<String>> {
     let commands = parse_plain(line).ok()?;
     let [command @ Simple { joint: Joint::End | Joint::Break, .. }] = &commands[..] else { return None };
-    let assignment = |word: &str| word.split_once('=')
-        .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
     let shows = ["--no-run", "--dry-run", "--list", "--collect-only", "--help", "--version", "-h", "-V"];
     if command.words.iter().any(|word| shows.contains(&word.text.as_str())) {
         return None;
     }
-    let words: Vec<String> = command.words.iter().map(|word| word.text.as_str())
-        .filter(|word| !word.starts_with('-') && !assignment(word)).map(str::to_string).collect();
-    (!words.is_empty()).then_some(words)
+    Some(command.words.iter().map(|word| word.text.clone()).collect())
 }
 
 impl Parser<'_> {

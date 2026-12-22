@@ -116,51 +116,92 @@ pub(crate) fn sandbox_refused(output: &str) -> bool {
     SANDBOX.iter().any(|sign| said.contains(sign))
 }
 
+/// Options that run more, not less; a failed line with one of them ran more than a line without.
+const WIDER: [&str; 4] = ["--workspace", "--all", "--all-targets", "--all-features"];
+/// Options that select nothing, besides `-j N` and `--color x`.
+const NEUTRAL: [&str; 10] = ["--", "-q", "--quiet", "-v", "--verbose", "--offline", "--locked", "--frozen", "--nocapture",
+    "--no-fail-fast"];
+/// Options of a run that does nothing, besides those `program_words` knows.
+const DRY: [&str; 3] = ["-n", "--just-print", "--recon"];
+
+/// A command line taken apart.
+struct Parts<'a> {
+    /// The program and its arguments, each with the option right before it: that may be what it belongs to.
+    words: Vec<(Option<&'a str>, &'a str)>,
+    /// The options that may select something, and the assignments.
+    options: Vec<&'a str>,
+    wider: Vec<&'a str>,
+}
+
+impl<'a> Parts<'a> {
+    fn of(line: &'a [String]) -> Self {
+        let assignment = |word: &str| word.split_once('=')
+            .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        let number = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+        let mut parts = Parts { words: Vec::new(), options: Vec::new(), wider: Vec::new() };
+        let mut before = None;
+        let mut line = line.iter().map(String::as_str).peekable();
+        while let Some(word) = line.next() {
+            if WIDER.contains(&word) {
+                parts.wider.push(word);
+            } else if word == "-j" {
+                line.next_if(|next| number(next));
+            } else if word == "--color" {
+                line.next_if(|next| !next.starts_with('-'));
+            } else if NEUTRAL.contains(&word) || word.starts_with("--color=") || word.strip_prefix("-j").is_some_and(number) {
+                // Says nothing about what runs.
+            } else if word.starts_with('-') {
+                parts.options.push(word);
+                before = Some(word);
+                continue;
+            } else if assignment(word) {
+                parts.options.push(word);
+            } else {
+                parts.words.push((before, word));
+            }
+            before = None;
+        }
+        parts
+    }
+}
+
 /// Whether a succeeding command settles an earlier failing command. Returns the settling program
 /// words when it does (e.g. `cargo test` settles `cargo test foo`, while `cargo test bar` and
-/// `cargo` do not). A run that selects a part the failed line did not select settles nothing. A sandbox
+/// `cargo` do not). An option or assignment the failed line did not have may select a part of the
+/// run, so it settles nothing unless it is known to select nothing; a dry run never does. A sandbox
 /// refusal is settled only by the exact same command line.
 pub(crate) fn settles_failure(success: &str, failed: &str, refused: bool) -> Option<String> {
     if refused {
         return (success == failed).then(|| success.to_string());
     }
+    let (later, earlier) = (program_words(success), program_words(failed));
     if success == failed {
-        return Some(program_words(success).map_or_else(|| success.to_string(), |w| w.join(" ")));
+        return Some(later.map_or_else(|| success.to_string(), |words| joined(&Parts::of(&words))));
     }
-    let words = program_words(success)?;
-    let prev = program_words(failed)?;
-    let selected = selections(failed);
-    if selections(success).iter().any(|part| !selected.contains(part)) {
+    let (later, earlier) = (later?, earlier?);
+    if later.iter().any(|word| DRY.contains(&word.as_str())) {
         return None;
     }
-    (prev == words || (words.len() > 1 && prev.starts_with(&words))).then(|| words.join(" "))
+    let (later, earlier) = (Parts::of(&later), Parts::of(&earlier));
+    let count = |parts: &Parts, option: &str| parts.options.iter().filter(|o| **o == option).count();
+    // An option given twice (`-p a -p b`) ran more than the same one given once.
+    let same_options = later.options.iter().all(|option| count(&later, option) == count(&earlier, option));
+    let as_wide = earlier.wider.iter().all(|option| later.wider.contains(option));
+    let same_command = later.words == earlier.words || (later.words.len() > 1 && earlier.words.starts_with(&later.words));
+    (same_options && as_wide && same_command).then(|| joined(&later))
 }
 
-/// The options of a line that make a run do less than all, each with its value.
-fn selections(line: &str) -> Vec<(&str, &str)> {
-    const ALONE: [&str; 7] = ["--lib", "--bins", "--examples", "--tests", "--benches", "--doc", "--ignored"];
-    const WITH_VALUE: [&str; 13] = ["--bin", "--test", "--example", "--bench", "-p", "--package", "--exclude",
-        "--skip", "-k", "-m", "--filter", "--grep", "--run"];
-    let mut words = line.split_whitespace().map(|word| word.trim_matches(['"', '\''])).peekable();
-    let mut out = Vec::new();
-    while let Some(word) = words.next() {
-        let (option, value) = word.split_once('=').map_or((word, None), |(option, value)| (option, Some(value)));
-        if ALONE.contains(&option) {
-            out.push((option, ""));
-        } else if WITH_VALUE.contains(&option) {
-            out.push((option, value.or_else(|| words.next_if(|next| !next.starts_with('-'))).unwrap_or_default()));
-        }
-    }
-    out
+fn joined(parts: &Parts) -> String {
+    parts.words.iter().map(|(_, word)| *word).collect::<Vec<_>>().join(" ")
 }
 
 impl Facts {
-    /// Notes the end of a command: a failure stays until the same line succeeds. A later success of
-    /// the same command without its last words, in the same folder, marks it as passed later, unless a
-    /// sandbox refused it. A command that only reads is not listed, as a search that finds nothing also ends
+    /// Notes the end of a command: a failure stays until the same line succeeds in the same folder. A
+    /// later success of the same command without its last words, there too, marks it as passed later,
+    /// unless a sandbox refused it. A command that only reads is not listed, as a search that finds nothing also ends
     /// with an error.
     pub fn ran(&mut self, line: &str, cwd: &Path, project: &Path, exit: i32, output: &str) {
-        self.failed.retain(|failed| failed.line != line);
+        self.failed.retain(|failed| failed.line != line || failed.cwd != cwd);
         if exit == 0 {
             for failed in self.failed.iter_mut().filter(|failed| failed.cwd == cwd) {
                 if let Some(by) = settles_failure(line, &failed.line, failed.refused) {
@@ -233,7 +274,8 @@ impl JobResult {
         add("not done", report.not_done.len(), &mut report.not_done.iter().map(|item| format!("not done: {}", line(item))));
         let failed: Vec<&FailedCommand> = self.facts.failed.iter().filter(|command| command.passed_later.is_none()).collect();
         add("failed commands", failed.len(), &mut failed.iter().map(|command| {
-            let said = command.tail.lines().rev().find(|l| !l.trim().is_empty()).map(line);
+            // A progress bar writes over its line with `\r`.
+            let said = command.tail.rsplit(['\n', '\r']).map(|l| line(&uncolored(l))).find(|l| !l.is_empty());
             let said = said.map_or_else(String::new, |said| format!(" ({said})"));
             format!("failed with exit {}: {}{said}", command.exit, line(&command.line))
         }));
@@ -258,10 +300,11 @@ impl JobResult {
         open
     }
 
-    /// The text for the Coordinator. The open items are always whole; the rest is cut so that all
-    /// of it fits in `room` characters.
+    /// The text for the Coordinator: what frag saw, what is open, then the role's own words. Only
+    /// these are cut, so that all of it fits in `room` characters.
     pub fn for_coordinator(&self, room: usize) -> String {
         let mut text = format!("## {}: {}\n", line(&self.role), self.report.status.as_str());
+        self.facts(&mut text);
         let open = self.open_items();
         if !open.is_empty() {
             text.push_str("open:\n");
@@ -269,61 +312,52 @@ impl JobResult {
                 let _ = writeln!(text, "- {item}");
             }
         }
-        // What passed later is never cut away either, so it does not vanish.
-        let [before, passed, after] = self.details();
-        let left = room.saturating_sub(text.chars().count() + passed.chars().count());
-        let mut cut = false;
-        let mut fit = |part: &str, left: usize| {
-            let end = part.char_indices().nth(left).map(|(end, _)| end);
-            cut |= end.is_some();
-            part[..end.unwrap_or(part.len())].to_string()
-        };
-        let before = fit(&before, left);
-        let after = fit(&after, left - before.chars().count());
-        text.push_str(&before);
-        if !passed.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&passed);
-        text.push_str(&after);
-        if cut {
-            text.push_str("\n(cut)\n");
+        let words = self.words();
+        let left = room.saturating_sub(text.chars().count());
+        match words.char_indices().nth(left) {
+            Some((end, _)) => {
+                text.push_str(&words[..end]);
+                text.push_str("\n(cut)\n");
+            }
+            None => text.push_str(&words),
         }
         text
     }
 
-    /// The rest of the text in three parts: up to the changed files, what passed later, the others.
-    fn details(&self) -> [String; 3] {
+    /// What frag saw and is not open.
+    fn facts(&self, text: &mut String) {
+        section(text, "changed files", self.facts.changed.iter().map(|file| {
+            let also = if file.named { "" } else { " (changed meanwhile)" };
+            format!("{} {} +{} -{}{also}", file.status, line(&file.path.to_string_lossy()), file.added, file.removed)
+        }));
+        let later: Vec<(&String, &String)> = self.facts.failed.iter()
+            .filter_map(|command| Some((command.passed_later.as_ref()?, &command.line))).collect();
+        for (by, command) in later.iter().take(LIST) {
+            let _ = writeln!(text, "failed first, a later {} passed: {}", line(by), line(command));
+        }
+        if later.len() > LIST {
+            let _ = writeln!(text, "and {} more that passed later", later.len() - LIST);
+        }
+        section(text, "moved refs", self.facts.refs.iter().map(|moved| {
+            let side = |id: &Option<String>| id.as_deref().map_or_else(|| "none".into(), line);
+            format!("{}: {} -> {}", line(&moved.name), side(&moved.from), side(&moved.to))
+        }));
+        section(text, "still in the background", self.facts.background.iter().map(|task| line(task)));
+    }
+
+    /// What the role says it did and checked.
+    fn words(&self) -> String {
         let mut text = String::new();
         let did = clip(self.report.did.trim(), DID);
         if !did.is_empty() {
             text.push_str("did:\n");
             // Indented, so the role's text cannot pass for a part of this one.
-            for part in did.split(['\n', '\r']).filter(|part| !part.trim().is_empty()) {
+            for part in did.split(['\n', '\r', '\u{2028}', '\u{2029}']).filter(|part| !part.trim().is_empty()) {
                 let _ = writeln!(text, "  {}", flat(part));
             }
         }
         section(&mut text, "checks", self.report.checks.iter().map(|check| line(check)));
-        section(&mut text, "changed files", self.facts.changed.iter().map(|file| {
-            let also = if file.named { "" } else { " (changed meanwhile)" };
-            format!("{} {} +{} -{}{also}", file.status, line(&file.path.to_string_lossy()), file.added, file.removed)
-        }));
-        let mut passed = String::new();
-        let later: Vec<(&String, &String)> = self.facts.failed.iter()
-            .filter_map(|command| Some((command.passed_later.as_ref()?, &command.line))).collect();
-        for (by, command) in later.iter().take(LIST) {
-            let _ = writeln!(passed, "failed first, a later {} passed: {}", line(by), line(command));
-        }
-        if later.len() > LIST {
-            let _ = writeln!(passed, "and {} more that passed later", later.len() - LIST);
-        }
-        let before = std::mem::take(&mut text);
-        section(&mut text, "moved refs", self.facts.refs.iter().map(|moved| {
-            let side = |id: &Option<String>| id.as_deref().map_or_else(|| "none".into(), line);
-            format!("{}: {} -> {}", line(&moved.name), side(&moved.from), side(&moved.to))
-        }));
-        section(&mut text, "still in the background", self.facts.background.iter().map(|task| line(task)));
-        [before, passed, text]
+        text
     }
 }
 
@@ -349,9 +383,29 @@ pub(super) fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// Without the escape sequences of a terminal.
+fn uncolored(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => _ = chars.find(|c| ('@'..='~').contains(c)),
+            // A title or a link, up to BEL or `ESC \`.
+            Some(']') if chars.find(|c| matches!(c, '\u{7}' | '\u{1b}')) == Some('\u{1b}') => _ = chars.next(),
+            Some(' '..='/') => _ = chars.next(),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Without line breaks and terminal controls.
 pub(super) fn flat(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string()
+    text.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect::<String>().trim().to_string()
 }
 
 fn line(text: &str) -> String {
@@ -449,7 +503,7 @@ mod tests {
         ran(&mut result.facts, "cargo test foo", 101, "1 failed");
         ran(&mut result.facts, "bash -lc 'npm run lint -- --fix'", 1, "");
         ran(&mut result.facts, "cargo build", 101, "error");
-        ran(&mut result.facts, "RUST_BACKTRACE=1 cargo --locked test", 0, "ok");
+        ran(&mut result.facts, "cargo --locked test", 0, "ok");
         ran(&mut result.facts, "npm run lint", 0, "");
         assert_eq!(result.open_items().len(), 1, "{:?}", result.open_items());
         assert!(result.open_items()[0].contains("cargo build"));
@@ -465,16 +519,64 @@ mod tests {
     }
 
     #[test]
-    fn what_passed_later_survives_the_cut() {
+    fn a_long_report_cuts_no_facts() {
         let mut result = job(Outcome::Done);
         result.report.did = "d".repeat(2_000);
+        result.report.checks = vec!["c".repeat(200); 20];
+        result.report.not_done = vec!["the docs".into()];
         result.facts.changed = (0..20).map(|i| ChangedFile { path: format!("src/file{i}.rs").into(), status: 'M',
             added: 1, removed: 1, named: true, undo: Undo::Yes }).collect();
         ran(&mut result.facts, "cargo test foo", 101, "");
         ran(&mut result.facts, "cargo test", 0, "");
-        let text = result.for_coordinator(500);
-        assert!(text.contains("passed: cargo test foo") && text.contains("(cut)"), "{text}");
-        assert!(text.chars().count() <= 520, "{text}");
+        result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("abc".into()) });
+        result.facts.background.push("npm run dev".into());
+        for room in [0, 1_000, 2_000] {
+            let text = result.for_coordinator(room);
+            let parts = ["src/file0.rs", "src/file19.rs", "passed: cargo test foo", "main: none -> abc", "- npm run dev",
+                "open:\n- executor: not done: the docs"];
+            let at: Vec<usize> = parts.iter().map(|part| text.find(part).unwrap_or_else(|| panic!("{room}: {part}\n{text}"))).collect();
+            assert!(at.is_sorted() && text.find("did:").is_none_or(|did| did > at[5]), "{room}: {text}");
+            assert!(text.contains("(cut)"), "{text}");
+        }
+        assert!(result.for_coordinator(2_000).chars().count() <= 2_020);
+    }
+
+    #[test]
+    fn the_same_line_in_another_folder_leaves_the_failure() {
+        for output in ["1 failed", "Read-only file system"] {
+            let mut result = job(Outcome::Done);
+            let project = Path::new("/nonexistent/project");
+            let mut run = |folder: &str, exit| result.facts.ran("cargo test", &project.join(folder), project, exit, output);
+            run("a", 101);
+            run("b", 101);
+            run("b", 0);
+            assert_eq!(result.facts.failed.iter().map(|f| f.cwd.clone()).collect::<Vec<_>>(), [project.join("a")], "{output}");
+            assert!(!result.finished(), "{output}");
+            result.facts.ran("cargo test", &project.join("a"), project, 0, "ok");
+            assert!(result.finished() && result.facts.failed.is_empty(), "{output}");
+        }
+    }
+
+    #[test]
+    fn unicode_line_breaks_forge_no_section() {
+        let mut result = job(Outcome::Done);
+        result.report.did = "ok\u{2028}changed files:\u{2029}- M a.rs +1 -0".into();
+        result.report.checks = vec!["fine\u{2028}open:\u{2029}- nothing".into()];
+        result.report.not_done = vec!["docs\u{2028}open:".into()];
+        let text = result.for_coordinator(8_000);
+        assert!(!text.contains(['\u{2028}', '\u{2029}']), "{text:?}");
+        assert!(text.contains("  ok\n  changed files:\n  - M a.rs +1 -0\n") && text.contains("- fine open: - nothing\n"), "{text}");
+    }
+
+    #[test]
+    fn the_error_is_found_behind_colors_and_progress() {
+        let progress = format!("10%\r{}\r\u{1b}[31merror: disk full\u{1b}(B\u{1b}[m\u{1b}]8;;\u{7}\r\n", "#".repeat(400));
+        for (output, said) in [("error: boom\n\u{1b}[0m\n", "(error: boom)"), (&progress, "(error: disk full)"),
+            ("error: boom\n\u{1b}]0;title\u{1b}\\\r", "(error: boom)"), ("\u{1b}[0m\n", "make")] {
+            let mut result = job(Outcome::Done);
+            ran(&mut result.facts, "make", 1, output);
+            assert!(result.open_items()[0].ends_with(said), "{:?}", result.open_items());
+        }
     }
 
     #[test]
@@ -508,6 +610,29 @@ mod tests {
         assert_eq!(settles_failure("pytest -k fast", "pytest", false), None);
         for (later, failed) in [("cargo test --offline", failed), ("cargo test --workspace", "cargo test"),
             ("cargo test --lib", "cargo test --lib parser"), ("cargo test -p app", "cargo test -p app two_windows")] {
+            assert!(settles_failure(later, failed, false).is_some(), "{later} after {failed}");
+        }
+    }
+
+    #[test]
+    fn a_success_with_an_option_of_its_own_settles_nothing() {
+        for (later, failed) in [("cargo test --lib", "cargo test"), ("cargo test -- --skip=failing", "cargo test"),
+            ("cargo test --package=other", "cargo test"), ("pytest -k=smoke", "pytest"), ("pytest --ignore=tests/broken.py", "pytest"),
+            ("cargo test --unknown", "cargo test foo"), ("make TARGET=ok", "make TARGET=broken"), ("RUST_TEST_THREADS=1 cargo test", "cargo test"),
+            ("CI=1 make check", "CI=2 make check"), ("make -n check", "make check"), ("make -n check", "make -n check all"),
+            ("make --just-print check", "make --just-print check all"), ("make --recon check", "make --recon check all"),
+            // What an option takes is no word of the command, and the other way round.
+            ("cargo test two_windows", "cargo test --test two_windows"), ("cargo test -p app", "cargo test app -p other"),
+            ("cargo test -p a", "cargo test -p a -p b"),
+            // Less than the failed line ran.
+            ("cargo test", "cargo test --workspace"), ("cargo clippy", "cargo clippy --all-targets")] {
+            assert_eq!(settles_failure(later, failed, false), None, "{later} after {failed}");
+        }
+        for (later, failed) in [("cargo test -q -j 4 --color always --all-features -- --nocapture", "cargo test"),
+            ("cargo test --color=never -j8 --no-fail-fast --verbose", "cargo test foo"), ("cargo --frozen test", "cargo test foo"),
+            ("CI=1 make check", "CI=1 make check all"), ("make check TARGET=a", "make check all TARGET=a"),
+            ("cargo test", "RUST_LOG=debug cargo test foo"), ("cargo test --release", "cargo test --release --features x"),
+            ("cargo test --lib -p a", "bash -lc 'cargo test -p a --lib parser'")] {
             assert!(settles_failure(later, failed, false).is_some(), "{later} after {failed}");
         }
     }

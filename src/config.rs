@@ -874,20 +874,26 @@ impl Config {
         }
     }
 
-    /// Remote workspaces matching any of `project_keys` (or global workspaces with empty `projects`).
+    /// The workspace a project belongs to. Only one that names one of `keys` in `projects` counts;
+    /// with two of them none does, so nothing goes to a team by guessing.
+    pub fn workspace_for(&self, keys: &[String]) -> Option<&RemoteWorkspaceCfg> {
+        match self.workspaces_for_project(keys)[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    /// Remote workspaces that name one of `project_keys` in `projects`.
     pub fn workspaces_for_project(&self, project_keys: &[String]) -> Vec<&RemoteWorkspaceCfg> {
         self.workspaces
             .remote
             .iter()
             .filter(|ws| {
-                ws.projects.is_empty()
-                    || ws.projects.iter().any(|wp| {
-                        let wp_trim = wp.trim();
-                        !wp_trim.is_empty()
-                            && project_keys
-                                .iter()
-                                .any(|pk| wp_trim.eq_ignore_ascii_case(pk.trim()))
-                    })
+                ws.projects.iter().any(|wp| {
+                    let wp_trim = wp.trim();
+                    !wp_trim.is_empty()
+                        && project_keys.iter().any(|pk| wp_trim.eq_ignore_ascii_case(pk.trim()))
+                })
             })
             .collect()
     }
@@ -1426,14 +1432,21 @@ mod tests {
             .into_iter()
             .map(|w| w.name.as_str())
             .collect();
-        assert_eq!(for_frag, vec!["global-ws", "frag-team"]);
+        // A workspace without projects binds nothing.
+        assert_eq!(for_frag, vec!["frag-team"]);
+        assert_eq!(cfg.workspace_for(&["FRAG".into()]).map(|w| w.name.as_str()), Some("frag-team"));
+        assert_eq!(cfg.workspace_for(&["other".into()]), None);
+        // Two workspaces naming one project: neither.
+        let mut two = cfg.clone();
+        two.workspaces.remote[0].projects = vec!["frag".into()];
+        assert_eq!(two.workspace_for(&["frag".into()]), None);
 
         let for_other: Vec<&str> = cfg
             .workspaces_for_project(&["other".into()])
             .into_iter()
             .map(|w| w.name.as_str())
             .collect();
-        assert_eq!(for_other, vec!["global-ws"]);
+        assert!(for_other.is_empty());
 
         remove_remote_workspace(&paths, "global-ws").unwrap();
         let cfg_after = Config::load(&paths).unwrap();

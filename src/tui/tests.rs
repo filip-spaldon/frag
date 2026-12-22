@@ -1286,7 +1286,7 @@ fn workspace_switcher_cycles_and_filters_sessions_without_mutating_config() {
     assert_eq!(f.app.counts[0], 2);
     let team_out = render(&mut f.app, 120, 24);
     assert!(team_out.contains("Team local task") && team_out.contains("Teammate shared session"), "{team_out}");
-    assert!(team_out.contains("@alice") && team_out.contains("MODE") && team_out.contains("LOCK"), "{team_out}");
+    assert!(team_out.contains("@alice") && team_out.contains("STATE") && team_out.contains("LOCK"), "{team_out}");
     assert!(!team_out.contains("Fix the pelican bug"), "{team_out}");
 
     // 'w' cycles back to personal; config.toml on disk was never mutated.
@@ -1408,7 +1408,7 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
     f.app.sel = pos1;
 
     let list_out = render(&mut f.app, 120, 24);
-    assert!(list_out.contains("[secret blocked]") && list_out.contains("p Recover"), "{list_out}");
+    assert!(list_out.contains("not shared: secret") && list_out.contains("p Recover"), "{list_out}");
 
     f.app.on_key(ch('p'));
     assert!(matches!(
@@ -1420,7 +1420,7 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
 
     // Option 0: Enable redact-on-push & retry sync.
     f.app.on_key(code(KeyCode::Enter));
-    assert!(f.app.dialog.is_none());
+    close_share_notice(&mut f.app);
     let row1 = f.app.ctx.store.session(&s1).unwrap();
     assert!(row1.redact_on_push);
     assert_eq!(row1.sync_status, "");
@@ -1821,6 +1821,7 @@ fn interface_never_waits_for_the_network() {
     assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
     assert!(out.contains("uploading in the background"), "{out}");
     // The session is the team's now, and the list still draws while the server is silent.
+    close_share_notice(&mut f.app);
     f.app.on_key(ch('w'));
     let list = render(&mut f.app, 120, 24);
     assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
@@ -1934,7 +1935,7 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.on_key(ch('p'));
     f.app.on_key(code(KeyCode::Enter));
-    assert!(f.app.dialog.is_none());
+    close_share_notice(&mut f.app);
     let shared_row = f.app.ctx.store.session(&f.claude_sid).unwrap();
     assert_eq!(shared_row.workspace, "frag-team");
     assert_eq!(shared_row.share_mode, "ro");
@@ -2969,13 +2970,13 @@ fn selection_never_includes_workspace_badges() {
     let mut f = fx();
     let app = &mut f.app;
     add_remote_ws(app, "frag-team", "https://hub.example.com", "rw");
-    let title = "Example title that must be cropped before any badge";
+    let title = "Example title that must be cropped before the column that names its state";
     let sid = app.ctx.store.create_session_in(title, "/work/team", "frag", "frag-team", "rw").unwrap();
     app.ctx.store.set_session_sync_status(&sid, "secret_blocked").unwrap();
     app.workspace = "frag-team".into();
     app.reload();
     let at = locate(app, "Example");
-    let badge = locate(app, "[secret blocked]");
+    let badge = locate(app, "not shared: secret");
     drag(app, badge, (badge.0 + 3, badge.1));
     assert!(app.mouse.selection.text().is_none());
     drag(app, at, (119, at.1));
@@ -3476,4 +3477,112 @@ fn crew_job_is_edited_as_text_of_its_own() {
     f.app.on_key(code(KeyCode::Enter));
     let saved = saved_crew(&f.app).roles["writer"].job.clone();
     assert!(saved.contains(">Checks") && saved.ends_with("\nLast line.\nPasted."), "{saved}");
+}
+
+fn close_share_notice(app: &mut App) {
+    assert!(matches!(&app.dialog, Some(Dialog::ShareNotice(_))));
+    app.on_key(code(KeyCode::Enter));
+    assert!(app.dialog.is_none());
+}
+
+/// A session of "frag-team" with one exchange, as the list shows it.
+fn team_session(app: &mut App, id: &str, title: &str, share_mode: &str) -> String {
+    let segment = seg(&app.ctx.store, AgentKind::Claude, id, &format!("/nonexistent/{id}.jsonl"), "/work/team", title,
+        vec![item("1", ItemKind::User, "hello", true), item("2", ItemKind::Assistant, "hi", false)]);
+    let sid = app.ctx.store.create_session_in(title, "/work/team", "frag", "frag-team", share_mode).unwrap();
+    app.ctx.store.attach_segment(&segment, &sid).unwrap();
+    sid
+}
+
+fn select_team_row(app: &mut App, sid: &str) {
+    app.sel = app.list_rows.iter().position(|r| matches!(r, ListRow::Local { session, .. } if session.id == sid)).unwrap();
+}
+
+fn wish(app: &App, sid: &str) -> String {
+    app.ctx.store.conn.query_row("SELECT want FROM outbox WHERE key=?1", [sid], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn share_key_makes_a_session_private_and_shares_it_again() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    let sid = team_session(&mut f.app, "t1", "Team task", "ro");
+    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &sid, crate::sync::Want::Shared).unwrap();
+    f.app.on_key(ch('w'));
+    select_team_row(&mut f.app, &sid);
+    for (w, h) in [(120, 30), (60, 16)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("team") && out.contains("p Private"), "{out}");
+    }
+
+    f.app.on_key(ch('p'));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().share_mode, "private");
+    assert_eq!(wish(&f.app, &sid), "removed");
+    assert!(render(&mut f.app, 60, 16).contains("private"));
+
+    // Sharing it again asks first.
+    f.app.on_key(ch('p'));
+    assert!(matches!(&f.app.dialog, Some(Dialog::ShareSession(_))));
+    assert_eq!(wish(&f.app, &sid), "removed");
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().share_mode, "ro");
+    assert_eq!(wish(&f.app, &sid), "shared");
+}
+
+#[test]
+fn list_and_detail_name_the_state_and_the_reason() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    let blocked = team_session(&mut f.app, "t2", "Blocked task", "ro");
+    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &blocked, crate::sync::Want::Shared).unwrap();
+    f.app.ctx.store.set_session_sync_status(&blocked, "secret_blocked").unwrap();
+    f.app.ctx.store.conn.execute("UPDATE outbox SET last_error='turn 1: github_token (line 1)'", []).unwrap();
+    f.app.on_key(ch('w'));
+    select_team_row(&mut f.app, &blocked);
+    for (w, h) in [(120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("not shared: secret"), "{out}");
+    }
+    f.app.on_key(ch('v'));
+    for (w, h) in [(120, 30), (60, 16)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("not shared: secret") && out.contains("github_token"), "{out}");
+    }
+
+    // The key works in the detail view too: recovery, then private.
+    f.app.on_key(ch('p'));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 60, 16);
+    assert!(matches!(f.app.screen, Screen::Detail(_)) && out.contains("private · this session stays"), "{out}");
+    f.app.on_key(ch('p'));
+    f.app.on_key(code(KeyCode::Enter));
+    close_share_notice(&mut f.app);
+    let out = render(&mut f.app, 60, 16);
+    assert!(out.contains("team · frag-team"), "{out}");
+    f.app.on_key(ch('p'));
+    assert!(render(&mut f.app, 60, 16).contains("private · this session stays"));
+}
+
+#[test]
+fn first_shared_session_of_a_workspace_is_explained_once() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    f.app.refresh();
+    assert!(f.app.dialog.is_none());
+    let sid = team_session(&mut f.app, "t3", "Team task", "ro");
+    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &sid, crate::sync::Want::Shared).unwrap();
+    f.app.refresh();
+    for (w, h) in [(120, 30), (60, 16)] {
+        let out = render(&mut f.app, w, h);
+        for part in ["frag-team", "without tool output", "private", "enter"] {
+            assert!(out.contains(part), "{part}: {out}");
+        }
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.dialog.is_none());
+    f.app.refresh();
+    assert!(f.app.dialog.is_none());
+    assert!(crate::workspace::share_notice_seen(&f.app.ctx.paths, "frag-team"));
 }

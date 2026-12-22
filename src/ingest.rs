@@ -3,7 +3,7 @@
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind, ParseOutput};
-use crate::{curation, noise};
+use crate::{curation, noise, sync, workspace};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
@@ -37,7 +37,7 @@ pub fn ingest_file(store: &Store, adapter: &dyn Adapter, path: &Path) -> Result<
 
 /// `extra_noise`: user texts matching any of these regexes are stored as injected context.
 pub fn ingest_file_with(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex]) -> Result<FileReport> {
-    ingest_file_opts(store, adapter, path, extra_noise, None, store.index_since()?)
+    ingest_file_opts(store, adapter, path, extra_noise, None, store.index_since()?, None)
 }
 
 struct FileStamp {
@@ -63,8 +63,8 @@ fn file_stamp(agent: AgentKind, path: &Path) -> Result<FileStamp> {
 }
 
 /// `skip_under`: transcripts whose session cwd lies under this directory are ignored
-/// (frag's own summary runs).
-fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex], skip_under: Option<&Path>, index_since: i64) -> Result<FileReport> {
+/// (frag's own summary runs). `team`: the settings that bind a new session to a workspace.
+fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex], skip_under: Option<&Path>, index_since: i64, team: Option<(&Config, &Paths)>) -> Result<FileReport> {
     let agent = adapter.kind();
     let FileStamp { inode, size, mtime, revision } = file_stamp(agent, path)?;
     let path_s = path.to_string_lossy().into_owned();
@@ -196,11 +196,24 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
     };
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
+    let new_session = seg.as_ref().is_none_or(|s| s.session_id.is_none());
     let linked = store.attach_agent_link(agent, &native_id, marker.as_deref(), &seg_id)?;
     let (session_id, preserve_title) = match linked {
         Some(session) => (session, true),
         None => (store.ensure_session_for_segment(&seg_id)?, false),
     };
+    // A session gets its workspace here or never: only read from its first line, with no link to
+    // another session (a continuation may belong to a private one) and never after a purge.
+    if new_session && !preserve_title && marker.is_none() && start == 0
+        && let Some((cfg, paths)) = team
+        && let Some(cwd) = parsed.meta.start_cwd.as_deref()
+        // The oldest trace counts: a copy of an older history is older than its file.
+        && let Some(started) = parsed.items.iter().filter_map(|i| i.ts).chain(parsed.meta.started_at).min()
+        && !store.was_purged(&seg_id)?
+        && let Some(ws) = workspace::workspace_of_new_session(cfg, paths, Path::new(cwd), started)
+    {
+        sync::share(store, &session_id, &ws)?;
+    }
     if !preserve_title && let Some(title) = parsed.meta.title.as_deref()
         && (seg.as_ref().and_then(|s| s.title.as_deref()) != Some(title)
             || (parsed.meta.custom_title && start > 0 && state.as_ref().is_some_and(|s| start == s.offset)))
@@ -253,7 +266,8 @@ pub fn import(store: &Store, paths: &Paths, agent: AgentKind, native_id: &str) -
         .with_context(|| format!("{agent} session '{native_id}' was not found"))?;
     let cfg = Config::load(paths)?;
     let extra_noise = noise::compile(&cfg.noise.extra_patterns);
-    ingest_file_opts(store, adapter.as_ref(), &path, &extra_noise, Some(&paths.data_dir), i64::MIN)?;
+    // An import brings in history; it shares none.
+    ingest_file_opts(store, adapter.as_ref(), &path, &extra_noise, Some(&paths.data_dir), i64::MIN, None)?;
     let sid = store.segment(&segment_id(agent, native_id))?.and_then(|s| s.session_id)
         .with_context(|| format!("{agent} session '{native_id}' has no importable history"))?;
     store.set_keep(&sid)?;
@@ -330,7 +344,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
         };
         for f in files {
             rep.files_seen += 1;
-            match ingest_file_opts(store, adapter.as_ref(), &f, &noise_res, Some(&paths.data_dir), index_since) {
+            match ingest_file_opts(store, adapter.as_ref(), &f, &noise_res, Some(&paths.data_dir), index_since, Some((cfg, paths))) {
                 Ok(r) => {
                     if r.changed {
                         rep.files_changed += 1;

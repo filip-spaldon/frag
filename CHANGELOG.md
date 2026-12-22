@@ -24,6 +24,13 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - Team sync runs by itself: a shared session is kept up to date in the background (open TUI and
   running sessions), works offline through a queue, and follows rewinds. Making a session private
   removes it from the server.
+- Sessions that start in a project bound with `frag workspace join --project` belong to the team:
+  their dialog (no tool output, home folder shortened) is shared by itself. Only sessions started
+  after joining. `p` makes one private or shares it again, the list says `team`, `private` or
+  `not shared: secret`, and the first shared session of a workspace explains what is sent. A
+  workspace joined without `--project` takes nothing by itself and is no longer searched for every
+  folder. A project can be bound to one workspace only. Join again to start the automatic sharing
+  for a workspace joined earlier.
 
 - `frag memory merge [--apply]`: report, then merge frag's, OpenCode's, Claude's and Codex's memory
   notes into the shared memory, with a pick for every conflict. Sources are not changed.

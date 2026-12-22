@@ -1021,6 +1021,7 @@ pub fn workspace_join(
     allow_insecure_http: bool,
 ) -> Result<()> {
     let ctx = Ctx::open()?;
+    let joined_without_project = projects.is_empty();
     let res = workspace::join_workspace(
         &ctx.store,
         &ctx.paths,
@@ -1045,6 +1046,9 @@ pub fn workspace_join(
         res.notes_synced,
         res.sessions_synced,
     );
+    if joined_without_project {
+        println!("no project bound (--project): sessions are shared only when you share them");
+    }
     Ok(())
 }
 
@@ -1490,6 +1494,10 @@ pub fn session_share(opts: ShareSessionOpts) -> Result<()> {
         return Ok(());
     }
     let ws = plain(&ws_name);
+    if !workspace::share_notice_seen(&ctx.paths, &ws_name) {
+        println!("{}", workspace::share_notice(&ws, ctx.cfg.keys.get(config::KeyAction::Share)));
+        workspace::mark_share_notice_seen(&ctx.paths, &ws_name)?;
+    }
     match sync::waiting(&ctx.store, &ws_name, &out.session_id)? {
         None => println!(
             "shared session {id} -> workspace '{ws}' (turns={}, redacted={}, stripped={}); it is kept up to date",

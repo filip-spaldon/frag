@@ -143,6 +143,8 @@ pub struct ToolOutput {
 pub struct SegmentMeta {
     pub native_id: Option<String>,
     pub cwd: Option<String>,
+    /// The folder the session started in; a later `cd` does not change it.
+    pub start_cwd: Option<String>,
     pub title: Option<String>,
     /// The transcript recorded a user rename, as opposed to an automatic title.
     pub custom_title: bool,

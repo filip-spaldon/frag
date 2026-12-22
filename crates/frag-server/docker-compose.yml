@@ -1,50 +1,61 @@
-# All-in-one self-hosted frag-server stack:
-#   docker compose up -d                    # PostgreSQL 19 + pgvector + frag-server
-#   docker compose --profile embed up -d    # Also starts local Ollama for central embeddings
+# Fresh self-hosted frag-server stack (PostgreSQL 19 + pgvector + frag-server).
+# Copy .env.example to .env (chmod 600 .env), fill in the secrets, then:
+#   docker compose up -d --build
+#
+# Place a TLS reverse proxy (Caddy, Nginx) or Tailscale in front of 127.0.0.1:8787.
 
 services:
   postgres:
     image: pgvector/pgvector:pg19
+    user: postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_USER: ${FRAG_PG_USER:-frag}
-      POSTGRES_PASSWORD: ${FRAG_PG_PASSWORD:-frag_change_me}
+      POSTGRES_PASSWORD: ${FRAG_PG_PASSWORD:?set FRAG_PG_PASSWORD in .env}
       POSTGRES_DB: ${FRAG_PG_DB:-frag}
     volumes:
       - frag_pgdata:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${FRAG_PG_USER:-frag} -d ${FRAG_PG_DB:-frag}"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 3s
       retries: 20
-
-  ollama:
-    image: ollama/ollama:latest
-    profiles: ["embed"]
-    restart: unless-stopped
-    volumes:
-      - frag_ollama:/root/.ollama
+      start_period: 10s
 
   frag-server:
     build:
       context: ../..
       dockerfile: crates/frag-server/Dockerfile
+    user: "10001:10001"
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:${FRAG_PORT:-8787}:8787"
     environment:
       FRAG_BIND: 0.0.0.0:8787
-      FRAG_DATABASE_URL: postgres://${FRAG_PG_USER:-frag}:${FRAG_PG_PASSWORD:-frag_change_me}@postgres:5432/${FRAG_PG_DB:-frag}
+      FRAG_DATABASE_URL: postgres://${FRAG_PG_USER:-frag}:${FRAG_PG_PASSWORD:?set FRAG_PG_PASSWORD in .env}@postgres:5432/${FRAG_PG_DB:-frag}
+      FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:?set FRAG_BOOTSTRAP_SECRET in .env}
+      FRAG_PUBLIC_URL: ${FRAG_PUBLIC_URL:-http://127.0.0.1:8787}
+      FRAG_TRUST_PROXY: ${FRAG_TRUST_PROXY:-false}
       FRAG_EMBED_URL: ${FRAG_EMBED_URL:-}
       FRAG_EMBED_MODEL: ${FRAG_EMBED_MODEL:-bge-m3}
-      FRAG_PUBLIC_URL: ${FRAG_PUBLIC_URL:-http://127.0.0.1:8787}
-      FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}
-      FRAG_TRUST_PROXY: ${FRAG_TRUST_PROXY:-false}
+      FRAG_EMBED_API_KEY: ${FRAG_EMBED_API_KEY:-}
       RUST_LOG: ${RUST_LOG:-frag_server=info}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/frag-server", "--healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
 
 volumes:
   frag_pgdata:
-  frag_ollama:

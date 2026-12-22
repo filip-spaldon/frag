@@ -1026,7 +1026,14 @@ the non-invasive model:
   Admin Web UI at `/admin` (accessible dark/light theme) for first-run bootstrap, member & token
   management, workspace `secret_policy` / `auto_publish` / `extra_patterns` configuration,
   workspace `Assets` (instructions & skills), note verification/quarantine review, and audit logs.
-  `crates/frag-server/docker-compose.yml` targets `pgvector/pgvector:pg19` and `frag server init`
+  `crates/frag-server/docker-compose.yml` deploys a fresh non-root stack (`pgvector/pgvector:pg19`
+  with named volume `frag_pgdata:/var/lib/postgresql`, no published DB port, and `frag-server`
+  bound to `127.0.0.1` with a read-only root filesystem, `cap_drop: [ALL]`, `restart:
+  unless-stopped`, and `--healthcheck` probing `GET /health`), requiring `FRAG_PG_PASSWORD` and
+  `FRAG_BOOTSTRAP_SECRET` from `.env` (`.env.example` holds empty secret values).
+  `crates/frag-server/deploy/backup.sh` creates `0600` `pg_dump` custom-format backups and
+  `crates/frag-server/deploy/restore.sh` restores into an empty database only (refusing any
+  database containing user tables, views, sequences or non-extension functions). `frag server init`
   generates deployment `docker-compose.yml` + `0600` `.env`.
 
 ### 16.5 Crew

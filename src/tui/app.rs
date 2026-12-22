@@ -4,6 +4,8 @@ use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
 use super::{input::Input, theme};
+use crate::open::{self, OpenPlan};
+use super::open_dialog::OpenForm;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
@@ -272,6 +274,8 @@ pub struct Msg {
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
 pub enum Pending {
+    /// Runs an agent in the terminal until it ends.
+    Open(OpenPlan),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
     Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
 }
@@ -680,6 +684,7 @@ impl SetupForm {
 }
 
 pub enum Dialog {
+    Open(Box<OpenForm>),
     Settings(SettingsForm),
     Setup(Box<SetupForm>),
     Publish(PublishForm),
@@ -1064,6 +1069,10 @@ pub struct App {
     pub live: Live,
     /// The team sync; off until `tui::run` starts it.
     auto: Option<sync::Auto>,
+    /// The agents of each session, the one used last first.
+    pub agents: HashMap<String, Vec<AgentKind>>,
+    /// Where background agents report their state; unset until `tui::run`.
+    pub hosts: Option<PathBuf>,
 }
 
 impl App {
@@ -1101,6 +1110,8 @@ impl App {
             workspace_open: None,
             live: Live::off(),
             auto: None,
+            agents: HashMap::new(),
+            hosts: None,
         };
         a.reload();
         a
@@ -1164,7 +1175,7 @@ impl App {
         self.msg = Some(Msg { text: t.into(), err: false });
     }
 
-    fn error(&mut self, t: impl Into<String>) {
+    pub(super) fn error(&mut self, t: impl Into<String>) {
         self.msg = Some(Msg { text: t.into(), err: true });
     }
 
@@ -1202,6 +1213,10 @@ impl App {
             && let Ok(session) = self.ctx.store.session(&d.session.id)
         {
             d.session = session;
+        }
+        match self.ctx.store.agents_by_use() {
+            Ok(agents) => self.agents = agents,
+            Err(e) => self.error(format!("{e:#}")),
         }
         let filter = |v: View| SessionFilter {
             agent: if let Filter::Agent(a) = self.filter { Some(a) } else { None },
@@ -1368,8 +1383,22 @@ impl App {
 
     /// Runs the editor in the real terminal after suspending the TUI.
     pub fn execute(&mut self, p: Pending) {
-        let Pending::Edit { path, tab, sel, memory_filter } = p;
-        self.edit(&path, tab, sel, memory_filter);
+        match p {
+            Pending::Edit { path, tab, sel, memory_filter } => self.edit(&path, tab, sel, memory_filter),
+            Pending::Open(plan) => self.run_agent(&plan),
+        }
+    }
+
+    /// The agent has the terminal; afterwards its new native session joins the index.
+    fn run_agent(&mut self, plan: &OpenPlan) {
+        let ran = open::run(&self.ctx.paths, &self.ctx.store, &self.ctx.cfg, plan);
+        self.refresh();
+        self.nudge_sync();
+        match ran {
+            Ok(status) if status.success() => {}
+            Ok(status) => self.error(format!("{} ended with {status}", plan.agent.name())),
+            Err(e) => self.error(format!("{e:#}")),
+        }
     }
 
     // ---------- keys ----------
@@ -1404,6 +1433,9 @@ impl App {
 
     pub(super) fn on_paste(&mut self, text: &str) {
         match &mut self.dialog {
+            Some(Dialog::Open(form)) => {
+                if let Some(input) = form.input() && input.paste(text) { form.error = None; }
+            }
             Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) if form.field == Field::Job => form.paste(text),
             Some(Dialog::Settings(SettingsForm { name: Some(form), .. })) => _ = form.input.paste(text.trim()),
             Some(Dialog::Publish(form)) if form.field == 1 => {
@@ -1469,6 +1501,10 @@ impl App {
         }
         if keys.matches(KeyAction::Rename, k) {
             self.open_rename();
+            return;
+        }
+        if keys.matches(KeyAction::New, k) {
+            self.open_dialog(None);
             return;
         }
         if keys.matches(KeyAction::Search, k) {
@@ -1728,7 +1764,7 @@ impl App {
             }
             return;
         }
-        self.open_detail(&s.id, None);
+        self.open_dialog(Some(&s.id));
     }
 
     fn open_remote_row(&mut self, snap: &SharedSessionCacheRow) {
@@ -2081,6 +2117,14 @@ impl App {
     }
 
     fn detail_key(&mut self, k: KeyEvent) {
+        if k.code == KeyCode::Enter
+            && let Screen::Detail(d) = &self.screen
+            && d.remote_snap.is_none()
+            && d.session.share_mode != "rw"
+        {
+            let session = d.session.clone();
+            return self.open_local_session(&session);
+        }
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return;
         }
@@ -2343,6 +2387,7 @@ impl App {
 
     fn dialog_key(&mut self, k: KeyEvent) {
         let mut d = match self.dialog.take() {
+            Some(Dialog::Open(f)) => return self.open_key(f, k),
             Some(Dialog::Settings(f)) => return self.settings_key(f, k),
             Some(Dialog::Publish(f)) => return self.publish_key(f, k),
             Some(Dialog::Usage(f)) => return self.usage_key(f, k),
@@ -2351,7 +2396,7 @@ impl App {
             None => return,
         };
         let out = match &mut d {
-            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => Outcome::Keep,
+            Dialog::Open(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -2643,7 +2688,7 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::Help | Dialog::ShareNotice(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => {}
+            Dialog::Open(_) | Dialog::Help | Dialog::ShareNotice(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_) => {}
         }
     }
 

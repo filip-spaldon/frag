@@ -5,6 +5,13 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Added
+- `enter` on a session asks which agent opens it (continue, or start with a handoff), with an
+  optional first message; `n` starts a new session the same way. The list shows each session's
+  agents after its title. The agent runs in the terminal and frag returns when it ends. History
+  stays on `v`.
+- `frag open [session] --agent claude|codex|agy [--message ...] [--no-news]` opens a session in any
+  agent, in this terminal: the agent's own resume, or a new session with a handoff. A return after
+  another agent's work gets what changed since.
 - `frag setup` registers frag once in the agents' own configs: the MCP server, approval of its read
   tools, the shared memory and the shared skills. It shows every change, asks once and backs up each
   file. `frag setup --undo` takes back exactly what it added. The TUI offers it on the first start

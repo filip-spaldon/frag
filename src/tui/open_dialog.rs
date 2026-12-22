@@ -1,0 +1,291 @@
+//! `enter` on a session and `n`: which agent opens it (design §4).
+
+use super::app::{App, Dialog, FolderState, Pending, folder_path, folder_state};
+use super::input::Input;
+use super::theme::{self, accent, plain};
+use super::ui;
+use crate::model::{AgentKind, now_ms};
+use crate::{git, host, launch, open};
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::text::{Line, Span};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    Folder,
+    Agent,
+    Message,
+}
+
+pub struct AgentRow {
+    pub agent: AgentKind,
+    /// The native session it continues; without one it starts anew.
+    pub native: Option<open::Native>,
+    /// A frag window runs it, or a host reports it at work.
+    pub working: bool,
+}
+
+pub struct OpenForm {
+    /// `None`: a new session, in the folder typed.
+    pub session: Option<String>,
+    pub name: String,
+    /// The session's folder and branch.
+    pub place: String,
+    pub folder: Input,
+    /// A new agent gets a handoff.
+    pub handoff: bool,
+    pub rows: Vec<AgentRow>,
+    pub sel: usize,
+    pub focus: Focus,
+    pub message: Input,
+    /// Continue with what other agents did since.
+    pub news: bool,
+    pub error: Option<String>,
+    /// The agent the warning about a working one was shown for.
+    warned: Option<AgentKind>,
+}
+
+impl OpenForm {
+    pub fn focus_row(&mut self, at: usize) {
+        match self.rows.len() {
+            n if at < n => (self.sel, self.focus) = (at, Focus::Agent),
+            _ => self.focus = Focus::Message,
+        }
+    }
+
+    fn step(&mut self, down: bool) {
+        let last = self.rows.len() - 1;
+        self.focus = match (self.focus, down) {
+            (Focus::Folder, true) => Focus::Agent,
+            (Focus::Folder, false) => Focus::Folder,
+            (Focus::Agent, true) if self.sel < last => {
+                self.sel += 1;
+                Focus::Agent
+            }
+            (Focus::Agent, false) if self.sel > 0 => {
+                self.sel -= 1;
+                Focus::Agent
+            }
+            (Focus::Agent, false) if self.session.is_none() => Focus::Folder,
+            (Focus::Agent, false) => Focus::Agent,
+            (Focus::Agent, true) => Focus::Message,
+            (Focus::Message, false) => Focus::Agent,
+            (Focus::Message, true) => Focus::Message,
+        };
+    }
+
+    pub fn input(&mut self) -> Option<&mut Input> {
+        match self.focus {
+            Focus::Folder => Some(&mut self.folder),
+            Focus::Message => Some(&mut self.message),
+            Focus::Agent => None,
+        }
+    }
+
+    pub fn focused(&self) -> Option<&Input> {
+        match self.focus {
+            Focus::Folder => Some(&self.folder),
+            Focus::Message => Some(&self.message),
+            Focus::Agent => None,
+        }
+    }
+
+    fn has_news(&self) -> bool {
+        self.rows.iter().any(|row| row.native.as_ref().is_some_and(|n| n.news))
+    }
+}
+
+/// The branch checked out in `folder`, when it is a git folder.
+fn branch(folder: &str) -> Option<String> {
+    let mut git = Command::new("git");
+    git::clear_git_env(&mut git);
+    git.current_dir(folder);
+    let out = git::run_git(git, &["branch", "--show-current"], &[], None).ok()?;
+    Some(String::from_utf8_lossy(&out).trim().to_string()).filter(|b| !b.is_empty())
+}
+
+impl App {
+    pub(super) fn open_dialog(&mut self, session: Option<&str>) {
+        match self.open_form(session) {
+            Ok(form) => self.dialog = Some(Dialog::Open(Box::new(form))),
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    fn open_form(&self, session: Option<&str>) -> anyhow::Result<OpenForm> {
+        let row = session.map(|sid| self.ctx.store.session(sid)).transpose()?;
+        let locked = session.map(|sid| launch::running_agents(&self.ctx.paths, sid)).unwrap_or_default();
+        let hosted: Vec<AgentKind> = self.hosts.iter().flat_map(|dir| host::list(dir))
+            .filter(|h| h.state == host::RunState::Works && h.session.is_some() && h.session.as_deref() == session)
+            .filter_map(|h| h.agent)
+            .collect();
+        let rows = self.ctx.cfg.enabled_agents().into_iter().map(|agent| {
+            Ok(AgentRow {
+                agent,
+                native: match session {
+                    Some(sid) => open::current(&self.ctx.store, sid, agent)?,
+                    None => None,
+                },
+                working: locked.contains(&agent) || hosted.contains(&agent),
+            })
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        anyhow::ensure!(!rows.is_empty(), "no agent is enabled");
+        let last = match session {
+            Some(sid) => self.agents.get(sid).and_then(|a| a.first().copied()),
+            None => self.ctx.store.last_agent()?,
+        };
+        let sel = rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0);
+        let place = row.as_ref().map_or(String::new(), |s| {
+            let folder = crate::cli::home_rel(&self.ctx.paths, &s.cwd);
+            branch(&s.cwd).map_or(folder.clone(), |b| format!("{folder} · {b}"))
+        });
+        Ok(OpenForm {
+            session: session.map(str::to_string),
+            name: row.as_ref().map_or(String::new(), |s| s.title.clone()),
+            place,
+            folder: if session.is_none() { crate::cli::home_rel(&self.ctx.paths, &self.cwd).into() } else { Input::default() },
+            handoff: row.as_ref().is_some_and(|s| !s.chain.is_empty()),
+            rows,
+            sel,
+            focus: Focus::Agent,
+            message: Input::default(),
+            news: true,
+            error: None,
+            warned: None,
+        })
+    }
+
+    pub(super) fn open_key(&mut self, mut f: Box<OpenForm>, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => return self.open_chosen(f),
+            KeyCode::Up => f.step(false),
+            KeyCode::Down => f.step(true),
+            code => match f.input() {
+                Some(input) => {
+                    if input.key_line(k) {
+                        f.error = None;
+                    }
+                }
+                None => match code {
+                    KeyCode::Char('k') => f.step(false),
+                    KeyCode::Char('j') => f.step(true),
+                    KeyCode::Char('x') if f.has_news() => (f.news, f.error) = (!f.news, None),
+                    _ => {}
+                },
+            },
+        }
+        self.dialog = Some(Dialog::Open(f));
+    }
+
+    fn open_chosen(&mut self, mut f: Box<OpenForm>) {
+        match self.open_plan(&mut f) {
+            Ok(Some(plan)) => self.pending = Some(Pending::Open(plan)),
+            Ok(None) => self.dialog = Some(Dialog::Open(f)),
+            Err(e) => {
+                let text = format!("{e:#}");
+                if text == open::NEEDS_MESSAGE {
+                    f.focus = Focus::Message;
+                }
+                f.error = Some(text);
+                self.dialog = Some(Dialog::Open(f));
+            }
+        }
+    }
+
+    /// `None` when the user has to say yes once more.
+    fn open_plan(&mut self, f: &mut OpenForm) -> anyhow::Result<Option<open::OpenPlan>> {
+        let chosen = &f.rows[f.sel];
+        let (agent, again) = (chosen.agent, chosen.working);
+        anyhow::ensure!(!again, "{} already runs this session", agent.name());
+        let cwd = match &f.session {
+            Some(_) => PathBuf::from(&self.cwd),
+            None => {
+                let home = &self.ctx.paths.home;
+                match folder_state(home, &f.folder) {
+                    FolderState::Exists => {}
+                    FolderState::Empty => anyhow::bail!("enter a folder"),
+                    _ => anyhow::bail!("folder does not exist: {}", f.folder.text()),
+                }
+                folder_path(home, &f.folder).unwrap_or_else(|| Path::new(f.folder.text()).to_path_buf())
+            }
+        };
+        let plan = open::plan(&self.ctx.paths, &self.ctx.store, f.session.as_deref(), agent, &cwd, Some(f.message.text()), f.news)?;
+        if let Some(other) = f.rows.iter().find(|r| r.working)
+            && f.warned != Some(agent)
+        {
+            f.warned = Some(agent);
+            f.error = Some(format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name()));
+            return Ok(None);
+        }
+        Ok(Some(plan))
+    }
+}
+
+/// Title, body and cursor of the dialog, for a screen `width` columns wide.
+pub(super) fn view(app: &App, f: &OpenForm, width: u16) -> (String, Vec<Line<'static>>, Option<(usize, usize)>) {
+    let w = width.min(WIDTH);
+    let iw = usize::from(w).saturating_sub(6);
+    // The name on the left of the top border, folder and branch on its right.
+    let title = if f.session.is_none() {
+        "New session".to_string()
+    } else {
+        let room = iw.saturating_sub(1);
+        let place = ui::truncate_left(&f.place, room / 2);
+        let left = format!("Open \"{}\"", crate::cli::truncate(&f.name, room.saturating_sub(place.width() + 10).max(8)));
+        let fill = room.saturating_sub(left.width() + place.width() + 2);
+        format!("{left} {} {place}", "─".repeat(fill))
+    };
+    let (mut lines, mut cursor) = (Vec::new(), None);
+    if f.session.is_none() {
+        let state = folder_state(&app.ctx.paths.home, &f.folder);
+        let (line, column) = ui::folder_field(&f.folder, state, f.focus == Focus::Folder, iw);
+        cursor = column.map(|column| (0, column));
+        lines.push(line);
+    }
+    let now = now_ms();
+    for (i, row) in f.rows.iter().enumerate() {
+        let on = i == f.sel;
+        let mut text = match &row.native {
+            Some(n) => format!(
+                "continue · {} · {}",
+                ui::plural(n.turns as usize, "turn", "turns"),
+                theme::last_active(n.last_activity_at, now),
+            ),
+            None if f.handoff => "new · gets a handoff".to_string(),
+            None => "new".to_string(),
+        };
+        if f.news && row.native.as_ref().is_some_and(|n| n.news) {
+            text.push_str(" · gets what changed since");
+        }
+        if row.working {
+            text.push_str(" · working");
+        }
+        let chosen = if on && f.focus == Focus::Agent { theme::selected() } else { plain() };
+        lines.push(Line::from(vec![
+            Span::styled(if on { "❯ " } else { "  " }, accent()),
+            Span::styled(format!("{:<9}", row.agent.name()), theme::agent(row.agent)),
+            Span::styled(text, chosen),
+        ]));
+    }
+    let active = f.focus == Focus::Message;
+    let (line, column) = f.message.line(Line::raw("Message (optional) "), iw, if active { theme::selected() } else { plain() }, active);
+    if active {
+        cursor = column.map(|column| (lines.len(), column));
+    }
+    lines.push(line);
+    if let Some(e) = &f.error {
+        lines.push(Line::styled(e.clone(), theme::warn()));
+    }
+    let mut keys = vec![("enter", "open", 0u8), ("esc", "back", 0)];
+    if f.has_news() && f.focus == Focus::Agent {
+        keys.push(("x", if f.news { "leave out changes" } else { "add changes" }, 1));
+    }
+    lines.push(Line::from(ui::fit_hints(&keys, iw)));
+    (title, lines, cursor)
+}
+
+/// The widest the dialog gets.
+pub(super) const WIDTH: u16 = 80;

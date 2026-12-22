@@ -191,7 +191,7 @@ fn detail_labels_native_workspace_imports() {
 }
 
 #[test]
-fn enter_on_mixed_session_opens_its_history() {
+fn enter_on_mixed_session_asks_for_the_agent() {
     let mut f = fx();
     let cwd = f.dir.path();
     let native_id = "01a1f4d8-109c-7973-9e6f-a2409f8b6982";
@@ -214,12 +214,12 @@ fn enter_on_mixed_session_opens_its_history() {
     let shown = render(&mut f.app, 120, 30);
     assert!(shown.contains("transfer from #1") && shown.contains("continue docs"), "{shown}");
     f.app.on_key(code(KeyCode::Esc));
-    // `o` starts no agent; Enter opens its history without native resume.
+    // `o` starts no agent; Enter asks which one opens it.
     f.app.on_key(ch('o'));
     assert!(f.app.dialog.is_none() && f.app.pending.is_none());
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
     f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(&f.app.screen, Screen::Detail(d) if d.session.id == f.mixed_sid));
+    assert!(matches!(&f.app.dialog, Some(Dialog::Open(d)) if d.session.as_deref() == Some(f.mixed_sid.as_str())));
     assert_eq!(f.app.ctx.store.session_segments(&f.mixed_sid).unwrap().len(), 3);
     f.app.shutdown();
 }
@@ -307,7 +307,7 @@ fn detail_scrolls() {
 }
 
 #[test]
-fn search_opens_detail_at_turn() {
+fn search_opens_the_session_and_tab_its_detail() {
     let mut f = fx();
     f.app.on_key(ch('/'));
     type_str(&mut f.app, "docs");
@@ -316,9 +316,9 @@ fn search_opens_detail_at_turn() {
     let s = f.app.search.as_ref().unwrap();
     assert!(!s.hits.is_empty());
     f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(&f.app.screen, Screen::Detail(d) if d.session.id == f.mixed_sid));
-    assert!(f.app.pending.is_none() && f.app.dialog.is_none() && f.app.search.is_none());
+    assert!(matches!(&f.app.dialog, Some(Dialog::Open(d)) if d.session.as_deref() == Some(f.mixed_sid.as_str())));
     f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.pending.is_none() && f.app.dialog.is_none() && f.app.search.is_some());
     // tab opens the details at that prompt.
     f.app.on_key(code(KeyCode::Tab));
     assert!(f.app.search.is_none());
@@ -2603,7 +2603,7 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
     assert_eq!(f.app.workspace, "personal");
     f.app.sel = f.app.sessions.iter().position(|s| s.id == p_sid).unwrap();
     f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(&f.app.screen, Screen::Detail(d) if d.session.id == p_sid));
+    assert!(matches!(&f.app.dialog, Some(Dialog::Open(d)) if d.session.as_deref() == Some(p_sid.as_str())));
     f.app.shutdown();
 }
 
@@ -2815,7 +2815,7 @@ fn mouse_double_click_opens_one_row() {
     click(app, at);
     render(app, 120, 30);
     click(app, at);
-    assert!(matches!(&app.screen, Screen::Detail(d) if d.session.id == fx.claude_sid));
+    assert!(matches!(&app.dialog, Some(Dialog::Open(d)) if d.session.as_deref() == Some(fx.claude_sid.as_str())));
 }
 
 #[test]
@@ -3018,7 +3018,6 @@ fn selection_scrolls_titles_without_selecting_or_opening_a_session() {
 #[test]
 fn short_help_keeps_exit_hint_without_mouse() {
     let mut f = fx();
-    f.app.ctx.cfg.frag.mouse = false;
     f.app.dialog = Some(Dialog::Help);
     assert!(render(&mut f.app, 60, 12).contains("Quit / back"));
 }
@@ -3037,17 +3036,18 @@ fn selection_crossing_search_groups_only_copies_snippets() {
 }
 
 #[test]
-fn detail_enter_is_ignored_and_preserves_scroll() {
+fn detail_enter_opens_the_dialog_and_preserves_scroll() {
     let mut f = fx();
-    f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(f.app.screen, Screen::Detail(_)));
+    f.app.on_key(ch('v'));
     let _ = render(&mut f.app, 80, 12);
     if let Screen::Detail(d) = &mut f.app.screen {
         d.scroll = 3;
     }
     f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.dialog, Some(Dialog::Open(_))));
+    f.app.on_key(code(KeyCode::Esc));
     let Screen::Detail(d) = &f.app.screen else { panic!("expected Detail") };
-    assert_eq!(d.scroll, 3, "Enter in Detail must be ignored until the new open dialog exists");
+    assert_eq!(d.scroll, 3);
 }
 
 // ---------- setup ----------
@@ -3585,4 +3585,191 @@ fn first_shared_session_of_a_workspace_is_explained_once() {
     f.app.refresh();
     assert!(f.app.dialog.is_none());
     assert!(crate::workspace::share_notice_seen(&f.app.ctx.paths, "frag-team"));
+}
+
+// ---------- open dialog ----------
+
+/// A session "login flow" in a real folder: Agy worked first, Claude last; frag is set up.
+fn login_flow() -> (Fx, String, std::path::PathBuf) {
+    let mut f = fx();
+    let folder = f.dir.path().join("app");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut git = std::process::Command::new("git");
+    crate::git::clear_git_env(&mut git);
+    assert!(git.args(["init", "-q", "-b", "master"]).arg(&folder).status().unwrap().success());
+    for agent in AgentKind::ALL {
+        std::fs::create_dir_all(f.app.ctx.paths.agent_root(agent)).unwrap();
+    }
+    let plan = crate::setup::plan(&f.app.ctx.paths, &AgentKind::ALL, false).unwrap();
+    crate::setup::apply(&f.app.ctx.paths, &plan).unwrap();
+    let st = &f.app.ctx.store;
+    let native = |agent: AgentKind, id: &str, at: i64, turns: usize| {
+        let file = f.dir.path().join(id);
+        std::fs::write(&file, "").unwrap();
+        let meta = SegmentMeta { title: Some("login flow".into()), last_activity_at: Some(at), ..Default::default() };
+        let segment = st.upsert_segment(&SegmentUpsert {
+            agent, native_id: id, transcript_path: &file.to_string_lossy(), cwd: &folder.to_string_lossy(), meta: &meta,
+        }).unwrap();
+        let items: Vec<ParsedItem> = (0..turns).map(|n| item(&n.to_string(), ItemKind::User, "go on", true)).collect();
+        st.insert_items(&segment, &items).unwrap();
+        st.refresh_segment_stats(&segment).unwrap();
+        segment
+    };
+    let now = crate::model::now_ms();
+    f.app.ctx.cfg.frag.agents = AgentKind::ALL.map(|a| a.as_str().to_string()).to_vec();
+    let agy = native(AgentKind::Agy, "019f0000-0000-7000-8000-0000000000a1", now - 3 * 86_400_000, 1);
+    let claude = native(AgentKind::Claude, "019f0000-0000-7000-8000-0000000000c1", now - 3_600_000, 2);
+    let sid = st.ensure_session_for_segment(&agy).unwrap();
+    st.attach_segment(&claude, &sid).unwrap();
+    f.app.reload();
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == sid).unwrap();
+    (f, sid, folder)
+}
+
+fn planned(app: &App) -> &crate::open::OpenPlan {
+    match &app.pending {
+        Some(Pending::Open(plan)) => plan,
+        other => panic!("no plan: {other:?}, {:?}", app.dialog.is_some()),
+    }
+}
+
+#[test]
+fn dialog_shows_continue_new_and_news() {
+    let (mut f, sid, _) = login_flow();
+    f.app.on_key(code(KeyCode::Enter));
+    for (w, h) in [(120, 30), (60, 16)] {
+        let out = render(&mut f.app, w, h);
+        for text in ["Open \"login flow\"", "master", "❯ Claude   continue · 2 turns · 1 h ago", "  Codex    new · gets a handoff",
+            "  Agy      continue · 1 turn · 3 days ago", "gets what", "Message (optional)", "enter", "esc"] {
+            assert!(out.contains(text), "{w}x{h} misses {text}:\n{out}");
+        }
+        assert_eq!(out.matches("gets what").count(), 1, "Claude worked last: {out}");
+    }
+    // Agy continues with news, which needs a message.
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("write a first message to hand over"), "{out}");
+    // The cursor is in the message field: letters are text there.
+    type_str(&mut f.app, "fix x");
+    assert!(render(&mut f.app, 120, 30).contains("fix x"));
+    f.app.on_key(code(KeyCode::Enter));
+    let plan = planned(&f.app);
+    assert_eq!((plan.agent, plan.session.as_deref()), (AgentKind::Agy, Some(sid.as_str())));
+    assert!(matches!(plan.kind, crate::open::OpenKind::Continue { news: true, .. }));
+    assert!(plan.args.last().unwrap().to_string_lossy().ends_with("\n\nfix x"));
+    assert!(f.app.dialog.is_none());
+
+    // x leaves the news out.
+    f.app.pending = None;
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(ch('x'));
+    assert!(!render(&mut f.app, 120, 30).contains("gets what"));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(planned(&f.app).kind, crate::open::OpenKind::Continue { news: false, .. }));
+
+    // esc leaves nothing behind.
+    f.app.pending = None;
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none() && f.app.pending.is_none());
+    let links: i64 = f.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM agent_links", [], |r| r.get(0)).unwrap();
+    assert_eq!(links, 0);
+}
+
+#[test]
+fn second_agent_while_one_works_warns() {
+    let (mut f, sid, folder) = login_flow();
+    f.app.ctx.cfg.frag.mouse = false;
+    let lock = crate::launch::ActiveSessionLock::try_acquire_agent(&f.app.ctx.paths, &sid, AgentKind::Claude).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    // The same agent cannot run it twice.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    assert!(render(&mut f.app, 120, 30).contains("Claude already runs this session"));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Claude is working in this session") && out.contains("working"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(planned(&f.app).agent, AgentKind::Codex);
+    drop(lock);
+
+    // A background host that works counts too.
+    f.app.pending = None;
+    let hosts = f.dir.path().join("hosts");
+    std::fs::create_dir_all(&hosts).unwrap();
+    let (pid, start_ticks) = crate::host::own_process().unwrap();
+    let info = crate::host::HostInfo {
+        id: "h1".into(), kind: crate::host::HostKind::Agent, pid, start_ticks, session: Some(sid.clone()),
+        link: None, agent: Some(AgentKind::Agy), cwd: folder, title: "login flow".into(), schema: 1,
+        state: crate::host::RunState::Works,
+    };
+    std::fs::write(hosts.join("h1.json"), serde_json::to_string(&info).unwrap()).unwrap();
+    f.app.hosts = Some(hosts);
+    f.app.on_key(code(KeyCode::Enter)); // the dialog
+    f.app.on_key(code(KeyCode::Enter)); // Claude, the one used last
+    assert!(f.app.pending.is_none());
+    assert!(render(&mut f.app, 120, 30).contains("Agy is working in this session"));
+}
+
+#[test]
+fn new_session_has_a_folder_field() {
+    let (mut f, _, folder) = login_flow();
+    f.app.cwd = folder.to_string_lossy().into_owned();
+    f.app.on_key(ch('n'));
+    let out = render(&mut f.app, 120, 30);
+    // The agent used last is preselected.
+    assert!(out.contains("New session") && out.contains("Folder") && out.contains("❯ Claude   new"), "{out}");
+    assert!(!out.contains("handoff"), "{out}");
+    // The folder is the first field.
+    f.app.on_key(code(KeyCode::Up));
+    type_str(&mut f.app, "/nope");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    assert!(render(&mut f.app, 120, 30).contains("folder does not exist"));
+    for _ in 0..5 {
+        f.app.on_key(code(KeyCode::Backspace));
+    }
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    let plan = planned(&f.app);
+    assert_eq!((plan.agent, plan.session.clone(), plan.cwd.clone()), (AgentKind::Codex, None, folder));
+    assert!(plan.args.is_empty());
+}
+
+#[test]
+fn opening_runs_the_agent_and_returns_to_the_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut f, sid, folder) = login_flow();
+    let stub = f.dir.path().join("agent");
+    std::fs::write(&stub, "#!/bin/sh\n: > ran\nexit 7\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.app.ctx.cfg.agents.claude.binary = stub.to_string_lossy().into_owned();
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Enter));
+    let plan = f.app.pending.take().unwrap();
+    f.app.execute(plan);
+    assert!(folder.join("ran").exists());
+    let msg = f.app.msg.as_ref().unwrap();
+    assert!(msg.err && msg.text.contains("Claude ended with"), "{}", msg.text);
+    assert_eq!(f.app.selected().unwrap().id, sid);
+}
+
+#[test]
+fn list_has_one_row_per_session() {
+    let (mut f, _, _) = login_flow();
+    let out = render(&mut f.app, 140, 14);
+    let rows: Vec<&str> = out.lines().filter(|l| l.contains("login flow")).collect();
+    assert_eq!(rows.len(), 1, "{out}");
+    assert!(rows[0].contains("login flow  Claude, Agy"), "the last one first: {out}");
+    // A narrow list keeps the title and shortens the names.
+    let out = render(&mut f.app, 40, 14);
+    assert!(out.contains("login flow  CL AG"), "{out}");
 }

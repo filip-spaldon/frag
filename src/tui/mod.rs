@@ -4,6 +4,7 @@ pub mod app;
 mod clipboard;
 mod input;
 mod mouse;
+mod open_dialog;
 mod role_form;
 mod selection;
 pub mod theme;
@@ -85,6 +86,7 @@ pub fn run() -> Result<()> {
         let mut app = App::new(ctx);
         app.live = crate::live::Live::start(&app.ctx.paths);
         app.start_sync();
+        app.hosts = crate::host::dir_of(&app.ctx.paths.data_dir).ok();
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         app.offer_setup();
         let res = event_loop(&mut term, &mut app, previous);

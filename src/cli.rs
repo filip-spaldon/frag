@@ -5,6 +5,7 @@ use crate::adapters;
 use crate::ingest;
 use crate::launch;
 use crate::memory::{self, MemoryTier, QueryOpts};
+use crate::open;
 use crate::trash;
 use crate::sync;
 use crate::workspace::{self, JoinOpts, PublishNoteInput, ShareSessionOpts};
@@ -279,6 +280,22 @@ pub fn show(session: String, turns: Option<String>, tools: bool) -> Result<()> {
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+pub fn open(session: Option<String>, agent: String, message: Option<String>, news: bool) -> Result<()> {
+    let agent = AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}' (claude|codex|agy)"))?;
+    let mut ctx = Ctx::open()?;
+    ctx.refresh()?;
+    let session = session.map(|s| ctx.store.resolve_session(&s)).transpose()?;
+    let cwd = std::env::current_dir()?;
+    let plan = open::plan(&ctx.paths, &ctx.store, session.as_deref(), agent, &cwd, message.as_deref(), news)?;
+    let status = open::run(&ctx.paths, &ctx.store, &ctx.cfg, &plan)?;
+    // The new native session joins its frag session.
+    ctx.refresh()?;
+    if !status.success() {
+        bail!("{} ended with {status}", agent.name());
     }
     Ok(())
 }

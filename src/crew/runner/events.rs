@@ -223,9 +223,8 @@ impl Runner {
     /// An agent works without being asked, for example because a task in the background ended. It goes on with a
     /// job only when all that job waited for has ended.
     fn woke(&mut self, role: &str) -> Result<()> {
-        let free = self.runtime.todo.is_none() && self.halted.is_none() && !self.live(role).restart && !self.limits.contains_key(role);
         let wakeup = self.live(role).task_wakeup.take();
-        let ready = self.flow.ready().filter(|id| self.flow.job(*id).is_some_and(|job| job.role == role) && !self.runtime.given_up.contains(id));
+        let ready = self.flow.ready().filter(|id| self.flow.job(*id).is_some_and(|job| job.role == role));
         let ready = match wakeup {
             Some(TaskWakeup::Awaited { job, .. }) => ready.filter(|id| *id == job),
             Some(TaskWakeup::Notice) => None,
@@ -236,15 +235,17 @@ impl Runner {
             let unknown = self.flow.ended_tasks(job).iter().any(|name| name.split_once(':').is_some_and(|(_, id)|
                 tasks.iter().rev().find(|task| task.role == role && task.job == Some(job) && task.native_id == id)
                     .is_none_or(|task| task.state == db::TaskState::Unknown)));
-            (!unknown).then_some(job)
+            // One that was only paused, or waited for a quota, is not what the agent goes on with.
+            let awaited = self.flow.ended_tasks(job).iter().any(|name| name.contains(':'));
+            (!unknown && awaited && self.can_take(role, Some(job))).then_some(job)
         } else { None };
         let (item, todo) = match ready {
-            Some(id) if free => {
+            Some(id) => {
                 self.flow.apply(Input::Woke(Some(id)))?;
                 db::set_job(&self.store.conn, &self.session, id, db::JobState::Runs)?;
                 (Item::Job(id), self.job_turn(id)?.unwrap_or_default())
             }
-            _ if free && wakeup.is_none() && role == COORDINATOR && self.flow.apply(Input::Woke(None)).is_ok() => (Item::Lead, Todo::default()),
+            _ if role == COORDINATOR && wakeup.is_none() && self.can_take(role, None) && self.flow.apply(Input::Woke(None)).is_ok() => (Item::Lead, Todo::default()),
             _ => (Item::Own, Todo { info: json!({"task_wakeup": wakeup.is_some()}), ..Todo::default() }),
         };
         let id = self.event(Entry::new(Kind::Turn, &todo.text).role(role).job(todo.job).with(json!({"own": item == Item::Own})))?;
@@ -259,9 +260,9 @@ impl Runner {
 
     /// Whether Claude has still time to go on with this job by itself, because the task it waited for has ended.
     pub(super) fn begins_itself(&self, job: JobId) -> bool {
-        let Some(live) = self.flow.job(job).and_then(|job| self.roles.get(&job.role)) else { return false };
-        live.process.is_some() && !live.restart
-            && matches!(live.task_wakeup, Some(TaskWakeup::Awaited { job: woken, until }) if woken == job && (self.clock)() < until)
+        let Some(role) = self.flow.job(job).map(|job| &job.role) else { return false };
+        self.can_take(role, Some(job))
+            && matches!(self.roles[role].task_wakeup, Some(TaskWakeup::Awaited { job: woken, until }) if woken == job && (self.clock)() < until)
     }
 
     fn task_finished(&mut self, role: &str, id: &str, line: &str, ok: Option<bool>, exit: Option<i32>, tail: &str) -> Result<()> {

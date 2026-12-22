@@ -354,16 +354,20 @@ pub fn last_is(conn: &Connection, session: &str, kind: Kind) -> Result<bool> {
     Ok(last == Some(word(kind)?))
 }
 
+/// Turn events `e` whose agent got its text. One that the agent's own turn came before went back to the queue.
+const SENT: &str = "NOT EXISTS (SELECT 1 FROM crew_events d WHERE d.session_id=?1 AND d.kind='turn_end' AND d.parent_id=e.id
+    AND json_extract(d.payload_json,'$.unsent'))";
+
 /// The last turn of a role, or of one of its jobs.
 pub fn last_turn(conn: &Connection, session: &str, role: &str, job: Option<JobId>) -> Result<Option<Event>> {
-    Ok(conn.query_row(&format!("{EVENT} WHERE session_id=?1 AND kind='turn' AND role=?2 AND (?3 IS NULL OR task_id=?3) ORDER BY id DESC LIMIT 1"),
+    Ok(conn.query_row(&format!("{EVENT} e WHERE session_id=?1 AND kind='turn' AND role=?2 AND (?3 IS NULL OR task_id=?3) AND {SENT} ORDER BY id DESC LIMIT 1"),
         params![session, role, job], read_event).optional()?)
 }
 
 /// The job a role worked on last.
 pub(crate) fn last_job(conn: &Connection, session: &str, role: &str) -> Result<Option<JobId>> {
-    Ok(conn.query_row("SELECT task_id FROM crew_events WHERE session_id=?1 AND kind='turn' AND role=?2 AND task_id IS NOT NULL
-        ORDER BY id DESC LIMIT 1", [session, role], |row| row.get(0)).optional()?)
+    Ok(conn.query_row(&format!("SELECT task_id FROM crew_events e WHERE session_id=?1 AND kind='turn' AND role=?2 AND task_id IS NOT NULL
+        AND {SENT} ORDER BY id DESC LIMIT 1"), [session, role], |row| row.get(0)).optional()?)
 }
 
 /// The turns that have no end: frag was killed in them.
@@ -376,7 +380,7 @@ pub fn open_turns(conn: &Connection, session: &str) -> Result<Vec<Event>> {
 /// The user's messages that no turn has taken and Stop has not dropped.
 pub fn waiting_messages(conn: &Connection, session: &str) -> Result<Vec<Event>> {
     let mut query = conn.prepare_cached(&format!("{EVENT} e WHERE session_id=?1 AND kind='user'
-        AND id > COALESCE((SELECT MAX(json_extract(payload_json,'$.takes')) FROM crew_events WHERE session_id=?1 AND kind='turn'), 0)
+        AND id > COALESCE((SELECT MAX(json_extract(e.payload_json,'$.takes')) FROM crew_events e WHERE session_id=?1 AND kind='turn' AND {SENT}), 0)
         AND NOT EXISTS (SELECT 1 FROM crew_events d WHERE d.session_id=?1 AND d.kind='not_sent' AND d.parent_id=e.id) ORDER BY id"))?;
     Ok(query.query_map([session], read_event)?.collect::<rusqlite::Result<_>>()?)
 }
@@ -596,8 +600,8 @@ pub enum Card {
     Permission { what: String, request: OwnedRequest, lasting: bool },
     /// Three rounds of jobs are over: go on?
     Rounds,
-    /// The quota of a role's agent is used up: try again now?
-    Quota { until: Option<i64>, hits: u32 },
+    /// The quota of a role is used up: try again now? `agent`: the one that hit it; older cards do not name it.
+    Quota { until: Option<i64>, hits: u32, #[serde(default)] agent: Option<AgentKind> },
     QuotaWarning { job: JobId, agent: AgentKind, alternative: AgentKind, label: String, percent: f64, reset: Option<i64> },
 }
 

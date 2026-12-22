@@ -5,30 +5,30 @@ use crate::crew::calls::{self, Caller};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-fn task(id: &str, title: &str) -> BackgroundTask { BackgroundTask { id: id.into(), title: title.into(), running: true, ok: None } }
+pub(super) fn task(id: &str, title: &str) -> BackgroundTask { BackgroundTask { id: id.into(), title: title.into(), running: true, ok: None } }
 
-fn starts(crew: &Crew, role: &'static str, tasks: Vec<BackgroundTask>) -> [Step; 2] {
+pub(super) fn starts(crew: &Crew, role: &'static str, tasks: Vec<BackgroundTask>) -> [Step; 2] {
     let agents = crew.agents.clone();
     [Step::Do(Box::new(move || { agents.world().tasks.insert(role.into(), tasks); })), Step::Event(DriverEvent::BackgroundChanged)]
 }
 
-fn finished(id: &str, line: &str, ok: Option<bool>, exit: Option<i32>, tail: &str) -> Step {
+pub(super) fn finished(id: &str, line: &str, ok: Option<bool>, exit: Option<i32>, tail: &str) -> Step {
     Step::Event(DriverEvent::TaskFinished { id: id.into(), line: line.into(), ok, exit, tail: tail.into() })
 }
 
 /// A step that holds the agent until the test says so.
-fn gate() -> (Step, impl Fn()) {
+pub(super) fn gate() -> (Step, impl Fn()) {
     let open = Arc::new(AtomicBool::new(false));
     let seen = open.clone();
     (Step::Until(Box::new(move || seen.load(Ordering::Relaxed))), move || open.store(true, Ordering::Relaxed))
 }
 
-fn waits_for(id: &str) -> Step {
+pub(super) fn waits_for(id: &str) -> Step {
     Step::Call("crew_report", json!({"status":"partial","did":"Started it.","why":"It still runs.","waits_for":[id]}))
 }
 
 /// Only Claude goes on by itself when a task has ended.
-fn with_claude() -> Crew {
+pub(super) fn with_claude() -> Crew {
     let mut def = crew_without_checks(Mode::Auto);
     def.roles.get_mut("executor").unwrap().agent = AgentKind::Claude;
     Crew::with(def)
@@ -66,7 +66,7 @@ impl Crew {
     }
 
     /// Something the role's agent says while nobody looks.
-    fn hears(&mut self, role: &str, step: Step) {
+    pub(super) fn hears(&mut self, role: &str, step: Step) {
         let Step::Event(event) = step else { panic!("no event") };
         self.runner.as_mut().unwrap().live(role).events.push_back(event);
     }
@@ -900,4 +900,148 @@ fn review_r2_6_a_refusal_without_a_job_is_open_on_the_last_one() {
     assert_eq!(crew.say("go"), State::NeedsYou);
     crew.deny("no");
     assert!(crew.open_items().iter().any(|item| item.contains("refused by you: cargo install x")), "{:?}", crew.open_items());
+}
+
+/// How many events of this kind frag has written.
+fn written(path: &Path, kind: &str) -> i64 {
+    Store::open(path).unwrap().conn.query_row("SELECT COUNT(*) FROM crew_events WHERE kind=?1", [kind], |row| row.get(0)).unwrap()
+}
+
+/// A step that holds the agent until frag has written down this many turns: it is about to give it the last of them.
+fn turns(crew: &Crew, count: i64) -> Step {
+    let path = crew.paths.db.clone();
+    Step::Until(Box::new(move || written(&path, "turn") >= count))
+}
+
+/// A step that holds the agent until this many turns have ended and frag has found nothing more to read after that.
+fn after_turns(crew: &Crew, count: i64) -> Step {
+    let (path, looked) = (crew.paths.db.clone(), AtomicBool::new(false));
+    Step::Until(Box::new(move || written(&path, "turn_end") >= count && looked.swap(true, Ordering::Relaxed)))
+}
+
+/// The end of a task wakes Claude, which then works until the test says so.
+fn wakes(until: Step) -> [Step; 5] {
+    [Step::Event(DriverEvent::TurnStarted), until, say("The build passed."), Step::Event(DriverEvent::WokenByTask), done("The build passed.")]
+}
+
+/// The process of the Coordinator and its task are as they were.
+fn goes_on(crew: &Crew) {
+    assert!(crew.texts(Kind::Error).is_empty(), "{:?}", crew.texts(Kind::Error));
+    assert_eq!(crew.agents.world().started.len(), 1);
+    assert_eq!((crew.rows()[0].state, crew.open_items()), (db::TaskState::Works, vec![]));
+}
+
+/// Claude begins a turn for a task while frag keeps the files for the user's.
+#[test]
+fn review_r4_3_a_message_waits_for_the_turn_claude_has_begun() {
+    let mut crew = Crew::new();
+    let (hold, open) = gate();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "npm run dev")]).into_iter()
+        .chain([done("Started."), turns(&crew, 2)]).chain(wakes(hold)));
+    crew.agents.turn(COORDINATOR, [done("Yes.")]);
+    crew.say("build");
+    assert_eq!(crew.say("are you there?"), State::Works);
+    assert_eq!(crew.agents.sent(COORDINATOR).len(), 1);
+    open();
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!((crew.answers(), crew.texts(Kind::Said)), (vec!["Started.".to_owned(), "Yes.".into()], vec!["The build passed.".to_owned()]));
+    assert_eq!(crew.agents.sent(COORDINATOR)[1], "are you there?");
+    goes_on(&crew);
+}
+
+#[test]
+fn review_r4_3_a_command_waits_for_the_turn_claude_has_begun() {
+    let mut crew = Crew::new();
+    let (hold, open) = gate();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "npm run dev")]).into_iter()
+        .chain([done("Started."), turns(&crew, 2)]).chain(wakes(hold)));
+    crew.agents.turn(COORDINATOR, [done("Reviewed.")]);
+    crew.say("build");
+    assert_eq!(crew.tell(slash("review")), State::Works);
+    open();
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!(crew.answers(), ["Started.", "Reviewed."]);
+    goes_on(&crew);
+}
+
+/// frag has read that Claude began, but not looked at it yet.
+#[test]
+fn review_r4_3_a_command_is_refused_while_claude_works_by_itself() {
+    // Also when it has said more before that than frag reads at once.
+    for early in [0, 250] {
+        let mut crew = Crew::new();
+        let ((begins, begin), (hold, open)) = (gate(), gate());
+        let early = (0..early).map(|_| Step::Event(DriverEvent::Thinking("…".into())));
+        crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "npm run dev")]).into_iter()
+            .chain([done("Started."), begins]).chain(early).chain(wakes(hold)));
+        crew.say("build");
+        begin();
+        assert!(crew.refused(slash("review")).contains("the Coordinator is working"));
+        open();
+        assert_eq!(crew.run(), State::Idle);
+        assert_eq!(crew.answers(), ["Started."]);
+        goes_on(&crew);
+    }
+}
+
+/// The Coordinator has not got the message yet: Stop drops it, and a pause does not lose it.
+#[test]
+fn review_r4_3_a_message_that_waits_for_claude_can_be_stopped_or_paused() {
+    for stop in [true, false] {
+        let mut crew = Crew::new();
+        crew.agents.turn(COORDINATOR, [done("Started."), turns(&crew, 2)].into_iter().chain(wakes(gate().0)));
+        crew.say("build");
+        assert_eq!(crew.say("are you there?"), State::Works);
+        let not_sent = if stop {
+            crew.tell(Command::Stop);
+            vec!["are you there?".to_owned()]
+        } else {
+            crew.agents.turn(COORDINATOR, [done("Yes.")]);
+            assert_eq!(crew.tell(Command::Pause(true)), State::Paused);
+            vec![]
+        };
+        crew.agents.turn(COORDINATOR, [done("Now too.")]);
+        assert_eq!(crew.say("and now?"), State::Idle);
+        assert_eq!(crew.texts(Kind::NotSent), not_sent);
+        let sent = crew.agents.sent(COORDINATOR);
+        let heard: Vec<_> = sent[1..].iter().map(|text| own_words(text)).collect();
+        assert_eq!(heard, if stop { vec!["and now?"] } else { vec!["are you there?", "and now?"] });
+        assert!(!crew.texts(Kind::Notice).iter().any(|text| text.contains("paused your last turn")));
+    }
+}
+
+#[test]
+fn review_r4_3_a_job_waits_for_the_turn_its_agent_has_begun() {
+    let mut crew = with_claude();
+    let (hold, open) = gate();
+    crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "npm run dev")]).into_iter()
+        .chain([report("done", "First."), done(""), turns(&crew, 3)]).chain(wakes(hold)));
+    crew.agents.turn("executor", [report("done", "Second."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Both.")]);
+    assert_eq!(crew.say("go"), State::Works);
+    open();
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!([1, 2].map(|id| crew.job(id).state), [JobState::Done; 2], "{:?}", crew.open_items());
+    assert!(crew.texts(Kind::Error).is_empty() && !crew.agents.sent("executor")[1].contains("interrupted"));
+    assert_eq!(crew.rows()[0].state, db::TaskState::Works);
+}
+
+/// Also when its process has to start again for the next job.
+#[test]
+fn review_r4_6_late_words_belong_to_the_turn_before() {
+    for broken in [true, false] {
+        let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
+        let line = "cargo test ./a.rs";
+        crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
+        crew.agents.turn("executor", [report("done", "First."), if broken { cut("") } else { done("") }, after_turns(&crew, 2), ended(line, 101, "failed")]);
+        crew.agents.turn("executor", [report("done", "Second."), done("")]);
+        crew.agents.turn(COORDINATOR, [done("")]);
+        crew.say("go");
+        assert_eq!(crew.agents.world().started.iter().filter(|start| start.role == "executor").count(), 1 + usize::from(broken));
+        let items = db::open_items(&crew.store.conn, &crew.session).unwrap();
+        assert!(matches!(&items[..], [(1, items)] if items.iter().any(|item| item.contains(line))), "{broken}: {items:?}");
+        assert_eq!(crew.job(2).state, JobState::Done);
+        assert!(crew.texts(Kind::Error).is_empty(), "{broken}: {:?}", crew.texts(Kind::Error));
+    }
 }

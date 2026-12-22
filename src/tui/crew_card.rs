@@ -81,7 +81,9 @@ fn text(def: &CrewDef, project: &Path, role: &str, card: &Card) -> (String, Vec<
             return (format!("{} ({}) · {label} is {:.1}% used. {reset}",
                 super::crew_talk::role_name(role), agent.name(), percent * 100.0), Vec::new(), None);
         }
-        Card::Quota { until, .. } => {
+        Card::Quota { until, agent, .. } => {
+            // One job can have another agent than its role.
+            let who = agent.map_or(who, |agent| format!("{} ({})", super::crew_talk::role_name(role), agent.name()));
             let until = until.map_or_else(|| "frag does not know until when.".into(), |until| format!("frag goes on at {}.", crate::model::local_time(until)));
             return (format!("The quota of {who} is used up. {until}"), Vec::new(), None);
         }

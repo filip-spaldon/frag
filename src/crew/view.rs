@@ -105,6 +105,9 @@ impl View {
         let ended = |start: &Event| turn.events.iter().any(|event| event.kind == Kind::TurnEnd && event.parent == Some(start.id));
         let runs = |job: &JobId| self.jobs.get(job).is_none_or(|job| matches!(job.job.state, JobState::Queued | JobState::Runs | JobState::Waits));
         if !turn.taken || turn.jobs.iter().any(runs) || turn.events.iter().any(|event| event.kind == Kind::Turn && !ended(event)) { return false; }
+        // The Coordinator began a turn by itself first, so it still gets this message.
+        let last = turn.events.iter().rfind(|event| matches!(event.kind, Kind::Turn | Kind::TurnEnd) && event.role.as_deref() == Some(COORDINATOR));
+        if last.is_some_and(|event| event.payload["unsent"] == true) && !turn.messages.iter().all(|message| message.dropped) { return false; }
         // The crew has gone on to another one.
         if at != self.now { return true; }
         // Between two turns of its agents the crew still works on it, also when it waits for a quota or the user's yes.
@@ -206,6 +209,18 @@ mod tests {
         assert_eq!(shape(&view), [(vec!["a"], None), (vec!["b"], Some("B")), (vec!["c"], None)]);
         assert!(view.turns[0].messages[0].dropped && view.turns[1].jobs == [1]);
         assert_eq!(view.turns[1].events.last().unwrap().text, "late");
+    }
+
+    #[test]
+    fn a_message_the_coordinator_has_not_got_is_not_over() {
+        let mut events = vec![(1, Kind::User, "a", json!({})), (2, Kind::Turn, "", json!({"takes": 1})),
+            (3, Kind::TurnEnd, "", json!({"parent": 2, "unsent": true})), (4, Kind::Turn, "", json!({"own": true})), (5, Kind::TurnEnd, "", json!({"parent": 4}))];
+        assert!(view(&events).finished().is_empty());
+        let mut stopped = events.clone();
+        stopped.push((6, Kind::NotSent, "a", json!({"parent": 1})));
+        assert_eq!(view(&stopped).finished().len(), 2);
+        events.extend([(6, Kind::Turn, "", json!({"takes": 1})), (7, Kind::Answer, "A", json!({})), (8, Kind::TurnEnd, "", json!({"parent": 6}))]);
+        assert_eq!(view(&events).finished().len(), 2);
     }
 
     #[test]

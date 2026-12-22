@@ -112,6 +112,8 @@ pub(super) enum End {
     Broken(String),
     /// frag ended it, and it goes on later.
     Later(String),
+    /// The agent never got its text, because it had begun a turn by itself. It goes back to the queue as it was.
+    Unsent,
 }
 
 /// The files a turn changed, and the refs it moved.
@@ -131,6 +133,8 @@ impl Runner {
     /// Starts the next item of the flow, once no agent works.
     pub(super) fn go_on(&mut self) -> Result<bool> {
         if self.halted.is_some() || self.roles.values().any(|live| live.turn.is_some()) { return Ok(false); }
+        // Read while the recorder worked: `listen` comes to it first.
+        if self.roles.values().any(Live::speaks_first) { return Ok(true); }
         if self.runtime.todo.is_none() {
             if self.flow.ready().is_some_and(|job| self.begins_itself(job)) { return Ok(false); }
             self.runtime.todo = match self.flow.next() {
@@ -146,18 +150,34 @@ impl Runner {
             None => COORDINATOR.to_owned(),
         };
         let job = todo.job;
-        if self.limits.contains_key(&role) { return Ok(false); }
+        if self.is_limited(&role, self.agent_for(&role, job)) { return Ok(false); }
         if let Some(job) = job {
             let (gated, moved) = self.check_quota(job, &role)?;
             if gated { return Ok(moved); }
         }
-        let alternate_job = job.filter(|_| self.alternate(job).is_some());
-        if self.roles.get(&role).is_some_and(|live| !live.tasks.is_empty()
-            && (live.restart || live.process.as_ref().is_some_and(|process| process.alternate_job != alternate_job))) {
-            return Ok(false);
+        let alternate_job = self.alternate_job(job);
+        let live = self.live(&role);
+        let other_agent = live.process.as_ref().is_some_and(|process| process.alternate_job != alternate_job);
+        if live.process.is_some() && (live.restart || other_agent) {
+            if !live.tasks.is_empty() { return self.tell_blocked(&role, job, other_agent); }
+            // Before the turn begins: what the old process still says belongs to its own last one.
+            self.close(&role)?;
+            return Ok(true);
         }
+        live.told_blocked = false;
         let todo = self.runtime.todo.take().unwrap_or_default();
         self.begin(&role, todo)?;
+        Ok(true)
+    }
+
+    /// Background tasks end with their process, so the next turn waits for them. The user is told once.
+    fn tell_blocked(&mut self, role: &str, job: Option<JobId>, other_agent: bool) -> Result<bool> {
+        if std::mem::replace(&mut self.live(role).told_blocked, true) { return Ok(false); }
+        let tasks: Vec<_> = self.running_tasks().into_iter().filter(|task| task.0 == role).collect();
+        let with = if other_agent { format!(" with {}", self.agent_for(role, job).name()) } else { String::new() };
+        let (task, stop) = if tasks.len() == 1 { ("this background task", "Stop it or wait.") } else { ("these background tasks", "Stop them or wait.") };
+        let text = format!("{role} has to start again{with}, but that would end {task}: {}. {stop}", Self::task_names(&tasks));
+        self.event(Entry::new(Kind::Notice, &text).role(role).job(job))?;
         Ok(true)
     }
 
@@ -220,11 +240,11 @@ impl Runner {
         let job = self.flow.job(id).context("the flow started an unknown job")?.clone();
         if db::find_job(&self.store.conn, &self.session, id)?.is_none() { self.add_job(id)?; }
         if self.runtime.given_up.remove(&id) {
-            let why = format!("the quota of {} is used up", self.agent(&job.role).name());
+            let why = format!("the quota of {} is used up", self.agent_for(&job.role, Some(id)).name());
             self.end_job(id, Report { why, ..Report::from_last_message("") }, Vec::new(), false)?;
             return Ok(None);
         }
-        if self.limits.contains_key(&job.role) {
+        if self.is_limited(&job.role, self.agent_for(&job.role, Some(id))) {
             self.job_waits(id, vec![quota_name(id)], false)?;
             return Ok(None);
         }
@@ -263,7 +283,7 @@ impl Runner {
     pub(super) fn begin(&mut self, role: &str, todo: Todo) -> Result<()> {
         let mut info = todo.info.clone();
         info["images"] = json!(todo.images);
-        info["agent"] = json!(self.alternate(todo.job).unwrap_or(self.def.roles[role].agent));
+        info["agent"] = json!(self.agent_for(role, todo.job));
         let item = todo.job.map_or(Item::Lead, Item::Job);
         if let Some(job) = todo.job { db::set_job(&self.store.conn, &self.session, job, JobState::Runs)?; }
         let id = self.event(Entry::new(Kind::Turn, &todo.text).role(role).job(todo.job).with(info))?;
@@ -276,7 +296,10 @@ impl Runner {
                 return this.end_turn(&role, End::Broken(format!("{error:#}")));
             }
             this.open_turn(&role, id)?;
-            if this.live(&role).turn.is_none() { return Ok(()); }
+            let live = this.live(&role);
+            if live.turn.is_none() { return Ok(()); }
+            live.read_all();
+            if live.speaks_first() { return this.end_turn(&role, End::Unsent); }
             if let Err(error) = this.send(&role) {
                 if is_lost(&error) { return Err(error); }
                 this.close(&role)?;
@@ -356,7 +379,7 @@ impl Runner {
     pub(super) fn start_process(&mut self, role: &str, turn: i64) -> Result<()> {
         let job = self.live(role).turn.as_ref().and_then(|turn| turn.todo.job);
         let alternate = self.alternate(job);
-        let alternate_job = job.filter(|_| alternate.is_some());
+        let alternate_job = self.alternate_job(job);
         let live = self.live(role);
         if live.process.as_ref().is_some_and(|process| process.alternate_job != alternate_job) {
             live.restart = true;
@@ -483,11 +506,14 @@ impl Runner {
         let Some(mut turn) = self.live(role).turn.take() else { return Ok(()) };
         let item = turn.item.unwrap_or(Item::Own);
         // A call of the crew's tools can still be on its way. It names only the process, so the next turn gets another one.
-        if turn.cut || !turn.crew_calls.is_empty() || !matches!(end, End::Done) { self.live(role).restart = true; }
+        if turn.cut || !turn.crew_calls.is_empty() || !matches!(end, End::Done | End::Unsent) { self.live(role).restart = true; }
         let ((mut files, refs), error) = match recorded {
             Ok(recorded) => recorded,
             Err(error) => (Default::default(), Some(error)),
         };
+        let unsent = matches!(end, End::Unsent);
+        // What changed before the agent got its text is not the work of its job.
+        let job = turn.todo.job.filter(|_| !unsent);
         let error = error.map_or_else(String::new, |error| format!("frag could not record the changes: {error:#}"));
         let theirs: BTreeSet<PathBuf> = std::mem::take(&mut turn.of_others).into_iter().chain(self.paths_of_other_tasks(turn.id)).collect();
         files.retain(|file| self.names(&turn.named, &file.path) || !self.names(&theirs, &file.path));
@@ -495,11 +521,18 @@ impl Runner {
         if !files.is_empty() || !refs.is_empty() {
             let text = files.iter().map(|file| format!("{} {} +{} -{}", file.status, file.path.display(), file.added, file.removed))
                 .chain(refs.iter().map(|moved| format!("moved {}", moved.name))).collect::<Vec<_>>().join("\n");
-            self.event(Entry::new(Kind::Changes, &text).role(role).job(turn.todo.job).parent(turn.id).with(json!({"files": files, "refs": refs})))?;
+            self.event(Entry::new(Kind::Changes, &text).role(role).job(job).parent(turn.id).with(json!({"files": files, "refs": refs})))?;
         }
-        if !error.is_empty() { self.event(Entry::new(Kind::Error, &error).role(role).job(turn.todo.job).parent(turn.id))?; }
+        if !error.is_empty() { self.event(Entry::new(Kind::Error, &error).role(role).job(job).parent(turn.id))?; }
         db::add_tokens(&self.store.conn, &self.session, role, turn.tokens)?;
-        self.event(Entry::new(Kind::TurnEnd, "").role(role).job(turn.todo.job).parent(turn.id).with(json!({"tokens": turn.tokens})))?;
+        let mut info = json!({"tokens": turn.tokens});
+        if unsent { info["unsent"] = json!(true); }
+        self.event(Entry::new(Kind::TurnEnd, "").role(role).job(turn.todo.job).parent(turn.id).with(info))?;
+        if unsent {
+            if let Some(job) = turn.todo.job { db::set_job(&self.store.conn, &self.session, job, JobState::Waits)?; }
+            self.runtime.todo = Some(turn.todo);
+            return Ok(());
+        }
 
         for path in self.no_tests(role, &files) {
             if !turn.seen.facts.no_tests.contains(&path) { turn.seen.facts.no_tests.push(path); }
@@ -551,7 +584,7 @@ impl Runner {
             _ if stopped => None,
             (End::Later(why), _) => Some(why.clone()),
             (_, Some(resets_at)) => {
-                self.limit(COORDINATOR, resets_at)?;
+                self.limit(COORDINATOR, self.agent_for(COORDINATOR, None), resets_at)?;
                 Some("The quota was used up.".into())
             }
             _ => None,
@@ -597,7 +630,7 @@ impl Runner {
                 kind = Kind::Said;
             }
         }
-        self.live(COORDINATOR).hits = 0;
+        self.live(COORDINATOR).hits.clear();
         // An answer makes up for a turn that failed before.
         if kind == Kind::Answer && turn.failure.is_empty() && !turn.last_words().trim().is_empty() { self.runtime.coordinator.interrupted.clear(); }
         if turn.last_words() != turn.failure {
@@ -609,7 +642,10 @@ impl Runner {
         Ok(())
     }
 
-    pub(super) fn drop_job(&mut self, id: JobId) -> Result<()> { db::set_job(&self.store.conn, &self.session, id, JobState::Stopped) }
+    pub(super) fn drop_job(&mut self, id: JobId) -> Result<()> {
+        self.end_choice(id)?;
+        db::set_job(&self.store.conn, &self.session, id, JobState::Stopped)
+    }
 
     fn end_job_turn(&mut self, role: &str, id: JobId, mut turn: Turn, end: End, changed: bool) -> Result<()> {
         turn.seen.tokens += turn.tokens;
@@ -636,12 +672,13 @@ impl Runner {
             }
             End::Broken(_) => return self.end_job(id, report, Vec::new(), changed),
             _ if turn.limit.is_some() && !reported => {
-                self.limit(role, turn.limit.flatten())?;
+                self.limit(role, self.agent_for(role, Some(id)), turn.limit.flatten())?;
                 return self.job_waits(id, vec![quota_name(id)], changed);
             }
             _ => {}
         }
-        self.live(role).hits = 0;
+        let agent = self.agent_for(role, Some(id));
+        self.live(role).hits.remove(&agent);
         let waits = report.waits_for.iter().filter(|task| self.awaits_task(role, id, &turn, task))
             .map(|task| task_name(role, task)).collect();
         self.end_job(id, report, waits, changed)
@@ -656,6 +693,7 @@ impl Runner {
     /// Ends a job with its report, unless it waits for background tasks.
     fn end_job(&mut self, id: JobId, report: Report, waits_for: Vec<String>, changed: bool) -> Result<()> {
         if !waits_for.is_empty() { return self.job_waits(id, waits_for, changed); }
+        self.end_choice(id)?;
         db::set_report(&self.store.conn, &self.session, id, &report)?;
         let stored = db::job(&self.store.conn, &self.session, id)?;
         let result = stored.result().context("a job without a result")?;

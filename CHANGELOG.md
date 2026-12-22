@@ -48,6 +48,11 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   what fails later is listed again. A background task left behind when its agent ends always shows in the task list.
 - Crew: stopping a task that has just ended is no error, a command that Claude's own check still blocks no longer counts as
   allowed, and what Claude says about a finished task is not your answer when your own message then fails.
+- Crew: a message, command or job sent while Claude begins to work by itself no longer ends Claude and its tasks or loses your
+  text: a message or job waits its turn, a command says that the Coordinator is working.
+- Crew quotas: a used up quota counts only for the agent that hit it, and its card names that agent. The agent or wait you
+  chose for one job ends with that job or when its role changes, and that agent takes no other job. When a background task
+  keeps a role from changing its agent, a notice names the task.
 - `frag crew stop` fails with the reason when a task does not stop, or when `--leave-tasks` is not possible (Antigravity).
 - Crew slash commands: one the agent does not know is refused without ending the agent or its tasks, and a command that
   cannot run now says why.

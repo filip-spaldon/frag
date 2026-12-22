@@ -3,7 +3,7 @@
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
-use super::{input::Input, theme};
+use super::{crew_log::{CrewLog, NewCrew}, input::Input, theme};
 use crate::open::{self, Launched, OpenPlan};
 use crate::herdr::PaneAgent;
 use super::open_dialog::OpenForm;
@@ -11,12 +11,13 @@ use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
 use crate::config::{AccessRole, KeyAction, format_key_event};
+use crate::crew::{self, db::Command};
 use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
 use crate::setup;
 use super::role_form::{Ask, Field, NameForm, NewName, RoleForm};
 use crate::herdr::Herdr;
-use crate::host::{self, AttachEnd, DetachKey, HostInfo, RunState};
+use crate::host::{self, AttachEnd, DetachKey, HostInfo, HostKind, RunState};
 use crate::live::{Live, Need, State};
 use crate::running::{self, Place, Running};
 use crate::usage::{self, AgentUsage};
@@ -29,6 +30,8 @@ use ratatui::widgets::TableState;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -268,6 +271,10 @@ pub enum Pending {
     Open(OpenPlan),
     /// The agent gets the terminal until the user comes back.
     Attach(Box<HostInfo>),
+    /// Gives a crew a command, or only its process; `lost` names a command whose process went.
+    Crew { session: String, command: Option<Command>, lost: Option<i64> },
+    /// Starts a crew.
+    NewCrew(NewCrew),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
     Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
 }
@@ -979,6 +986,7 @@ pub fn group_hits(hits: Vec<SearchHit>, last_active: impl Fn(&str) -> Option<i64
 pub enum Screen {
     List,
     Detail(Box<Detail>),
+    Crew(Box<CrewLog>),
 }
 
 /// The row of an agent that frag has no session for yet.
@@ -999,10 +1007,14 @@ fn unlisted_row(r: &Running) -> SessionRow {
 }
 
 /// What a herdr call on its own thread brought back.
-enum HerdrNews {
+pub(super) enum HerdrNews {
     Listed(i64, anyhow::Result<Vec<PaneAgent>>),
     Opened(anyhow::Result<open::Found>),
     Focused(anyhow::Result<()>),
+    /// The tab of a crew.
+    Crew(String, anyhow::Result<()>),
+    /// herdr was told what the crew shown here does. Nobody waits for that; the next change is told again.
+    Told,
 }
 
 /// frag's herdr calls: none of them holds up the screen.
@@ -1025,6 +1037,20 @@ impl Default for HerdrCalls {
         HerdrCalls {
             tx, rx, under_way: 0, listing: false, asked: Instant::now(), tabs: Default::default(),
             failed: Some("herdr has not answered yet".into()), opening: None,
+        }
+    }
+}
+
+struct PublishCall {
+    cancelled: Arc<AtomicBool>,
+    worker: Option<JoinHandle<Result<String>>>,
+}
+
+impl Drop for PublishCall {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -1063,6 +1089,7 @@ pub struct App {
     pub live: Live,
     /// The team sync; off until `tui::run` starts it.
     auto: Option<sync::Auto>,
+    publishing: Option<PublishCall>,
     /// The agents of each session, the one used last first.
     pub agents: HashMap<String, Vec<AgentKind>>,
     /// Where background agents report their state; unset until `tui::run`.
@@ -1072,6 +1099,8 @@ pub struct App {
     calls: HerdrCalls,
     /// The agents that run now.
     pub running: Vec<Running>,
+    /// What the crews do, by their session.
+    pub crews: HashMap<String, crew::db::State>,
     /// Sessions whose agent went while nobody looked, and whether it was done then.
     pub finished: HashMap<String, bool>,
     /// Why an agent did not stop, by the id of what runs it.
@@ -1116,11 +1145,13 @@ impl App {
             active_sessions_checked: Instant::now(),
             live: Live::off(),
             auto: None,
+            publishing: None,
             agents: HashMap::new(),
             hosts: None,
             herdr: None,
             calls: Default::default(),
             running: Vec::new(),
+            crews: HashMap::new(),
             finished: HashMap::new(),
             stop_failed: HashMap::new(),
             ended: HashSet::new(),
@@ -1173,7 +1204,7 @@ impl App {
             .is_some_and(|s| s.status != "trashed" && s.share_mode == "private" && has_rw)
     }
 
-    fn info(&mut self, t: impl Into<String>) {
+    pub(super) fn info(&mut self, t: impl Into<String>) {
         self.msg = Some(Msg { text: t.into(), err: false });
     }
 
@@ -1384,35 +1415,7 @@ impl App {
             self.nudge_sync();
             return;
         }
-        match workspace::sync_all_workspaces(
-            &self.ctx.store,
-            &self.ctx.paths,
-            &self.ctx.cfg,
-            Some(&self.workspace),
-        ) {
-            Ok(reports) => {
-                let queue = sync::flush_now(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &self.workspace);
-                self.reload();
-                if let Some(r) = reports.first() {
-                    let assets = if r.assets_updated { ", assets updated" } else { "" };
-                    let summary = format!(
-                        "synced {}: {} note(s), {} session(s){assets}",
-                        r.workspace, r.notes_synced, r.sessions_synced
-                    );
-                    match queue {
-                        Ok(q) if q.stopped.is_some() => self.error(q.stopped.unwrap()),
-                        Ok(q) if !q.problems.is_empty() => self.error(format!("{summary}; {}", q.problems.join("; "))),
-                        Ok(_) => self.info(summary),
-                        Err(e) => self.error(format!("{summary}; queue failed: {e:#}")),
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = sync::flush_now(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &self.workspace);
-                self.reload();
-                self.error(format!("sync failed: {e:#}"));
-            }
-        }
+        self.request_sync(Some(self.workspace.clone()));
     }
 
     /// Does what a key asked for. Only the editor and an attached agent take the terminal.
@@ -1421,6 +1424,8 @@ impl App {
             Pending::Edit { path, tab, sel, memory_filter } => self.edit(&path, tab, sel, memory_filter),
             Pending::Open(plan) => self.start_agent(&plan),
             Pending::Attach(host) => self.show_agent(&host),
+            Pending::Crew { session, command, lost } => self.tell_crew(session, command, lost),
+            Pending::NewCrew(new) => self.new_crew(new),
         }
     }
 
@@ -1476,7 +1481,7 @@ impl App {
 
     // ---------- herdr ----------
 
-    fn call_herdr(&mut self, call: impl FnOnce(&Herdr) -> HerdrNews + Send + 'static) {
+    pub(super) fn call_herdr(&mut self, call: impl FnOnce(&Herdr) -> HerdrNews + Send + 'static) {
         let Some(herdr) = self.herdr.clone() else { return };
         let tx = self.calls.tx.clone();
         self.calls.under_way += 1;
@@ -1525,6 +1530,12 @@ impl App {
             }
             HerdrNews::Focused(Err(e)) => self.error(format!("{e:#}")),
             HerdrNews::Focused(Ok(())) => {}
+            HerdrNews::Crew(session, Err(e)) => {
+                self.show_crew(&session, false);
+                self.error(format!("no herdr tab: {e:#}"));
+            }
+            HerdrNews::Crew(_, Ok(())) => self.info("the crew is in its herdr tab"),
+            HerdrNews::Told => {}
         }
     }
 
@@ -1605,6 +1616,7 @@ impl App {
         now.retain(|r| !self.ended.contains(r.id()));
         for gone in &self.running {
             if let Some(sid) = &gone.session
+                && gone.crew.is_none()
                 && !now.iter().any(|r| r.id() == gone.id())
             {
                 // A host that went without saying its agent ended was stopped or lost.
@@ -1616,8 +1628,9 @@ impl App {
             self.finished.remove(sid);
         }
         let seen = |r: &Running| (r.row_id(), r.id().to_string(), r.state, r.attached);
-        let changed = !now.iter().map(seen).eq(self.running.iter().map(seen));
-        self.running = now;
+        let crews = crew::db::states(&self.ctx.store.conn)?;
+        let changed = !now.iter().map(seen).eq(self.running.iter().map(seen)) || crews != self.crews;
+        (self.running, self.crews) = (now, crews);
         Ok(changed)
     }
 
@@ -1639,6 +1652,8 @@ impl App {
             if self.stop_failed.contains_key(r.id()) { "stop failed" } else { r.word() }
         } else if let Some(&done) = self.finished.get(row) {
             if done { "done in the background" } else { "stopped" }
+        } else if let Some(word) = self.crews.get(row).map(|&state| crew::cli::word(state, false)).filter(|word| !matches!(*word, "idle" | "done")) {
+            word
         } else if self.active_sessions.contains(row) {
             "open in another window"
         } else {
@@ -1649,6 +1664,7 @@ impl App {
     pub(super) fn switch_to(&mut self, place: &Place) {
         match place {
             Place::Tab(tab) => self.focus_tab(tab.tab.clone()),
+            Place::Host(HostInfo { kind: HostKind::Crew, session: Some(session), .. }) => self.open_crew(session),
             Place::Host(host) => self.pending = Some(Pending::Attach(Box::new(host.clone()))),
         }
     }
@@ -1671,14 +1687,14 @@ impl App {
         let dir = self.hosts.clone().unwrap_or_default();
         let stopped: Vec<(String, Option<String>)> = std::thread::scope(|scope| {
             let stops: Vec<_> = agents.iter().filter_map(|r| match &r.place {
-                Place::Host(host) => Some((r.id(), r.agent, scope.spawn(|| host::stop(&dir, host)))),
+                Place::Host(host) => Some((r.id(), r.who(), scope.spawn(|| host::stop(&dir, host)))),
                 Place::Tab(_) => None,
             }).collect();
-            stops.into_iter().map(|(id, agent, stop)| {
+            stops.into_iter().map(|(id, who, stop)| {
                 let why = match stop.join() {
                     Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(format!("{} did not stop: {e:#}", agent.name())),
-                    Err(_) => Some(format!("{} did not stop", agent.name())),
+                    Ok(Err(e)) => Some(format!("{who} did not stop: {e:#}")),
+                    Err(_) => Some(format!("{who} did not stop")),
                 };
                 (id.to_string(), why)
             }).collect()
@@ -1745,6 +1761,8 @@ impl App {
             self.search_key(k);
         } else if matches!(self.screen, Screen::Detail(_)) {
             self.detail_key(k);
+        } else if matches!(self.screen, Screen::Crew(_)) {
+            self.crew_key(k);
         } else {
             self.list_key(k);
         }
@@ -1774,6 +1792,8 @@ impl App {
                     && search.query.paste(text)
                 {
                     self.run_search();
+                } else if let Screen::Crew(log) = &mut self.screen {
+                    log.input.paste(text);
                 }
             }
             _ => {}
@@ -2001,6 +2021,9 @@ impl App {
         // A row of a new agent that has just ended.
         if s.id.starts_with("new:") {
             return self.refresh();
+        }
+        if self.crews.contains_key(&s.id) && self.running_in(&s.id).is_empty() {
+            return self.open_crew(&s.id);
         }
         if launch::is_session_active(&self.ctx.paths, &s.id) {
             self.active_sessions.insert(s.id.clone());
@@ -2378,7 +2401,7 @@ impl App {
     }
 
     /// Makes `id` the selected list row (when visible) so list actions apply to it.
-    fn select_session(&mut self, id: &str) {
+    pub(super) fn select_session(&mut self, id: &str) {
         if self.workspace == "personal" {
             if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
                 self.sel = i;
@@ -2719,9 +2742,8 @@ impl App {
                     }
                     Ok(())
                 }).and_then(|()| if f.native {
-                    let tabs = self.herdr.is_some().then_some(&self.calls.tabs);
-                    trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files,
-                        || running::collect(&self.ctx.store, self.hosts.as_deref(), tabs))
+                    trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files, || running::before_move(
+                        &self.ctx.store, &f.sid, self.hosts.as_deref(), self.herdr.as_ref(), self.calls.tabs.asked_at))
                         .map(|n| format!("trashed, {n} transcript file(s) moved"))
                 } else {
                     running::refuse(&self.running, &f.sid)
@@ -3019,6 +3041,11 @@ impl App {
                 }
             }
             KeyCode::Char('S') if f.tab == Tab::Memory => {
+                if self.publishing.is_some() {
+                    self.info("publishing note in the background…");
+                    self.dialog = Some(Dialog::Settings(f));
+                    return;
+                }
                 if let Some(settings::Kind::Memory { rel_path, workspace, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
                     if workspace != "personal" {
                         self.info("select a personal note to publish");
@@ -3083,46 +3110,13 @@ impl App {
                 } else {
                     let target = if f.tab == Tab::Workspaces {
                         f.entries.get(f.sel).and_then(|e| match &e.kind {
-                            settings::Kind::Workspace { name, .. } => Some(name.as_str()),
+                            settings::Kind::Workspace { name, .. } => Some(name.clone()),
                             _ => None,
                         })
                     } else {
                         None
                     };
-                    match workspace::sync_all_workspaces(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, target) {
-                        Ok(reports) => {
-                            let mut problems = Vec::new();
-                            for r in &reports {
-                                match sync::flush_now(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &r.workspace) {
-                                    Ok(q) => problems.extend(q.stopped.into_iter().chain(q.problems)),
-                                    Err(err) => problems.push(format!("{}: {err:#}", r.workspace)),
-                                }
-                            }
-                            f.reload(&self.ctx);
-                            self.reload();
-                            let summary = if reports.len() == 1 {
-                                let r = &reports[0];
-                                let assets = if r.assets_updated { ", assets updated" } else { "" };
-                                format!(
-                                    "synced {}: {} note(s), {} session(s){assets}",
-                                    r.workspace, r.notes_synced, r.sessions_synced
-                                )
-                            } else {
-                                let notes: usize = reports.iter().map(|r| r.notes_synced).sum();
-                                let sessions: usize = reports.iter().map(|r| r.sessions_synced).sum();
-                                format!(
-                                    "synced {} workspace(s): {notes} note(s), {sessions} session(s)",
-                                    reports.len()
-                                )
-                            };
-                            if problems.is_empty() {
-                                self.info(summary);
-                            } else {
-                                self.error(format!("{summary}; {}", problems.join("; ")));
-                            }
-                        }
-                        Err(err) => self.error(format!("sync failed: {err:#}")),
-                    }
+                    self.request_sync(target);
                 }
             }
             _ => {}
@@ -3348,6 +3342,11 @@ impl App {
     }
 
     fn publish_key(&mut self, mut f: PublishForm, k: KeyEvent) {
+        if self.publishing.is_some() && k.code != KeyCode::Esc {
+            self.info("publishing note in the background…");
+            self.dialog = Some(Dialog::Publish(f));
+            return;
+        }
         match k.code {
             KeyCode::Esc => {
                 self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
@@ -3388,32 +3387,21 @@ impl App {
             KeyCode::Enter => {
                 let ws_name = f.selected_workspace().to_string();
                 let input = f.to_input(f.redact);
-                match workspace::publish_note(
-                    &self.ctx.store,
-                    &self.ctx.paths,
-                    &self.ctx.cfg,
-                    &ws_name,
-                    input,
-                    false,
-                ) {
-                    Ok(out) => {
+                let paths = self.ctx.paths.clone();
+                let cfg = self.ctx.cfg.clone();
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let stop = cancelled.clone();
+                let worker = std::thread::spawn(move || {
+                    let store = crate::store::Store::open(&paths.db)?;
+                    workspace::with_request_control(&stop, None, Some(&paths.data_dir), || {
+                        let out = workspace::publish_note(&store, &paths, &cfg, &ws_name, input, false)?;
                         let note_id = out.note.as_ref().map(|n| n.id.as_str()).unwrap_or("note");
-                        self.info(format!(
-                            "published {note_id} to {ws_name} (redacted={})",
-                            out.redacted_count
-                        ));
-                        self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
-                            &self.ctx,
-                            f.return_tab,
-                            f.return_sel,
-                            f.return_filter,
-                        )));
-                        return;
-                    }
-                    Err(err) => {
-                        f.error = Some(format!("{err:#}"));
-                    }
-                }
+                        Ok(format!("published {note_id} to {ws_name} (redacted={})", out.redacted_count))
+                    })
+                });
+                self.publishing = Some(PublishCall { cancelled, worker: Some(worker) });
+                f.error = None;
+                self.info("publishing note in the background…");
             }
             _ => {
                 if f.field == 1 && f.topics_input.key_line(k) {
@@ -3423,6 +3411,33 @@ impl App {
             }
         }
         self.dialog = Some(Dialog::Publish(f));
+    }
+
+    fn take_publish_result(&mut self) {
+        let ready = self.publishing.as_ref().and_then(|call| call.worker.as_ref()).is_some_and(JoinHandle::is_finished);
+        if !ready {
+            return;
+        }
+        let mut call = self.publishing.take().unwrap();
+        let result = call.worker.take().unwrap().join().unwrap_or_else(|_| Err(anyhow::anyhow!("publishing note failed")));
+        match result {
+            Ok(msg) => {
+                match &mut self.dialog {
+                    Some(Dialog::Publish(form)) => {
+                        self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
+                            &self.ctx, form.return_tab, form.return_sel, form.return_filter,
+                        )));
+                    }
+                    Some(Dialog::Settings(form)) if form.tab == Tab::Memory => form.reload(&self.ctx),
+                    _ => {}
+                }
+                self.info(msg);
+            }
+            Err(err) => match &mut self.dialog {
+                Some(Dialog::Publish(form)) => form.error = Some(format!("{err:#}")),
+                _ => self.error(format!("{err:#}")),
+            },
+        }
     }
 
     /// Loads `config.toml` again.
@@ -3465,11 +3480,13 @@ impl App {
         if self.running_checked.elapsed() >= Duration::from_secs(1) {
             self.follow_running();
         }
+        self.tick_crew();
         self.tick_live(now_ms());
         self.take_sync_news();
+        self.take_publish_result();
         match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
-            _ => self.calls.opening.is_some(),
+            _ => self.calls.opening.is_some() || self.publishing.is_some(),
         }
     }
 
@@ -3513,7 +3530,12 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.publishing = None;
+        self.auto = None;
         self.mouse.clipboard.shutdown();
+        if let (Screen::Crew(_), Some(herdr)) = (&self.screen, &self.herdr) {
+            let _ = herdr.release_crew(now_ms());
+        }
     }
 
     /// Queues the upload; the background thread does the network.
@@ -3555,15 +3577,35 @@ impl App {
         }
     }
 
+    fn request_sync(&mut self, workspace: Option<String>) {
+        if self.auto.is_none() {
+            self.start_sync();
+        }
+        if let Some(auto) = &self.auto {
+            auto.sync_now(workspace);
+        }
+        self.info("syncing in the background…");
+    }
+
     /// Takes over what the background sync changed and found.
     fn take_sync_news(&mut self) {
         while let Some(news) = self.auto.as_ref().and_then(sync::Auto::news) {
-            if news.changed {
+            if news.changed || news.manual {
                 self.reload();
+                if let Some(Dialog::Settings(form)) = &mut self.dialog
+                    && matches!(form.tab, Tab::Memory | Tab::Workspaces)
+                    && form.ask.is_none()
+                {
+                    form.reload(&self.ctx);
+                }
                 self.offer_share_notice();
             }
-            if let Some(problem) = news.problems.first() {
-                self.error(problem.clone());
+            match (news.summary, news.problems.is_empty()) {
+                (Some(summary), true) => self.info(summary),
+                (Some(summary), false) => self.error(format!("{summary}; {}", news.problems.join("; "))),
+                (None, false) if news.manual => self.error(news.problems.join("; ")),
+                (None, false) => self.error(news.problems[0].clone()),
+                (None, true) => {}
             }
         }
     }

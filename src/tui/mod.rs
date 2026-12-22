@@ -2,6 +2,7 @@
 
 pub mod app;
 mod clipboard;
+mod crew_log;
 mod input;
 mod mouse;
 mod open_dialog;
@@ -63,11 +64,12 @@ fn draw(term: &mut Term, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-pub fn run() -> Result<()> {
+pub fn run(crew: Option<String>) -> Result<()> {
     if !std::io::stdin().is_terminal() || !stdout().is_terminal() {
         anyhow::bail!("the TUI needs an interactive terminal (try `frag ls`)");
     }
     let ctx = Ctx::open()?;
+    crate::private_start::end_orphans(&ctx.store, &ctx.paths)?;
     // Restore the terminal on panic, then let the previous hook print the message. Only for
     // the TUI's own thread: a worker's panic shows in its dialog, and restoring the terminal or
     // printing would break the screen the TUI keeps using.
@@ -93,7 +95,10 @@ pub fn run() -> Result<()> {
         app.herdr = crate::herdr::Herdr::current();
         app.list_tabs();
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
-        app.offer_setup();
+        match crew {
+            Some(session) => app.show_crew(&session, true),
+            None => app.offer_setup(),
+        }
         let res = event_loop(&mut term, &mut app, startup, previous);
         app.shutdown();
         res
@@ -157,7 +162,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
             if app.workspace == "personal" {
                 refresh_with_status(term, app, "re-indexing…")?;
             } else {
-                app.busy = Some("syncing workspace…".to_string());
+                app.busy = Some("re-indexing…".to_string());
                 draw(term, app)?;
                 app.refresh_with_workspace_sync();
                 app.busy = None;
@@ -165,9 +170,15 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
             continue;
         }
         if let Some(p) = app.pending.take() {
-            // Starting a host draws nothing: the list stays, and says what it does.
-            if matches!(p, app::Pending::Open(_)) {
-                app.busy = Some(if app.herdr.is_some() { "starting a herdr tab…" } else { "starting the agent…" }.to_string());
+            // Starting a host draws nothing: the screen stays, and says what it does.
+            let busy = match p {
+                app::Pending::Open(_) if app.herdr.is_some() => Some("starting a herdr tab…"),
+                app::Pending::Open(_) => Some("starting the agent…"),
+                app::Pending::Crew { .. } | app::Pending::NewCrew(_) => Some("reaching the crew…"),
+                app::Pending::Attach(_) | app::Pending::Edit { .. } => None,
+            };
+            if let Some(busy) = busy {
+                app.busy = Some(busy.to_string());
                 draw(term, app)?;
                 app.execute(p);
                 app.busy = None;

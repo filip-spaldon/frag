@@ -98,7 +98,7 @@ fn a_background_snapshot_survives_turn_end_and_restore() {
     assert_eq!(crew.allow(Scope::Once), State::Idle);
     let initial_turn = crew.events(Kind::Turn).iter().find(|event| event.job == Some(1)).unwrap().id;
     assert!(crew.job(1).seen.facts.changed.is_empty());
-    assert!(crew.runner.as_ref().unwrap().has_background_tasks());
+    assert!(crew.runner.as_ref().unwrap().busy());
 
     fs::write(crew.project.join("lib.rs"), "late\n").unwrap();
     crew.restore();
@@ -107,7 +107,7 @@ fn a_background_snapshot_survives_turn_end_and_restore() {
     assert_eq!(changes[0].parent, Some(initial_turn));
     assert_eq!(changes[0].job, Some(1));
     assert!(crew.job(1).seen.facts.changed.iter().any(|file| file.path == crew.project.join("lib.rs")));
-    assert!(!crew.runner.as_ref().unwrap().has_background_tasks());
+    assert!(!crew.runner.as_ref().unwrap().busy());
     crew.restore();
     assert_eq!(crew.events(Kind::Changes).len(), 1);
 }
@@ -157,7 +157,7 @@ fn stop_leaves_the_process_and_its_background_tasks() {
     crew.agents.turn(COORDINATOR, [done("Yes.")]);
     crew.say("start it");
     assert_eq!(crew.tell(Command::Stop), State::Idle);
-    assert!(crew.runner.as_ref().unwrap().has_background_tasks());
+    assert!(crew.runner.as_ref().unwrap().busy());
     assert_eq!(crew.agents.world().alive, [COORDINATOR]);
     assert!(crew.open_items().is_empty(), "the user knows what he stopped: {:?}", crew.open_items());
     crew.say("does it run?");

@@ -5,6 +5,21 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- A session held back by a private start is no longer shared because its agent changed folder, and
+  one you trashed meanwhile is never shared.
+- A teammate's words are quoted and named as data also in the history tools and `frag show`; their
+  tool turns stay tool turns, and the summary of a continued session counts only your own turns.
+- A session started as new in a herdr tab is found again by its session: no second start, a warning
+  outside herdr, and native deletion is refused while the tab runs it.
+- A new agent is no longer matched to the session another agent took over.
+- A shared transcript folder of a second account no longer reads as "belongs to another account".
+- `frag open` passes keys typed during the color query to the agent and keeps a late terminal answer
+  out of its input.
+- A window title ended by an unusual escape sequence can no longer leave frag's screen.
+- Team sync: a session made private is removed from the server also after a lost answer or a restored
+  backup, a rewound session is sent again, and failed uploads wait longer each time.
+- `R`, the sync in Settings and publishing a note no longer stop the window.
+- `/clear` in a Claude agent that was started private keeps its new session private too.
 - Native files of an added Omarchy account (or of linked transcript folders) can be moved to the
   trash again; only transcript folders are accepted.
 - Settings → Instructions edits `~/.agents/AGENTS.md`, the rules agents read; `frag doctor` names an
@@ -14,6 +29,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   the `.claude.json` inside it. `frag doctor` and the index say when frag's start date is in the future.
 
 ### Added
+- Team briefs for every agent: in a team-bound folder `project_brief` fetches the server's brief
+  (at most 2 s wait, fixed 4 KiB limit, secrets filtered, quoted as data from teammates) or offline
+  returns the last copy stored in frag's database with its age (`from 3 h ago`). A crew's
+  Coordinator gets the team brief for the user's message on its first turn; other roles and unbound
+  folders do not. `skill_read` checks all ancestor directories under frag's data directory against
+  symlinks and path escapes.
 - `enter` on a session asks which agent opens it (continue, or start with a handoff), with an
   optional first message; `n` starts a new session the same way. The list shows each session's
   agents after its title. History stays on `v`.
@@ -55,6 +76,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   message. A crew survives crashes, kills and used up quotas and takes images: nothing is lost, done twice or started again
   after a stop. A job counts as done only when nothing it left open is known, a new mode takes back the questions it
   forbids, and background tasks stay with the job that started them. Its window follows.
+- A crew works in a process of its own: it goes on when frag or the terminal closes, ends after 30 idle minutes, and the next
+  message starts it again. The open dialog has a row `Crew` (`tab` crew, `shift+tab` mode); `enter` on a crew shows its log
+  with a line to write to it, in herdr in a tab that reports the crew's state. A desktop notification says when a crew
+  needs you, has answered or is paused, unless a window shows it. In the open dialog `tab` on an agent goes to the message.
 - The five crew modes mean the same in Claude, Codex and Agy: frag decides before every tool. Settings → Crew and
   `frag doctor` list the user's own allow rules of Codex and Agy that no mode can stop, with a warning for those that
   publish or delete.

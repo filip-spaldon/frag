@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// What a crew does now.
@@ -115,6 +116,22 @@ pub struct SavedState<'a> {
     pub runtime: Value,
 }
 
+#[cfg(test)]
+pub fn set_state(conn: &Connection, session: &str, state: State) -> Result<()> {
+    conn.execute("UPDATE crews SET status=?2 WHERE session_id=?1", params![session, word(state)?])?;
+    Ok(())
+}
+
+pub fn state(conn: &Connection, session: &str) -> Result<State> {
+    Ok(conn.query_row("SELECT status FROM crews WHERE session_id=?1", [session], |row| from_word(row.get(0)?))?)
+}
+
+/// What every crew does now, by its session.
+pub fn states(conn: &Connection) -> Result<HashMap<String, State>> {
+    let mut query = conn.prepare_cached("SELECT session_id,status FROM crews")?;
+    Ok(query.query_map([], |row| Ok((row.get(0)?, from_word(row.get(1)?)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
 pub struct Summary {
     pub session: String,
     pub title: String,
@@ -209,6 +226,13 @@ fn read_event(row: &Row) -> rusqlite::Result<Event> {
 pub fn events(conn: &Connection, session: &str, after: i64) -> Result<Vec<Event>> {
     let mut query = conn.prepare_cached(&format!("{EVENT} WHERE session_id=?1 AND id>?2 ORDER BY id"))?;
     Ok(query.query_map(params![session, after], read_event)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether the last thing the crew wrote for the user is of this kind.
+pub fn last_is(conn: &Connection, session: &str, kind: Kind) -> Result<bool> {
+    let last: Option<String> = conn.query_row("SELECT kind FROM crew_events WHERE session_id=?1 AND kind IN ('user','not_sent','answer','error','notice')
+        ORDER BY id DESC LIMIT 1", [session], |row| row.get(0)).optional()?;
+    Ok(last == Some(word(kind)?))
 }
 
 /// The last turn of a role, or of one of its jobs.

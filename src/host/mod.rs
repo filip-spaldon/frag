@@ -6,6 +6,7 @@
 pub mod agent;
 mod attach;
 pub mod colors;
+pub mod crew;
 pub mod proto;
 mod pty;
 mod screen;
@@ -33,6 +34,8 @@ use std::time::{Duration, Instant};
 const START_WAIT: Duration = Duration::from_secs(5);
 /// How long `stop` waits for a host that was asked to end: it gives its item 3 s, then syncs.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// The host of a crew reads no stop while it starts an agent.
+const CREW_STOP_WAIT: Duration = Duration::from_secs(40);
 /// How long a schema change waits for a lock no listed host explains (a host that is starting).
 const UPGRADE_WAIT: Duration = Duration::from_secs(2);
 /// How long a host that ends waits for a client to take the last output.
@@ -145,13 +148,17 @@ pub fn list(dir: &Path) -> Vec<HostInfo> {
 /// Starts `frag host … <args>` in `cwd`, detached from this process and its terminal. `args`
 /// begins with `agent` or `crew`.
 pub fn spawn(dir: &Path, args: &[OsString], cwd: &Path) -> Result<HostInfo> {
+    spawn_within(dir, args, cwd, START_WAIT)
+}
+
+fn spawn_within(dir: &Path, args: &[OsString], cwd: &Path, wait: Duration) -> Result<HostInfo> {
     let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
     let mut cmd = Command::new(crate::launch::frag_exe()?);
     cmd.arg("host").arg("--dir").arg(dir).args(["--id", &id]).args(args);
-    start(cmd, dir, &id, cwd)
+    start(cmd, dir, &id, cwd, wait)
 }
 
-fn start(mut cmd: Command, dir: &Path, id: &str, cwd: &Path) -> Result<HostInfo> {
+pub(crate) fn start(mut cmd: Command, dir: &Path, id: &str, cwd: &Path, wait: Duration) -> Result<HostInfo> {
     let log_path = file(dir, id, "log");
     let mut log = OpenOptions::new().read(true).append(true).create_new(true).mode(0o600).open(&log_path)
         .with_context(|| format!("creating {}", log_path.display()))?;
@@ -163,7 +170,7 @@ fn start(mut cmd: Command, dir: &Path, id: &str, cwd: &Path) -> Result<HostInfo>
     let why = match cmd.spawn() {
         Err(e) => format!("starting {}: {e}", cmd.get_program().display()),
         Ok(mut child) => {
-            let end = Instant::now() + START_WAIT;
+            let end = Instant::now() + wait;
             let why = loop {
                 if let Some(host) = read_state(dir, id).filter(|h| h.pid == child.id() as i32 && h.alive()) {
                     // Somebody has to wait for it, or it stays a zombie while this frag runs.
@@ -202,7 +209,8 @@ fn start(mut cmd: Command, dir: &Path, id: &str, cwd: &Path) -> Result<HostInfo>
 
 /// Ends a host of `dir` and what it runs, and waits until it is gone.
 pub fn stop(dir: &Path, host: &HostInfo) -> Result<()> {
-    let gone_within = |wait: Duration| {
+    let wait = if host.kind == HostKind::Crew { CREW_STOP_WAIT } else { STOP_WAIT };
+    let gone = || {
         let end = Instant::now() + wait;
         while host.alive() {
             if Instant::now() >= end {
@@ -223,10 +231,10 @@ pub fn stop(dir: &Path, host: &HostInfo) -> Result<()> {
         stream.write_all(&frame)?;
         Ok(())
     });
-    if (asked.is_err() || !gone_within(STOP_WAIT)) && host.alive() && same_record(dir, host) {
-        // The agent host routes SIGTERM through the same session stop as the socket.
+    if (asked.is_err() || !gone()) && host.alive() && same_record(dir, host) {
+        // A host treats it as the same stop.
         unsafe { libc::kill(host.pid, libc::SIGTERM) };
-        ensure!(gone_within(STOP_WAIT), "'{}' does not stop (process {})", host.name(), host.pid);
+        ensure!(gone(), "'{}' does not stop (process {})", host.name(), host.pid);
     }
     clean_stale(dir, host);
     Ok(())
@@ -756,7 +764,7 @@ mod tests {
         let id = std::env::var("FRAG_TEST_HOST_ID").unwrap();
         match role.as_str() {
             "parent" => {
-                start(child_command("host", &dir, &id), &dir, &id, &dir).unwrap();
+                start(child_command("host", &dir, &id), &dir, &id, &dir, START_WAIT).unwrap();
             }
             "host" => {
                 let mut host = Host::bind(&dir, &id).unwrap();
@@ -854,10 +862,10 @@ mod tests {
     #[test]
     fn a_start_that_fails_says_why() {
         let dir = tempfile::tempdir().unwrap();
-        let err = start(child_command("fails", dir.path(), "h1"), dir.path(), "h1", dir.path()).unwrap_err();
+        let err = start(child_command("fails", dir.path(), "h1"), dir.path(), "h1", dir.path(), START_WAIT).unwrap_err();
         assert!(format!("{err:#}").contains("no such agent: nope"), "{err:#}");
         assert_eq!(names(dir.path()), <[&str; 0]>::default());
-        let err = start(Command::new("/nonexistent/frag"), dir.path(), "h1", dir.path()).unwrap_err();
+        let err = start(Command::new("/nonexistent/frag"), dir.path(), "h1", dir.path(), START_WAIT).unwrap_err();
         assert!(format!("{err:#}").contains("/nonexistent/frag"), "{err:#}");
         assert_eq!(names(dir.path()), <[&str; 0]>::default());
     }

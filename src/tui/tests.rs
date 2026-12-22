@@ -1,7 +1,10 @@
 //! Render tests (ratatui TestBackend) and key-handling state tests over an in-memory store.
 
 use super::app::*;
+use super::crew_log::NewCrew;
 use super::ui;
+use crate::crew::db::{self, Kind};
+use crate::crew::def::{CrewDef, Mode};
 use crate::host::{AttachEnd, HostInfo, RunState};
 use crate::cli::Ctx;
 use crate::config::{Config, Paths};
@@ -33,10 +36,14 @@ fn seg(st: &Store, agent: AgentKind, id: &str, path: &str, cwd: &str, title: &st
 }
 
 fn fx() -> Fx {
+    fx_on_disk(false)
+}
+
+fn fx_on_disk(on_disk: bool) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::with_home(dir.path());
     paths.ensure().unwrap();
-    let store = Store::open_in_memory().unwrap();
+    let store = if on_disk { Store::open(&paths.db) } else { Store::open_in_memory() }.unwrap();
     let mut tool = item("3", ItemKind::Tool, "", false);
     tool.text = None;
     tool.tool = Some(ToolCall { call_id: "c1".into(), name: "Bash".into(), input: "{}".into(), marker: "Bash ls".into(), ..Default::default() });
@@ -1774,18 +1781,17 @@ impl Drop for TestMockServer {
 
 #[test]
 fn interface_never_waits_for_the_network() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::time::{Duration, Instant};
 
-    // A server that takes every connection and never answers.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let held = Arc::clone(&asked);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            held.lock().unwrap().push(stream);
-        }
+    let asked = Arc::new(AtomicBool::new(false));
+    let saw_request = asked.clone();
+    let srv = TestMockServer::spawn(move |_, _, _| {
+        saw_request.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(1300));
+        (500, "{}".into())
     });
+    let url = format!("http://{}", srv.addr);
     let mut f = fx();
     let paths = f.app.ctx.paths.clone();
     // The thread has its own connection: it needs a database on disk.
@@ -1798,10 +1804,10 @@ fn interface_never_waits_for_the_network() {
     crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
     f.app.reload();
     f.app.start_sync();
-    let waiting = std::time::Instant::now();
-    while asked.lock().unwrap().is_empty() {
-        assert!(waiting.elapsed() < std::time::Duration::from_secs(10), "the sync never asked the server");
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let waiting = Instant::now();
+    while !asked.load(Ordering::Acquire) {
+        assert!(waiting.elapsed() < Duration::from_secs(10), "the sync never asked the server");
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     let start = std::time::Instant::now();
@@ -1817,13 +1823,79 @@ fn interface_never_waits_for_the_network() {
     let list = render(&mut f.app, 120, 24);
     assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
     assert!(list.contains("Slow share"), "{list}");
+
+    let start = Instant::now();
+    f.app.on_key(ch('R'));
+    assert!(std::mem::take(&mut f.app.want_refresh));
+    f.app.refresh_with_workspace_sync();
+    render(&mut f.app, 120, 24);
+    let list_refresh = start.elapsed();
+
+    f.app.on_key(ch(','));
+    let mut settings_refresh = Vec::new();
+    for tab in [crate::settings::Tab::Memory, crate::settings::Tab::Workspaces] {
+        while !matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == tab) {
+            f.app.on_key(code(KeyCode::Right));
+        }
+        let start = Instant::now();
+        f.app.on_key(ch('R'));
+        render(&mut f.app, 120, 24);
+        settings_refresh.push((tab, start.elapsed()));
+    }
+    assert!(list_refresh < Duration::from_secs(1), "list R blocked for {list_refresh:?}");
+    for (tab, elapsed) in settings_refresh {
+        assert!(elapsed < Duration::from_secs(1), "{tab:?} R blocked for {elapsed:?}");
+    }
+}
+
+#[test]
+fn memory_publish_reports_server_error_without_blocking_redraw() {
+    use std::time::{Duration, Instant};
+
+    let mut f = fx_on_disk(true);
+    seed_memory_notes(&f);
+    let srv = TestMockServer::spawn(|method, path, _| {
+        assert_eq!((method, path), ("POST", "/v1/workspaces/frag-team/notes"));
+        std::thread::sleep(Duration::from_millis(1300));
+        (500, r#"{"error":"server down"}"#.into())
+    });
+    let paths = f.app.ctx.paths.clone();
+    add_remote_ws(&mut f.app, "frag-team", &format!("http://{}", srv.addr), "rw");
+    crate::config::save_remote_workspace(&paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
+    crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
+    open_memory_tab(&mut f.app);
+    f.app.on_key(ch('S'));
+    assert!(matches!(f.app.dialog, Some(Dialog::Publish(_))));
+
+    let start = Instant::now();
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 24);
+    assert!(start.elapsed() < Duration::from_secs(1), "Enter blocked for {:?}", start.elapsed());
+    assert!(out.contains("publishing note"), "{out}");
+    while !matches!(&f.app.dialog, Some(Dialog::Publish(form)) if form.error.as_ref().is_some_and(|e| e.contains("server down"))) {
+        assert!(start.elapsed() < Duration::from_secs(10), "publish failure never arrived");
+        f.app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_sync(app: &mut App, summary: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        app.tick();
+        if app.msg.as_ref().is_some_and(|m| m.text.contains(summary) && !m.err) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "waiting for {summary:?}, last message: {:?}", app.msg.as_ref().map(|m| &m.text));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[test]
 fn workspace_sync_and_share_submit_round_trip() {
     use serde_json::json;
 
-    let mut f = fx();
+    let mut f = fx_on_disk(true);
     let srv = TestMockServer::spawn(move |method, path, _body| {
         if method == "GET" && path == "/admin/api/workspaces" {
             (200, json!({"workspaces":[{"id":"frag-team","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string())
@@ -1895,6 +1967,8 @@ fn workspace_sync_and_share_submit_round_trip() {
 
     let ws_url = format!("http://{}", srv.addr);
     add_remote_ws(&mut f.app, "frag-team", &ws_url, "rw");
+    f.app.ctx.cfg.workspaces.remote[0].auto_sync_mins = 0;
+    crate::config::save_remote_workspace(&f.app.ctx.paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
     crate::config::save_workspace_token(&f.app.ctx.paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
 
     // 1. Settings -> Workspaces tab -> 'R' syncs workspace and updates counts + toast.
@@ -1906,7 +1980,7 @@ fn workspace_sync_and_share_submit_round_trip() {
         f.app.on_key(code(KeyCode::Right));
     }
     f.app.on_key(ch('R'));
-    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("synced frag-team: 1 note(s), 1 session(s)")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    wait_for_sync(&mut f.app, "synced frag-team: 1 note(s), 1 session(s)");
     f.app.on_key(code(KeyCode::Esc));
 
     // 2. Share a personal session via 'p' -> Share mode -> Enter moves it to frag-team and queues it.
@@ -1917,15 +1991,12 @@ fn workspace_sync_and_share_submit_round_trip() {
     let shared_row = f.app.ctx.store.session(&f.claude_sid).unwrap();
     assert_eq!(shared_row.workspace, "frag-team");
     assert_eq!(shared_row.share_mode, "ro");
-    assert_eq!(shared_row.remote_snap_id, None, "the keys never wait for the server");
-    let ctx = &f.app.ctx;
-    assert_eq!(crate::sync::flush(&ctx.store, &ctx.paths, &ctx.cfg, "frag-team").unwrap().sent, 1);
-    assert_eq!(ctx.store.session(&f.claude_sid).unwrap().remote_snap_id.as_deref(), Some("snap-new-1"));
 
     f.app.on_key(ch('w'));
     // 3. Main list workspace sync via refresh_with_workspace_sync flashes summary.
     f.app.refresh_with_workspace_sync();
-    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("synced frag-team:")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    wait_for_sync(&mut f.app, "synced frag-team:");
+    assert_eq!(f.app.ctx.store.session(&f.claude_sid).unwrap().remote_snap_id.as_deref(), Some("snap-new-1"));
 }
 
 #[test]
@@ -3397,7 +3468,8 @@ fn login_flow() -> (Fx, String, std::path::PathBuf) {
     crate::setup::apply(&f.app.ctx.paths, &plan).unwrap();
     let st = &f.app.ctx.store;
     let native = |agent: AgentKind, id: &str, at: i64, turns: usize| {
-        let file = f.app.ctx.paths.agent_root(agent).join(id);
+        let file = crate::homes::transcript_folders(&f.app.ctx.paths, agent)[0].join(id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "").unwrap();
         let meta = SegmentMeta { title: Some("login flow".into()), last_activity_at: Some(at), ..Default::default() };
         let segment = st.upsert_segment(&SegmentUpsert {
@@ -3511,9 +3583,7 @@ fn open_message_preserves_paste_and_refuses_over_100_kib() {
     let (mut f, _, folder) = login_flow();
     f.app.cwd = folder.to_string_lossy().into_owned();
     f.app.on_key(ch('n'));
-    for _ in 0..3 {
-        f.app.on_key(code(KeyCode::Down));
-    }
+    f.app.on_key(code(KeyCode::Tab));
     let exact = format!("\n\tkey: 'value'\n{}\n", "z".repeat(20_000));
     f.app.on_paste(&exact);
     f.app.on_key(code(KeyCode::Enter));
@@ -3522,9 +3592,7 @@ fn open_message_preserves_paste_and_refuses_over_100_kib() {
 
     f.app.pending = None;
     f.app.on_key(ch('n'));
-    for _ in 0..3 {
-        f.app.on_key(code(KeyCode::Down));
-    }
+    f.app.on_key(code(KeyCode::Tab));
     f.app.on_paste(&"z".repeat(100 * 1024 + 1));
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
@@ -3649,7 +3717,7 @@ fn enter_attaches_to_a_running_agent() {
     assert!(f.app.pending.is_none());
     f.app.on_key(code(KeyCode::Down));
     f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Tab));
     type_str(&mut f.app, "go");
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
@@ -3962,7 +4030,7 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
     use std::net::TcpListener;
     use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
-    let mut f = fx();
+    let mut f = fx_on_disk(true);
     let fail_delete = Arc::new(AtomicBool::new(true));
     let deletes_ok = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
@@ -4056,6 +4124,7 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
     fail_delete.store(false, Ordering::SeqCst);
     assert_eq!(crate::sync::flush(&f.app.ctx.store, &f.app.ctx.paths, &f.app.ctx.cfg, "eng").unwrap().removed, 0);
     f.app.refresh_with_workspace_sync();
+    wait_for_sync(&mut f.app, "synced eng:");
     assert_eq!(deletes_ok.load(Ordering::SeqCst), 1, "explicit sync must retry backed-off removal at once");
     let list_done = render(&mut f.app, 120, 30);
     assert!(list_done.contains("private") && !list_done.contains("still shared") && !list_done.contains("removing…"), "{list_done}");
@@ -4116,6 +4185,31 @@ fn outside_herdr_a_session_with_a_tab_needs_a_second_enter() {
     }
     f.app.on_key(code(KeyCode::Enter));
     assert!(matches!(f.app.pending, Some(Pending::Open(_))));
+}
+
+#[test]
+fn a_delete_in_herdr_asks_it_again_before_anything_moves() {
+    let (mut f, sid, _) = login_flow();
+    let stub = crate::herdr::tests::Stub::new();
+    f.app.herdr = Some(stub.herdr());
+    f.app.list_tabs();
+    f.app.settle();
+    // Antigravity's files are never moved.
+    f.app.ctx.store.conn.execute("DELETE FROM segments WHERE agent='agy'", []).unwrap();
+    select(&mut f.app, &sid);
+    f.app.on_key(ch('d'));
+    f.app.on_key(code(KeyCode::Tab));
+    for c in "yes".chars() {
+        f.app.on_key(ch(c));
+    }
+    let Some(Dialog::Delete(form)) = &f.app.dialog else { panic!("no delete dialog") };
+    let files: Vec<_> = form.files.iter().map(|(_, file)| file.clone()).collect();
+    // A tab took the session while the question was open; the list frag holds does not show it.
+    stub.list(&[(7, "", "working", Some("019f0000-0000-7000-8000-0000000000c1"))]);
+    f.app.on_key(code(KeyCode::Enter));
+    let msg = f.app.msg.as_ref().unwrap();
+    assert!(msg.err && msg.text.contains("still runs this session"), "{}", msg.text);
+    assert!(files.iter().all(|file| file.exists()));
 }
 
 #[test]
@@ -4217,4 +4311,215 @@ fn a_session_of_another_account_says_so_in_its_row() {
     let out = render(&mut f.app, 120, 30);
     assert!(f.app.pending.is_none() && out.contains("❯ Claude   belongs to another account"), "{out}");
     assert!(out.contains("Switch accounts to"), "{out}");
+}
+
+// ---------- crews ----------
+
+/// A crew in the session of `login_flow` that no process runs. Its store is the file every process opens.
+fn crewed() -> (Fx, String, std::path::PathBuf) {
+    let (mut f, _, folder) = login_flow();
+    let paths = f.app.ctx.paths.clone();
+    let open = || Store::open(&paths.db).unwrap();
+    let runner = crate::crew::runner::Runner::create(open(), &paths, CrewDef::built_in(), "default", None, &folder).unwrap();
+    let sid = runner.session().to_string();
+    drop(runner);
+    f.app.ctx.store = open();
+    f.app.ctx.store.rename_session(&sid, "build it").unwrap();
+    event(&f.app, &sid, Kind::User, "add the button");
+    f.app.hosts = Some(f.dir.path().join("hosts"));
+    f.app.poll_running();
+    f.app.reload();
+    select(&mut f.app, &sid);
+    (f, sid, folder)
+}
+
+fn event(app: &App, sid: &str, kind: Kind, text: &str) {
+    db::event(&app.ctx.store.conn, sid, db::Entry::new(kind, text)).unwrap();
+}
+
+/// The state its runner wrote down, seen by the window.
+fn crew_does(app: &mut App, sid: &str, state: db::State) {
+    // Another connection, as the runner has.
+    db::set_state(&Store::open(&app.ctx.paths.db).unwrap().conn, sid, state).unwrap();
+    app.poll_running();
+}
+
+fn crew_host(f: &mut Fx, sid: &str, folder: &std::path::Path) {
+    let info = HostInfo { kind: crate::host::HostKind::Crew, ..crate::running::tests::info("c1", Some(sid), AgentKind::Claude, folder) };
+    crate::running::tests::put(f.app.hosts.as_ref().unwrap(), &info);
+    f.app.poll_running();
+}
+
+/// Lets the time pass after which the window looks again.
+fn look(app: &mut App) {
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    app.tick_crew();
+}
+
+#[test]
+fn the_list_shows_what_a_crew_does() {
+    use db::State::*;
+    let (mut f, sid, folder) = crewed();
+    let word = |f: &mut Fx, state| { crew_does(&mut f.app, &sid, state); f.app.state_word(&sid) };
+    assert_eq!([Works, Waits, NeedsYou, Paused, Idle].map(|state| word(&mut f, state)), ["stopped", "stopped", "needs you", "paused", ""]);
+    crew_host(&mut f, &sid, &folder);
+    assert_eq!([Works, Waits, NeedsYou, Idle].map(|state| word(&mut f, state)), ["works", "waits", "needs you", "idle"]);
+    crew_does(&mut f.app, &sid, Works);
+    // It is asked about like an agent, by its own name.
+    f.app.on_key(ch('x'));
+    assert!(render(&mut f.app, 120, 30).contains("Stop crew in “build it”?"));
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(ch('q'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("build it · crew · works") && out.contains("Pause them too"), "{out}");
+}
+
+#[test]
+fn a_crew_opens_its_log_and_takes_a_message() {
+    let (mut f, sid, folder) = crewed();
+    crew_does(&mut f.app, &sid, db::State::Paused);
+    f.app.on_key(code(KeyCode::Enter));
+    for (w, h) in [(120, 30), (60, 16), (160, 8)] {
+        let out = render(&mut f.app, w, h);
+        assert!(["build it", "paused", "> add the button", "Go on", "Back"].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");
+    }
+    // Letters are text here; the keys of the list do nothing.
+    type_str(&mut f.app, "q x");
+    f.app.on_paste("\nmore");
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Pending::Crew { session, command, lost: None }) = f.app.pending.take() else { panic!("no message") };
+    assert_eq!((&session, &command), (&sid, &Some(db::Command::Message("q x\nmore".into()))));
+    // Without its process the message stays in the line.
+    let hosts = f.app.hosts.take();
+    f.app.execute(Pending::Crew { session, command, lost: None });
+    assert!(f.app.msg.as_ref().unwrap().err);
+    assert!(render(&mut f.app, 120, 30).contains("(2 lines)"));
+
+    f.app.hosts = hosts;
+    crew_host(&mut f, &sid, &folder);
+    f.app.on_key(code(KeyCode::Enter));
+    let pending = f.app.pending.take().unwrap();
+    f.app.execute(pending);
+    let runner = Store::open(&f.app.ctx.paths.db).unwrap();
+    let (id, command) = db::take(&runner.conn, &sid).unwrap().unwrap();
+    assert_eq!(command, db::Command::Message("q x\nmore".into()));
+    event(&f.app, &sid, Kind::Answer, "It is there.");
+    db::finish(&runner.conn, id, &Err(anyhow::anyhow!("the crew is closed"))).unwrap();
+    look(&mut f.app);
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "the crew is closed");
+    f.app.msg = None;
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("It is there.") && out.contains("(2 lines)"), "{out}");
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(f.app.screen, Screen::List) && !f.app.quit);
+}
+
+#[test]
+fn a_message_its_process_did_not_take_is_sent_again() {
+    let (mut f, sid, folder) = crewed();
+    crew_host(&mut f, &sid, &folder);
+    f.app.on_key(code(KeyCode::Enter));
+    type_str(&mut f.app, "go");
+    f.app.on_key(code(KeyCode::Enter));
+    let pending = f.app.pending.take().unwrap();
+    f.app.execute(pending);
+    std::fs::remove_file(f.app.hosts.as_ref().unwrap().join("c1.json")).unwrap();
+    look(&mut f.app);
+    assert!(matches!(&f.app.pending, Some(Pending::Crew { command: Some(db::Command::Message(text)), lost: Some(_), .. }) if text == "go"));
+}
+
+#[test]
+fn a_long_crew_log_scrolls_and_stays_at_its_end() {
+    let (mut f, sid, _) = crewed();
+    for n in 0..60 { event(&f.app, &sid, Kind::Answer, &format!("answer {n}.")); }
+    f.app.show_crew(&sid, true);
+    let out = render(&mut f.app, 80, 20);
+    assert!(out.contains("answer 59.") && !out.contains("answer 30."), "{out}");
+    f.app.on_key(code(KeyCode::PageUp));
+    f.app.on_key(code(KeyCode::Up));
+    let out = render(&mut f.app, 80, 20);
+    assert!(!out.contains("answer 59.") && out.contains("answer 40."), "{out}");
+    // Its own window has no list behind it.
+    assert!(out.contains("Close"));
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.quit);
+}
+
+#[test]
+fn the_open_dialog_starts_a_crew() {
+    let (mut f, sid, folder) = login_flow();
+    f.app.ctx.cfg.crews.insert("small".into(), toml::toml! {
+        mode = "ask"
+        [roles.coordinator]
+        agent = "claude"
+    }.into());
+    f.app.cwd = folder.to_string_lossy().into_owned();
+    f.app.on_key(code(KeyCode::Enter));
+    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("❯ Crew     new · default · auto") && out.contains("shift+tab mode"), "{out}");
+    f.app.on_key(code(KeyCode::Tab));
+    assert!(render(&mut f.app, 60, 16).contains("❯ Crew     new · small · ask"));
+    assert!(render(&mut f.app, 60, 8).contains("❯ Crew     new · small · ask"));
+    for _ in 0..4 { f.app.on_key(code(KeyCode::BackTab)); }
+    f.app.on_key(code(KeyCode::Down));
+    type_str(&mut f.app, "go");
+    // Bypass wants a second yes.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none() && render(&mut f.app, 120, 30).contains("bypass: the agents ask for nothing"));
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Pending::NewCrew(new)) = &f.app.pending else { panic!("no crew") };
+    assert_eq!((new.session.as_ref(), new.name.as_str(), new.mode), (Some(&sid), "small", Mode::Bypass));
+    assert_eq!((&new.cwd, &new.command), (&folder, &Some(db::Command::Message("go".into()))));
+}
+
+#[test]
+fn a_started_crew_is_in_the_list_and_keeps_its_message_when_no_process_starts() {
+    let (mut f, _, folder) = login_flow();
+    f.app.ctx.store = Store::open(&f.app.ctx.paths.db).unwrap();
+    let command = Some(db::Command::Message("go".into()));
+    f.app.execute(Pending::NewCrew(NewCrew { session: None, name: "default".into(), mode: Mode::Ask, cwd: folder, command }));
+    assert!(f.app.msg.as_ref().unwrap().text.contains("no folder for background agents"));
+    let Screen::Crew(log) = &f.app.screen else { panic!("no window") };
+    let sid = log.session.clone();
+    assert_eq!(log.input.text(), "go");
+    assert_eq!(db::load(&f.app.ctx.store.conn, &sid).unwrap().def.mode, Mode::Ask);
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.sessions.iter().any(|s| s.id == sid), "it is in the list");
+    // Its session has its crew: the dialog goes on with that.
+    f.app.poll_running();
+    f.app.open_dialog(Some(&sid));
+    assert!(render(&mut f.app, 120, 30).contains("❯ Crew     continue"));
+}
+
+#[test]
+fn in_herdr_a_crew_opens_in_a_tab_and_its_window_reports() {
+    let (mut f, sid, _) = crewed();
+    let stub = crate::herdr::tests::Stub::new();
+    f.app.herdr = Some(stub.herdr());
+    f.app.herdr_answers();
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.settle();
+    assert!(matches!(f.app.screen, Screen::List));
+    assert!(stub.calls().iter().any(|call| call.starts_with("pane run w1:p2 ") && call.ends_with(&format!("crew open {sid}"))), "{:?}", stub.calls());
+
+    // The window in the tab.
+    f.app.show_crew(&sid, true);
+    f.app.settle();
+    crew_does(&mut f.app, &sid, db::State::NeedsYou);
+    look(&mut f.app);
+    look(&mut f.app);
+    f.app.settle();
+    f.app.shutdown();
+    let calls: Vec<String> = stub.calls().into_iter().filter(|call| call.starts_with("pane re")).collect();
+    let [idle, asks, gone] = &calls[..] else { panic!("{calls:?}") };
+    assert!(idle.contains("report-agent w1:p9") && idle.contains("--state idle") && asks.contains("--state blocked --message needs you"));
+    assert!(gone.starts_with("pane release-agent w1:p9"));
+
+    // No tab: the crew opens here.
+    stub.answer("tab.create.err", "no");
+    f.app.screen = Screen::List;
+    f.app.open_crew(&sid);
+    f.app.settle();
+    assert!(matches!(f.app.screen, Screen::Crew(_)) && f.app.msg.as_ref().unwrap().err);
 }

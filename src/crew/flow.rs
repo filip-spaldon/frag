@@ -210,6 +210,9 @@ impl Flow {
         Action::Coordinator(Turn::Results(std::mem::take(&mut self.results)))
     }
 
+    /// Whether there is something to start now.
+    pub fn goes_on(&self) -> bool { self.clone().next() != Action::Idle }
+
     /// An open job. A check has no instruction and no files of its own.
     pub fn job(&self, id: JobId) -> Option<&NewJob> {
         self.jobs.get(&id).map(|j| &j.spec)

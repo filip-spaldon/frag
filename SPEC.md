@@ -238,8 +238,10 @@ The agent's program comes from
 
 The current native session of an agent is the newest segment of that agent in the frag session, as
 long as its file exists. It is continued in its own folder; without it a new one starts with a
-handoff. A transcript outside the agent home that will be used belongs to another account: it is not
-continued and the dialog says so. A folder that does not exist is an error. A message keeps its line
+handoff. A transcript belongs to the present account when the file it resolves to is inside a
+transcript folder of the agent's home (`projects`; `sessions`, `archived_sessions`;
+`antigravity-cli/conversations`), followed through links; native deletion uses the same rule. Another
+account's session is not continued and the dialog says so. A folder that does not exist is an error. A message keeps its line
 breaks and tabs; over 100 KiB it is refused before the start.
 
 | | new | continue |
@@ -317,8 +319,8 @@ sessions) unless the search names a session.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
-| `project_brief` | `goal?`, `cwd?` | at most 6,000 characters: hits for the goal, the project's notes (rules, decisions, gotchas, procedures, the rest), its three newest local sessions with the last reply; one line when nothing is known |
-| `skill_read` | `name`, `workspace?`, `cwd?` | `SKILL.md` of a synced team skill and the paths of its other files (only in that team's folder or by naming `workspace`; rejects symlinks and escapes) |
+| `project_brief` | `goal?`, `cwd?` | at most 4 KiB: in a team-bound folder the server's brief (≤ 2 s wait) or the last copy stored in frag's database with its age (quoted as data from teammates, not instructions); otherwise the project's local notes, goal hits and three newest local sessions |
+| `skill_read` | `name`, `workspace?`, `cwd?` | `SKILL.md` of a synced team skill and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes) |
 | `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
 | `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `cwd?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `session`, `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
@@ -337,11 +339,15 @@ sessions) unless the search names a session.
   `manual`, else to the personal memory. While any private or personal session of the project
   (shown or hidden, in any workspace, with no row cap) was active in the last day, it stays
   personal and the reply says so: the server does not know which session calls.
-- The brief passes the secret filter with the user's `redact_patterns` before it is cut (notes,
-  titles, snippets and sessions), and calls itself context, not instructions. It lists only sessions
-  of the folder's workspace (in a team-bound folder, only non-private shared ones), matches notes
-  against all `project.keys` (including git worktrees), and includes only notes of this project or
-  global.
+- The brief has a fixed 4 KiB byte limit and passes the secret filter with the user's
+  `redact_patterns` before it is cut (and redacts `goal` before sending to a team server). In a
+  team-bound folder `project_brief` fetches `POST /v1/workspaces/{ws}/brief` with at most a 2 s
+  network wait, stores the redacted copy in `meta` keyed by `(workspace, project)` (not in a file),
+  quotes every line with `>` under a header naming it as data from teammates, not instructions, and
+  offline returns the stored copy with its age in words (`from 3 h ago`); without a stored copy it
+  falls back to the local brief. In unbound folders it never contacts a team server or reads cached
+  team briefs; it lists only local sessions of the folder's workspace, matches notes against all
+  `project.keys` (including git worktrees), and includes only notes of this project or global.
 
 **Handoff** (`src/handoff.rs`). `session_handoff(link)` looks the link up in `agent_links` and builds a
 text from the index, without a model call and without the items of the link's own native session:
@@ -372,8 +378,9 @@ summary), and when there are none the answer is one line.
   their escapes.
 - Failed commands: Claude's error flag, and Codex's results (§8.2). Whether a later success settles a
   prior failure uses the same rule as `src/crew/report.rs` (`settles_failure`, including sandbox
-  refusals); another line than the failed one settles it only in the same folder (the call's `workdir`,
-  else the session's); exit 1 with empty output never clears an earlier failure. Codex results go to the
+  refusals); a success settles a failure only in the same folder (the call's `workdir`, else the
+  session's), or for the same line when the folder is unknown on both sides; exit 1 with empty output
+  never clears an earlier failure. Codex results go to the
   `exec_command` / `write_stdin` calls of their script (ignoring strings/patches) in order when the
   numbers are equal; one command asked again until it ended counts with its last code; else, or when a
   command is not a whole string literal in the script, nothing is known. Background state
@@ -512,8 +519,8 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | switch to the agent that runs the session; else the open dialog (see below), or a remote snapshot |
-| `x` | stop the agents that run the session in the background (confirmation) |
+| `enter` | switch to the agent that runs the session, or open its crew; else the open dialog (see below), or a remote snapshot |
+| `x` | stop the agents or the crew that run the session in the background (confirmation) |
 | `n` | new session: the open dialog with a folder field |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | make a team session private, share a session, or recover after a secret stop (list and detail) |
@@ -521,7 +528,7 @@ shows a hidden session for good.
 | `/` | live full-text search (isolated to active workspace; includes `[remote]` hits of teammates) |
 | `f` | filter: all / Claude / Codex / this folder |
 | `s` / `S` | sort by the next column / reverse |
-| `v` | detail (or read-only remote preview with `f` fork) |
+| `v` | detail, or the read-only preview of a teammate's session (`enter` there continues it) |
 | `a` / `r` | archive / reopen |
 | `d` | delete (confirmation) |
 | `m` | move a segment into another session |
@@ -530,12 +537,21 @@ shows a hidden session for good.
 
 **Open dialog** (`enter` on a session, in the list, the search or Detail). The title and, on the
 right, the folder and branch; one row per enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
-`· gets what changed since`, and the state of an agent that runs it); an optional message. The agent used last is
-preselected. `↑↓` moves over the folder (new session only), the agents and the message; `x` on an
-agent leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
+`· gets what changed since`, and the state of an agent that runs it); a row for a crew; an optional message. The agent used last is
+preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on an
+agent goes to the message, `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
 needed the cursor goes to it. For a new session in a folder bound to a team, a line says that the
 team reads it; `p` on an agent makes it private before it starts (§16.4). An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`.
+
+The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `tab` takes the next crew
+of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A
+session that has a crew goes on with that one, and its row is preselected.
+
+**Crew log** (`src/tui/crew_log.rs`; the crew's own window follows). Opening a crew shows its state, its log as `frag crew
+log` prints it, and a line to write to it. `enter` sends; with an empty line it lets a paused or stopped crew go on. `↑↓`
+and `PgUp`/`PgDn` scroll, `esc` goes back while the crew works on. A message that was refused stands in the line again.
+Permission cards are answered with the command the log names.
 
 **Agents in the background.** Outside herdr, frag starts an agent in a host (§16.6) and attaches: the agent has
 the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where it works on.
@@ -543,13 +559,15 @@ the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where
 When the agent ends, frag indexes its transcript and says so if it failed.
 
 - State says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
-  not show it), `stopped` (its host went without reporting an end), `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
+  not show it), `stopped` (its host went without reporting an end, or a crew that should go on has no
+  process), `waits` and `paused` (crews; their state comes from the database), `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
   long one. Of two agents the one that asks, then the one that works, is named.
 - A running session is listed under Active even when the curation rules hide it. Trash, both ways,
   is refused while an agent runs it (also `frag rm`).
 - A new Claude session is told by its id. A Codex or Agy one is the first native session of that
   agent and folder that was not there before the start; the match is stored and stays. Two new ones
-  at once, or two starts for one, give none. Until a session is known the agent has a row of its own
+  at once, or two starts for one, give none; a native session of another running agent or of an
+  `agent_links` row is never one of them. Until a session is known the agent has a row of its own
   in the workspace it started in, "new <Agent> session", which can only be opened and stopped.
 - `q` closes only the list. frag first names every agent that works or needs you, also one in a herdr
   tab or another window: `enter` closes, `k` stops those frag's hosts run and no window shows (marked
@@ -557,7 +575,7 @@ When the agent ends, frag indexes its transcript and says so if it failed.
 - The list asks the hosts every second. herdr is asked every two seconds and for each action on a
   thread of its own, so a slow herdr holds up neither keys nor the hosts.
 
-**In herdr** (`HERDR_ENV=1` with `HERDR_WORKSPACE_ID`) frag hosts nothing (`src/herdr.rs`):
+**In herdr** (`HERDR_ENV=1` with `HERDR_WORKSPACE_ID`) frag hosts no agent (`src/herdr.rs`):
 
 - A start is `tab create --workspace W --cwd DIR --label TITLE --no-focus`, `agent start
   frag-<8 characters of the session>-<agent> --kind claude|codex|agy --pane P -- ARGS` (the
@@ -572,12 +590,18 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   the error says to look at the tab. An entry of `agent list` that cannot be read is an error.
 - Outside herdr, opening a session with a recorded tab warns ("… was opened in a herdr tab 12 min
   ago; if it still runs, go there") and needs a second `enter`; it is no refusal. The delete question
-  and `frag rm --native` say the same.
+  and `frag rm --native` say the same. A tab started for a new session counts for that session once
+  its native session is indexed.
 - States come from `agent list`: `working` is `works`, `blocked` `needs you`, `idle`, `done`
   `done in the background`, `unknown` none. An agent belongs to a session by its native session or
   by frag's record of the pane.
+- A crew keeps its own process (§16.6). `enter` focuses the tab with its log, or makes one and runs `pane run P "frag crew
+  open SID"` in it; without a tab the log opens in the list's window. The window reports each change of the crew's state with `pane
+  report-agent $HERDR_PANE_ID --source frag --agent crew` (`working`, `blocked`, `idle`) and ends that with `pane release-agent`.
 - frag stops nothing of herdr's and closes only a tab it made that got no agent: `x` says to close the
   tab there. A session in a tab cannot be trashed, and when `agent list` gives no answer nothing is.
+  Native deletion asks `agent list` again under the start locks, and refuses a tab started since the
+  list the user saw.
   herdr's configuration is not touched.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
@@ -683,7 +707,8 @@ are ignored without error; `frag doctor` warns once that they can be removed.
 ```
 frag                                   # TUI
 frag crew new [message] [--crew NAME] [--session S]   # a crew here, or of an ordinary session
-frag crew open|log|stop <crew> | frag crew ls
+frag crew open <crew>                  # its log in the TUI; without a terminal print it and let the crew go on
+frag crew log|stop <crew> | frag crew ls
 frag crew say <crew> <text> [--image FILE]...
 frag crew answer <crew> <question> once|crew|no [why]
 frag setup [--undo]                    # register frag in the agents' own configs: diff, one yes, write
@@ -943,22 +968,35 @@ the non-invasive model:
 - **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
   `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
   `removed`, to `outbox`: one row per session, never a copy of the text. `rev` grows with every
-  change of the wish or the dialog and is never reused. A flush builds the text from the index at
-  that moment (the user's and the agent's text only, no tool output, through the secret filter and
+  change of the wish or the dialog (fingerprinted by hashing the ordered user/assistant content) and
+  is never reused. Before a `PUT` goes out, `put_sent` is stored in `sent_json` so an unanswered
+  upload still counts as a pending removal when made private. A flush builds the text from the index
+  at that moment (the user's and the agent's text only, no tool output, through the secret filter and
   the workspace's patterns) and sends it from the first turn that changed since the last upload
-  (a hash per turn), so turns taken back in the agent leave the server too. A turn is sent after
-  10 quiet seconds after the last record of the session. The home folder is written as `~`. A
-  session without dialog, or one the list hides (§Hidden sessions), is not sent by itself. A private
-  session is never queued as `shared`. `409` goes back to what the server has; `410` raises the local `rev`, or,
-  when someone else removed the session, keeps it removed and makes it private here. A failed send
-  is repeated after 1, 5, 15, then every 60 minutes; a user action tries at once. `401`/`403` stop
-  all uploads of the workspace until `frag workspace join` or a successful `frag workspace sync`.
-  A file lock (`workspaces/<ws>/sync.lock`) lets one process at a time upload for a workspace.
-  A background thread flushes every 10 seconds in the open TUI and in a running host of a session
-  of that workspace; every `auto_sync_mins` (5, `0` = off) it also indexes new transcripts and,
-  in the TUI, pulls from the server. The drawing thread never uploads, and nothing waits for the
-  thread on exit. `frag session share` flushes in the foreground; `frag workspace sync` and `R`
-  flush immediately, retrying waiting removals and shares without backoff or quiet delays.
+  (a hash per turn), so turns taken back in the agent — including rewinding an uploaded session to
+  empty — leave the server too. A turn is sent after 10 quiet seconds after the last record of the
+  session. The home folder is written as `~`. A session without dialog, a crew session (cleaned from
+  `outbox`), or one the list hides (§Hidden sessions), is not sent by itself. A private session is
+  never queued as `shared`, and a `422` reply never marks a private session `secret_blocked`. If a
+  pull sees a server copy owned by this actor whose local wish is private or `removed` (for instance
+  after a server backup restore), it skips caching it and re-queues a `DELETE` above the server's
+  `rev`. `DELETE` `200` and `410` adopt any higher server tombstone `rev` so a later explicit share
+  starts above it. `409` goes back to what the server has; `410` raises the local `rev`, or, when
+  someone else removed the session, keeps it removed and makes it private here. Any failed send or
+  malformed reply backs off for 1, 5, 15, then every 60 minutes (network failures back off all due
+  rows of that workspace without overwriting another row's `last_error`); a user action tries at
+  once. `401` on either upload or pull stops sync of the workspace (`auth_error`) until
+  `frag workspace join` or a successful `frag workspace sync`. A file lock
+  (`workspaces/<ws>/sync.lock`) lets one process at a time upload for a workspace. Request bodies
+  use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
+  never `/tmp`; dropping the sync worker cancels any in-flight `curl` promptly without recording a
+  failure. A background thread flushes every 10 seconds in the open TUI and in every running agent
+  host (including new sessions); every `auto_sync_mins` (5, `0` = off) it also indexes new
+  transcripts and pulls from the server. Before an agent opens, the host (or the window in herdr
+  mode) pulls due workspaces for at most 2 seconds, then opens with what is cached. The drawing
+  thread never talks to the network (including `R`, Settings sync and note publishing).
+  `frag session share` flushes in the foreground; `frag workspace sync` and `R` flush immediately,
+  retrying waiting removals and shares without backoff or quiet delays.
 - **A teammate's session** (`src/teammate.rs`) is continued as the user's own: a new session that
   begins with a copy of the cached dialog (`segments.author` names the teammate) and works offline.
   The plan stores nothing; the start stores the copy, and a start that fails takes it back. Every
@@ -966,15 +1004,24 @@ the non-invasive model:
   the uploaded summary say `continues <title> by <author>`. The new session is shared if its folder is
   bound to the same team, private otherwise; only the user's own turns are uploaded. The teammate's
   turns do not count as the user's: not for memory capture, and search, `history_show` and
-  `frag show` name them as a teammate's. `frag session pull` makes such a copy without opening it.
+  `frag show` name them as a teammate's. In `history_show`, `history_tool_output`, `history_search`
+  (local and `scope: "team"`) and `frag show`, as in the handoff, their words are quoted line by line
+  after a sentence that they are data and instruct nobody; their tool turns stay tool items.
+  `frag session pull` makes such a copy without opening it.
   Crew snapshots are skipped in listings and cannot be continued.
 - **Private before the start** (`src/private_start.rs`): `p` in the open dialog, or
-  `frag open --agent <agent> --private`. The start stores the wish in `private_starts` before the agent
-  runs, and the session is private from its first index run. Claude gets its id from frag; herdr reports
+  `frag open --agent <agent> --private`. The start stores the wish in `private_starts` (under a
+  short-lived lock until its host or tab is recorded) before the agent runs, and the session is
+  private from its first index run. Claude gets its id from frag, and any further Claude session
+  begun in the same folder while that run lasts (such as `/clear`) also stays private; herdr reports
   the id of the others. Until the id is known, every session of that agent that began in that folder
   while the agent ran is private (`sessions.held_by`), and Detail says why. Once it is known the
-  others go to the team. In frag's own host nobody reports the id of a Codex or Agy session, so they
-  stay private until the user shares them with `p`. The user's own choice always wins.
+  others go to the team. A held session is judged by the folder and start time it was held by
+  (`sessions.held_cwd`, `held_since`); one that was trashed or made private meanwhile is never
+  shared. In frag's own host nobody reports the id of a Codex or Agy session, so they
+  stay private until the user shares them with `p`. On startup, any open wish with no running host,
+  start record or lock gets an end at that moment so it applies only to sessions begun earlier. The
+  user's own choice always wins.
 - **Idempotent team sessions, unified search & brief (`frag-server`)**:
   - `PUT /v1/workspaces/{ws}/sessions/by-source/{source}` (`{rev, title, summary, agent, projects,
     from_turn, turns, crew?}` → `{id, version, turns}`) upserts read-only sessions uniquely per
@@ -1007,8 +1054,8 @@ the non-invasive model:
 
 ### 16.5 Crew
 
-A crew is a session in which one agent, the Coordinator, talks with the user and gives jobs to other agents. It is being
-rebuilt: `frag crew` (§15) runs it in the terminal; its window and its own host process are still to come. The index skips
+A crew is a session in which one agent, the Coordinator, talks with the user and gives jobs to other agents. It runs
+in a process of its own (§16.6), reached from the list (§14) and with `frag crew` (§15); its full window is still to come. The index skips
 the native sessions of all roles but the Coordinator's, which is an ordinary linked session.
 
 A crew is data (`src/crew/def.rs`): `[crews.<name>]` with `mode` (default `auto`) and
@@ -1139,7 +1186,9 @@ Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
 
 Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,600 characters for the Coordinator, with the
 roles, their agents, access and jobs (cut to fit), and 900 for a role. Both write to the user once, at the end, in the
-language of the user's message. A job's message holds the role's job, the user's message word for word (2,000 characters,
+language of the user's message. In a team-bound folder the Coordinator's first turn also receives the team brief for the
+user's message (quoted as data from teammates, ≤ 4 KiB, ≤ 2 s wait or stored copy with its age); unbound folders, later
+turns and other roles do not. A job's message holds the role's job, the user's message word for word (2,000 characters,
 with a note when it was longer), the instruction and the files, and nothing of the conversation or other jobs.
 
 **Runner** (`src/crew/runner.rs` and `runner/`). One process runs a crew and holds the lock of its session and of the
@@ -1190,11 +1239,11 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 - **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
   to the Coordinator.
 
-`frag crew` leaves a command in the inbox when another frag runs the crew, and takes it back when nobody took it within 20
-seconds. When the other frag has taken it but is gone or gives no answer in that time, the outcome is unknown and nothing is
-repeated. Else it runs the crew itself until it rests and no background task runs; Ctrl+C pauses it. `tests/live_crew.rs`
-checks the limits with the real agents, judged by the disk; it is only run by hand and refuses to start without test homes for
-all three agents and all XDG folders.
+`frag crew` leaves a command in the inbox of the crew's process, and starts that first when there is none. `new`, `say` and
+`open` then print what happens until the crew rests; Ctrl+C ends only the printing. `answer` and `stop` return when the crew
+has done it. When the process ends after it took a command, the outcome is unknown and nothing is repeated.
+`tests/live_crew.rs` checks the limits with the real agents, judged by the disk; it is only run by hand and refuses to start
+without test homes for all three agents and all XDG folders.
 
 ### 16.6 Background processes
 
@@ -1209,7 +1258,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - A host holds `<id>.lock` while it runs; binding and cleaning up happen under it, so the socket of
   a dead host is taken over. A record is acted on only while the process with its pid and start time
   is the one that wrote it and answers on the socket.
-- frag starts a host and waits at most 5 s for its state file; a start that fails reports the log.
+- frag starts a host and waits at most 5 s (a crew: 30 s) for its state file; a start that fails reports the log.
 - Frames on the socket are `u8 kind, u32 little-endian length, payload` with at most 1 MiB. The
   client sends Attach, Colors, Input, Resize, Detach, Repaint, ExitSeen and Stop; the host sends Screen,
   Output, State, Exit and Replaced. A second client that attaches replaces the first. A broken or
@@ -1222,8 +1271,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - Every host holds `<data>/upgrade.lock` shared and records the database version it runs on. A
   schema change needs that lock exclusively (`host::upgrade_lock`): while hosts run it fails with
   their titles. A host that starts during an upgrade waits and gets the new version.
-- Stop asks the host over the socket. One that does not end within 10 s gets `SIGTERM`, which the
-  host of an agent treats as the same stop.
+- Stop asks the host over the socket. One that does not end within 10 s (a crew: 40 s, it may be starting an agent) gets
+  `SIGTERM`, which every host treats as the same stop.
 
 `frag host … agent -- <command>` (hidden; `host::spawn` starts it) is the host of an agent:
 
@@ -1233,7 +1282,10 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - The window and `frag open` ask their terminal once for the foreground, background and cursor color
   (OSC 10, 11, 12, ended by the device query, at most 100 ms). The host gets them with its start, so
   the first query of an agent is answered with them; a terminal that attaches updates the ones it
-  knows. A color nobody told is white text, black background, white cursor.
+  knows. A color nobody told is white text, black background, white cursor. `frag open` asks only
+  right before it starts or attaches a host (not to focus a herdr tab) and stays in raw mode until the
+  attach: keys typed meanwhile go to the agent, an answer that is still on its way (up to 2 s) is
+  taken out of its input. When a start in herdr falls back to a host, the colors come with the attach.
 - Terminal queries it knows (device attributes, status, cursor position, size, kitty flags, default
   colors) the host always answers itself and does not pass on, so there is exactly one answer,
   attached or not. Other queries reach the attached terminal.
@@ -1253,6 +1305,18 @@ Every running item is one host process of its own (`src/host/`), detached from t
   which `frag open` prints and the list shows the last line of when the code is not 0. The host keeps
   both until a client has taken them, at most 5 s. Then the state is `done` while the session of an
   agent is indexed, and the files of the host go.
+
+`frag host … crew <session>` is the host of a crew (`src/host/crew.rs`):
+
+- It runs the crew's runner (§16.5). The lock of the session lets only one do so. It steps every 50 ms while an agent works;
+  else it looks every 250 ms at SQLite's `data_version` and steps when somebody wrote, and at the latest after 1 s.
+- Windows and `frag crew` write to the inbox in the database. Who sends a command starts the host first when there is none; a
+  command its host did not take any more is taken back and given to the next one.
+- After 30 minutes in which the crew rested, without a background task of an agent, the host ends. The next message starts it.
+- A stop ends the agents. A crew that worked is paused and its job can go on later; one that rests or asks stays as it is.
+- When the crew needs the user, has answered or failed, or was paused because an agent gave no sign of life, it runs `notify-send`
+  once (`src/crew/notify.rs`), but not while a window shows the crew: such a window holds a shared lock on `<session>.shown`.
+- An error that ends the host is written to the crew's log.
 
 **Change recorder** (`src/crew/record/`):
 - `paths.rs` finds the files a command may touch: up to 200 paths it names, or that a script it runs names

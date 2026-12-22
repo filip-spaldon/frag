@@ -5,7 +5,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::RawFd;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// In the order of OSC 10, 11 and 12.
@@ -114,25 +114,87 @@ pub struct Startup {
 /// a terminal that answers costs no wait and a silent one 100 ms. Also returns what was typed
 /// meanwhile. Does nothing without a terminal, or a second time.
 pub fn probe() -> Startup {
-    let dumb = std::env::var_os("TERM").is_some_and(|t| t == "dumb");
-    if KNOWN.get().is_some() || dumb || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !ask() {
         return Startup::default();
     }
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(QUERY).and_then(|_| out.flush());
     let (colors, startup) = read_reply(libc::STDIN_FILENO);
     let _ = KNOWN.set(colors);
     startup
 }
 
-fn read_reply(fd: RawFd) -> (Colors, Startup) {
+/// `probe` for a window that only attaches: what was typed meanwhile, and an answer that is late,
+/// are left for the attach (`take_ahead`).
+pub fn probe_for_agent() {
+    if ask() {
+        let (colors, read) = read_raw(libc::STDIN_FILENO);
+        let _ = KNOWN.set(colors);
+        *AHEAD.lock().unwrap_or_else(PoisonError::into_inner) = Some(Ahead::of(read));
+    }
+}
+
+/// Sends the query, unless there is no terminal to ask or its answer is known.
+fn ask() -> bool {
+    let dumb = std::env::var_os("TERM").is_some_and(|t| t == "dumb");
+    if KNOWN.get().is_some() || dumb || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return false;
+    }
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(QUERY).and_then(|_| out.flush());
+    true
+}
+
+/// What the terminal sent while it was asked, apart from its answers.
+#[derive(Default)]
+struct Read {
+    input: Vec<u8>,
+    /// The start of something that has not ended.
+    pending: Vec<u8>,
+    /// The answer to the device query came: nothing more is on the way.
+    done: bool,
+}
+
+/// Takes one byte of the terminal's input: an answer goes to `colors`, anything else to `input`
+/// once it is known not to be one. True at the end of the last answer.
+fn step(pending: &mut Vec<u8>, byte: u8, input: &mut Vec<u8>, colors: &mut Colors) -> bool {
+    // An unterminated OSC can be followed directly by the DA1 marker.
+    if byte == b'[' && color_reply(pending).is_some() && pending.ends_with(b"\x1b") {
+        pending.truncate(1);
+    }
+    pending.push(byte);
+    match classify(pending) {
+        Reply::Pending => return false,
+        Reply::End => {
+            pending.clear();
+            return true;
+        }
+        Reply::Mouse => {}
+        Reply::Color(slot, value) => colors.0[slot] = value,
+        Reply::Input => {
+            // Never spill an already-identified color or DA1 reply into user input.
+            let was_reply = is_reply_prefix(pending);
+            // A new ESC can start a reply immediately after an ordinary Escape key.
+            if byte == 27 { pending.pop(); }
+            if was_reply {
+                let keep_byte = byte != 27 && !(0x20..=0x7e).contains(&byte);
+                pending.clear();
+                if keep_byte { input.push(byte); }
+            } else {
+                input.append(pending);
+            }
+            if byte == 27 { pending.push(byte); }
+            return false;
+        }
+    }
+    pending.clear();
+    false
+}
+
+fn read_raw(fd: RawFd) -> (Colors, Read) {
     let deadline = Instant::now() + Duration::from_millis(100);
     let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    let mut input = Vec::new();
-    let mut pending = Vec::new();
+    let mut read_so_far = Read::default();
     let mut colors = Colors::default();
-    let mut done = false;
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+    while !read_so_far.done && let Some(left) = deadline.checked_duration_since(Instant::now()) {
         // Read one byte so keys after DA1 stay in the terminal for crossterm.
         let mut byte = 0u8;
         let timeout = left.as_millis().clamp(1, i32::MAX as u128) as i32;
@@ -148,39 +210,69 @@ fn read_reply(fd: RawFd) -> (Colors, Startup) {
             break;
         }
         if read != 1 { break; }
-        // An unterminated OSC can be followed directly by the DA1 marker.
-        if byte == b'[' && color_reply(&pending).is_some() && pending.ends_with(b"\x1b") {
-            pending.truncate(1);
-        }
-        pending.push(byte);
-        match classify(&pending) {
-            Reply::Pending => continue,
-            Reply::End => { done = true; break; }
-            Reply::Mouse => {}
-            Reply::Color(slot, value) => colors.0[slot] = value,
-            Reply::Input => {
-                // Never spill an already-identified color or DA1 reply into user input.
-                let was_reply = is_reply_prefix(&pending);
-                // A new ESC can start a reply immediately after an ordinary Escape key.
-                if byte == 27 { pending.pop(); }
-                if was_reply {
-                    let keep_byte = byte != 27 && !(0x20..=0x7e).contains(&byte);
-                    pending.clear();
-                    if keep_byte { input.push(byte); }
-                } else {
-                    input.append(&mut pending);
-                }
-                if byte == 27 { pending.push(byte); }
-                continue;
-            }
-        }
-        pending.clear();
+        read_so_far.done = step(&mut read_so_far.pending, byte, &mut read_so_far.input, &mut colors);
     }
+    (colors, read_so_far)
+}
+
+fn read_reply(fd: RawFd) -> (Colors, Startup) {
+    let (colors, Read { input, pending, done }) = read_raw(fd);
     let late = (!done).then(|| LateReplyFilter {
         held: if is_reply_prefix(&pending) { Vec::new() } else { startup_keys(&pending) },
         pending,
     });
     (colors, Startup { keys: startup_keys(&input), late })
+}
+
+/// How long an answer that is late may still be on its way to an attach.
+const LATE: Duration = Duration::from_secs(2);
+
+/// What `probe_for_agent` read and the attach that follows still has to handle.
+pub(crate) struct Ahead {
+    /// Typed while the terminal was asked: the program's.
+    pub(crate) typed: Vec<u8>,
+    /// While an answer is still to come: what of it is here.
+    late: Option<Vec<u8>>,
+    until: Instant,
+}
+
+static AHEAD: Mutex<Option<Ahead>> = Mutex::new(None);
+
+impl Ahead {
+    fn of(read: Read) -> Self {
+        Ahead { typed: read.input, late: (!read.done).then_some(read.pending), until: Instant::now() + LATE }
+    }
+
+    /// The part of the terminal's input that is the user's.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let Some(mut pending) = self.late.take() else { return bytes.to_vec() };
+        if Instant::now() >= self.until {
+            if !is_reply_prefix(&pending) { out = pending; }
+            out.extend_from_slice(bytes);
+            return out;
+        }
+        let mut colors = Colors::default();
+        for (i, &byte) in bytes.iter().enumerate() {
+            if step(&mut pending, byte, &mut out, &mut colors) {
+                out.extend_from_slice(&bytes[i + 1..]);
+                return out;
+            }
+        }
+        // The Escape key comes alone; an answer does not stop right after its first byte.
+        if bytes == [27] && pending == [27] {
+            out.append(&mut pending);
+        }
+        self.late = Some(pending);
+        out
+    }
+}
+
+/// What the last `probe_for_agent` left for this attach.
+pub(crate) fn take_ahead() -> Option<Ahead> {
+    let mut ahead = AHEAD.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+    ahead.until = Instant::now() + LATE;
+    Some(ahead)
 }
 
 // Plain text, controls and navigation typed before or between the two replies.
@@ -363,6 +455,26 @@ mod tests {
                 assert_eq!(keys, startup_keys(b"x"), "split {split}");
             }
         }
+    }
+
+    #[test]
+    fn an_attach_gets_the_typed_keys_and_not_the_late_answer() {
+        let reply = b"\x1b]11;rgb:aaaa/1234/5678\x07\x1b[?62;4;6c";
+        for split in 1..reply.len() {
+            let (rx, mut tx) = io::pipe().unwrap();
+            tx.write_all(b"x").unwrap();
+            tx.write_all(&reply[..split]).unwrap();
+            drop(tx);
+            let mut ahead = Ahead::of(read_raw(rx.as_raw_fd()).1);
+            assert_eq!(ahead.typed, b"x");
+            let mut got = ahead.feed(&reply[split..]);
+            got.extend(ahead.feed(b"\x1b"));
+            got.extend(ahead.feed(b"\x1b[A\x1b[?1;2c"));
+            assert_eq!(got, b"\x1b\x1b[A\x1b[?1;2c", "split {split}");
+        }
+        let mut ahead = Ahead::of(Read { pending: b"\x1b]11;rgb:".to_vec(), ..Default::default() });
+        ahead.until = Instant::now();
+        assert_eq!(ahead.feed(b"y"), b"y");
     }
 
     #[test]

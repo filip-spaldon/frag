@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 mod background;
 mod cli;
+mod host;
 mod permissions;
 mod quota;
 mod restart;
@@ -39,6 +40,13 @@ fn crew_without_checks(mode: Mode) -> CrewDef {
     let mut def = CrewDef { mode, ..CrewDef::built_in() };
     def.roles.retain(|_, role| role.run == RunRule::OnRequest);
     def
+}
+
+/// Gives a runner the scripted agents and the clock of the test.
+fn scripted(runner: &mut Runner, agents: &Agents, clock: &Arc<AtomicI64>) {
+    let (agents, clock) = (agents.clone(), clock.clone());
+    runner.start = Box::new(move |role| agents.start(role));
+    runner.clock = Box::new(move || clock.load(Ordering::Relaxed));
 }
 
 impl Crew {
@@ -78,9 +86,7 @@ impl Crew {
     }
 
     fn hold(&mut self, mut runner: Runner) {
-        let (agents, clock) = (self.agents.clone(), self.clock.clone());
-        runner.start = Box::new(move |role| agents.start(role));
-        runner.clock = Box::new(move || clock.load(Ordering::Relaxed));
+        scripted(&mut runner, &self.agents, &self.clock);
         self.session = runner.session().to_owned();
         self.runner = Some(runner);
     }

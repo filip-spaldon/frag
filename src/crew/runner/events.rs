@@ -366,8 +366,6 @@ impl Runner {
             .and_then(|live| live.tasks.get(task)).is_some_and(|running| running.job == Some(job))
     }
 
-    pub fn has_background_tasks(&self) -> bool { self.roles.values().any(|live| !live.tasks.is_empty()) }
-
     pub(super) fn stop_task(&mut self, role: &str, id: &str) -> Result<()> {
         ensure!(self.roles.get(role).is_some_and(|live| live.tasks.contains_key(id) && live.process.is_some()),
             "no background task {role}:{id}");

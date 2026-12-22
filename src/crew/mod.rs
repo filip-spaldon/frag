@@ -7,6 +7,7 @@ pub mod def;
 pub mod driver;
 pub mod flow;
 pub mod images;
+pub mod notify;
 pub mod policy;
 pub mod prompts;
 pub mod record;

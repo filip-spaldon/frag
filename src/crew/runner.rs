@@ -210,6 +210,26 @@ impl Runner {
         Ok(if moved { Progress::Moved } else { Progress::Rests(self.state) })
     }
 
+    /// The state after the last step.
+    pub fn now(&self) -> State { self.state }
+
+    /// Whether an agent works: it does not wait long for the next step.
+    pub fn in_turn(&self) -> bool { self.roles.values().any(|live| live.turn.is_some()) }
+
+    /// Whether something would be lost, or not go on, without this runner.
+    pub fn busy(&self) -> bool {
+        self.in_turn() || matches!(self.state, State::Works | State::Waits) || self.roles.values().any(|live| !live.tasks.is_empty())
+    }
+
+    /// Ends the agents, because their process ends. A crew that works is paused, so its job can go on later.
+    pub fn leave(&mut self) -> Result<()> {
+        self.atomic(|this| {
+            if this.in_turn() || matches!(this.state, State::Works | State::Waits) { return this.pause(); }
+            for role in this.roles.keys().cloned().collect::<Vec<_>>() { this.close(&role)?; }
+            Ok(())
+        })
+    }
+
     fn state(&self) -> Result<State> {
         if let Some(halted) = self.halted { return Ok(halted); }
         let cards = db::cards(&self.store.conn, &self.session)?;
@@ -222,7 +242,7 @@ impl Runner {
             State::NeedsYou
         } else if any(|card| matches!(card, db::Card::Quota { .. })) {
             State::Waits
-        } else if !self.flow.waits().is_empty() {
+        } else if !self.flow.waits().is_empty() || self.runtime.todo.is_some() || self.flow.goes_on() {
             State::Works
         } else if self.flow.open().next().is_some() || db::asked(&self.store.conn, &self.session)? {
             State::NeedsYou

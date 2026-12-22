@@ -136,6 +136,16 @@ fn no_code_path_writes_agent_configs() {
     }
     fs::write(root.path().join("config/frag/config.toml"), cfg).unwrap();
 
+    // A session older than the database, for `import`.
+    let older = "00000000-0000-4000-8000-000000000001";
+    let transcript = home.join(format!(".claude/projects/w/{older}.jsonl"));
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, concat!(
+        r#"{"type":"user","message":{"role":"user","content":"hello"},"uuid":"u1","#,
+        r#""timestamp":"2026-10-02T14:57:31.694Z","cwd":"/w"}"#, "\n")).unwrap();
+    fs::File::options().append(true).open(&transcript).unwrap()
+        .set_modified(std::time::UNIX_EPOCH).unwrap();
+
     let tracked = [
         home.join(".claude"),
         home.join(".claude.json"),
@@ -171,6 +181,10 @@ fn no_code_path_writes_agent_configs() {
         vec!["memory", "consolidate", "--dry-run"],
         vec!["workspace", "ls"],
         vec!["server", "init", "--dir", &server_dir],
+        // Its stdin is at its end at once.
+        vec!["mcp"],
+        vec!["import", "--list"],
+        vec!["import", older],
     ];
     for args in &ok_commands {
         let out = frag_cmd(root.path()).args(args).output().unwrap();

@@ -12,8 +12,7 @@ Antigravity.
 
 - **G1** One place to create, continue, search, archive, reopen and delete sessions of all agents.
 - **G2** Keep full indexed history available, including tool details and segments from other agents.
-- **G3** One shared layer (instructions, skills, memory) for every agent launched through frag,
-  versioned in git.
+- **G3** One shared layer (instructions, skills, memory) for every agent, versioned in git.
 - **G4** Token-efficient: only what is needed enters the context; the rest is fetched on demand
   with hard caps.
 - **G5** Local and private: transcripts never leave the machine and never enter git.
@@ -103,11 +102,11 @@ skills, subagents, hooks or MCP configurations into agent homes. Legacy `env/` a
 directories under `~/.local/share/frag/` are neither read nor deleted by frag.
 
 **Native agent homes** (`src/homes.rs`, `Paths::agent_root`, `Paths::claude_json`): frag resolves
-each agent's active home when it is first needed, in order: `CLAUDE_CONFIG_DIR` / `CODEX_HOME` if non-empty, else
-`omarchy-agent-account-home <agent>` (with a 2 s limit; any failure or empty output falls back to
-default), else `~/.claude` / `~/.codex`. Agy always uses `~/.gemini` and ignores both.
-`Paths::claude_json()` returns `~/.claude.json` for the default Claude home and
-`<root>/.claude.json` otherwise. `Paths::with_home` (tests) never reads the environment and never
+each agent's active home when it is first needed, in order: `CLAUDE_CONFIG_DIR` / `CODEX_HOME` if it is an
+absolute path, else `omarchy-agent-account-home <agent>` (with a 2 s limit; any failure, empty or
+relative output falls back to default; `frag doctor` names an ignored relative value), else `~/.claude` / `~/.codex`. Agy always uses `~/.gemini` and ignores both.
+`Paths::claude_json()` returns `~/.claude.json` for the default Claude home without
+`CLAUDE_CONFIG_DIR` and `<root>/.claude.json` otherwise (also when the variable names `~/.claude`). `Paths::with_home` (tests) never reads the environment and never
 runs a helper. frag starts every agent without setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `HOME`.
 
 ## 8. Agent adapters
@@ -382,10 +381,13 @@ summary), and when there are none the answer is one line.
   was last written before it is skipped without a trace; for Agy the newer time of `.db` and
   `.db-wal` counts. When it is written again, frag indexes it whole. `frag import` brings one
   older session by its native id, and it stays; `frag import --list [--all]` shows what there is.
+  A start date ahead of the clock is never changed by itself: indexing says it once per start and
+  `frag doctor` shows it.
 - **Linked sessions**: a transcript whose first user text, or a line of Codex's developer
-  instructions, starts with `[frag:<8 hex>]` belongs to the session of that `agent_links` row. The
-  row gets the native id, the session keeps its title and the line is not stored. An unknown link
-  makes an ordinary session.
+  instructions, starts with `[frag:<8 hex>]` belongs to the session of that `agent_links` row; in
+  the user text the whole handoff line (§9) is required. The row gets the native id, the session
+  keeps its title and the line is not stored. An unknown link or a merely quoted `[frag:…]` makes an
+  ordinary session, which is never shared by its folder.
 - **Paginated Codex threads**: a rollout that says its history is paginated and holds no items is
   not indexed; `frag doctor` lists it as `not readable yet`.
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
@@ -712,15 +714,17 @@ frag doctor [--protected]              # versions, unknown records, own allow ru
 
 ## 16. Shared layer
 
-- `~/.config/frag/` (git, private remote): `AGENTS.md` (shared rules). The shared memory lives in
-  `~/.agents/memory/` (§16.3).
+- The shared rules are the user's `~/.agents/AGENTS.md`; frag never creates or writes it. An
+  `AGENTS.md` left in `~/.config/frag/` is not used any more: while it has text (and the shared
+  file does not link to it) `frag doctor` names it; nothing moves or deletes it. The shared memory
+  lives in `~/.agents/memory/` (§16.3).
 - Rules are not rendered or injected by frag; agents load their own rules and configuration.
 - Only `frag setup` (§16.2) writes into `~/.claude`, `~/.codex` and `~/.gemini`. In `~/.agents` frag
   writes only into `memory/`.
 
 ### 16.1 Settings (`,` in the TUI)
 
-Tabs: Instructions (`AGENTS.md`), Memory (indexed curated notes and episodes, `MEMORY.md` first),
+Tabs: Instructions (`~/.agents/AGENTS.md`, opened in the editor; frag does not create it), Memory (indexed curated notes and episodes, `MEMORY.md` first),
 Workspaces (configured remote team workspaces with URL, role, `auto_publish`, sync timestamp,
 cached note/session/skill counts, synced skill names, instructions preview, `R` sync, and `x`
 leave with confirmation when private removals still wait on the server), Crew
@@ -1275,8 +1279,9 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   an explicit interactive confirmation that lists every native file (D5). There is no `--yes`
   flag and the MCP server exposes no delete tools, so an agent cannot delete sessions on its own.
   Native files move to `~/.local/share/frag/trash/<id>/` and can be restored until purge. Only
-  regular (non-symlink) files whose canonical path stays inside the active Claude or Codex
-  `agent_root` may move, and only the files the user confirmed move: if the session's files changed
+  regular (non-symlink) files whose canonical path stays inside a transcript folder of the active
+  Claude (`projects/`) or Codex (`sessions/`, `archived_sessions/`) home may move (such a folder may
+  itself be a link, as Omarchy makes them for added accounts), and only the files the user confirmed move: if the session's files changed
   while the prompt was open, nothing moves and the user has to confirm the new list.
   When a move crosses filesystems or exclusive rename is unavailable, trash and restore copy
   to a free name and sync the copy before removing the source.

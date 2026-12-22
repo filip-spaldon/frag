@@ -4,6 +4,15 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 
 ## Unreleased
 
+### Fixed
+- Native files of an added Omarchy account (or of linked transcript folders) can be moved to the
+  trash again; only transcript folders are accepted.
+- Settings → Instructions edits `~/.agents/AGENTS.md`, the rules agents read; `frag doctor` names an
+  old `~/.config/frag/AGENTS.md` that is not used any more.
+- A quoted `[frag:…]` line no longer moves a new session into a waiting one.
+- A relative `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is ignored; with `CLAUDE_CONFIG_DIR` set, frag uses
+  the `.claude.json` inside it. `frag doctor` and the index say when frag's start date is in the future.
+
 ### Added
 - `enter` on a session asks which agent opens it (continue, or start with a handoff), with an
   optional first message; `n` starts a new session the same way. The list shows each session's

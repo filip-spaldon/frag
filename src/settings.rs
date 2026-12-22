@@ -526,7 +526,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab) -> Vec<Entry> {
     let c = &paths.config_dir;
     match tab {
         Tab::Instructions => vec![
-            Entry::file("AGENTS.md", "shared rules, every agent", c.join("AGENTS.md")),
+            Entry::file("AGENTS.md", "shared rules, every agent", paths.home.join(".agents/AGENTS.md")),
         ],
         Tab::Memory => raw_memory_entries(paths),
         Tab::Workspaces => Vec::new(),
@@ -593,9 +593,9 @@ pub fn set_keybind(paths: &Paths, cfg: &mut Config, action: KeyAction, spec: Opt
     Ok(())
 }
 
-/// Creates a missing settings file to edit.
-pub fn ensure_file(path: &Path) -> Result<()> {
-    if path.exists() {
+/// Creates a missing settings file to edit, but nothing under `~/.agents`: that is the user's.
+pub fn ensure_file(paths: &Paths, path: &Path) -> Result<()> {
+    if path.exists() || path.starts_with(paths.home.join(".agents")) {
         return Ok(());
     }
     if let Some(d) = path.parent() {
@@ -624,6 +624,9 @@ mod tests {
         let inst = entries(&paths, &cfg, Tab::Instructions);
         assert_eq!(inst.len(), 1);
         assert_eq!(inst[0].name, "AGENTS.md");
+        assert_eq!(inst[0].path.as_deref(), Some(d.path().join(".agents/AGENTS.md").as_path()));
+        ensure_file(&paths, inst[0].path.as_deref().unwrap()).unwrap();
+        assert!(!d.path().join(".agents").exists(), "frag creates nothing there");
         let cfg_entries = entries(&paths, &cfg, Tab::Config);
         assert_eq!(cfg_entries.len(), 2);
         assert_eq!(cfg_entries[0].name, "config.toml");

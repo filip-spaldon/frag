@@ -8,6 +8,7 @@ use super::screen::Screen;
 use super::{Colors, Host, HostInfo, HostKind, RunState, WriteQueue};
 use crate::config::{Config, Paths};
 use crate::ingest;
+use crate::launch::ActiveSessionLock;
 use crate::model::AgentKind;
 use crate::store::Store;
 use anyhow::{Context, Result};
@@ -24,6 +25,8 @@ const DETACH_GRACE: Duration = Duration::from_millis(1500);
 const QUIET_AFTER_WORK: Duration = Duration::from_secs(5);
 /// What a program has between a stop (`SIGTERM`) and `SIGKILL`.
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// Between two looks for the session of an agent that started without one.
+const SESSION_LOOK: Duration = Duration::from_secs(2);
 
 /// What to run, and what the state file says about it.
 pub struct AgentRun {
@@ -177,14 +180,23 @@ impl Drop for Program {
 /// Runs `run.command` in the current folder until it ends. This process is the host: it returns
 /// after the last client has the exit code and the session is indexed.
 pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
-    let guard = super::upgrade_guard(&paths.data_dir)?;
-    let schema = super::schema(&paths.db)?;
     // One program per session and agent: the second start fails here.
     let lock = match (&run.session, run.agent) {
-        (Some(sid), Some(agent)) => Some(crate::launch::ActiveSessionLock::try_acquire_agent(paths, sid, agent)?),
+        (Some(sid), Some(agent)) => Some(ActiveSessionLock::try_acquire_agent(paths, sid, agent)?),
         _ => None,
     };
     let mut host = Host::bind(dir, id)?;
+    let cwd = std::env::current_dir()?;
+    let (pid, start_ticks) = super::own_process()?;
+    let mut info = HostInfo {
+        id: id.into(), kind: HostKind::Agent, pid, start_ticks, session: run.session, link: run.link, agent: run.agent,
+        native: run.native, cwd: cwd.clone(), title: run.title, started_at: crate::model::now_ms(),
+        attached: false, schema: 0, state: RunState::Starting, socket: None,
+    };
+    // Before anything that can take seconds: who started this waits for it.
+    host.publish(&info)?;
+    let guard = super::upgrade_guard(&paths.data_dir)?;
+    info.schema = super::schema(&paths.db)?;
     let mut screen = Screen::new(run.rows, run.cols);
     screen.set_colors(run.colors);
     let (rows, cols) = screen.resize(run.rows, run.cols);
@@ -196,10 +208,9 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
         cmd.env_remove(key);
     }
     pty::attach_slave(cmd.args(args), slave.as_raw_fd());
-    let cwd = std::env::current_dir()?;
-    let scope = run.agent.map(|_| match &run.session {
+    let scope = info.agent.map(|_| match &info.session {
         Some(sid) => crate::sync::Scope::Session(sid.clone()),
-        None => crate::sync::Scope::Folder(cwd.clone()),
+        None => crate::sync::Scope::Folder(cwd),
     });
     if let Some(scope) = scope.clone() {
         crate::sync::before_open(paths, scope);
@@ -207,24 +218,20 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     let program = Program(cmd.spawn().with_context(|| format!("starting {}", program.display()))?);
     // Closed here, so that the master notices when the program closes its side.
     drop(slave);
-    let (pid, start_ticks) = super::own_process()?;
-    let mut info = HostInfo {
-        id: id.into(), kind: HostKind::Agent, pid, start_ticks, session: run.session, link: run.link, agent: run.agent,
-        native: run.native, cwd, title: run.title, started_at: crate::model::now_ms(),
-        attached: false, schema, state: RunState::Works,
-    };
-    host.publish(&info)?;
+    info.state = RunState::Works;
+    host.update(&info);
+    let mut held = SessionLock { paths, id: id.into(), agent: info.agent, native: info.native.clone(), lock, store: None, looked: Instant::now(), failed: false };
     // Uploads the session's turns while the agent works. Dropping `_sync` cancels any in-flight curl.
     let _sync = scope.map(|scope| crate::sync::spawn(paths.clone(), scope));
 
-    let ended_at = serve(&mut host, &mut info, &program, &master, &mut screen)?;
+    let ended_at = serve(&mut host, &mut info, &program, &master, &mut screen, &mut held)?;
     drop((program, master, _sync));
     // Nothing reads a Stop from here on: `SIGTERM` ends the host again.
     // SAFETY: plain syscall that restores the default action.
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
     }
-    drop((guard, lock));
+    drop((guard, held));
     if info.agent.is_some() {
         sync_ended(paths, id, ended_at).context("indexing the session")?;
     }
@@ -232,8 +239,49 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     Ok(())
 }
 
+/// Held while the agent runs its session. A new session is locked as soon as frag knows it, so that
+/// no other start resumes it, whatever became of this host's files.
+struct SessionLock<'a> {
+    paths: &'a Paths,
+    id: String,
+    agent: Option<AgentKind>,
+    native: Option<String>,
+    lock: Option<ActiveSessionLock>,
+    /// Open while the session is not known.
+    store: Option<Store>,
+    looked: Instant,
+    failed: bool,
+}
+
+impl SessionLock<'_> {
+    fn look(&mut self) {
+        let Some(agent) = self.agent.filter(|_| self.lock.is_none() && self.looked.elapsed() >= SESSION_LOOK) else { return };
+        self.looked = Instant::now();
+        match self.take(agent) {
+            Ok(()) => self.failed = false,
+            Err(e) if !self.failed => {
+                eprintln!("frag: locking the session: {e:#}; trying again");
+                self.failed = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn take(&mut self, agent: AgentKind) -> Result<()> {
+        let store = match &self.store {
+            Some(store) => store,
+            None => self.store.insert(Store::open(&self.paths.db)?),
+        };
+        if let Some(session) = crate::running::session_of(store, &self.id, agent, self.native.as_deref())? {
+            self.lock = Some(ActiveSessionLock::try_acquire_agent(self.paths, &session, agent)?);
+            self.store = None;
+        }
+        Ok(())
+    }
+}
+
 /// Runs the terminal and socket together, including stop escalation and final delivery.
-fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &OwnedFd, screen: &mut Screen) -> Result<i64> {
+fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &OwnedFd, screen: &mut Screen, held: &mut SessionLock) -> Result<i64> {
     let fd = master.as_raw_fd();
     let mut activity = Activity::new(Instant::now());
     let mut input = WriteQueue::default();
@@ -247,6 +295,7 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
         let mut fds = [libc::pollfd { fd: if open { fd } else { -1 }, events, revents: 0 }];
         let timeout = if stopped_at.is_some() || !open { 50 } else { 500 };
         let wants = host.poll(&mut fds, input.remaining() >= MAX_PENDING_INPUT, timeout)?;
+        held.look();
         let now = Instant::now();
         if (wants.contains(&ClientMsg::Stop) || stop_requested()) && stopped_at.is_none() {
             stopped_at = Some(now);
@@ -330,9 +379,7 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
         if (state, activity.attached) != (info.state, info.attached) {
             let changed = state != info.state;
             (info.state, info.attached) = (state, activity.attached);
-            if let Err(e) = host.publish(info) {
-                eprintln!("frag: {e:#}");
-            }
+            host.update(info);
             if changed {
                 host.send(&HostMsg::State(state));
             }
@@ -405,11 +452,10 @@ pub(crate) mod tests {
                 session: None, link: Some("9c1e44d0".into()), agent, native: None, title: "stub".into(), rows: 24, cols: 80, colors: Colors::default(),
                 command: ["/bin/sh", "-c", &script].map(OsString::from).to_vec(),
             };
-            let dir = home.path().join("frag");
-            std::fs::create_dir(&dir).unwrap();
+            let dir = crate::host::dir_of(&paths.data_dir).unwrap();
             let thread = std::thread::spawn(move || super::run(&paths, &dir, "h1", run));
             let running = Running { home, thread: Some(thread) };
-            until("the state file", || running.thread.as_ref().unwrap().is_finished() || running.info().is_some());
+            until("the state file", || running.thread.as_ref().unwrap().is_finished() || running.state().is_some_and(|s| s != RunState::Starting));
             running
         }
 
@@ -419,7 +465,7 @@ pub(crate) mod tests {
         }
 
         fn dir(&self) -> std::path::PathBuf {
-            self.here().join("frag")
+            Paths::with_home(self.here()).data_dir.join("run")
         }
 
         fn info(&self) -> Option<HostInfo> {
@@ -458,7 +504,7 @@ pub(crate) mod tests {
             let (master, slave) = raw_terminal(rows, cols);
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             cmd.args(["host::agent::tests::frag_window", "--exact", "--nocapture"])
-                .env("FRAG_TEST_WINDOW", "1").env("HOME", self.here()).env("XDG_RUNTIME_DIR", self.here());
+                .env("FRAG_TEST_WINDOW", "1").env("HOME", self.here()).env_remove("XDG_DATA_HOME");
             pty::attach_slave(&mut cmd, slave.as_raw_fd());
             let mut window = Program(cmd.spawn().unwrap());
             drop(slave);
@@ -647,6 +693,30 @@ pub(crate) mod tests {
         let err = super::run(&paths, home.path(), "h1", run).unwrap_err();
         assert!(format!("{err:#}").contains("starting /nonexistent/agent"), "{err:#}");
         assert!(!file(home.path(), "h1", "sock").exists());
+    }
+
+    #[test]
+    fn a_new_session_is_locked_once_it_is_known() {
+        let mut host = Running::start("while :; do /usr/bin/sleep 1; done", Some(AgentKind::Codex));
+        let paths = Paths::with_home(host.here());
+        let store = Store::open(&paths.db).unwrap();
+        let segment = store.upsert_segment(&crate::store::SegmentUpsert {
+            agent: AgentKind::Codex, native_id: "n1", transcript_path: "n1", cwd: "/p", meta: &Default::default(),
+        }).unwrap();
+        let sid = store.ensure_session_for_segment(&segment).unwrap();
+        assert!(crate::launch::running_agents(&paths, &sid).is_empty());
+        // As a window finds it out.
+        crate::running::record(&store, &crate::running::Start {
+            id: "h1".into(), session: None, agent: AgentKind::Codex, native: Some("n1".into()), cwd: "/p".into(), tab: None,
+            before: Vec::new(), workspace: "personal".into(), started_at: 0, process: None,
+        }).unwrap();
+        until("the lock", || crate::launch::running_agents(&paths, &sid) == [AgentKind::Codex]);
+        // Also when the host is no longer listed.
+        std::fs::remove_file(file(&host.dir(), "h1", "json")).unwrap();
+        assert_eq!(crate::launch::running_agents(&paths, &sid), [AgentKind::Codex]);
+        host.stop();
+        host.end().unwrap();
+        assert!(crate::launch::running_agents(&paths, &sid).is_empty());
     }
 
     #[test]

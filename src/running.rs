@@ -42,6 +42,13 @@ pub struct Start {
     pub before: Vec<String>,
     pub workspace: String,
     pub started_at: i64,
+    /// Pid and start time of its host.
+    pub process: Option<(i32, u64)>,
+}
+
+impl Start {
+    /// Its host lives, also when its files are gone.
+    fn lives(&self) -> bool { self.process.is_some_and(host::lives) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,19 +130,20 @@ impl Running {
             Some(RunState::NeedsYou) => "needs you",
             Some(RunState::Idle) => "idle",
             Some(RunState::Done) => "done in the background",
+            Some(RunState::Starting) => "starting",
             None => "",
         }
     }
 
     pub fn busy(&self) -> bool {
-        matches!(self.state, Some(RunState::Works | RunState::NeedsYou))
+        matches!(self.state, Some(RunState::Works | RunState::NeedsYou | RunState::Starting))
     }
 
     /// The smaller, the more the user wants to see it when a session has two agents.
     pub fn urgency(&self) -> u8 {
         match self.state {
             Some(RunState::NeedsYou) => 0,
-            Some(RunState::Works) => 1,
+            Some(RunState::Works | RunState::Starting) => 1,
             _ if self.attached => 2,
             Some(RunState::Idle) => 3,
             Some(RunState::Done) => 4,
@@ -161,10 +169,11 @@ pub fn natives_in(store: &Store, agent: AgentKind, cwd: &Path) -> Result<Vec<Str
 
 pub fn record(store: &Store, start: &Start) -> Result<()> {
     store.conn.execute(
-        "INSERT OR REPLACE INTO starts(id, session_id, agent, native_id, cwd, tab, before, workspace, started_at, recorded_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        "INSERT OR REPLACE INTO starts(id, session_id, agent, native_id, cwd, tab, before, workspace, started_at, recorded_at, pid, start_ticks)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![start.id, start.session, start.agent.as_str(), start.native, start.cwd.to_string_lossy(), start.tab,
-            serde_json::to_string(&start.before)?, start.workspace, start.started_at, now_ms()],
+            serde_json::to_string(&start.before)?, start.workspace, start.started_at, now_ms(),
+            start.process.map(|p| p.0), start.process.map(|p| p.1 as i64)],
     )?;
     Ok(())
 }
@@ -172,7 +181,7 @@ pub fn record(store: &Store, start: &Start) -> Result<()> {
 /// Every record with the time it was written.
 fn starts(store: &Store) -> Result<Vec<(Start, i64)>> {
     let mut query = store.conn.prepare(
-        "SELECT id, session_id, agent, native_id, cwd, tab, before, workspace, started_at, recorded_at
+        "SELECT id, session_id, agent, native_id, cwd, tab, before, workspace, started_at, recorded_at, pid, start_ticks
          FROM starts ORDER BY recorded_at DESC")?;
     let rows = query.query_map([], |row| {
         let agent: String = row.get(2)?;
@@ -187,6 +196,7 @@ fn starts(store: &Store) -> Result<Vec<(Start, i64)>> {
             before: serde_json::from_str(&before).unwrap_or_default(),
             workspace: row.get(7)?,
             started_at: row.get(8)?,
+            process: row.get::<_, Option<i32>>(10)?.zip(row.get::<_, Option<i64>>(11)?.map(|ticks| ticks as u64)),
         })).transpose()?, row.get::<_, i64>(9)?))
     })?;
     let mut found = Vec::new();
@@ -208,6 +218,24 @@ fn of_native(store: &Store, agent: AgentKind, native: &str) -> Result<Option<Str
     Ok(store.conn.query_row(
         "SELECT session_id FROM segments WHERE agent=?1 AND native_id=?2 AND session_id IS NOT NULL",
         params![agent.as_str(), native], |row| row.get(0)).optional()?)
+}
+
+/// The session the agent of a host runs, once frag knows it: by its record, or by its native session.
+pub fn session_of(store: &Store, id: &str, agent: AgentKind, native: Option<&str>) -> Result<Option<String>> {
+    let (session, found) = store.conn.query_row("SELECT session_id, native_id FROM starts WHERE id=?1", [id],
+        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))).optional()?.unwrap_or_default();
+    match (session, found.as_deref().or(native)) {
+        (None, Some(native)) => of_native(store, agent, native),
+        (session, _) => Ok(session),
+    }
+}
+
+/// Whether a host runs this native session already, also one frag no longer lists.
+pub fn runs_native(store: &Store, hosts: &[HostInfo], agent: AgentKind, native: &str) -> Result<bool> {
+    let listed = |id: &str| hosts.iter().any(|h| h.id == id);
+    Ok(hosts.iter().any(|h| h.kind == HostKind::Agent && h.agent == Some(agent) && h.native.as_deref() == Some(native))
+        || starts(store)?.iter().any(|(s, _)| s.tab.is_none() && s.agent == agent && s.native.as_deref() == Some(native)
+            && (listed(&s.id) || s.lives())))
 }
 
 /// The start runs this session: by its record, or by its native session.
@@ -266,7 +294,7 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
     let mut gone = Vec::new();
     records.retain(|(start, at)| {
         let there = match (&start.tab, tabs) {
-            (None, _) => hosts.is_none() || listed.iter().any(|h| h.id == start.id),
+            (None, _) => hosts.is_none() || start.lives() || listed.iter().any(|h| h.id == start.id),
             (Some(_), None) => true,
             (Some(_), Some(tabs)) => *at >= tabs.asked_at
                 || tabs.list.iter().any(|t| t.pane == start.id && t.agent.is_none_or(|a| a == start.agent)),
@@ -284,7 +312,7 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
     let (mut running, crews) = (Vec::new(), crew::db::states(&store.conn)?);
     for host in listed {
         let crew = host.session.as_ref().filter(|_| host.kind == HostKind::Crew).and_then(|session| crews.get(session).copied());
-        // One without a state belongs to another database.
+        // One without a state runs a session that is gone from the database.
         if host.kind == HostKind::Crew && crew.is_none() { continue; }
         running.extend(Running::of_host(host).map(|r| Running { crew, state: crew.map(Into::into).or(r.state), ..r }));
     }
@@ -411,7 +439,7 @@ pub(crate) mod tests {
         HostInfo {
             id: id.into(), kind: HostKind::Agent, pid, start_ticks, session: session.map(str::to_string), link: None,
             agent: Some(agent), native: None, cwd: cwd.into(), title: "stub".into(), started_at: 10_000,
-            attached: false, schema: 1, state: RunState::Works,
+            attached: false, schema: 1, state: RunState::Works, socket: None,
         }
     }
 
@@ -424,7 +452,7 @@ pub(crate) mod tests {
     pub(crate) fn recorded(store: &Store, info: &HostInfo) {
         record(store, &Start {
             id: info.id.clone(), session: info.session.clone(), agent: info.agent.unwrap(), native: info.native.clone(),
-            cwd: info.cwd.clone(), tab: None, before: Vec::new(), workspace: "personal".into(), started_at: info.started_at,
+            cwd: info.cwd.clone(), tab: None, before: Vec::new(), workspace: "personal".into(), started_at: info.started_at, process: None,
         }).unwrap();
     }
 
@@ -477,7 +505,7 @@ pub(crate) mod tests {
         native(&store, AgentKind::Codex, "earlier", &cwd, 20_000);
         record(&store, &Start {
             id: "h1".into(), session: None, agent: AgentKind::Codex, native: None, cwd: cwd.clone(), tab: None,
-            before: natives_in(&store, AgentKind::Codex, &cwd).unwrap(), workspace: "personal".into(), started_at: 10_000,
+            before: natives_in(&store, AgentKind::Codex, &cwd).unwrap(), workspace: "personal".into(), started_at: 10_000, process: None,
         }).unwrap();
         assert_eq!(sessions(&store, &dir), [None]);
         native(&store, AgentKind::Codex, "one", &cwd, 20_000);
@@ -498,11 +526,35 @@ pub(crate) mod tests {
         assert_eq!(sessions(&store, &dir), [None, None]);
     }
 
+    #[test]
+    fn a_start_stays_while_its_host_lives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let (pid, ticks) = host::own_process().unwrap();
+        let start = |id: &str, process| record(&store, &Start {
+            id: id.into(), session: None, agent: AgentKind::Codex, native: None, cwd: tmp.path().into(), tab: None,
+            before: Vec::new(), workspace: "personal".into(), started_at: 10_000, process,
+        }).unwrap();
+        start("lives", Some((pid, ticks)));
+        start("ended", Some((pid, ticks + 1)));
+        store.conn.execute("UPDATE starts SET recorded_at=0", []).unwrap();
+        collect(&store, Some(&tmp.path().join("hosts")), None).unwrap();
+        let ids: Vec<String> = starts(&store).unwrap().into_iter().map(|(start, _)| start.id).collect();
+        assert_eq!(ids, ["lives"]);
+        // What appears then is found by the record alone.
+        assert_eq!(session_of(&store, "lives", AgentKind::Codex, None).unwrap(), None);
+        let sid = native(&store, AgentKind::Codex, "n1", tmp.path(), 20_000);
+        store.conn.execute("UPDATE starts SET native_id='n1'", []).unwrap();
+        assert_eq!(session_of(&store, "lives", AgentKind::Codex, None).unwrap(), Some(sid));
+        assert!(runs_native(&store, &[], AgentKind::Codex, "n1").unwrap());
+        assert!(!runs_native(&store, &[], AgentKind::Agy, "n1").unwrap());
+    }
+
     /// A herdr tab frag opened for a new session, without a native session yet.
     fn new_tab(store: &Store, id: &str, cwd: &Path) {
         record(store, &Start {
             id: id.into(), session: None, agent: AgentKind::Codex, native: None, cwd: cwd.into(), tab: Some("w1:t1".into()),
-            before: Vec::new(), workspace: "personal".into(), started_at: 10_000,
+            before: Vec::new(), workspace: "personal".into(), started_at: 10_000, process: None,
         }).unwrap();
     }
 

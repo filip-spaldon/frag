@@ -486,6 +486,27 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     Ok(())
 }
 
+/// Indexes as every other part of frag does: a new session gets its workspace at its first read or
+/// never. Returns the new items and the sessions the `changed` transcripts belong to.
+fn read_changed(ctx: &mut Ctx, changed: &std::collections::BTreeSet<PathBuf>) -> Result<(usize, std::collections::BTreeSet<String>)> {
+    // `frag watch` runs for weeks: a team can have been joined since.
+    match Config::load(&ctx.paths) {
+        Ok(cfg) => ctx.cfg = cfg,
+        Err(e) => eprintln!("frag: {e:#}; the settings read before still count"),
+    }
+    let report = ingest::run(&ctx.store, &ctx.paths, &ctx.cfg, false)?;
+    for e in &report.errors {
+        eprintln!("frag: {e}");
+    }
+    let mut sessions = std::collections::BTreeSet::new();
+    if report.files_changed > 0 {
+        for p in changed {
+            sessions.extend(ctx.store.segment_by_path(&p.to_string_lossy())?.and_then(|seg| seg.session_id));
+        }
+    }
+    Ok((report.items_inserted, sessions))
+}
+
 pub fn watch() -> Result<()> {
     use notify::{RecursiveMode, Watcher};
     use std::collections::{BTreeSet, HashMap};
@@ -527,13 +548,14 @@ pub fn watch() -> Result<()> {
             println!("watching {}", r.display());
         }
     }
-    let noise_res = crate::noise::compile(&ctx.cfg.noise.extra_patterns);
     let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
     let mut pending_mem = false;
     let mut last_activity: HashMap<String, Instant> = HashMap::new();
     let idle_limit = Duration::from_secs(300);
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
+            // Reading the files is no change.
+            Ok(Ok(ev)) if ev.kind.is_access() => continue,
             Ok(Ok(ev)) => {
                 for p in ev.paths {
                     if p.extension().is_some_and(|e| e == "md") && (p.starts_with(&mem_dir) || p.starts_with(&ep_dir)) {
@@ -550,24 +572,18 @@ pub fn watch() -> Result<()> {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("watcher stopped"),
         }
-        for p in std::mem::take(&mut pending) {
-            let Some((kind, _)) = roots.iter().find(|(_, r)| p.starts_with(r)) else { continue };
-            if !p.exists() {
-                continue;
-            }
-            let ad = adapters::adapter(*kind, &ctx.paths);
-            match ingest::ingest_file_with(&ctx.store, ad.as_ref(), &p, &noise_res) {
-                Ok(r) if r.changed => {
-                    println!("{} ingested {} (+{} items)", chrono::Local::now().format("%H:%M:%S"), p.display(), r.items_inserted);
-                    if ctx.cfg.memory.auto_capture
-                        && let Ok(Some(seg)) = ctx.store.segment_by_path(&p.to_string_lossy())
-                        && let Some(sid) = seg.session_id
-                    {
-                        last_activity.insert(sid, Instant::now());
+        let changed = std::mem::take(&mut pending);
+        if changed.iter().any(|p| roots.iter().any(|(_, r)| p.starts_with(r))) {
+            match read_changed(&mut ctx, &changed) {
+                Ok((items, sessions)) => {
+                    if !sessions.is_empty() {
+                        println!("{} indexed {} (+{items} items)", chrono::Local::now().format("%H:%M:%S"), sessions.iter().map(|s| short(s)).collect::<Vec<_>>().join(", "));
+                    }
+                    if ctx.cfg.memory.auto_capture {
+                        last_activity.extend(sessions.into_iter().map(|sid| (sid, Instant::now())));
                     }
                 }
-                Ok(_) => {}
-                Err(e) => eprintln!("frag: {}: {e:#}", p.display()),
+                Err(e) => eprintln!("frag: index: {e:#}"),
             }
         }
         if pending_mem {
@@ -1113,11 +1129,6 @@ fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
     }
     let tokens = config::load_workspace_tokens(&ctx.paths);
     for ws in &ctx.cfg.workspaces.remote {
-        let active = if ctx.cfg.workspaces.active.eq_ignore_ascii_case(&ws.name) {
-            "*"
-        } else {
-            " "
-        };
         let tok_state = if tokens.get(&ws.name).is_some_and(|t| !t.trim().is_empty()) {
             "token:ok"
         } else {
@@ -1127,7 +1138,7 @@ fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
         let projects = if ws.projects.is_empty() { "-".to_string() } else { ws.projects.join(",") };
         writeln!(
             out,
-            "{active} {:<16} role={:<5} publish={:<6} {tok_state:<13} topics={:<16} projects={:<16} {}",
+            "{:<16} role={:<5} publish={:<6} {tok_state:<13} topics={:<16} projects={:<16} {}",
             plain(&ws.name),
             plain(&ws.role),
             ws.auto_publish.as_str(),
@@ -1901,6 +1912,40 @@ mod tests {
         assert!(format!("{err:#}").contains("offline-ws"), "{err:#}");
         let synced = std::fs::read_to_string(workspace::workspace_instructions_path(&paths, "online-ws")).unwrap();
         assert!(synced.contains("Online synced rule."), "{synced}");
+    }
+
+    #[test]
+    fn what_watch_reads_first_goes_to_the_team_of_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open(&paths.db).unwrap();
+        // The team is joined while `frag watch` runs.
+        let mut ctx = Ctx { cfg: Config::load(&paths).unwrap(), paths: paths.clone(), store };
+        let ws = config::RemoteWorkspaceCfg {
+            name: "eng".into(), url: "http://127.0.0.1:1".into(), role: "rw".into(), projects: vec!["app".into()],
+            allow_insecure_http: true, ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        let meta = workspace::WorkspaceRuntimeMeta {
+            joined_at: Some(now_ms() - 3_600_000), server_id: Some("server".into()), actor: Some("ann".into()), ..Default::default()
+        };
+        workspace::save_workspace_state(&paths, "eng", meta).unwrap();
+        ctx.store.set_index_since(0).unwrap();
+
+        let id = "0190b000-0000-7000-8000-000000000001";
+        let file = paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        let turn = json!({"type": "user", "uuid": "u1", "timestamp": at, "cwd": dir.path().join("app"),
+            "message": {"role": "user", "content": "fix the pelican"}});
+        std::fs::write(&file, format!("{turn}\n")).unwrap();
+        let changed = std::collections::BTreeSet::from([file]);
+        let (items, sessions) = read_changed(&mut ctx, &changed).unwrap();
+        assert_eq!((items, sessions.len()), (1, 1));
+        let session = ctx.store.session(sessions.first().unwrap()).unwrap();
+        assert_eq!((session.workspace.as_str(), session.share_mode.as_str()), ("eng", "ro"));
+        assert_eq!(read_changed(&mut ctx, &changed).unwrap(), (0, Default::default()), "nothing new");
     }
 
     #[test]

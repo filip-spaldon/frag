@@ -2815,7 +2815,8 @@ mod tests {
     fn start(t: &Team, plan: &open::OpenPlan, meanwhile: impl FnOnce()) -> Result<crate::host::HostInfo> {
         open::start(&t.paths, &t.store, &t.cfg, plan, (24, 80), |_, cwd| {
             meanwhile();
-            Ok(crate::running::tests::info("h1", None, plan.agent, cwd))
+            // It ends at once.
+            Ok(crate::host::HostInfo { start_ticks: 1, ..crate::running::tests::info("h1", None, plan.agent, cwd) })
         })
     }
 

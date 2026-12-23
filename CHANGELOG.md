@@ -87,7 +87,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 
 ### Added
 - Crew jobs warn before starting when live quota exceeds 95%, with options to use another agent once, go on or wait.
-- Crews with recorded file changes get one memory pass at finish or after 30 idle minutes. Personal and private notes stay local.
+- Crews with recorded file changes get one memory pass at finish or after 30 idle minutes, unless `[memory]` has
+  `auto_capture = false` or `llm_extract` other than `"auto"`. Personal and private notes stay local.
 - Crew slash commands and Coordinator skills: typing `/` in the crew window shows frag's commands
   (`/mode`, `/roles`, `/changes`, `/stop`) first and then the Coordinator agent's live skills above
   the input (`↑↓`, `tab`, `enter`, `esc`; `/ Commands` hint). Live protocol skills are published
@@ -158,9 +159,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   card answered with `1`, `2` or `3`, and what was left open stays listed until it is solved or you dismiss it. A command
   whose process ended meanwhile is named as unknown and never sent twice.
 - A crew works in a process of its own: it goes on when frag or the terminal closes, ends after 30 idle minutes, and the next
-  message starts it again. The open dialog has a row `Crew` (`tab` crew, `shift+tab` mode); `enter` on a crew shows its
+  message starts it again. The open dialog has a row `Crew` (`←→` crew, `shift+tab` mode); `enter` on a crew shows its
   window, in herdr in a tab that reports the crew's state. A desktop notification says when a crew
-  needs you, has answered or is paused, unless a window shows it. In the open dialog `tab` on an agent goes to the message.
+  needs you, has answered or is paused, unless a window shows it. In the open dialog `tab` on a row goes to the message.
 - The five crew modes mean the same in Claude, Codex and Agy: frag decides before every tool. Settings → Crew and
   `frag doctor` list the user's own allow rules of Codex and Agy that no mode can stop, with a warning for those that
   publish or delete.
@@ -223,6 +224,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   in `README.md`.
 
 ### Changed
+- Without `[frag] agents` in `config.toml` frag offers every installed one of Claude, Codex and Antigravity (was Claude
+  and Codex). A list of your own stays as it is.
+- `[workspaces] active` is no longer used, and `frag workspace ls` marks no line with it. Detail lost the column
+  `Started as`.
 - Memory notes now live in `~/.agents/memory`, shared by all agents (was `~/.config/frag/memory`).
   Older notes show up after `frag memory merge --apply`.
 - Sharing a session never waits for the server. Only the dialog is sent.

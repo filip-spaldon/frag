@@ -300,7 +300,7 @@ mod tests {
         let linked = record(&store, agent, None, cwd, &[], 900).unwrap();
         crate::running::record(&store, &crate::running::Start {
             id: "run".into(), session: None, agent, native: None, cwd: cwd.to_owned(),
-            tab: None, before: vec![], workspace: "personal".into(), started_at: 900,
+            tab: None, before: vec![], workspace: "personal".into(), started_at: 900, process: None,
         }).unwrap();
         runs(&store, linked, "run").unwrap();
 

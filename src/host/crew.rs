@@ -42,25 +42,40 @@ impl From<State> for RunState {
 /// Runs a crew until it is stopped or has rested for a while. This process is the host.
 pub fn run(paths: &Paths, dir: &Path, id: &str, session: &str) -> Result<()> {
     let _guard = super::upgrade_guard(&paths.data_dir)?;
+    let (host, info) = bind(paths, dir, id, session)?;
     // Holds the lock of the session: a second host of a crew fails here.
     let runner = Runner::restore(Store::open(&paths.db)?, paths, session)?;
-    serve(paths, dir, id, runner, IDLE, Notifier::default())
+    serve_on(host, info, paths, dir, runner, IDLE, Notifier::default())
 }
 
-pub(crate) fn serve(paths: &Paths, dir: &Path, id: &str, mut runner: Runner, idle: Duration, mut notifier: Notifier) -> Result<()> {
+/// Listed from here on: writing down what an earlier host left can take a while.
+fn bind(paths: &Paths, dir: &Path, id: &str, session: &str) -> Result<(Host, HostInfo)> {
+    let store = Store::open(&paths.db)?;
+    let row = store.session(session)?;
+    let host = Host::bind(dir, id)?;
+    let (pid, start_ticks) = super::own_process()?;
+    let agent = db::load(&store.conn, session)?.def.roles[COORDINATOR].agent;
+    let info = HostInfo {
+        id: id.into(), kind: HostKind::Crew, pid, start_ticks, session: Some(session.into()), link: None, agent: Some(agent),
+        native: None, cwd: row.cwd.into(), title: row.title, started_at: crate::model::now_ms(), attached: false,
+        schema: super::schema(&paths.db)?, state: RunState::Starting, socket: None,
+    };
+    host.publish(&info)?;
+    Ok((host, info))
+}
+
+#[cfg(test)]
+pub(crate) fn serve(paths: &Paths, dir: &Path, id: &str, runner: Runner, idle: Duration, notifier: Notifier) -> Result<()> {
+    let (host, info) = bind(paths, dir, id, runner.session())?;
+    serve_on(host, info, paths, dir, runner, idle, notifier)
+}
+
+fn serve_on(mut host: Host, mut info: HostInfo, paths: &Paths, dir: &Path, mut runner: Runner, idle: Duration, mut notifier: Notifier) -> Result<()> {
     let session = runner.session().to_owned();
     // A connection of its own: `data_version` tells only of changes by others.
     let store = Store::open(&paths.db)?;
-    let row = store.session(&session)?;
-    let mut host = Host::bind(dir, id)?;
-    let (pid, start_ticks) = super::own_process()?;
-    let agent = db::load(&store.conn, &session)?.def.roles[COORDINATOR].agent;
-    let info = HostInfo {
-        id: id.into(), kind: HostKind::Crew, pid, start_ticks, session: Some(session.clone()), link: None, agent: Some(agent),
-        native: None, cwd: row.cwd.into(), title: row.title, started_at: crate::model::now_ms(), attached: false,
-        schema: super::schema(&paths.db)?, state: runner.now().into(),
-    };
-    host.publish(&info)?;
+    info.state = runner.now().into();
+    host.update(&info);
     // Uploads the crew's turns while it works. Never waited for: a host ends without it.
     let _sync = crate::sync::spawn(paths.clone(), crate::sync::Scope::Session(session.clone()));
     let ended = work(&mut host, info, &store, &mut runner, idle, &mut |state| {
@@ -90,7 +105,7 @@ fn work(host: &mut Host, mut info: HostInfo, store: &Store, runner: &mut Runner,
         let state = RunState::from(runner.now());
         if state != info.state {
             info.state = state;
-            host.publish(&info)?;
+            host.update(&info);
         }
         told(runner.now())?;
         if runner.now() == State::Done && previous != Some(State::Done) { runner.memory_pass()?; }
@@ -124,9 +139,12 @@ fn open_shown(dir: &Path, session: &str, create: bool) -> std::io::Result<File> 
 
 /// Held by a window while it shows a crew: no notification is needed then.
 pub fn show(dir: &Path, session: &str) -> Result<File> {
-    let file = open_shown(dir, session, true)?;
-    file.lock_shared()?;
-    Ok(file)
+    loop {
+        let file = open_shown(dir, session, true)?;
+        file.lock_shared()?;
+        // Else it was cleaned away meanwhile: a new one is needed.
+        if launch::still_at(&file, &shown_path(dir, session)) { return Ok(file); }
+    }
 }
 
 fn shown(dir: &Path, session: &str) -> bool {
@@ -137,9 +155,13 @@ fn shown(dir: &Path, session: &str) -> bool {
     }
 }
 
-/// The host that runs a crew now.
+/// The host that runs a crew now. One that starts takes no command yet.
 pub fn find(dir: &Path, session: &str) -> Option<HostInfo> {
-    super::list(dir).into_iter().find(|host| host.kind == HostKind::Crew && host.session.as_deref() == Some(session))
+    of(dir, session).find(|host| host.state != RunState::Starting)
+}
+
+fn of(dir: &Path, session: &str) -> impl Iterator<Item = HostInfo> {
+    super::list(dir).into_iter().filter(move |host| host.kind == HostKind::Crew && host.session.as_deref() == Some(session))
 }
 
 /// Starts the host of a crew. Windows keep it, so that a test can put another one there.
@@ -173,8 +195,10 @@ impl<'a> Crews<'a> {
         if self.runs(session) { return Ok(()); }
         let Err(error) = (self.spawn)(&["crew".into(), session.into()]) else { return Ok(()) };
         // Another window can have started it at the same moment.
-        let end = Instant::now() + OTHER_START;
-        while launch::is_session_active(self.paths, session) && Instant::now() < end {
+        let begun = Instant::now();
+        while launch::is_session_active(self.paths, session)
+            && begun.elapsed() < if of(self.dir, session).next().is_some() { super::READY_WAIT } else { OTHER_START }
+        {
             if self.runs(session) { return Ok(()); }
             std::thread::sleep(LOOK);
         }

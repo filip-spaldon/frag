@@ -121,6 +121,8 @@ fn setup_without_a_terminal_prints_the_plan_and_exits_1() {
     }
     let config = root.path().join("home/.codex/config.toml");
     fs::write(&config, "model = \"gpt-6\"\n").unwrap();
+    // Without a list of its own frag offers the agents it finds; this one is never started.
+    fs::copy("/bin/true", root.path().join("bin/codex")).unwrap();
     let before = tree_fingerprint(root.path());
     let out = frag_cmd(root.path()).arg("setup").output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");

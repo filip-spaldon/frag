@@ -69,6 +69,15 @@ it never changes an agent's transcripts or databases.
 
 Rules files are yours: setup only names agents that do not read `~/.agents/AGENTS.md`.
 
+### Completion for zsh
+
+```sh
+frag completions zsh --install     # --uninstall takes it back out
+```
+
+Then `tab` completes commands, options, sessions and crews with their names, agents and workspaces. frag asks before it
+changes `.zshrc`, which is needed only if zsh has no folder of yours for completions.
+
 ### Mouse and clipboard
 
 Mouse input is on by default. Click a session to select it and double-click to open it. Click

@@ -2,6 +2,7 @@
 
 mod adapters;
 mod cli;
+mod completions;
 mod config;
 mod catalog;
 pub mod crew;
@@ -193,6 +194,22 @@ enum Cmd {
         /// Take back what setup added
         #[arg(long)]
         undo: bool,
+    },
+    /// Completion for zsh: commands, options, sessions, crews and workspaces
+    Completions {
+        shell: completions::Shell,
+        /// Put it where zsh looks; asks before it changes .zshrc
+        #[arg(long, conflicts_with = "uninstall")]
+        install: bool,
+        /// Take it back out
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// What can stand at the cursor; asked by the completion of the shell
+    #[command(hide = true)]
+    Complete {
+        #[arg(last = true)]
+        words: Vec<String>,
     },
     /// One running agent or crew; started by frag itself (`host::spawn`)
     #[command(hide = true)]
@@ -562,6 +579,8 @@ pub fn run() -> Result<()> {
         Some(Cmd::Reset { plan, backup }) => reset::cmd(plan, backup.as_deref()),
         Some(Cmd::Watch) => cli::watch(),
         Some(Cmd::Setup { undo }) => setup::cmd(undo),
+        Some(Cmd::Completions { shell, install, uninstall }) => completions::run(shell, install, uninstall),
+        Some(Cmd::Complete { words }) => completions::complete(Cli::command(), &words),
         Some(Cmd::Host { dir, id, cmd }) => match cmd {
             HostCmd::Agent { session, link, agent, native, rows, cols, colors, command } => {
                 let agent = agent.map(|a| model::AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}'"))).transpose()?;

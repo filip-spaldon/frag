@@ -798,8 +798,19 @@ frag session pull <snapshot> --workspace W   # a private copy of a teammate's se
 frag server init [--dir D] [--external-pg]
                                        # generate docker-compose.yml and 0600 .env for frag-server
 frag mcp                               # MCP server for the agents (stdio): history, memory, briefs
+frag completions zsh [--install|--uninstall]  # completion for zsh (below)
 frag doctor [--protected]              # versions, unknown records, own allow rules, protected-path checksums
 ```
+
+**Completion** (`src/completions.rs`). `frag completions zsh` prints a small `_frag`, which calls the hidden
+`frag complete -- WORDS` at each tab. Commands, options and fixed values come from frag's own command line, so the file
+never needs a new version; sessions (the 200 used last; for `reopen` archived and trashed ones), crews, crew names, agents
+and workspaces come from the database and the config, which are only read: nothing is created, indexed or waited for, and
+what cannot be read offers nothing. `--install` asks an interactive zsh for `fpath` and writes the file to the first
+folder in it that is named like one for completions and lies right beside `.zshrc` or in `~/.zsh`, `~/.config/zsh` or
+`~/.local/share/zsh`, so not in a plugin's or a framework's; else to
+`$XDG_DATA_HOME/zsh/site-functions`, and then a line at the top of `.zshrc` is needed, added only after a `y` and with a
+backup. `--uninstall` removes both. A `_frag` that frag did not write is never touched.
 
 ## 16. Shared layer
 
@@ -1648,7 +1659,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     scanned whole and is at least `Outside`, so it is a card and never left to the agent in `auto`.
     A **script** is read first (up to 32 KiB, more is `Unclear`; a built program is not): publishing, deleting or
     starting an agent in its text makes it `Sensitive`, and so do such words behind it; a path outside makes it
-    `Outside`. In a crew of the home folder, where nearly every file is in the "project", a script stays `Unclear`.
+    `Outside`, also behind a link. One that an earlier command of the line may write is `Unclear`. In a crew of the home folder, where nearly every file is in the "project", a script stays `Unclear`.
     `$?` may stand in a word that `echo` prints.
   - **Everything else** is at best `Unclear`. A deliberately crude word scan, blind to quoting, can only
     make it stricter: `Outside` for network programs, package installs, git commands that write and

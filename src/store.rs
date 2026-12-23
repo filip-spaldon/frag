@@ -418,6 +418,18 @@ fn needs_schema(conn: &Connection) -> Result<bool> {
 }
 
 impl Store {
+    /// For a look only: makes and changes nothing, and waits for nobody.
+    pub fn open_to_read(path: &Path) -> Result<Self> {
+        let db = DatabaseFile::resolve(path, false)?;
+        // As in `DatabaseFile::needs_schema`: a plain read-only connection can leave a WAL behind.
+        let mut wal = db.path.clone().into_os_string();
+        wal.push("-wal");
+        let conn = db.connect_uri(if Path::new(&wal).try_exists()? { "readonly_shm=1" } else { "immutable=1" })?;
+        ensure!(!needs_schema(&conn)?, "the database is empty");
+        conn.busy_timeout(std::time::Duration::from_millis(200))?;
+        Ok(Store { conn })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         use rusqlite::OpenFlags;
         let db = DatabaseFile::resolve(path, true)?;

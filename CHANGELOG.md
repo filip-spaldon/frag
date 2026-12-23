@@ -43,6 +43,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
   only, filtered for secrets, also after working offline. `p` makes one private and removes it from the server. A
   teammate's session opens as a session of your own that starts with a handoff. Agents get a short project brief,
   search the team's sessions and read the team's skills. Crews are shared read-only.
+- `frag completions zsh --install`: `tab` completes commands, options, sessions, crews, agents and workspaces.
 - MCP tools `session_handoff`, `project_brief` and `skill_read`; `history_search` lists sessions without a query and
   covers teammates' sessions with `scope: "team"`.
 - `frag reset` starts from zero: it sets the old database aside and deletes what earlier versions left in frag's own

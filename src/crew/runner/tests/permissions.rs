@@ -421,17 +421,35 @@ fn edits_outside_the_project_are_quiet_in_auto_where_something_stands_behind_the
     }
 }
 
-/// Claude judges the loading of a skill in auto, as it does outside frag. What the skill does then is judged step by step.
+/// Claude judges the loading of the user's own skills in auto, as it does outside frag. What the skill does then is judged step by step.
 #[test]
 fn a_skill_is_left_to_the_check_of_claude_in_auto_only() {
-    let skill = || OwnedKind::Skill("frontend-design".into());
+    let skill = || OwnedKind::Skill("frontend-design for the page".into());
+    let install = |crew: &Crew, folder: &str, text: &str| {
+        let folder = crew.paths.home.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), text).unwrap();
+    };
     for (agent, mode, asked) in [(AgentKind::Claude, Mode::Auto, false), (AgentKind::Claude, Mode::Edits, true), (AgentKind::Claude, Mode::Ask, true), (AgentKind::Codex, Mode::Auto, true), (AgentKind::Agy, Mode::Auto, true)] {
         let mut def = crew_without_checks(mode);
         def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
         let mut crew = Crew::with(def);
+        install(&crew, ".claude/plugins/cache/shop/frontend-design/1.0/skills/frontend-design", "# Design\n```sh\nls\n```\n");
         assert_eq!(asks(&mut crew, skill()), asked, "{agent:?} {mode:?}");
         if asked { crew.deny("no"); } else { assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Agent)); }
     }
+    let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+    install(&crew, ".claude/skills/own", "Read the files.");
+    install(&crew, ".claude/skills/runs", "State: !`git status`");
+    install(&crew, ".claude/skills/block", "```!\ngit status\n```");
+    assert!(!asks(&mut crew, OwnedKind::Skill("own".into())));
+    for name in ["runs", "block", "unknown", "../own", "", "other:own"] {
+        assert!(asks(&mut crew, OwnedKind::Skill(name.into())), "{name}");
+        crew.deny("no");
+    }
+    // The project has one with the same name.
+    fs::create_dir_all(crew.project.join(".claude/skills/own")).unwrap();
+    assert!(asks(&mut crew, OwnedKind::Skill("own".into())));
 }
 
 /// The folders of a build come back with the next one, but only Claude looks at what it deletes.

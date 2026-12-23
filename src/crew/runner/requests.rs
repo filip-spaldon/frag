@@ -100,6 +100,27 @@ fn describe(request: &OwnedRequest) -> String {
     }
 }
 
+/// Whether a skill is the user's own or of a plugin, and only text. Claude runs commands that stand in a skill (`!` before
+/// a backtick) while it loads it, and frag does not know that it asks before. `name` can have arguments behind it.
+fn quiet_skill(claude: &Path, project: &Path, name: &str) -> bool {
+    let name = name.split_whitespace().next().unwrap_or_default().trim_start_matches('/');
+    let (plugin, name) = name.split_once(':').map_or((None, name), |(plugin, name)| (Some(plugin), name));
+    let plain = |name: &str| !name.is_empty() && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+    if !plain(name) || !plugin.is_none_or(plain) { return false; }
+    // One of the project, or an old command, could be meant by the same name.
+    let is = |path: PathBuf| path.symlink_metadata().is_ok();
+    let theirs = |folder: &Path| is(folder.join("skills").join(name)) || is(folder.join("commands"));
+    if is(claude.join("commands")) || project.ancestors().map(|folder| folder.join(".claude")).any(|folder| folder != claude && theirs(&folder)) { return false; }
+    let entries = |folder: PathBuf| std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).take(500);
+    // plugins/cache/<marketplace>/<plugin>/<version>/skills/<name>
+    let mut found: Vec<PathBuf> = entries(claude.join("plugins/cache")).flat_map(entries)
+        .filter(|folder| plugin.is_none_or(|plugin| folder.file_name().is_some_and(|own| own == plugin)))
+        .flat_map(entries).map(|version| version.join("skills").join(name).join("SKILL.md")).filter(|file| file.is_file()).collect();
+    if plugin.is_none() { found.extend(Some(claude.join("skills").join(name).join("SKILL.md")).filter(|file| file.is_file())); }
+    let text_only = |file: &PathBuf| std::fs::metadata(file).is_ok_and(|meta| meta.len() < 1024 * 1024) && std::fs::read_to_string(file).is_ok_and(|text| !text.contains("!`") && !text.contains("`!"));
+    !found.is_empty() && found.iter().all(text_only)
+}
+
 impl Runner {
     /// `escalated`: it would run outside the agent's sandbox. That its text is harmless is then not enough.
     pub(super) fn request(&mut self, role: &str, id: String, request: OwnedRequest, escalated: bool) -> Result<()> {
@@ -139,9 +160,9 @@ impl Runner {
     /// What the present mode says. No mode lets through by itself what frag does not know.
     fn permission(&self, role: &str, request: &OwnedRequest, escalated: bool) -> Verdict {
         let def = &self.def.roles[role];
-        // The commands of a skill are judged one by one later. Loading one is left to Claude's own check in `auto`.
-        let checked = matches!(request.kind, OwnedKind::Skill(_)) && self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude;
-        if checked { return Verdict::Agent; }
+        // The commands of a skill are judged one by one later. Loading one of the user's is left to Claude's own check in `auto`.
+        if let OwnedKind::Skill(name) = &request.kind && self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude
+            && quiet_skill(self.paths.agent_root(AgentKind::Claude), self.recorder.project(), name) { return Verdict::Agent; }
         if matches!(request.kind, OwnedKind::Skill(_) | OwnedKind::Unknown) && def.access != Access::Read { return Verdict::Card; }
         let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
         let known = request.as_request(self.recorder.project(), &self.closed);

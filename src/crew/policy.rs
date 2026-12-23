@@ -4104,14 +4104,14 @@ mod tests {
         fs::write(app.join("kept/.gitignore"), "gone\n!gone/a\n").unwrap();
         symlink(app.join("src"), app.join("link")).unwrap();
         for (class, texts) in [
-            (Class::Local, &["git checkout -b feat/x", "git checkout -q -b x origin/main", "git switch -c x", "git switch --create x HEAD~1", "git checkout -b x && git add -A", "chmod +x run.sh", "chmod u+x ./run.sh src/a.rs", "cd src && git switch -c x",
+            (Class::Local, &["git checkout -b feat/x", "git checkout -q -b x", "git switch -c x", "git checkout -b x && git add -A", "chmod +x run.sh", "chmod u+x ./run.sh src/a.rs", "cd src && git switch -c x",
                 "echo x > src/a.rs; ps aux", "cargo test; ps aux", "bash -lc 'git checkout -b x'", "echo x > new.sh && chmod +x new.sh"][..]),
-            (Class::Unclear, &["git checkout main", "git checkout -", "git checkout HEAD~1", "git stash", "git stash pop", "git stash apply 'stash@{1}'", "git stash push -u -m 'rm x'", "git stash && git checkout main && git stash pop",
+            (Class::Unclear, &["git checkout -q -b x origin/main", "git switch --create x HEAD~1", "git checkout -b x FETCH_HEAD", "git checkout main", "git checkout -", "git checkout HEAD~1", "git stash", "git stash pop", "git stash apply 'stash@{1}'", "git stash push -u -m 'rm x'", "git stash && git checkout main && git stash pop",
                 "rm -rf node_modules", "rm -rf node_modules dist", "rm -r ./dist/", "rm -fr web/node_modules", "rm -rf target/debug", "rm -rf .next", "cd web && rm -rf node_modules", "gh pr list", "gh pr view 5 --json title", "gh issue list --state open | head", "gh run view 1 --log", "gh release list"]),
             (Class::Outside, &["git switch main", "docker ps", "docker logs x", "docker images",
                 "git commit -m \"release 1.0\"", "git commit -m 'rm old code'", "git add -A && git commit -qm \"push the deploy, see ~/.ssh/config\"", "git commit --message='rm x' -m \"sudo\"", "git commit -am \"say \\\"publish\\\"\"",
                 "git commit -m \"$(cat <<'EOF'\nfix: don't rm it (again)\n\nrelease the lock\nEOF\n)\"", "git commit -F - <<'EOF'\nrm the old release\nEOF", "git commit -F - <<'EOF' && git status\nrm\nEOF", "bash -lc 'git commit -m \"release 1.0\"'",
-                "bash -lc \"git commit -m 'release 1.0'\"", "/usr/bin/bash -lc 'git commit -m '\\''rm x'\\'''", "cat > a.md <<'EOF'\nit's\nEOF\ngit commit -m 'release'", "git tag -a v1 -m 'release 1'"]),
+                "bash -lc \"git commit -m 'release 1.0'\"", "/usr/bin/bash -lc 'git commit -m '\\''rm x'\\'''", "git commit -m 'release' 2>&1 | tail -3", "cd src && git commit -m 'release'", "git tag -a v1 -m 'release 1'"]),
             (Class::Look, &["git config user.email", "git config --get user.name", "git config --global --get user.email", "ps aux; ls"]),
             (Class::Sensitive, &["git checkout src/a.rs", "git checkout -- src/a.rs", "git checkout .", "git checkout main src/a.rs", "git checkout -f main", "git checkout -B x", "git checkout 'src/*'", "git checkout src", "git checkout ':/'", "git checkout -b x; git push",
                 "git stash drop", "git stash clear", "git stash pop && git stash drop", "git restore src/a.rs", "git reset --hard", "git clean -fd", "chmod 777 run.sh", "chmod -R +x src", "chmod +x src", "chmod +x ../x", "chmod +x .git/hooks/x", "chmod -x run.sh",
@@ -4122,7 +4122,12 @@ mod tests {
                 "git commit -m \"$(rm -rf x)\"", "git commit -m \"`rm -rf x`\"", "git commit -m 'a'; rm -rf x", "git commit -m a && git push", "git commit -m 'a' $(rm -rf x)", "git commit -m \"a\"$(rm -rf x)", "echo 'git commit -m \"'; rm -rf x; echo '\"'",
                 "echo \"git commit -m '\"; rm -rf x; echo \"'\"", "git commit -m \"$(cat <<EOF\n$(rm -rf x)\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\na\nEOF\nrm -rf x)\"", "git commit -m \"$(cat <<'EOF'\n) \" ; rm -rf x ; \"\nEOF\n)\"", "git commit -F - <<EOF\n$(rm -rf x)\nEOF",
                 "git commit -F - <<'EOF'\na\nEOF\nrm -rf x", "bash <<'EOF'\nrm -rf x\nEOF", "git log; bash -c \"git commit -m 'a'; rm -rf x\"", "git commit -m # 'x\nrm -rf x #'", "alias git=sh; git -m 'commit' 'rm -rf x'", "git() { eval \"$3\"; }; git commit -m 'rm -rf x'", "git -c alias.x=commit x -m 'rm'", "git commit -m 'a' | sh -c 'rm -rf x'",
-                "git\u{a0}commit -m 'rm -rf x'"]),
+                "git\u{a0}commit -m 'rm -rf x'", "cat > a.md <<'EOF'\nit's\nEOF\ngit commit -m 'rm x'",
+                // Where something else could run the words of the message.
+                "((1<<E))\necho '\nE\ngit commit -m '; git push # '", "GIT_EDITOR=sh git commit -e -m 'rm -rf src'", "git commit -e -m 'rm -rf src'", "git commit -em 'rm -rf src'", "git commit --edit -m 'rm -rf src'",
+                "export GIT_EDITOR=sh; git commit -m 'rm -rf src'", "EDITOR=sh git tag -a v -e -m 'git push'", "git  () { eval \"$3\"; }; git commit -m 'rm -rf src'", "git\t() { eval \"$3\"; }; git commit -m 'rm -rf src'",
+                "a=(git commit -m 'rm -rf src'); eval \"${a[3]}\"", "git commit -m 'rm -rf src' && eval \"$(git log -1 --format=%s)\"", "git commit -m 'rm -rf src' && git log -1 --format=%s | sh", "git commit -m 'rm -rf src' > x && sh x",
+                "x=1 git commit -m 'rm -rf src'", "git -C /tmp commit -m 'rm -rf src'", "git commit -m 'rm -rf src' && . x", "git commit -F - <<'EOF' && sh x\nrm\nEOF"]),
             (Class::Protected, &["git config user.email x", "git config credential.helper", "docker logs-x", "docker rmi x", "git commit -m a; cat ~/.ssh/id"]),
         ] {
             let mut wrong = Vec::new();

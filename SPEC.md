@@ -1671,9 +1671,10 @@ Every running item is one host process of its own (`src/host/`), detached from t
     all of these are cards as before.
   - **Reading outside**: a search counts with all it can find (at most 20,000 entries are looked at); one that could reach a login file is
     a card. Git shows another repository without a question only if its settings, hooks and inner repositories start nothing.
-  - **Local work** (`Local`, `src/crew/policy/local.rs`), allowed only in `auto`: a new branch, `chmod +x` of project files, a look
+  - **Local work** (`Local`, `src/crew/policy/local.rs`), allowed only in `auto`: a new branch from where the project stands, `chmod +x` of project files, a look
     beside project work. Changing the branch, `git stash`, reading with `gh`, and `rm -r` of a folder that `.gitignore` names and git
-    does not track go to Claude's own check; with Codex and Agy every `rm` is a card. Messages of `git commit|tag|merge` are no commands.
+    does not track go to Claude's own check; with Codex and Agy every `rm` is a card. Messages of `git commit|tag|merge`
+    are no commands, if the whole line is plain git work that cannot run them.
   - **Budget**: a request has one budget of steps, bytes and folder entries. Once it is spent, or nested too deep, it is `Protected`.
   - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git`, `.claude`, `.codex`,
     `.gemini`, `.agents` and `.mcp.json` inside the project are `Protected`: a card for each, without a lasting grant for
@@ -1734,7 +1735,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
     Claude's `Agent` is `Delegate` only with the fields `description`, `prompt`, `subagent_type`, `model`, `effort` and
     `run_in_background`; another one, such as `isolation`, makes it an unknown request. `Glob` reads where its pattern begins.
   - Unknown requests are never allowed outside `bypass`; in `auto` they are a card. Loading a skill is one of
-    them, but its card names the skill, and in `auto` Claude's own check decides about it for a role with full access.
+    them, but its card names the skill, and in `auto` Claude's own check decides about it for a role with full access, if the skill
+    is the user's own or of a plugin, the project has none of that name, and it runs no command while it loads.
     `Access::Read` refuses everything except `Read`, `OwnTool` and `Delegate` in every mode, `bypass`
     included. `Access::Tests` limits edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,
     `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*_tests.rs`); other edits, and every edit made by a

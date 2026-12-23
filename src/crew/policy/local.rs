@@ -1,7 +1,7 @@
 //! Ordinary work with git and its like that the table of the policy leaves out, because every other mode asks about it.
 //! In `auto` some of it needs no card. Only exact forms count; the crude scan judges all others.
 
-use super::outside::{credential, is_name};
+use super::outside::credential;
 use super::{Class, Place, SHELLS, Simple, Word};
 use std::fs;
 use std::io::{ErrorKind, Read as _};
@@ -57,7 +57,8 @@ impl Place {
         match (verb, rest) {
             // Git refuses if there is such a branch, or if a change would be lost.
             ("checkout", ["-b", name]) | ("switch", ["-c" | "--create", name]) => named(name).then_some(Class::Local),
-            ("checkout", ["-b", name, start]) | ("switch", ["-c" | "--create", name, start]) => (named(name) && named(start)).then_some(Class::Local),
+            // It takes over the files of another place, also the settings of agents.
+            ("checkout", ["-b", name, start]) | ("switch", ["-c" | "--create", name, start]) => (named(name) && named(start)).then_some(Class::Unclear),
             // The name of a file would bring back its old content.
             ("checkout", [name]) => (*name == "-" || named(name) && self.cwd.join(name).symlink_metadata().is_err()).then_some(Class::Unclear),
             ("stash", []) => Some(Class::Unclear),
@@ -190,12 +191,13 @@ pub(super) fn index(git: &Path) -> Option<Vec<(u32, Vec<u8>)>> {
 // Messages
 // ---------------------------------------------------------------------------
 
+/// A longer text is scanned with its messages.
+const MAX_TEXT: usize = 32 * 1024;
+
 /// The text without the messages of `git commit`, `git tag` and `git merge`: their words are neither commands nor paths. None
-/// if it has none that is surely fixed text.
+/// if it has none that is surely fixed text, or if anything in the line but plain git could make use of one.
 pub(super) fn without_messages(text: &str) -> Option<String> {
-    if !text.contains("git") || !["commit", "tag", "merge"].iter().any(|verb| text.contains(verb)) { return None; }
-    // Then `git` may be something that runs its words.
-    if ["git()", "git ()", "function", "alias"].iter().any(|word| text.contains(word)) { return None; }
+    if text.len() > MAX_TEXT || !text.contains("git") || !["commit", "tag", "merge"].iter().any(|verb| text.contains(verb)) { return None; }
     // Codex sends every command as `/usr/bin/bash -lc '…'`.
     let script = SHELLS.iter().find_map(|shell| {
         let rest = text.strip_prefix(shell)?;
@@ -307,20 +309,26 @@ fn strip(text: &str) -> Option<String> {
     while let Some(c) = rest.chars().next() {
         let at = text.len() - rest.len();
         match c {
-            '\n' | ';' | '|' | '&' | '(' | ')' => { words.clear(); rest = &rest[1..]; }
+            '\n' | ';' | '|' | '&' => { if !harmless(&words) { return None; } words.clear(); rest = &rest[1..]; }
+            '(' | ')' => return None,
             ' ' | '\t' => rest = &rest[1..],
             '#' => rest = rest.find('\n').map_or("", |end| &rest[end..]),
             '<' if rest.starts_with("<<") => {
                 let line = &rest[2..];
                 let line = line.strip_prefix(' ').unwrap_or(line);
-                let Some((line, after)) = line.split_once('\n') else { break };
+                let (line, after) = line.split_once('\n')?;
                 let (name, more) = line.split_at(line.find([' ', ';', '|', '&', ')']).unwrap_or(line.len()));
                 // Another quote or text of this line would come first.
-                if more.contains(['<', '\'', '"', '\\', '$', '`', '#']) { break; }
-                let Some((body, after)) = here(name, after) else { break };
+                if more.contains(['<', '\'', '"', '\\', '$', '`', '#', '(', ')', '|']) { return None; }
+                let (body, after) = here(name, after)?;
                 let given = words.windows(2).any(|two| matches!(two, [Some(file), Some(dash)] if matches!(&**file, "-F" | "--file") && dash == "-"))
                     || words.iter().flatten().any(|word| matches!(&**word, "-F-" | "--file=-"));
-                if given && !more.contains(['(', ')', '|']) && verb(&words) == Some("commit") {
+                // Only git reads such a text here.
+                if !given || verb(&words) != Some("commit") || !harmless(&words) { return None; }
+                // What follows in the line is looked at as well.
+                let next = more.trim_start_matches(' ');
+                if !next.is_empty() && !["&& git status", "; git status", "&& git log -1", "; git log -1"].contains(&next.trim_end()) { return None; }
+                {
                     let from = text.len() - after.len() - (name.trim_matches(['\'', '"']).len() + body.len());
                     out.push_str(&text[kept..from]);
                     kept = from + body.len();
@@ -329,14 +337,14 @@ fn strip(text: &str) -> Option<String> {
                 words.clear();
                 rest = after;
             }
-            // What follows is no argument.
-            '<' | '>' => { words.clear(); words.push(None); rest = &rest[1..]; }
+            // Only `2>&1` and its like: a file could hold the message.
+            '<' | '>' => rest = rest.strip_prefix(">&").and_then(|rest| rest.strip_prefix(['1', '2']))?,
             _ => {
-                let Some((said, after)) = word(rest) else { break };
+                let (said, after) = word(rest)?;
                 let end = text.len() - after.len();
                 let raw = &text[at..end];
                 let message = said.is_some() && verb(&words).is_some_and(|verb| {
-                    let letters = |word: &str| word.strip_prefix('-').and_then(|word| word.strip_suffix('m')).is_some_and(|word| word.chars().all(|letter| "asqvne".contains(letter)));
+                    let letters = |word: &str| word.strip_prefix('-').and_then(|word| word.strip_suffix('m')).is_some_and(|word| word.chars().all(|letter| "asqvn".contains(letter)));
                     words.last().and_then(Option::as_deref).is_some_and(|last| last == "--message" || letters(last) && (last == "-m" || verb != "merge"))
                 });
                 let joined = ["--message=", "-m"].iter().find(|start| said.is_some() && raw.len() > start.len() && raw.starts_with(*start) && verb(&words).is_some())
@@ -353,15 +361,27 @@ fn strip(text: &str) -> Option<String> {
             }
         }
     }
-    changed.then(|| out + &text[kept..])
+    (changed && harmless(&words)).then(|| out + &text[kept..])
+}
+
+/// Whether a command does nothing with a message but to keep or show it: no editor, no settings, no other program.
+fn harmless(words: &[Option<String>]) -> bool {
+    let Some((first, rest)) = words.split_first() else { return true };
+    let Some(first) = first.as_deref() else { return false };
+    let short = |word: &str, letter| word.starts_with('-') && !word.starts_with("--") && word.contains(letter);
+    match first {
+        "git" => rest.first().and_then(Option::as_deref).is_some_and(|verb| matches!(verb, "add" | "commit" | "tag" | "merge" | "status" | "log" | "diff" | "show"))
+            && !rest.iter().flatten().any(|word| word.starts_with("--ed") || short(word, 'e') || word.starts_with("--ext") || word.starts_with("--textconv") || word.starts_with("--output")),
+        "cd" | "true" => true,
+        "head" | "tail" => rest.iter().all(|word| word.as_deref().is_some_and(|word| word.starts_with('-'))),
+        _ => false,
+    }
 }
 
 /// `commit`, if the words begin a `git commit`, and the same for its like.
 fn verb(words: &[Option<String>]) -> Option<&str> {
-    let set = |word: &&Option<String>| word.as_ref().is_some_and(|word| word.split_once('=').is_some_and(|(name, _)| is_name(name)));
-    let mut words = words.iter().skip_while(set);
+    let mut words = words.iter();
     if words.next()?.as_deref() != Some("git") { return None; }
-    let mut verb = words.next()?.as_deref()?;
-    if verb == "-C" { words.next(); verb = words.next()?.as_deref()?; }
+    let verb = words.next()?.as_deref()?;
     (matches!(verb, "commit" | "tag" | "merge") && !words.any(|word| word.as_deref() == Some("--"))).then_some(verb)
 }

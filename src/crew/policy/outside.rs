@@ -4,7 +4,7 @@
 //!
 //! Unlike the plain grammar this reads any shell text, so it is loose where that makes the answer stricter.
 
-use super::{ANY, Place, SHELLS, below, guarded, resolve, starts_nothing};
+use super::{ANY, MAX_ENTRIES, Place, SHELLS, below, guarded, resolve, starts_nothing};
 use crate::crew::policy::Class;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -82,6 +82,17 @@ const SHOWS: &[(&str, &[&str])] = &[
     ("docker", &["ps", "images", "version", "info", "top", "stats"]),
     ("podman", &["ps", "images", "version", "info", "top", "stats"]),
 ];
+/// Hidden files of a project that hold no login, for reading.
+const HARMLESS: &[&str] = &[
+    ".gitignore", ".gitattributes", ".gitmodules", ".github", ".gitlab-ci.yml", ".editorconfig", ".dockerignore", ".ignore", ".rgignore", ".nvmrc",
+    ".node-version", ".python-version", ".prettierrc", ".prettierignore", ".eslintrc", ".eslintrc.json", ".eslintrc.js", ".eslintignore",
+    ".rustfmt.toml", ".clippy.toml", ".env.example", ".env.sample", ".env.template",
+];
+/// Source code is named after what it is about, such as `token.rs`.
+const CODE: &[&str] = &[
+    "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "java", "kt", "c", "h", "cc", "cpp", "hpp", "rb", "php", "swift", "lua", "css",
+    "scss", "html", "vue", "svelte",
+];
 const INTERPRETERS: &[&str] = &["node", "deno", "bun", "perl", "ruby", "php", "lua", "source", "."];
 
 /// Whether any part of a path has a name that is protected everywhere.
@@ -93,12 +104,55 @@ fn named(path: &str) -> bool {
     parts().any(own) || guarded(Path::new(&path)) || PAIRS.iter().any(|pair| joined.contains(&format!("/{pair}/")))
 }
 
-/// Names that keys, logins and what starts programs have in any folder.
+/// Names of keys and logins in any folder.
+fn credential(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+    NAMES.contains(&&*name) || [".env", ".claude.json", "id_rsa", "id_ed25519", "id_ecdsa"].iter().any(|start| name.starts_with(start)) && !HARMLESS.contains(&&*name)
+        || matches!(end, "pem" | "key" | "p12" | "pfx" | "kdbx" | "keystore" | "jks" | "gpg")
+        || matches!(&*name, "auth.json" | "hosts.yml" | "rclone.conf" | ".npmrc" | "credentials" | "credentials.json" | "credentials.toml" | "keyrings" | "secrets"
+            | "secrets.json" | "secrets.toml" | "secrets.yml" | "secrets.yaml" | "cookies" | "cookies.sqlite")
+}
+
+/// Names that keys, logins and what starts programs may have in any folder.
 fn suspicious(real: &Path) -> bool {
     let name = real.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let end = name.rsplit_once('.').map_or("", |(_, end)| end);
-    ["token", "secret", "credential", "password", "cookies"].iter().any(|part| name.contains(part))
-        || matches!(end, "pem" | "key" | "p12" | "pfx" | "kdbx" | "keystore" | "jks" | "gpg" | "desktop" | "service" | "timer" | "socket")
+    !CODE.contains(&end) && ["token", "secret", "credential", "password", "cookies"].iter().any(|part| name.contains(part))
+        || matches!(end, "desktop" | "service" | "timer" | "socket") || real.iter().any(|part| credential(&part.to_string_lossy()))
+}
+
+/// How a command searches folders.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Search { pub hidden: bool, pub git: bool, pub links: bool }
+
+pub(super) fn home(closed: &[PathBuf]) -> Option<PathBuf> {
+    let is_home = |home: &&Path| [".ssh", ".aws", ".gnupg", ".codex", ".agents"].iter().all(|name| closed.contains(&home.join(name)));
+    resolve(Path::new(""), closed.iter().filter_map(|place| place.parent()).find(is_home)?)
+}
+
+/// Whether the settings of a repository name no program that git would start to show something.
+fn quiet_config(config: &Path) -> bool {
+    let mut text = String::new();
+    let read = fs::File::open(config).and_then(|file| file.take(MAX_SCRIPT + 1).read_to_string(&mut text));
+    if read.is_err() || text.len() as u64 > MAX_SCRIPT { return false; }
+    let mut section = String::new();
+    text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with(['#', ';'])).all(|line| {
+        if let Some(name) = line.strip_prefix('[') {
+            let Some(name) = name.strip_suffix(']') else { return false };
+            section = name.split([' ', '.']).next().unwrap_or_default().to_ascii_lowercase();
+            return true;
+        }
+        let key = line.split(['=', ' ', '\t']).next().unwrap_or_default().to_ascii_lowercase();
+        !line.ends_with('\\') && match &*section {
+            "branch" | "user" | "pull" | "push" | "fetch" | "init" | "color" | "advice" => true,
+            "core" => matches!(&*key, "repositoryformatversion" | "filemode" | "bare" | "logallrefupdates" | "ignorecase" | "precomposeunicode"
+                | "symlinks" | "autocrlf" | "safecrlf" | "eol" | "quotepath"),
+            "remote" => matches!(&*key, "url" | "pushurl" | "fetch" | "tagopt" | "prune" | "gh-resolved"),
+            "extensions" => key == "objectformat",
+            _ => false,
+        }
+    })
 }
 
 fn writable(path: &Path) -> bool {
@@ -122,8 +176,7 @@ pub(super) struct Outside<'a> {
 impl<'a> Outside<'a> {
     /// None if the home folder is not known: then nothing outside is ordinary.
     pub fn new(project: &'a Path, closed: &'a [PathBuf]) -> Option<Self> {
-        let is_home = |home: &&Path| [".ssh", ".aws", ".gnupg", ".codex", ".agents"].iter().all(|name| closed.contains(&home.join(name)));
-        let home = resolve(Path::new(""), closed.iter().filter_map(|place| place.parent()).find(is_home)?)?;
+        let home = home(closed)?;
         let real = |path: PathBuf| resolve(Path::new(""), &path);
         let temp = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()].into_iter().filter_map(real).collect();
         let programs = std::env::var_os("PATH").map(|all| std::env::split_paths(&all).collect::<Vec<_>>()).unwrap_or_default();
@@ -147,7 +200,7 @@ impl<'a> Outside<'a> {
         if holds(real) || suspicious(real) { return Reach::Doubt; }
         let ordinary = if below(real, &self.home) {
             let parts = real.components().skip(self.home.components().count()).map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>();
-            let hidden = |parts: &[std::borrow::Cow<str>]| parts.iter().any(|part| part.starts_with('.'));
+            let hidden = |parts: &[std::borrow::Cow<str>]| parts.iter().any(|part| part.starts_with('.') && !(self.reads && HARMLESS.contains(&&**part)));
             let settings = self.reads && matches!(&parts[..], [config, name, rest @ ..] if config == ".config" && READABLE.contains(&&**name) && !hidden(rest));
             let known = settings || !hidden(&parts) && !matches!(parts[0].to_ascii_lowercase().as_str(), "bin" | "library");
             // Also a folder that has one of them in it.
@@ -174,6 +227,75 @@ impl<'a> Outside<'a> {
         // Such a folder is not there, and only root can make one: it is an address of a web page.
         if real.components().nth(1).is_some_and(|first| Path::new("/").join(first).symlink_metadata().is_err()) { return Reach::Ordinary; }
         self.place(&real)
+    }
+
+    /// What commands that only read come near to. None: a check of the agent has to say more.
+    pub fn read(&self, places: &Place) -> Option<Class> {
+        // In the project all may be read, as by its other commands.
+        let own = |real: &Path| self.inside && real.starts_with(self.project);
+        let (mut worst, mut away) = (Reach::Ordinary, false);
+        let root = Path::new("/");
+        for (path, search) in places.seen.borrow().iter().filter(|(path, _)| !resolve(root, path).is_some_and(|real| own(&real))) {
+            away = true;
+            if self.path(root, path) != Reach::Ordinary { return Some(Class::Protected); }
+            if let Some(search) = search { worst = worst.max(self.search(root, path, *search)); }
+        }
+        if worst >= Reach::Protected { return Some(Class::Protected); }
+        let quiet = worst == Reach::Ordinary && places.repositories.borrow().iter().all(|folder| own(folder) || self.repository(folder));
+        quiet.then_some(if away { Class::ReadOutside } else { Class::Look })
+    }
+
+    /// What a search finds in a folder: `Doubt` also if there is too much to look at.
+    pub fn search(&self, base: &Path, path: &Path, search: Search) -> Reach {
+        let Some(real) = path.to_str().and_then(|text| resolve(base, &self.expand_home(text))) else { return Reach::Doubt };
+        let (mut left, mut worst, mut folders) = (MAX_ENTRIES, Reach::Ordinary, vec![real]);
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                if left == 0 { return Reach::Doubt; }
+                left -= 1;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') && !search.hidden || name == ".git" && !search.git { continue; }
+                if credential(&name) { return Reach::Protected; }
+                if name.starts_with('.') && !HARMLESS.contains(&&*name) || suspicious(Path::new(&*name)) { worst = Reach::Doubt; }
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+                    Ok(kind) if kind.is_symlink() && search.links => {
+                        let found = resolve(&folder, Path::new(&entry.file_name())).map_or(Reach::Doubt, |real| self.place(&real));
+                        // A folder behind it would have to be searched too.
+                        worst = worst.max(if entry.path().is_dir() { found.max(Reach::Doubt) } else { found });
+                        if worst >= Reach::Protected { return worst; }
+                    }
+                    Ok(_) => {}
+                    Err(_) => worst = worst.max(Reach::Doubt),
+                }
+            }
+        }
+        worst
+    }
+
+    /// Whether git may show something of the repository around a folder: its settings and hooks can start programs.
+    fn repository(&self, folder: &Path) -> bool {
+        for folder in folder.ancestors() {
+            let git = folder.join(".git");
+            let Ok(meta) = git.symlink_metadata() else {
+                // The folder itself can be a repository.
+                if folder.join("HEAD").symlink_metadata().is_ok() && folder.join("objects").exists() { return false; }
+                continue;
+            };
+            let common = if meta.is_dir() && !git.join("commondir").exists() { git } else if meta.is_file() {
+                // A worktree names its folder in the repository.
+                let own = fs::read_to_string(&git).ok().and_then(|text| resolve(folder, Path::new(text.trim().strip_prefix("gitdir:")?.trim())));
+                let Some(own) = own.filter(|own| fs::read_to_string(own.join("commondir")).is_ok_and(|text| text.trim() == "../..")) else { return false };
+                let Some(common) = own.ancestors().nth(2).filter(|common| common.ends_with(".git") && own.starts_with(common.join("worktrees"))) else { return false };
+                common.to_path_buf()
+            } else { return false };
+            let place = |folder: &Path| self.place(folder) == Reach::Ordinary;
+            // Git also asks the repositories in it, each with settings of its own.
+            return folder.join(".gitmodules").symlink_metadata().is_err() && place(folder) && common.parent().is_some_and(place) && quiet_config(&common.join("config"))
+                && common.join("hooks/post-index-change").symlink_metadata().is_err();
+        }
+        true
     }
 
     /// The project may lie in a folder with such a name, and everything in it would have it too.

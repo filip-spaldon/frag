@@ -440,6 +440,19 @@ fn a_card_names_the_skill() {
     assert!(out.contains("Executor (Codex) wants to load a skill:") && out.contains("  frontend-design") && out.contains(" 1  once    3  no"), "{out}");
 }
 
+/// A long command takes milliseconds to judge, and the window is drawn many times a second.
+#[test]
+fn an_open_card_is_judged_once() {
+    use crate::crew::policy::Class;
+    let c = crew();
+    let card = |line: &str| Card::Permission { what: line.into(), request: OwnedRequest { kind: OwnedKind::Command(line.into()), cwd: c.folder.clone(), agent_note: None }, lasting: true };
+    let seen = crate::tui::crew_card::Seen::default();
+    let class = |id, line: &str| seen.class(id, &card(line), (&c.folder, &[]));
+    assert_eq!(class(1, "ps aux"), Class::Look);
+    assert_eq!(class(1, "git push"), Class::Look, "the same card");
+    assert_eq!(class(2, "git push"), Class::Sensitive);
+}
+
 #[test]
 fn a_card_says_what_kind_of_place_it_is_about() {
     let mut c = crew();

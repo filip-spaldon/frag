@@ -421,6 +421,30 @@ fn edits_outside_the_project_are_quiet_in_auto_where_something_stands_behind_the
     }
 }
 
+/// Reading what is neither private nor in the project does no harm, whoever checks it.
+#[test]
+fn plain_reading_outside_the_project_is_quiet_in_auto_with_every_agent() {
+    for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        let home = crew.paths.home.clone();
+        fs::create_dir_all(home.join("notes")).unwrap();
+        fs::write(home.join("notes/a.md"), "a\n").unwrap();
+        for kind in [command("cat ~/notes/a.md | head -3"), command("ls ~/notes; ps aux | grep node"), OwnedKind::Read(home.join("notes/a.md")), OwnedKind::Read(home.join("notes"))] {
+            assert!(!asks(&mut crew, kind.clone()), "{agent:?} {kind:?}");
+            assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{agent:?} {kind:?}");
+        }
+        for kind in [command("cat ~/.ssh/id"), command("grep -r x ~"), OwnedKind::Read(home.join(".ssh/id")), OwnedKind::Read(home.clone())] {
+            assert!(asks(&mut crew, kind.clone()), "{agent:?} {kind:?}");
+            crew.deny("no");
+        }
+        crew.tell(Command::Mode(Mode::Edits));
+        assert!(asks(&mut crew, OwnedKind::Read(home.join("notes/a.md"))), "{agent:?}");
+        crew.deny("no");
+    }
+}
+
 /// What such an edit did is shown and can be undone.
 #[test]
 fn a_quiet_edit_outside_the_project_is_recorded() {
@@ -448,11 +472,11 @@ fn looking_and_kept_edits_may_leave_the_sandbox_in_auto() {
         crew.say("go") == State::NeedsYou
     };
     let edit = |path: PathBuf| OwnedKind::Edit(vec![path]);
-    for kind in [command("ss -ltnp | grep -w 3210"), command("pgrep -af node"), edit(home.join("notes.md"))] {
+    for kind in [command("ss -ltnp | grep -w 3210"), command("pgrep -af node"), command("ls ~/notes"), command("cat lib.rs | head -3"), edit(home.join("notes.md"))] {
         assert!(!leaves(&mut crew, kind.clone()), "{kind:?}");
         assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{kind:?}");
     }
-    for kind in [command("node --version"), command("ls"), command("git status"), command("ls ~/notes"), command("ss -ltn; cargo test"), edit(project.join("lib.rs")), edit(home.join(".bashrc"))] {
+    for kind in [command("node --version"), command("git status"), command("cat ~/.ssh/config"), command("ls ~/notes > a"), command("ss -ltn; cargo test"), edit(project.join("lib.rs")), edit(home.join(".bashrc"))] {
         assert!(leaves(&mut crew, kind.clone()), "{kind:?}");
         crew.deny("no");
     }

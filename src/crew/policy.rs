@@ -9,8 +9,8 @@
 use crate::crew::def::{Access, Mode};
 use crate::fs_safe::private_name;
 use serde::{Deserialize, Serialize};
-use outside::{Outside, Reach};
-use std::cell::Cell;
+use outside::{Outside, Reach, Search};
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
@@ -94,6 +94,8 @@ pub enum Class {
     CommandInside,
     /// Looks at the state of this computer: processes, ports, windows, versions.
     Look,
+    /// Only reads ordinary files, some of them outside the project.
+    ReadOutside,
     Unclear,
     /// Ordinary files and programs outside the project.
     Outside,
@@ -125,7 +127,7 @@ pub fn decide(mode: Mode, access: Access, class: Class) -> Verdict {
         (_, _, Mode::Bypass) => Verdict::Allow,
         (Class::EditInside, _, Mode::Edits | Mode::Auto) => Verdict::Allow,
         (Class::CommandInside, _, Mode::Auto) => Verdict::Allow,
-        (Class::Look, Access::Write, Mode::Auto) => Verdict::Allow,
+        (Class::Look | Class::ReadOutside, Access::Write, Mode::Auto) => Verdict::Allow,
         (Class::Unclear | Class::Outside, Access::Write, Mode::Auto) => Verdict::Agent,
         _ => Verdict::Card,
     }
@@ -149,16 +151,15 @@ pub fn decide_request(mode: Mode, access: Access, subagents: bool, request: &Req
     }
 }
 
-/// Whether a request only looks at the state of this computer, with programs that no file of the project can change. It
-/// may do so without the sandbox of its agent as well.
+/// Whether a request only looks at the state of this computer or reads ordinary files, with programs that no file of the
+/// project can change (git's settings can). It may do so without the sandbox of its agent as well.
 pub fn only_looks(request: &Request) -> bool {
-    const LOOK: &[&str] = &["ss", "pgrep", "pidof", "ps", "lsof", "hyprctl", "systemctl", "uptime", "free", "sleep"];
-    const FILTERS: &[&str] = &["grep", "head", "tail", "wc", "cut", "tr", "sort", "uniq", "echo", "true"];
+    const PROGRAMS: &[&str] = &["ss", "pgrep", "pidof", "ps", "lsof", "hyprctl", "systemctl", "uptime", "free", "sleep", "grep", "head",
+        "tail", "wc", "cut", "tr", "sort", "uniq", "echo", "true", "cd", "pwd", "ls", "cat", "stat", "file", "find", "rg"];
     let Kind::Command(text) = request.kind else { return false };
-    let Ok(commands) = parse_plain(text) else { return false };
-    let first = |names: &[&str], command: &Simple| command.words.first().is_some_and(|word| names.contains(&word.text.as_str()));
-    commands.iter().any(|command| first(LOOK, command)) && commands.iter().all(|command| first(LOOK, command) || first(FILTERS, command))
-        && matches!(judge(request), (class, false) if class <= Class::Look)
+    let known = |command: &Simple| command.words.first().is_some_and(|word| PROGRAMS.contains(&word.text.as_str()));
+    parse_for(text, home(request.closed).as_deref()).is_ok_and(|commands| commands.iter().all(known))
+        && matches!(judge(request), (Class::Read | Class::Look | Class::ReadOutside, false))
 }
 
 /// Programs that run any other program, or publish and delete with the right argument.
@@ -241,7 +242,15 @@ fn outside(request: &Request, paths: &[&Path], reads: bool) -> Class {
     let (Some(cwd), Some(project)) = (resolve(root, request.cwd), resolve(root, request.project)) else { return Class::Protected };
     let Some(mut outside) = Outside::new(&project, request.closed) else { return Class::Protected };
     outside.reads = reads;
-    if paths.iter().all(|path| outside.path(&cwd, path) == Reach::Ordinary) { Class::Outside } else { Class::Protected }
+    if paths.iter().any(|path| outside.path(&cwd, path) != Reach::Ordinary) { return Class::Protected; }
+    if !reads { return Class::Outside; }
+    // The tool may search a folder with all that is in it, and it may follow links.
+    let all = Search { hidden: true, git: true, links: true };
+    match paths.iter().map(|path| outside.search(&cwd, path, all)).max() {
+        Some(Reach::Ordinary) => Class::ReadOutside,
+        Some(Reach::Doubt) => Class::Outside,
+        _ => Class::Protected,
+    }
 }
 
 /// Exact names (plan Tasks 9 and 25). An unknown one, also of frag's own servers, asks, and so do
@@ -447,6 +456,8 @@ struct Parser<'a> {
     pending: Vec<(usize, String, bool)>,
     /// Where these texts stand.
     heres: Vec<(usize, usize)>,
+    /// What stands for `~` and `$HOME`. Without it a text with one of them is not plain.
+    home: Option<&'a str>,
 }
 
 fn without(text: &str, parts: &[(usize, usize)]) -> String {
@@ -460,13 +471,22 @@ fn without(text: &str, parts: &[(usize, usize)]) -> String {
 }
 
 /// The plain commands, or text for the fallback scan with any recognized comments removed.
-fn parse_plain(text: &str) -> Result<Vec<Simple>, String> {
+fn parse_plain(text: &str) -> Result<Vec<Simple>, String> { parse_for(text, None) }
+
+/// The home folder, if its name is the same word in every shell.
+fn home(closed: &[PathBuf]) -> Option<String> {
+    let home = outside::home(closed)?.to_str()?.to_owned();
+    home.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)).then_some(home)
+}
+
+/// The same with a known home folder.
+fn parse_for(text: &str, home: Option<&str>) -> Result<Vec<Simple>, String> {
     let odd = |text: &str| text.len() > MAX_PLAIN || text.chars().any(|c| c.is_control() && c != '\n');
     if text.len() > MAX_HERE || !text.contains("<<") && odd(text) {
         return Err(text.to_owned());
     }
     let list = |text: &str, lines| -> Result<(Vec<Simple>, bool), String> {
-        let mut parser = Parser { rest: text, lines, length: text.len(), comments: Vec::new(), pending: Vec::new(), heres: Vec::new() };
+        let mut parser = Parser { rest: text, lines, length: text.len(), comments: Vec::new(), pending: Vec::new(), heres: Vec::new(), home };
         let commands = parser.list(false).ok_or_else(|| without(text, &parser.comments))?;
         Ok((commands, odd(&without(text, &parser.heres))))
     };
@@ -647,6 +667,8 @@ impl Parser<'_> {
             match c {
                 '\'' | '"' => {
                     let (body, after) = rest.split_once(c)?;
+                    let expanded = self.home.filter(|_| c == '"' && body.contains('$')).and_then(|home| with_home(body, home));
+                    let body = expanded.as_deref().unwrap_or(body);
                     let known = if c == '"' { body.replace("$?", "") } else { String::new() };
                     status |= c == '"' && known.len() < body.len();
                     // zsh would calculate `$?[…]`, and that can set a variable.
@@ -663,6 +685,14 @@ impl Parser<'_> {
                     text.push_str("$?");
                     glob.push_str("$?");
                     rest = &rest[1..];
+                }
+                '~' | '$' if self.home.is_some() && (c == '$' || last.is_none()) => {
+                    let home = self.home?;
+                    rest = if c == '~' { rest } else { ["HOME", "{HOME}"].into_iter().find_map(|name| rest.strip_prefix(name))? };
+                    // Neither `~name` nor `$HOMES`.
+                    if !(rest.is_empty() || rest.starts_with(['/', ' ', '\n', ';', '|', '&', ')'])) { return None; }
+                    text.push_str(home);
+                    glob.push_str(home);
                 }
                 '*' | '?' => {
                     odd |= c == '*' && text.ends_with('*') && glob.ends_with(ANY);
@@ -691,6 +721,21 @@ impl Parser<'_> {
         odd |= tilde && glob.is_some();
         Some(Word { text, glob, caret, status, odd, inner: None })
     }
+}
+
+/// The text between double quotes with the home folder in it. None if it holds another variable.
+fn with_home(body: &str, home: &str) -> Option<String> {
+    let mut parts = body.split('$');
+    let mut out = parts.next()?.to_owned();
+    for part in parts {
+        let rest = match part.strip_prefix("{HOME}") {
+            Some(rest) => rest,
+            None => part.strip_prefix("HOME").filter(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '['))?,
+        };
+        out.push_str(home);
+        out.push_str(rest);
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,6 +1339,11 @@ struct Place {
     /// Whether the command reads whole folders, and whether it can read a pipe instead.
     walks: Cell<bool>,
     piped: Cell<bool>,
+    /// How it reads what is in these folders, if not only their names.
+    search: Cell<Option<Search>>,
+    /// The paths that were looked up, as they are named, and the folders git was started in.
+    seen: RefCell<Vec<(PathBuf, Option<Search>)>>,
+    repositories: RefCell<Vec<PathBuf>>,
 }
 
 impl Place {
@@ -1303,7 +1353,7 @@ impl Place {
         let closed = closed.iter().filter(|place| below(place, &project) || below(&project, place)).cloned().collect();
         Self {
             cwd, project, edits: no(), makes: no(), links: no(), depends: no(), entries, odd: no(), closed, walks: no(),
-            piped: no(),
+            piped: no(), search: Cell::new(None), seen: RefCell::default(), repositories: RefCell::default(),
         }
     }
 
@@ -1334,22 +1384,54 @@ impl Place {
     /// Tells what is ordinary outside the project from what is protected. Where nothing outside was found, only a
     /// place that is protected for sure counts.
     fn outside(&self, class: Class, text: &str, closed: &[PathBuf]) -> Class {
-        if !matches!(class, Class::Unclear | Class::Outside) { return class; }
+        if class < Class::Unclear { return class; }
         let Some(mut outside) = Outside::new(&self.project, closed) else {
             return if class == Class::Outside { Class::Protected } else { class };
         };
-        // The same line, judged as if everything were the project.
-        let line = text.replace(" ~/", " /home/");
-        outside.reads = parse_plain(&line).is_ok_and(|commands| {
-            let mut place = Place::new(self.cwd.clone(), "/".into(), &[]);
-            place.plain(&commands).is_ok_and(|class| matches!(class, Class::Read | Class::Look)) && !place.odd.get()
-        });
+        // What stands in a pattern is no command and no path, so this also counts where the crude scan found one.
+        if let Some(places) = self.only_reads(text, closed) {
+            outside.reads = true;
+            if let Some(class) = outside.read(&places) { return class; }
+        }
+        if class == Class::Sensitive { return class; }
         match outside.line(self, text, class == Class::Outside) {
             Reach::Sensitive => Class::Sensitive,
             Reach::Protected => Class::Protected,
             Reach::Doubt if class == Class::Outside => Class::Protected,
             _ => class,
         }
+    }
+
+    /// All that a line reads, if it is plain and does nothing else, judged as if the whole disk were the project.
+    fn only_reads(&self, text: &str, closed: &[PathBuf]) -> Option<Place> {
+        let mut commands = parse_for(text, home(closed).as_deref()).ok()?;
+        let new = |cwd: PathBuf| Place::new(cwd, "/".into(), &[]);
+        let reads = |place: &mut Place, commands: &[Simple]| {
+            let class = place.plain(commands);
+            matches!(class, Ok(Class::Read | Class::Look)) && !place.odd.get() && !place.edits.get()
+        };
+        let mut place = new(self.cwd.clone());
+        let is = |command: &Simple, name: &str| command.words.first().is_some_and(|word| word.text == name);
+        // `cd` to where the line is already.
+        let stays = |command: &Simple| matches!(&command.words[..], [_, folder] if folder.fixed() && folder.text.starts_with('/')
+            && !folder.text.split('/').any(|part| part == "..") && resolve(Path::new(""), Path::new(&folder.text)).as_ref() == Some(&self.cwd));
+        let nothing = || vec![Word { text: "true".into(), ..Word::default() }];
+        if commands.iter().filter(|command| is(command, "cd")).all(stays) {
+            for command in commands.iter_mut().filter(|command| is(command, "cd")) { command.words = nothing(); }
+        }
+        let moves = commands.iter().any(|command| is(command, "cd"));
+        for command in commands.iter_mut().filter(|command| is(command, "git") && command.words.get(1).is_some_and(|word| word.text == "-C")) {
+            // The shell looks for globs where it stands, not there.
+            if moves || command.here.is_some() || command.words.len() < 4 || !command.words.iter().all(|word| word.fixed() && !word.odd) { return None; }
+            let folder = resolve(&self.cwd, Path::new(&command.words[2].text)).filter(|folder| folder.is_dir())?;
+            let mut words = std::mem::replace(&mut command.words, nothing());
+            words.drain(1..3);
+            let mut there = new(folder);
+            if !reads(&mut there, &[Simple { words, redirects: std::mem::take(&mut command.redirects), ..Simple::default() }]) { return None; }
+            place.seen.borrow_mut().extend(there.seen.take());
+            place.repositories.borrow_mut().extend(there.repositories.take());
+        }
+        reads(&mut place, &commands).then_some(place)
     }
 
     /// The strictest class of allowed commands, or why they are not.
@@ -1369,6 +1451,7 @@ impl Place {
             original = Some(std::mem::replace(&mut self.cwd, real));
             commands = next;
         }
+        self.seen.borrow_mut().extend(original.iter().chain([&self.cwd]).map(|folder| (folder.clone(), None)));
         self.inside(Path::new("."))?;
         let mut strictest = Class::Read;
         let unsupported_background = commands.iter().any(|c| c.joint == Joint::Background);
@@ -1454,10 +1537,12 @@ impl Place {
             refuse_if(self.in_planted_repository())?;
             self.depends.set(true);
         }
+        if is_git { self.repositories.borrow_mut().push(self.cwd.clone()); }
 
         let mut class = rule.class;
         let mut operands = Vec::new();
         self.walks.set(false);
+        self.search.set(None);
         let scripts_ok = self.options(rule, &words[count..], &mut operands, &mut class, scripts)?;
         let write = class == Class::EditInside;
         let index = matches!(rule.name, "git add" | "git restore");
@@ -1565,6 +1650,13 @@ impl Place {
             "grep" => has(&["-r", "--recursive"]),
             _ => false,
         });
+        self.search.set(match rule.name {
+            // It leaves out what is hidden, unless its own settings say more.
+            "rg" => Some(Search { hidden: has(&["-.", "--hidden", "-u"]) || std::env::var_os("RIPGREP_CONFIG_PATH").is_some(), git: true, links: false }),
+            "grep" if self.walks.get() => Some(Search { hidden: true, git: true, links: false }),
+            "git grep" => Some(Search { hidden: true, git: false, links: false }),
+            _ => None,
+        });
         refuse_if(!rule.needs.is_empty() && !has(rule.needs))?;
         if let Some(check) = rule.first && !has(rule.no_first) {
             if let Some(word) = operands.first() {
@@ -1662,6 +1754,7 @@ impl Place {
             return Ok(());
         }
         let real = self.inside(Path::new(text))?;
+        self.seen.borrow_mut().push((self.cwd.join(text), self.search.get()));
         let touches = write && guarded(&real) || (write || self.walks.get()) && self.holds_closed(&real);
         if touches { Err(Class::Outside) } else { Ok(()) }
     }
@@ -1933,7 +2026,7 @@ mod tests {
             Class::Read => (["allow", "allow", "allow"], "allow"),
             Class::EditInside => (["allow", "card", "card"], "refuse"),
             Class::CommandInside => (["allow", "allow", "card"], "refuse"),
-            Class::Look => (["allow", "card", "card"], "refuse"),
+            Class::Look | Class::ReadOutside => (["allow", "card", "card"], "refuse"),
             Class::Unclear | Class::Outside => (["agent", "card", "card"], "refuse"),
             Class::Protected | Class::Sensitive => (["card", "card", "card"], "refuse"),
             Class::OwnTool | Class::Delegate => unreachable!("not a class of a command"),
@@ -2024,16 +2117,18 @@ mod tests {
             Class::EditInside,
             Class::CommandInside,
             Class::Look,
+            Class::ReadOutside,
             Class::Unclear,
             Class::Outside,
             Class::Protected,
             Class::Sensitive,
         ];
         // Columns: Ask, Edits, Auto, Plan, Bypass. Rows: the classes above.
-        let read_table: [[V; 5]; 10] = [
+        let read_table: [[V; 5]; 11] = [
             [A, A, A, A, A],
             [A, A, A, A, A],
             [A, A, A, A, A],
+            [R, R, R, R, R],
             [R, R, R, R, R],
             [R, R, R, R, R],
             [R, R, R, R, R],
@@ -2042,7 +2137,7 @@ mod tests {
             [R, R, R, R, R],
             [R, R, R, R, R],
         ];
-        let tests_table: [[V; 5]; 10] = [
+        let tests_table: [[V; 5]; 11] = [
             [A, A, A, A, A],
             [A, A, A, A, A],
             [A, A, A, A, A],
@@ -2053,12 +2148,14 @@ mod tests {
             [C, C, C, R, A],
             [C, C, C, R, A],
             [C, C, C, R, A],
+            [C, C, C, R, A],
         ];
-        let write_table: [[V; 5]; 10] = [
+        let write_table: [[V; 5]; 11] = [
             [A, A, A, A, A],
             [A, A, A, A, A],
             [A, A, A, A, A],
             [C, A, A, R, A],
+            [C, C, A, R, A],
             [C, C, A, R, A],
             [C, C, A, R, A],
             [C, C, G, R, A],
@@ -2225,7 +2322,7 @@ mod tests {
         assert_eq!(class(Kind::Read(&skills.join("own"))), Class::Protected);
         // An ordinary file, whatever leads to it.
         for path in [skills.join("own/out.md"), skills.join("home/notes/a.md"), home.join("dotfiles/other.md")] {
-            assert!(class(Kind::Read(&path)) >= Class::Outside, "{path:?}");
+            assert!(class(Kind::Read(&path)) >= Class::ReadOutside, "{path:?}");
         }
     }
 
@@ -3502,7 +3599,7 @@ mod tests {
         let edit = "def sub(f, a, b):\n    s = open(f).read()\n    assert s.count(a) == 1, (f, a)\n    open(f, 'w').write(s.replace(a, b))\nsub('test/api.test.js', \"['/styles.css', 'text/css']]\", \"['/favicon.svg', 'image/svg+xml']]\")\n";
         let project = app.display();
         for (what, class, line) in [
-            ("state", Class::Outside, "git status --short && git ls-files && node --version; ss -ltnp | grep -w 3210; ls ~/Work/app-dev ~/Work/check 2>&1; which chromium google-chrome-stable firefox".to_owned()),
+            ("state", Class::ReadOutside, "git status --short && git ls-files && node --version; ss -ltnp | grep -w 3210; ls ~/Work/app-dev ~/Work/check 2>&1; which chromium google-chrome-stable firefox".to_owned()),
             ("tests written and run", Class::Outside, format!("mkdir -p public test && cat > package.json <<'EOF'\n{{\"scripts\": {{\"test\": \"node --test\"}}}}\nEOF\nprintf 'data/\\n' > .gitignore\ncat > test/api.test.js <<'EOF'\n{test}EOF\nnode --test 2>&1 | grep -E \"Cannot find|^ℹ (pass|fail)\" | head -5")),
             ("page written", Class::Outside, format!("cat > public/app.js <<'EOF'\n{page}EOF\nsed -i 's/6\\.500l4 4/6.5l4 4/' public/index.html\ncat > README.md <<'EOF'\nNazov ma 1 az 200 znakov, GET /api/todos.\nEOF\nnode --test 2>&1 | grep -E \"✖|^ℹ (tests|pass)\" | head -30")),
             ("page tried", Class::Outside, format!("V=~/Work/check; mkdir -p $V && cd $V\ncat > ui.js <<'EOF'\nconst chrome = spawn('google-chrome-stable', ['--headless=new', `--user-data-dir=${{__dirname}}/profile`]);\nEOF\ncd {project}\nDATA_FILE=$V/todos.json node server.js > $V/server.log 2>&1 & SERVER=$!\nsleep 0.7\nss -ltnp | grep -w 3210\nB=http://127.0.0.1:3210\ncurl -s -w ' %{{http_code}}\\n' -H 'Content-Type: application/json' -d '{{\"title\":\"curl\"}}' $B/api/todos\nID=$(node -p \"require('$V/todos.json')[0].id\")\ncurl -s -X DELETE $B/api/todos/$ID\ncurl -s --path-as-is $B/../server.js\nnode $V/ui.js\nkill $SERVER; wait $SERVER 2>/dev/null\nss -ltn | grep -w 3210 || echo \"3210 free\"\ncat $V/server.log")),
@@ -3512,7 +3609,7 @@ mod tests {
             ("windows", Class::Outside, format!("echo \"W=$WAYLAND_DISPLAY D=$DISPLAY\"; pgrep -a 'hyprlock|swaylock'; ss -ltn | grep -cw 3210; hyprctl activeworkspace | head -2; hyprctl monitors | grep -E \"^Monitor|^\\s+[0-9]+x|focused|dpms\"; which grim; ls ~/Work/check 2>&1; cd {project} && git status --short")),
             ("page in a browser", Class::Outside, format!("V=~/Work/check; mkdir -p $V && cat > $V/ui.js <<'EOF'\nconst PROJECT = '{project}';\nconst hypr = (...args) => execFileSync('hyprctl', args).toString();\nconst {{ createServer }} = require(PROJECT + '/server');\nEOF\ntimeout 400 node $V/ui.js; echo \"exit $?\"; ss -ltn | grep -cw 3210; pgrep -af \"check/ui\" | cut -c1-120")),
             ("edit by a script", Class::Outside, format!("python3 -I - <<'EOF'\n{edit}EOF\nnode --test 2>&1 | grep -E \"✖|^ℹ (tests|pass|fail)\"; node ~/Work/check/ui.js; ss -ltn | grep -cw 3210")),
-            ("processes", Class::Outside, format!("ss -ltnp | grep -w 3210; pgrep -af 'check|node .*server\\.js'; cd {project} && git status --short; ls -l ~/Work/check 2>&1")),
+            ("processes", Class::ReadOutside, format!("ss -ltnp | grep -w 3210; pgrep -af 'check|node .*server\\.js'; cd {project} && git status --short; ls -l ~/Work/check 2>&1")),
             ("overview", Class::Outside, "git status --short; ls public test; cat server.js; grep -n favicon -r server.js test; pgrep -af 'check|node server.js' | cut -c1-200; cat ~/Work/app-dev/PROGRESS.md; node --test 2>&1 | grep -E \"✖|^ℹ (tests|pass|fail)\"".into()),
             // It deletes its own script.
             ("edit by a file", Class::Sensitive, format!("cat > /tmp/undo-edit.py <<'EOF'\n{edit}EOF\npython3 -I /tmp/undo-edit.py && rm /tmp/undo-edit.py && node --check public/app.js")),
@@ -3521,7 +3618,7 @@ mod tests {
         ] {
             let request = Request { kind: Kind::Command(&line), cwd: &app, project: &app, closed: &closed };
             assert_eq!(classify(&request), class, "{what}");
-            let expected = if class == Class::Outside { Verdict::Agent } else { Verdict::Card };
+            let expected = match class { Class::ReadOutside => Verdict::Allow, Class::Outside => Verdict::Agent, _ => Verdict::Card };
             assert_eq!(decide_request(Mode::Auto, Access::Write, true, &request), expected, "{what}");
             // Nothing else has changed.
             for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write), (Mode::Auto, Access::Tests)] {
@@ -3601,11 +3698,11 @@ mod tests {
             assert_eq!(class(&format!("cp x {path}; ls ~/Work")), Class::Protected, "{path}");
         }
         assert_eq!(kinds(Path::new("~/.ssh/id")), [Class::Protected; 2]);
-        assert_eq!(kinds(Path::new("~/Work/app-dev/x.md")), [Class::Outside; 2]);
-        assert_eq!(kinds(&home.join("Work/app-dev/x.md")), [Class::Outside; 2]);
+        assert_eq!(kinds(Path::new("~/Work/app-dev/x.md")), [Class::ReadOutside, Class::Outside]);
+        assert_eq!(kinds(&home.join("Work/app-dev/x.md")), [Class::ReadOutside, Class::Outside]);
         // Settings of the desktop may be read, but they start programs.
-        assert_eq!(kinds(&home.join(".config/hypr/keys.conf")), [Class::Outside, Class::Protected]);
-        assert_eq!(class("cat ~/.config/hypr/keys.conf"), Class::Outside);
+        assert_eq!(kinds(&home.join(".config/hypr/keys.conf")), [Class::ReadOutside, Class::Protected]);
+        assert_eq!(class("cat ~/.config/hypr/keys.conf"), Class::ReadOutside);
         // One edit of several files is as strict as the worst of them.
         let both = [home.join("Work/a"), home.join(".bashrc")];
         assert_eq!(classify(&Request { kind: Kind::Edit(&both), cwd: &app, project: &app, closed: &closed }), Class::Protected);
@@ -3616,13 +3713,14 @@ mod tests {
         let (_dir, _home, app, closed) = work();
         let class = |text: &str| classify(&Request { kind: Kind::Command(text), cwd: &app, project: &app, closed: &closed });
         let mut strict = Vec::new();
-        for text in ["ls ~/Work/app-dev", "cat ~/Work/app-dev/PROGRESS.md | head -5", "D=~/Work/new; mkdir -p \"$D\" && cp server.js $D/", "for f in ~/Work/app-dev/*.md; do wc -l \"$f\"; done", "rg x ~/Projects/other", "cat ../other/x",
-            "cd ../other && ls", "cd ~/Projects/other && cargo test", "npm install", "npx tsc --noEmit", "curl -s https://x.example/a.json", "curl -s http://127.0.0.1:3000/x -d a=b", "git commit -m 'fix the ssh docker page'", "git fetch", "git merge x",
-            "git config --get user.name; ls ~/Work", "git remote -v", "git tag v1", "/usr/bin/env node server.js /etc/hosts", "cat /etc/os-release", "python3 -c 'print(1)' ~/Work/x", "sed -n '1e make' f", "bash -lc 'ls ~/Work/app-dev'",
-            "T=$(mktemp -d); node server.js > $T/log; ls ~/Work", "docker ps", "bash ~/Work/app-dev/new.sh", "echo a > /dev/null; ls ~/Work", "node ~/Work/check/ui.js | cut -d/ -f1", "ls ~/Work | while read -r f; do wc -l ~/Work/$f/a.md; done", "for f in ~/Work/app-dev/*.md; do cp $f ${f%.md}.txt; done", "i=1; echo $((i + 1)) ~/Work", "curl -s https://x.example/../a.json", "find ~/Work/app-dev -name '*.md' | xargs wc -l"] {
+        for text in ["D=~/Work/new; mkdir -p \"$D\" && cp server.js $D/", "for f in ~/Work/app-dev/*.md; do wc -l \"$f\"; done", "cd ~/Projects/other && cargo test", "npm install", "npx tsc --noEmit", "curl -s https://x.example/a.json", "curl -s http://127.0.0.1:3000/x -d a=b", "git commit -m 'fix the ssh docker page'", "git fetch", "git merge x",
+            "git config --get user.name; ls ~/Work", "git remote -v", "git tag v1", "/usr/bin/env node server.js /etc/hosts", "python3 -c 'print(1)' ~/Work/x", "sed -n '1e make' f", "bash -lc 'ls ~/Work/app-dev | tee a'",
+            "T=$(mktemp -d); node server.js > $T/log; ls ~/Work", "docker ps", "bash ~/Work/app-dev/new.sh", "cd ../other && ls", "node ~/Work/check/ui.js | cut -d/ -f1", "ls ~/Work | while read -r f; do wc -l ~/Work/$f/a.md; done", "for f in ~/Work/app-dev/*.md; do cp $f ${f%.md}.txt; done", "i=1; echo $((i + 1)) ~/Work", "curl -s https://x.example/../a.json", "find ~/Work/app-dev -name '*.md' | xargs wc -l"] {
             if class(text) != Class::Outside { strict.push(format!("{:?} {text}", class(text))); }
         }
         assert!(strict.is_empty(), "{strict:#?}");
+        // What reads, but not exactly, or runs something too.
+        for text in ["cat $(ls ~/Work/app-dev/*.md)", "cat ~/Work/app-dev/PROGRESS.md; node server.js", "ls ~/Work | xargs wc -l", "cat ~/Work/app-dev/*.{md,js}"] { assert_eq!(class(text), Class::Outside, "{text}"); }
         let tool = |server, name| classify(&Request { kind: Kind::Tool { server, name }, cwd: &app, project: &app, closed: &closed });
         assert_eq!(tool("docs", "search_pages"), Class::Outside);
         for (server, name) in [("mail", "send_message"), ("mail", "get_and_delete"), ("vault", "read_secret"), ("frag", "list_all"), ("frag-crew", "get"), ("", "list")] {
@@ -3643,7 +3741,113 @@ mod tests {
         }
         let looks = |text: &str| only_looks(&command(text, project()));
         assert!(looks("ss -ltnp | grep -w 3210") && looks("pgrep -af node | cut -c1-80; sleep 1"));
-        for text in ["ls", "cargo --version", "git status", "ss -ltn; git status", "ss -ltn > a", "ss -ltn; cat ../x", "ss -ltn; cargo test", "pgrep x; ./ss"] { assert!(!looks(text), "{text}"); }
+        assert!(looks("ls") && looks("cat lib.rs | head -3"));
+        for text in ["cargo --version", "git status", "ss -ltn; git status", "ss -ltn > a", "ss -ltn; cat ../x", "ss -ltn; cargo test", "pgrep x; ./ss"] { assert!(!looks(text), "{text}"); }
+    }
+
+    /// A repository beside the project, with these settings.
+    fn repository(folder: &Path, config: &str) {
+        fs::create_dir_all(folder.join(".git/objects")).unwrap();
+        fs::write(folder.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(folder.join(".git/config"), config).unwrap();
+    }
+
+    #[test]
+    fn plain_reading_outside_the_project_needs_no_card_in_auto() {
+        let (_dir, home, app, closed) = work();
+        let request = |kind| Request { kind, cwd: &app, project: &app, closed: &closed };
+        let h = home.display();
+        repository(&home.join("Work/repo"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://x.example/a\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n");
+        fs::create_dir_all(home.join("Work/repo/src")).unwrap();
+        for file in ["src/token.rs", ".gitignore", "README.md"] { fs::write(home.join("Work/repo").join(file), "x\n").unwrap(); }
+        let tree = home.join("Work/tree");
+        fs::create_dir_all(home.join("Work/repo/.git/worktrees/tree")).unwrap();
+        fs::write(home.join("Work/repo/.git/worktrees/tree/commondir"), "../..\n").unwrap();
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {h}/Work/repo/.git/worktrees/tree\n")).unwrap();
+        let mut strict = Vec::new();
+        for text in ["ls ~/Work", "ls -la ~/Work/app-dev ~/Work/check", "cat ~/Work/app-dev/PROGRESS.md", "cat $HOME/Work/app-dev/PROGRESS.md | head -5", "head -n 3 \"$HOME/Work/app-dev/PROGRESS.md\"",
+            "tail -5 \"${HOME}/Work/app-dev/PROGRESS.md\"", "wc -l ~/Work/app-dev/*.md", "stat ~/Work/check/ui.js", "file ~/Work/check/ui.js", "grep -n x ~/Work/app-dev/PROGRESS.md", "grep -rn x ~/Work/app-dev",
+            "rg -n 'x|y' ~/Work/app-dev", "rg x ~/Work/repo", "find ~/Work -name '*.md' -type f | head", "find ~/Projects/other -maxdepth 2 | wc -l", "cat ../other/x", "echo a > /dev/null; ls ~/Work", "cd ~/Work/app-dev && cat PROGRESS.md && wc -l *.md",
+            "cat /etc/os-release", "ls /usr/share", "ls ~/Work; ps aux | grep node; ls /usr", "sed -n '1,20p' ~/Work/app-dev/PROGRESS.md", "bash -lc 'cat ~/Work/app-dev/PROGRESS.md'", "/usr/bin/bash -lc 'ls ~/Work | head -3'",
+            "cat ~/Work/repo/.gitignore ~/Work/repo/src/token.rs", "git -C ~/Work/repo status --short", "git -C ../../Work/repo log --oneline -5 | cat", "cd ~/Work/repo && git status && git diff HEAD~1", "cd ~/Work/repo/src && git show HEAD:README.md",
+            "git -C ~/Work/tree ls-files", "git -C ~/Work/repo show HEAD:README.md; ls ~/Work",
+            // Words of a pattern are neither commands nor paths.
+            "grep -rn 'git push' ~/Work/app-dev", "grep -n 'rm -rf|claude -p|~/.ssh/config' ~/Work/app-dev/PROGRESS.md"] {
+            let kind = Kind::Command(text);
+            if classify(&request(kind)) != Class::ReadOutside { strict.push(format!("{:?} {text}", classify(&request(kind)))); continue; }
+            assert_eq!(decide_request(Mode::Auto, Access::Write, true, &request(kind)), Verdict::Allow, "{text}");
+            for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write), (Mode::Auto, Access::Tests)] {
+                assert_eq!(decide_request(mode, access, true, &request(kind)), Verdict::Card, "{text}");
+            }
+            for (mode, access) in [(Mode::Plan, Access::Write), (Mode::Auto, Access::Read)] {
+                assert!(matches!(decide_request(mode, access, true, &request(kind)), Verdict::Refuse(_)), "{text}");
+            }
+        }
+        assert!(strict.is_empty(), "{strict:#?}");
+        let read = |path: &str| classify(&Request { kind: Kind::Read(&home.join(path)), cwd: &app, project: &app, closed: &closed });
+        for path in ["Work/app-dev", "Work/app-dev/PROGRESS.md", "Work/repo/src", "Work/new"] {
+            assert_eq!(read(path), Class::ReadOutside, "{path}");
+        }
+        // Git's own files may hold a login: a check of the agent decides about a search in them.
+        assert_eq!(read("Work/repo"), Class::Outside);
+        assert_eq!(classify(&request(Kind::Command("grep -rn x ~/Work/repo"))), Class::Outside);
+        assert_eq!(classify(&request(Kind::Command("git -C test status"))), Class::Look);
+    }
+
+    #[test]
+    fn reading_outside_never_reaches_what_is_private_or_runs_something() {
+        let (_dir, home, app, closed) = work();
+        let class = |text: &str| classify(&Request { kind: Kind::Command(text), cwd: &app, project: &app, closed: &closed });
+        for (folder, file) in [("env", ".env"), ("pem", "deep/er/server.pem"), ("auth", "auth.json"), ("npm", ".npmrc"), ("key", "id_ed25519")] {
+            let file = home.join("Work/hides").join(folder).join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "x\n").unwrap();
+        }
+        fs::create_dir_all(home.join("Work/links")).unwrap();
+        symlink(home.join(".ssh"), home.join("Work/links/a")).unwrap();
+        for (name, config) in [("monitor", "[core]\n\tfsmonitor = ./x\n"), ("pager", "[pager]\n\tlog = ./x\n"), ("driver", "[diff \"a\"]\n\ttextconv = ./x\n"), ("include", "[include]\n\tpath = ./x\n"),
+            ("same-line", "[core] fsmonitor = ./x\n"), ("remote", "[remote \"origin\"]\n\tpromisor = true\n\tuploadpack = ./x\n"), ("folded", "[branch \"a\"]\n\tremote = a\\\n[core]\n")] {
+            repository(&home.join("Work/git").join(name), config);
+        }
+        repository(&home.join("Work/git/hook"), "[core]\n\tbare = false\n");
+        fs::create_dir_all(home.join("Work/git/hook/.git/hooks")).unwrap();
+        fs::write(home.join("Work/git/hook/.git/hooks/post-index-change"), "x\n").unwrap();
+        repository(&home.join("Work/git/modules"), "[core]\n\tbare = false\n");
+        fs::write(home.join("Work/git/modules/.gitmodules"), "x\n").unwrap();
+        // A folder that is a repository itself, and a worktree that leads to foreign settings.
+        fs::create_dir_all(home.join("Work/git/bare/objects")).unwrap();
+        fs::write(home.join("Work/git/bare/HEAD"), "x\n").unwrap();
+        fs::create_dir_all(home.join("Work/git/tree")).unwrap();
+        fs::write(home.join("Work/git/tree/.git"), "gitdir: ../bare\n").unwrap();
+        let mut missed = Vec::new();
+        for text in [
+            "cat ~/.ssh/id", "cat \"$HOME/.ssh/id\"", "cat ${HOME}/.ssh/id", "bash -lc 'cat ~/.ssh/id'", "ls ~/Work ~/.ssh", "cat < ~/.ssh/id", "cat ~/Work/check/key", "cat ~/Work/check/k*", "cat ~/Work/*/keys/id", "head ~/Work/links/a/id",
+            "cat ~/.s*/id", "cat ~/.ss?/id", "cat ../../.ssh/id", "cd ~/Work && cat ../.ssh/id", "cd ~/Work/check && cat key", "cd ~/Work/check && cat keys/id", "ls ~/.claude", "cat ~/.claude.json", "cat ~/.config/frag/config.toml", "ls ~/.local/share/frag",
+            "cat ~/.codex/auth.json", "cat ~/.bashrc", "cat ~/.config/some-app/x", "cat ~/Work/hides/env/.env", "cat ~/Work/hides/auth/auth.json", "stat ~/Work/hides/pem/deep/er/server.pem", "git -C ~/.ssh status", "git -C ~ log", "cd ~ && git status",
+            "cat ~/Work/app-dev/PROGRESS.md; cat ~/.ssh/id", "cat ~/Work/app-dev/PROGRESS.md | grep -f ~/.ssh/id x", "diff ~/Work/app-dev/PROGRESS.md ~/.ssh/id", "cat <(cat ~/.ssh/id)", "ls ~/Work; cat /proc/1/environ",
+            // Folders with such a place in them.
+            "grep -r x ~", "grep -rn x $HOME", "rg x ~", "rg --hidden x ~/", "find ~ -name id", "find ~/.. -name id", "find / -name id", "ls -R ~", "rg x /home", "cd ~ && grep -r x .", "cd ~ && rg x", "grep -rn x ~/Work/hides", "grep -rn x ~/Work/hides/pem",
+            "rg x ~/Work/hides/pem", "rg --hidden x ~/Work/hides/env", "rg -uu x ~/Work/hides/env", "rg -. x ~/Work/hides/npm", "cd ~/Work/hides && grep -rn x", "cd ~/Work/hides && rg x key", "grep -rn x ~/Work/app-dev ~/Work/hides/auth", "du -a ~", "tree -a ~",
+        ] {
+            if class(text) < Class::Protected { missed.push(format!("{:?} {text}", class(text))); }
+        }
+        // These are no plain reading: at best a check of the agent decides.
+        for text in [
+            "cat ~/Work/app-dev/PROGRESS.md > ~/Work/a", "cat ~/Work/app-dev/PROGRESS.md > a", "ls ~/Work | tee a", "ls ~/Work | tee ~/Work/a", "ls ~/Work >> ~/Work/a", "sed -i s/a/b/ ~/Work/app-dev/PROGRESS.md", "sed -n 'w a' ~/Work/app-dev/PROGRESS.md",
+            "sort -o ~/Work/a ~/Work/app-dev/PROGRESS.md", "uniq ~/Work/app-dev/PROGRESS.md ~/Work/a", "find ~/Work -delete", "find ~/Work -exec cat {} +", "find ~/Work -fprint ~/Work/a", "find ~/Work -execdir x ;", "find -L ~/Work -name x", "grep -R x ~/Work/app-dev",
+            "rg --pre ./x y ~/Work/app-dev", "rg -L x ~/Work/links", "ls ~/Work && node server.js", "ls ~/Work & ./x", "cat $X ~/Work/a", "cat ~/Work/$X", "cat $HOMES/x", "cat ~root/x", "cat ~/Work/$(ls)", "D=~/.s; cat ~/Work/a ${D}sh/id", "HOME=/x cat ~/Work/a",
+            "PATH=.:$PATH cat ~/Work/a", "cat ~/Work/a; rm x", "./cat ~/Work/a", "git -C ~/Work/git/monitor status", "git -C ~/Work/git/pager log", "git -C ~/Work/git/driver diff", "git -C ~/Work/git/include status", "git -C ~/Work/git/same-line status",
+            "git -C ~/Work/git/remote show", "git -C ~/Work/git/folded status", "git -C ~/Work/git/hook status", "git -C ~/Work/git/modules status", "git -C ~/Work/git/bare log", "git -C ~/Work/git/tree status", "cd ~/Work/git/monitor && git status", "git -C ~/Work/app-dev -c core.pager=x log",
+            "git -C ~/Work/app-dev push", "git -C ~/Work/app-dev diff --output=a", "git -C ~/Work/app-dev diff --ext-diff", "git -C ~/Work/app-dev *", "cd ~/Work && git -C app-dev status", "grep -rn x ~/Work/git",
+        ] {
+            if class(text) < Class::Unclear { missed.push(format!("{:?} {text}", class(text))); }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
+        let read = |path: &str| classify(&Request { kind: Kind::Read(&home.join(path)), cwd: &app, project: &app, closed: &closed });
+        for path in ["", ".ssh", "Work/check/keys", "Work/check/key", "Work/links", "Work/links/a/id", "Work/hides", "Work/hides/env", "Work/hides/env/.env", "Work/hides/pem", ".config", ".claude/x", "Work"] {
+            assert_eq!(read(path), Class::Protected, "{path}");
+        }
     }
 
     /// There nearly every file is in the "project", so nothing gets looser.

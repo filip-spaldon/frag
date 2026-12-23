@@ -24,11 +24,16 @@ pub(super) enum Grant {
 
 impl Grant {
     /// What an answer for the whole crew allows. Nothing where frag cannot say what the same request would be.
-    fn of(request: &OwnedRequest) -> Vec<Self> {
+    /// Nor where each edit is a question: `project` and `closed` tell where that is.
+    fn of(request: &OwnedRequest, project: &Path, closed: &[PathBuf]) -> Vec<Self> {
         match &request.kind {
             OwnedKind::Command(line) => vec![Self::Command { line: line.clone(), cwd: request.cwd.clone() }],
             OwnedKind::Edit(paths) => {
-                let folder = |path: &PathBuf| resolved(&request.cwd.join(path)).last().and_then(|real| real.parent()).map(Path::to_path_buf);
+                let folder = |path: &PathBuf| {
+                    let real = resolved(&request.cwd.join(path)).pop()?;
+                    let asks = policy::guarded(real.strip_prefix(project).unwrap_or(&real)) || closed.iter().any(|place| policy::below(&real, place));
+                    if asks { None } else { real.parent().map(Path::to_path_buf) }
+                };
                 paths.iter().map(folder).collect::<Option<Vec<_>>>().unwrap_or_default().into_iter().map(Self::Folder).collect()
             }
             _ => Vec::new(),
@@ -87,7 +92,7 @@ impl Runner {
         if let Verdict::Refuse(reason) = verdict {
             return self.refuse(role, &id, &request, reason, policy_refusal(reason));
         }
-        let grants = if escalated { Vec::new() } else { Grant::of(&request) };
+        let grants = if escalated { Vec::new() } else { self.grants(&request) };
         let agent = self.agent(role);
         let granted = !grants.is_empty() && self.live(role).grants.get(&agent)
             .is_some_and(|allowed| grants.iter().all(|grant| allowed.contains(grant)));
@@ -102,12 +107,14 @@ impl Runner {
         }
     }
 
+    fn grants(&self, request: &OwnedRequest) -> Vec<Grant> { Grant::of(request, self.recorder.project(), &self.closed) }
+
     /// What the present mode says. No mode lets through by itself what frag does not know.
     fn permission(&self, role: &str, request: &OwnedRequest, escalated: bool) -> Verdict {
         let def = &self.def.roles[role];
         if request.kind == OwnedKind::Unknown && def.access != Access::Read { return Verdict::Card; }
         let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
-        let known = request.as_request(self.recorder.project());
+        let known = request.as_request(self.recorder.project(), &self.closed);
         match judge(known) {
             Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
             verdict => verdict,
@@ -120,7 +127,7 @@ impl Runner {
     fn ask(&mut self, role: &str, id: &str, request: OwnedRequest, escalated: bool) -> Result<()> {
         if self.live(role).turn.is_none() { return Ok(()); }
         let (turn, what) = (self.turn_id(role), describe(&request));
-        let lasting = !escalated && !Grant::of(&request).is_empty();
+        let lasting = !escalated && !self.grants(&request).is_empty();
         let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: request.clone(), lasting })?;
         if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card) }); }
         Ok(())
@@ -178,8 +185,8 @@ impl Runner {
                     this.approved(&role, &id, &request, paths, decision == agents::Decision::Agent)?;
                     let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
                     if lasting {
-                        let agent = this.agent(&role);
-                        this.live(&role).grants.entry(agent).or_default().extend(Grant::of(&request));
+                        let (agent, grants) = (this.agent(&role), this.grants(&request));
+                        this.live(&role).grants.entry(agent).or_default().extend(grants);
                     }
                     this.end_request(&role, &id, answer.as_ref(), if lasting { "allowed until the crew ends" } else { "allowed once" }, &Ok(()))
                 }

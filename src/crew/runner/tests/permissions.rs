@@ -126,6 +126,21 @@ fn an_answer_for_the_crew_holds_for_edits_in_the_same_folder() {
 }
 
 #[test]
+fn guarded_files_are_asked_for_every_time() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Ask));
+    let (project, home) = (crew.project.clone(), crew.paths.home.clone());
+    assert!(asks(&mut crew, OwnedKind::Edit(vec![project.join("lib.rs")])));
+    crew.allow(Scope::Crew);
+    assert!(!asks(&mut crew, OwnedKind::Edit(vec![project.join("other.rs")])));
+    for path in [project.join(".mcp.json"), project.join(".claude/settings.json"), project.join(".git/config"), home.join(".bashrc"),
+        home.join(".ssh/config")] {
+        assert!(asks(&mut crew, OwnedKind::Edit(vec![path.clone()])), "{path:?}");
+        assert!(matches!(db::cards(&crew.store.conn, &crew.session).unwrap()[..], [(_, _, Card::Permission { lasting: false, .. })]), "{path:?}");
+        crew.deny("no");
+    }
+}
+
+#[test]
 fn what_frag_does_not_know_is_asked_every_time() {
     let mut crew = Crew::new();
     for kind in [OwnedKind::Unknown, OwnedKind::Tool { server: "github".into(), name: "create_issue".into() }] {
@@ -319,7 +334,7 @@ fn failed_permission_commit_never_releases_the_action() {
 #[test]
 fn what_cannot_be_recorded_does_not_run() {
     let mut crew = Crew::with(crew_without_checks(Mode::Bypass));
-    let file = crew.paths.home.join(".profile");
+    let file = crew.paths.home.join("notes.md");
     fs::write(&file, "old\n").unwrap();
     let snapshots = crew.paths.data_dir.join("snapshots");
     let breaks = Step::Do(Box::new(move || {
@@ -554,7 +569,7 @@ fn review_26b_a_yes_the_agent_cannot_take_is_no_permission() {
 #[test]
 fn review_26b_what_cannot_be_recorded_is_not_allowed_for_the_crew() {
     let mut crew = Crew::with(crew_without_checks(Mode::Ask));
-    let file = crew.paths.home.join(".profile");
+    let file = crew.paths.home.join("notes.md");
     fs::write(&file, "old\n").unwrap();
     assert!(asks(&mut crew, OwnedKind::Edit(vec![file])));
     let snapshots = crew.paths.data_dir.join("snapshots");

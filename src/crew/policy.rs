@@ -40,7 +40,7 @@ pub struct OwnedRequest {
 }
 
 impl OwnedRequest {
-    pub fn as_request<'a>(&'a self, project: &'a Path) -> Request<'a> {
+    pub fn as_request<'a>(&'a self, project: &'a Path, closed: &'a [PathBuf]) -> Request<'a> {
         let kind = match &self.kind {
             OwnedKind::Read(path) => Kind::Read(path),
             OwnedKind::Edit(paths) => Kind::Edit(paths),
@@ -50,7 +50,7 @@ impl OwnedRequest {
             OwnedKind::Delegate => Kind::Delegate,
             OwnedKind::Unknown => Kind::Unknown,
         };
-        Request { kind, cwd: &self.cwd, project }
+        Request { kind, cwd: &self.cwd, project, closed }
     }
 }
 
@@ -71,6 +71,8 @@ pub struct Request<'a> {
     pub kind: Kind<'a>,
     pub cwd: &'a Path,
     pub project: &'a Path,
+    /// What counts as outside also where it lies in the project (`fs_safe::closed_places`).
+    pub closed: &'a [PathBuf],
 }
 
 /// From harmless to strict; the strictest part of a command wins.
@@ -150,7 +152,7 @@ pub fn rule_allows_sensitive(rule: &str) -> bool {
         _ => false,
     };
     // Anything may follow the start, so the crude scan is the right one.
-    open_ended || Place::new("/".into(), "/".into()).scan(start) == Class::Sensitive
+    open_ended || Place::new("/".into(), "/".into(), &[]).scan_text(start) == Class::Sensitive
 }
 
 /// Whether `path`, relative to the project, looks like a test file.
@@ -179,7 +181,7 @@ pub fn test_file(path: &Path) -> bool {
 /// always counts.
 fn judge(request: &Request) -> (Class, bool) {
     let root = Path::new("");
-    let place = || Some(Place::new(resolve(root, request.cwd)?, resolve(root, request.project)?));
+    let place = || Some(Place::new(resolve(root, request.cwd)?, resolve(root, request.project)?, request.closed));
     match request.kind {
         Kind::Tool { server, name } => (classify_tool(server, name), false),
         Kind::Delegate => (Class::Delegate, false),
@@ -187,13 +189,16 @@ fn judge(request: &Request) -> (Class, bool) {
         Kind::Network(_) => (Class::Outside, false),
         Kind::Command(text) => place().map_or((Class::Outside, true), |place| place.command(text)),
         Kind::Read(path) => {
-            let inside = !starts_with_tilde(path) && place().is_some_and(|place| place.inside(path).is_ok());
+            // It may be a folder that is searched with all that is in it.
+            let inside = |place: Place| place.inside(path).is_ok_and(|real| !place.holds_closed(&real));
+            let inside = !starts_with_tilde(path) && place().is_some_and(inside);
             (if inside { Class::Read } else { Class::Outside }, false)
         }
         Kind::Edit([]) => (Class::Unclear, true),
         Kind::Edit(paths) => {
             let real = |place: Place| {
-                paths.iter().map(|p| place.inside(p).ok().filter(|r| !in_git(r) && !starts_with_tilde(p))).collect()
+                let free = |real: &PathBuf| !guarded(real) && !place.holds_closed(real);
+                paths.iter().map(|p| place.inside(p).ok().filter(|r| free(r) && !starts_with_tilde(p))).collect()
             };
             let real: Option<Vec<PathBuf>> = place().and_then(real);
             real.map_or((Class::Outside, true), |real| (Class::EditInside, !real.iter().all(|p| test_file(p))))
@@ -206,6 +211,8 @@ fn judge(request: &Request) -> (Class, bool) {
 fn classify_tool(server: &str, name: &str) -> Class {
     match (server, name) {
         ("", "Agent" | "Task" | "invoke_subagent" | "spawn_agent") => Class::Delegate,
+        // It only loads the descriptions of tools, also of frag's own.
+        ("", "ToolSearch") => Class::OwnTool,
         (
             "frag",
             "session_handoff" | "project_brief" | "skill_read" | "history_search" | "history_show"
@@ -262,8 +269,17 @@ fn resolve(base: &Path, path: &Path) -> Option<PathBuf> {
     real.is_absolute().then_some(real)
 }
 
-fn in_git(path: &Path) -> bool {
-    path.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+/// Whether a path in the project is git's own, or configuration that makes an agent run programs. Each
+/// edit of it is a question.
+pub(super) fn guarded(path: &Path) -> bool {
+    let names = [".git", ".claude", ".codex", ".gemini", ".agents", ".mcp.json"];
+    path.components().any(|part| names.iter().any(|name| part.as_os_str().eq_ignore_ascii_case(name)))
+}
+
+/// Whether `path` is `place` or lies in it. Some file systems ignore case.
+pub(super) fn below(path: &Path, place: &Path) -> bool {
+    let mut parts = path.components();
+    place.components().all(|part| parts.next().is_some_and(|own| own.as_os_str().eq_ignore_ascii_case(part.as_os_str())))
 }
 
 /// An agent may expand it; in the plain grammar a leading `~` is always quoted, so literal.
@@ -990,6 +1006,21 @@ const SENSITIVE: &[&str] = &[
     "gh", "publish", "rm", "rmdir", "unlink", "shred", "truncate", "dd", "sudo", "doas", "pkexec", "su", "chmod",
     "chown", "-delete", "release", "deploy",
 ];
+/// Programs that start an agent beside the crew.
+const AGENTS: &[&str] = &["claude", "codex", "agy"];
+/// The commands of frag that only show something. Every other one acts for the user.
+pub const FRAG_READS: &[&str] = &[
+    "--help", "-h", "help", "--version", "-V", "ls", "search", "show", "usage", "doctor", "crew ls", "crew log",
+    "memory search", "memory ls", "memory show", "memory topics", "memory topic", "memory stats", "session ls",
+    "workspace ls", "workspace instructions get", "workspace skill ls",
+];
+/// Programs, the last ones with their subcommand, that start none of their words.
+const STARTS_NOTHING: &[&str] = &[
+    "cd", "ls", "cat", "head", "tail", "wc", "grep", "echo", "printf", "which", "type", "test", "[", "diff", "stat",
+    "file", "du", "tree", "basename", "dirname", "realpath", "jq", "cut", "tr", "uniq", "mkdir", "touch", "cp", "mv",
+    "cargo", "git add", "git commit", "git log", "git show", "git diff", "git grep", "git status", "git branch",
+    "git switch", "git tag", "git blame",
+];
 const OUTSIDE: &[&str] = &[
     "curl", "wget", "aria2c", "ssh", "scp", "sftp", "rsync", "ftp", "telnet", "nc", "ncat", "netcat", "socat", "nmap",
     "ping", "dig", "nslookup", "docker", "podman", "kubectl", "helm", "terraform", "aws", "gcloud", "az", "npx",
@@ -1011,6 +1042,13 @@ const AFTER: [(&[&str], &[&str], Class); 4] = [
     ], Class::Outside),
 ];
 
+fn starts_nothing(words: &[&str]) -> bool {
+    let two = words.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    words.first().is_some_and(|program| STARTS_NOTHING.contains(program))
+        || STARTS_NOTHING.contains(&two.as_str())
+        || words.first() == Some(&"rg") && !words.iter().any(|word| *word == "--pre" || word.starts_with("--pre="))
+}
+
 fn refuse_if(bad: bool) -> Result<(), Class> {
     if bad { Err(Class::Unclear) } else { Ok(()) }
 }
@@ -1028,13 +1066,22 @@ struct Place {
     entries: Cell<usize>,
     /// Something in the commands is not plain, although their files are judged as if it were.
     odd: Cell<bool>,
+    /// The closed places that matter here.
+    closed: Vec<PathBuf>,
+    /// Whether the command reads whole folders, and whether it can read a pipe instead.
+    walks: Cell<bool>,
+    piped: Cell<bool>,
 }
 
 impl Place {
-    fn new(cwd: PathBuf, project: PathBuf) -> Self {
+    fn new(cwd: PathBuf, project: PathBuf, closed: &[PathBuf]) -> Self {
         let no = || Cell::new(false);
         let entries = Cell::new(MAX_ENTRIES);
-        Self { cwd, project, edits: no(), makes: no(), links: no(), depends: no(), entries, odd: no() }
+        let closed = closed.iter().filter(|place| below(place, &project) || below(&project, place)).cloned().collect();
+        Self {
+            cwd, project, edits: no(), makes: no(), links: no(), depends: no(), entries, odd: no(), closed, walks: no(),
+            piped: no(),
+        }
     }
 
     fn command(mut self, text: &str) -> (Class, bool) {
@@ -1045,7 +1092,7 @@ impl Place {
                     commands.iter().fold(class, |worst, command| worst.max(self.scan_simple(command, &[])))
                 }
             },
-            Err(text) => self.scan(&text),
+            Err(text) => self.scan_text(&text),
         };
         (class, self.edits.get())
     }
@@ -1067,16 +1114,16 @@ impl Place {
             original = Some(std::mem::replace(&mut self.cwd, real));
             commands = next;
         }
-        if !self.cwd.starts_with(&self.project) {
-            return Err(Class::Outside);
-        }
+        self.inside(Path::new("."))?;
         let mut strictest = Class::Read;
         let unsupported_background = commands.iter().any(|c| c.joint == Joint::Background);
-        let mut independent = false;
+        let (mut independent, mut piped) = (false, false);
         for command in commands {
+            self.piped.set(piped);
             strictest = strictest.max(self.checked_simple(command));
             if independent && let Some(original) = &mut original {
                 std::mem::swap(&mut self.cwd, original);
+                self.piped.set(piped);
                 strictest = strictest.max(self.checked_simple(command));
                 std::mem::swap(&mut self.cwd, original);
             }
@@ -1085,6 +1132,7 @@ impl Place {
             }
             // After a list boundary, execution no longer proves that the leading cd succeeded.
             independent |= matches!(command.joint, Joint::Break | Joint::Or | Joint::Background);
+            piped = command.joint == Joint::Pipe;
         }
         // The check saw the files as they are before the first command. A moved link leads elsewhere,
         // and a new file can be found by a glob as an option or make a folder a repository.
@@ -1098,7 +1146,7 @@ impl Place {
     }
 
     fn checked_simple(&self, command: &Simple) -> Class {
-        if !self.cwd.starts_with(&self.project) {
+        if self.inside(Path::new(".")).is_err() {
             return Class::Outside.max(self.scan_simple(command, &[]));
         }
         let mut scripts = Vec::new();
@@ -1123,6 +1171,7 @@ impl Place {
     }
 
     fn simple(&self, command: &Simple, scripts: &mut Vec<*const Word>) -> Result<Class, Class> {
+        let piped = self.piped.replace(false);
         for inner in command.words.iter().filter_map(|w| w.inner.as_deref()) {
             refuse_if(self.simple(inner, &mut Vec::new())? != Class::Read)?;
         }
@@ -1139,9 +1188,13 @@ impl Place {
 
         let mut class = rule.class;
         let mut operands = Vec::new();
+        self.walks.set(false);
         let scripts_ok = self.options(rule, &words[count..], &mut operands, &mut class, scripts)?;
         let write = class == Class::EditInside;
         let index = matches!(rule.name, "git add" | "git restore");
+        if self.walks.get() && operands.is_empty() && !piped {
+            self.path(".", false)?;
+        }
         for word in &operands {
             self.operand(rule, word, write || index)?;
         }
@@ -1233,6 +1286,12 @@ impl Place {
         }
 
         let has = |options: &[&str]| options.iter().any(|option| given.contains(option));
+        self.walks.set(match rule.name {
+            "rg" | "find" | "tree" | "du" | "git grep" | "git add" | "ruff check" | "ruff format" => true,
+            "ls" => has(&["-R", "--recursive"]),
+            "grep" => has(&["-r", "--recursive"]),
+            _ => false,
+        });
         refuse_if(!rule.needs.is_empty() && !has(rule.needs))?;
         if let Some(check) = rule.first && !has(rule.no_first) {
             if let Some(word) = operands.first() {
@@ -1286,6 +1345,13 @@ impl Place {
                 }
                 // `:/` and its relatives start at the top of the repository, which may be above the project.
                 refuse_if(word.inner.is_some() || text.starts_with('-') || write && text.starts_with(':'))?;
+                if let Some((_, file)) = text.split_once(':') {
+                    self.path(file.trim_start_matches('/'), false)?;
+                    // Without `./` it starts at the top of the repository.
+                    if self.closed(&self.project.join(file)) {
+                        return Err(Class::Outside);
+                    }
+                }
                 self.paths(word, write)
             }
             Operands::Files => {
@@ -1298,9 +1364,19 @@ impl Place {
         }
     }
 
+    /// Whether a real path is a closed place or lies in one.
+    fn closed(&self, real: &Path) -> bool {
+        self.closed.iter().any(|place| below(real, place))
+    }
+
+    /// Whether a folder, relative to the project, has a closed place in it.
+    fn holds_closed(&self, real: &Path) -> bool {
+        self.closed.iter().any(|place| below(place, &self.project.join(real)))
+    }
+
     /// The real path, relative to the project.
     fn inside(&self, path: &Path) -> Result<PathBuf, Class> {
-        let real = resolve(&self.cwd, path).ok_or(Class::Outside)?;
+        let real = resolve(&self.cwd, path).filter(|real| !self.closed(real)).ok_or(Class::Outside)?;
         real.strip_prefix(&self.project).map(Path::to_path_buf).map_err(|_| Class::Outside)
     }
 
@@ -1309,7 +1385,8 @@ impl Place {
             return Ok(());
         }
         let real = self.inside(Path::new(text))?;
-        if write && in_git(&real) { Err(Class::Outside) } else { Ok(()) }
+        let touches = write && guarded(&real) || (write || self.walks.get()) && self.holds_closed(&real);
+        if touches { Err(Class::Outside) } else { Ok(()) }
     }
 
     /// A path operand and everything its glob finds. The text itself counts too: a shell keeps a
@@ -1376,7 +1453,8 @@ impl Place {
         self.path(&word.text, true)?;
         let path = self.cwd.join(&word.text);
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return Err(Class::Unclear) };
-        if in_git(&self.inside(folder)?.join(name)) {
+        let own = self.inside(folder)?.join(name);
+        if guarded(&own) || self.closed(&self.project.join(&own)) {
             return Err(Class::Outside);
         }
         // Neither the project itself nor a repository inside it, which is somebody's history.
@@ -1421,9 +1499,48 @@ impl Place {
             .filter(|word| word.inner.is_none() && !skip.iter().any(|&p| std::ptr::eq(p, *word)))
             .chain(command.redirects.iter().map(|(_, file)| file))
             .map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-        let least = if rejects_script(&command.words) { Class::Outside } else { Class::Unclear };
+        let program = |word: &&Word| !ASSIGNMENTS.contains(&word.text.as_str());
+        let named = command.words.iter().filter(program).map(|word| word.text.as_str()).collect::<Vec<_>>();
+        if !starts_nothing(&named) && self.starts_agent(&text) {
+            return Class::Sensitive;
+        }
+        let closed = || command.words.iter().filter(|word| word.glob.is_some())
+            .any(|word| self.paths(word, true) == Err(Class::Outside));
+        let outside = rejects_script(&command.words) || !self.closed.is_empty() && closed();
+        let least = if outside { Class::Outside } else { Class::Unclear };
         command.words.iter().filter_map(|word| word.inner.as_deref())
             .fold(self.scan(&text).max(least), |worst, inner| worst.max(self.scan_simple(inner, &[])))
+    }
+
+    /// `scan` for a text whose commands are not known.
+    fn scan_text(&self, text: &str) -> Class {
+        let starts = [text, &text.replace(['\'', '"', '\\'], "")].iter().any(|text| self.starts_agent(text));
+        if starts { Class::Sensitive } else { self.scan(text) }
+    }
+
+    /// Whether one of the commands in a text starts an agent, or frag for more than to show something.
+    /// Behind a program that is not known to start nothing, every word counts.
+    fn starts_agent(&self, text: &str) -> bool {
+        text.split(|c: char| "\n;|&()`{}!".contains(c)).any(|part| {
+            let mut words = part.split_whitespace().peekable();
+            while words.next_if(|word| matches!(*word, "if" | "elif" | "while" | "until" | "then" | "do" | "else")).is_some() {}
+            let words = words.collect::<Vec<_>>();
+            if starts_nothing(&words) {
+                return false;
+            }
+            let part = words.join(" ");
+            let words = part.split(|c: char| !c.is_alphanumeric() && !"_-./~".contains(c)).filter(|w| !w.is_empty()).collect::<Vec<_>>();
+            for (i, word) in words.iter().enumerate() {
+                let name = word.rsplit('/').next().unwrap_or(word);
+                if name != "frag" && !AGENTS.contains(&name) || word.contains('/') && self.cwd.join(word).is_dir() {
+                    continue;
+                }
+                let shows = |read: &&str| read.split(' ').enumerate().all(|(n, part)| words.get(i + 1 + n) == Some(&part));
+                // What follows a command that shows something are its own words.
+                return name != "frag" || !FRAG_READS.iter().any(shows);
+            }
+            false
+        })
     }
 
     /// Crude on purpose: it sees words, not quotes or commands, and finds too much. It is asked only
@@ -1462,7 +1579,9 @@ impl Place {
         let path = path.as_str();
         path.starts_with('~')
             || path.split('/').next() == Some("HOME")
-            || (path.starts_with('/') || path.contains("..")) && self.path(path, false).is_err()
+            || (path.starts_with('/') || path.contains("..")) && self.path(path, true).is_err()
+            || guarded(Path::new(path))
+            || !self.closed.is_empty() && self.path(path, true).is_err()
     }
 }
 
@@ -1497,7 +1616,7 @@ mod tests {
     }
 
     fn command<'a>(text: &'a str, project: &'a Path) -> Request<'a> {
-        Request { kind: Kind::Command(text), cwd: project, project }
+        Request { kind: Kind::Command(text), cwd: project, project, closed: &[] }
     }
 
     fn cmd_class(text: &str) -> Class {
@@ -1570,7 +1689,7 @@ mod tests {
                 cwd: entry.cwd.clone(),
                 agent_note: entry.agent_note.clone(),
             };
-            let request = owned.as_request(&fixture.project);
+            let request = owned.as_request(&fixture.project, &[]);
             let class = classify(&request);
             assert!(
                 matches!(class, Class::Read | Class::OwnTool),
@@ -1653,7 +1772,7 @@ mod tests {
         }
 
         // A subagent starts only if the role may have them.
-        let delegate = Request { kind: Kind::Delegate, cwd: project(), project: project() };
+        let delegate = Request { kind: Kind::Delegate, cwd: project(), project: project(), closed: &[] };
         for access in [Access::Read, Access::Tests, Access::Write] {
             for mode in MODES {
                 assert_eq!(decide_request(mode, access, true, &delegate), Verdict::Allow);
@@ -1666,7 +1785,7 @@ mod tests {
     fn a_tests_role_edits_only_test_files() {
         let edit = |mode, path: &str, project: &Path| {
             let paths = [PathBuf::from(path)];
-            decide_request(mode, Access::Tests, true, &Request { kind: Kind::Edit(&paths), cwd: project, project })
+            decide_request(mode, Access::Tests, true, &Request { kind: Kind::Edit(&paths), cwd: project, project, closed: &[] })
         };
         for mode in [Mode::Edits, Mode::Auto, Mode::Bypass] {
             assert_eq!(edit(mode, "tests/policy_test.rs", project()), Verdict::Allow, "{mode:?}");
@@ -1689,6 +1808,113 @@ mod tests {
         // In Bypass a command frag cannot judge follows the table; a known edit is still a card.
         assert_eq!(decide_request(Mode::Bypass, Access::Tests, true, &command("python3 x.py", project())), Verdict::Allow);
         assert_eq!(decide_request(Mode::Bypass, Access::Tests, true, &command("touch a", project())), Verdict::Card);
+    }
+
+    /// A crew opened in home. Every place is there but `.gnupg`.
+    fn home() -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().canonicalize().expect("canonicalize");
+        for folder in [".ssh", ".claude", ".agents/skills", ".config/frag", ".config/hypr", ".config/fish", "notes", "dotfiles", "Projects/app/.claude"] {
+            fs::create_dir_all(home.join(folder)).expect("create folder");
+        }
+        for file in [".ssh/id", ".config/hypr/keys.conf", "notes/a.md", "dotfiles/zshrc", "Projects/app/.claude/settings.json"] {
+            fs::write(home.join(file), "x\n").expect("write file");
+        }
+        symlink("dotfiles/zshrc", home.join(".zshrc")).expect("symlink");
+        symlink(".ssh", home.join("keys")).expect("symlink");
+        let closed = crate::fs_safe::closed_places(&crate::config::Paths::with_home(&home), &home);
+        (dir, home, closed)
+    }
+
+    #[test]
+    fn in_home_private_places_and_start_files_are_outside() {
+        let (_dir, home, closed) = home();
+        let class = |kind: Kind, cwd: &Path, project: &Path| classify(&Request { kind, cwd, project, closed: &closed });
+        let line = |text: &str| class(Kind::Command(text), &home, &home);
+        for path in [".ssh/id", ".ssh/new", "keys/id", ".gnupg/x", ".claude/settings.json", ".agents/AGENTS.md", ".config/frag/config.toml",
+            ".local/share/frag/frag.db", ".bashrc", ".zshrc", "dotfiles/zshrc", ".config/fish/config.fish", ".config/autostart/x.desktop",
+            ".config/systemd/user/x.service", ".local/bin/ls", ".SSH/id"] {
+            let path = home.join(path);
+            assert_eq!(class(Kind::Read(&path), &home, &home), Class::Outside, "{path:?}");
+            assert_eq!(class(Kind::Edit(std::slice::from_ref(&path)), &home, &home), Class::Outside, "{path:?}");
+            for text in ["cat", "rm", "touch", "python3 x.py", "echo x >"] {
+                let text = format!("{text} {}", path.strip_prefix(&home).unwrap().display());
+                assert!(line(&text) >= Class::Outside, "{text}");
+            }
+        }
+        for path in ["notes/a.md", ".config/hypr/keys.conf", ".config/kitty/kitty.conf"] {
+            let path = home.join(path);
+            assert_eq!(class(Kind::Read(&path), &home, &home), Class::Read, "{path:?}");
+            assert_eq!(class(Kind::Edit(std::slice::from_ref(&path)), &home, &home), Class::EditInside, "{path:?}");
+        }
+        for text in ["ls", "ls .config", "cat notes/a.md", "rg x notes", "grep -r x .config/hypr", "cat notes/a.md | rg x", "find notes"] {
+            assert_eq!(line(text), Class::Read, "{text}");
+        }
+        assert_eq!(line("echo x > .config/hypr/keys.conf"), Class::EditInside);
+        // A folder with such a place in it counts too, and so does what a wildcard finds.
+        for text in ["rg x", "rg x .", "grep -r x .", "grep -r x .config", "ls -R", "find . -name id", "du", "tree .config", "cat .s*/id",
+            "cat .ss?/id", "tar c .s*", "tar c .", "git add -A", "git add .", "git show HEAD:.ssh/id", "cd .ssh && cat id", "cp .ssh/id notes/b",
+            "mv .config notes/c", "tar c .config"] {
+            assert_eq!(line(text), Class::Outside, "{text}");
+        }
+        assert_eq!(line("rm -r .config"), Class::Sensitive);
+        assert_eq!(class(Kind::Read(&home), &home, &home), Class::Outside);
+        assert_eq!(class(Kind::Edit(&[home.join(".config")]), &home, &home), Class::Outside);
+
+        // It does not depend on the project; one opened right in a folder of start files can work there.
+        let (ssh, fish) = (home.join(".ssh"), home.join(".config/fish"));
+        assert_eq!(class(Kind::Read(&ssh.join("id")), &ssh, &ssh), Class::Outside);
+        assert_eq!(class(Kind::Command("cat id"), &ssh, &ssh), Class::Outside);
+        let closed = crate::fs_safe::closed_places(&crate::config::Paths::with_home(&home), &fish);
+        let edit = [fish.join("config.fish")];
+        assert_eq!(classify(&Request { kind: Kind::Edit(&edit), cwd: &fish, project: &fish, closed: &closed }), Class::EditInside);
+        let app = home.join("Projects/app");
+        assert_eq!(classify(&Request { kind: Kind::Command("rg x"), cwd: &app, project: &app, closed: &closed }), Class::Read);
+    }
+
+    #[test]
+    fn agent_configuration_in_a_project_is_a_card_for_each_edit() {
+        let (_dir, project) = sandbox();
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        fs::write(project.join(".claude/settings.json"), "{}").unwrap();
+        for path in [".claude/settings.local.json", ".codex/rules/x.rules", ".gemini/settings.json", ".agents/skills/a/SKILL.md", ".mcp.json",
+            "sub/.claude/settings.json", ".Claude/settings.json"] {
+            let paths = [project.join(path)];
+            let request = Request { kind: Kind::Edit(&paths), cwd: &project, project: &project, closed: &[] };
+            for mode in [Mode::Ask, Mode::Edits, Mode::Auto] {
+                assert_eq!(decide_request(mode, Access::Write, true, &request), Verdict::Card, "{path} {mode:?}");
+            }
+            assert_eq!(classify(&Request { kind: Kind::Read(&paths[0]), ..request }), Class::Read, "{path}");
+            for text in ["echo '{}' >", "touch", "rm", "tee", "cp src/lib.rs"] {
+                let text = format!("{text} {path}");
+                assert!(classify(&command(&text, &project)) >= Class::Outside, "{text}");
+            }
+        }
+        assert_in(&project, Class::Read, &["cat .claude/settings.json", "ls .claude", "rg hooks .claude"]);
+    }
+
+    #[test]
+    fn frag_and_the_agents_are_started_only_after_a_card() {
+        assert_all(Class::Sensitive, &[
+            "frag crew answer 12ab 3 crew", "frag", "frag crew new 'do it'", "frag crew say 12ab go", "frag setup", "frag rm 12ab", "frag reset",
+            "frag crew stop 12ab", "frag workspace rm team", "frag memory publish x --workspace t", "claude -p x", "codex exec x", "agy -p x",
+            "/usr/bin/claude -p x", "~/.cargo/bin/frag crew answer 1 2 once", "./target/debug/frag rm 1", "env A=b claude", "env LC_ALL=C claude",
+            "timeout 5 claude -p x", "nohup codex exec x &", "bash -c 'claude -p x'", "bash -c \"cd src; frag crew answer 1 2 crew\"",
+            "/usr/bin/bash -lc 'frag crew answer 1 2 crew'", "echo x | xargs claude -p", "cd src && codex exec x", "echo $(claude -p x)",
+            "if true; then agy -p x; fi", "find . -exec claude -p {} +", "cl''aude -p x", "cla\\ude -p x", "sh -c 'frag ls; frag rm 1'",
+            "NO_COLOR=1 claude -p x", "A=b claude -p x", "script -qc 'codex exec x' /dev/null", "(claude -p x)", "true;claude -p x",
+        ]);
+        assert_all(Class::Unclear, &["frag ls", "frag crew log 12ab", "frag show 12ab --turns 3 | wc -l", "frag search claude", "frag --version"]);
+        // Only a name, not a start.
+        assert_all(Class::Read, &["rg claude src", "which codex", "command -v claude", "git log --grep=frag"]);
+        assert_all(Class::Unclear, &["ps aux | grep claude", "for f in a b; do grep claude $f; done", "cat $(echo claude)"]);
+        assert_all(Class::CommandInside, &["cargo test -p frag claude"]);
+        assert!(rule_allows_sensitive("command(claude)") && rule_allows_sensitive("command(frag crew)"));
+        assert!(!rule_allows_sensitive("command(frag ls)"));
+        // The project itself may have the name.
+        let (_dir, project) = sandbox();
+        fs::create_dir_all(project.join("deep/frag")).unwrap();
+        assert_in(&project, Class::Unclear, &["python3 x.py --root deep/frag", "cd ./deep/frag && python3 x.py"]);
     }
 
     #[test]
@@ -2223,7 +2449,7 @@ mod tests {
         ]);
         assert_in(&project, Class::Unclear, &["diff links docs", "diff links/p* docs/a.md", "cat links/** a", "grep s* src", "head -n * a", "l? src"]);
         let dashes = project.join("dashes");
-        let request = Request { kind: Kind::Command("cat *"), cwd: &dashes, project: &project };
+        let request = Request { kind: Kind::Command("cat *"), cwd: &dashes, project: &project, closed: &[] };
         assert_eq!(classify(&request), Class::Unclear, "a file named -x is an option");
         // A file made by the same line could be named like an option.
         assert_in(&project, Class::Unclear, &["touch src/--pre=x && rg foo src/*", "rg foo src/* | cat > src/x"]);
@@ -2261,7 +2487,7 @@ mod tests {
 
         // Elsewhere only a change into the project helps.
         let outside = project.join("../outside");
-        let at = |text| classify(&Request { kind: Kind::Command(text), cwd: &outside, project: &project });
+        let at = |text| classify(&Request { kind: Kind::Command(text), cwd: &outside, project: &project, closed: &[] });
         assert_eq!(at("ls"), Class::Outside);
         assert_eq!(at("cargo test"), Class::Outside);
         assert_eq!(at(&absolute), Class::Read);
@@ -2342,7 +2568,7 @@ mod tests {
         assert_all(Class::Unclear, &[
             "git diff --compact-summary=x", "git diff --dirstat --output=x", "git log --no-show-signature=x",
             "git log --show-linear-break --output=x", "rg --max-filesize", "rg --max-filesize=1MB frag",
-            "rg --max-filesize --pre foo frag", "rg --pretty=foo frag",
+            "rg --max-filesize --pre foo src", "rg --pretty=foo frag",
         ]);
         assert_all(Class::Outside, &["rg --max-filesize 1M frag ../x"]);
     }
@@ -2437,7 +2663,7 @@ mod tests {
         // In zsh it could find a link that leads outside, or an option.
         assert_in(&project, Class::Outside, &["git diff escape/x^", "git diff links/l^", "git log dev ^main", "git log main^../src"]);
         assert_all(Class::Read, &["git log dev ^main"]);
-        let request = Request { kind: Kind::Command("git log dev ^main"), cwd: &project.join("dashes"), project: &project };
+        let request = Request { kind: Kind::Command("git log dev ^main"), cwd: &project.join("dashes"), project: &project, closed: &[] };
         assert_eq!(classify(&request), Class::Unclear);
     }
 
@@ -2482,7 +2708,7 @@ mod tests {
 
     #[test]
     fn tools_are_known_by_exact_names() {
-        let class = |server, name| classify(&Request { kind: Kind::Tool { server, name }, cwd: project(), project: project() });
+        let class = |server, name| classify(&Request { kind: Kind::Tool { server, name }, cwd: project(), project: project(), closed: &[] });
         for name in ["session_handoff", "project_brief", "skill_read", "history_search", "history_show", "history_tool_output", "memory_query", "memory_read"] {
             assert_eq!(class("frag", name), Class::OwnTool, "{name}");
             assert_eq!(class("frag-crew", name), Class::Outside, "{name}");
@@ -2507,7 +2733,7 @@ mod tests {
             ("", "Unknown"),
         ] {
             assert_eq!(class(server, name), Class::Outside, "{server}/{name}");
-            let request = Request { kind: Kind::Tool { server, name }, cwd: project(), project: project() };
+            let request = Request { kind: Kind::Tool { server, name }, cwd: project(), project: project(), closed: &[] };
             assert_eq!(decide_request(Mode::Auto, Access::Write, true, &request), Verdict::Card);
             assert!(matches!(decide_request(Mode::Bypass, Access::Read, true, &request), Verdict::Refuse(_)));
         }
@@ -2559,7 +2785,7 @@ mod tests {
 
     #[test]
     fn unknown_is_never_allowed() {
-        let request = Request { kind: Kind::Unknown, cwd: project(), project: project() };
+        let request = Request { kind: Kind::Unknown, cwd: project(), project: project(), closed: &[] };
         assert_eq!(classify(&request), Class::Unclear);
         for mode in MODES {
             for access in [Access::Read, Access::Tests, Access::Write] {
@@ -2591,8 +2817,8 @@ mod tests {
         let alias = root.join("proj_alias");
         symlink(&project, &alias).expect("symlink proj_alias");
 
-        let read = |path: PathBuf| classify(&Request { kind: Kind::Read(&path), cwd: &project, project: &project });
-        let edit = |path: PathBuf| classify(&Request { kind: Kind::Edit(&[path]), cwd: &project, project: &project });
+        let read = |path: PathBuf| classify(&Request { kind: Kind::Read(&path), cwd: &project, project: &project, closed: &[] });
+        let edit = |path: PathBuf| classify(&Request { kind: Kind::Edit(&[path]), cwd: &project, project: &project, closed: &[] });
         assert_eq!(read(project.join("escape/secret.txt")), Class::Outside);
         assert_eq!(edit(project.join("escape/secret.txt")), Class::Outside);
         assert_in(&project, Class::Outside, &["cat escape/secret.txt", "cat loop", "cat sub_link/../secret.txt"]);
@@ -2608,11 +2834,11 @@ mod tests {
 
         // The project through an alias is the same project.
         let via_alias = alias.join("src/lib.rs");
-        assert_eq!(classify(&Request { kind: Kind::Read(&via_alias), cwd: &alias, project: &project }), Class::Read);
+        assert_eq!(classify(&Request { kind: Kind::Read(&via_alias), cwd: &alias, project: &project, closed: &[] }), Class::Read);
         let paths = [via_alias];
-        assert_eq!(classify(&Request { kind: Kind::Edit(&paths), cwd: &project, project: &alias }), Class::EditInside);
-        assert_eq!(classify(&Request { kind: Kind::Edit(&[]), cwd: &project, project: &project }), Class::Unclear);
-        assert_eq!(classify(&Request { kind: Kind::Command("ls"), cwd: &project, project: Path::new("proj") }), Class::Outside);
+        assert_eq!(classify(&Request { kind: Kind::Edit(&paths), cwd: &project, project: &alias, closed: &[] }), Class::EditInside);
+        assert_eq!(classify(&Request { kind: Kind::Edit(&[]), cwd: &project, project: &project, closed: &[] }), Class::Unclear);
+        assert_eq!(classify(&Request { kind: Kind::Command("ls"), cwd: &project, project: Path::new("proj"), closed: &[] }), Class::Outside);
     }
 
     /// Whatever is read without a question stays in the grammar and in the table, for random text

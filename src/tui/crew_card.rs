@@ -8,7 +8,7 @@ use crate::crew::db::{Card, Command, Decision, Scope};
 use crate::crew::def::CrewDef;
 use crate::crew::policy::{Class, OwnedKind, classify};
 use ratatui::text::{Line, Span};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// A key this soon after a card appeared was meant for something else.
@@ -72,7 +72,7 @@ pub(super) fn keys(card: &Card) -> Vec<(&'static str, String)> {
 }
 
 /// Who asks, what exactly, and why: the head and the text below it.
-fn text(def: &CrewDef, project: &Path, role: &str, card: &Card) -> (String, Vec<String>, Option<String>) {
+fn text(def: &CrewDef, (project, closed): (&Path, &[PathBuf]), role: &str, card: &Card) -> (String, Vec<String>, Option<String>) {
     let who = speaker(def, role);
     let (what, request, lasting) = match card {
         Card::Rounds => return ("The crew has done three rounds of jobs for this message. Go on?".into(), Vec::new(), None),
@@ -89,13 +89,14 @@ fn text(def: &CrewDef, project: &Path, role: &str, card: &Card) -> (String, Vec<
         }
         Card::Permission { what, request, lasting } => (what, request, *lasting),
     };
-    let class = classify(&request.as_request(project));
+    let class = classify(&request.as_request(project, closed));
     let command = matches!(request.kind, OwnedKind::Command(_));
     let place = match class {
         // A command that can never be allowed for longer would run without the agent's sandbox.
         _ if command && !lasting => " outside the agent's sandbox",
+        Class::Outside if matches!(request.kind, OwnedKind::Edit(_)) => " outside the project or in a protected place",
         Class::Outside => " outside the project",
-        Class::Sensitive => " that publishes or deletes",
+        Class::Sensitive => " that publishes, deletes or runs an agent",
         Class::Unclear if command => " frag cannot judge",
         Class::EditInside | Class::CommandInside => " in the project",
         _ => "",
@@ -114,8 +115,9 @@ fn text(def: &CrewDef, project: &Path, role: &str, card: &Card) -> (String, Vec<
 }
 
 /// The card in at most `height` rows. The keys always show; a cut text says so.
-pub(super) fn lines(def: &CrewDef, project: &Path, role: &str, card: &Card, width: usize, height: usize) -> Vec<Line<'static>> {
-    let (head, what, note) = text(def, project, role, card);
+/// `place`: the project, and what counts as outside also in it.
+pub(super) fn lines(def: &CrewDef, place: (&Path, &[PathBuf]), role: &str, card: &Card, width: usize, height: usize) -> Vec<Line<'static>> {
+    let (head, what, note) = text(def, place, role, card);
     let row = |mark: &'static str, text: &str, style| {
         let wrapped = wrap_line(&Line::styled(printable(text).into_owned(), style), width.saturating_sub(3));
         wrapped.into_iter().enumerate().map(move |(n, line)| {

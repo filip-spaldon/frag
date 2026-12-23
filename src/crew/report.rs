@@ -220,7 +220,7 @@ impl Facts {
                     failed.passed_later = Some(by);
                 }
             }
-        } else if classify(&Request { kind: Kind::Command(line), cwd, project }) != Class::Read {
+        } else if classify(&Request { kind: Kind::Command(line), cwd, project, closed: &[] }) != Class::Read {
             let start = output.char_indices().rev().nth(TAIL - 1).map_or(0, |(at, _)| at);
             self.failed.push(FailedCommand { line: line.to_string(), exit, tail: output[start..].to_string(),
                 cwd: cwd.to_path_buf(), refused: sandbox_refused(output), passed_later: None });

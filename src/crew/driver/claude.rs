@@ -709,6 +709,15 @@ fn request_label(kind: Option<&OwnedKind>, fallback: &str) -> String {
     }
 }
 
+/// Where a Glob looks: the start of its pattern without wildcards. None if what follows can lead elsewhere.
+fn found_by(folder: PathBuf, pattern: &str) -> Option<OwnedKind> {
+    let fixed: PathBuf = Path::new(pattern).components()
+        .take_while(|part| !part.as_os_str().to_string_lossy().contains(['*', '?', '[', '{', '\\', '!', '('])).collect();
+    let rest = Path::new(pattern).strip_prefix(&fixed).ok()?.to_string_lossy().into_owned();
+    if rest.contains("..") || rest.contains("{/") || rest.contains(",/") || rest.contains('\\') { return None; }
+    Some(OwnedKind::Read(if pattern.starts_with('~') { fixed } else { folder.join(fixed) }))
+}
+
 fn tool_kind(name: &str, input: &Value, cwd: &Path) -> OwnedKind {
     if !input.is_object() { return OwnedKind::Unknown; }
     let path = |key| input[key].as_str().filter(|path| !path.is_empty()).map(PathBuf::from);
@@ -717,12 +726,14 @@ fn tool_kind(name: &str, input: &Value, cwd: &Path) -> OwnedKind {
         "Write" | "Edit" | "MultiEdit" => path("file_path").map(|path| OwnedKind::Edit(vec![path])),
         "NotebookEdit" => path("notebook_path").map(|path| OwnedKind::Edit(vec![path])),
         "Read" => path("file_path").map(OwnedKind::Read),
-        "Glob" | "Grep" => Some(OwnedKind::Read(path("path").unwrap_or_else(|| cwd.to_owned()))),
+        "Glob" => found_by(path("path").unwrap_or_else(|| cwd.to_owned()), input["pattern"].as_str().unwrap_or_default()),
+        "Grep" => Some(OwnedKind::Read(path("path").unwrap_or_else(|| cwd.to_owned()))),
         "WebFetch" => input["url"].as_str().map(|url| OwnedKind::Network(url.into())),
         "WebSearch" => input["query"].as_str().map(|query| OwnedKind::Network(query.into())),
-        "Task" | "Agent" => Some(OwnedKind::Delegate),
-        // It only loads the descriptions of tools, also of frag's own.
-        "ToolSearch" => Some(OwnedKind::Read(cwd.to_owned())),
+        // A field like `isolation` makes Claude work in another place; frag does not know what a new one does.
+        "Task" | "Agent" => input.as_object().is_some_and(|input| input.keys().all(|key| matches!(key.as_str(),
+            "description" | "prompt" | "subagent_type" | "model" | "effort" | "run_in_background"))).then_some(OwnedKind::Delegate),
+        "ToolSearch" => Some(OwnedKind::Tool { server: String::new(), name: name.into() }),
         _ => name.strip_prefix("mcp__").and_then(|name| name.split_once("__")).and_then(|(server, name)|
             (!server.is_empty() && !name.is_empty()).then(|| OwnedKind::Tool { server: server.into(), name: name.into() })),
     }.unwrap_or(OwnedKind::Unknown)

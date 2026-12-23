@@ -84,6 +84,7 @@ pub struct CrewWindow {
     view: View,
     /// The project of the crew, to tell what lies outside.
     project: PathBuf,
+    closed: Vec<PathBuf>,
     /// Whether the crew has its process.
     runs: bool,
     page: Page,
@@ -386,7 +387,7 @@ impl App {
         let opened = View::open(store, session).and_then(|view| {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
-                session: session.to_owned(), alone, input: Input::whole(), view, project, runs: false, page: Page::Talk, selected: None, top: None,
+                session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
                 items: Vec::new(), rows: 0, height: 0, card: Default::default(), refusing: None, literal: false, mode: None, mode_picker: None, slash: None, slash_gen: 0,
                 #[cfg(test)]
                 skill_scans: 0,
@@ -1008,7 +1009,7 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
             let width = usize::from(body.width).saturating_sub(2);
             let lines = match item {
                 Some(item) => crew_detail::lines(&window.view, *item, width),
-                None => window.asks().map(|(_, role, card)| crew_card::lines(&window.view.def, &window.project, role, card, width, usize::MAX)).unwrap_or_default(),
+                None => window.asks().map(|(_, role, card)| crew_card::lines(&window.view.def, (&window.project, &window.closed), role, card, width, usize::MAX)).unwrap_or_default(),
             };
             draw_text(f, body, window, lines);
         }
@@ -1083,7 +1084,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
             _ if gone => crew_talk::marked(" ! ", "the question is gone: this was not sent", warn(), width, 2),
             (_, Some((_, role, card))) => {
                 let more = window.view.cards.len() - 1;
-                let mut lines = crew_card::lines(&window.view.def, &window.project, role, card, width, height.saturating_sub(input_rows + 1 + usize::from(more > 0)));
+                let mut lines = crew_card::lines(&window.view.def, (&window.project, &window.closed), role, card, width, height.saturating_sub(input_rows + 1 + usize::from(more > 0)));
                 if more > 0 { lines.push(Line::styled(format!("   {} after this one", ui::plural(more, "more question", "more questions")), dim())); }
                 lines
             }

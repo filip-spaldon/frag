@@ -446,7 +446,7 @@ fn agy_gets_one_skills_entry() {
 #[test]
 fn only_read_tools_are_approved() {
     use crate::crew::policy::{Class, Kind, Request, classify};
-    let class = |name| classify(&Request { kind: Kind::Tool { server: "frag", name }, cwd: Path::new("/"), project: Path::new("/") });
+    let class = |name| classify(&Request { kind: Kind::Tool { server: "frag", name }, cwd: Path::new("/"), project: Path::new("/"), closed: &[] });
     assert!(READ_TOOLS.iter().all(|name| class(name) == Class::OwnTool), "the crew's policy knows them too");
     assert!(!READ_TOOLS.iter().any(|name| name.starts_with("crew_") || *name == "memory_write"));
 

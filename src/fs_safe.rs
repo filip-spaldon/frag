@@ -23,6 +23,27 @@ pub fn private_places(paths: &Paths) -> Vec<PathBuf> {
     named.chain(homes).chain(own).flat_map(|place| [place.canonicalize().ok(), Some(place)]).flatten().collect()
 }
 
+/// What a crew's role may not touch without a question, also where the crew was opened in home: the
+/// private places, `~/.agents`, and what starts programs by itself. A crew opened right in one of the
+/// latter works there as in any project.
+pub fn closed_places(paths: &Paths, project: &Path) -> Vec<PathBuf> {
+    let private = [".ssh", ".claude", ".claude.json", ".codex", ".gemini", ".aws", ".gnupg", ".agents"];
+    let starts = [
+        ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".config/fish",
+        ".config/autostart", ".config/systemd", ".local/bin",
+    ];
+    // Both names of the home, so that a place made later is known too, and where links lead.
+    let homes = [Some(paths.home.clone()), paths.home.canonicalize().ok()];
+    let all = |names: &[&str]| homes.iter().flatten().flat_map(|home| names.iter().map(|name| home.join(name)))
+        .flat_map(|place| [place.canonicalize().ok(), Some(place)]).flatten().collect::<Vec<_>>();
+    let mut places = private_places(paths);
+    places.extend(all(&private));
+    places.extend(all(&starts).into_iter().filter(|place| !project.starts_with(place)));
+    places.sort();
+    places.dedup();
+    places
+}
+
 fn private_name(path: &Path) -> bool {
     path.components().filter_map(|c| c.as_os_str().to_str()).any(|name|
         matches!(name, ".git" | ".ssh" | ".claude" | ".codex" | ".gemini" | ".aws" | ".gnupg" | ".env")

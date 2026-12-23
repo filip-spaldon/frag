@@ -61,7 +61,7 @@ fn requested(driver: &mut ClaudeDriver) -> Vec<(RequestId, OwnedRequest)> {
 /// Answers the only open request as the runner does.
 fn decide(driver: &mut ClaudeDriver, mode: Mode) -> Decided {
     let (id, request) = requested(driver).pop().expect("a request");
-    let verdict = decide_request(mode, Access::Write, true, &request.as_request(Path::new("/project")));
+    let verdict = decide_request(mode, Access::Write, true, &request.as_request(Path::new("/project"), &[]));
     driver.decide(&id, verdict.into()).unwrap()
 }
 
@@ -325,6 +325,35 @@ fn hook_decides_before_every_tool() {
     let reply = sent(&mut driver);
     assert_eq!((&reply["request_id"], &reply["response"]), (&json!("permission-1"), &json!({"behavior":"deny","message":"not today"})));
     assert!(matches!(driver.events.pop_back(), Some(DriverEvent::Refused { what, .. }) if what.starts_with("git push")));
+}
+
+#[test]
+fn only_a_known_input_starts_a_subagent() {
+    let kind = |name: &str, input: Value| tool_kind(name, &input, Path::new("/project"));
+    // As Claude sends it (spike S2).
+    let mut input = json!({"description":"Run two","prompt":"Do it","subagent_type":"general-purpose","run_in_background":false});
+    assert_eq!((kind("Agent", input.clone()), kind("Task", input.clone())), (OwnedKind::Delegate, OwnedKind::Delegate));
+    input["model"] = json!("haiku");
+    assert_eq!(kind("Agent", input.clone()), OwnedKind::Delegate);
+    for (field, value) in [("isolation", json!("worktree")), ("isolation", json!("remote")), ("mode", json!("bypassPermissions")), ("new", Value::Null)] {
+        let mut input = input.clone();
+        input[field] = value;
+        assert_eq!(kind("Agent", input), OwnedKind::Unknown, "{field}");
+    }
+}
+
+#[test]
+fn a_glob_reads_where_its_pattern_begins() {
+    let kind = |input: Value| tool_kind("Glob", &input, Path::new("/project"));
+    let read = |path: &str| OwnedKind::Read(path.into());
+    assert_eq!(kind(json!({"pattern":"**/*.rs"})), read("/project"));
+    assert_eq!(kind(json!({"pattern":"src/**/*.{rs,md}","path":"/project/a"})), read("/project/a/src"));
+    assert_eq!(kind(json!({"pattern":"/home/u/.ssh/**"})), read("/home/u/.ssh"));
+    assert_eq!(kind(json!({"pattern":"../other/*"})), read("/project/../other"));
+    assert_eq!(kind(json!({"pattern":"~/.ssh/*"})), read("~/.ssh"));
+    for pattern in ["src/*/../../../x", "{../a,b}/*", "{/etc,src}/*", "{src,/etc}/*"] {
+        assert_eq!(kind(json!({"pattern": pattern})), OwnedKind::Unknown, "{pattern}");
+    }
 }
 
 #[test]

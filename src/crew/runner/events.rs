@@ -655,7 +655,7 @@ impl Runner {
         let project = self.recorder.project().to_owned();
         for (job, cwd) in suspects {
             let cwd = cwd.unwrap_or_else(|| cwd_of_crew.clone());
-            if policy::classify(&policy::Request { kind: policy::Kind::Command(line), cwd: &cwd, project: &project }) == policy::Class::Read { continue; }
+            if policy::classify(&policy::Request { kind: policy::Kind::Command(line), cwd: &cwd, project: &project, closed: &[] }) == policy::Class::Read { continue; }
             self.update_seen(role, job, |seen| {
                 let text = format!("unclear which of several equal commands ended with exit {exit}: {line}");
                 seen.background_failures.insert(unclear_name(line, &cwd), text);

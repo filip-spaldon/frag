@@ -78,6 +78,8 @@ pub struct Runner {
     def: CrewDef,
     flow: Flow,
     recorder: Recorder,
+    /// What the policy counts as outside also in the project.
+    closed: Vec<PathBuf>,
     roles: BTreeMap<String, Live>,
     runtime: Runtime,
     /// What is to be done outside the database once the open transaction is written.
@@ -258,7 +260,8 @@ impl Runner {
 
     fn build(store: Store, paths: &Paths, cfg: &Config, session: String, saved: db::Saved, locks: [ActiveSessionLock; 2]) -> Result<Self> {
         let db::Saved { state, def, flow, recorder, runtime } = saved;
-        Ok(Self { store, paths: paths.clone(), session, def, flow, recorder, roles: BTreeMap::new(),
+        let closed = crate::fs_safe::closed_places(paths, recorder.project());
+        Ok(Self { store, paths: paths.clone(), session, def, flow, recorder, closed, roles: BTreeMap::new(),
             runtime: serde_json::from_value(runtime)?, effects: Vec::new(), command: None, recorder_dirty: false,
             #[cfg(test)]
             cut_after: None,

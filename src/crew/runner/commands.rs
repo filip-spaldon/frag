@@ -174,6 +174,11 @@ impl Runner {
         ensure!(!ends || live.tasks.is_empty(), "{name} has to start again, and that would end its background tasks. Stop them or wait");
         ensure!(!self.is_limited(role, agent), "the quota of {name} is used up");
         ensure!(db::native(&self.store.conn, &self.session, role)?.is_some(), "{name} has not worked yet, so its context is empty");
+        // A start can take half a minute, in which nobody would answer the requests of those who work.
+        if ends || self.live(role).process.is_none() {
+            let other = self.roles.iter().find(|(_, live)| live.turn.is_some() || live.speaks_first()).map(|(other, _)| role_name(other));
+            if let Some(other) = other { bail!("{other} works, and the agent of {name} has to start first; it can make room once the crew rests"); }
+        }
         self.begin(role, Todo::room())
     }
 

@@ -552,3 +552,87 @@ fn review26b_a_failed_refusal_followup_closes_the_driver_and_keeps_the_report() 
     assert!(crew.open_items().iter().any(|item| item.contains("no script for this turn of executor")));
     assert!(crew.runner.as_mut().unwrap().live("executor").process.is_none());
 }
+
+fn tool() -> Step { Step::Event(DriverEvent::ToolStart { id: "t".into(), name: "Read".into(), summary: "lib.rs".into() }) }
+
+/// The words of the crew's log, from its start.
+fn words(crew: &Crew) -> Vec<(Kind, String)> {
+    db::events(&crew.store.conn, &crew.session, 0).unwrap().into_iter()
+        .filter(|event| matches!(event.kind, Kind::Said | Kind::Answer | Kind::Result)).map(|event| (event.kind, event.text)).collect()
+}
+
+#[test]
+fn a_message_before_a_tool_that_becomes_the_answer_is_in_the_log_once() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [say("I look."), tool(), say("It is done."), tool(), Step::Wait]);
+    crew.say("go");
+    // A window has read it as progress by now.
+    let mut view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    let texts = |view: &crate::crew::view::View| view.turns[0].events.iter().filter(|event| matches!(event.kind, Kind::Said | Kind::Answer))
+        .map(|event| (event.kind, event.text.clone())).collect::<Vec<_>>();
+    assert_eq!(texts(&view), [(Kind::Said, "I look.".to_owned()), (Kind::Said, "It is done.".into())]);
+    crew.tell(Command::Stop);
+    // Stopped, so it is no answer and stays as it is.
+    assert_eq!(words(&crew), [(Kind::Said, "I look.".to_owned()), (Kind::Said, "It is done.".into())]);
+
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let until = ready.clone();
+    crew.agents.turn(COORDINATOR, [say("All good."), tool(), Step::Until(Box::new(move || until.load(Ordering::Relaxed))), done("All good.")]);
+    crew.say("again");
+    view.update(&crew.store, &crew.session).unwrap();
+    ready.store(true, Ordering::Relaxed);
+    crew.run();
+    let new = [(Kind::Said, "I look.".to_owned()), (Kind::Said, "It is done.".into()), (Kind::Answer, "All good.".into())];
+    assert_eq!(words(&crew), new);
+    view.update(&crew.store, &crew.session).unwrap();
+    assert_eq!(view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.text == "All good.").map(|event| event.kind).collect::<Vec<_>>(), [Kind::Answer]);
+    // So has the text for a new session.
+    let events = db::events(&crew.store.conn, &crew.session, 0).unwrap();
+    let seed = crate::crew::transcript::seed(&events, COORDINATOR, &crate::memory::privacy::Scrubber::new(&[])).unwrap();
+    assert_eq!(seed.matches("All good.").count(), 1, "{seed}");
+}
+
+#[test]
+fn the_last_words_of_a_job_are_in_the_log_once() {
+    for reports in [false, true] {
+        let mut crew = Crew::new();
+        crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+        let mut steps = vec![say("Added it."), tool()];
+        if reports { steps.push(report("done", "Added it.")); }
+        steps.push(done("Added it."));
+        crew.agents.turn("executor", steps);
+        crew.agents.turn(COORDINATOR, [done("Done.")]);
+        crew.say("go");
+        assert_eq!(words(&crew), [(Kind::Result, "Added it.".to_owned()), (Kind::Answer, "Done.".into())], "{reports}");
+    }
+}
+
+#[test]
+fn words_before_a_failure_or_the_end_of_a_task_are_said_once() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [say("Halfway."), tool(), Step::Event(DriverEvent::ProtocolError("API error 500".into())), done("API error 500")]);
+    crew.say("go");
+    assert_eq!(words(&crew), [(Kind::Said, "Halfway.".to_owned())]);
+    crew.agents.turn(COORDINATOR, [say("The build passed."), tool(), Step::Event(DriverEvent::TaskTurnOver), done("Ready.")]);
+    crew.say("and now");
+    assert_eq!(words(&crew)[1..], [(Kind::Said, "The build passed.".to_owned()), (Kind::Answer, "Ready.".into())]);
+}
+
+/// A newer frag has written them.
+#[test]
+fn an_unknown_command_is_refused_and_an_unknown_event_left_out() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [done("Hello.")]);
+    crew.say("hello");
+    let conn = &crew.store.conn;
+    conn.execute("INSERT INTO crew_events(session_id,ts,kind,text,payload_json) VALUES(?1,1,'of_tomorrow','x','{}')", [&crew.session]).unwrap();
+    conn.execute("INSERT INTO crew_inbox(session_id,role,turn_id,kind,payload_json,status,created_at) VALUES(?1,'user','','command','{\"fly\":{\"to\":1}}','waits',1)", [&crew.session]).unwrap();
+    let unknown = conn.last_insert_rowid();
+    // The next one is still done.
+    crew.agents.turn(COORDINATOR, [done("Yes.")]);
+    crew.say("still there?");
+    assert!(matches!(db::fate(&crew.store.conn, unknown).unwrap(), Fate::Refused(why) if why.contains("another version")));
+    assert_eq!(crew.answers(), ["Hello.", "Yes."]);
+    crew.restore();
+    assert_eq!(crate::crew::view::View::open(&crew.store, &crew.session).unwrap().turns.len(), 2);
+}

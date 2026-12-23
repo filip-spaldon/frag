@@ -135,8 +135,9 @@ pub(super) struct ClaudeDriver {
     tasks: BTreeMap<String, Task>,
     commands: Vec<AgentCommand>,
     commands_seen: bool,
-    /// Claude's own list of tasks by their ids, and the calls that make a new one.
-    plan: Vec<(String, PlanStep)>,
+    /// Claude's own list of tasks by their ids, and the calls that make a new one. It stays for the whole session: only
+    /// those the present turn made or changed (true) are its plan.
+    plan: Vec<(String, PlanStep, bool)>,
     new_steps: BTreeMap<String, String>,
     room: Room,
     /// The model of the role's last message, and what fits in its context. Claude says that only at the end of a turn.
@@ -310,6 +311,9 @@ impl ClaudeDriver {
         self.begins = None;
         if self.active { return; }
         self.active = true;
+        self.new_steps.clear();
+        self.plan.retain(|(_, step, _)| step.state != StepState::Done);
+        for (.., present) in &mut self.plan { *present = false; }
         self.events.push_back(DriverEvent::TurnStarted);
     }
 
@@ -616,9 +620,11 @@ impl ClaudeDriver {
             "TaskUpdate" => {}
             _ => return,
         }
-        let Some(at) = self.plan.iter().position(|(id, _)| *id == number(&input["taskId"])) else { return };
+        // One of an earlier process has no text here, so it is not shown.
+        let Some(at) = self.plan.iter().position(|(id, ..)| *id == number(&input["taskId"])) else { return };
         if input["status"] == "deleted" { self.plan.remove(at); } else {
-            let step = &mut self.plan[at].1;
+            let (_, step, present) = &mut self.plan[at];
+            *present = true;
             if !input["status"].is_null() { step.state = StepState::read(&input["status"]); }
             if let Some(subject) = input["subject"].as_str() { subject.clone_into(&mut step.text); }
         }
@@ -628,13 +634,11 @@ impl ClaudeDriver {
     fn new_step(&mut self, text: String, result: &Value) {
         let id = number(&result["task"]["id"]);
         if id.is_empty() || text.trim().is_empty() || self.plan.len() >= MAX_PENDING { return; }
-        // The list stays for the whole session. After its end another piece of work begins.
-        if self.plan.iter().all(|(_, step)| step.state == StepState::Done) { self.plan.clear(); }
-        self.plan.push((id, PlanStep { text, state: StepState::Todo }));
+        self.plan.push((id, PlanStep { text, state: StepState::Todo }, true));
         self.tell_plan();
     }
 
-    fn tell_plan(&mut self) { self.events.push_back(DriverEvent::Plan(self.plan.iter().map(|(_, step)| step.clone()).collect())); }
+    fn tell_plan(&mut self) { self.events.push_back(DriverEvent::Plan(self.plan.iter().filter(|(.., present)| *present).map(|(_, step, _)| step.clone()).collect())); }
 
     fn tool_result(&mut self, frame: &Value, block: &Value) {
         let id = strings(&block["tool_use_id"]);

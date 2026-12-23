@@ -103,8 +103,11 @@ impl Runner {
             }
             DriverEvent::ToolStart { id, name, summary } => {
                 // Work goes on after this message, so whoever watches reads it now.
-                let said = self.live(role).turn.as_mut().and_then(|turn| (!turn.text.is_empty() && !std::mem::replace(&mut turn.said, true)).then(|| turn.text.clone()));
-                if let Some(said) = said { log(self, Kind::Said, &said, json!({}))?; }
+                let said = self.live(role).turn.as_ref().filter(|turn| !turn.text.trim().is_empty() && turn.said.is_none()).map(|turn| (turn.text.clone(), turn.id, turn.todo.job));
+                if let Some((text, id, job)) = said {
+                    let said = self.event(Entry::new(Kind::Said, &text).role(role).job(job).parent(id))?;
+                    if let Some(turn) = &mut self.live(role).turn { turn.said = Some(said); }
+                }
                 log(self, Kind::Tool, &summary, json!({"id": id, "name": name}))?;
                 if let Some(turn) = &mut self.live(role).turn {
                     if name.starts_with("mcp__frag-crew__") { turn.crew_calls.insert(id.clone()); }
@@ -142,9 +145,8 @@ impl Runner {
                 turn.parts.clear();
                 // Only the last message counts as the answer, and it is not known before the end.
                 let earlier = std::mem::replace(&mut turn.text, text.clone());
-                let told = turn.said;
-                turn.said &= earlier == text;
-                if !told && !earlier.is_empty() && earlier != text { log(self, Kind::Said, &earlier, json!({}))?; }
+                let told = if earlier == text { Some(0) } else { turn.said.take() };
+                if told.is_none() && !earlier.is_empty() { log(self, Kind::Said, &earlier, json!({}))?; }
             }
             DriverEvent::TextDelta(text) => {
                 if let Some(turn) = &mut self.live(role).turn && turn.parts.len() + text.len() <= PARTS { turn.parts.push_str(&text); }
@@ -344,7 +346,8 @@ impl Runner {
         let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
         // The error of a turn that failed takes no word of it away.
         let progress = if !text.trim().is_empty() && text == turn.failure && turn.last_words() != text { turn.take_words() } else { String::new() };
-        if !text.trim().is_empty() { turn.text = text; }
+        // The log may have its last message already, and only that one.
+        if !text.trim().is_empty() && text.trim() != turn.text.trim() { (turn.text, turn.said) = (text, None); }
         let (id, job) = (turn.id, turn.todo.job);
         if !progress.trim().is_empty() { self.event(Entry::new(Kind::Said, &progress).role(role).job(job).parent(id))?; }
         let Some(turn) = &mut self.live(role).turn else { return Ok(()) };

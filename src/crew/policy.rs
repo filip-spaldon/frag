@@ -447,6 +447,11 @@ pub(super) fn only_checks(line: &str, cwd: &Path) -> bool {
     let Some((_, before)) = commands.split_last() else { return false };
     let start = before.iter().rposition(|command| matches!(command.joint, Joint::Break | Joint::Background)).map_or(0, |at| at + 1);
     let mut place = Place::new(cwd, "/".into(), &[]);
+    // `set -e`, `exit` and their like end a line early; only of these programs it is known that they do not.
+    let known = |command: &Simple| place.words(command).is_ok_and(|words| RULES.iter().any(|rule| rule.names(&words).is_some()));
+    if !commands[..start].iter().all(known) {
+        return false;
+    }
     place.plain(&commands[start..]) == Ok(Class::Read) && !place.odd.get()
 }
 
@@ -535,7 +540,8 @@ impl Parser<'_> {
                     let (body, after) = rest.split_once(c)?;
                     let known = if c == '"' { body.replace("$?", "") } else { String::new() };
                     status |= c == '"' && known.len() < body.len();
-                    if known.contains(['$', '`', '\\', '!']) || !self.lines && body.contains('\n') {
+                    // zsh would calculate `$?[…]`, and that can set a variable.
+                    if body.contains("$?[") && c == '"' || known.contains(['$', '`', '\\', '!']) || !self.lines && body.contains('\n') {
                         return None;
                     }
                     odd |= c == '\'' && after.starts_with('\'');
@@ -1214,7 +1220,9 @@ impl Place {
         // The check saw the files as they are before the first command. A moved link leads elsewhere,
         // and a new file can be found by a glob as an option or make a folder a repository.
         let stale = self.links.get() || self.makes.get() && self.depends.get();
-        if stale && commands.len() > 1 { strictest = strictest.max(Class::Unclear); }
+        if stale && commands.len() > 1 {
+            strictest = commands.iter().fold(strictest, |worst, command| worst.max(self.scan_simple(command, &[])));
+        }
         Ok(strictest)
     }
 
@@ -1258,7 +1266,8 @@ impl Place {
         let named = RULES.iter().find_map(|rule| Some((rule, rule.names(&words)?)));
         let (rule, count) = match (named, words.first()) {
             (Some(named), _) => named,
-            (None, Some(file)) if file.text.contains('/') => match self.script(command, file) {
+            // With `=` it is an assignment, whatever file has that name.
+            (None, Some(file)) if file.text.contains('/') && !file.text.contains('=') => match self.script(command, file) {
                 Ok(()) => (&SCRIPT, 0),
                 Err(Class::Sensitive) => return Err(Class::Sensitive),
                 Err(_) => return Err(Class::Unclear),
@@ -1418,6 +1427,10 @@ impl Place {
             Operands::Nothing | Operands::Lookup | Operands::Copy => Ok(()),
             Operands::Text | Operands::Raw | Operands::Script => {
                 refuse_if(word.inner.is_some())?;
+                if let Operands::Script = rule.operands {
+                    // It can be a file behind a link, also as `--from=file`.
+                    text.split('=').try_for_each(|part| self.path(part, false))?;
+                }
                 if word.glob.is_some() { self.paths(word, false) } else { Ok(()) }
             }
             Operands::Paths | Operands::OnePath => {
@@ -1586,6 +1599,8 @@ impl Place {
         if class != Class::Unclear {
             return Err(class);
         }
+        // What an earlier command of the line writes there is not what is read now.
+        self.depends.set(self.depends.get() || self.makes.get());
         let mut start = Vec::new();
         let read = fs::File::open(&file).and_then(|file| file.take(MAX_PLAIN as u64 + 1).read_to_end(&mut start));
         refuse_if(read.is_err())?;
@@ -2151,6 +2166,14 @@ mod tests {
             "python3 hello.py && echo exit=$?", "bash -ex src/run.sh", "./src/run.sh --all", "cd src && ./run.sh", "src/run.sh; echo $?", "./app x",
             "/usr/bin/bash -lc 'python3 hello.py 2 3; echo \"exit=$?\"'",
         ]);
+        // The file is written by the same line.
+        fs::write(project.join("push.txt"), "git push origin main\n").unwrap();
+        assert_in(&project, Class::Unclear, &["cp push.txt hello.py && python3 hello.py", "mv push.txt src/run.sh; ./src/run.sh", "cat push.txt > hello.py; python hello.py"]);
+        assert_in(&project, Class::Sensitive, &["echo 'git push origin main' > hello.py && python3 hello.py"]);
+        assert_eq!(classify(&command("python3 hello.py 2 3 > out.txt && cat out.txt", &project)), Class::CommandInside);
+        fs::create_dir(project.join("A=.")).unwrap();
+        fs::write(project.join("A=./x"), "").unwrap();
+        assert_in(&project, Class::Unclear, &["A=./x python3 -c 'print(1)'"]);
         // Not a file of the project, or not only that.
         assert_in(&project, Class::Unclear, &[
             "python3 gone.py", "python3 src", "python3", "python3 -c 'print(1)'", "python3 -m http.server", "python3 -i hello.py", "bash -c 'x y'",
@@ -2159,7 +2182,8 @@ mod tests {
         assert_in(&project, Class::Outside, &["python3 ../outside/x.py", "python3 hello.py /etc/passwd", "python3 hello.py --to=../x", "./src/run.sh ~"]);
         symlink(project.join("../outside"), project.join("away")).unwrap();
         fs::write(project.join("../outside/x.py"), "").unwrap();
-        assert_in(&project, Class::Outside, &["python3 away/x.py"]);
+        assert_in(&project, Class::Outside, &["python3 away/x.py", "python3 hello.py away/x.py", "./src/run.sh --from=away/x.py"]);
+        assert!(classify(&command("echo \"$?[PATH=1]\"; ls", &project)) > Class::Read, "zsh calculates it");
         // Publishing, deleting and starting agents always ask, also from a file.
         write("push.sh", "make\ngit push origin main\n");
         write("push.py", "import subprocess\nsubprocess.run([\"git\", \"push\"])\n");
@@ -2180,7 +2204,8 @@ mod tests {
         for line in ["ls /nonexistent/x", "make; ls -la /nonexistent/x 2>&1", "test -f a && grep x a", "cmp a ../b", "bash -lc 'make; ls x'"] {
             assert!(only_checks(line, &project), "{line}");
         }
-        for line in ["make", "ls x; make", "make && ls x", "ls x || make", "make | grep x", "ls x > y", "sed -i s/a/b/ x", "ls $(make)", "", "cat 'x"] {
+        for line in ["set -e; cargo test; ls target", "cargo test || exit 1\ngrep -c x y", "exec make; ls", "trap x EXIT; ls y", "./own; ls x",
+            "make", "ls x; make", "make && ls x", "ls x || make", "make | grep x", "ls x > y", "sed -i s/a/b/ x", "ls $(make)", "", "cat 'x"] {
             assert!(!only_checks(line, &project), "{line}");
         }
     }

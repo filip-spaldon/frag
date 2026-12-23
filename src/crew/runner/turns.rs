@@ -53,7 +53,7 @@ impl Todo {
     /// Belongs to no message and gives no answer.
     pub fn room() -> Self { Self { info: json!({"room": true, "own": true}), ..Self::default() } }
 
-    fn is_room(&self) -> bool { self.info["room"] == true }
+    pub(super) fn is_room(&self) -> bool { self.info["room"] == true }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,8 +73,8 @@ pub(super) struct Turn {
     /// The last message, and the parts of one that did not come as a whole.
     pub text: String,
     pub parts: String,
-    /// Whether the log has that message already.
-    pub said: bool,
+    /// Its event, when the log has that message already.
+    pub said: Option<i64>,
     /// Why the agent could not finish.
     pub failure: String,
     pub requests: BTreeMap<String, Open>,
@@ -111,10 +111,10 @@ impl Turn {
 
     pub fn last_words(&self) -> String { if self.text.is_empty() { self.parts.clone() } else { self.text.clone() } }
 
-    /// What it said last is no longer the last word of the turn.
+    /// What it said last is no longer the last word of the turn. Empty when the log has it already.
     pub fn take_words(&mut self) -> String {
         let (text, parts) = (std::mem::take(&mut self.text), std::mem::take(&mut self.parts));
-        if text.is_empty() { parts } else { text }
+        if self.said.take().is_some() { String::new() } else if text.is_empty() { parts } else { text }
     }
 }
 
@@ -259,7 +259,7 @@ impl Runner {
         if db::find_job(&self.store.conn, &self.session, id)?.is_none() { self.add_job(id)?; }
         if self.runtime.given_up.remove(&id) {
             let why = format!("the quota of {} is used up", self.agent_for(&job.role, Some(id)).name());
-            self.end_job(id, Report { why, ..Report::from_last_message("") }, Vec::new(), false)?;
+            self.end_job(id, Report { why, ..Report::from_last_message("") }, Vec::new(), false, None)?;
             return Ok(None);
         }
         if self.is_limited(&job.role, self.agent_for(&job.role, Some(id))) {
@@ -316,7 +316,8 @@ impl Runner {
                 if is_lost(&error) { return Err(error); }
                 return this.end_turn(&role, End::Broken(format!("{error:#}")));
             }
-            this.open_turn(&role, id)?;
+            // One that only makes room changes no file. What another role changes meanwhile would count for both.
+            if !this.live(&role).turn.as_ref().is_some_and(|turn| turn.todo.is_room()) { this.open_turn(&role, id)?; }
             let live = this.live(&role);
             if live.turn.is_none() { return Ok(()); }
             live.read_all();
@@ -577,13 +578,23 @@ impl Runner {
         Ok(())
     }
 
-    /// Writes down the last message of a turn.
-    fn say(&self, role: &str, turn: &Turn, kind: Kind) -> Result<()> {
+    /// Writes down the last message of a turn once, and gives its event. Without one it said nothing.
+    fn say(&self, role: &str, turn: &Turn, kind: Kind) -> Result<Option<i64>> {
         let text = turn.last_words();
-        if text.trim().is_empty() { return Ok(()); }
+        if text.trim().is_empty() || kind == Kind::Said && turn.said.is_some() { return Ok(turn.said); }
         let open = if kind == Kind::Answer { self.runtime.coordinator.coordinator_items() } else { Vec::new() };
-        self.event(Entry::new(kind, &text).role(role).job(turn.todo.job).parent(turn.id).with(json!({"open": open})))?;
-        Ok(())
+        let info = json!({"open": open});
+        self.instead(turn.said, info, |info| Entry::new(kind, &text).role(role).job(turn.todo.job).parent(turn.id).with(info)).map(Some)
+    }
+
+    /// The log has a message once: as progress until it turns out to be the answer or the result, whose `info` then
+    /// names the event it stands for. A window that has read that drops it.
+    fn instead<'a>(&self, said: Option<i64>, mut info: Value, entry: impl FnOnce(Value) -> Entry<'a>) -> Result<i64> {
+        if let Some(said) = said { info["said"] = json!(said); }
+        // First the new one: SQLite can give the number of the last event again.
+        let id = self.event(entry(info))?;
+        if let Some(said) = said { db::unsay(&self.store.conn, &self.session, said)?; }
+        Ok(id)
     }
 
     /// Ends a turn the agent began itself while something else ran.
@@ -606,7 +617,7 @@ impl Runner {
         }
         let answers = role == COORDINATOR && whole && turn.todo.info["task_wakeup"] != true;
         if turn.last_words() == turn.failure { return Ok(()); }
-        self.say(role, &turn, if answers { Kind::Answer } else { Kind::Said })
+        self.say(role, &turn, if answers { Kind::Answer } else { Kind::Said }).map(drop)
     }
 
     fn end_lead(&mut self, mut turn: Turn, end: End) -> Result<()> {
@@ -696,14 +707,14 @@ impl Runner {
             return Ok(());
         }
         let report = calls::report(&calls, &turn.last_words());
-        if reported { self.say(role, &turn, Kind::Said)?; }
+        let said = if reported { self.say(role, &turn, Kind::Said)? } else { turn.said }.filter(|_| report.did.trim() == turn.last_words().trim());
         match end {
             End::Later(why) => {
                 turn.todo.why = Some(why);
                 self.runtime.todo = Some(turn.todo);
                 return Ok(());
             }
-            End::Broken(_) => return self.end_job(id, report, Vec::new(), changed),
+            End::Broken(_) => return self.end_job(id, report, Vec::new(), changed, said),
             _ if turn.limit.is_some() && !reported => {
                 self.limit(role, self.agent_for(role, Some(id)), turn.limit.flatten())?;
                 return self.job_waits(id, vec![quota_name(id)], changed);
@@ -714,7 +725,7 @@ impl Runner {
         self.live(role).hits.remove(&agent);
         let waits = report.waits_for.iter().filter(|task| self.awaits_task(role, id, &turn, task))
             .map(|task| task_name(role, task)).collect();
-        self.end_job(id, report, waits, changed)
+        self.end_job(id, report, waits, changed, said)
     }
 
     pub(super) fn job_waits(&mut self, id: JobId, waits_for: Vec<String>, changed: bool) -> Result<()> {
@@ -723,8 +734,8 @@ impl Runner {
         Ok(())
     }
 
-    /// Ends a job with its report, unless it waits for background tasks.
-    fn end_job(&mut self, id: JobId, report: Report, waits_for: Vec<String>, changed: bool) -> Result<()> {
+    /// Ends a job with its report, unless it waits for background tasks. `said`: the event that has the report's words already.
+    fn end_job(&mut self, id: JobId, report: Report, waits_for: Vec<String>, changed: bool, said: Option<i64>) -> Result<()> {
         if !waits_for.is_empty() { return self.job_waits(id, waits_for, changed); }
         self.end_choice(id)?;
         db::set_report(&self.store.conn, &self.session, id, &report)?;
@@ -732,7 +743,7 @@ impl Runner {
         let result = stored.result().context("a job without a result")?;
         db::set_job(&self.store.conn, &self.session, id, result.report.status.into())?;
         let payload = stored.result_payload().context("a job without a result")?;
-        self.event(Entry::new(Kind::Result, &report.did).role(&result.role).job(Some(id)).with(payload))?;
+        self.instead(said, payload, |info| Entry::new(Kind::Result, &report.did).role(&result.role).job(Some(id)).with(info))?;
         self.flow.apply(Input::JobDone { job: id, changed, finished: result.finished(), waits_for })?;
         Ok(())
     }

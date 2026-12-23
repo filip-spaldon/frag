@@ -229,6 +229,8 @@ impl View {
         let now = self.now.min(self.turns.len() - 1);
         let at = event.job.and_then(|job| self.turns.iter().position(|turn| turn.jobs.contains(&job))).unwrap_or(now);
         let turn = &mut self.turns[at];
+        // It was progress until it turned out to be the answer or the result.
+        if let Some(said) = event.payload["said"].as_i64() { turn.events.retain(|event| event.id != said); }
         if let (Kind::Job, Some(job)) = (event.kind, event.job) { turn.jobs.push(job); }
         turn.events.push(event);
     }

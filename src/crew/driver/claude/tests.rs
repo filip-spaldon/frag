@@ -792,3 +792,28 @@ fn claude_makes_room_with_its_own_command() {
     driver.frame(&made(json!({"trigger":"auto","pre_tokens":180_000}))).unwrap();
     assert_eq!(facts(&mut driver.events), ["Some(231000) to Some(40000)", "Some(180000) to None"]);
 }
+
+#[test]
+fn a_plan_has_only_the_tasks_of_its_turn() {
+    let mut driver = parser();
+    let call = |id: &str, name: &str, input: Value| json!({"type":"assistant","session_id":NATIVE,"message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}});
+    let create = |driver: &mut ClaudeDriver, id: &str, subject: &str| {
+        driver.frame(&call(id, "TaskCreate", json!({"subject":subject}))).unwrap();
+        driver.frame(&json!({"type":"user","session_id":NATIVE,"tool_use_result":{"task":{"id":id}},"message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}})).unwrap();
+    };
+    let update = |driver: &mut ClaudeDriver, id: &str, status: &str| driver.frame(&call("u", "TaskUpdate", json!({"taskId":id,"status":status}))).unwrap();
+    driver.begin_turn();
+    // Of a process before a restart: nobody knows its text.
+    update(&mut driver, "7", "completed");
+    assert!(facts(&mut driver.events).is_empty());
+    for (id, subject) in [("1", "server"), ("2", "page"), ("3", "phone")] { create(&mut driver, id, subject); }
+    update(&mut driver, "1", "completed");
+    assert_eq!(facts(&mut driver.events).last().unwrap(), "server:Done page:Todo phone:Todo");
+    driver.frame(&json!({"type":"result","subtype":"success","session_id":NATIVE,"result":"ok"})).unwrap();
+
+    driver.begin_turn();
+    create(&mut driver, "4", "docs");
+    update(&mut driver, "3", "in_progress");
+    update(&mut driver, "1", "in_progress");
+    assert_eq!(facts(&mut driver.events), ["docs:Todo", "phone:Doing docs:Todo"]);
+}

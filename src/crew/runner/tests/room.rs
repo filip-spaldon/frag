@@ -98,3 +98,45 @@ fn who_cannot_make_room_says_why() {
     assert!(crew.refused(make("executor")).contains("once it rests"));
     crew.tell(Command::Stop);
 }
+
+/// Both would record the same file.
+#[test]
+fn a_role_that_makes_room_changes_nothing() {
+    let mut crew = worked(9_000);
+    crew.agents.turn("executor", [Step::Wait]);
+    assert_eq!(crew.tell(make("executor")), State::Works);
+    assert!(db::load(&crew.store.conn, &crew.session).unwrap().recorder.open_turns().is_empty());
+    let before = crew.events(Kind::Changes).len();
+    // Whoever works meanwhile, here the user.
+    fs::write(crew.project.join("lib.rs"), "fn other() {}\n").unwrap();
+    crew.tell(Command::Stop);
+    assert_eq!(crew.events(Kind::Changes).len(), before);
+}
+
+#[test]
+fn no_agent_starts_to_make_room_while_another_works() {
+    let mut crew = worked(9_000);
+    crew.restore();
+    crew.agents.turn(COORDINATOR, [Step::Wait]);
+    assert_eq!(crew.say("look at it"), State::Works);
+    let started = crew.agents.world().started.len();
+    let why = crew.refused(make("executor"));
+    assert!(why.contains("Coordinator works") && why.contains("has to start first"), "{why}");
+    assert_eq!(crew.agents.world().started.len(), started);
+    crew.tell(Command::Stop);
+    // Nobody works any more.
+    crew.agents.turn("executor", [room(Some(9_000), Some(2_000))]);
+    crew.tell(make("executor"));
+    assert_eq!(crew.texts(Kind::Notice).last().unwrap(), "Executor (Codex) made room in its context · 9k → 2k");
+}
+
+#[test]
+fn a_role_whose_agent_runs_makes_room_while_another_works() {
+    let mut crew = worked(9_000);
+    crew.agents.turn(COORDINATOR, [Step::Wait]);
+    crew.say("look at it");
+    crew.agents.turn("executor", [room(Some(9_000), Some(2_000))]);
+    crew.tell(make("executor"));
+    assert!(crew.texts(Kind::Notice).last().unwrap().contains("made room"));
+    crew.tell(Command::Stop);
+}

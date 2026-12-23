@@ -246,10 +246,17 @@ fn read_event(row: &Row) -> rusqlite::Result<Event> {
     Ok(event)
 }
 
-/// The events after `after`, oldest first.
+/// The events after `after`, oldest first. A newer frag can have written kinds this one does not know: it leaves them out.
 pub fn events(conn: &Connection, session: &str, after: i64) -> Result<Vec<Event>> {
     let mut query = conn.prepare_cached(&format!("{EVENT} WHERE session_id=?1 AND id>?2 ORDER BY id"))?;
-    Ok(query.query_map(params![session, after], read_event)?.collect::<rusqlite::Result<_>>()?)
+    let known = |row: &Row| from_word::<Kind>(row.get(2)?).is_ok().then(|| read_event(row)).transpose();
+    Ok(query.query_map(params![session, after], known)?.filter_map(rusqlite::Result::transpose).collect::<rusqlite::Result<_>>()?)
+}
+
+/// Takes back what a role said: the same words stand in its answer or its result.
+pub(super) fn unsay(conn: &Connection, session: &str, said: i64) -> Result<()> {
+    conn.execute("DELETE FROM crew_events WHERE session_id=?1 AND id=?2 AND kind='said'", params![session, said])?;
+    Ok(())
 }
 
 /// The job and turn that started a native subagent.
@@ -719,12 +726,19 @@ pub fn send(conn: &Connection, session: &str, command: &Command) -> Result<i64> 
     Ok(conn.last_insert_rowid())
 }
 
-/// The next command for the runner. It is taken once, whatever happens to the runner.
+/// The next command for the runner. It is taken once, whatever happens to the runner. One of a newer frag that this one
+/// does not know is refused.
 pub fn take(conn: &Connection, session: &str) -> Result<Option<(i64, Command)>> {
-    let row = conn.query_row("UPDATE crew_inbox SET status='taken' WHERE id=(SELECT id FROM crew_inbox WHERE session_id=?1 AND kind='command'
-        AND status='waits' ORDER BY id LIMIT 1) AND status='waits' RETURNING id,payload_json", [session],
-        |row| Ok((row.get(0)?, from_json(row.get(1)?)?))).optional()?;
-    Ok(row)
+    loop {
+        let row: Option<(i64, String)> = conn.query_row("UPDATE crew_inbox SET status='taken' WHERE id=(SELECT id FROM crew_inbox WHERE session_id=?1 AND kind='command'
+            AND status='waits' ORDER BY id LIMIT 1) AND status='waits' RETURNING id,payload_json", [session],
+            |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        let Some((id, text)) = row else { return Ok(None) };
+        match serde_json::from_str(&text) {
+            Ok(command) => return Ok(Some((id, command))),
+            Err(_) => finish(conn, id, &Err(anyhow::anyhow!("the process of this crew is of another version of frag and does not know this command; it does once the crew has started again")))?,
+        }
+    }
 }
 
 pub fn finish(conn: &Connection, command: i64, outcome: &Result<()>) -> Result<()> {

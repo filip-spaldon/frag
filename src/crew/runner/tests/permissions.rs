@@ -434,6 +434,23 @@ fn a_skill_is_left_to_the_check_of_claude_in_auto_only() {
     }
 }
 
+/// The folders of a build come back with the next one, but only Claude looks at what it deletes.
+#[test]
+fn deleting_a_build_folder_is_left_to_claude_only() {
+    for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        fs::write(crew.project.join(".gitignore"), "/dist/\n").unwrap();
+        fs::create_dir_all(crew.project.join("dist")).unwrap();
+        fs::create_dir_all(crew.project.join("src")).unwrap();
+        assert_eq!(asks(&mut crew, command("rm -rf dist")), agent != AgentKind::Claude, "{agent:?}");
+        if agent != AgentKind::Claude { crew.deny("no"); }
+        assert!(asks(&mut crew, command("rm -rf src")), "{agent:?}");
+        crew.deny("no");
+    }
+}
+
 /// Reading what is neither private nor in the project does no harm, whoever checks it.
 #[test]
 fn plain_reading_outside_the_project_is_quiet_in_auto_with_every_agent() {

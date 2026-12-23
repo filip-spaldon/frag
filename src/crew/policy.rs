@@ -155,6 +155,13 @@ pub fn decide_request(mode: Mode, access: Access, subagents: bool, request: &Req
     }
 }
 
+/// Whether a command deletes with `rm`. A sandbox does not judge that.
+pub fn removes(request: &Request) -> bool {
+    let Kind::Command(text) = request.kind else { return false };
+    let bare = local::without_messages(text);
+    bare.as_deref().unwrap_or(text).split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').any(|word| word == "rm")
+}
+
 /// Whether a request only looks at the state of this computer or reads ordinary files, with programs that no file of the
 /// project can change (git's settings can). It may do so without the sandbox of its agent as well.
 pub fn only_looks(request: &Request) -> bool {

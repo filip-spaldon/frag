@@ -151,6 +151,8 @@ impl Runner {
             // The sandbox hides processes and ports, so looking at them has to leave it.
             Verdict::Allow if escalated && self.def.mode == Mode::Auto && def.access == Access::Write && policy::only_looks(&known) => Verdict::Allow,
             Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
+            // Only Claude judges what is deleted.
+            Verdict::Agent if self.agent(role) != AgentKind::Claude && policy::removes(&known) => Verdict::Card,
             verdict => verdict,
         }
     }

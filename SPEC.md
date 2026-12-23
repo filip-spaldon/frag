@@ -1660,7 +1660,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one classifier and decision table
   for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`: `read`, `tests`,
   `write`; `Class`, from harmless to strict: `Read`, `OwnTool`, `Delegate`, `EditInside`,
-  `CommandInside`, `Look`, `ReadOutside`, `Unclear`, `Outside`, `Protected`, `Sensitive`). Callers use `decide_request`. Its only I/O is
+  `CommandInside`, `Look`, `ReadOutside`, `Local`, `Unclear`, `Outside`, `Protected`, `Sensitive`). Callers use `decide_request`. Its only I/O is
   following links, listing folders and reading scripts and the settings of git.
   - **`auto` is judged by the role** (`src/crew/policy/outside.rs`). `Look` (processes, ports, windows, versions) and `ReadOutside`
     (only reads ordinary files, some outside the project) run without a question. `Unclear` and `Outside` (ordinary files and programs
@@ -1670,7 +1670,11 @@ Every running item is one host process of its own (`src/host/`), detached from t
     the system, unknown tools, and what frag cannot tell from these. `Sensitive` (publishing, deleting, starting an agent) is one too. In the other modes
     all of these are cards as before.
   - **Reading outside**: a search counts with all it can find (at most 20,000 entries are looked at); one that could reach a login file is
-    a card. Git shows another repository without a question only if its settings and hooks start nothing.
+    a card. Git shows another repository without a question only if its settings, hooks and inner repositories start nothing.
+  - **Local work** (`Local`, `src/crew/policy/local.rs`), allowed only in `auto`: a new branch, `chmod +x` of project files, a look
+    beside project work. Changing the branch, `git stash`, reading with `gh`, and `rm -r` of a folder that `.gitignore` names and git
+    does not track go to Claude's own check; with Codex and Agy every `rm` is a card. Messages of `git commit|tag|merge` are no commands.
+  - **Budget**: a request has one budget of steps, bytes and folder entries. Once it is spent, or nested too deep, it is `Protected`.
   - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git`, `.claude`, `.codex`,
     `.gemini`, `.agents` and `.mcp.json` inside the project are `Protected`: a card for each, without a lasting grant for
     the folder or for a command that names such a file. The rule holds where a stored grant is used as well. Reading them stays free.

@@ -71,6 +71,14 @@ pub fn plain(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(s.chars().map(|c| if bad(c) { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect())
 }
 
+/// Text the user decides on: also what shows as nothing or turns the order of the letters around is escaped.
+pub fn exact(s: &str) -> String {
+    let unseen = |c: char| matches!(c, '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{2000}'..='\u{200f}' | '\u{2028}'..='\u{202f}' | '\u{205f}'..='\u{206f}' | '\u{2800}' | '\u{3000}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}');
+    plain(s).chars().map(|c| if unseen(c) { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect()
+}
+
 pub fn truncate(s: &str, max: usize) -> String {
     let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     if flat.chars().count() <= max {
@@ -1812,6 +1820,7 @@ mod tests {
         assert_eq!(plain("a\tb\nc"), "a\tb\nc");
         assert_eq!(plain("x\u{1b}]52;c;aGk=\u{7}y\r"), "x\\u{1b}]52;c;aGk=\\u{7}y\\u{d}");
         assert_eq!(plain("\u{9b}31m"), "\\u{9b}31m");
+        assert_eq!(exact("rm\u{200b} x\u{202e}y č 界"), "rm\\u{200b} x\\u{202e}y č 界");
     }
 
     #[test]

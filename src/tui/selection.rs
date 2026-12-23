@@ -53,7 +53,8 @@ impl Document {
         for line in lines {
             let pad = line.spans.first().filter(|s| {
                 let t = s.content.trim();
-                (line.spans.len() > 1 && matches!(t, "" | "▌" | "│" | "•" | "▸" | "▾"))
+                (line.spans.len() > 1 && matches!(t, "" | "▌" | "│" | "•" | "▸" | "▾" | "$"))
+                    || s.content.ends_with("│ ") && t == "│"
                     || t.strip_suffix('│').is_some_and(|n| n.trim().parse::<usize>().is_ok())
             });
             self.line(line, border + pad.map_or(0, |p| p.width() as isize), usize::from(pad.is_some()));
@@ -296,6 +297,15 @@ mod tests {
         s.finish();
         s
     }
+    #[test]
+    fn code_is_copied_without_its_gutter_and_a_split_command_as_one() {
+        use crate::tui::code::{Lang, rows};
+        let copied = |text: &str, lang, width| Document::lines(&rows(text, lang, "  $ ", width)).text;
+        let command = "cargo test --quiet && cargo clippy --quiet | tail";
+        for width in [20, 30, 60] { assert_eq!(copied(command, Lang::Shell, width), command, "{width}"); }
+        for width in [30, 60] { assert_eq!(copied("a = 1\n\nb = 2", Lang::Python, width), "a = 1\n\nb = 2", "{width}"); }
+    }
+
     #[test]
     fn drag_across_wraps_clamps_to_one_pane_and_preserves_graphemes() {
         let mut s = setup(&[("a界👨‍👩‍👦 ", true), ("next", false), ("end", false)]);

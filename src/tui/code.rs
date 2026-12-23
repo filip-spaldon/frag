@@ -331,11 +331,7 @@ fn commands(spans: Vec<Span<'static>>, room: usize) -> Vec<Vec<Span<'static>>> {
     let mut rows = vec![Vec::new()];
     for span in spans {
         let joint = span.style == theme::code(Code::Joint);
-        if joint && rows.last().is_some_and(|row: &Vec<Span>| !row.is_empty()) {
-            // The line goes on: copied, it is one.
-            if let Some(row) = rows.last_mut() { row.push(Span::raw("")); }
-            rows.push(Vec::new());
-        }
+        if joint && rows.last().is_some_and(|row: &Vec<Span>| !row.is_empty()) { rows.push(Vec::new()); }
         if let Some(row) = rows.last_mut() { row.push(span); }
     }
     rows
@@ -354,8 +350,12 @@ pub(super) fn rows(text: &str, lang: Lang, mark: &str, width: usize) -> Vec<Line
         let room = width.saturating_sub(gutter.width());
         let parts = if shell { commands(spans, room) } else { vec![spans] };
         let empty = " ".repeat(gutter.width());
+        let last = parts.len() - 1;
         parts.into_iter().enumerate().flat_map(move |(part, spans)| {
-            hang(Span::styled(if part == 0 { gutter.clone() } else { empty.clone() }, dim()), spans, width)
+            let mut rows = hang(Span::styled(if part == 0 { gutter.clone() } else { empty.clone() }, dim()), spans, width);
+            // The line goes on: copied, it is one.
+            if part < last && let Some(row) = rows.last_mut() { row.push_span(Span::raw("")); }
+            rows
         }).collect::<Vec<_>>()
     }).collect()
 }

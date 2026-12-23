@@ -58,7 +58,7 @@ impl Page<'_> {
     /// An empty row before something else, once.
     fn gap(&mut self) { if self.lines.last().is_some_and(|line| !line.spans.is_empty()) { self.lines.push(Line::default()); } }
 
-    fn command(&mut self, text: &str) { self.lines.extend(code::rows(&printable(text), Lang::Shell, "  $ ", self.width)); }
+    fn command(&mut self, text: &str) { self.lines.extend(code::rows(&crate::cli::exact(text), Lang::Shell, "  $ ", self.width)); }
 
     /// What is done at this moment, below all that was.
     fn now(&mut self, job: Option<JobId>) {

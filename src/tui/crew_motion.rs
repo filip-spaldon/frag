@@ -24,6 +24,9 @@ pub(super) fn now(words: &str) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Whether a line is one of those that move. It is no text to select: it would be another at the next step.
+pub(super) fn is(line: &Line) -> bool { line.spans.first().is_some_and(|span| MARKS.iter().any(|mark| span.content.trim().starts_with(mark))) }
+
 /// The words with the light where it is at this step.
 pub(super) fn lit(text: &str, step: usize) -> Vec<Span<'static>> {
     let whole = Span::raw(text);

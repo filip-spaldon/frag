@@ -17,7 +17,7 @@ use super::paste::{self, Clip};
 use super::role_form::{Field, RoleForm};
 use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, dim, key, warn};
-use super::{code, crew_detail, pictures, ui};
+use super::{code, crew_detail, crew_motion, pictures, ui};
 use crate::cli::home_rel;
 use crate::config::{Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
@@ -109,6 +109,7 @@ pub struct CrewWindow {
     rows: usize,
     height: usize,
     card: crew_card::Seen,
+    rows_made: crew_talk::Cache,
     /// The question the line says no to. It can be gone while the user still writes.
     refusing: Option<i64>,
     /// The line is a message whatever it begins with, until it is empty.
@@ -528,7 +529,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), refusing: None, literal: false, mode: None, mode_picker: None, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), refusing: None, literal: false, mode: None, mode_picker: None, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
                 #[cfg(test)]
                 skill_scans: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
@@ -1386,7 +1387,7 @@ fn draw_text(f: &mut Frame, area: Rect, window: &mut CrewWindow, lines: Vec<Line
     let (Page::Detail(_, top) | Page::Changes(_, top)) = &mut window.page else { return };
     *top = (*top).min(end);
     let mut doc = Document::default();
-    for line in &lines { if pictures::is_part(line) { doc.skip(); } else { doc.extend(std::slice::from_ref(line), 1); } }
+    for line in &lines { if pictures::is_part(line) || crew_motion::is(line) { doc.skip(); } else { doc.extend(std::slice::from_ref(line), 1); } }
     selection::register(Region::Crew, area, *top, doc.into());
     for (y, line) in lines.into_iter().skip(*top).take(window.height).enumerate() {
         let row = mouse::row(area, y);
@@ -1502,7 +1503,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         Command::Images { text, images, numbers } => Some((text.as_str(), images::numbered(text, images, numbers))),
         _ => None,
     });
-    let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2));
+    let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2), &mut window.rows_made);
     window.items.clear();
     for (at, row) in rows.iter().enumerate() {
         let Some(item) = row.item else { continue };

@@ -432,6 +432,21 @@ fn card_shows_who_what_why() {
 }
 
 #[test]
+fn a_card_keeps_its_keys_in_a_small_window_and_hides_no_letter() {
+    let mut c = crew();
+    c.asks("install it");
+    c.asks_for("executor", "git push origin main && rm\u{200b} -rf x\u{2066}y", true);
+    for w in [30, 40, 50, 60, 80, 120] {
+        for h in 7..=16 {
+            let out = c.see(w, h);
+            for key in [" 1  ", " 2  ", " 3  "] { assert!(out.contains(key), "{w}x{h} {key}: {out}"); }
+        }
+    }
+    let out = c.see(120, 30);
+    assert!(out.contains("rm\\u{200b} -rf x\\u{2066}y"), "{out}");
+}
+
+#[test]
 fn a_card_names_the_skill() {
     let mut c = crew();
     let request = OwnedRequest { kind: OwnedKind::Skill("frontend-design".into()), cwd: c.folder.clone(), agent_note: None };

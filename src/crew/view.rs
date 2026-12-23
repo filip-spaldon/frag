@@ -168,7 +168,7 @@ impl View {
         &self.turns[..count]
     }
 
-    pub(super) fn is_over(&self, at: usize, turn: &Turn) -> bool {
+    pub fn is_over(&self, at: usize, turn: &Turn) -> bool {
         let runs = |job: &JobId| self.jobs.get(job).is_none_or(|job| matches!(job.job.state, JobState::Queued | JobState::Runs | JobState::Waits));
         if !turn.taken || turn.jobs.iter().any(runs) || turn.events.iter().any(|event| event.kind == Kind::Turn && !turn.ended(event)) { return false; }
         // The Coordinator began a turn by itself first, so it still gets this message.

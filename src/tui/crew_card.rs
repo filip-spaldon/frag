@@ -4,7 +4,7 @@ use super::crew_talk::speaker;
 use super::code::{self, Lang};
 use super::theme::{self, bold, dim, plain, warn};
 use super::ui::wrap_line;
-use crate::cli::plain as printable;
+use crate::cli::exact;
 use crate::crew::db::{Card, Command, Decision, Scope};
 use crate::crew::def::CrewDef;
 use crate::crew::policy::{Class, OwnedKind, classify};
@@ -127,7 +127,7 @@ const SHORT: usize = 2;
 pub(super) fn lines(def: &CrewDef, place: (&Path, &[PathBuf]), role: &str, card: &Card, width: usize, height: usize) -> Vec<Line<'static>> {
     let (head, what, note) = text(def, place, role, card);
     let row = |mark: &'static str, text: &str, style| {
-        let wrapped = wrap_line(&Line::styled(printable(text).into_owned(), style), width.saturating_sub(3));
+        let wrapped = wrap_line(&Line::styled(exact(text).replace('\t', "    "), style), width.saturating_sub(3));
         wrapped.into_iter().enumerate().map(move |(n, line)| {
             let mut spans = vec![Span::styled(if n == 0 { mark } else { "   " }, warn().patch(bold()))];
             spans.extend(line.spans.into_iter().map(|span| span.style(style)));
@@ -140,7 +140,7 @@ pub(super) fn lines(def: &CrewDef, place: (&Path, &[PathBuf]), role: &str, card:
     let mut body: Vec<Line> = match card {
         // Whole, a command reads like in an editor.
         Card::Permission { request, .. } if whole && matches!(request.kind, OwnedKind::Command(_)) =>
-            what.iter().flat_map(|text| code::rows(&printable(text), Lang::Shell, "   ", width)).collect(),
+            what.iter().flat_map(|text| code::rows(&exact(text), Lang::Shell, "   ", width)).collect(),
         _ => what.iter().flat_map(|text| text.lines()).flat_map(|text| row("   ", text, quiet)).collect(),
     };
     let mut reason: Vec<Line> = note.iter().flat_map(|note| note.lines()).flat_map(|text| row("   ", text, dim())).collect();
@@ -164,16 +164,29 @@ pub(super) fn lines(def: &CrewDef, place: (&Path, &[PathBuf]), role: &str, card:
     // One below the other where they do not fit beside each other.
     let mut choice = vec![row(&buttons)];
     if choice[0].width() > width { choice = buttons.iter().map(|button| row(std::slice::from_ref(button))).collect(); }
+    // Every key shows, with fewer words when there is no room for a row each.
+    if choice.len() > 1 && choice.len() + 2 > height {
+        let short: Vec<[Span; 2]> = buttons.iter().map(|[key, what]| {
+            let word = match what.content.trim() { "until the crew ends" => "crew", "no, say why" => "no", what => what };
+            [key.clone(), Span::styled(format!(" {word}"), bold())]
+        }).collect();
+        choice = vec![row(&short)];
+    }
     // The air goes first when there is little room, then the reason, then the command.
-    let head = lines.len();
+    let mut head = lines.len();
     let more = |gone: usize| (gone > 0).then(|| Line::styled(format!("   … {gone} more rows · enter shows all"), warn()));
     while head + body.len() + reason.len() + usize::from(gone > 0) + choice.len() > height && !(body.is_empty() && reason.is_empty()) {
         if reason.pop().is_none() { body.pop(); }
         gone += 1;
     }
+    if head + usize::from(gone > 0) + choice.len() > height {
+        let room = height.saturating_sub(choice.len() + 1);
+        gone += head - room.min(head);
+        lines.truncate(room);
+        head = lines.len();
+    }
     let mut spare = height.saturating_sub(head + body.len() + reason.len() + usize::from(gone > 0) + choice.len());
     let mut air = |lines: &mut Vec<Line>| if spare > 0 { spare -= 1; lines.push(Line::default()); };
-    lines.truncate(height.saturating_sub(choice.len()));
     let mut end = Vec::new();
     air(&mut end);
     if !body.is_empty() || !reason.is_empty() { air(&mut lines); }

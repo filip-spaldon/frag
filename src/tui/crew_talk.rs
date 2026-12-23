@@ -12,6 +12,8 @@ use crate::crew::{JobId, Tokens};
 use crate::model::now_ms;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
@@ -31,6 +33,7 @@ pub(super) enum Item {
     Task(usize),
 }
 
+#[derive(Clone)]
 pub(super) struct Row {
     pub line: Line<'static>,
     pub item: Option<Item>,
@@ -96,6 +99,10 @@ pub(super) fn tokens(tokens: Tokens) -> Option<String> {
 /// Columns of the conversation in which time and tokens stand at the right.
 pub(super) const COLUMNS: usize = 100;
 
+/// The rows of the turns that are over, each with what it was made from. The window is drawn ten times a second.
+#[derive(Default)]
+pub(super) struct Cache(HashMap<usize, (u64, Vec<Row>)>);
+
 struct Rows<'a> {
     view: &'a View,
     width: usize,
@@ -115,6 +122,32 @@ impl Rows<'_> {
     /// Text behind a mark, wrapped below itself.
     fn text(&mut self, item: Option<Item>, mark: &str, text: &str, style: Style, most: usize) {
         self.add(item, marked(mark, text, style, self.width, most));
+    }
+
+    /// What the rows of a turn that is over come from. None while something of it can still change by itself; an image
+    /// is loaded later.
+    fn key(&self, at: usize, turn: &Turn) -> Option<u64> {
+        if !self.view.is_over(at, turn) || turn.messages.iter().any(|message| !message.images.is_empty()) { return None; }
+        let mut key = DefaultHasher::new();
+        (self.width, at + 1 < self.view.turns.len(), at == self.view.now, self.view.state as u8, turn.events.len(), turn.events.last().map(|event| event.id)).hash(&mut key);
+        for message in &turn.messages { (message.text.len(), message.dropped).hash(&mut key); }
+        // The columns are as wide as the widest of all turns.
+        self.columns().hash(&mut key);
+        for job in turn.jobs.iter().filter_map(|id| self.view.jobs.get(id)) {
+            let tokens = job.job.seen.tokens;
+            (job.job.state as u8, job.started, job.ended, tokens.new, tokens.out, job.job.seen.facts.changed.len()).hash(&mut key);
+        }
+        Some(key.finish())
+    }
+
+    /// The widths of the names and the agents of all jobs.
+    fn columns(&self) -> (usize, usize) {
+        let widest = |text: &dyn Fn(&Job) -> usize| self.view.jobs.values().map(text).max().unwrap_or(0);
+        (widest(&|job| job.job.role.width()), widest(&|job| self.agent(job).width()))
+    }
+
+    fn agent(&self, job: &Job) -> &'static str {
+        job.agent.or_else(|| self.view.def.roles.get(&job.job.role).map(|role| role.agent)).map_or("", crate::model::AgentKind::name)
     }
 
     fn turn(&mut self, at: usize, turn: &Turn) {
@@ -162,12 +195,9 @@ impl Rows<'_> {
 
     fn jobs(&mut self, turn: &Turn) {
         let view = self.view;
-        let agent = |job: &Job| job.agent.or_else(|| view.def.roles.get(&job.job.role).map(|role| role.agent))
-            .map_or("", crate::model::AgentKind::name);
         let jobs: Vec<&Job> = turn.jobs.iter().filter_map(|id| view.jobs.get(id)).collect();
         // One width for all turns, so the columns stand below each other.
-        let widest = |text: &dyn Fn(&Job) -> usize| view.jobs.values().map(text).max().unwrap_or(0);
-        let (names, agents) = (widest(&|job| job.job.role.width()), widest(&|job| agent(job).width()));
+        let (names, agents) = self.columns();
         let works = view.jobs.values().find(|job| job.job.state == JobState::Runs).map(|job| job.job.role.as_str());
         for job in jobs {
             let (mut mark, mut word, style) = status(job);
@@ -181,7 +211,7 @@ impl Rows<'_> {
             } else if job.job.state == JobState::Queued && let Some(role) = works {
                 word = format!("waits for {}", role_name(role));
             }
-            let mut text = format!("{:<names$}  {:<agents$}  ", role_name(&job.job.role), agent(job));
+            let mut text = format!("{:<names$}  {:<agents$}  ", role_name(&job.job.role), self.agent(job));
             let columns = format!("{:>9} {:>6}", time(job).unwrap_or_default(), tokens(job.job.seen.tokens).unwrap_or_default());
             let columns = if columns.trim().is_empty() { "" } else { columns.as_str() };
             let wide = self.width.min(COLUMNS);
@@ -341,9 +371,23 @@ pub(super) fn marked(mark: &str, text: &str, style: Style, width: usize, most: u
 }
 
 /// The conversation in rows of `width`. `word`: the crew's state. `alive`: it has a process. `waiting`: messages on their way to the crew.
-pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = (&'a str, Vec<(usize, PathBuf)>)>, width: usize) -> Vec<Row> {
-    let mut rows = Rows { view, width, step: crew_motion::step(), rows: Vec::new() };
-    for (at, turn) in view.turns.iter().enumerate() { rows.turn(at, turn); }
+pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = (&'a str, Vec<(usize, PathBuf)>)>, width: usize, cache: &mut Cache) -> Vec<Row> {
+    let new = || Rows { view, width, step: crew_motion::step(), rows: Vec::new() };
+    let mut rows = new();
+    for (at, turn) in view.turns.iter().enumerate() {
+        let key = rows.key(at, turn);
+        let made = match (key, cache.0.get(&at)) {
+            (Some(key), Some((known, made))) if *known == key => made.clone(),
+            _ => {
+                let mut part = new();
+                part.turn(at, turn);
+                if let Some(key) = key { cache.0.insert(at, (key, part.rows.clone())); }
+                part.rows
+            }
+        };
+        if !made.is_empty() { rows.gap(); }
+        rows.rows.extend(made);
+    }
     let last = view.turns.last().and_then(|turn| turn.messages.last()).map(|message| message.text.as_str());
     for (text, images) in waiting.filter(|(text, _)| Some(*text) != last) {
         rows.gap();

@@ -3,7 +3,7 @@
 ╭─ Sessions ───────────────────────────────────────────────────────────────────────────────────────╮
 │   Session              State          Folder                      Turns    Tokens  Last active ▼ │
 │ ──────────────────────────────────────────────────────────────────────────────────────────────── │
-│ ▌ todo stranka         works          ~/app                           0       <1k  just now      │
+│ ▌ todo stranka         ◐ works        ~/app                           0       <1k  just now      │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

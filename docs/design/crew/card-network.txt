@@ -4,7 +4,7 @@
    REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
    ◐ Executor  Codex  edits public/app.js                                              8 min    41k
-     Server a testy su hotove, teraz filter a ukladanie uloh na stranke.
+     ━━━━━━────  3 of 5  Filter and save the tasks on the page
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -17,3 +17,4 @@
  ❯
 
  enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List
+

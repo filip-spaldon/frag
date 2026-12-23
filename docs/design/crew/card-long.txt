@@ -2,18 +2,19 @@
 
 
    ◐ Executor  Codex  edits public/app.js                                              8 min    41k
-     Server a testy su hotove, teraz filter a ukladanie uloh na stranke.
+     ━━━━━━────  3 of 5  Filter and save the tasks on the page
 
  ❯ pridaj aj tmavy rezim
 ────────────────────────────────────────────────────────────────────────────────────────────────────
- ! Executor (Codex) wants to run a command outside the project:
+ ! Executor (Codex) wants to run a command that publishes, deletes or runs an agent:
 
-   curl -s http://127.0.0.1:3210/api/todos | node -e 'const s = require("fs").readFileSync(0,
-   "utf8"); console.log(JSON.parse(s).length); const s = require("fs").readFileSync(0, "utf8");
-   … 8 more rows · enter shows all
+   V=~/Work/todo-verify; mkdir -p $V && cat > $V/check.js <<'EOF'
+   'use strict';
+   … 15 more rows · enter shows all
 
     1  once    2  until the crew ends    3  no, say why
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
 
  enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List
+

@@ -19,3 +19,4 @@
  ❯
 
  enter Details   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List
+

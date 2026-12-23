@@ -4,7 +4,7 @@
  ▌ A  quota.rs                                                                                +1 −0
 
  Outside the project ─────────────────────────────────────────────────────────────────────── 1 file
-   M  ~/notes.txt                                                                             +1 −1
+   M  ~/store.js                                                                              +3 −2
 
    ▸ 1 file also changed
 

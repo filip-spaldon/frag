@@ -12,8 +12,8 @@
 
  ❯ ako to cele spustim?
 
-   │ cd ~/Work/todo
-   │ node server.js
+   1 │ cd ~/Work/todo
+   2 │ node server.js
    Potom otvor http://127.0.0.1:3210. Server zastavis cez Ctrl+C.
 
  ❯ vyzera to dobre
@@ -29,3 +29,4 @@
  ❯
 
  enter Details   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List
+

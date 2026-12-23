@@ -19,3 +19,4 @@
  ❯
 
  enter Turn bypass on   shift+tab Next mode   esc Leave it
+

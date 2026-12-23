@@ -1,18 +1,22 @@
  todo stranka · default · auto · changes                                             ~/app · master
 
- quota.rs
+ ~/store.js
+
  Coordinator · 0 s ago
  new file mode 100644
- @@ -0,0 +1 @@
- +fn quota() {}
-
-
-
-
-
-
-
-
-
+ @@ -1,9 +1,10 @@
+  1 │  'use strict';
+  2 │
+  3 │  const fs = require('node:fs');
+  4 │ -const count = 1;
+  4 │ +const count = 20;
+  5 │
+  6 │  function load(file) {
+  7 │    const list = JSON.parse(fs.readFileSync(file, 'utf8'));
+  8 │ -  return list;
+  8 │ +  // The newest first.
+  9 │ +  return list.reverse();
+ 10 │  }
 
  ↑↓ Scroll   esc Back
+

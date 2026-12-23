@@ -6,11 +6,11 @@
    Nech pekne vyzera aj na mobile.
 
    ◐ Executor  Codex  edits public/app.js
-     Server a testy su hotove, teraz filter a uk…
-
+     ━━━━━━────  3 of 5  Filter and save the tas…
 ──────────────────────────────────────────────────
- ! Executor (Codex) wants to run a command
-   outside the project:
+ ! Executor (Codex) wants to run a command that
+   touches a protected place, an account or the
+   system:
 
    cargo install --offline --locked --path .
 
@@ -21,3 +21,4 @@
  ❯
 
  enter Whole question  / Commands  ctrl+] List
+

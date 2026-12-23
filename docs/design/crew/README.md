@@ -20,7 +20,9 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 |---|---|
 | `new` | New crew |
 | `works` | A role works |
+| `works-without-a-plan` | A role works without a plan |
 | `chat` | Answer |
+| `summary` | After long work |
 | `not-finished` | Something was not finished |
 | `later` | Not finished, after more messages |
 | `selected` | Chosen with ↑ |
@@ -54,12 +56,14 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `mode` | /mode |
 | `bypass` | Bypass asks first |
 | `usage` | /usage |
+| `context` | /context |
 
 ## Details and changes
 
 | Screen | Shows |
 |---|---|
 | `detail-turn` | All of one message |
+| `detail-works` | A job at work |
 | `detail-job` | All of one job |
 | `detail-background` | Background output |
 | `changes` | Changes |

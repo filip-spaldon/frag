@@ -133,6 +133,18 @@ impl View {
         Ok(())
     }
 
+    /// What the role of a job does now, or the Coordinator itself.
+    pub fn doing(&self, job: Option<JobId>, now: i64) -> super::doing::Doing {
+        let turn = match job {
+            Some(job) => self.turns.iter().find(|turn| turn.jobs.contains(&job)),
+            None => self.turns.get(self.now),
+        };
+        let begun = |event: &&Event| event.kind == Kind::Turn && event.job == job && event.role.as_deref().is_some_and(|role| job.is_some() || role == COORDINATOR);
+        // Of its present turn only: an earlier one ended with a text and tools of its own.
+        let events = turn.map_or(&[][..], |turn| turn.events.iter().rposition(|event| begun(&event)).map_or(&[][..], |at| &turn.events[at..]));
+        super::doing::doing(events.iter().filter(|event| event.job == job && (job.is_some() || event.role.as_deref() == Some(COORDINATOR))), &self.cwd, now)
+    }
+
     /// The turns that are over, up to the first that is not. The crew does not go on with them.
     pub fn finished(&self) -> &[Turn] {
         let count = self.turns.iter().enumerate().take_while(|(at, turn)| self.is_over(*at, turn)).count();

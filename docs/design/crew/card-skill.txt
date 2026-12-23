@@ -3,16 +3,16 @@
  ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
    REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
-   ◐ Executor  Codex  works          8 min   41k
-
-
-
+   ◐ Executor  Codex  edits public/app.js                                              8 min    41k
+     Server a testy su hotove, teraz filter a ukladanie uloh na stranke.
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ! Executor (Codex) wants to load a skill:
+
    frontend-design:frontend-design
-   1 once · 3 no, say why
+
+    1  once    3  no, say why
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
 

@@ -88,7 +88,7 @@ fn targets(area: Rect, line: &Line, target: impl Fn(KeyEvent) -> Target) {
     for (i, span) in line.spans.iter().enumerate() {
         let start = x;
         x += span.width();
-        if span.style != theme::key() { continue; }
+        if span.style != theme::key() && span.style != theme::pill() { continue; }
         if x > area.width as usize || area.height == 0 { continue; }
         let name = span.content.trim();
         // Range captions describe multiple actions. Only visible digits name an action.

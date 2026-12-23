@@ -7,8 +7,8 @@
 
    Spustenie: node server.js, potom http://127.0.0.1:3210.
 
-   ✓ Executor  Codex   done           8 min   41k
-   ! Tester    Claude  partial        2 min   12k
+   ✓ Executor  Codex   done                                                            8 min    41k
+   ! Tester    Claude  partial                                                         2 min    12k
 
  ! Not finished · Tester · ↑ to read or dismiss
    - Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie

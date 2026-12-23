@@ -3,24 +3,24 @@
  ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
    REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 18:20
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 19:08
    Pozriem projekt a zadam to Executorovi.
    → Executor: Show all three.
 
- Executor · Codex ─────────────────────────────────────────────────────────────────────────── 18:20
+ Executor · Codex ─────────────────────────────────────────────────────────────────────────── 19:08
    $ node --test
    Reports done:
    Server, stranka a testy su hotove.
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 18:20
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 19:08
    → Tester: Show all three.
 
- Tester · Claude ──────────────────────────────────────────────────────────────────────────── 18:20
+ Tester · Claude ──────────────────────────────────────────────────────────────────────────── 19:08
    $ node --test
    Reports done:
    API je overene.
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 18:20
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 19:08
    Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
 
    Spustenie: node server.js, potom http://127.0.0.1:3210.

@@ -8,10 +8,10 @@
    - Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie
    - Kontrast textu na tlacidlach
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 18:20
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 19:08
    → Tester: Run the tests and try the API.
 
- Tester · Claude ──────────────────────────────────────────────────────────────────────────── 18:20
+ Tester · Claude ──────────────────────────────────────────────────────────────────────────── 19:08
    $ node --test
    Reports partial:
    API je overene.

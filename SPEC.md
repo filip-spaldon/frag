@@ -610,6 +610,10 @@ job stands there beside frag's status.
   was not sent goes with the next message or when frag closes, those of a crew when the trash is emptied.
 - **Keys** stand in the last rows, with an empty row below them from 20 rows of height on. Commands, the `@` list and
   questions have a rule between them and the input line from 12 rows on.
+- **What happens now** (`src/crew/doing.rs`, `src/tui/crew_motion.rs`). A role that works, and the Coordinator when no role does, says in
+  a few words what it does (`edits public/app.js`, `runs node --test · 40 s`, `thinks`), with the last thing it said below. The words
+  come from the agent's tool events; no model is asked. The mark turns and a light runs over the words, a step every 100 ms, only while the
+  crew works. Time and tokens stand at the right. A job that waits names the role it waits for.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
   not do) is listed at the end, at most three points a job with a row each, until it is solved or dismissed with `x`. Once the user has
   written again, one line with the number of points reminds of it; `enter` shows them all.
@@ -621,7 +625,8 @@ job stands there beside frag's status.
   turn. `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
   `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
   or is on its way goes on in its order.
-- A question of a role is a card above the line: who, what and why, answered with `1` once, `2` until the crew ends, `3`
+- A question of a role is a card above the line: who wants what, then dim at most two rows of the command and of the reason, then
+  the keys as buttons, each part apart. How many rows are hidden always shows; `enter` shows the whole question, which takes the same keys. It is answered with `1` once, `2` until the crew ends, `3`
   no with a reason. A digit counts only on an empty line and from 300 ms after the card appeared; pasted text never does.
   A click on a card's key answers only the card it was pressed on. A reason belongs to its question: when that got its
   answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.

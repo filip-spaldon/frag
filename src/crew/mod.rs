@@ -5,6 +5,7 @@ pub mod cli;
 pub mod commands;
 pub mod db;
 pub mod def;
+pub mod doing;
 pub mod driver;
 pub mod flow;
 pub mod images;

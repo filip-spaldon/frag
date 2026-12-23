@@ -1,7 +1,7 @@
 //! What frag asks the user in the crew window: who wants what, and why it is asked.
 
 use super::crew_talk::speaker;
-use super::theme::{self, bold, dim, key, plain, warn};
+use super::theme::{self, bold, dim, plain, warn};
 use super::ui::wrap_line;
 use crate::cli::plain as printable;
 use crate::crew::db::{Card, Command, Decision, Scope};
@@ -117,7 +117,11 @@ fn text(def: &CrewDef, (project, closed): (&Path, &[PathBuf]), role: &str, card:
     (format!("{who} wants to {wants}{end}"), text, request.agent_note.clone().filter(|note| !note.trim().is_empty()))
 }
 
-/// The card in at most `height` rows. The keys always show; a cut text says so.
+/// Rows of the command or of the reason in the conversation.
+const SHORT: usize = 2;
+
+/// The card in at most `height` rows: who wants what, the start of the command, and the keys, which always show. A cut
+/// text says so. Without a limit it is whole.
 /// `place`: the project, and what counts as outside also in it.
 pub(super) fn lines(def: &CrewDef, place: (&Path, &[PathBuf]), role: &str, card: &Card, width: usize, height: usize) -> Vec<Line<'static>> {
     let (head, what, note) = text(def, place, role, card);
@@ -130,19 +134,48 @@ pub(super) fn lines(def: &CrewDef, place: (&Path, &[PathBuf]), role: &str, card:
         }).collect::<Vec<_>>()
     };
     let mut lines = row(" ! ", &head, warn());
-    for text in what.iter().flat_map(|text| text.lines()) { lines.extend(row("   ", text, bold())); }
-    if let Some(note) = note { for text in note.lines() { lines.extend(row("   ", text, dim())); } }
-    let mut spans = vec![Span::raw("   ")];
-    for (n, (name, what)) in keys(card).iter().enumerate() {
-        if n > 0 { spans.push(Span::styled(" · ", theme::line())); }
-        spans.extend([Span::styled(*name, key()), Span::styled(format!(" {what}"), plain())]);
+    let whole = height == usize::MAX;
+    let quiet = if whole { plain() } else { dim() };
+    let mut body: Vec<Line> = what.iter().flat_map(|text| text.lines()).flat_map(|text| row("   ", text, quiet)).collect();
+    let mut reason: Vec<Line> = note.iter().flat_map(|note| note.lines()).flat_map(|text| row("   ", text, dim())).collect();
+    let mut gone = 0;
+    if !whole {
+        for part in [&mut body, &mut reason] {
+            gone += part.len().saturating_sub(SHORT);
+            part.truncate(SHORT);
+        }
     }
-    let room = height.saturating_sub(1);
-    if lines.len() > room {
-        let gone = lines.len() + 1 - room.max(1);
-        lines.truncate(room.saturating_sub(1));
-        if room > 0 { lines.push(Line::styled(format!("   … {gone} more rows · enter shows all"), warn())); }
+    let buttons: Vec<[Span; 2]> = keys(card).into_iter()
+        .map(|(name, what)| [Span::styled(format!(" {name} "), theme::pill()), Span::styled(format!(" {what}"), bold())]).collect();
+    let row = |buttons: &[[Span<'static>; 2]]| {
+        let mut spans = Vec::new();
+        for button in buttons {
+            spans.push(Span::raw("   "));
+            spans.extend(button.iter().cloned());
+        }
+        Line::from(spans)
+    };
+    // One below the other where they do not fit beside each other.
+    let mut choice = vec![row(&buttons)];
+    if choice[0].width() > width { choice = buttons.iter().map(|button| row(std::slice::from_ref(button))).collect(); }
+    // The air goes first when there is little room, then the reason, then the command.
+    let head = lines.len();
+    let more = |gone: usize| (gone > 0).then(|| Line::styled(format!("   … {gone} more rows · enter shows all"), warn()));
+    while head + body.len() + reason.len() + usize::from(gone > 0) + choice.len() > height && !(body.is_empty() && reason.is_empty()) {
+        if reason.pop().is_none() { body.pop(); }
+        gone += 1;
     }
-    lines.extend(wrap_line(&Line::from(spans), width));
+    let mut spare = height.saturating_sub(head + body.len() + reason.len() + usize::from(gone > 0) + choice.len());
+    let mut air = |lines: &mut Vec<Line>| if spare > 0 { spare -= 1; lines.push(Line::default()); };
+    lines.truncate(height.saturating_sub(choice.len()));
+    let mut end = Vec::new();
+    air(&mut end);
+    if !body.is_empty() || !reason.is_empty() { air(&mut lines); }
+    lines.extend(body);
+    lines.extend(more(gone));
+    if whole && !reason.is_empty() { lines.push(Line::default()); }
+    lines.extend(reason);
+    lines.extend(end);
+    lines.extend(choice);
     lines
 }

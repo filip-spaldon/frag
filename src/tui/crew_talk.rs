@@ -1,6 +1,6 @@
 //! The conversation of a crew as rows: one answer per turn, the roles only as lines below it.
 
-use super::{markdown, pictures};
+use super::{crew_motion, markdown, pictures};
 use super::theme::{self, accent, bold, dim, err, ok, plain, warn};
 use super::ui::{head_fit, wrap_line};
 use crate::cli::plain as printable;
@@ -83,15 +83,28 @@ pub(super) fn time(job: &Job) -> Option<String> {
     Some(span(job.ended.or(running.then(now_ms))? - job.started?))
 }
 
+/// What a role does, and for how long once that is worth a word.
+fn now(doing: &crate::crew::doing::Doing) -> String {
+    match doing.since.map(|since| now_ms() - since) {
+        Some(ms) if ms >= 10_000 => format!("{} · {}", doing.words, span(ms)),
+        _ => doing.words.clone(),
+    }
+}
+
 /// Without what came from the agent's cache.
 pub(super) fn tokens(tokens: Tokens) -> Option<String> {
     let used = tokens.new + tokens.out;
     (used > 0).then(|| theme::token_amount(used as i64))
 }
 
+/// Columns of the conversation in which time and tokens stand at the right.
+const COLUMNS: usize = 100;
+
 struct Rows<'a> {
     view: &'a View,
     width: usize,
+    /// Of the animation.
+    step: usize,
     rows: Vec<Row>,
 }
 
@@ -155,16 +168,39 @@ impl Rows<'_> {
         // One width for all turns, so the columns stand below each other.
         let widest = |text: &dyn Fn(&Job) -> usize| view.jobs.values().map(text).max().unwrap_or(0);
         let (names, agents) = (widest(&|job| job.job.role.width()), widest(&|job| agent(job).width()));
+        let works = view.jobs.values().find(|job| job.job.state == JobState::Runs).map(|job| job.job.role.as_str());
         for job in jobs {
-            let (mark, word, style) = status(job);
+            let (mut mark, mut word, style) = status(job);
+            let runs = job.job.state == JobState::Runs;
+            let mut said = None;
+            if runs {
+                let doing = view.doing(Some(job.job.id), now_ms());
+                mark = crew_motion::mark(self.step);
+                (word, said) = (now(&doing), doing.said);
+            } else if job.job.state == JobState::Queued && let Some(role) = works {
+                word = format!("waits for {}", role_name(role));
+            }
             let mut text = format!("{:<names$}  {:<agents$}  ", role_name(&job.job.role), agent(job));
-            let spare = self.width.saturating_sub(4 + text.width());
+            let columns = format!("{:>9} {:>6}", time(job).unwrap_or_default(), tokens(job.job.seen.tokens).unwrap_or_default());
+            let columns = if columns.trim().is_empty() { "" } else { columns.as_str() };
+            let wide = self.width.min(COLUMNS);
+            // The words give way first, then the columns, then the agent.
+            let room = wide.saturating_sub(4 + text.width());
+            let least = word.width().min(12);
+            let columns = if room >= least + 1 + columns.width() { columns } else { "" };
+            let word = head_fit(&printable(&word), room.saturating_sub(columns.width() + usize::from(!columns.is_empty())).max(least));
             text = head_fit(&text, self.width.saturating_sub(4 + word.width()));
             let name = text.char_indices().nth(names + 2).map_or(text.len(), |(at, _)| at);
             let mut spans = vec![Span::styled(format!("  {mark} "), style), Span::raw(text[..name].to_owned()), Span::styled(text[name..].to_owned(), dim())];
-            let columns = format!("{word:<9} {:>10} {:>5}", time(job).unwrap_or_default(), tokens(job.job.seen.tokens).unwrap_or_default());
-            spans.push(Span::styled(if spare >= columns.trim_end().width() { columns.trim_end().to_owned() } else { word }, dim()));
-            self.rows.push(Row { line: Line::from(spans), item: Some(Item::Job(job.job.id)), live: job.job.state == JobState::Runs });
+            let gap = wide.saturating_sub(4 + text.width() + word.width() + columns.width());
+            if runs { spans.extend(crew_motion::lit(&word, self.step)); } else { spans.push(Span::styled(word, dim())); }
+            if !columns.is_empty() { spans.push(Span::styled(format!("{}{columns}", " ".repeat(gap)), dim())); }
+            let item = Some(Item::Job(job.job.id));
+            self.rows.push(Row { line: Line::from(spans), item, live: runs });
+            if let Some(said) = said {
+                let said = head_fit(&printable(&said), wide.saturating_sub(4));
+                self.rows.push(Row { line: Line::styled(format!("    {said}"), dim()), item, live: true });
+            }
         }
     }
 
@@ -213,8 +249,16 @@ impl Rows<'_> {
     /// What the crew does when no line above says it.
     fn state(&mut self, word: &str) {
         let job = self.view.jobs.values().any(|job| job.job.state == JobState::Runs);
-        let text = match word {
-            "works" if !job => format!("◐ {} works", speaker(&self.view.def, crate::crew::def::COORDINATOR)),
+        let text: String = match word {
+            "works" if !job => {
+                self.gap();
+                let head = format!("  {} {}  ", crew_motion::mark(self.step), speaker(&self.view.def, crate::crew::def::COORDINATOR));
+                let words = head_fit(printable(&now(&self.view.doing(None, now_ms()))).as_ref(), self.width.min(COLUMNS).saturating_sub(head.width()));
+                let mut spans = vec![Span::styled(head, accent())];
+                spans.extend(crew_motion::lit(&words, self.step));
+                self.rows.push(Row { line: Line::from(spans), item: None, live: true });
+                return;
+            }
             "waits" => "◌ waits for a quota".into(),
             "paused" => "■ paused · enter goes on".into(),
             "stopped" => "■ stopped: the crew's process has ended · enter goes on".into(),
@@ -288,7 +332,7 @@ pub(super) fn marked(mark: &str, text: &str, style: Style, width: usize, most: u
 
 /// The conversation in rows of `width`. `word`: the crew's state. `alive`: it has a process. `waiting`: messages on their way to the crew.
 pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = (&'a str, Vec<(usize, PathBuf)>)>, width: usize) -> Vec<Row> {
-    let mut rows = Rows { view, width, rows: Vec::new() };
+    let mut rows = Rows { view, width, step: crew_motion::step(), rows: Vec::new() };
     for (at, turn) in view.turns.iter().enumerate() { rows.turn(at, turn); }
     let last = view.turns.last().and_then(|turn| turn.messages.last()).map(|message| message.text.as_str());
     for (text, images) in waiting.filter(|(text, _)| Some(*text) != last) {

@@ -6,6 +6,7 @@ mod crew_card;
 mod crew_changes;
 mod crew_detail;
 mod crew_input;
+mod crew_motion;
 mod crew_names;
 mod crew_post;
 mod crew_roles;
@@ -214,7 +215,8 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
         if late.is_some() && Instant::now() >= expires && let Some(filter) = late.take() {
             filter.expire(&mut keys);
         }
-        let mut wait = Duration::from_millis(if animating { 33 } else { 500 });
+        let crew = matches!(&app.screen, app::Screen::Crew(window) if window.moves());
+        let mut wait = Duration::from_millis(if animating { 33 } else if crew { crew_motion::STEP } else { 500 });
         if late.is_some() {
             wait = wait.min(expires.saturating_duration_since(Instant::now()));
         }

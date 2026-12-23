@@ -1,0 +1,45 @@
+//! What moves in the crew window while somebody works: the mark turns and a light runs over the words.
+
+use super::theme::{accent, bold, plain};
+use ratatui::text::Span;
+use ratatui::style::Style;
+
+const MARKS: [&str; 4] = ["◐", "◓", "◑", "◒"];
+/// Time of one step.
+pub(super) const STEP: u64 = 100;
+/// Cells of the light, and of the dark between two passes.
+const LIGHT: usize = 4;
+const DARK: usize = 14;
+
+/// The step the window draws now. Tests stand still.
+pub(super) fn step() -> usize { if cfg!(test) { 0 } else { (crate::model::now_ms() / STEP as i64) as usize } }
+
+pub(super) fn mark(step: usize) -> &'static str { MARKS[step / 2 % MARKS.len()] }
+
+/// The words with the light where it is at this step.
+pub(super) fn lit(text: &str, step: usize) -> Vec<Span<'static>> {
+    let whole = Span::raw(text);
+    let letters: Vec<&str> = whole.styled_graphemes(Style::new()).map(|letter| letter.symbol).collect();
+    let head = step % (letters.len() + LIGHT + DARK);
+    let (from, to) = (head.saturating_sub(LIGHT).min(letters.len()), head.min(letters.len()));
+    [(0..from, plain()), (from..to, accent().patch(bold())), (to..letters.len(), plain())].into_iter()
+        .filter(|(part, _)| !part.is_empty()).map(|(part, style)| Span::styled(letters[part].concat(), style)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_light_runs_over_the_words_and_leaves_them_as_they_are() {
+        let text = "upravuje súbor ✓";
+        let mut lights = 0;
+        for step in 0..60 {
+            let spans = lit(text, step);
+            assert_eq!(spans.iter().map(|span| span.content.as_ref()).collect::<String>(), text);
+            lights += usize::from(spans.iter().any(|span| span.style == accent().patch(bold())));
+        }
+        assert!(lights > 20 && lit(text, 0).len() == 1 && lit("", 7).is_empty());
+        assert_eq!((mark(0), mark(2), mark(8)), ("◐", "◓", "◐"));
+    }
+}

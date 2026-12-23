@@ -225,6 +225,9 @@ impl CrewWindow {
     }
 
     /// Whether an empty message lets the crew go on.
+    /// Something in sight moves: somebody works.
+    pub(super) fn moves(&self) -> bool { matches!(self.page, Page::Talk) && self.runs && self.view.state == State::Works }
+
     fn rests(&self) -> bool { matches!(self.word(), "paused" | "stopped") }
 
     /// What was not sent stands in the line again once that is empty. Not while a card waits for a digit.
@@ -1444,11 +1447,12 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         below.insert(0, Line::styled("─".repeat(width), if asks { warn() } else { theme::line() }));
     }
     let [talk, card, line, _] = Layout::vertical([Constraint::Min(1), Constraint::Length(below.len() as u16), Constraint::Length(input_rows as u16), Constraint::Length(air as u16)]).areas(area);
-    // The last row of a card names its keys.
+    // The buttons of a card.
     if let Some(id) = window.card.id() && window.refusing.is_none() && window.mode.is_none() && window.mode_picker.is_none() && !window.slash_visible() && !window.names_visible()
-        && let Some(keys) = below[..below.len() - keys_ruled].iter().rposition(|line| line.spans.iter().any(|span| span.style == key()))
     {
-        mouse::card_hints(mouse::row(card, keys), &below[keys], id);
+        for (at, line) in below[..below.len() - keys_ruled].iter().enumerate().filter(|(_, line)| line.spans.iter().any(|span| span.style == theme::pill())) {
+            mouse::card_hints(mouse::row(card, at), line, id);
+        }
     }
     for (at, name) in entries.into_iter().enumerate() { mouse::hit(mouse::row(card, at + usize::from(ruled)), Target::Slash(name)); }
     f.render_widget(Paragraph::new(below), card);

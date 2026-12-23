@@ -204,14 +204,14 @@ fn replacing_a_pressed_card_cancels_the_click() {
     c.f.app.ctx.cfg.frag.mouse = true;
     let first = c.asks_for("executor", "old command", true);
     let out = c.see(100, 30);
-    let row = out.lines().position(|line| line.contains("1 once")).unwrap() as u16;
-    let column = out.lines().nth(row as usize).unwrap().find("1 once").unwrap() as u16;
+    let row = out.lines().position(|line| line.contains(" 1  once")).unwrap() as u16;
+    let column = out.lines().nth(row as usize).unwrap().find(" 1  once").unwrap() as u16;
     let mouse = |c: &mut Crew, kind| c.f.app.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
     std::thread::sleep(Duration::from_millis(310));
     mouse(&mut c, MouseEventKind::Down(MouseButton::Left));
     db::settle(&c.runner.conn, first, None).unwrap();
     c.asks_for("executor", "new command", true);
-    assert!(c.see(100, 30).lines().nth(row as usize).unwrap().contains("1 once"));
+    assert!(c.see(100, 30).lines().nth(row as usize).unwrap().contains(" 1  once"));
     std::thread::sleep(Duration::from_millis(310));
     mouse(&mut c, MouseEventKind::Up(MouseButton::Left));
     c.told_nothing();
@@ -236,8 +236,8 @@ fn a_quota_warning_offers_only_what_works() {
         let card = Card::QuotaWarning { job: 1, agent: AgentKind::Codex, alternative, label: "Weekly".into(), percent: 0.96, reset };
         let id = db::add_card(&c.runner.conn, &c.sid, "executor", 0, &card).unwrap();
         let out = c.see(100, 30);
-        assert!(out.contains("2 go on"), "{out}");
-        assert_eq!((out.contains("use Claude once"), out.contains("3 wait")), (alternative.is_some(), reset.is_some()), "{out}");
+        assert!(out.contains(" 2  go on"), "{out}");
+        assert_eq!((out.contains("use Claude once"), out.contains(" 3  wait")), (alternative.is_some(), reset.is_some()), "{out}");
         db::settle(&c.runner.conn, id, None).unwrap();
     }
 }
@@ -366,7 +366,7 @@ fn a_click_on_no_keeps_the_message_in_the_line() {
     type_str(&mut c.f.app, "a message");
     let out = c.see(100, 30);
     let row = out.lines().position(|line| line.contains("no, say why")).unwrap();
-    let column = out.lines().nth(row).unwrap().find("3 no").unwrap();
+    let column = out.lines().nth(row).unwrap().find("3  no").unwrap();
     std::thread::sleep(Duration::from_millis(310));
     click(&mut c.f.app, (column as u16, row as u16));
     type_str(&mut c.f.app, "why");
@@ -386,7 +386,7 @@ fn card_shows_who_what_why() {
         let out = c.see(w, h);
         let flat = out.split(|c: char| c.is_whitespace() || c == '│').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
         assert!(flat.contains("Coordinator (Claude) wants to run a command outside the project") && flat.contains(line), "{w}x{h}: {out}");
-        assert!(flat.contains("1 once · 2 until the crew ends · 3 no, say why") && out.contains("build it"), "{w}x{h}: {out}");
+        assert!(flat.contains("1 once 2 until the crew ends 3 no, say why") && out.contains("build it"), "{w}x{h}: {out}");
     }
     assert!(c.see(120, 30).contains("the user wants it installed"));
 
@@ -420,7 +420,7 @@ fn card_shows_who_what_why() {
     gone(&c, third);
     let fourth = c.asks_for("executor", line, false);
     let out = c.see(100, 30);
-    assert!(out.contains("1 once · 3 no, say why"), "{out}");
+    assert!(out.contains(" 1  once    3  no, say why"), "{out}");
     std::thread::sleep(Duration::from_millis(310));
     c.press('2');
     c.told_nothing();
@@ -437,7 +437,7 @@ fn a_card_names_the_skill() {
     let request = OwnedRequest { kind: OwnedKind::Skill("frontend-design".into()), cwd: c.folder.clone(), agent_note: None };
     db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "load the skill frontend-design".into(), request, lasting: false }).unwrap();
     let out = c.see(100, 30);
-    assert!(out.contains("Executor (Codex) wants to load a skill:") && out.contains("  frontend-design") && out.contains("1 once · 3 no"), "{out}");
+    assert!(out.contains("Executor (Codex) wants to load a skill:") && out.contains("  frontend-design") && out.contains(" 1  once    3  no"), "{out}");
 }
 
 fn save(c: &Crew, recorder: Option<&Recorder>, runtime: Value) {
@@ -640,7 +640,7 @@ fn a_question_whose_agent_is_gone_is_not_shown() {
     let sid = c.sid.clone();
     crew_does(&mut c.f.app, &sid, db::State::NeedsYou);
     let out = c.see(100, 30);
-    assert!(out.contains("cargo install x") && out.contains("Whole question") && out.contains("1 once"), "{out}");
+    assert!(out.contains("cargo install x") && out.contains("Whole question") && out.contains(" 1  once"), "{out}");
     std::fs::remove_file(c.f.app.hosts.clone().unwrap().join("c1.json")).unwrap();
     let out = c.see(100, 30);
     assert!(!out.contains("cargo install x") && !out.contains("needs you") && out.contains("stopped") && out.contains("Go on"), "{out}");
@@ -864,6 +864,37 @@ fn an_image_from_the_clipboard_goes_with_its_message() {
     clip(&mut c, Err(anyhow::anyhow!("the clipboard is empty")));
     ctrl_v(&mut c);
     until(&mut c, "the error", |out| out.contains("the clipboard is empty"));
+}
+
+/// A role in the middle of its job: it has said what it does and edits a file.
+fn acts(c: &Crew, job: i64, role: &str) {
+    let turn = c.write(Entry::new(Kind::Turn, "").role(role).job(Some(job)).with(json!({"agent": "codex"})));
+    c.write(Entry::new(Kind::Said, "Server a testy su hotove, teraz filter a ukladanie uloh na stranke.").role(role).job(Some(job)).parent(turn));
+    c.write(Entry::new(Kind::Tool, &c.folder.join("public/app.js").to_string_lossy()).role(role).job(Some(job)).parent(turn).with(json!({"id": "t1", "name": "Edit"})));
+}
+
+#[test]
+fn a_long_command_shows_its_start_and_enter_all_of_it() {
+    let mut c = crew();
+    let line = (1..=40).map(|n| format!("echo row-{n}-")).collect::<Vec<_>>().join("\n");
+    c.asks_for("executor", &line, true);
+    let out = c.see(100, 40);
+    assert!(out.contains("row-2-") && !out.contains("row-3-") && out.contains("… 38 more rows · enter shows all"), "{out}");
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 60);
+    assert!(out.contains("row-3-") && out.contains("row-40-") && !out.contains("more rows"), "{out}");
+}
+
+#[test]
+fn a_role_that_works_says_what_it_does() {
+    let mut c = crew();
+    c.asks("build it");
+    c.job(1, "executor", JobState::Runs, None);
+    acts(&c, 1, "executor");
+    for (w, h) in [(120, 30), (60, 16), (50, 30)] {
+        let out = c.see(w, h);
+        assert!(out.contains("◐ Executor") && out.contains("edits public/") && (w < 100 || out.contains("Server a testy su hotove")), "{w}x{h}: {out}");
+    }
 }
 
 /// What a skill of the Coordinator looks like.
@@ -1488,6 +1519,7 @@ fn screens() {
     let turn = c.asks(FIRST);
     c.job(1, "executor", JobState::Runs, None);
     does(&mut c, db::State::Works);
+    acts(&c, 1, "executor");
     shoot(&mut c, "works", 100, 20);
     let kinds = [("card-command", OwnedKind::Command("cargo install --offline --locked --path .".into())), ("card-edit", OwnedKind::Edit(vec!["/etc/hosts".into()])),
         ("card-skill", OwnedKind::Skill("frontend-design:frontend-design".into())), ("card-network", OwnedKind::Network("https://example.com/api".into()))];

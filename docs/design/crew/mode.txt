@@ -5,8 +5,8 @@
 
    Spustenie: node server.js, potom http://127.0.0.1:3210.
 
-   ✓ Executor  Codex   done           8 min   41k
-   ✓ Tester    Claude  done           2 min   12k
+   ✓ Executor  Codex   done                                                            8 min    41k
+   ✓ Tester    Claude  done                                                            2 min    12k
 
  ❯ uprav vzhlad podla @frontend-design [Image #1]
    └ [Image #1]

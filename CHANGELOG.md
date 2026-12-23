@@ -31,6 +31,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/stop`) and the Coordinator's skills.
   - `@` names a skill, a file or a folder anywhere in a message, with a list and `tab` completion. `ctrl+v` adds an image
     from the clipboard; terminals with kitty graphics show it below the message.
+  - A role that works shows what it does now, with a small animation. A question shows the start of a long command and its
+    keys as buttons; `enter` shows all of it.
   - Models show with their whole name, and a default effort says which one it is.
   - `/roles` changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
     A role that works changes once its work has ended.

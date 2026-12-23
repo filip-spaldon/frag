@@ -374,8 +374,8 @@ impl DatabaseFile {
 }
 
 /// The version of a database, also an old one, and the ids of its sessions. SQLite gets a private copy only: it would
-/// delete a WAL that it does not take for one of this database.
-pub(crate) fn inspect(path: &Path) -> Result<(i64, Vec<String>)> {
+/// delete a WAL that it does not take for one of this database. A sidecar that is not there may be beside `moved`.
+pub(crate) fn inspect(path: &Path, moved: Option<&Path>) -> Result<(i64, Vec<String>)> {
     let temp = tempfile::tempdir()?;
     let copy = temp.path().join("copy.db");
     for suffix in ["", "-journal", "-wal"] {
@@ -384,8 +384,11 @@ pub(crate) fn inspect(path: &Path) -> Result<(i64, Vec<String>)> {
             name.push(suffix);
             std::path::PathBuf::from(name)
         };
-        if named(path).try_exists()? {
-            std::fs::copy(named(path), named(&copy)).with_context(|| format!("reading {}", named(path).display()))?;
+        for from in [Some(path), moved].into_iter().flatten().map(named) {
+            if from.try_exists()? {
+                std::fs::copy(&from, named(&copy)).with_context(|| format!("reading {}", from.display()))?;
+                break;
+            }
         }
     }
     let conn = Connection::open(&copy)?;

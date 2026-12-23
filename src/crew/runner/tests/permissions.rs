@@ -110,7 +110,7 @@ fn an_answer_for_the_crew_holds_for_the_same_command_of_the_same_role() {
 #[test]
 fn an_answer_for_the_crew_outlives_its_process() {
     let line = || command("cargo install --path .");
-    let mut crew = Crew::new();
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
     let notes = crew.paths.home.join("notes");
     fs::create_dir_all(&notes).unwrap();
     assert!(asks(&mut crew, line()));
@@ -172,7 +172,7 @@ fn an_allowance_that_cannot_be_read_is_none() {
 
 #[test]
 fn an_answer_for_the_crew_holds_for_edits_in_the_same_folder() {
-    let mut crew = Crew::new();
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
     let notes = crew.paths.home.join("notes");
     fs::create_dir_all(notes.join("deep")).unwrap();
     fs::write(crew.paths.home.join("plan.md"), "plan\n").unwrap();
@@ -240,7 +240,7 @@ fn what_frag_does_not_know_is_asked_every_time() {
 #[test]
 fn what_leaves_the_sandbox_is_not_judged_by_its_text() {
     let leaves = |crew: &mut Crew, line| {
-        crew.agents.turn(COORDINATOR, [Step::Escalate(line, vec![]), done("ok")]);
+        crew.agents.turn(COORDINATOR, [Step::Escalate(command(line), vec![]), done("ok")]);
         crew.say("go") == State::NeedsYou
     };
     let mut crew = Crew::new();
@@ -382,6 +382,110 @@ fn what_frag_cannot_judge_is_left_to_agents_with_a_check_of_their_own() {
         assert_eq!(asked, agent == AgentKind::Agy, "{agent:?}");
         let first = crew.agents.world().decisions[0].clone();
         assert_eq!(first, if asked { agents::Decision::Ask } else { agents::Decision::Agent }, "{agent:?}");
+    }
+}
+
+/// Claude judges an edit outside the project itself. Behind the other two stands only what frag can bring back.
+#[test]
+fn edits_outside_the_project_are_quiet_in_auto_where_something_stands_behind_them() {
+    for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        let notes = crew.paths.home.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("a.md"), "old\n").unwrap();
+        fs::write(notes.join("large.md"), "crew words\n".repeat(600_000)).unwrap();
+        fs::write(notes.join("login.md"), format!("ghp_{}\n", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")).unwrap();
+        std::os::unix::fs::symlink(notes.join("a.md"), notes.join("link.md")).unwrap();
+        let quiet = if agent == AgentKind::Claude { agents::Decision::Agent } else { agents::Decision::Allow };
+        let edit = |files: &[&str]| OwnedKind::Edit(files.iter().map(|file| notes.join(file)).collect());
+        for files in [&["a.md"][..], &["new.md"], &["a.md", "other.md"]] {
+            assert!(!asks(&mut crew, edit(files)), "{agent:?} {files:?}");
+            assert_eq!(crew.agents.world().decisions.pop(), Some(quiet.clone()), "{agent:?} {files:?}");
+        }
+        for files in [&["large.md"][..], &["login.md"], &["link.md"], &["missing/a.md"], &["a.md", "large.md"]] {
+            assert_eq!(asks(&mut crew, edit(files)), agent != AgentKind::Claude, "{agent:?} {files:?}");
+            if agent != AgentKind::Claude { crew.deny("no"); }
+        }
+        // What is protected asks with every agent.
+        for path in ["../.bashrc", "../.ssh/config", "../.config/hypr/keys.conf", "../.config/autostart/x.desktop", "api_token.txt"] {
+            assert!(asks(&mut crew, edit(&[path])), "{agent:?} {path}");
+            crew.deny("no");
+        }
+        for mode in [Mode::Ask, Mode::Edits] {
+            crew.tell(Command::Mode(mode));
+            assert!(asks(&mut crew, edit(&["a.md"])), "{agent:?} {mode:?}");
+            crew.deny("no");
+        }
+    }
+}
+
+/// Reading what is neither private nor in the project does no harm, whoever checks it.
+#[test]
+fn plain_reading_outside_the_project_is_quiet_in_auto_with_every_agent() {
+    for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        let home = crew.paths.home.clone();
+        fs::create_dir_all(home.join("notes")).unwrap();
+        fs::write(home.join("notes/a.md"), "a\n").unwrap();
+        for kind in [command("cat ~/notes/a.md | head -3"), command("ls ~/notes; ps aux | grep node"), OwnedKind::Read(home.join("notes/a.md")), OwnedKind::Read(home.join("notes"))] {
+            assert!(!asks(&mut crew, kind.clone()), "{agent:?} {kind:?}");
+            assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{agent:?} {kind:?}");
+        }
+        for kind in [command("cat ~/.ssh/id"), command("grep -r x ~"), OwnedKind::Read(home.join(".ssh/id")), OwnedKind::Read(home.clone())] {
+            assert!(asks(&mut crew, kind.clone()), "{agent:?} {kind:?}");
+            crew.deny("no");
+        }
+        crew.tell(Command::Mode(Mode::Edits));
+        assert!(asks(&mut crew, OwnedKind::Read(home.join("notes/a.md"))), "{agent:?}");
+        crew.deny("no");
+    }
+}
+
+/// What such an edit did is shown and can be undone.
+#[test]
+fn a_quiet_edit_outside_the_project_is_recorded() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Codex;
+    let mut crew = Crew::with(def);
+    let file = crew.paths.home.join("notes.md");
+    fs::write(&file, "old\n").unwrap();
+    let write = crew.writes(&file, "new\n");
+    crew.agents.turn(COORDINATOR, [Step::Ask(OwnedKind::Edit(vec![file.clone()]), vec![write, done("ok")])]);
+    assert_eq!(crew.say("note it"), State::Idle);
+    let changes = crew.runner.as_ref().unwrap().recorder.diff(None, Some(&file), 0, usize::MAX).unwrap();
+    assert!(changes.contains("-old") && changes.contains("+new"), "{changes}");
+}
+
+/// The sandbox of Codex hides processes and ports, and it lets nothing write beside the project.
+#[test]
+fn looking_and_kept_edits_may_leave_the_sandbox_in_auto() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Codex;
+    let mut crew = Crew::with(def);
+    let (home, project) = (crew.paths.home.clone(), crew.project.clone());
+    let leaves = |crew: &mut Crew, kind: OwnedKind| {
+        crew.agents.turn(COORDINATOR, [Step::Escalate(kind, vec![]), done("ok")]);
+        crew.say("go") == State::NeedsYou
+    };
+    let edit = |path: PathBuf| OwnedKind::Edit(vec![path]);
+    for kind in [command("ss -ltnp | grep -w 3210"), command("pgrep -af node"), command("ls ~/notes"), command("cat lib.rs | head -3"), edit(home.join("notes.md"))] {
+        assert!(!leaves(&mut crew, kind.clone()), "{kind:?}");
+        assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{kind:?}");
+    }
+    for kind in [command("node --version"), command("git status"), command("cat ~/.ssh/config"), command("ls ~/notes > a"), command("ss -ltn; cargo test"), edit(project.join("lib.rs")), edit(home.join(".bashrc"))] {
+        assert!(leaves(&mut crew, kind.clone()), "{kind:?}");
+        crew.deny("no");
+    }
+    for mode in [Mode::Ask, Mode::Edits] {
+        crew.tell(Command::Mode(mode));
+        for kind in [command("ss -ltn"), edit(home.join("notes.md"))] {
+            assert!(leaves(&mut crew, kind.clone()), "{mode:?} {kind:?}");
+            crew.deny("no");
+        }
     }
 }
 

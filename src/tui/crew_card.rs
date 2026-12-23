@@ -9,6 +9,7 @@ use crate::crew::db::{Card, Command, Decision, Scope};
 use crate::crew::def::CrewDef;
 use crate::crew::policy::{Class, OwnedKind, classify};
 use ratatui::text::{Line, Span};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,8 @@ const TOO_SOON: Duration = Duration::from_millis(300);
 #[derive(Default)]
 pub(super) struct Seen {
     card: Option<(i64, Instant)>,
+    /// The class of the last card. To judge it takes milliseconds, and the window is drawn ten times a second.
+    class: Cell<Option<(i64, Class)>>,
 }
 
 impl Seen {
@@ -28,6 +31,14 @@ impl Seen {
     }
 
     pub fn id(&self) -> Option<i64> { self.card.map(|(id, _)| id) }
+
+    /// What a card asks about. `project`, and what counts as outside also in it.
+    pub fn class(&self, id: i64, card: &Card, (project, closed): (&Path, &[PathBuf])) -> Class {
+        if let Some((known, class)) = self.class.get() && known == id { return class; }
+        let class = if let Card::Permission { request, .. } = card { classify(&request.as_request(project, closed)) } else { Class::Read };
+        self.class.set(Some((id, class)));
+        class
+    }
 
     fn ready(&self, id: i64) -> bool { self.card.is_some_and(|(shown, since)| shown == id && since.elapsed() >= TOO_SOON) }
 }
@@ -75,7 +86,7 @@ pub(super) fn keys(card: &Card) -> Vec<(&'static str, String)> {
 }
 
 /// Who asks, what exactly, and why: the head and the text below it.
-fn text(def: &CrewDef, (project, closed): (&Path, &[PathBuf]), role: &str, card: &Card) -> (String, Vec<String>, Option<String>) {
+fn text(def: &CrewDef, class: Class, role: &str, card: &Card) -> (String, Vec<String>, Option<String>) {
     let who = speaker(def, role);
     let (what, request, lasting) = match card {
         Card::Rounds => return ("The crew has done three rounds of jobs for this message. Go on?".into(), Vec::new(), None),
@@ -92,13 +103,14 @@ fn text(def: &CrewDef, (project, closed): (&Path, &[PathBuf]), role: &str, card:
         }
         Card::Permission { what, request, lasting } => (what, request, *lasting),
     };
-    let class = classify(&request.as_request(project, closed));
     let command = matches!(request.kind, OwnedKind::Command(_));
     let place = match class {
-        // A command that can never be allowed for longer would run without the agent's sandbox.
+        Class::Protected if command => " that touches a protected place, an account or the system",
+        Class::Protected => " in a protected place",
+        // Any other command that can never be allowed for longer would run without the agent's sandbox.
         _ if command && !lasting => " outside the agent's sandbox",
-        Class::Outside if matches!(request.kind, OwnedKind::Edit(_)) => " outside the project or in a protected place",
-        Class::Outside => " outside the project",
+        Class::Outside | Class::ReadOutside => " outside the project",
+        Class::Look => " that looks at this computer",
         Class::Sensitive => " that publishes, deletes or runs an agent",
         Class::Unclear if command => " frag cannot judge",
         Class::EditInside | Class::CommandInside => " in the project",
@@ -123,9 +135,8 @@ const SHORT: usize = 2;
 
 /// The card in at most `height` rows: who wants what, the start of the command, and the keys, which always show. A cut
 /// text says so. Without a limit it is whole.
-/// `place`: the project, and what counts as outside also in it.
-pub(super) fn lines(def: &CrewDef, place: (&Path, &[PathBuf]), role: &str, card: &Card, width: usize, height: usize) -> Vec<Line<'static>> {
-    let (head, what, note) = text(def, place, role, card);
+pub(super) fn lines(def: &CrewDef, class: Class, role: &str, card: &Card, width: usize, height: usize) -> Vec<Line<'static>> {
+    let (head, what, note) = text(def, class, role, card);
     let row = |mark: &'static str, text: &str, style| {
         let wrapped = wrap_line(&Line::styled(exact(text).replace('\t', "    "), style), width.saturating_sub(3));
         wrapped.into_iter().enumerate().map(move |(n, line)| {

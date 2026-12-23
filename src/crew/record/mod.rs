@@ -217,6 +217,22 @@ impl Recorder {
     /// The same for an action that may still be refused. Only `confirm` or `after` make its paths the job's.
     pub fn look(&mut self, job: JobId, paths: &[PathBuf]) -> Result<()> { self.keep(job, paths, false) }
 
+    /// Whether frag could bring all these files back if they were changed now. They are looked at first.
+    pub fn keeps(&mut self, job: JobId, paths: &[PathBuf]) -> Result<bool> {
+        self.look(job, paths)?;
+        let (entry, shared) = (&self.jobs[&job], self.shared());
+        Ok(!entry.lost && !paths.is_empty() && paths.iter().all(|path| {
+            // Neither through a link, nor in a folder that is not there: of these frag knows too little.
+            let real = paths::resolved(&self.cwd.join(path));
+            let [real] = &real[..] else { return false };
+            if self.in_project(real) { return true; }
+            let kept = entry.first.get(real).is_some_and(|first| first.as_ref().is_none_or(|seen| seen.oid.is_some() && seen.hidden.is_none() && !seen.is_link()));
+            let folder = real.parent().and_then(|folder| std::ffi::CString::new(folder.as_os_str().as_encoded_bytes()).ok());
+            kept && !real.is_dir() && !private(real, &self.private) && !leads_into(real, &shared)
+                && folder.is_some_and(|folder| unsafe { libc::access(folder.as_ptr(), libc::W_OK) } == 0)
+        }))
+    }
+
     pub fn confirm(&mut self, job: JobId, paths: &[PathBuf]) -> Result<()> {
         self.running(job)?;
         self.name(job, paths, true);

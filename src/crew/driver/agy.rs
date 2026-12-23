@@ -47,6 +47,7 @@ pub(super) struct AgyDriver {
     progress: String,
     commands: Vec<AgentCommand>,
     commands_seen: bool,
+    room: Room,
     /// For its folders with skills, which its protocol does not list.
     paths: Paths,
     permissions: BTreeMap<RequestId, Permission>,
@@ -84,7 +85,7 @@ impl AgyDriver {
             let opened = rpc.call_filter("session/load", params, START_TIMEOUT, |frame| {
                 frame.get("id").is_some() || frame["method"] != "session/update"
                     || frame["params"]["sessionId"] != id
-                    || frame["params"]["update"]["sessionUpdate"] == "available_commands_update"
+                    || matches!(frame["params"]["update"]["sessionUpdate"].as_str(), Some("available_commands_update" | "usage_update"))
             })?;
             ensure!(opened.get("sessionId").is_none_or(|session| session == id),
                 "Antigravity loaded a different session");
@@ -108,7 +109,7 @@ impl AgyDriver {
             rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
             preamble: role.prompt.into(),
             active: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
-            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, paths: paths.clone(), permissions: BTreeMap::new(),
+            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), paths: paths.clone(), permissions: BTreeMap::new(),
             seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
         };
@@ -258,11 +259,18 @@ impl AgyDriver {
                         .map(|name| AgentCommand { name: name.into(), about: clipped_tail(strings(&row["description"])).into() }))
                     .collect();
             }
-            Some("usage_update") if self.active.is_some() => {
-                if let Some(sample) = usage(&update["_meta"]["antigravity"]["turnUsage"]) {
+            Some("usage_update") => {
+                self.events.extend(self.room.fills(update["used"].as_u64(), update["size"].as_u64()));
+                if self.active.is_some() && let Some(sample) = usage(&update["_meta"]["antigravity"]["turnUsage"]) {
                     self.latest_usage = Some(sample);
                 }
             }
+            Some("plan") if self.active.is_some() => self.events.push_back(plan(&update["entries"], "content")),
+            Some("compaction_update") => match update["status"].as_str() {
+                Some("in_progress") => self.room.begins(),
+                Some("completed") => self.events.push_back(self.room.made()),
+                _ => {}
+            },
             Some("tool_call" | "tool_call_update") => self.tool(update),
             _ => {}
         }

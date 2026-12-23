@@ -4,7 +4,7 @@ use super::*;
 use super::events::STOP_LIMIT;
 use crate::crew::calls::{self, Call, Caller};
 use crate::crew::db::{Card, Event, JobState, Seen};
-use crate::crew::driver::TurnInput;
+use crate::crew::driver::{PlanStep, TurnInput};
 use crate::crew::flow::{self, Action, Input};
 use crate::crew::mentions;
 use crate::crew::prompts;
@@ -30,7 +30,7 @@ pub(super) struct Todo {
     pub text: String,
     pub images: Vec<PathBuf>,
     /// `takes`: the last message of the user it answers. `message`: the text of those messages. `results`: the jobs
-    /// it is about. `command`: a slash command instead of a text.
+    /// it is about. `command`: a slash command instead of a text. `room`: only the session is to be summed up.
     pub info: Value,
     /// Why it goes on.
     pub why: Option<String>,
@@ -49,6 +49,11 @@ impl Todo {
             ..Self::default()
         }
     }
+
+    /// Belongs to no message and gives no answer.
+    pub fn room() -> Self { Self { info: json!({"room": true, "own": true}), ..Self::default() } }
+
+    fn is_room(&self) -> bool { self.info["room"] == true }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +98,10 @@ pub(super) struct Turn {
     pub refusals: u32,
     /// Milliseconds without a sign of life.
     pub silent: i64,
+    /// The steps its agent planned last.
+    pub plan: Vec<PlanStep>,
+    /// Its agent has summed up its session.
+    pub made_room: bool,
 }
 
 impl Turn {
@@ -294,7 +303,7 @@ impl Runner {
         let mut info = todo.info.clone();
         info["images"] = json!(todo.images);
         info["agent"] = json!(self.agent_for(role, todo.job));
-        let item = todo.job.map_or(Item::Lead, Item::Job);
+        let item = if todo.is_room() { Item::Own } else { todo.job.map_or(Item::Lead, Item::Job) };
         if let Some(job) = todo.job { db::set_job(&self.store.conn, &self.session, job, JobState::Runs)?; }
         let id = self.event(Entry::new(Kind::Turn, &todo.text).role(role).job(todo.job).with(info))?;
         let seen = self.seen(role, item)?;
@@ -332,6 +341,7 @@ impl Runner {
         let Some(Live { process: Some(process), turn: Some(turn), task_wakeup, .. }) = self.roles.get_mut(role) else { bail!("the agent of {role} does not run") };
         *task_wakeup = None;
         let todo = &turn.todo;
+        if todo.is_room() { return process.driver.make_room(); }
         if let Some(command) = todo.info.get("command") {
             return process.driver.run_command(command["name"].as_str().unwrap_or_default(), command["args"].as_str().unwrap_or_default());
         }
@@ -457,6 +467,7 @@ impl Runner {
             db::hide_native(conn, session, role, agent, native)?;
         }
         if is_new {
+            if process.alternate_job.is_none() { self.runtime.contexts.remove(role); }
             if let Some(job) = process.alternate_job {
                 self.runtime.job_quota.get_mut(&job).context("missing quota choice")?.native = Some(native.into());
             } else {
@@ -539,6 +550,10 @@ impl Runner {
         if unsent { info["unsent"] = json!(true); }
         self.event(Entry::new(Kind::TurnEnd, "").role(role).job(turn.todo.job).parent(turn.id).with(info))?;
         if unsent {
+            if turn.todo.is_room() {
+                let text = format!("{} began to work by itself, so it made no room.", self.speaker(role));
+                return self.event(Entry::new(Kind::Notice, &text).role(role)).map(drop);
+            }
             if let Some(job) = turn.todo.job { db::set_job(&self.store.conn, &self.session, job, JobState::Waits)?; }
             self.runtime.todo = Some(turn.todo);
             return Ok(());
@@ -581,6 +596,12 @@ impl Runner {
             self.event(Entry::new(Kind::Error, why).role(role).parent(turn.id))?;
         }
         let whole = matches!(end, End::Done) && !turn.cut && turn.failure.is_empty();
+        if turn.todo.is_room() {
+            let why = if turn.limit.is_some() { "its quota is used up".into() } else { report::clip(&report::flat(&turn.last_words()), WAITING) };
+            if turn.made_room || !whole && turn.limit.is_none() { return Ok(()); }
+            let why = if why.is_empty() { why } else { format!(": {why}") };
+            return self.event(Entry::new(Kind::Notice, &format!("{} made no room in its context{why}", self.speaker(role))).role(role)).map(drop);
+        }
         let answers = role == COORDINATOR && whole && turn.todo.info["task_wakeup"] != true;
         if turn.last_words() == turn.failure { return Ok(()); }
         self.say(role, &turn, if answers { Kind::Answer } else { Kind::Said })

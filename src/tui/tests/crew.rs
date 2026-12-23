@@ -916,6 +916,121 @@ fn a_role_that_works_says_what_it_does() {
     }
 }
 
+/// The plan of a role: three steps of five are done.
+fn plans(c: &Crew, job: i64, role: &str) {
+    let steps = ["server.js and the REST API", "Save to a file", "Tests of the API", "Filter and save the tasks on the page", "The look on a phone"];
+    for done in 0..=3 {
+        let steps: Vec<Value> = steps.iter().enumerate().map(|(at, text)| json!({"text": text, "state": if at < done { "done" } else if at == done { "doing" } else { "todo" }})).collect();
+        c.write(Entry::new(Kind::Plan, "").role(role).job(Some(job)).with(json!({"steps": steps})));
+    }
+}
+
+#[test]
+fn a_plan_shows_how_far_a_role_is() {
+    let mut c = crew();
+    c.asks("build it");
+    c.job(1, "executor", JobState::Runs, None);
+    acts(&c, 1, "executor");
+    plans(&c, 1, "executor");
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = c.see(w, h);
+        assert!(out.contains("━━━━━━────  3 of 5  Filter and save") && !out.contains("Server a testy"), "{w}x{h}: {out}");
+    }
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 30);
+    assert!(out.contains("Steps ─") && out.contains(" 3/5") && out.contains("✓ Tests of the API") && out.contains("◐ Filter and save") && out.contains("· The look on a phone"), "{out}");
+}
+
+/// A turn that took 24 minutes, as its events tell it.
+fn long_work(c: &Crew, ask: &str, answer: &str) {
+    let turn = c.asks(ask);
+    let tests = |job, role: &str, exit: i64| _ = c.write(Entry::new(Kind::Command, "node --test").role(role).job(Some(job)).with(json!({"exit": exit})));
+    let files = |job, names: &[&str]| {
+        let files: Vec<Value> = names.iter().map(|name| json!({"path": c.folder.join(name), "named": true})).collect();
+        c.write(Entry::new(Kind::Changes, "").role("executor").job(Some(job)).with(json!({"files": files})));
+    };
+    let jobs: [(&str, &str, &[&str], Option<i64>); 5] = [("executor", "The server and its API\nwith all details", &["server.js", "store.js"], None), ("executor", "The page", &["public/index.html", "app.js", "style.css"], None),
+        ("tester", "", &[], Some(1)), ("executor", "Repair the filter", &["public/app.js"], None), ("tester", "", &[], Some(0))];
+    for (at, (role, told, changed, exit)) in jobs.into_iter().enumerate() {
+        let id = at as i64 + 1;
+        c.job(id, role, JobState::Done, Some(report(Outcome::Done, "", &[])));
+        c.runner.conn.execute("UPDATE crew_events SET text=?1 WHERE kind='job' AND task_id=?2", rusqlite::params![told, id]).unwrap();
+        let work = c.turn(role, Some(id), json!({}));
+        if !changed.is_empty() { files(id, changed); }
+        if let Some(exit) = exit { tests(id, role, exit); }
+        c.write(Entry::new(Kind::TurnEnd, "").role(role).job(Some(id)).parent(work));
+        c.runner.conn.execute("UPDATE crew_events SET ts=ts-?1 WHERE kind='turn' AND task_id=?2", rusqlite::params![(23 - 5 * at as i64) * 60_000, id]).unwrap();
+    }
+    c.runner.conn.execute("UPDATE crew_events SET ts=ts-24*60000 WHERE id<=?1", [turn]).unwrap();
+    c.answers(turn, answer);
+}
+
+#[test]
+fn long_work_says_how_it_went() {
+    let mut c = crew();
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    long_work(&c, "build it", "It is done.");
+    c.f.app.poll_running();
+    let out = c.see(120, 40);
+    let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
+    assert!(at("It is done.") < at("How it went · 24 min") && at("How it went") < at("✓ Executor"), "{out}");
+    for row in ["Executor  The server and its API: server.js, store.js", "Tester    node --test: failed (exit 1)", "Executor  Repair the filter: public/app.js", "Tester    node --test: passed"] { at(row); }
+    assert!(!out.contains("with all details"), "{out}");
+    for (w, h) in [(60, 16), (50, 40)] { assert!(c.see(w, h).contains("passed"), "{w}x{h}"); }
+    // A short one needs none.
+    let turn = c.asks("and this");
+    c.answers(turn, "Sure.");
+    assert_eq!(c.see(120, 60).matches("How it went").count(), 1);
+}
+
+fn contexts(c: &Crew) {
+    let made = chrono::Local::now().timestamp_millis();
+    save(c, None, json!({"contexts": {"coordinator": {"used": 37_000, "size": 1_000_000}, "executor": {"used": 164_000, "size": 258_000, "room_at": made}, "reviewer": {"used": 23_000, "size": 1_000_000}}}));
+}
+
+#[test]
+fn context_shows_how_full_each_role_is_and_makes_room() {
+    let mut c = crew();
+    contexts(&c);
+    look(&mut c.f.app);
+    type_str(&mut c.f.app, "/context");
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 20);
+    let line = |out: &str, role: &str| out.lines().find(|line| line.contains(role)).unwrap_or_else(|| panic!("no {role}: {out}")).to_owned();
+    assert!(out.contains(" · context") && out.contains("Make room now"), "{out}");
+    assert!(line(&out, "Coordinator").contains("━───────────────────   4%   37k of 1M"), "{out}");
+    let executor = line(&out, "Executor");
+    assert!(executor.contains("━━━━━━━━━━━━━───────  64%   164k of 258k") && executor.contains("made room "), "{out}");
+    assert!(line(&out, "Planner").contains("not known yet"), "{out}");
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] { assert!(line(&c.see(w, h), "Coordinator").contains("37k of 1M"), "{w}x{h}"); }
+    // The Executor stands behind the Coordinator.
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::MakeRoom { role: "executor".into() });
+    // While it does, the page and the conversation say so.
+    let turn = c.turn("executor", None, json!({"room": true, "own": true}));
+    db::set_state(&c.runner.conn, &c.sid, db::State::Works).unwrap();
+    assert!(line(&c.see(100, 20), "Executor").contains("makes room"));
+    c.key(KeyCode::Esc);
+    let out = c.see(100, 20);
+    assert!(out.contains("Executor (Codex)  makes room in its context") && !out.contains("PROMPT"), "{out}");
+    c.write(Entry::new(Kind::TurnEnd, "").role("executor").parent(turn));
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    assert!(!c.see(100, 20).contains("makes room"));
+    // Antigravity cannot be asked: the crew does not even start for that.
+    type_str(&mut c.f.app, "/context");
+    c.key(KeyCode::Enter);
+    for _ in 0..4 { c.key(KeyCode::Down); }
+    let names = c.see(100, 20);
+    let at = names.lines().position(|line| line.contains("▌ ")).unwrap();
+    assert!(names.lines().nth(at).unwrap().contains("Tester"), "{names}");
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    assert!(c.f.app.msg.as_ref().is_some_and(|msg| msg.text.contains("Reviewer (Agy)") && msg.text.contains("cannot ask")), "{:?}", c.f.app.msg.as_ref().map(|msg| &msg.text));
+    c.told_nothing();
+}
+
 /// What a skill of the Coordinator looks like.
 fn a_skill(c: &Crew, name: &str) {
     let skill = c.f.app.ctx.paths.home.join(".claude/skills").join(name);
@@ -1539,6 +1654,8 @@ fn screens() {
     c.job(1, "executor", JobState::Runs, None);
     does(&mut c, db::State::Works);
     acts(&c, 1, "executor");
+    shoot(&mut c, "works-without-a-plan", 100, 20);
+    plans(&c, 1, "executor");
     shoot(&mut c, "works", 100, 20);
     let script = "python3 - <<'EOF'\nimport json\n\n# One task is enough.\nwith open('todos.json', 'w') as file:\n    json.dump([{'text': 'mlieko', 'done': False}], file)\nEOF";
     let work = c.turn("executor", Some(1), json!({}));
@@ -1642,6 +1759,19 @@ fn screens() {
     c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
     shoot(&mut c, "detail-background", 100, 16);
+
+    let mut c = empty();
+    long_work(&c, FIRST, "Todo appka je hotova: `node --test` preslo 16/16 a API reaguje spravne.");
+    does(&mut c, db::State::Idle);
+    shoot(&mut c, "summary", 100, 30);
+    shoot(&mut c, "summary-narrow", 50, 40);
+    contexts(&c);
+    look(&mut c.f.app);
+    type_str(&mut c.f.app, "/context");
+    c.key(KeyCode::Enter);
+    c.key(KeyCode::Down);
+    shoot(&mut c, "context", 100, 18);
+    shoot(&mut c, "context-narrow", 50, 18);
 
     let mut c = empty();
     done(&mut c, &LEFT);

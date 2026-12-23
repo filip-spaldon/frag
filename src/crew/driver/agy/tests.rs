@@ -1,4 +1,5 @@
 use super::*;
+use super::super::tests::facts;
 use crate::{crew::def::{Access, RoleDef, RunRule}, model::AgentKind};
 
 const ROOT: &str = "11111111-1111-4111-8111-111111111111";
@@ -551,5 +552,22 @@ fn a_subagent_cannot_call_the_crews_tools() -> Result<()> {
     assert!(matches!(driver.events.back(), Some(DriverEvent::Request { request, .. })
         if request.kind == OwnedKind::Tool { server: "frag-crew".into(), name: "crew_report".into() }));
     assert!(!end_turn(&mut driver)?);
+    Ok(())
+}
+
+#[test]
+fn a_plan_and_the_context_come_as_updates() -> Result<()> {
+    let mut driver = stub(None)?;
+    let update = |session: &str, update: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}});
+    // It says zero before the first turn, which is no measure.
+    driver.frame(update(ROOT, json!({"sessionUpdate":"usage_update","used":0,"size":1_000_000})))?;
+    prompt(&mut driver)?;
+    let entries = json!([{"content":"server","status":"completed","priority":"high"},{"content":"page","status":"in_progress"},{"content":"phone","status":"pending"}]);
+    driver.frame(update(ROOT, json!({"sessionUpdate":"plan","entries":entries})))?;
+    driver.frame(update(ROOT, json!({"sessionUpdate":"usage_update","used":23_000,"size":1_000_000})))?;
+    driver.frame(update(ROOT, json!({"sessionUpdate":"compaction_update","compactionId":"c","status":"in_progress"})))?;
+    driver.frame(update(ROOT, json!({"sessionUpdate":"compaction_update","compactionId":"c","status":"completed"})))?;
+    assert_eq!(facts(&mut driver.events), ["server:Done page:Doing phone:Todo", "23000 of Some(1000000)", "Some(23000) to None"]);
+    assert!(driver.make_room().unwrap_err().to_string().contains("cannot ask"));
     Ok(())
 }

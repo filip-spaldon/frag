@@ -5,7 +5,7 @@ use super::db::{self, Card, Event, JobState, Kind, State};
 use super::def::{COORDINATOR, CrewDef, RoleDef};
 use crate::store::Store;
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Message {
     pub id: i64,
@@ -28,6 +28,9 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// Whether the turn of an agent that began with `start` is over.
+    fn ended(&self, start: &Event) -> bool { self.events.iter().any(|event| event.kind == Kind::TurnEnd && event.parent == Some(start.id)) }
+
     /// The one message of the crew that the conversation shows: its answer, or what it asks the user.
     pub fn answer(&self) -> Option<&Event> {
         self.events.iter().rev().find(|event| matches!(event.kind, Kind::Answer | Kind::Question))
@@ -85,6 +88,12 @@ pub struct View {
     pub next_roles: BTreeMap<String, Option<RoleDef>>,
     /// The roles that are turned off, or will be, as they become when they are turned on again.
     pub off_roles: BTreeMap<String, RoleDef>,
+    /// How full the native session of each role is, as far as its agent has said it.
+    pub contexts: BTreeMap<String, super::ContextUse>,
+    /// The roles that only make room in their session now, by the event it began with.
+    pub rooms: BTreeMap<i64, String>,
+    /// The events of commands that ran tests.
+    pub(super) tests: BTreeSet<i64>,
     /// The turn the crew works on, and the last event read.
     pub now: usize,
     last: i64,
@@ -93,7 +102,7 @@ pub struct View {
 impl View {
     pub fn open(store: &Store, session: &str) -> Result<Self> {
         let mut view = Self { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
         view.update(store, session)?;
         Ok(view)
     }
@@ -114,6 +123,7 @@ impl View {
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .filter(|list: &Vec<super::driver::AgentCommand>| !list.is_empty());
         self.next_roles = runtime.get("next_roles").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
+        self.contexts = runtime.get("contexts").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
         self.off_roles = runtime.get("off_roles").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
         let seen = self.last;
         for event in db::events(conn, session, self.last)? {
@@ -145,16 +155,22 @@ impl View {
         super::doing::doing(events.iter().filter(|event| event.job == job && (job.is_some() || event.role.as_deref() == Some(COORDINATOR))), &self.cwd, now)
     }
 
+    /// The role that makes room in its session while no other turn runs.
+    pub fn only_room(&self) -> Option<&str> {
+        let role = self.rooms.values().next()?;
+        let runs = |turn: &Turn| turn.events.iter().any(|event| event.kind == Kind::Turn && !turn.ended(event));
+        (!self.turns.get(self.now).is_some_and(runs)).then_some(role)
+    }
+
     /// The turns that are over, up to the first that is not. The crew does not go on with them.
     pub fn finished(&self) -> &[Turn] {
         let count = self.turns.iter().enumerate().take_while(|(at, turn)| self.is_over(*at, turn)).count();
         &self.turns[..count]
     }
 
-    fn is_over(&self, at: usize, turn: &Turn) -> bool {
-        let ended = |start: &Event| turn.events.iter().any(|event| event.kind == Kind::TurnEnd && event.parent == Some(start.id));
+    pub(super) fn is_over(&self, at: usize, turn: &Turn) -> bool {
         let runs = |job: &JobId| self.jobs.get(job).is_none_or(|job| matches!(job.job.state, JobState::Queued | JobState::Runs | JobState::Waits));
-        if !turn.taken || turn.jobs.iter().any(runs) || turn.events.iter().any(|event| event.kind == Kind::Turn && !ended(event)) { return false; }
+        if !turn.taken || turn.jobs.iter().any(runs) || turn.events.iter().any(|event| event.kind == Kind::Turn && !turn.ended(event)) { return false; }
         // The Coordinator began a turn by itself first, so it still gets this message.
         let last = turn.events.iter().rfind(|event| matches!(event.kind, Kind::Turn | Kind::TurnEnd) && event.role.as_deref() == Some(COORDINATOR));
         if last.is_some_and(|event| event.payload["unsent"] == true) && !turn.messages.iter().all(|message| message.dropped) { return false; }
@@ -162,16 +178,26 @@ impl View {
         if at != self.now { return true; }
         // Between two turns of its agents the crew still works on it, also when it waits for a quota or the user's yes.
         let last = |kinds: &[Kind]| turn.events.iter().rev().find(|event| kinds.contains(&event.kind)).map(|event| event.id);
+        let answered = || last(&[Kind::Answer, Kind::Question]).is_some_and(|answer| last(&[Kind::Result]).is_none_or(|result| result < answer));
         self.cards.is_empty() && match self.state {
             State::Idle | State::NeedsYou | State::Done => true,
-            State::Works | State::Waits | State::Asks => false,
+            // A role that only makes room does not go on with it.
+            State::Works => !self.rooms.is_empty() && answered(),
+            State::Waits | State::Asks => false,
             // Paused after the answer to all results, or in the middle.
-            State::Paused => last(&[Kind::Answer, Kind::Question]).is_some_and(|answer| last(&[Kind::Result]).is_none_or(|result| result < answer)),
+            State::Paused => answered(),
         }
     }
 
     /// Puts an event into the turn it belongs to. The user can write while the crew still works on an earlier message.
     fn add(&mut self, event: Event) {
+        // It is a turn of the agent, but none of the conversation.
+        if event.kind == Kind::Turn && event.payload["room"] == true {
+            self.rooms.insert(event.id, event.role.unwrap_or_default());
+            return;
+        }
+        if event.kind == Kind::TurnEnd && event.parent.is_some_and(|start| self.rooms.remove(&start).is_some()) { return; }
+        if event.kind == Kind::Command && super::progress::runs_tests(&event.text, self.cwd.as_ref()) { self.tests.insert(event.id); }
         if let (Kind::Turn, Some(job)) = (event.kind, event.job)
             && let Some(agent) = event.payload["agent"].as_str().and_then(crate::model::AgentKind::parse) {
             self.job_agents.insert(job, agent);
@@ -229,7 +255,7 @@ mod tests {
 
     fn view(events: &[(i64, Kind, &str, Value)]) -> View {
         let mut view = View { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
         for (id, kind, text, payload) in events {
             let parent = payload["parent"].as_i64();
             view.add(Event { id: *id, at: 0, kind: *kind, role: Some(COORDINATOR.into()), job: payload["job"].as_i64(), parent,

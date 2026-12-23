@@ -219,6 +219,8 @@ fn classify_tool(server: &str, name: &str) -> Class {
         ("", "Agent" | "Task" | "invoke_subagent" | "spawn_agent") => Class::Delegate,
         // It only loads the descriptions of tools, also of frag's own.
         ("", "ToolSearch") => Class::OwnTool,
+        // Claude's own list of steps.
+        ("", "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet") => Class::OwnTool,
         (
             "frag",
             "session_handoff" | "project_brief" | "skill_read" | "history_search" | "history_show"

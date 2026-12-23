@@ -133,9 +133,10 @@ impl Runner {
                 ensure!(tasks.is_empty(), "running tasks: {}. Stop them before ending the crew", Self::task_names(&tasks));
                 self.stop()?;
                 self.halted = Some(State::Done);
+                // What the user allowed ends with it.
+                self.runtime.grants.clear();
                 self.after_commit(|this| {
                     this.close_all(|| End::Broken("the crew has ended".into()))?;
-                    // What the user allowed ends with it.
                     this.roles.clear();
                     Ok(())
                 })
@@ -203,6 +204,8 @@ impl Runner {
     }
 
     fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        // What the user allowed was meant for a mode that lets through more.
+        if mode.freedom() < self.def.mode.freedom() { self.runtime.grants.clear(); }
         self.def.mode = mode;
         self.withdraw_forbidden_permissions()?;
         self.after_commit(move |this| this.apply_mode(mode))
@@ -236,6 +239,7 @@ impl Runner {
         };
         def.validate()?;
         let other_agent = old.as_ref().zip(role.as_ref()).is_some_and(|(old, new)| old.agent != new.agent);
+        let other_access = old.as_ref().zip(role.as_ref()).is_some_and(|(old, new)| old.access != new.access);
         let other_model = old.as_ref().zip(role.as_ref()).is_some_and(|(old, new)| old.model != new.model);
         if other_agent && name == COORDINATOR { self.locks[1] = ActiveSessionLock::try_acquire_agent(&self.paths, &self.session, def.roles[name].agent)?; }
         self.close(name)?;
@@ -244,11 +248,9 @@ impl Runner {
         self.flow.set_after_changes(after_changes(&self.def));
         // The Coordinator's first text lists the roles.
         self.live(COORDINATOR).restart = true;
-        if other_agent || role.is_none() {
-            // Another agent has not seen what the user allowed, nor the session.
-            db::set_native(&self.store.conn, &self.session, name, None)?;
-            self.live(name).grants.clear();
-        }
+        // Another agent has not seen what the user allowed, nor the session.
+        if other_agent || role.is_none() { db::set_native(&self.store.conn, &self.session, name, None)?; }
+        if other_agent || role.is_none() || other_access { self.runtime.grants.remove(name); }
         if other_agent || other_model {
             let jobs: Vec<JobId> = self.flow.open().filter(|(_, job)| job.role == name).map(|(id, _)| id).collect();
             for job in jobs { self.end_choice(job)?; }

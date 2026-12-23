@@ -43,9 +43,9 @@ pub(super) fn answer(seen: &Seen, id: i64, card: &Card, c: char) -> Option<Answe
     let allow = |scope| Some(Answer::Send(Command::Decide { request: id, decision: Decision::Allow, scope }));
     let choose = |decision| Some(Answer::Send(Command::Decide { request: id, decision, scope: Scope::Once }));
     match (c, card) {
-        ('1', Card::QuotaWarning { .. }) => choose(Decision::UseAlternative),
+        ('1', Card::QuotaWarning { alternative, .. }) => alternative.and_then(|_| choose(Decision::UseAlternative)),
         ('2', Card::QuotaWarning { .. }) => allow(Scope::Once),
-        ('3', Card::QuotaWarning { .. }) => choose(Decision::WaitForQuota),
+        ('3', Card::QuotaWarning { reset, .. }) => reset.and_then(|_| choose(Decision::WaitForQuota)),
         ('1', _) => allow(Scope::Once),
         ('2', Card::Permission { lasting: true, .. }) => allow(Scope::Crew),
         ('3', Card::Permission { .. }) => Some(Answer::AskWhy),
@@ -61,8 +61,10 @@ pub(super) fn refusal(id: i64, reason: String) -> Command {
 /// The keys of a card with what they do.
 pub(super) fn keys(card: &Card) -> Vec<(&'static str, String)> {
     let keys: &[(&str, &str)] = match card {
-        Card::QuotaWarning { alternative, .. } => return vec![("1", format!("use {} once", alternative.name())),
-            ("2", "go on".into()), ("3", "wait".into())],
+        Card::QuotaWarning { alternative, reset, .. } => {
+            let other = alternative.map(|agent| ("1", format!("use {} once", agent.name())));
+            return other.into_iter().chain([("2", "go on".into())]).chain(reset.map(|_| ("3", "wait".into()))).collect();
+        }
         Card::Permission { lasting: true, .. } => &[("1", "once"), ("2", "until the crew ends"), ("3", "no, say why")],
         Card::Permission { .. } => &[("1", "once"), ("3", "no, say why")],
         Card::Rounds => &[("1", "go on"), ("3", "stop")],

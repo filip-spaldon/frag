@@ -5,6 +5,16 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- A handoff and "what changed since" contain every turn that is complete when you confirm the open dialog, and again when
+  the agent asks for it, no longer only what the last index run had seen.
+- A session made private leaves the team's list and the offline search, for you at once and for teammates with their next sync.
+- A crew whose process is gone, for example after a reboot, says `stopped` instead of `needs you` for a permission nobody waits
+  for; opening it goes on.
+- Crew: what you allowed "until the crew ends" holds across a pause and the end of the crew's process. It ends with the
+  crew, with another agent or access of the role, and with a stricter mode.
+- Crew `/` list: Antigravity's skills stay listed and work after it starts, and Claude's list shows only skills Claude reads.
+- The quota warning of a crew offers only agents that are turned on, and `wait` only when the time of the reset is known.
+- In a team workspace, the right row is selected when you come back from an agent or a new agent gets its session.
 - Team sharing checks the chosen server and account again when queuing. Holds and automatic notes stay local after a destination change.
 - Sync verifies receipt identities, retries token rejection automatically, and tracks withdrawals per server copy.
 - Share confirmations name workspace moves. Converted crews keep their original dialog when the native transcript changes.

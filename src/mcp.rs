@@ -5,6 +5,7 @@
 use crate::config::{AccessRole, AutoPublishMode, Config, Paths, RemoteWorkspaceCfg};
 use crate::crew::calls;
 use crate::handoff;
+use crate::ingest;
 use crate::memory::frontmatter::fold_text;
 use crate::memory::privacy::Scrubber;
 use crate::memory::{MemoryTier, QueryHit, QueryOpts, WriteNoteReq, index as memory_index, resolve_project};
@@ -14,12 +15,14 @@ use crate::store::{SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, St
 use crate::teammate;
 use crate::workspace::{self, PublishNoteInput, RemoteSessionTurn};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Conservative chars-per-token for mixed output (code, logs, prose).
 const CHARS_PER_TOKEN: usize = 3;
@@ -30,6 +33,9 @@ const MAX_TURN_SPAN: i64 = 50;
 const WIDE_SEARCH: usize = 200;
 const BRIEF_SESSIONS: usize = 3;
 const BRIEF_GOAL_HITS: usize = 5;
+/// How long a handoff waits for the newest turns in the agents' files.
+const HANDOFF_READ: Duration = Duration::from_secs(5);
+const NOT_READ: &str = "\nfrag could not read all native files in time: the newest turns can be missing here.\n";
 /// Generous upper bound for a single JSON-RPC stdio line (4 MiB).
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -579,7 +585,15 @@ impl Server {
     fn session_handoff(&self, args: &Value) -> Result<String> {
         let link = text_arg(args, "link").context("link is required")?;
         let scrubber = Scrubber::new(&self.cfg.memory.redact_patterns);
-        Ok(handoff::build(self.store()?, link, &scrubber, handoff::BUDGET)?.text)
+        let store = self.store()?;
+        let session: Option<String> = store.conn.query_row("SELECT session_id FROM agent_links WHERE link=?1", [link], |row| row.get(0)).optional()?;
+        // The other agents may have worked since the user opened this one.
+        let read = session.is_none_or(|session| {
+            let read = ingest::read_session(&self.paths, &self.cfg, &session, HANDOFF_READ);
+            matches!(read.recv_timeout(HANDOFF_READ), Ok(Ok(true)))
+        });
+        let missing = if read { "" } else { NOT_READ };
+        Ok(handoff::build(store, link, &scrubber, handoff::BUDGET - missing.len())?.text + missing)
     }
 
     /// A team skill as the last sync brought it: how the team does something.
@@ -1358,7 +1372,7 @@ fn cached_sessions(store: &Store, ws: &str) -> Result<Vec<(SharedSessionCacheRow
     Ok(rows.into_iter().filter_map(with_turns).collect())
 }
 
-fn search_cached_sessions(store: &Store, ws: &str, query: &str) -> Result<Vec<String>> {
+pub(crate) fn search_cached_sessions(store: &Store, ws: &str, query: &str) -> Result<Vec<String>> {
     let query = fold_text(query);
     let mut out = Vec::new();
     for (row, turns) in cached_sessions(store, ws)? {
@@ -2601,6 +2615,28 @@ mod tests {
         for bad in [json!({}), json!({"link":"nope"})] {
             assert_eq!(ask(bad)["isError"], true);
         }
+    }
+
+    #[test]
+    fn a_handoff_has_the_turns_written_since_the_last_index_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fresh(dir.path(), dir.path(), Config::default());
+        let id = "0190b000-0000-7000-8000-0000000000c1";
+        let file = s.paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let say = |n: usize, text: &str| {
+            let at = chrono::Utc::now().to_rfc3339();
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&file).unwrap();
+            writeln!(file, "{}", json!({"type":"user","uuid":format!("u{n}"),"timestamp":at,"cwd":"/p/app","message":{"role":"user","content":text}})).unwrap();
+        };
+        let store = s.store().unwrap();
+        say(1, "find the heron");
+        ingest::run(store, &s.paths, &s.cfg, false).unwrap();
+        let sid = store.segment(&format!("claude:{id}")).unwrap().unwrap().session_id.unwrap();
+        store.conn.execute("INSERT INTO agent_links(link, session_id, agent, created_at) VALUES('9c1e44d1', ?1, 'codex', 0)", [&sid]).unwrap();
+        say(2, "count the herons");
+        let out = text(&s.call(&json!({"name":"session_handoff","arguments":{"link":"9c1e44d1"}})));
+        assert!(out.contains("find the heron") && out.contains("count the herons") && !out.contains(NOT_READ), "{out}");
     }
 
     #[test]

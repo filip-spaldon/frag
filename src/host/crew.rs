@@ -33,7 +33,7 @@ impl From<State> for RunState {
     fn from(state: State) -> Self {
         match state {
             State::Works | State::Waits => RunState::Works,
-            State::NeedsYou => RunState::NeedsYou,
+            State::NeedsYou | State::Asks => RunState::NeedsYou,
             State::Idle | State::Paused | State::Done => RunState::Idle,
         }
     }

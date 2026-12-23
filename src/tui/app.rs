@@ -1117,6 +1117,8 @@ pub struct App {
     pub herdr: Option<Herdr>,
     calls: HerdrCalls,
     host_start: Option<HostStart>,
+    /// What the open dialog waits for.
+    pub(super) reading: Option<super::open_dialog::Reading>,
     /// The agents that run now.
     pub running: Vec<Running>,
     /// What the crews do, by their session.
@@ -1175,6 +1177,7 @@ impl App {
             herdr: None,
             calls: Default::default(),
             host_start: None,
+            reading: None,
             running: Vec::new(),
             crews: HashMap::new(),
             crew_calls: CrewCalls::default(),
@@ -1251,6 +1254,12 @@ impl App {
         }
     }
 
+    /// Where a session of this machine stands in the list on the screen.
+    fn row_of(&self, id: &str) -> Option<usize> {
+        if self.workspace == "personal" { return self.sessions.iter().position(|s| s.id == id); }
+        self.list_rows.iter().position(|row| matches!(row, ListRow::Local(session) if session.id == id))
+    }
+
     /// Reloads the list for the current workspace, view and filter, keeping selection by id.
     pub fn reload(&mut self) {
         #[derive(PartialEq, Eq)]
@@ -1267,6 +1276,11 @@ impl App {
                 None => None,
             }
         };
+        // A row of a new agent turns into its session.
+        let keep = keep.map(|key| match key {
+            SelKey::Local(id) => SelKey::Local(self.running.iter().find(|r| format!("new:{}", r.id()) == id).map_or(id, Running::row_id)),
+            other => other,
+        });
 
         self.refresh_active_sessions();
         if let Screen::Detail(d) = &mut self.screen
@@ -1350,11 +1364,7 @@ impl App {
             self.counts = counts;
             self.sel = keep
                 .and_then(|k| match k {
-                    SelKey::Local(id) => {
-                        // A row of a new agent turns into its session.
-                        let id = self.running.iter().find(|r| format!("new:{}", r.id()) == id).map_or(id, Running::row_id);
-                        self.sessions.iter().position(|s| s.id == id)
-                    }
+                    SelKey::Local(id) => self.row_of(&id),
                     SelKey::Remote(_) => None,
                 })
                 .unwrap_or(self.sel);
@@ -1406,7 +1416,7 @@ impl App {
             self.counts = counts;
             self.sel = keep
                 .and_then(|k| match k {
-                    SelKey::Local(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Local(session) if session.id == id)),
+                    SelKey::Local(id) => self.row_of(&id),
                     SelKey::Remote(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Remote(s) if s.id == id)),
                 })
                 .unwrap_or(self.sel);
@@ -1549,7 +1559,7 @@ impl App {
                 // The line has to be read: nothing takes the screen.
                 self.refresh();
                 if let Some(row) = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id)
-                    && let Some(i) = self.sessions.iter().position(|s| s.id == row)
+                    && let Some(i) = self.row_of(&row)
                 {
                     self.sel = i;
                 }
@@ -1657,7 +1667,7 @@ impl App {
         self.refresh();
         self.nudge_sync();
         let row = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id).or_else(|| host.session.clone());
-        if let Some(i) = self.sessions.iter().position(|s| Some(&s.id) == row.as_ref()) {
+        if let Some(i) = row.and_then(|row| self.row_of(&row)) {
             self.sel = i;
         }
         let agent = host.agent.map_or("the program", |a| a.name());
@@ -3599,6 +3609,7 @@ impl App {
         self.take_herdr();
         self.take_host_start();
         self.take_stops();
+        self.take_reading();
         // herdr is asked through a program of its own: less often.
         if self.calls.asked.elapsed() >= Duration::from_secs(2) {
             self.list_tabs();
@@ -3610,7 +3621,7 @@ impl App {
         self.tick_live(now_ms());
         self.take_sync_news();
         self.take_publish_result();
-        self.host_start.is_some() || !self.stops.is_empty() || match &self.dialog {
+        self.host_start.is_some() || self.reading.is_some() || !self.stops.is_empty() || match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
             _ => self.calls.opening.is_some() || self.publishing.is_some(),
         }

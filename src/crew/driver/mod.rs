@@ -208,7 +208,7 @@ pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
     match role.def.agent {
         AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, &role, servers, &paths)?)),
         AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, &role, servers, paths.agent_root(AgentKind::Codex))?)),
-        AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, &role, servers)?)),
+        AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, &role, servers, &paths)?)),
     }
 }
 
@@ -218,7 +218,7 @@ pub(crate) fn start_with(command: std::process::Command, role: &RoleStart<'_>, p
     match role.def.agent {
         AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, role, servers, paths)?)),
         AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, role, servers, paths.agent_root(AgentKind::Codex))?)),
-        AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, role, servers)?)),
+        AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, role, servers, paths)?)),
     }
 }
 

@@ -208,8 +208,13 @@ impl CrewWindow {
         (self.refusing, self.literal) = (draft.refuses, draft.literal);
     }
 
+    /// The open cards. An agent whose process is gone waits for no permission.
+    fn cards(&self) -> impl Iterator<Item = &(i64, String, Card)> {
+        self.view.cards.iter().filter(|(_, _, card)| self.runs || !matches!(card, Card::Permission { .. }))
+    }
+
     /// The question the line says no to got its answer elsewhere. The text is no message until the user says so.
-    fn refusal_gone(&self) -> bool { self.refusing.is_some_and(|id| !self.view.cards.iter().any(|(card, ..)| *card == id)) }
+    fn refusal_gone(&self) -> bool { self.refusing.is_some_and(|id| !self.cards().any(|(card, ..)| *card == id)) }
 
     /// What a digit says to the card with this number. Only the one the user has seen for a moment gets an answer.
     fn answer(&self, id: i64, digit: char) -> Option<Answer> {
@@ -267,8 +272,8 @@ impl CrewWindow {
 
     /// The question the user says no to, else the oldest without an answer.
     fn asks(&self) -> Option<&(i64, String, Card)> {
-        if let Some(card) = self.view.cards.iter().find(|(id, ..)| Some(*id) == self.refusing) { return Some(card); }
-        self.view.cards.iter().find(|(id, ..)| {
+        if let Some(card) = self.cards().find(|(id, ..)| Some(*id) == self.refusing) { return Some(card); }
+        self.cards().find(|(id, ..)| {
             !self.post.pending().any(|command| matches!(command, Command::Decide { request, .. } if request == id))
         })
     }
@@ -1082,7 +1087,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
             (Some((Mode::Bypass, _)), _) => crew_talk::marked(" ! ", "bypass: the agents ask for nothing, outside the project too", warn(), width, 2),
             _ if gone => crew_talk::marked(" ! ", "the question is gone: this was not sent", warn(), width, 2),
             (_, Some((_, role, card))) => {
-                let more = window.view.cards.len() - 1;
+                let more = window.cards().count() - 1;
                 let mut lines = crew_card::lines(&window.view.def, &window.project, role, card, width, height.saturating_sub(input_rows + 1 + usize::from(more > 0)));
                 if more > 0 { lines.push(Line::styled(format!("   {} after this one", ui::plural(more, "more question", "more questions")), dim())); }
                 lines

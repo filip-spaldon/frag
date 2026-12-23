@@ -8,10 +8,11 @@ use crate::{curation, noise, sync, workspace};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -423,6 +424,43 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     }
     rep.elapsed = t0.elapsed();
     Ok(rep)
+}
+
+/// Reads what the native files of one session hold now, before an agent takes it over: its own files first, then those
+/// frag does not know yet, as the session may go on in one. False when that was not all of it.
+fn run_session(store: &Store, paths: &Paths, cfg: &Config, session: &str, until: Instant) -> Result<bool> {
+    sync::refresh_here(store, paths, cfg)?;
+    let (index_since, noise_res) = (store.index_since()?, noise::compile(&cfg.noise.extra_patterns));
+    let (mut whole, mut changed) = (true, false);
+    let mut read = |adapter: &dyn Adapter, path: &Path| {
+        ingest_file_opts(store, adapter, path, &noise_res, Some(&paths.data_dir), index_since, Some((cfg, paths))).map(|r| changed |= r.changed)
+    };
+    for segment in store.session_segments(session)? {
+        let path = Path::new(&segment.transcript_path);
+        whole &= !path.is_file() || (Instant::now() < until && read(adapters::adapter(segment.agent, paths).as_ref(), path).is_ok());
+    }
+    let known: HashSet<String> = store.conn.prepare("SELECT transcript_path FROM segments WHERE session_id IS NOT NULL")?
+        .query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for kind in AgentKind::ALL {
+        let adapter = adapters::adapter(kind, paths);
+        for path in adapter.discover().unwrap_or_default().iter().filter(|path| !known.contains(path.to_string_lossy().as_ref())) {
+            whole &= Instant::now() < until;
+            if !whole { break; }
+            let _ = read(adapter.as_ref(), path);
+        }
+    }
+    if changed { store.refresh_copies()?; }
+    Ok(whole)
+}
+
+/// `run_session` on a thread and a connection of its own, so that nobody waits longer than he wants.
+pub fn read_session(paths: &Paths, cfg: &Config, session: &str, limit: Duration) -> Receiver<Result<bool>> {
+    let (done, result) = std::sync::mpsc::channel();
+    let (paths, cfg, session, until) = (paths.clone(), cfg.clone(), session.to_owned(), Instant::now() + limit);
+    std::thread::spawn(move || {
+        let _ = done.send(Store::open(&paths.db).and_then(|store| run_session(&store, &paths, &cfg, &session, until)));
+    });
+    result
 }
 
 /// Claude Code keeps a `/btw` side question only in its prompt history (`history.jsonl` in

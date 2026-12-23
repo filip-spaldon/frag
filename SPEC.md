@@ -365,7 +365,8 @@ last three turns (the whole dialog, one line per call with its `history_tool_out
 than 12 calls in a row the newest 12; Codex `exec` patches list their files); files changed by edit
 tools; at most five failed commands that were not seen to succeed later (and, on a mid-turn stop, at
 most three commands that were not seen to end, each with its agent and turn); how to read more (omitting `history_tool_output` when there are no tool
-calls). With `since_item` set only newer items count (a compaction-only update still yields its
+calls). Before it builds the text, `session_handoff` indexes the transcripts of that session, for at most 5 seconds;
+when not all was read, the text says that newer turns can be missing. With `since_item` set only newer items count (a compaction-only update still yields its
 summary), and when there are none the answer is one line.
 - When the room is short, failed commands, files and the last turns come first (the newest turn may
   take half, and a turn keeps the user's words and its newest steps); messages from before a
@@ -548,9 +549,11 @@ shows a hidden session for good.
 **Open dialog** (`enter` on a session, in the list, the search or Detail). The title and, on the
 right, the folder and branch; one row per enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
 `· gets what changed since`, and the state of an agent that runs it); a row for a crew; an optional message. The agent used last is
-preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on a row
-goes to the message (other letters or a paste there say so), `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
-needed the cursor goes to it. For a new session in a folder bound to a team, a line says that the
+preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on a
+row goes to the message (other letters or a paste there say so), `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
+needed the cursor goes to it. `enter` first indexes what the session's agents have written since the last index run, off the
+drawing thread and for at most 2 seconds; the dialog says so, takes no other key meanwhile, and `esc` cancels. So the
+handoff or the news has every turn that is complete then. For a new session in a folder bound to a team, a line says that the
 team reads it; `p` on an agent or the Crew row makes it private before it starts (§16.4). The Crew row offers `p` also
 on an own shared session: the crew goes on in private and the team loses the session. An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`.
@@ -590,9 +593,9 @@ the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where
 When the agent ends, frag indexes its transcript and says so if it failed.
 
 - State says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
-  not show it), `stopped` (its host went without reporting an end, or a crew that should go on has no
-  process), `waits` and `paused` (crews; their state comes from the database), `starting` (the host is there, the
-  agent not yet), `stopping`, `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
+  not show it), `stopped` (its host went without reporting an end, or a crew that should go on or asked for a permission
+  has no process: nobody waits for that answer, so its card is not shown, and opening the crew goes on), `waits` and `paused` (crews; their state comes from the database),
+  `starting` (the host is there, the agent not yet), `stopping`, `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
   long one. Of two agents the one that asks, then the one that works, is named.
 - A running session is listed under Active even when the curation rules hide it. Trash, both ways,
   is refused while an agent runs it (also `frag rm`).
@@ -1067,7 +1070,10 @@ the non-invasive model:
   clears the error. Explicit sync retries immediately. A file lock
   (`sync-locks/<workspace>` in frag's data directory) serializes pulls, uploads, joins and
   departures. A pull and an explicit sync wait up to 1 second for it, then say that a sync is already
-  running and go on with the next workspace; a skipped pull is tried again at the next round. Request bodies use temporary files in the private `<data>/run`,
+  running and go on with the next workspace; a skipped pull is tried again at the next round. A pull that got the
+  server's whole list also removes from `shared_sessions_cache` what is no longer on it; one that failed or was cut short
+  removes nothing. The user's own copy leaves the cache as soon as a session is made private, so neither the list nor the
+  offline search shows it. Request bodies use temporary files in the private `<data>/run`,
   never `/tmp`; dropping the sync worker cancels any in-flight `curl` promptly without recording a
   failure. A background thread flushes every 10 seconds in the open TUI and in every running agent
   host (including new sessions); every `auto_sync_mins` (5, `0` = off) it also indexes new
@@ -1357,16 +1363,19 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   one time in every mode, also in Bypass. The answer to a card goes through the present mode again, and a new mode withdraws the
   cards it forbids, with a line in the log. A card is answered once, for the crew,
   or with no and a reason. "For the crew" means the same command in the same folder, or edits of files in the same folder, of
-  this role with this agent; it lives in memory, never beats a refusal and is not offered for tools, network and requests
-  frag does not know. A refusal is a fact of the job and an open item until the user dismisses it or the action is allowed.
+  this role with this agent. It is kept with the crew (`crews.runtime_json`), so it outlives a pause and the end of the
+  process, and it ends with the crew, when the role gets another agent or access or is turned off, and when the crew gets a
+  stricter mode (from strict to free: plan, ask, edits, auto, bypass). An entry that cannot be read allows nothing. It never
+  beats a refusal and is not offered for tools, network and requests frag does not know. A refusal is a fact of the job and an open item until the user dismisses it or the action is allowed.
 - **Messages** wait for the running turn. Stop marks those that wait as not sent. A message to a paused crew ends the pause and
   goes first: the interrupted job waits like the others until the Coordinator lets it go on, and an interrupted turn of the
   Coordinator does not go on. A message can have up to 10 images (PNG,
   JPEG, GIF, WebP, 5 MB each); frag keeps private copies in `<data>/crew-images/<session>/`.
 - **Before a job**, the runner checks live quota for its agent. A known window over 95% opens a card with its reset
-  time, when available. Choose `1 use <agent> once · 2 go on · 3 wait`. The alternate agent uses its default model and
-  effort with the same role access and crew mode for this job only. It has a separate native session. Waiting with a
-  known reset starts the job at that time. With an unknown reset the card stays open. Unavailable quota opens no card.
+  time, when available. Choose `1 use <agent> once · 2 go on · 3 wait`. `1` is offered only with another agent that is
+  turned on in `[frag] agents`, `3` only with a known reset; without them such an answer is an error. The alternate agent uses its default model and
+  effort with the same role access and crew mode for this job only. It has a separate native session. Waiting
+  starts the job at the reset. Unavailable quota opens no card.
   The choice, the other agent's session and the wait belong to this job. They end together when the job ends, is cancelled or
   stopped, or goes back to the Coordinator, and when its role gets another agent or model or is turned off. A message that
   puts the job on hold withdraws an open question; an answer stays.
@@ -1408,14 +1417,17 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
   changes view, `/roles` a read-only view of the roles (agent, model, effort, own subagents `yes`/`no`), and `/stop`
   stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
-  while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads
-  (`~/.agents/skills`, the agent's own skill folder, Agy's `config/skills.json`, and project skill folders), run once
+  while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads (Claude:
+  `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
+  `.agents/skills` of the project; Agy: also its `config/skills.json`), run once
   when the list opens off the drawing thread, with no cache file or built-in list. One unreadable or broken `SKILL.md`
   is skipped with a one-line notice without hiding the rest; a full failure reports `skills unavailable: <reason>` while
   frag's own commands stay usable. Frag's own command wins any name clash, and a clashing skill stays reachable as
   `/skill:NAME`. When the list comes only from folders, an unknown `/name` is sent as `RunCommand` so the driver decides
-  and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude and Agy: `/name args`;
-  Codex: `turn/start` skill input + text) while the user's message stays in the crew log (`Kind::User`) exactly as
+  and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude: `/name args`;
+  Codex: `turn/start` skill input + text; Agy: `/name args` for a command of its protocol. Its protocol does not list the
+  skills of its folders, so frag adds them to the list and sends one with an instruction that names the `SKILL.md` to
+  read; a command wins a name clash) while the user's message stays in the crew log (`Kind::User`) exactly as
   typed. A command does not wait: it is refused, with the reason, while a role works (also in a turn it began itself), a job waits, the Coordinator's quota
   is used up, or the Coordinator has to start again and still has background tasks. frag starts the Coordinator if needed
   and asks its agent before it writes anything: a command the agent does not know is refused and leaves the process, its

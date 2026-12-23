@@ -293,6 +293,9 @@ fn runner_publishes_live_protocol_skills_and_clears_on_close() {
     let mut def = crew_without_checks(Mode::Auto);
     def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Agy;
     let mut crew = Crew::with(def);
+    let skill = crew.project.join(".agents/skills/notes/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, "---\nname: notes\ndescription: Of the project.\n---\n").unwrap();
     let paths = crew.paths.clone();
     crew.runner.as_mut().unwrap().start = Box::new(move |role| {
         let mut cmd = Program::new("sh");
@@ -331,7 +334,7 @@ fn runner_publishes_live_protocol_skills_and_clears_on_close() {
     }
     assert_eq!(db::fate(&crew.store.conn, id).unwrap(), Fate::Applied);
     let published = db::load(&crew.store.conn, &crew.session).unwrap().runtime["coordinator_commands"].clone();
-    assert_eq!(published, json!([{"name":"grill-me","about":"Interview to align on a plan."}]));
+    assert_eq!(published, json!([{"name":"grill-me","about":"Interview to align on a plan."}, {"name":"notes","about":"Of the project."}]));
 
     // Ending the Coordinator clears coordinator_commands from runtime_json.
     assert_eq!(crew.tell(Command::Finish), State::Done);

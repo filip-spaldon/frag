@@ -3547,6 +3547,117 @@ fn planned(app: &App) -> &crate::open::OpenPlan {
     }
 }
 
+/// Writes to the native files of Claude and Codex, in the folder of the project.
+fn native_turn(paths: &Paths, agent: AgentKind, id: &str, folder: &std::path::Path, asked: &str, answer: &str) {
+    use std::io::Write;
+    let at = chrono::Utc::now().to_rfc3339();
+    let (file, lines) = match agent {
+        AgentKind::Claude => (format!("projects/w/{id}.jsonl"), vec![
+            serde_json::json!({"type":"user","uuid":uuid::Uuid::new_v4().to_string(),"timestamp":at,"cwd":folder,"message":{"role":"user","content":asked}}),
+            serde_json::json!({"type":"assistant","uuid":uuid::Uuid::new_v4().to_string(),"timestamp":at,"cwd":folder,
+                "message":{"role":"assistant","content":[{"type":"text","text":answer}],"stop_reason":"end_turn"}}),
+        ]),
+        _ => (format!("sessions/2026/12/22/rollout-2026-12-22T10-00-00-{id}.jsonl"), vec![
+            serde_json::json!({"timestamp":at,"type":"session_meta","payload":{"id":id,"cwd":folder,"source":"cli"}}),
+            serde_json::json!({"timestamp":at,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":asked}]}}),
+            serde_json::json!({"timestamp":at,"type":"event_msg","payload":{"type":"user_message","message":asked}}),
+            serde_json::json!({"timestamp":at,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}}),
+        ]),
+    };
+    let file = paths.agent_root(agent).join(file);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+    for line in lines { writeln!(file, "{line}").unwrap(); }
+}
+
+/// The user left Claude in its window and changes to Codex: nothing told frag that Claude went on.
+#[test]
+fn what_an_agent_did_since_is_in_the_handoff_and_in_the_news() {
+    const CLAUDE: &str = "0190b000-0000-7000-8000-0000000000c1";
+    const CODEX: &str = "0190b000-0000-7000-8000-0000000000d1";
+    let mut f = fx_on_disk(true);
+    let paths = f.app.ctx.paths.clone();
+    let folder = f.dir.path().join("app");
+    std::fs::create_dir_all(&folder).unwrap();
+    for agent in AgentKind::ALL { std::fs::create_dir_all(paths.agent_root(agent)).unwrap(); }
+    let plan = crate::setup::plan(&paths, &AgentKind::ALL, false).unwrap();
+    crate::setup::apply(&paths, &plan).unwrap();
+    f.app.ctx.cfg.frag.agents = AgentKind::ALL.map(|a| a.as_str().to_string()).to_vec();
+    let handoff = |f: &Fx| {
+        let plan = planned(&f.app);
+        let native = match &plan.kind { crate::open::OpenKind::Continue { native_id, .. } => native_id.as_str(), _ => CODEX };
+        let sid = plan.session.as_deref().unwrap();
+        let link = crate::open::link_native(&f.app.ctx.store, sid, plan.agent, native, matches!(plan.kind, crate::open::OpenKind::Continue { .. })).unwrap();
+        crate::handoff::build(&f.app.ctx.store, &link, &crate::memory::privacy::Scrubber::new(&[]), 24 * 1024).unwrap().text
+    };
+    native_turn(&paths, AgentKind::Claude, CLAUDE, &folder, "find the heron bug", "It is in the parser.");
+    f.app.refresh();
+    let sid = f.app.ctx.store.segment(&format!("claude:{CLAUDE}")).unwrap().unwrap().session_id.unwrap();
+    f.app.ctx.store.set_keep(&sid).unwrap();
+    f.app.reload();
+    select(&mut f.app, &sid);
+    native_turn(&paths, AgentKind::Claude, CLAUDE, &folder, "fix the heron bug", "Fixed in lexer.rs.");
+    f.app.on_key(code(KeyCode::Enter));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while f.app.reading.is_some() && std::time::Instant::now() < end { f.app.tick(); }
+    assert!(render(&mut f.app, 120, 30).contains("Claude   continue · 2 turns"), "{}", render(&mut f.app, 120, 30));
+    // It goes on while the dialog stands there.
+    native_turn(&paths, AgentKind::Claude, CLAUDE, &folder, "test the heron fix", "All heron tests pass.");
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(planned(&f.app).agent, AgentKind::Codex);
+    let text = handoff(&f);
+    for part in ["fix the heron bug", "test the heron fix", "All heron tests pass."] { assert!(text.contains(part), "misses {part}:\n{text}"); }
+    f.app.pending = None;
+
+    // Codex worked, and Claude again. The return to Codex gets what came since.
+    native_turn(&paths, AgentKind::Codex, CODEX, &folder, "review the heron fix", "Looks good.");
+    f.app.refresh();
+    f.app.ctx.store.attach_segment(&format!("codex:{CODEX}"), &sid).unwrap();
+    f.app.reload();
+    select(&mut f.app, &sid);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    native_turn(&paths, AgentKind::Claude, CLAUDE, &folder, "document the heron fix", "Wrote the docs.");
+    f.app.on_key(code(KeyCode::Enter));
+    let codex = AgentKind::ALL.iter().position(|a| *a == AgentKind::Codex).unwrap();
+    if let Some(Dialog::Open(form)) = &mut f.app.dialog { form.focus_row(codex); }
+    f.app.on_key(code(KeyCode::Tab));
+    type_str(&mut f.app, "go on");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(planned(&f.app).kind, crate::open::OpenKind::Continue { news: true, .. }), "{:?}", planned(&f.app));
+    let text = handoff(&f);
+    assert!(text.contains("document the heron fix") && text.contains("Wrote the docs."), "{text}");
+}
+
+#[test]
+fn a_slow_read_holds_only_the_chosen_row() {
+    use super::open_dialog::Reading;
+    let (mut f, _, _) = login_flow();
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Down));
+    let (tx, done) = std::sync::mpsc::channel();
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    f.app.reading = Some(Reading { done, until: later, opens: Some(1) });
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.tick() && f.app.pending.is_none() && matches!(f.app.dialog, Some(Dialog::Open(_))));
+    tx.send(Ok(true)).unwrap();
+    f.app.tick();
+    assert_eq!(planned(&f.app).agent, AgentKind::Codex);
+
+    // It never ends: the agent asks once more for what is missing. And esc leaves.
+    for leaves in [false, true] {
+        f.app.pending = None;
+        f.app.on_key(code(KeyCode::Enter));
+        let (_tx, done) = std::sync::mpsc::channel();
+        let until = if leaves { later } else { std::time::Instant::now() };
+        f.app.reading = Some(Reading { done, until, opens: Some(1) });
+        if leaves { f.app.on_key(code(KeyCode::Esc)); }
+        f.app.tick();
+        assert_eq!((f.app.pending.is_none(), f.app.dialog.is_none()), (leaves, true));
+    }
+}
+
 #[test]
 fn dialog_shows_continue_new_and_news() {
     let (mut f, sid, _) = login_flow();
@@ -3995,6 +4106,39 @@ fn back_from_an_agent_the_list_says_how_it_ended() {
     let msg = f.app.msg.as_ref().unwrap();
     assert!(msg.err && msg.text == "Claude ended with exit code 7: no credentials", "{}", msg.text);
     assert_eq!(f.app.state_word(&sid), "");
+}
+
+/// The list of a team also has the rows of others, so its rows stand elsewhere than the sessions.
+#[test]
+fn back_from_an_agent_its_row_is_selected_in_a_team_workspace_too() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    let sid = team_session(&mut f.app, "t1", "Mine", "private");
+    f.app.ctx.store.set_keep(&sid).unwrap();
+    let theirs = |app: &App, ids: [&str; 2]| {
+        for id in ids { seed_remote_session_cache(&app.ctx.store, "frag-team", id, "Theirs", "bob", Vec::new()); }
+        app.ctx.store.conn.execute("UPDATE shared_sessions_cache SET updated_at=?1", [crate::model::now_ms() + 60_000]).unwrap();
+    };
+    theirs(&f.app, ["r1", "r2"]);
+    let folder = std::path::PathBuf::from("/work/team");
+    f.app.on_key(ch('w'));
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Idle);
+    assert_eq!((f.app.workspace.as_str(), f.app.list_rows.len()), ("frag-team", 3));
+    select_team_row(&mut f.app, &sid);
+    assert_ne!(f.app.sel, 0, "their rows are newer");
+    let host = crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder);
+    f.app.sel = 0;
+    f.app.came_back(&host, Ok(AttachEnd::Detached));
+    assert_eq!(f.app.selected().map(|s| s.id.as_str()), Some(sid.as_str()));
+
+    // The row of a new agent turns into its session, and stays selected.
+    (f.app.running[0].session, f.app.running[0].workspace) = (None, Some("frag-team".into()));
+    f.app.reload();
+    select_team_row(&mut f.app, "new:h1");
+    f.app.running[0].session = Some(sid.clone());
+    theirs(&f.app, ["r3", "r4"]);
+    f.app.reload();
+    assert_eq!(f.app.selected().map(|s| s.id.as_str()), Some(sid.as_str()));
 }
 
 #[test]

@@ -1175,7 +1175,6 @@ fn draw_segments(f: &mut Frame, area: Rect, segs: &[SegmentRow]) {
         Cell::from("Model"),
         Cell::from("Effort"),
         Cell::from(Line::from("Prompts").right_aligned()),
-        Cell::from("Started as"),
     ])
     .style(bold());
     let mut rows: Vec<Row> = segs
@@ -1183,19 +1182,12 @@ fn draw_segments(f: &mut Frame, area: Rect, segs: &[SegmentRow]) {
         .take(6)
         .enumerate()
         .map(|(i, g)| {
-            let started = match (g.origin.as_str(), g.transferred_from.as_ref().and_then(|f| segs.iter().position(|s| &s.id == f))) {
-                ("transferred", Some(p)) => format!("transfer from #{}", p + 1),
-                ("transferred", None) => "transfer".into(),
-                ("native", _) if g.import_bytes > 0 => "workspace import".into(),
-                _ => "session".into(),
-            };
             Row::new(vec![
                 Cell::from((i + 1).to_string()),
                 Cell::from(Span::styled(g.agent.name(), theme::agent(g.agent))),
                 Cell::from(g.model.clone().unwrap_or_else(|| "?".into())),
                 Cell::from(g.effort.clone().unwrap_or_else(|| "?".into())),
                 Cell::from(Line::from(g.turns.to_string()).right_aligned()),
-                Cell::from(started),
             ])
         })
         .collect();
@@ -1208,7 +1200,6 @@ fn draw_segments(f: &mut Frame, area: Rect, segs: &[SegmentRow]) {
         Constraint::Length(20),
         Constraint::Length(8),
         Constraint::Length(7),
-        Constraint::Fill(1),
     ];
     f.render_widget(Table::new(rows, widths).header(header).column_spacing(2), inner);
 }

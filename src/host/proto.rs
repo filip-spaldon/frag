@@ -203,7 +203,7 @@ mod tests {
         for (kind, len) in [(0, 0), (1, 3), (3, 5), (4, 1), (5, 1), (6, 1), (17, 0)] {
             assert!(ClientMsg::decode(kind, vec![0; len]).is_err(), "client {kind} {len}");
         }
-        for (kind, payload) in [(2, vec![]), (18, vec![]), (18, vec![4]), (19, vec![1]), (20, vec![1])] {
+        for (kind, payload) in [(2, vec![]), (18, vec![]), (18, vec![5]), (19, vec![1]), (20, vec![1])] {
             assert!(HostMsg::decode(kind, payload.clone()).is_err(), "host {kind} {payload:?}");
         }
     }

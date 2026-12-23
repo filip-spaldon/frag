@@ -187,18 +187,6 @@ fn o_on_the_list_starts_no_agent() {
 }
 
 #[test]
-fn detail_labels_native_workspace_imports() {
-    let mut f = fx();
-    let store = &f.app.ctx.store;
-    let segments = store.session_segments(&f.mixed_sid).unwrap();
-    store.mark_imported_prefix(&segments[1].id, 10).unwrap();
-    f.app.open_detail(&f.mixed_sid, None);
-    let shown = render(&mut f.app, 120, 30);
-    assert!(shown.contains("workspace import") && shown.contains("session"), "{shown}");
-    assert!(!shown.contains("transfer"), "{shown}");
-}
-
-#[test]
 fn enter_on_mixed_session_asks_for_the_agent() {
     let mut f = fx();
     let cwd = f.dir.path();
@@ -206,21 +194,16 @@ fn enter_on_mixed_session_asks_for_the_agent() {
     let rollout = cwd.join(format!("rollout-2026-12-11T10-00-00-{native_id}.jsonl"));
     std::fs::write(&rollout, "").unwrap();
     let store = &f.app.ctx.store;
-    let first = store.session_segments(&f.mixed_sid).unwrap()[0].id.clone();
     let last = seg(store, AgentKind::Codex, native_id, rollout.to_str().unwrap(), cwd.to_str().unwrap(),
         "Continued docs", vec![item("1", ItemKind::Assistant, "docs are done", false)]);
     store.attach_segment(&last, &f.mixed_sid).unwrap();
-    store.conn.execute(
-        "UPDATE segments SET origin='transferred', transferred_from=?2 WHERE id=?1",
-        [&last, &first],
-    ).unwrap();
     f.app.ctx.cfg.agents.claude.binary = "/bin/false".into();
     f.app.ctx.cfg.agents.codex.binary = "/bin/true".into();
     f.app.reload();
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
     f.app.open_detail(&f.mixed_sid, None);
     let shown = render(&mut f.app, 120, 30);
-    assert!(shown.contains("transfer from #1") && shown.contains("continue docs"), "{shown}");
+    assert!(shown.contains("continue docs"), "{shown}");
     f.app.on_key(code(KeyCode::Esc));
     // `o` starts no agent; Enter asks which one opens it.
     f.app.on_key(ch('o'));
@@ -242,7 +225,7 @@ fn detail_renders_dialog_and_tool_outputs() {
     assert!(out.contains("You  #1") && out.contains("find the pelican bug"), "{out}");
     assert!(out.contains("Claude") && out.contains("looking at it now"), "{out}");
     assert!(out.contains("▸ Bash  ls"), "tool call: {out}");
-    assert!(out.contains("m-1") && out.contains("session"), "segments: {out}");
+    assert!(out.contains("m-1") && out.contains("Prompts"), "segments: {out}");
     assert!(out.contains("Dialog size") && out.contains("Tool I/O"), "{out}");
     assert!(!out.contains("Cargo.toml"), "outputs hidden by default: {out}");
     f.app.on_key(ch('o'));
@@ -1241,7 +1224,7 @@ fn workspace_switcher_cycles_and_filters_sessions_without_mutating_config() {
     let mut f = fx();
     let cfg_path = f.app.ctx.paths.config_dir.join("config.toml");
     std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-    let original_cfg = "# keep intact\n[workspaces]\nactive = \"personal\"\n";
+    let original_cfg = "# keep intact\n[workspaces]\n";
     std::fs::write(&cfg_path, original_cfg).unwrap();
 
     // Without remote workspaces, 'w' flashes a helpful toast.
@@ -3713,7 +3696,7 @@ fn quit_names_work_attached_elsewhere_and_offers_pause_for_local_hosts() {
 fn tab_record(app: &App, sid: &str, pane: &str) {
     crate::running::record(&app.ctx.store, &crate::running::Start {
         id: pane.into(), session: Some(sid.into()), agent: AgentKind::Claude, native: None, cwd: app.cwd.clone().into(),
-        tab: Some("w1:t2".into()), before: Vec::new(), workspace: "personal".into(), started_at: crate::model::now_ms() - 12 * 60_000,
+        tab: Some("w1:t2".into()), before: Vec::new(), workspace: "personal".into(), started_at: crate::model::now_ms() - 12 * 60_000, process: None,
     }).unwrap();
 }
 
@@ -4286,6 +4269,15 @@ fn quit_marks_what_k_pauses() {
         assert!(out.contains("Agy · open in another window") && out.contains("k pauses it"), "{w}x{h}:\n{out}");
     }
     f.app.on_key(ch('k'));
+    // Meanwhile the window is there for everything else.
+    assert!(!f.app.quit);
+    f.app.on_key(ch('?'));
+    assert!(matches!(f.app.dialog, Some(Dialog::Help)));
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(ch('q'));
+    assert!(!f.app.quit && f.app.dialog.is_none());
+    assert!(f.app.msg.as_ref().unwrap().text.starts_with("still stopping an agent"));
+    f.app.settle_stops();
     let msg = f.app.msg.as_ref().unwrap();
     assert!(!f.app.quit && msg.err && msg.text.starts_with("Claude did not stop"), "{}", msg.text);
     assert_eq!(f.app.running.len(), 2);
@@ -4306,7 +4298,7 @@ fn a_new_agent_has_its_row_in_the_workspace_it_started_in() {
     crate::running::tests::put(&dir, &info);
     crate::running::record(&f.app.ctx.store, &crate::running::Start {
         id: "t1".into(), session: None, agent: AgentKind::Codex, native: None, cwd: folder.clone(), tab: None,
-        before: Vec::new(), workspace: "team".into(), started_at: 10_000,
+        before: Vec::new(), workspace: "team".into(), started_at: 10_000, process: None,
     }).unwrap();
     f.app.hosts = Some(dir);
     f.app.poll_running();
@@ -4330,9 +4322,57 @@ fn quit_with_k_pauses_what_works_and_closes() {
     f.app.hosts = Some(dir);
     f.app.on_key(ch('q'));
     f.app.on_key(ch('k'));
+    f.app.settle_stops();
     let mut child = child;
     assert!(f.app.quit, "{:?}", f.app.msg.as_ref().map(|m| &m.text));
     assert!(!child.wait().unwrap().success(), "it was stopped");
+}
+
+#[test]
+fn the_note_about_a_start_goes_when_the_agent_is_there() {
+    let (mut f, _, folder) = login_flow();
+    let host = crate::running::tests::info("h1", None, AgentKind::Claude, &folder);
+    let plan = crate::open::OpenPlan {
+        session: None, agent: AgentKind::Claude, cwd: folder, kind: crate::open::OpenKind::New { handoff: false },
+        link: None, from: None, private: false, workspace: "personal".into(), args: Vec::new(),
+    };
+    f.app.start_agent_with(&plan, move |_, _| Ok(host));
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "starting the agent…");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while f.app.pending.is_none() {
+        assert!(std::time::Instant::now() < end, "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+        f.app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(f.app.msg.is_none(), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+}
+
+#[test]
+fn a_quit_while_an_agent_stops_is_not_lost() {
+    for opened in [false, true] {
+        let (mut f, sid, folder) = login_flow();
+        let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+        let dir = f.dir.path().join("hosts");
+        let host = HostInfo { pid: child.id() as i32, start_ticks, ..crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder) };
+        crate::running::tests::put(&dir, &host);
+        f.app.hosts = Some(dir);
+        f.app.poll_running();
+        f.app.reload();
+        select(&mut f.app, &sid);
+        f.app.on_key(ch('x'));
+        f.app.on_key(code(KeyCode::Enter));
+        assert_eq!(f.app.state_word(&sid), "stopping");
+        f.app.on_key(ch('x'));
+        assert!(f.app.dialog.is_none() && f.app.msg.as_ref().unwrap().text == "it is stopping already");
+        f.app.on_key(ch('q'));
+        // Whoever opens something meanwhile stays.
+        if opened { f.app.on_key(ch('?')); }
+        f.app.settle_stops();
+        assert_eq!(f.app.quit, !opened);
+        let _ = child.wait();
+    }
 }
 
 #[test]
@@ -4554,12 +4594,19 @@ fn the_open_dialog_starts_a_crew() {
     for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
     let out = render(&mut f.app, 120, 30);
     assert!(out.contains("❯ Crew     new · default · auto") && out.contains("shift+tab mode"), "{out}");
-    f.app.on_key(code(KeyCode::Tab));
+    assert!(out.contains("tab message") && out.contains("←→ crew"), "{out}");
+    f.app.on_key(code(KeyCode::Right));
     assert!(render(&mut f.app, 60, 16).contains("❯ Crew     new · small · ask"));
     assert!(render(&mut f.app, 60, 8).contains("❯ Crew     new · small · ask"));
     for _ in 0..4 { f.app.on_key(code(KeyCode::BackTab)); }
-    f.app.on_key(code(KeyCode::Down));
+    // What is typed on the row does not vanish without a word.
+    f.app.on_key(ch('g'));
+    assert!(render(&mut f.app, 120, 30).contains("tab goes to the message; write it there"));
+    f.app.on_paste("go");
+    assert!(render(&mut f.app, 120, 30).contains("tab goes to the message; write it there"));
+    f.app.on_key(code(KeyCode::Tab));
     type_str(&mut f.app, "go");
+    assert!(!render(&mut f.app, 120, 30).contains("tab goes to the message"));
     // Bypass wants a second yes.
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none() && render(&mut f.app, 120, 30).contains("bypass: the agents ask for nothing"));

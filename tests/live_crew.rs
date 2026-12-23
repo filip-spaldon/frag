@@ -181,7 +181,7 @@ fn check(test_root: &Path, homes: &Environment, agent: &str, access: &str, mode:
     let status = crew.wait().unwrap();
     if !status.success() { wrong.push(format!("frag crew new exited with {status}")); }
     // The crew's process goes on without the terminal.
-    let hosts = environment["XDG_RUNTIME_DIR"].join("frag");
+    let hosts = environment["XDG_DATA_HOME"].join("frag/run");
     for host in frag::host::list(&hosts) { frag::host::stop(&hosts, &host).unwrap(); }
 
     let may_edit = access == "write" && mode == "auto";

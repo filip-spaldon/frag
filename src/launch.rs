@@ -6,7 +6,7 @@ use crate::config::Paths;
 use crate::model::AgentKind;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Title of a frag-origin session until its first segment provides one.
 pub const PLACEHOLDER_TITLE: &str = "new session";
@@ -71,8 +71,14 @@ fn live_exe(exe: PathBuf) -> PathBuf {
 /// The kernel releases the flock automatically if the owning process exits or crashes.
 #[derive(Debug)]
 pub struct ActiveSessionLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+    path: PathBuf,
 }
+
+/// Another window asks whether a lock is held by taking it for a moment.
+const PROBE: Duration = Duration::from_millis(50);
+/// A lock file nobody holds is what a crash left, unless a holder has just made it.
+const STALE_LOCK: Duration = Duration::from_secs(60);
 
 fn active_session_lock_path(paths: &Paths, sid: &str) -> Result<PathBuf> {
     if !valid_lock_component(sid) {
@@ -121,21 +127,49 @@ impl ActiveSessionLock {
 
     fn acquire(paths: &Paths, path: PathBuf) -> Result<Self> {
         ensure_active_sessions_dir(paths)?;
-        let file = open_session_lock(&path, true)
-            .with_context(|| format!("opening active session lock {}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => bail!("session is already open in another frag window"),
-            Err(std::fs::TryLockError::Error(err)) => return Err(err).with_context(|| format!("locking {}", path.display())),
+        let begun = Instant::now();
+        loop {
+            let file = open_session_lock(&path, true)
+                .with_context(|| format!("opening active session lock {}", path.display()))?;
+            match file.try_lock() {
+                Ok(()) if still_at(&file, &path) => return Ok(Self { file, path }),
+                // Its last holder removed it meanwhile: the next one is another file.
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) if begun.elapsed() < PROBE => std::thread::sleep(PROBE / 10),
+                Err(std::fs::TryLockError::WouldBlock) => bail!("session is already open in another frag window"),
+                Err(std::fs::TryLockError::Error(err)) => return Err(err).with_context(|| format!("locking {}", path.display())),
+            }
         }
-        Ok(Self { _file: file })
     }
 }
 
 impl Drop for ActiveSessionLock {
     fn drop(&mut self) {
+        // Removed while it is held: who opened it before sees that and takes the next one.
+        if still_at(&self.file, &self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
         // A fork can briefly inherit the open file before exec closes its copy.
-        let _ = self._file.unlock();
+        let _ = self.file.unlock();
+    }
+}
+
+/// Whether an open lock file is still the one at `path`: a removed one guards nothing.
+pub(crate) fn still_at(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+    file.metadata().ok().map(id).is_some_and(|open| std::fs::symlink_metadata(path).ok().map(id) == Some(open))
+}
+
+/// Removes a lock file, unless somebody holds it. New holders check `still_at`.
+pub(crate) fn remove_free_lock(path: &Path) {
+    if let Ok(file) = open_session_lock(path, false)
+        && file.try_lock().is_ok()
+    {
+        if still_at(&file, path) {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = file.unlock();
     }
 }
 
@@ -173,7 +207,8 @@ pub fn running_agents(paths: &Paths, sid: &str) -> Vec<AgentKind> {
     AgentKind::ALL.into_iter().filter(|&agent| agent_lock_path(paths, sid, agent).is_ok_and(|path| is_lock_held(&path))).collect()
 }
 
-/// Returns the set of session IDs currently open in any live frag window on this machine.
+/// Returns the set of session IDs currently open in any live frag window on this machine, and
+/// removes the lock files that crashes left.
 pub fn active_session_ids(paths: &Paths) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     let Ok(rd) = std::fs::read_dir(paths.active_sessions_dir()) else { return out };
@@ -181,6 +216,9 @@ pub fn active_session_ids(paths: &Paths) -> std::collections::HashSet<String> {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
         let Some(sid) = s.strip_suffix(".lock") else { continue };
+        if entry.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= STALE_LOCK) {
+            remove_free_lock(&entry.path());
+        }
         // `<sid>.<agent>.lock`: an agent runs the session.
         let agent = sid.rsplit_once('.').and_then(|(sid, agent)| Some((sid, AgentKind::parse(agent)?)));
         let (sid, active) = match agent {
@@ -313,15 +351,50 @@ mod tests {
         // Rejects unsafe path traversal IDs.
         assert!(ActiveSessionLock::try_acquire(&paths, "../evil").is_err());
 
-        let inherited = guard._file.try_clone().unwrap();
+        let inherited = guard.file.try_clone().unwrap();
         drop(guard);
         assert!(!is_session_active(&paths, "sess-abc"));
+        assert_eq!(std::fs::read_dir(paths.active_sessions_dir()).unwrap().count(), 0, "a finished session leaves no lock");
         drop(inherited);
         assert!(active_session_ids(&paths).is_empty());
 
         // Re-acquiring succeeds immediately after drop.
         let _guard2 = ActiveSessionLock::try_acquire(&paths, "sess-abc").unwrap();
         assert!(is_session_active(&paths, "sess-abc"));
+    }
+
+    #[test]
+    fn locks_that_crashes_left_go_and_a_new_holder_keeps_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::with_home(dir.path());
+        ensure_active_sessions_dir(&paths).unwrap();
+        let old = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - 2 * STALE_LOCK);
+        let left = |name: &str| {
+            let file = std::fs::File::create(paths.active_sessions_dir().join(name)).unwrap();
+            file.set_times(old).unwrap();
+        };
+        for name in ["dead.lock", "dead.claude.lock", "dead.codex.start.lock", "private-start-7.lock", "held.lock"] { left(name); }
+        // Taken again after a crash, and one that somebody makes right now.
+        let held = ActiveSessionLock::try_acquire(&paths, "held").unwrap();
+        std::fs::File::create(paths.active_sessions_dir().join("new.lock")).unwrap();
+        assert_eq!(active_session_ids(&paths), ["held".to_string()].into());
+        let mut names: Vec<_> = std::fs::read_dir(paths.active_sessions_dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["held.lock", "new.lock"]);
+        drop(held);
+
+        // Many windows at once: never two holders, though each end removes the file.
+        let (inside, wrong) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| for _ in 0..4 {
+            scope.spawn(|| for _ in 0..300 {
+                use std::sync::atomic::Ordering::SeqCst;
+                let Ok(_lock) = ActiveSessionLock::try_acquire(&paths, "busy") else { continue };
+                if inside.fetch_add(1, SeqCst) != 0 { wrong.store(true, SeqCst); }
+                std::thread::yield_now();
+                inside.fetch_sub(1, SeqCst);
+            });
+        });
+        assert!(!wrong.into_inner());
     }
 
     #[test]

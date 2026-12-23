@@ -3687,11 +3687,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_workspace_uses_frag_workspace_env_not_config_active() {
+    fn auto_workspace_uses_only_the_frag_workspace_variable() {
         let mut cfg = Config::default();
-        cfg.workspaces.active = "config-active-ws".into();
         cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
-            name: "config-active-ws".into(),
+            name: "other-ws".into(),
             url: "https://a.example.test".into(),
             projects: vec!["other-repo".into()],
             ..Default::default()
@@ -3709,7 +3708,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Mutable cfg.workspaces.active must NOT bleed into auto resolution.
         assert!(resolve_auto_remote_names_with(&cfg, Some(&proj), None).is_empty());
         assert!(select_auto_remote_targets(&cfg, Some(&proj), None).is_empty());
 

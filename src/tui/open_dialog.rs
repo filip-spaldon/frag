@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use unicode_width::UnicodeWidthStr;
 
+/// For what is typed on a row, which takes no text.
+pub(super) const NO_TEXT_HERE: &str = "tab goes to the message; write it there";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
     Folder,
@@ -197,7 +200,7 @@ impl App {
             })
         }).collect::<anyhow::Result<Vec<_>>>()?;
         self.read_running(session, &mut rows);
-        anyhow::ensure!(!rows.is_empty(), "no agent is enabled");
+        anyhow::ensure!(!rows.is_empty(), "no agent is installed, or [frag] agents in config.toml names none");
         let last = match session {
             Some(sid) => self.agents.get(sid).and_then(|a| a.first().copied()),
             None => self.ctx.store.last_agent()?,
@@ -267,17 +270,19 @@ impl App {
                 None => match code {
                     KeyCode::Char('k') => f.step(false),
                     KeyCode::Char('j') => f.step(true),
-                    KeyCode::Tab if f.on_crew() && f.crew.state.is_none() => {
-                        f.crew.at = (f.crew.at + 1) % f.crew.names.len();
+                    KeyCode::Left | KeyCode::Right if f.on_crew() && f.crew.state.is_none() && f.crew.names.len() > 1 => {
+                        let n = f.crew.names.len();
+                        f.crew.at = (f.crew.at + if code == KeyCode::Right { 1 } else { n - 1 }) % n;
                         (f.crew.mode, f.crew.warned, f.error) = (self.crew_mode(&f.crew.names[f.crew.at]), false, None);
                     }
-                    // Below the last agent stands the crew: a message to an agent needs a way of its own.
-                    KeyCode::Tab if !f.on_crew() => f.focus = Focus::Message,
+                    // Every row has it: a message to an agent would else lead over the crew.
+                    KeyCode::Tab => f.focus = Focus::Message,
                     KeyCode::BackTab if f.on_crew() && f.crew.state.is_none() => {
                         let at = Mode::ALL.iter().position(|&mode| mode == f.crew.mode).unwrap_or(0);
                         (f.crew.mode, f.crew.warned, f.error) = (Mode::ALL[(at + 1) % Mode::ALL.len()], false, None);
                     }
                     KeyCode::Char('x') if f.has_news() => (f.news, f.error) = (!f.news, None),
+                    KeyCode::Char(_) => f.error = Some(NO_TEXT_HERE.into()),
                     _ => {}
                 },
             },
@@ -475,10 +480,12 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         lines.extend(ui::wrap_line(&Line::styled(e.clone(), theme::warn()), iw.max(1)));
     }
     let mut keys = vec![("enter", "open", 0u8), ("esc", "back", 0)];
-    if f.focus == Focus::Agent && !f.on_crew() {
+    if f.focus == Focus::Agent {
         keys.push(("tab", "message", 1));
-    } else if f.focus == Focus::Agent && f.crew.state.is_none() {
-        keys.extend([("tab", "crew", 1), ("shift+tab", "mode", 1)]);
+    }
+    if f.focus == Focus::Agent && f.on_crew() && f.crew.state.is_none() {
+        keys.push(("shift+tab", "mode", 1));
+        if f.crew.names.len() > 1 { keys.push(("←→", "crew", 1)); }
     }
     if f.has_news() && f.focus == Focus::Agent && !f.on_crew() {
         keys.push(("x", if f.news { "leave out changes" } else { "add changes" }, 1));

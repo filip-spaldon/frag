@@ -14,12 +14,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[allow(unused_imports)] // Phase 1 re-exports; wired to CLI/MCP in Phase 2
-pub use index::{
-    MemoryStats, NoteDetail, QueryHit, QueryOpts, SyncReport, WriteNoteReq, WriteNoteResult,
-    apply_feedback, list_pages, promote_episode, query, read_note, reindex, retention_score,
-    stats, sync, sync_local, write_note,
-};
+pub use index::{QueryHit, QueryOpts, WriteNoteReq};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemoryTier {

@@ -28,11 +28,13 @@ sessions over. Update `frag-server` first, then join each workspace again.
     project, with diffs and undo. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
-  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/stop`) and the Coordinator's skills.
+  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/stop`) and the Coordinator's skills.
   - `@` names a skill, a file or a folder anywhere in a message, with a list and `tab` completion. `ctrl+v` adds an image
     from the clipboard; terminals with kitty graphics show it below the message.
   - A role that works shows what it does now, with a small animation. A question shows the start of a long command and its
     keys as buttons; `enter` shows all of it.
+  - The plan of a working role shows as a bar with its present step, and work of more than 5 minutes ends with a short
+    "How it went". `/context` shows how full the context of each role is and lets Claude and Codex make room now.
   - Commands, code in answers and diffs have colors and line numbers. What the mouse is on stands out, everywhere in frag.
   - Models show with their whole name, and a default effort says which one it is.
   - `/roles` changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.

@@ -614,10 +614,18 @@ job stands there beside frag's status.
   a few words what it does (`edits public/app.js`, `runs node --test · 40 s`, `thinks`), with the last thing it said below. The words
   come from the agent's tool events; no model is asked. The mark turns and a light runs over the words, a step every 100 ms, only while the
   crew works. Time and tokens stand at the right. A job that waits names the role it waits for.
+- **Plan** (`src/crew/progress.rs`, `src/tui/crew_progress.rs`). Where an agent sends its list of steps (Claude's todo and task tools,
+  Codex `turn/plan/updated`, ACP `plan`), a bar with `3 of 5` and the present step stands below the role instead of what it said last,
+  and the detail of the job lists all steps. Without a plan there is no bar: frag guesses no progress.
+- **How it went**: below the answer of a turn that took more than 5 minutes, at most 6 rows say when which role did what: the job, the changed
+  files, and the commands that ran tests with their exit. frag puts it together from its log; no model is asked.
+- **Context** (`/context`, `src/tui/crew_context.rs`): how much of its context the own session of each role uses, as its agent reports it;
+  what is not reported reads "not known yet". The agents compact by themselves, and the conversation says when. `enter` lets a role that rests make
+  room now, Claude through its `/compact`, Codex through `thread/compact/start`. For Agy frag has no such call and says so.
 - **Code** (`src/tui/code.rs`): commands in the details, the whole question, code in answers and diffs have colors and, from two lines on,
   line numbers, which a copied selection leaves out. frag's own small reader knows the shell with its heredocs, scripts, Python, Rust, Lua,
   SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks before each `&&`, `;` and `|`.
-- The details of what still runs, `/roles` and the State column of the list move like the conversation. In the details each part stands apart.
+- The details of what still runs, `/roles`, `/context` and the State column of the list move like the conversation. In the details each part stands apart.
 - **Mouse**: what a click would act on stands out below the mouse, everywhere in frag. A key press takes that away.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
   not do) is listed at the end, at most three points a job with a row each, until it is solved or dismissed with `x`. Once the user has
@@ -1483,12 +1491,12 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   what that one still says belongs to its own last turn. While background tasks of the role run, the next turn waits for them,
   and one notice names them: stop them or wait.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
-  crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/usage`, `/stop`) and then the live skills of the
+  crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/stop`) and then the live skills of the
   Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
   closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
   only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
-  changes view, `/roles` the roles (next point), `/usage` the usage of every agent that is turned on, and `/stop` stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
+  changes view, `/roles` the roles (next point), `/usage` the usage of every agent that is turned on, `/context` how full the context of each role is, and `/stop` stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
   while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads (Claude:
   `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
   `.agents/skills` of the project; Agy: also its `config/skills.json`), run once

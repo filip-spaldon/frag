@@ -3,7 +3,7 @@
 use super::turns::{End, Item, task_name};
 use super::*;
 use crate::crew::def::Access;
-use crate::crew::driver::BackgroundTask;
+use crate::crew::{amount, driver::{BackgroundTask, PlanStep}};
 use crate::crew::flow::Input;
 use crate::crew::policy::{self, OwnedKind, OwnedRequest};
 use crate::crew::record::ChangedFile;
@@ -17,6 +17,8 @@ use std::time::Instant;
 
 /// Bytes of a message that comes in parts.
 const PARTS: usize = 100_000;
+/// Characters of a step of a plan.
+const STEP: usize = 200;
 /// How often an agent whose turn ended because of a refusal is told to go on.
 const REFUSALS: u32 = 8;
 
@@ -162,6 +164,18 @@ impl Runner {
                     None => db::add_tokens(&self.store.conn, &self.session, role, tokens)?,
                 }
             }
+            DriverEvent::Plan(steps) => {
+                let steps: Vec<PlanStep> = steps.into_iter().map(|step| PlanStep { text: report::clip(&report::flat(&step.text), STEP), ..step }).collect();
+                let Some(turn) = self.live(role).turn.as_mut().filter(|turn| turn.plan != steps) else { return Ok(()) };
+                turn.plan.clone_from(&steps);
+                log(self, Kind::Plan, "", json!({"steps": steps}))?;
+            }
+            DriverEvent::Context { used, size } => if self.in_own_session(role) {
+                let context = self.runtime.contexts.entry(role.to_owned()).or_default();
+                context.used = Some(used);
+                context.size = size.or(context.size);
+            },
+            DriverEvent::Compacted { before, after } => self.made_room(role, before, after)?,
             DriverEvent::SubagentUsage { native_id, tokens } => self.subagent_usage(role, &native_id, tokens)?,
             DriverEvent::RateLimited { resets_at } => {
                 if let Some(turn) = &mut self.live(role).turn { turn.limit = Some(resets_at); }
@@ -206,6 +220,31 @@ impl Runner {
         }
         if let Some(turn) = &mut self.live(role).turn { turn.silent = 0; }
         Ok(())
+    }
+
+    /// Whether its process has the session of the role, not that of one job with another agent.
+    fn in_own_session(&self, role: &str) -> bool {
+        self.roles.get(role).and_then(|live| live.process.as_ref()).is_some_and(|process| process.alternate_job.is_none())
+    }
+
+    /// The agent has summed up its session. Only the user is told: no role has to do anything about it.
+    fn made_room(&mut self, role: &str, before: Option<u64>, after: Option<u64>) -> Result<()> {
+        let now = (self.clock)();
+        let own = self.in_own_session(role);
+        let known = self.runtime.contexts.get(role).filter(|_| own).and_then(|context| context.used);
+        let before = before.or(known);
+        if own {
+            let context = self.runtime.contexts.entry(role.to_owned()).or_default();
+            (context.used, context.room_at) = (after, Some(now));
+        }
+        if let Some(turn) = &mut self.live(role).turn { turn.made_room = true; }
+        let sizes = match (before.map(amount), after.map(amount)) {
+            (Some(before), Some(after)) => format!(" · {before} → {after}"),
+            (Some(before), None) => format!(" · it held {before}"),
+            (None, Some(after)) => format!(" · {after} left"),
+            (None, None) => String::new(),
+        };
+        self.event(Entry::new(Kind::Notice, &format!("{} made room in its context{sizes}", self.speaker(role))).role(role)).map(drop)
     }
 
     fn subagent_usage(&mut self, role: &str, native_id: &str, tokens: crate::crew::Tokens) -> Result<()> {

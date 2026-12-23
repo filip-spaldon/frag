@@ -40,6 +40,8 @@ pub enum Kind {
     /// The start of a role's turn with its text, and its end with the tokens.
     Turn,
     TurnEnd,
+    /// The steps an agent plans for its work, all of them, each time one changes.
+    Plan,
     /// What a role wrote besides the answer.
     Said,
     /// The one answer of the Coordinator's turn.
@@ -690,6 +692,8 @@ pub enum Command {
         typed: Option<String>,
     },
     StopTask { role: String, task: TaskId },
+    /// Lets the agent of a role that rests sum up its session.
+    MakeRoom { role: String },
     /// Changes a role, or turns it off.
     SetRole { name: String, role: Option<RoleDef> },
     Finish,

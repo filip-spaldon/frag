@@ -38,13 +38,14 @@ fn words(name: &str, about: &str, cwd: &str) -> String {
         "WebFetch" | "WebSearch" | "webSearch" | "fetch" => "looks on the web".into(),
         "Task" | "Agent" | "collabAgentToolCall" => "works with a subagent".into(),
         "Skill" => with("loads the skill", about.split(' ').next().unwrap_or_default().into(), "loads a skill"),
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" => "plans its work".into(),
         "think" => "thinks".into(),
         _ => with("uses", if about.is_empty() { name.to_owned() } else { about.to_owned() }, "works"),
     }
 }
 
 /// Without the shell Codex puts around a command.
-fn command(line: &str) -> &str {
+pub(super) fn command(line: &str) -> &str {
     let Some((shell, rest)) = line.split_once(" -lc ") else { return line };
     if shell.contains(' ') || !shell.ends_with("sh") { return line; }
     let rest = rest.trim();
@@ -77,7 +78,8 @@ mod tests {
     fn every_agent_names_its_tools_its_own_way() {
         for (name, about, expected) in [("Bash", "node --test", "runs node --test"), ("commandExecution", "/usr/bin/zsh -lc 'node  --test'", "runs node --test"),
             ("fileChange", "fileChange", "edits files"), ("Read", "/etc/hosts", "reads /etc/hosts"), ("Skill", "frontend-design now", "loads the skill frontend-design"),
-            ("mcp__frag__history_search", "", "uses frag · history_search"), ("execute", "echo a -lc b", "runs echo a -lc b"), ("odd", "", "uses odd")] {
+            ("mcp__frag__history_search", "", "uses frag · history_search"), ("execute", "echo a -lc b", "runs echo a -lc b"), ("odd", "", "uses odd"),
+            ("TaskUpdate", "TaskUpdate", "plans its work")] {
             assert_eq!(words(name, about, "/app"), expected);
         }
     }

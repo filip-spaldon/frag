@@ -133,10 +133,61 @@ pub trait Driver: Send {
     /// Whether the agent takes this slash command. Nothing is sent as a turn.
     fn check_command(&mut self, name: &str) -> Result<()>;
     fn run_command(&mut self, name: &str, args: &str) -> Result<()>;
+    /// Lets the agent sum up its session, which frees its context, as a turn of its own.
+    fn make_room(&mut self) -> Result<()> { anyhow::bail!(NO_ROOM) }
     fn native_id(&self) -> Option<&str>;
     /// Has to be called often: Claude refuses a tool when its hook gets no answer for four seconds.
     fn poll(&mut self) -> Result<Option<DriverEvent>>;
     fn shutdown(self: Box<Self>) -> Result<()>;
+}
+
+/// A step of the plan an agent makes for its own work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep { pub text: String, pub state: StepState }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState { Todo, Doing, Done }
+
+impl StepState {
+    /// Claude and ACP write `in_progress`, Codex `inProgress`.
+    fn read(word: &Value) -> Self {
+        match word.as_str() { Some("completed") => Self::Done, Some("in_progress" | "inProgress") => Self::Doing, _ => Self::Todo }
+    }
+}
+
+/// The plan in a list whose rows have their text under `name`.
+fn plan(steps: &Value, name: &str) -> DriverEvent {
+    DriverEvent::Plan(rows(steps).take(MAX_PENDING).map(|step| PlanStep { text: strings(&step[name]).into(), state: StepState::read(&step["status"]) })
+        .filter(|step| !step.text.trim().is_empty()).collect())
+}
+
+/// What the agent said last of the context of the role's own session.
+#[derive(Default)]
+struct Room {
+    now: Option<(u64, Option<u64>)>,
+    /// When it began to make room.
+    before: Option<u64>,
+}
+
+impl Room {
+    /// None when it says nothing new. An empty context is that of a session it has not looked at yet.
+    fn fills(&mut self, used: Option<u64>, size: Option<u64>) -> Option<DriverEvent> {
+        let used = used.filter(|used| *used > 0)?;
+        let now = (used, size.filter(|size| *size > 0));
+        (self.now.replace(now) != Some(now)).then_some(DriverEvent::Context { used, size: now.1 })
+    }
+
+    fn begins(&mut self) { self.before = self.now.map(|(used, _)| used); }
+
+    /// It has made room. The agent may have said already what is left.
+    fn made(&mut self) -> DriverEvent {
+        let now = self.now.map(|(used, _)| used);
+        let before = self.before.take().or(now);
+        let after = now.filter(|now| before.is_some_and(|before| *now < before));
+        if after.is_none() { self.now = None; }
+        DriverEvent::Compacted { before, after }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -174,6 +225,12 @@ pub enum DriverEvent {
     /// The turn ended because the quota is used up, until then (seconds since 1970) if the agent says so.
     RateLimited { resets_at: Option<i64> },
     Usage { new: u64, cached: u64, out: u64 },
+    /// The steps of the agent's own plan, all of them each time it says something about it.
+    Plan(Vec<PlanStep>),
+    /// What fills the context of the role's own session, and all that fits, if the agent says so.
+    Context { used: u64, size: Option<u64> },
+    /// The agent has summed up its own session: what filled its context before and after that.
+    Compacted { before: Option<u64>, after: Option<u64> },
     /// Separate counters from a native child, which may arrive after its parent turn.
     SubagentUsage { native_id: String, tokens: Tokens },
     /// `cut`: the turn did not end by itself but by an interrupt or an error.
@@ -194,6 +251,7 @@ const MAX_PENDING: usize = 128;
 /// Other frames kept while a call waits for its reply.
 const MAX_BACKLOG: usize = 8 << 20;
 const MAX_TAIL: usize = 4096;
+pub const NO_ROOM: &str = "frag cannot ask this agent to make room; it does so by itself when its context gets full";
 const SUBAGENT_CREW_TOOL: &str = "only the role itself may call the crew's tools";
 
 fn is_crew_tool(kind: &OwnedKind) -> bool {

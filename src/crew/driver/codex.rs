@@ -34,6 +34,8 @@ struct Turn {
     interrupt: bool,
     text: String,
     refused: bool,
+    /// It only makes room. Codex names its id not in the reply but in the events.
+    room: bool,
 }
 
 struct Terminal {
@@ -76,6 +78,7 @@ pub(super) struct CodexDriver {
     stopped: BTreeSet<String>,
     refusal: String,
     resume_prompt: String,
+    room: Room,
 }
 
 impl CodexDriver {
@@ -111,7 +114,7 @@ impl CodexDriver {
             subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
             quota: Value::Null, turn: None, control: BTreeSet::new(), events: VecDeque::new(), pending: BTreeMap::new(),
             passed: BTreeMap::new(), requests: VecDeque::new(), completed: VecDeque::new(), completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
-            terminals: BTreeMap::new(), ended: Vec::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new() }
+            terminals: BTreeMap::new(), ended: Vec::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new(), room: Room::default() }
     }
 
     fn frame(&mut self, frame: Value) -> Result<()> {
@@ -146,7 +149,7 @@ impl CodexDriver {
                     return self.protocol_error("Codex omitted the turn id");
                 };
                 if self.turn.is_none() {
-                    self.turn = Some(Turn { start: None, id: Some(id.into()), early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false });
+                    self.turn = Some(Turn { start: None, id: Some(id.into()), early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false, room: false });
                     self.events.push_back(DriverEvent::TurnStarted);
                 } else {
                     self.set_turn_id(id)?;
@@ -164,7 +167,7 @@ impl CodexDriver {
                             turn.early_ends.insert(key.1, params["turn"].clone());
                         }
                     }
-                    Some(turn) if turn.id.as_deref() == Some(id) => self.complete_turn(&params["turn"])?,
+                    Some(turn) if turn.id.as_deref() == Some(id) || turn.room && turn.id.is_none() => self.complete_turn(&params["turn"])?,
                     _ => {}
                 }
             }
@@ -186,6 +189,7 @@ impl CodexDriver {
             }
             "item/started" | "item/completed" => self.item(&thread, &params["item"], method == "item/completed")?,
             "thread/tokenUsage/updated" => self.usage(&thread, params),
+            "turn/plan/updated" if own_turn => self.events.push_back(plan(&params["plan"], "step")),
             "serverRequest/resolved" => {
                 let id = params["requestId"].to_string();
                 if self.pending.get(&id).is_some_and(|pending| pending.thread == thread) {
@@ -209,9 +213,21 @@ impl CodexDriver {
     fn response(&mut self, frame: &Value) -> Result<()> {
         let Some(id) = frame["id"].as_u64() else { return self.protocol_error("Codex response omitted the id"); };
         if self.turn.as_ref().is_some_and(|turn| turn.start.is_some_and(|(start, _)| start == id)) {
+            // There was nothing to do, or it cannot do it: the session goes on as it is.
+            if !frame["error"].is_null() && self.turn.as_ref().is_some_and(|turn| turn.room) {
+                self.turn = None;
+                let text = nonempty(&frame["error"]["message"]).unwrap_or_default().into();
+                self.events.push_back(DriverEvent::TurnDone { text, refused: false, cut: false });
+                return Ok(());
+            }
             if !frame["error"].is_null() {
                 let message = nonempty(&frame["error"]["message"]).unwrap_or("Codex rejected turn/start");
                 return self.protocol_error(message);
+            }
+            if let Some(turn) = self.turn.as_mut().filter(|turn| turn.room) {
+                turn.start = None;
+                let end = turn.early_ends.pop_first().map(|(_, end)| end);
+                return end.map_or(Ok(()), |end| self.complete_turn(&end));
             }
             let Some(id) = nonempty(&frame["result"]["turn"]["id"]) else {
                 return self.protocol_error("Codex turn/start response omitted the turn id");
@@ -302,6 +318,7 @@ impl CodexDriver {
 
     fn usage(&mut self, thread: &str, params: &Value) {
         let usage = &params["tokenUsage"];
+        if thread == self.thread { self.events.extend(self.room.fills(usage["last"]["totalTokens"].as_u64(), usage["modelContextWindow"].as_u64())); }
         let Some(total) = tokens(&usage["total"]) else { return; };
         let previous = if let Some(previous) = self.totals.get(thread).copied() {
             previous
@@ -349,6 +366,9 @@ impl CodexDriver {
                     }
                     self.events.push_back(DriverEvent::Message(text.into()));
                 }
+            }
+            "contextCompaction" if thread == self.thread => {
+                if ended { self.events.push_back(self.room.made()); } else { self.room.begins(); }
             }
             "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall"
             | "webSearch" | "imageView" | "imageGeneration" => {
@@ -520,7 +540,7 @@ impl CodexDriver {
         self.limits = limits;
         self.refusal.clear();
         self.resume_prompt.clear();
-        self.turn = Some(Turn { start: Some((id, Instant::now() + START_LIMIT)), id: None, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false });
+        self.turn = Some(Turn { start: Some((id, Instant::now() + START_LIMIT)), id: None, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false, room: false });
         self.events.push_back(DriverEvent::TurnStarted);
         Ok(())
     }
@@ -697,6 +717,14 @@ impl Driver for CodexDriver {
     fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
         let (command, path) = self.skill(name)?;
         self.input(vec![json!({"type":"skill","name":command.name,"path":path})], args.into())
+    }
+
+    fn make_room(&mut self) -> Result<()> {
+        ensure!(self.turn.is_none(), "Codex turn is already active");
+        let id = self.rpc.request("thread/compact/start", json!({"threadId":self.thread}))?;
+        self.turn = Some(Turn { start: Some((id, Instant::now() + START_LIMIT)), id: None, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false, room: true });
+        self.events.push_back(DriverEvent::TurnStarted);
+        Ok(())
     }
 
     fn native_id(&self) -> Option<&str> { Some(&self.thread) }

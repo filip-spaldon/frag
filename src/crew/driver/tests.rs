@@ -1,4 +1,4 @@
-use super::{RoleStart, Rpc, process};
+use super::{DriverEvent, RoleStart, Rpc, process};
 use crate::{crew::def::{Access, Mode, RoleDef, RunRule}, model::AgentKind};
 use serde_json::json;
 use std::path::Path;
@@ -239,4 +239,14 @@ fn codex_never_runs_without_asking() {
             assert_eq!(crate::adapters::codex::turn_mode(mode, access)["approvalPolicy"], "untrusted");
         }
     }
+}
+
+/// What an agent said of its plan and its context.
+pub(super) fn facts(events: &mut std::collections::VecDeque<DriverEvent>) -> Vec<String> {
+    std::mem::take(events).into_iter().filter_map(|event| Some(match event {
+        DriverEvent::Plan(steps) => steps.iter().map(|step| format!("{}:{:?}", step.text, step.state)).collect::<Vec<_>>().join(" "),
+        DriverEvent::Context { used, size } => format!("{used} of {size:?}"),
+        DriverEvent::Compacted { before, after } => format!("{before:?} to {after:?}"),
+        _ => return None,
+    })).collect()
 }

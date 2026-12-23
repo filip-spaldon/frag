@@ -1,0 +1,181 @@
+//! How the work of a crew goes and how it went: the steps its agents plan and what came of its jobs. All of it is from
+//! events frag has anyway. No model is asked.
+
+use super::JobId;
+use super::db::{Event, JobState, Kind};
+use super::def::COORDINATOR;
+use super::doing::command;
+use super::driver::{PlanStep, StepState};
+use super::policy;
+use super::view::View;
+use std::path::Path;
+
+/// A turn of the crew that took longer gets a summary.
+const LONG: i64 = 5 * 60_000;
+
+pub struct Step {
+    pub text: String,
+    pub state: StepState,
+    /// How long it took, or takes until now, if the agent said when it began. None for less than a second.
+    pub ms: Option<i64>,
+}
+
+/// The plan an agent made last, in its own words. Empty without one.
+#[derive(Default)]
+pub struct Plan(pub Vec<Step>);
+
+impl Plan {
+    /// `events`: those of one job, oldest first. `now`: none when nobody works on it any more.
+    fn read<'a>(events: impl Iterator<Item = &'a Event>, now: Option<i64>) -> Self {
+        let mut plan: Vec<(PlanStep, Option<i64>, Option<i64>)> = Vec::new();
+        for event in events.filter(|event| event.kind == Kind::Plan) {
+            let steps: Vec<PlanStep> = serde_json::from_value(event.payload["steps"].clone()).unwrap_or_default();
+            let mut before = std::mem::take(&mut plan);
+            plan = steps.into_iter().map(|step| {
+                let known = before.iter().position(|(old, ..)| old.text == step.text).map(|at| before.remove(at));
+                let (began, ended) = known.map_or((None, None), |(_, began, ended)| (began, ended));
+                let times = match step.state {
+                    StepState::Todo => (None, None),
+                    StepState::Doing => (began.or(Some(event.at)), None),
+                    StepState::Done => (began, ended.or(Some(event.at))),
+                };
+                (step, times.0, times.1)
+            }).collect();
+        }
+        Self(plan.into_iter().map(|(step, began, ended)| Step { text: step.text, state: step.state, ms: ended.or(now).zip(began).map(|(end, began)| end - began).filter(|ms| *ms >= 1000) }).collect())
+    }
+
+    pub fn done(&self) -> usize { self.0.iter().filter(|step| step.state == StepState::Done).count() }
+
+    /// The step it is at, or the one that comes next.
+    pub fn present(&self) -> Option<&Step> {
+        let find = |state| self.0.iter().find(|step| step.state == state);
+        find(StepState::Doing).or_else(|| find(StepState::Todo))
+    }
+}
+
+/// What a job did, or the Coordinator itself.
+pub struct Part {
+    pub at: i64,
+    pub role: String,
+    /// The first line of what it was told, or the steps it planned.
+    pub what: String,
+    /// In the folder of the crew.
+    pub files: Vec<String>,
+    /// The commands that ran tests, each with its last exit.
+    pub tests: Vec<(String, i64)>,
+}
+
+impl View {
+    /// The plan of a job as its agent has it now.
+    pub fn plan(&self, job: JobId, now: i64) -> Plan {
+        let now = self.jobs.get(&job).is_some_and(|job| job.job.state == JobState::Runs).then_some(now);
+        self.turns.iter().find(|turn| turn.jobs.contains(&job))
+            .map_or_else(Plan::default, |turn| Plan::read(turn.events.iter().filter(|event| event.job == Some(job)), now))
+    }
+
+    /// How a long turn went and how long it took, from its start to the answer. None for one that is short or not over.
+    pub fn story(&self, at: usize) -> Option<(i64, Vec<Part>)> {
+        let turn = self.turns.get(at)?;
+        let took = turn.answer()?.at - turn.events.iter().find(|event| event.kind == Kind::Turn)?.at;
+        if took <= LONG || !self.is_over(at, turn) { return None; }
+        let jobs = turn.jobs.iter().map(|job| Some(*job));
+        let mut parts: Vec<Part> = std::iter::once(None).chain(jobs).filter_map(|job| self.part(&turn.events, job)).collect();
+        parts.sort_by_key(|part| part.at);
+        (!parts.is_empty()).then_some((took, parts))
+    }
+
+    fn part(&self, events: &[Event], job: Option<JobId>) -> Option<Part> {
+        let own = || events.iter().filter(|event| event.job == job && (job.is_some() || event.role.as_deref() == Some(COORDINATOR)));
+        let mut files: Vec<String> = Vec::new();
+        for file in own().filter(|event| event.kind == Kind::Changes).flat_map(|event| event.payload["files"].as_array().into_iter().flatten()) {
+            let Some(path) = file["path"].as_str().filter(|_| file["named"] == true).map(Path::new) else { continue };
+            let name = path.strip_prefix(&self.cwd).ok().or(path.file_name().map(Path::new)).unwrap_or(path).to_string_lossy().into_owned();
+            if !files.contains(&name) { files.push(name); }
+        }
+        let mut tests: Vec<(String, i64)> = Vec::new();
+        for event in own().filter(|event| self.tests.contains(&event.id)) {
+            let line = command(event.text.trim()).split_whitespace().collect::<Vec<_>>().join(" ");
+            tests.retain(|(known, _)| *known != line);
+            tests.extend(event.payload["exit"].as_i64().map(|exit| (line, exit)));
+        }
+        let Some(id) = job else {
+            // What it only said or read is in its answer.
+            let at = own().find(|event| event.kind == Kind::Changes || self.tests.contains(&event.id))?.at;
+            return Some(Part { at, role: COORDINATOR.into(), what: String::new(), files, tests });
+        };
+        // One that never began did nothing.
+        let at = own().find(|event| event.kind == Kind::Turn)?.at;
+        let told = own().find(|event| event.kind == Kind::Job)?;
+        let mut what = told.text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().trim_end_matches(['.', ':']).to_owned();
+        if what.is_empty() { what = self.plan(id, 0).0.into_iter().map(|step| step.text).collect::<Vec<_>>().join(", "); }
+        if what.is_empty() && files.is_empty() && tests.is_empty() { what = "check the changes".into(); }
+        Some(Part { at, role: told.role.clone().unwrap_or_default(), what, files, tests })
+    }
+}
+
+/// What these are given are names of files and texts, also `test`.
+const FILES: [&str; 14] = ["git", "cd", "rm", "mv", "cp", "ln", "touch", "mkdir", "rmdir", "chmod", "chown", "tar", "rsync", "echo"];
+
+/// Whether a command runs tests, by its own words: `cargo test`, `npm run test:unit`, `node --test`, `python -m pytest`.
+/// Not one that only reads or edits something with such a name.
+pub(super) fn runs_tests(line: &str, cwd: &Path) -> bool {
+    let line = command(line.trim());
+    let runs = |part: &str| {
+        let mut words = part.split_whitespace().skip_while(|word| word.split_once('=').is_some_and(|(name, _)| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')));
+        let Some(program) = words.next().map(|word| word.rsplit('/').next().unwrap_or(word)) else { return false };
+        let words: Vec<&str> = words.collect();
+        // The builtin `test` compares, and git only names what it is about.
+        let named = |word: &str| word.split([':', '-']).next() == Some("test") || word.ends_with("test") && !word.contains(['/', '.', '=']);
+        !FILES.contains(&program) && (program != "test" && named(program) || words.contains(&"--test")
+            || words.iter().filter(|word| !word.starts_with(['-', '+'])).take(2).any(|word| named(word)))
+    };
+    // Most commands are out by their words, before the policy looks at the files they name.
+    line.split(['\n', ';', '|', '&']).any(runs) && {
+        let request = policy::Request { kind: policy::Kind::Command(line), cwd, project: cwd, closed: &[] };
+        !matches!(policy::classify(&request), policy::Class::Read | policy::Class::EditInside)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn event(id: i64, at: i64, kind: Kind, payload: Value) -> Event {
+        Event { id, at, kind, role: Some("executor".into()), job: Some(1), parent: None, text: String::new(), payload }
+    }
+
+    #[test]
+    fn a_plan_knows_its_present_step_and_how_long_the_others_took() {
+        let steps = |states: [&str; 3]| {
+            let steps: Vec<Value> = ["server", "page", "phone"].iter().zip(states).map(|(text, state)| json!({"text": text, "state": state})).collect();
+            json!({"steps": steps})
+        };
+        let mut events = vec![event(1, 0, Kind::Plan, steps(["doing", "todo", "todo"])), event(2, 90_000, Kind::Said, json!({})),
+            event(3, 100_000, Kind::Plan, steps(["done", "doing", "todo"]))];
+        let times = |plan: &Plan| plan.0.iter().map(|step| step.ms).collect::<Vec<_>>();
+        let plan = Plan::read(events.iter(), Some(400_000));
+        assert_eq!((plan.done(), plan.present().unwrap().text.as_str(), times(&plan)), (1, "page", vec![Some(100_000), Some(300_000), None]));
+        // It gave up in the middle: nobody knows how long it took.
+        assert_eq!(times(&Plan::read(events.iter(), None)), [Some(100_000), None, None]);
+        events.push(event(4, 500_000, Kind::Plan, steps(["done", "done", "done"])));
+        let plan = Plan::read(events.iter(), None);
+        // The last one never began by its agent's word.
+        assert!(plan.done() == 3 && plan.present().is_none() && times(&plan) == [Some(100_000), Some(400_000), None]);
+        events.push(event(5, 600_000, Kind::Plan, json!({"steps": []})));
+        assert!(Plan::read(events.iter(), None).0.is_empty());
+    }
+
+    #[test]
+    fn a_command_that_runs_tests_is_known_by_its_words() {
+        let home = tempfile::tempdir().unwrap();
+        for line in ["cargo test --offline", "cargo +nightly test", "npm test", "npm run test:unit", "node --test", "pytest -q", "python3 -m pytest tests", "npx vitest run",
+            "/usr/bin/bash -lc 'cd app && go test ./...'", "RUST_BACKTRACE=1 cargo test", "make test", "./run-test"] {
+            assert!(runs_tests(line, home.path()), "{line}");
+        }
+        for line in ["cargo build", "mkdir test", "ls test", "cd test", "rm -r test", "cat test", "grep test a.txt", "git commit -m test", "git add test", "test -f x", "echo latest", "node server.js", ""] {
+            assert!(!runs_tests(line, home.path()), "{line}");
+        }
+    }
+}

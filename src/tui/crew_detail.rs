@@ -1,7 +1,7 @@
 //! Everything of a turn or a job, behind `enter`: progress texts, reports, commands.
 
 use super::code::{self, Lang};
-use super::{crew_motion, crew_talk};
+use super::{crew_motion, crew_progress, crew_talk};
 use super::crew_talk::{Item, images, marked, points, role_name, ruled, span, status, strings, time, yours};
 use super::markdown;
 use super::theme::{self, accent, bold, dim, err, plain, warn};
@@ -113,9 +113,15 @@ impl Page<'_> {
         let used = job.job.seen.tokens;
         let count = |n: u64, what: &str| (n > 0).then(|| format!("{} {what}", theme::token_amount(n as i64)));
         let tokens = [count(used.new, "new input"), count(used.cached, "cached input"), count(used.out, "output")];
-        let tokens = tokens.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        // The session of the role, so only while it works on this.
+        let own = job.job.state == JobState::Runs && self.view.def.roles.get(&job.job.role).is_some_and(|role| job.agent.is_none_or(|agent| agent == role.agent));
+        let context = self.view.contexts.get(&job.job.role).filter(|_| own).and_then(crew_progress::filled).map(|text| format!("context {text}"));
+        let tokens = tokens.into_iter().flatten().chain(context).collect::<Vec<_>>().join(" · ");
         if !tokens.is_empty() { self.text("  ", &tokens, dim()); }
         self.open(id);
+        let steps = crew_progress::steps(&self.view.plan(id, crate::model::now_ms()), job.job.state == JobState::Runs, self.width);
+        if !steps.is_empty() { self.gap(); }
+        self.lines.extend(steps);
         for event in self.view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.job == Some(id)) { self.event(event); }
         if job.job.state == JobState::Runs { self.now(Some(id)); }
     }
@@ -137,7 +143,8 @@ impl Page<'_> {
     fn speaks(&mut self, event: &Event, role: &str) {
         if self.speaker.as_deref() == Some(role) { return; }
         self.speaker = Some(role.to_owned());
-        let agent = event.job.and_then(|id| self.view.jobs.get(&id)).and_then(|job| job.agent)
+        // A job is an event of the Coordinator's too, but not its agent's.
+        let agent = event.job.filter(|_| role != COORDINATOR).and_then(|id| self.view.jobs.get(&id)).and_then(|job| job.agent)
             .or_else(|| self.view.def.roles.get(role).map(|role| role.agent));
         let mut head = vec![Span::styled(if role == "frag" { role.to_owned() } else { role_name(role) }, bold())];
         head.extend(agent.map(|agent| Span::styled(format!(" · {}", agent.name()), theme::agent(agent))));
@@ -147,7 +154,7 @@ impl Page<'_> {
     }
 
     fn event(&mut self, event: &Event) {
-        if matches!(event.kind, Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent) { return; }
+        if matches!(event.kind, Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent) { return; }
         // A job is given by the Coordinator; its event names who gets it.
         let role = event.role.as_deref().unwrap_or("frag");
         self.speaks(event, if event.kind == Kind::Job { COORDINATOR } else { role });
@@ -191,7 +198,7 @@ impl Page<'_> {
             Kind::Refused => self.text("  ✗ ", &format!("refused: {}", event.text), warn()),
             Kind::Error => self.text("  ✗ ", &event.text, err()),
             Kind::Notice | Kind::Undo => self.text("  ", &event.text, dim()),
-            Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent => {}
+            Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent => {}
         }
     }
 

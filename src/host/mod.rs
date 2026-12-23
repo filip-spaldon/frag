@@ -129,7 +129,12 @@ pub fn dir() -> Result<PathBuf> {
 
 /// `dir` for a known data directory; asks nobody for the agents' homes.
 pub fn dir_of(data: &Path) -> Result<PathBuf> {
-    private_dir(data.join("run"))
+    private_dir(dir_path(data))
+}
+
+/// The same without making it.
+pub(crate) fn dir_path(data: &Path) -> PathBuf {
+    data.join("run")
 }
 
 fn private_dir(dir: PathBuf) -> Result<PathBuf> {
@@ -170,6 +175,22 @@ pub fn list(dir: &Path) -> Vec<HostInfo> {
     }
     hosts.sort_by(|a, b| (a.start_ticks, &a.id).cmp(&(b.start_ticks, &b.id)));
     hosts
+}
+
+/// For `frag reset`: an error when a host of `dir` runs or a state file does not tell. Unlike `list` it removes nothing.
+pub(crate) fn none_running(dir: &Path) -> Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            let host: HostInfo = serde_json::from_slice(&fs::read(&path)?).ok()
+                .with_context(|| format!("cannot tell whether the host of {} runs", crate::cli::plain(&path.display().to_string())))?;
+            ensure!(!host.alive(), "'{}' is running (process {}); stop it first", crate::cli::plain(&host.name()), host.pid);
+        }
+    }
+    Ok(())
 }
 
 /// Starts `frag host … <args>` in `cwd`, detached from this process and its terminal. `args`
@@ -443,6 +464,13 @@ pub fn upgrade_lock(data: &Path, hosts: &Path) -> Result<File> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// For `frag reset`: refuses at once while a host or an upgrade holds it.
+pub(crate) fn reset_lock(data: &Path) -> Result<File> {
+    let file = open_upgrade_lock(data)?;
+    file.try_lock().context("a frag host or a database upgrade is running")?;
+    Ok(file)
 }
 
 fn open_upgrade_lock(data: &Path) -> Result<File> {

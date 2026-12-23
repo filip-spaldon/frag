@@ -110,6 +110,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   the `.claude.json` inside it. `frag doctor` and the index say when frag's start date is in the future.
 
 ### Added
+- `frag reset` starts from zero: it sets the old database aside and deletes what earlier versions left in frag's own
+  folders, after it compared every file with your backup (`--backup DIR`) and you typed `reset`. `--plan` only shows the list.
+  What the backup does not have stays in a `reset-<epoch>` folder and is named; a stopped reset is simply run again.
 - Crew jobs warn before starting when live quota exceeds 95%, with options to use another agent once, go on or wait.
 - Crews with recorded file changes get one memory pass at finish or after 30 idle minutes, unless `[memory]` has
   `auto_capture = false` or `llm_extract` other than `"auto"`. Personal and private notes stay local.

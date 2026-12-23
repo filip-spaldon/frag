@@ -373,6 +373,31 @@ impl DatabaseFile {
     }
 }
 
+/// The version of a database, also an old one, and the ids of its sessions. SQLite gets a private copy only: it would
+/// delete a WAL that it does not take for one of this database.
+pub(crate) fn inspect(path: &Path) -> Result<(i64, Vec<String>)> {
+    let temp = tempfile::tempdir()?;
+    let copy = temp.path().join("copy.db");
+    for suffix in ["", "-journal", "-wal"] {
+        let named = |path: &Path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        };
+        if named(path).try_exists()? {
+            std::fs::copy(named(path), named(&copy)).with_context(|| format!("reading {}", named(path).display()))?;
+        }
+    }
+    let conn = Connection::open(&copy)?;
+    let version = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let sessions = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sessions')";
+    if !conn.query_row(sessions, [], |r| r.get::<_, bool>(0))? {
+        return Ok((version, Vec::new()));
+    }
+    let ids = conn.prepare("SELECT id FROM sessions ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok((version, ids))
+}
+
 fn needs_schema(conn: &Connection) -> Result<bool> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == SCHEMA_VERSION {

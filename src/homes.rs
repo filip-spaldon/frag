@@ -90,7 +90,11 @@ fn default_root(home: &Path, agent: AgentKind) -> PathBuf {
 
 /// Where an agent keeps the transcripts of the present account.
 pub(crate) fn transcript_folders(paths: &Paths, agent: AgentKind) -> Vec<PathBuf> {
-    let root = paths.agent_root(agent);
+    transcripts_in(paths.agent_root(agent), agent)
+}
+
+/// The same below any home of the agent.
+pub(crate) fn transcripts_in(root: &Path, agent: AgentKind) -> Vec<PathBuf> {
     match agent {
         AgentKind::Claude => vec![root.join("projects")],
         AgentKind::Codex => vec![root.join("sessions"), root.join("archived_sessions")],

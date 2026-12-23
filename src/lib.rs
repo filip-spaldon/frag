@@ -25,6 +25,7 @@ mod noise;
 mod open;
 mod private_start;
 mod query_child;
+mod reset;
 mod running;
 mod settings;
 mod setup;
@@ -175,6 +176,15 @@ enum Cmd {
     Doctor {
         #[arg(long)]
         protected: bool,
+    },
+    /// Start from zero: set the database aside, delete what earlier versions left (asks first)
+    Reset {
+        /// Only show what would be deleted
+        #[arg(long, conflicts_with = "backup")]
+        plan: bool,
+        /// A copy of all that is deleted: frag's config folder as DIR/config, its data folder as DIR/data
+        #[arg(long, value_name = "DIR")]
+        backup: Option<PathBuf>,
     },
     /// Keep the index live (long-running)
     Watch,
@@ -549,6 +559,7 @@ pub fn run() -> Result<()> {
             ServerCmd::Init { dir, external_pg } => cli::server_init(dir, external_pg),
         },
         Some(Cmd::Doctor { protected }) => doctor::run(protected),
+        Some(Cmd::Reset { plan, backup }) => reset::cmd(plan, backup.as_deref()),
         Some(Cmd::Watch) => cli::watch(),
         Some(Cmd::Setup { undo }) => setup::cmd(undo),
         Some(Cmd::Host { dir, id, cmd }) => match cmd {

@@ -561,7 +561,8 @@ impl ClaudeDriver {
                     let name = strings(&block["name"]);
                     let kind = tool_kind(name, &block["input"], &self.cwd);
                     let summary = match &kind {
-                        OwnedKind::Command(line) => line.as_str(),
+                        OwnedKind::Command(line) | OwnedKind::Skill(line) => line.as_str(),
+                        OwnedKind::Read(path) => path.to_str().unwrap_or(name),
                         _ => block["input"]["description"].as_str().unwrap_or(name),
                     };
                     self.events.push_back(DriverEvent::ToolStart { id: id.into(), name: name.into(), summary: summary.into() });

@@ -43,9 +43,24 @@ pub fn fetch(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelI
         }
     };
     command.current_dir(cwd.path());
-    let models = if agent == AgentKind::Claude { claude(&mut command, end) } else { codex(&mut command, end) }?;
+    let mut models = if agent == AgentKind::Claude { claude(&mut command, end) } else { codex(&mut command, end) }?;
     ensure!(!models.is_empty(), "{} offered no models", agent.name());
+    let (model, effort) = crate::config::own_choice(paths, agent);
+    own_defaults(&mut models, model, effort);
     Ok(models)
+}
+
+/// The user's own settings of the agent come before what the agent recommends.
+fn own_defaults(models: &mut Vec<ModelInfo>, model: Option<String>, effort: Option<String>) {
+    if let Some(model) = model.filter(|model| model != "default") {
+        let at = models.iter().position(|known| known.id == model).or_else(|| models.iter().position(|known| known.resolved == model));
+        let at = at.unwrap_or_else(|| {
+            models.push(ModelInfo { id: model.clone(), resolved: model.clone(), name: model, ..ModelInfo::default() });
+            models.len() - 1
+        });
+        for (n, known) in models.iter_mut().enumerate() { known.default = n == at; }
+    }
+    if effort.is_some() { for known in models { known.default_effort.clone_from(&effort); } }
 }
 
 pub(crate) fn claude_query(cfg: &Config) -> Command {
@@ -172,6 +187,26 @@ mod tests {
         assert_eq!(ids(&models), ["default", "opus", "haiku"]);
         assert!(models[0].default && !models[1].default);
         assert!(claude_models(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn the_users_own_settings_name_the_default() {
+        let model = |id: &str, resolved: &str, default| ModelInfo { id: id.into(), resolved: resolved.into(), default, efforts: vec!["low".into(), "high".into()], ..Default::default() };
+        let mut models = vec![model("opus", "claude-opus-5-6", true), model("sonnet", "claude-sonnet-5-6", false)];
+        own_defaults(&mut models, None, Some("high".into()));
+        let shown = |models: &[ModelInfo], model: &str, effort: &str| crate::live::shown_spec(&crate::live::State::Ready(models.to_vec(), 0), model, effort);
+        let pair = |model: &str, effort: &str| (model.to_owned(), effort.to_owned());
+        assert_eq!(shown(&models, "", ""), pair("opus-5.6", "default (high)"));
+        assert_eq!(shown(&models, "sonnet", "low"), pair("sonnet-5.6", "low"));
+        own_defaults(&mut models, Some("claude-sonnet-5-6".into()), None);
+        assert_eq!(shown(&models, "", ""), pair("sonnet-5.6", "default (high)"));
+        own_defaults(&mut models, Some("claude-opus-4-8[1m]".into()), Some("odd".into()));
+        assert_eq!(shown(&models, "", ""), pair("opus-4.8[1m]", "default"));
+        assert_eq!(shown(&models, "claude-haiku-4-5-20251001", ""), pair("haiku-4.5", "default"));
+        assert_eq!(shown(&[], "", ""), pair("default", "default"));
+        for (id, name) in [("claude-sonnet-5", "sonnet-5"), ("gpt-6.2-sol", "gpt-6.2-sol"), ("claude-3-5-haiku-20241022", "3-5-haiku"), ("claude-", "")] {
+            assert_eq!(crate::live::short_model(id), name);
+        }
     }
 
     #[test]

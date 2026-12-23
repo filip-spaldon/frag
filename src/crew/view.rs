@@ -11,6 +11,7 @@ pub struct Message {
     pub id: i64,
     pub at: i64,
     pub text: String,
+    pub images: Vec<std::path::PathBuf>,
     /// Stop dropped it before anybody read it.
     pub dropped: bool,
 }
@@ -30,6 +31,27 @@ impl Turn {
     pub fn answer(&self) -> Option<&Event> {
         self.events.iter().rev().find(|event| matches!(event.kind, Kind::Answer | Kind::Question))
     }
+
+    /// The skills its agents have loaded, each once, with the role that did.
+    pub fn skills(&self) -> Vec<(&str, &str)> {
+        let mut found: Vec<(&str, &str)> = Vec::new();
+        for event in &self.events {
+            let Some(name) = skill(event) else { continue };
+            if !found.iter().any(|(known, _)| *known == name) { found.push((name, event.role.as_deref().unwrap_or(COORDINATOR))); }
+        }
+        found
+    }
+}
+
+/// Claude Code has a tool for skills; the other agents read the file.
+fn skill(event: &Event) -> Option<&str> {
+    if event.kind != Kind::Tool { return None; }
+    let name = if event.payload["name"] == "Skill" {
+        event.text.split_whitespace().next().filter(|name| *name != "Skill")?
+    } else {
+        event.text.split_once("/SKILL.md")?.0.rsplit(['/', ' ', '"', '\'']).next()?
+    };
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))).then_some(name)
 }
 
 pub struct Job {
@@ -138,7 +160,7 @@ impl View {
             self.job_agents.insert(job, agent);
         }
         if event.kind == Kind::User {
-            let messages = vec![Message { id: event.id, at: event.at, text: event.text, dropped: false }];
+            let messages = vec![Message { id: event.id, at: event.at, images: db::images(&event), text: event.text, dropped: false }];
             return self.turns.push(Turn { messages, ..Turn::default() });
         }
         if event.kind == Kind::NotSent {
@@ -154,7 +176,7 @@ impl View {
                 self.take(last);
             } else if event.payload["own"] == true || event.payload["command"].is_object() {
                 let command = event.payload["command"].is_object();
-                let messages = command.then(|| Message { id: event.id, at: event.at, text: event.text.clone(), dropped: false }).into_iter().collect();
+                let messages = command.then(|| Message { id: event.id, at: event.at, text: event.text.clone(), images: Vec::new(), dropped: false }).into_iter().collect();
                 self.now = self.turns.len();
                 self.turns.push(Turn { messages, taken: true, ..Turn::default() });
             }

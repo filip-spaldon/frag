@@ -10,20 +10,41 @@ use std::path::{Path, PathBuf};
 
 /// Images of one message.
 pub const MAX_IMAGES: usize = 10;
-const MAX_BYTES: u64 = 5 << 20;
+pub const MAX_BYTES: u64 = 5 << 20;
 
 /// Copies an image to frag's own folder and gives the path of the copy.
 pub fn keep(paths: &Paths, session: &str, source: &Path) -> Result<PathBuf> {
-    ensure!(!session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "invalid crew id");
+    let folder = folder(paths, session)?;
+    // What the window has put there itself is such a copy already.
+    if source.parent() == Some(&folder) { return read(source).map(|_| source.to_owned()); }
     let private = fs_safe::private(source, &fs_safe::private_places(paths));
     ensure!(!private, "protected path {}", source.display());
     fs_safe::safe_location(source)?;
-    let (kind, bytes) = read(source)?;
-    let folder = paths.data_dir.join("crew-images").join(session);
+    put(paths, session, &read(source)?.1)
+}
+
+fn folder(paths: &Paths, session: &str) -> Result<PathBuf> {
+    ensure!(!session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "invalid crew id");
+    Ok(paths.data_dir.join("crew-images").join(session))
+}
+
+/// Writes an image to frag's own folder and gives its path.
+pub fn put(paths: &Paths, session: &str, bytes: &[u8]) -> Result<PathBuf> {
+    ensure!(bytes.len() as u64 <= MAX_BYTES, "the image is larger than 5 MB");
+    let kind = kind(bytes).context("no PNG, JPEG, GIF or WebP image")?;
+    let folder = folder(paths, session)?;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder)?;
     let copy = folder.join(format!("{}.{kind}", uuid::Uuid::new_v4().simple()));
-    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&copy)?.write_all(&bytes)?;
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&copy)?.write_all(bytes)?;
     Ok(copy)
+}
+
+/// Width and height of a PNG in pixels; none for other files.
+pub fn png_size(path: &Path) -> Option<(u32, u32)> {
+    let mut head = [0; 24];
+    std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
+    let number = |at: usize| u32::from_be_bytes(head[at..at + 4].try_into().unwrap());
+    (kind(&head) == Some("png") && &head[12..16] == b"IHDR").then(|| (number(16), number(20))).filter(|(width, height)| *width > 0 && *height > 0)
 }
 
 /// The type of an image and its content in base64, as the agents take it.
@@ -35,14 +56,31 @@ pub fn data(path: &Path) -> Result<(String, String)> {
 fn read(path: &Path) -> Result<(&'static str, Vec<u8>)> {
     let (_, bytes) = fs_safe::read_regular(path, MAX_BYTES).with_context(|| format!("reading {}", path.display()))?;
     ensure!(bytes.len() as u64 <= MAX_BYTES, "{} is larger than 5 MB", path.display());
-    let kind = match &bytes[..] {
+    let kind = kind(&bytes).with_context(|| format!("{} is no PNG, JPEG, GIF or WebP image", path.display()))?;
+    Ok((kind, bytes))
+}
+
+fn kind(bytes: &[u8]) -> Option<&'static str> {
+    Some(match bytes {
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "png",
         [0xff, 0xd8, 0xff, ..] => "jpeg",
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "gif",
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "webp",
-        _ => anyhow::bail!("{} is no PNG, JPEG, GIF or WebP image", path.display()),
-    };
-    Ok((kind, bytes))
+        _ => return None,
+    })
+}
+
+/// What stands for an image in the text of a message.
+pub fn mark(n: usize) -> String { format!("[Image #{n}]") }
+
+/// The numbers of the marks in a text, each once.
+pub fn marks(text: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    for part in text.split("[Image #").skip(1) {
+        let number = part.split_once(']').and_then(|(number, _)| number.parse().ok());
+        if let Some(n) = number.filter(|n| !found.contains(n)) { found.push(n); }
+    }
+    found
 }
 
 fn base64(bytes: &[u8]) -> String {

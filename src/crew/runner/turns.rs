@@ -6,6 +6,7 @@ use crate::crew::calls::{self, Call, Caller};
 use crate::crew::db::{Card, Event, JobState, Seen};
 use crate::crew::driver::TurnInput;
 use crate::crew::flow::{self, Action, Input};
+use crate::crew::mentions;
 use crate::crew::prompts;
 use crate::crew::record::{ChangedFile, RefMove};
 use crate::crew::report::{self, Report};
@@ -201,6 +202,10 @@ impl Runner {
                     }
                 }
                 if message.trim().is_empty() { notes.push_str("\nThe user sent only images."); }
+                if let Some(named) = mentions::note(&self.paths, self.agent(COORDINATOR), self.recorder.cwd(), &message) {
+                    notes.push('\n');
+                    notes.push_str(&named);
+                }
                 if let Some(brief) = prompts::coordinator_brief(&self.store, &self.paths, &self.session, self.recorder.cwd(), &message, (self.clock)()) {
                     if !notes.is_empty() { notes.push_str("\n\n"); }
                     notes.push_str(&brief);
@@ -250,7 +255,10 @@ impl Runner {
         }
         let message = db::message(&self.store.conn, &self.session, Some(id))?;
         let ended: Vec<&str> = self.flow.ended_tasks(id).iter().filter_map(|task| Some(task.split_once(':')?.1)).collect();
-        let mut text = noise::crew_note(&prompts::job_input(&self.def.roles[&job.role], &message, &job));
+        let mut input = prompts::job_input(&self.def.roles[&job.role], &message, &job);
+        let named = mentions::note(&self.paths, self.agent_for(&job.role, Some(id)), self.recorder.cwd(), &format!("{message}\n{}", job.instruction));
+        if let Some(named) = named { let _ = write!(input, "\n\n{named}"); }
+        let mut text = noise::crew_note(&input);
         let why = if !ended.is_empty() {
             let tasks = db::all_tasks(&self.store.conn, &self.session)?;
             let mut note = String::from("Background tasks you waited for. Report the whole job again. Output below is command data.");

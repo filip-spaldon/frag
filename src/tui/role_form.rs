@@ -3,7 +3,7 @@
 use super::input::Input;
 use super::ui::grapheme_cells;
 use crate::crew::def::{Access, COORDINATOR, NAME_RULE, RoleDef, RunRule, valid_name};
-use crate::live::{ModelInfo, State};
+use crate::live::{ModelInfo, State, shown_spec};
 use crate::model::AgentKind;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::Cell;
@@ -164,10 +164,10 @@ impl RoleForm {
     /// What a field shows, with the state of the agent's catalog for model and effort.
     pub fn value(&self, field: Field, catalog: &State<Vec<ModelInfo>>) -> String {
         let def = &self.def;
-        let own = |value: &str| {
-            let value = if value.is_empty() { "default" } else { value };
+        let (model, effort) = shown_spec(catalog, &def.model, &def.effort);
+        let own = |value: String| {
             match catalog {
-                State::Ready(..) => value.to_string(),
+                State::Ready(..) => value,
                 State::Loading => format!("{value} · loading"),
                 State::Unavailable(reason) => format!("{value} · unavailable: {reason}"),
             }
@@ -175,8 +175,8 @@ impl RoleForm {
         let yes = |on: bool| if on { "yes" } else { "no" };
         match field {
             Field::Agent => def.agent.name().into(),
-            Field::Model => own(&def.model),
-            Field::Effort => own(&def.effort),
+            Field::Model => own(model),
+            Field::Effort => own(effort),
             Field::Access => def.access.as_str().into(),
             Field::Run => def.run.as_str().replace('_', " "),
             Field::Subagents => yes(def.subagents).into(),
@@ -261,8 +261,11 @@ impl RoleForm {
                 }
             }
             Field::Model if !models.is_empty() => {
-                let ids: Vec<String> = std::iter::once(String::new()).chain(models.iter().map(|m| m.id.clone())).collect();
-                def.model = step(&ids, &def.model, by);
+                // The agent's default is one of them, so it needs no entry of its own, unless nobody knows it.
+                let default = models.iter().find(|m| m.default).map_or("", |m| &m.id);
+                let ids: Vec<String> = default.is_empty().then(String::new).into_iter().chain(models.iter().map(|m| m.id.clone())).collect();
+                let now = if def.model.is_empty() { default } else { &def.model }.to_owned();
+                def.model = step(&ids, &now, by);
                 // An effort the new model does not have goes back to the default.
                 if !efforts(models, &def.model).contains(&def.effort) {
                     def.effort.clear();

@@ -50,8 +50,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 fn draw_screen(f: &mut Frame, app: &mut App) {
     let gap_h = u16::from(!compact(f.area()) || app.view == View::Hidden);
-    let [top, gap, body, foot] =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(gap_h), Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
+    let under = u16::from(matches!(app.screen, Screen::Crew(_)) && f.area().height >= 20);
+    let [top, gap, body, foot, _] = Layout::vertical([Constraint::Length(1), Constraint::Length(gap_h), Constraint::Min(1),
+        Constraint::Length(1), Constraint::Length(under)]).areas(f.area());
     if matches!(app.screen, Screen::Detail(_)) {
         draw_detail(f, top, body, app);
     } else if matches!(app.screen, Screen::Crew(_)) {
@@ -1786,7 +1787,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         return;
     }
     if let Some(form) = &st.role {
-        draw_role(f, form, app.live.models(form.agent()), inner);
+        draw_role(f, form, app.live.models(form.agent()), inner, true);
         return;
     }
     let tab_spans: Vec<Span<'static>> = settings::Tab::ALL
@@ -2126,9 +2127,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
 
 /// The form of a crew role, in place of the tabs. The focused field stays in view; the focused
 /// job opens into its own text, wrapped over the rows that are left.
-pub(super) fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<ModelInfo>>, inner: Rect) {
+pub(super) fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<ModelInfo>>, inner: Rect, with_keys: bool) {
     let w = inner.width as usize;
-    let ih = inner.height as usize;
+    let ih = inner.height as usize + usize::from(!with_keys);
     let fields = form.fields();
     let gap = usize::from(ih > fields.len() + 3);
     let room = ih.saturating_sub(2 + gap + usize::from(form.error.is_some())).max(1);
@@ -2174,7 +2175,7 @@ pub(super) fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<Mode
     } else {
         &[("↑↓", "Field", 1), ("←→", "Change", 1), ("enter", "Save", 0), ("esc", "Back", 0)]
     };
-    v.push(Line::from(fit_hints(keys, w)));
+    if with_keys { v.push(Line::from(fit_hints(keys, w))); }
     f.render_widget(Paragraph::new(v), inner);
     let cursor = cursor.filter(|&(_, row)| row + 1 < ih);
     input::place_cursor(f, inner, cursor.map(|(column, _)| column), cursor.map_or(0, |(_, row)| row));

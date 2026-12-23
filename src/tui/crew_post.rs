@@ -1,7 +1,9 @@
 //! What is on its way to a crew, and what did not get there. It belongs to the crew: a window that closes leaves it behind.
 
 use crate::crew::db::{Command, Decision};
-use std::collections::VecDeque;
+use crate::crew::images::marks;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 
 /// A text of the user that nobody got.
 pub(super) struct Draft {
@@ -10,15 +12,18 @@ pub(super) struct Draft {
     pub refuses: Option<i64>,
     /// It is a message whatever it begins with, no command.
     pub literal: bool,
+    /// What the marks in the text stand for.
+    pub images: BTreeMap<usize, PathBuf>,
 }
 
 impl Draft {
     /// What the user typed of a command, if anything.
     fn of(command: Command) -> Option<Self> {
         match command {
-            Command::Message(text) => Some(Self { literal: text.starts_with('/'), text, refuses: None }),
-            Command::RunCommand { typed: Some(text), .. } => Some(Self { text, refuses: None, literal: false }),
-            Command::Decide { request, decision: Decision::Deny { reason }, .. } if !reason.is_empty() => Some(Self { text: reason, refuses: Some(request), literal: false }),
+            Command::Message(text) => Some(Self { literal: text.starts_with('/'), text, refuses: None, images: BTreeMap::new() }),
+            Command::Images { text, images } => Some(Self { literal: text.starts_with('/'), images: marks(&text).into_iter().zip(images).collect(), text, refuses: None }),
+            Command::RunCommand { typed: Some(text), .. } => Some(Self { text, refuses: None, literal: false, images: BTreeMap::new() }),
+            Command::Decide { request, decision: Decision::Deny { reason }, .. } if !reason.is_empty() => Some(Self { text: reason, refuses: Some(request), literal: false, images: BTreeMap::new() }),
             _ => None,
         }
     }

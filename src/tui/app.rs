@@ -3662,7 +3662,7 @@ impl App {
         if let Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) = &self.dialog {
             need.models.push(form.agent());
         }
-        if let Screen::Crew(window) = &self.screen { need.models.extend(window.form_agent()); }
+        if let Screen::Crew(window) = &self.screen { need.models.extend(window.model_agents().into_iter().filter(|agent| enabled.contains(agent))); }
         need.quota.retain(|agent| enabled.contains(agent));
         self.live.tick(&self.ctx.paths, &self.ctx.cfg, &need, now);
         if let State::Ready(models, _) = self.live.models(agy) {

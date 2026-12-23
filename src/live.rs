@@ -45,6 +45,38 @@ pub struct ModelInfo {
     pub default_effort: Option<String>,
 }
 
+/// `opus-5.6` for `claude-opus-5-6`. The names of the other agents are short and whole already.
+pub fn short_model(id: &str) -> String {
+    let Some(name) = id.strip_prefix("claude-") else { return id.into() };
+    let (name, more) = name.split_at(name.find('[').unwrap_or(name.len()));
+    let mut parts: Vec<&str> = name.split('-').collect();
+    let number = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if parts.len() > 1 { parts.pop_if(|part| number(&&**part) && part.len() == 8); }
+    let words = parts.iter().rposition(|part| !number(part)).map_or(0, |at| at + 1);
+    let version = parts.split_off(words).join(".");
+    let name = parts.into_iter().chain(Some(version.as_str()).filter(|version| !version.is_empty())).collect::<Vec<_>>().join("-");
+    name + more
+}
+
+/// The model and the effort of a role as they are shown: the model behind a short name or the default, and in
+/// brackets the effort the agent takes when none is set.
+pub fn shown_spec(catalog: &State<Vec<ModelInfo>>, model: &str, effort: &str) -> (String, String) {
+    let models: &[ModelInfo] = if let State::Ready(models, _) = catalog { models } else { &[] };
+    let found = models.iter().find(|known| if model.is_empty() { known.default } else { known.id == model });
+    let name = match found {
+        Some(known) => short_model(if known.resolved.is_empty() { &known.id } else { &known.resolved }),
+        None if model.is_empty() => "default".into(),
+        None => short_model(model),
+    };
+    let default = found.and_then(|known| known.default_effort.as_ref().filter(|effort| known.efforts.contains(effort)));
+    let effort = match default {
+        _ if !effort.is_empty() => effort.into(),
+        Some(default) => format!("default ({default})"),
+        None => "default".into(),
+    };
+    (name, effort)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum State<T> {
     Loading,

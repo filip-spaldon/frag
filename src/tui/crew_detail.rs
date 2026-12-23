@@ -1,30 +1,37 @@
 //! Everything of a turn or a job, behind `enter`: progress texts, reports, commands.
 
-use super::crew_talk::{Item, marked, points, role_name, ruled, span, status, strings, time, yours};
+use super::crew_talk::{Item, images, marked, points, role_name, ruled, span, status, strings, time, yours};
 use super::markdown;
 use super::theme::{self, accent, bold, dim, err, plain, warn};
 use super::ui::plural;
 use crate::cli::plain as printable;
 use crate::crew::JobId;
 use crate::crew::db::{Event, Kind};
-use crate::crew::def::COORDINATOR;
+use crate::crew::def::{COORDINATOR, RoleDef};
 use crate::crew::view::View;
 use ratatui::text::{Line, Span};
 
+/// Names the model and the effort of a role.
+type Shown<'a> = &'a dyn Fn(&RoleDef) -> (String, String);
+
 struct Page<'a> {
     view: &'a View,
+    shown: Shown<'a>,
     width: usize,
     lines: Vec<Line<'static>>,
     /// Whose words the last lines are.
     speaker: Option<String>,
 }
 
-pub(super) fn lines(view: &View, item: Item, width: usize) -> Vec<Line<'static>> {
-    let mut page = Page { view, width, lines: Vec::new(), speaker: None };
+pub(super) fn lines(view: &View, item: Item, width: usize, shown: Shown) -> Vec<Line<'static>> {
+    let mut page = Page { view, shown, width, lines: Vec::new(), speaker: None };
     match item {
         Item::Turn(at) => {
             let Some(turn) = view.turns.get(at) else { return Vec::new() };
-            for message in &turn.messages { page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX)); }
+            for message in &turn.messages {
+                page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX));
+                page.lines.extend(images(&message.text, &message.images, width).into_iter().map(|(line, _)| line));
+            }
             for event in &turn.events { page.event(event); }
         }
         Item::Open(0) => page.coordinator(),
@@ -49,7 +56,8 @@ impl Page<'_> {
             head.push(Span::styled(format!(" · {}", agent.name()), theme::agent(agent)));
         }
         if let Some(role) = role.filter(|role| actual.is_none_or(|agent| agent == role.agent)) {
-            let set = [&role.model, &role.effort].into_iter().filter(|text| !text.is_empty());
+            let (model, effort) = (self.shown)(role);
+            let set = [model, effort].into_iter().filter(|text| text != "default");
             head.extend(set.map(|text| Span::styled(format!(" · {text}"), dim())));
         }
         self.lines.push(Line::from(head));

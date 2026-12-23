@@ -6,6 +6,7 @@ mod crew_card;
 mod crew_changes;
 mod crew_detail;
 mod crew_input;
+mod crew_names;
 mod crew_post;
 mod crew_roles;
 mod crew_talk;
@@ -14,6 +15,8 @@ mod input;
 mod markdown;
 mod mouse;
 mod open_dialog;
+mod paste;
+mod pictures;
 mod role_form;
 mod selection;
 pub mod theme;
@@ -64,11 +67,19 @@ fn enter(term: Option<&mut Term>) -> Result<()> {
     if let Some(t) = term {
         t.clear()?;
     }
+    pictures::forget();
     Ok(())
 }
 
 fn draw(term: &mut Term, app: &mut App) -> Result<()> {
-    term.draw(|f| ui::draw(f, app))?;
+    pictures::begin();
+    // A terminal needs an image before the text that names it.
+    let mut sent = Ok(());
+    term.draw(|f| {
+        ui::draw(f, app);
+        sent = pictures::send(&mut stdout().lock());
+    })?;
+    sent?;
     Ok(())
 }
 

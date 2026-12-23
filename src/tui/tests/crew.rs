@@ -748,15 +748,160 @@ fn a_long_conversation_scrolls_and_stays_at_its_end() {
     }
     let out = c.see(80, 20);
     assert!(out.contains("answer 59.") && !out.contains("answer 50."), "{out}");
-    c.key(KeyCode::PageUp);
-    c.key(KeyCode::PageUp);
+    for _ in 0..3 { c.key(KeyCode::PageUp); }
     let out = c.see(80, 20);
-    assert!(!out.contains("answer 59.") && out.contains("answer 49."), "{out}");
+    assert!(!out.contains("answer 59.") && out.contains("answer 50."), "{out}");
     // What comes in does not move what the user reads.
     c.asks("one more");
     assert_eq!(c.see(80, 20), out);
-    for _ in 0..3 { c.key(KeyCode::PageDown); }
+    for _ in 0..4 { c.key(KeyCode::PageDown); }
     assert!(c.see(80, 20).contains("❯ one more"));
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x07\x80\0\0\x04\x38\x08\x02\0\0\0\0\0\0\0";
+
+/// Until a thread has brought what the window waits for.
+fn until(c: &mut Crew, what: &str, met: impl Fn(&str) -> bool) -> String {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        c.f.app.tick_crew();
+        let out = render(&mut c.f.app, 100, 30);
+        if met(&out) { return out; }
+        assert!(Instant::now() < end, "{what}:\n{out}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn line(c: &Crew) -> String { if let Screen::Crew(window) = &c.f.app.screen { window.input.text().into() } else { String::new() } }
+
+fn ctrl_v(c: &mut Crew) { c.f.app.on_key(crossterm::event::KeyEvent::new(KeyCode::Char('v'), crossterm::event::KeyModifiers::CONTROL)); }
+
+fn clip(c: &mut Crew, clip: anyhow::Result<super::super::paste::Clip>) {
+    let clip = clip.map_err(|e| e.to_string());
+    c.f.app.crew_calls.clipboard = std::sync::Arc::new(move || clip.clone().map_err(anyhow::Error::msg));
+}
+
+#[test]
+fn at_names_a_skill_or_a_path_in_the_middle_of_a_text() {
+    let mut c = crew();
+    std::fs::create_dir_all(c.folder.join("src/parts")).unwrap();
+    std::fs::write(c.folder.join("src/main.rs"), "").unwrap();
+    let skill = c.f.app.ctx.paths.home.join(".claude/skills/omarchy");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\nname: omarchy\ndescription: The desktop\n---\n").unwrap();
+    type_str(&mut c.f.app, "use @oma");
+    let out = until(&mut c, "the skill", |out| out.contains("The desktop"));
+    assert!(out.contains("❯ omarchy") && out.contains("enter Take") && out.contains("tab Complete"), "{out}");
+    c.key(KeyCode::Enter);
+    assert_eq!(line(&c), "use @omarchy ");
+    c.told_nothing();
+    // Into a folder and on.
+    type_str(&mut c.f.app, "in @sr");
+    until(&mut c, "the folder", |out| out.contains("src/"));
+    c.key(KeyCode::Tab);
+    assert_eq!(line(&c), "use @omarchy in @src/");
+    until(&mut c, "its files", |out| out.contains("src/main.rs") && out.contains("src/parts/"));
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Tab);
+    assert_eq!(line(&c), "use @omarchy in @src/main.rs ");
+    // Whole already: enter sends it.
+    c.key(KeyCode::Backspace);
+    until(&mut c, "the file", |out| out.contains("src/main.rs") && out.contains("enter Send"));
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Message("use @omarchy in @src/main.rs".into()));
+    // Nothing by that name is no obstacle, and esc closes only the list.
+    type_str(&mut c.f.app, "@");
+    until(&mut c, "the list", |out| out.contains("❯ omarchy"));
+    c.key(KeyCode::Esc);
+    let out = c.see(100, 30);
+    assert!(matches!(c.f.app.screen, Screen::Crew(_)) && !out.contains("The desktop"), "{out}");
+    type_str(&mut c.f.app, "nobody");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Message("@nobody".into()));
+}
+
+#[test]
+fn an_image_from_the_clipboard_goes_with_its_message() {
+    use super::super::paste::Clip;
+    let mut c = crew();
+    clip(&mut c, Ok(Clip::Image(PNG.into())));
+    type_str(&mut c.f.app, "look at ");
+    ctrl_v(&mut c);
+    until(&mut c, "the image", |out| out.contains("[Image #1]"));
+    // A terminal pastes an empty text for an image.
+    c.f.app.on_paste("");
+    until(&mut c, "the second image", |out| out.contains("[Image #2]"));
+    assert_eq!(line(&c), "look at [Image #1] [Image #2] ");
+    // The mark goes as a whole, and its image with it.
+    c.key(KeyCode::Backspace);
+    c.key(KeyCode::Backspace);
+    assert_eq!(line(&c), "look at [Image #1] ");
+    type_str(&mut c.f.app, "please");
+    super::super::pictures::turn_on(true);
+    c.key(KeyCode::Enter);
+    let out = render(&mut c.f.app, 100, 30);
+    assert!(out.contains("└ [Image #1]") && out.contains("╭────") && !out.contains("[Image #2]"), "{out}");
+    super::super::pictures::turn_on(false);
+    let Command::Images { text, images } = c.told() else { panic!("no image was sent") };
+    assert_eq!((text.as_str(), images.len()), ("look at [Image #1] please", 1));
+    assert_eq!(std::fs::read(&images[0]).unwrap(), PNG);
+    let takes = c.write(Entry::new(Kind::User, &text).with(json!({"images": images})));
+    c.turn("coordinator", None, json!({"takes": takes, "message": text}));
+    let out = c.see(100, 30);
+    assert!(out.contains("└ [Image #1]") && !out.contains("╭────"), "{out}");
+    // One number for one image in the whole conversation. A command takes none, and text is text.
+    type_str(&mut c.f.app, "/stop ");
+    ctrl_v(&mut c);
+    until(&mut c, "the next image", |out| out.contains("[Image #2]"));
+    c.key(KeyCode::Enter);
+    assert!(render(&mut c.f.app, 100, 30).contains("a command takes no image"));
+    c.told_nothing();
+    c.f.app.on_key(crossterm::event::KeyEvent::new(KeyCode::Char('u'), crossterm::event::KeyModifiers::CONTROL));
+    clip(&mut c, Ok(Clip::Text("two\nlines".into())));
+    ctrl_v(&mut c);
+    until(&mut c, "the text", |out| out.contains("lines"));
+    assert_eq!(line(&c), "two\nlines");
+    clip(&mut c, Err(anyhow::anyhow!("the clipboard is empty")));
+    ctrl_v(&mut c);
+    until(&mut c, "the error", |out| out.contains("the clipboard is empty"));
+}
+
+#[test]
+fn loaded_skills_stand_below_the_message() {
+    let mut c = crew();
+    let turn = c.asks("make it pretty");
+    c.write(Entry::new(Kind::Tool, "omarchy").role("coordinator").parent(turn).with(json!({"id": "1", "name": "Skill"})));
+    c.write(Entry::new(Kind::Tool, "sed -n 1,80p '/home/x/.agents/skills/frontend-design/SKILL.md'").role("executor").parent(turn).with(json!({"id": "2", "name": "shell"})));
+    c.write(Entry::new(Kind::Tool, "omarchy").role("executor").parent(turn).with(json!({"id": "3", "name": "Skill"})));
+    c.write(Entry::new(Kind::Tool, "find . -name SKILL.md").role("executor").parent(turn).with(json!({"id": "4", "name": "shell"})));
+    let out = c.see(100, 30);
+    assert!(out.contains("└ Skills: omarchy, frontend-design (Executor)"), "{out}");
+}
+
+#[test]
+fn usage_of_every_agent_opens_over_the_crew() {
+    let mut c = crew();
+    type_str(&mut c.f.app, "/usage");
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 40);
+    assert!(out.contains("Usage") && ["Claude", "Codex"].iter().all(|agent| out.contains(agent)), "{out}");
+    c.key(KeyCode::Esc);
+    assert!(c.f.app.dialog.is_none() && matches!(c.f.app.screen, Screen::Crew(_)) && line(&c).is_empty());
+}
+
+#[test]
+fn the_keys_stand_at_the_bottom_and_the_line_apart() {
+    let mut c = crew();
+    c.asks_for("executor", "cargo install --path .", false);
+    let out = c.see(100, 30);
+    let rows: Vec<&str> = out.lines().collect();
+    let at = |text: &str| rows.iter().rposition(|row| row.contains(text)).unwrap_or_else(|| panic!("no {text}:\n{out}"));
+    let line = at(" ❯");
+    assert!(rows[line - 1].starts_with("────") && at("cargo install") < line - 1, "{out}");
+    assert_eq!((at("Commands"), rows[line + 1].trim(), rows[29].trim()), (28, "", ""), "{out}");
+    // Every row counts in a small window.
+    let out = c.see(100, 11);
+    assert!(out.lines().last().unwrap().contains("Commands") || out.lines().last().unwrap().contains("Whole question"), "{out}");
 }
 
 #[test]
@@ -1098,11 +1243,11 @@ fn roles_change_agent_model_and_effort() {
     let out = c.see(100, 40);
     assert!(out.contains("▌ Coordinator") && out.contains("for this crew only") && out.contains("enter Change") && !out.contains("Turn off"), "{out}");
     c.key(KeyCode::Down);
-    assert!(c.see(100, 40).contains("▌ Executor     Codex   model: default"));
+    assert!(c.see(100, 40).contains("▌ Executor     Codex   model: default · effort: default"));
     c.key(KeyCode::Enter);
     let out = c.see(100, 40);
     assert!(out.contains("executor · crew default (only this one)") && out.contains("Save"), "{out}");
-    let agent = |c: &Crew| if let Screen::Crew(window) = &c.f.app.screen { window.form_agent() } else { None };
+    let agent = |c: &Crew| if let Screen::Crew(window) = &c.f.app.screen { window.model_agents().first().copied() } else { None };
     for _ in 0..3 { if agent(&c) != Some(AgentKind::Claude) { c.key(KeyCode::Right); } }
     assert_eq!(agent(&c), Some(AgentKind::Claude));
     catalog(&mut c.f.app, AgentKind::Claude);
@@ -1338,6 +1483,31 @@ fn screens() {
     shoot(&mut c, "commands", 100, 26);
     c.key(KeyCode::Esc);
     c.key(KeyCode::Backspace);
+    for folder in ["src", "test"] { std::fs::create_dir_all(c.folder.join(folder)).unwrap(); }
+    std::fs::write(c.folder.join("server.js"), "").unwrap();
+    for (name, about) in [("omarchy", "Customize the Omarchy desktop"), ("frontend-design", "Guidance for distinctive visual design")] {
+        let skill = c.f.app.ctx.paths.home.join(".claude/skills").join(name);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), format!("---\nname: {name}\ndescription: {about}\n---\n")).unwrap();
+    }
+    type_str(&mut c.f.app, "uprav vzhlad podla @");
+    until(&mut c, "the names", |out| out.contains("omarchy") && out.contains("src/"));
+    shoot(&mut c, "names", 100, 26);
+    type_str(&mut c.f.app, "fr");
+    c.key(KeyCode::Tab);
+    clip(&mut c, Ok(super::super::paste::Clip::Image(PNG.into())));
+    ctrl_v(&mut c);
+    until(&mut c, "the image", |out| out.contains("[Image #1]"));
+    super::super::pictures::turn_on(true);
+    c.key(KeyCode::Enter);
+    let Command::Images { text, images } = c.told() else { panic!("no image was sent") };
+    let takes = c.write(Entry::new(Kind::User, &text).with(json!({"images": images})));
+    let turn = c.turn("coordinator", None, json!({"takes": takes, "message": text}));
+    c.write(Entry::new(Kind::Tool, "frontend-design").role("coordinator").parent(turn).with(json!({"id": "1", "name": "Skill"})));
+    c.answers(turn, "Vzhlad som upravil podla obrazka.");
+    c.see(100, 30);
+    shoot(&mut c, "image", 100, 30);
+    super::super::pictures::turn_on(false);
     type_str(&mut c.f.app, "/mode");
     c.key(KeyCode::Enter);
     shoot(&mut c, "mode", 100, 26);
@@ -1387,8 +1557,16 @@ fn screens() {
     shoot(&mut c, "undo", 100, 18);
 
     let mut c = with_roles();
+    let fake = crate::live::tests::Fake::default();
+    let model = |id: &str, resolved: &str, default, effort: &str| crate::live::ModelInfo { id: id.into(), resolved: resolved.into(), default,
+        efforts: ["low", "medium", "high"].map(String::from).into(), default_effort: Some(effort.into()), ..Default::default() };
+    let known = [(AgentKind::Claude, vec![model("opus", "claude-opus-5-6", true, "high"), model("sonnet", "claude-sonnet-5-6", false, "high")]),
+        (AgentKind::Codex, vec![model("gpt-6.2-sol", "", true, "low")]), (AgentKind::Agy, vec![model("gemini-3.8-pro", "", true, "high")])];
+    fake.catalogs.lock().unwrap().extend(known);
+    c.f.app.live = crate::live::Live::with(std::sync::Arc::new(fake));
+    for agent in AgentKind::ALL { catalog(&mut c.f.app, agent); }
     c.runner.rename_session(&c.sid, "todo stranka").unwrap();
-    shoot(&mut c, "roles", 100, 16);
+    shoot(&mut c, "roles", 100, 18);
     c.key(KeyCode::Down);
     let mut next = CrewDef::built_in().roles["executor"].clone();
     (next.agent, next.model, next.effort) = (AgentKind::Claude, "opus".into(), "high".into());
@@ -1397,6 +1575,15 @@ fn screens() {
     c.key(KeyCode::Enter);
     shoot(&mut c, "role-form", 100, 18);
     c.key(KeyCode::Esc);
+    c.key(KeyCode::Esc);
+    type_str(&mut c.f.app, "/usage");
+    c.key(KeyCode::Enter);
+    let end = Instant::now() + Duration::from_secs(5);
+    while AgentKind::ALL.into_iter().any(|agent| matches!(c.f.app.live.quota(agent), crate::live::State::Loading)) && Instant::now() < end {
+        c.f.app.tick_live(crate::model::now_ms());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shoot(&mut c, "usage", 100, 34);
     c.key(KeyCode::Esc);
     does(&mut c, db::State::Works);
     c.key(KeyCode::Esc);

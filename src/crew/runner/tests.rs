@@ -364,6 +364,19 @@ fn images_go_with_their_message_as_private_copies() {
 }
 
 #[test]
+fn the_agents_are_told_what_an_at_means() {
+    let mut crew = Crew::new();
+    fs::create_dir_all(crew.project.join("src")).unwrap();
+    crew.agents.turn(COORDINATOR, [done("Fine.")]);
+    crew.agents.turn(COORDINATOR, [done("Fine.")]);
+    crew.say("look at @src");
+    crew.say("ask me@example.com");
+    let sent: Vec<String> = crew.agents.world().sent.iter().map(|(_, turn)| turn.text.clone()).collect();
+    assert!(sent[0].starts_with("look at @src\n") && sent[0].contains(&format!("- folder {}", crew.project.join("src").display())), "{}", sent[0]);
+    assert!(!sent[1].contains("named with @"), "{}", sent[1]);
+}
+
+#[test]
 fn only_a_silent_turn_is_a_stall() {
     let tool = |end: bool| Step::Event(if end { DriverEvent::ToolEnd { id: "1".into(), ok: true, summary: String::new() } }
         else { DriverEvent::ToolStart { id: "1".into(), name: "Bash".into(), summary: "cargo test".into() } });

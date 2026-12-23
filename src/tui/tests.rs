@@ -2952,7 +2952,7 @@ fn crew_role_form_takes_models_and_efforts_from_the_agent() {
     catalog(&mut f.app, AgentKind::Codex);
     // Model, then the efforts of that model.
     f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Right));
+    assert!(render(&mut f.app, 120, 30).contains("gpt-a"), "the default has its name");
     f.app.on_key(code(KeyCode::Right));
     f.app.on_key(code(KeyCode::Down));
     f.app.on_key(code(KeyCode::Right));

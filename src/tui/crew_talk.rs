@@ -1,16 +1,18 @@
 //! The conversation of a crew as rows: one answer per turn, the roles only as lines below it.
 
-use super::markdown;
+use super::{markdown, pictures};
 use super::theme::{self, accent, bold, dim, err, ok, plain, warn};
 use super::ui::{head_fit, wrap_line};
 use crate::cli::plain as printable;
 use crate::crew::db::{Event, JobState, Kind, State, Task, TaskState};
 use crate::crew::def::CrewDef;
+use crate::crew::images::{mark, marks};
 use crate::crew::view::{Job, Turn, View};
 use crate::crew::{JobId, Tokens};
 use crate::model::now_ms;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
 /// Rows of a long message of the user; the detail has all of it.
@@ -32,7 +34,7 @@ pub(super) enum Item {
 pub(super) struct Row {
     pub line: Line<'static>,
     pub item: Option<Item>,
-    /// Its text changes by itself, so it is not part of a selection.
+    /// Its text changes by itself or is none, so it is not part of a selection.
     pub live: bool,
 }
 
@@ -114,8 +116,13 @@ impl Rows<'_> {
         let item = Some(Item::Turn(at));
         for message in &turn.messages {
             self.add(item, yours(&message.text, theme::chat_text(), self.width, MESSAGE));
+            self.images(item, &message.text, &message.images);
             if message.dropped { self.add(item, [Line::styled("  not sent: the crew was stopped", dim())]); }
         }
+        let skills = turn.skills().into_iter().map(|(name, role)| {
+            if role == crate::crew::def::COORDINATOR { name.to_owned() } else { format!("{name} ({})", role_name(role)) }
+        }).collect::<Vec<_>>().join(", ");
+        if !skills.is_empty() { self.text(item, "  └ ", &format!("Skills: {skills}"), dim(), 2); }
         // What waits says so right below the message.
         if answer.is_some() || turn.taken { self.gap(); }
         if let Some(event) = answer {
@@ -134,6 +141,10 @@ impl Rows<'_> {
         }
         if !turn.jobs.is_empty() { self.gap(); }
         self.jobs(turn);
+    }
+
+    fn images(&mut self, item: Option<Item>, text: &str, paths: &[PathBuf]) {
+        self.rows.extend(images(text, paths, self.width).into_iter().map(|(line, live)| Row { line, item, live }));
     }
 
     fn jobs(&mut self, turn: &Turn) {
@@ -235,6 +246,21 @@ pub(super) fn yours(text: &str, style: Style, width: usize, most: usize) -> Vec<
     marked("❯ ", text, style, width, most).into_iter().map(|line| line.style(theme::chat_user())).collect()
 }
 
+/// The images of a message below it, each with its picture where the terminal draws them, and whether a line is of that.
+pub(super) fn images(text: &str, paths: &[PathBuf], width: usize) -> Vec<(Line<'static>, bool)> {
+    let marks = marks(text);
+    let mut lines = Vec::new();
+    for (at, path) in paths.iter().enumerate() {
+        lines.push((Line::styled(format!("  └ {}", mark(marks.get(at).copied().unwrap_or(at + 1))), dim()), false));
+        let Some(picture) = pictures::framed(path, width.saturating_sub(4)) else { continue };
+        lines.extend(picture.into_iter().map(|mut line| {
+            line.spans.insert(0, Span::raw("    "));
+            (line, true)
+        }));
+    }
+    lines
+}
+
 /// A head with a line up to what stands at its end.
 pub(super) fn ruled(mut head: Vec<Span<'static>>, end: &str, width: usize) -> Line<'static> {
     let used: usize = head.iter().map(Span::width).sum();
@@ -262,13 +288,14 @@ pub(super) fn marked(mark: &str, text: &str, style: Style, width: usize, most: u
 }
 
 /// The conversation in rows of `width`. `word`: the crew's state. `alive`: it has a process. `waiting`: messages on their way to the crew.
-pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = &'a str>, width: usize) -> Vec<Row> {
+pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = (&'a str, &'a [PathBuf])>, width: usize) -> Vec<Row> {
     let mut rows = Rows { view, width, rows: Vec::new() };
     for (at, turn) in view.turns.iter().enumerate() { rows.turn(at, turn); }
     let last = view.turns.last().and_then(|turn| turn.messages.last()).map(|message| message.text.as_str());
-    for text in waiting.filter(|text| Some(*text) != last) {
+    for (text, images) in waiting.filter(|(text, _)| Some(*text) != last) {
         rows.gap();
         rows.add(None, yours(text, dim(), width, MESSAGE));
+        rows.images(None, text, images);
     }
     if rows.rows.is_empty() && matches!(word, "idle" | "") {
         rows.text(None, "  ", "Write what you want done. Small things the Coordinator does itself, larger work goes to the roles.", dim(), usize::MAX);

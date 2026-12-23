@@ -1245,6 +1245,25 @@ fn native_codex_choice(paths: &Paths) -> Option<(Option<String>, Option<String>,
     model.is_some().then(|| (model, get("model_reasoning_effort"), ms))
 }
 
+/// The model and the effort the user has set in Claude Code or Codex itself.
+pub fn own_choice(paths: &Paths, agent: AgentKind) -> (Option<String>, Option<String>) {
+    let root = paths.agent_root(agent);
+    let read = |file: &str| fs::read_to_string(root.join(file)).ok();
+    let set = |value: Option<&str>| value.filter(|value| !value.is_empty()).map(str::to_owned);
+    match agent {
+        AgentKind::Claude => {
+            let doc: serde_json::Value = read("settings.json").and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+            (set(doc["model"].as_str()), set(doc["effortLevel"].as_str()))
+        }
+        AgentKind::Codex => {
+            let table: toml::Table = read("config.toml").and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+            let get = |key: &str| set(table.get(key).and_then(toml::Value::as_str));
+            (get("model"), get("model_reasoning_effort"))
+        }
+        AgentKind::Agy => (None, None),
+    }
+}
+
 /// The model label and modification time (ms) of Agy's settings.
 pub fn agy_label(paths: &Paths) -> Option<(String, i64)> {
     let file = paths.agent_root(AgentKind::Agy).join("antigravity-cli/settings.json");

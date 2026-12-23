@@ -62,7 +62,6 @@ const CODEX_INJECTED_PREFIXES: &[&str] = &[
     "<skill>",
     "<image",
     "</image>",
-    "[Image #",
     "<local-command-",
     "<command-message>",
     "<system-reminder>",
@@ -109,6 +108,9 @@ pub fn classify_claude(text: &str) -> Class {
 }
 
 pub fn classify_codex(text: &str) -> Class {
+    // Codex names an image in a block of its own; beside other words the label is the user's.
+    let label = |part: &str| part.strip_prefix("[Image #").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    if text.trim_start().starts_with("[Image #") && text.split(']').map(str::trim).all(|part| part.is_empty() || label(part)) { return Class::Injected; }
     classify_with(text, CODEX_INJECTED_PREFIXES)
 }
 

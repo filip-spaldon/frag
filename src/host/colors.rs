@@ -5,14 +5,17 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// In the order of OSC 10, 11 and 12.
 const OSC: [&[u8]; 3] = [b"\x1b]10;", b"\x1b]11;", b"\x1b]12;"];
-const QUERY: &[u8] = b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b[c";
+/// The last question but one: whether the terminal takes pictures of the kitty protocol. Others ignore it.
+const QUERY: &[u8] = b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
 const SGR_MOUSE: &[u8] = b"\x1b[<";
 const DA: &[u8] = b"\x1b[?";
+const PICTURE: &[u8] = b"\x1b_G";
 
 /// Foreground, background and cursor color; `None` where the terminal did not say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,6 +45,10 @@ impl Colors {
 }
 
 static KNOWN: OnceLock<Colors> = OnceLock::new();
+static PICTURES: AtomicBool = AtomicBool::new(false);
+
+/// The terminal said that it draws pictures.
+pub fn draws_pictures() -> bool { PICTURES.load(Ordering::Relaxed) }
 
 /// What this process's terminal said, nothing before `probe`.
 pub fn known() -> Colors {
@@ -68,6 +75,7 @@ enum Reply {
     Mouse,
     Pending,
     Color(usize, Option<[u8; 3]>),
+    Picture(bool),
     End,
     Input,
 }
@@ -78,7 +86,7 @@ fn color_reply(bytes: &[u8]) -> Option<(usize, &[u8])> {
 }
 
 fn is_reply_prefix(bytes: &[u8]) -> bool {
-    color_reply(bytes).is_some() || bytes.starts_with(DA) || bytes.starts_with(SGR_MOUSE)
+    color_reply(bytes).is_some() || bytes.starts_with(DA) || bytes.starts_with(SGR_MOUSE) || bytes.starts_with(PICTURE)
 }
 
 // Use the same framing on both sides of the raw input / key event boundary.
@@ -102,7 +110,11 @@ fn classify(bytes: &[u8]) -> Reply {
         if body.len() <= 32 && body.iter().all(|b| b.is_ascii_digit() || *b == b';') {
             return Reply::Pending;
         }
-    } else if OSC.iter().any(|osc| osc.starts_with(bytes)) || DA.starts_with(bytes) {
+    } else if let Some(body) = bytes.strip_prefix(PICTURE) {
+        if let Some(said) = body.strip_suffix(b"\x1b\\") { return Reply::Picture(said.ends_with(b";OK")); }
+        let content = body.strip_suffix(b"\x1b").unwrap_or(body);
+        if body.len() <= 256 && content.iter().all(|b| (0x20..=0x7e).contains(b)) { return Reply::Pending; }
+    } else if OSC.iter().any(|osc| osc.starts_with(bytes)) || DA.starts_with(bytes) || PICTURE.starts_with(bytes) {
         return Reply::Pending;
     }
     Reply::Input
@@ -173,6 +185,7 @@ fn step(pending: &mut Vec<u8>, byte: u8, input: &mut Vec<u8>, colors: &mut Color
         }
         Reply::Mouse => {}
         Reply::Color(slot, value) => colors.0[slot] = value,
+        Reply::Picture(yes) => PICTURES.store(yes, Ordering::Relaxed),
         Reply::Input => {
             // Never spill an already-identified color or DA1 reply into user input.
             let was_reply = is_reply_prefix(pending);
@@ -337,7 +350,7 @@ impl LateReplyFilter {
         }
         let start = self.pending.len();
         match (key.code, key.modifiers) {
-            (KeyCode::Char(c @ (']' | '[' | '\\')), KeyModifiers::ALT) => self.pending.extend([27, c as u8]),
+            (KeyCode::Char(c @ (']' | '[' | '\\' | '_')), KeyModifiers::ALT) => self.pending.extend([27, c as u8]),
             (KeyCode::Esc, _) => self.pending.push(27),
             (KeyCode::Char('g'), KeyModifiers::CONTROL) => self.pending.push(7),
             (KeyCode::Char(c), m) if c.is_ascii() && (m - KeyModifiers::SHIFT).is_empty() => self.pending.push(c as u8),
@@ -349,6 +362,10 @@ impl LateReplyFilter {
                 return false;
             }
             Reply::End => { self.held.clear(); return true; }
+            Reply::Picture(yes) => {
+                PICTURES.store(yes, Ordering::Relaxed);
+                self.held.clear();
+            }
             Reply::Mouse | Reply::Color(..) => self.held.clear(),
             Reply::Input => {
                 if was_reply { self.held.clear(); } else { keys.append(&mut self.held); }
@@ -443,7 +460,7 @@ mod tests {
     #[test]
     fn late_replies_at_every_byte_boundary() {
         for end in ["\x07", "\x1b\\"] {
-            let reply = format!("\x1b[<32;24;6M\x1b]11;rgb:aaaa/1234/5678{end}\x1b[?62;4;6c");
+            let reply = format!("\x1b[<32;24;6M\x1b]11;rgb:aaaa/1234/5678{end}\x1b_Gi=31;OK\x1b\\\x1b[?62;4;6c");
             for split in 0..reply.len() {
                 let (rx, mut tx) = io::pipe().unwrap();
                 write!(tx, "x{}", &reply[..split]).unwrap();
@@ -463,7 +480,7 @@ mod tests {
 
     #[test]
     fn an_attach_gets_the_typed_keys_and_not_the_late_answer() {
-        let reply = b"\x1b]11;rgb:aaaa/1234/5678\x07\x1b[?62;4;6c";
+        let reply = b"\x1b]11;rgb:aaaa/1234/5678\x07\x1b_Gi=31;ENOTSUPPORTED:no\x1b\\\x1b[?62;4;6c";
         for split in 1..reply.len() {
             let (rx, mut tx) = io::pipe().unwrap();
             tx.write_all(b"x").unwrap();

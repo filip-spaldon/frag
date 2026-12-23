@@ -6,6 +6,7 @@ use super::theme::{self, accent, bold, dim, warn};
 use crate::crew::db::Command;
 use crate::crew::def::{COORDINATOR, CrewDef, RoleDef, RunRule};
 use crate::crew::view::View;
+use crate::model::AgentKind;
 use anyhow::Result;
 use ratatui::text::{Line, Span};
 use std::collections::BTreeMap;
@@ -40,6 +41,10 @@ impl Row {
     }
 }
 
+impl Row {
+    pub fn agents(&self) -> Vec<AgentKind> { [self.def.agent, self.wanted().0.agent].into() }
+}
+
 /// The Coordinator first, then the others with those that are turned off. `sent`: the commands the crew has not done yet.
 pub(super) fn rows<'a>(view: &View, sent: impl Iterator<Item = &'a Command>) -> Vec<Row> {
     let mut next = view.next_roles.clone();
@@ -61,10 +66,8 @@ pub(super) fn check(view: &View, rows: &[Row], name: &str, role: Option<&RoleDef
     CrewDef { mode: view.def.mode, roles }.validate()
 }
 
-fn or_default(value: &str) -> &str { if value.is_empty() { "default" } else { value } }
-
-/// The lines with the row each belongs to.
-pub(super) fn lines(rows: &[Row], sel: usize, width: usize) -> Vec<(Line<'static>, Option<usize>)> {
+/// The lines with the row each belongs to. `shown` names the model and the effort of a role.
+pub(super) fn lines(rows: &[Row], sel: usize, width: usize, shown: &dyn Fn(&RoleDef) -> (String, String)) -> Vec<(Line<'static>, Option<usize>)> {
     let head = "Changes here are for this crew only. New crews take their roles from the settings.";
     let mut lines: Vec<_> = crew_talk::marked("", head, dim(), width, usize::MAX).into_iter().map(|line| (line, None)).collect();
     lines.push((Line::default(), None));
@@ -76,13 +79,17 @@ pub(super) fn lines(rows: &[Row], sel: usize, width: usize) -> Vec<(Line<'static
         let mut title = vec![mark, Span::styled(format!("{:<names$}", crew_talk::role_name(name)), if row.on { bold() } else { dim() }),
             Span::styled(format!("{:<agents$}", def.agent.name()), if row.on { theme::agent(def.agent) } else { dim() })];
         title.push(if row.on {
-            let spec = format!("model: {} · effort: {}", or_default(&def.model), or_default(&def.effort));
+            let (model, effort) = shown(def);
+            let spec = format!("model: {model} · effort: {effort}");
             Span::raw(super::ui::head_fit(&spec, width.saturating_sub(2 + names + agents)))
         } else { Span::styled("off", warn()) });
         let mut text = vec![Line::from(title)];
         match &row.next {
-            Some(Some(next)) => text.extend(crew_talk::marked("    → ", &format!("{} · model: {} · effort: {}, once its work has ended",
-                next.agent.name(), or_default(&next.model), or_default(&next.effort)), accent(), width, usize::MAX)),
+            Some(Some(next)) => {
+                let (model, effort) = shown(next);
+                let next = format!("{} · model: {model} · effort: {effort}, once its work has ended", next.agent.name());
+                text.extend(crew_talk::marked("    → ", &next, accent(), width, usize::MAX));
+            }
             Some(None) => text.extend(crew_talk::marked("    → ", "off, once its work has ended", accent(), width, usize::MAX)),
             None => {}
         }

@@ -226,6 +226,8 @@ impl Recorder {
             let real = paths::resolved(&self.cwd.join(path));
             let [real] = &real[..] else { return false };
             if self.in_project(real) { return true; }
+            // What someone else wrote during the job is not undone (`undo_of`).
+            if entry.others.contains(real) { return false; }
             let kept = entry.first.get(real).is_some_and(|first| first.as_ref().is_none_or(|seen| seen.oid.is_some() && seen.hidden.is_none() && !seen.is_link()));
             let folder = real.parent().and_then(|folder| std::ffi::CString::new(folder.as_os_str().as_encoded_bytes()).ok());
             kept && !real.is_dir() && !private(real, &self.private) && !leads_into(real, &shared)
@@ -390,6 +392,8 @@ impl Recorder {
         let left = content(&change.after)?;
         store::restore(&path, content(&change.before)?, |file| {
             let unchanged = match &left {
+                // Of content that frag may not keep it knows the size and the time.
+                None if change.after.is_some() => file.symlink_metadata().is_ok_and(|meta| change.after.as_ref().is_some_and(|after| after.is(&meta))),
                 Some((mode, left)) => read_regular(file, left.len() as u64)
                     .is_ok_and(|(meta, bytes)| bytes == *left && (meta.mode() ^ mode) & 0o7777 == 0),
                 None => file.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
@@ -405,7 +409,10 @@ impl Recorder {
 
     fn undo_of(&self, path: &Path, change: &Change, job: &Job, shared: &BTreeSet<PathBuf>) -> Undo {
         if self.in_project(path) { return Undo::No("use git".into()); }
-        if let Some(hidden) = change.hidden() { return Undo::No(hidden.reason().into()); }
+        // Only the new content is missing: the old one can still come back.
+        let replaced = store_allowed(path, path, b"", &self.private) && change.after.as_ref().is_some_and(|after| matches!(after.hidden, Some(Hidden::Secret | Hidden::Large)))
+            && change.before.as_ref().is_none_or(|before| before.oid.is_some() && before.hidden.is_none());
+        if let Some(hidden) = change.hidden().filter(|_| !replaced) { return Undo::No(hidden.reason().into()); }
         if job.lost { return Undo::No(Hidden::Unseen.reason().into()); }
         let left = job.left.get(path);
         let others = job.others.contains(path) || left.is_some_and(|left| !same(left.seen.as_ref(), self.seen().get(path)));
@@ -419,6 +426,7 @@ impl Recorder {
         let writable = std::ffi::CString::new(folder.as_os_str().as_encoded_bytes())
             .is_ok_and(|folder| unsafe { libc::access(folder.as_ptr(), libc::W_OK) } == 0);
         if !writable || leads_into(path, shared) { return Undo::No(self.left_to_the_user(path, change, writable)); }
+        if replaced { return Undo::Ask(if change.before.is_some() { "frag kept only its old content, not what the crew wrote" } else { "frag kept nothing of it, and undo deletes it" }.into()); }
         match (left.is_some_and(|left| left.exact), job.names(path)) {
             (true, _) => Undo::Yes,
             (_, true) => Undo::Ask("a command changed it, and others may have written to it meanwhile".into()),

@@ -4,13 +4,15 @@
 //!
 //! Unlike the plain grammar this reads any shell text, so it is loose where that makes the answer stricter.
 
-use super::{ANY, MAX_ENTRIES, Place, SHELLS, below, guarded, resolve, starts_nothing};
+use super::{ANY, MAX_ENTRIES, Place, SHELLS, begins, below, guarded, resolve, starts_nothing};
 use crate::crew::policy::Class;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Text that only the running shell knows. No control character stands in a word otherwise.
 const UNKNOWN: char = '\u{2}';
@@ -21,6 +23,35 @@ const MAX_FOLDERS: usize = 24;
 const MAX_WORDS: usize = 20_000;
 const MAX_WORD: usize = 256 * 1024;
 const MAX_SCRIPT: u64 = 32 * 1024;
+const MAX_STEPS: usize = 6_000_000;
+
+/// What one request may cost, so that no text can keep the crew waiting. A step takes about 10 ns.
+#[derive(Debug)]
+pub(super) struct Budget { steps: Cell<usize>, entries: Cell<usize> }
+
+impl Default for Budget {
+    fn default() -> Self { Self { steps: Cell::new(MAX_STEPS), entries: Cell::new(2 * MAX_ENTRIES) } }
+}
+
+impl Budget {
+    /// False once there is nothing left. The answer is then the strict one.
+    pub fn spend(&self, steps: usize) -> bool {
+        self.steps.set(self.steps.get().saturating_sub(steps));
+        !self.spent()
+    }
+
+    pub fn spent(&self) -> bool { self.steps.get() == 0 }
+
+    /// For following a path, where every part asks the file system.
+    pub fn walk(&self, path: &str) -> bool { self.spend(path.len() / 8 + 60 * (1 + path.matches('/').count())) }
+
+    /// For an entry of a folder.
+    pub fn enter(&self) -> bool {
+        let left = self.entries.get().checked_sub(1);
+        self.entries.set(left.unwrap_or(0));
+        left.is_some()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Reach {
@@ -57,14 +88,28 @@ const PROGRAMS: &[&str] = &[
     "socat", "nmap", "apt", "apt-get", "dnf", "yum", "pacman", "yay", "paru", "apk", "snap", "flatpak", "secret-tool", "ssh-add",
     "ssh-keygen", "ssh-copy-id", "gpg", "gpg2", "kwallet-query", "gopass", "hyprctl", "swaymsg", "wtype", "ydotool", "xdotool",
     "gsettings", "dconf", "nmcli", "sysctl", "iptables", "nft", "busctl", "dbus-send", "gdbus", "sendmail", "msmtp", "twine", "glab", "heroku",
+    "rclone", "docker-compose", "podman-compose", "dotool", "hostnamectl", "timedatectl", "localectl", "ansible-vault",
 ];
 /// Such programs with names that are also ordinary words: only where a command begins.
-const FIRST: &[&str] = &["at", "batch", "mount", "umount", "passwd", "pass", "op", "bw"];
+const FIRST: &[&str] = &["at", "batch", "mount", "umount", "passwd", "pass", "op", "bw", "age", "doppler", "infisical", "shutdown", "reboot", "poweroff", "halt"];
 /// A program and what makes it one of these.
 const WITH: &[(&[&str], &[&str])] = &[
     (&["cargo"], &["login", "logout", "owner", "yank", "install", "uninstall"]),
-    (&["npm", "pnpm", "yarn", "bun"], &["login", "logout", "adduser", "token", "access", "owner", "link", "unpublish", "deprecate", "dist-tag", "-g", "--global", "global"]),
+    (&["npm", "pnpm", "yarn", "bun"], &["login", "logout", "adduser", "token", "access", "owner", "link", "unpublish", "deprecate", "dist-tag", "-g", "--global", "global", "--location=global"]),
     (&["go", "gem", "brew", "pipx", "make", "just"], &["install", "uninstall", "inject"]),
+    (&["pip", "pip3"], &["--user", "--break-system-packages"]),
+    (&["rustup"], &["self", "default", "uninstall"]),
+    (&["xdg-settings"], &["set"]),
+    (&["xdg-mime"], &["default", "install"]),
+    (&["pkill", "killall"], &["-u", "-U", "--uid", "--euid", "--user"]),
+    // Logins and other secrets.
+    (&["sops"], &["-d", "--decrypt", "decrypt", "exec-env", "exec-file", "edit", "-i"]),
+    (&["vault"], &["kv", "read", "login", "token", "unwrap", "write", "delete", "operator"]),
+    // Another terminal can hold the question of frag itself.
+    (&["kitty", "kitten", "wezterm"], &["send-text", "send-key"]),
+    (&["screen"], &["-X", "stuff"]),
+    (&["zellij"], &["write", "write-chars", "paste", "send-keys"]),
+    (&["herdr"], &["send-keys", "send-text", "send", "prompt", "run", "start", "stop"]),
     (&["uv"], &["tool"]),
     (&["mise"], &["-g", "--global"]),
     (&["curl"], &["-K", "--config", "-n", "--netrc", "--netrc-file", "--netrc-optional"]),
@@ -79,14 +124,16 @@ const GIT: &[&str] = &[
 const SHOWS: &[(&str, &[&str])] = &[
     ("hyprctl", &["activewindow", "activeworkspace", "binds", "clients", "configerrors", "devices", "instances", "layers", "monitors", "version", "workspaces"]),
     ("systemctl", &["status", "is-active", "is-enabled", "is-failed", "list-units", "list-timers", "list-unit-files"]),
-    ("docker", &["ps", "images", "version", "info", "top", "stats"]),
-    ("podman", &["ps", "images", "version", "info", "top", "stats"]),
+    ("docker-compose", &["ps", "images", "logs", "version", "top"]),
+    ("timedatectl", &["status", "show"]),
+    ("docker", &["ps", "images", "logs", "version", "info", "top", "stats"]),
+    ("podman", &["ps", "images", "logs", "version", "info", "top", "stats"]),
 ];
 /// Hidden files of a project that hold no login, for reading.
 const HARMLESS: &[&str] = &[
     ".gitignore", ".gitattributes", ".gitmodules", ".github", ".gitlab-ci.yml", ".editorconfig", ".dockerignore", ".ignore", ".rgignore", ".nvmrc",
     ".node-version", ".python-version", ".prettierrc", ".prettierignore", ".eslintrc", ".eslintrc.json", ".eslintrc.js", ".eslintignore",
-    ".rustfmt.toml", ".clippy.toml", ".env.example", ".env.sample", ".env.template",
+    ".rustfmt.toml", ".clippy.toml", ".env.example", ".env.sample", ".env.template", ".cargo-ok", ".cargo_vcs_info.json", ".travis.yml", ".npmignore",
 ];
 /// Source code is named after what it is about, such as `token.rs`.
 const CODE: &[&str] = &[
@@ -97,6 +144,8 @@ const INTERPRETERS: &[&str] = &["node", "deno", "bun", "perl", "ruby", "php", "l
 
 /// Whether any part of a path has a name that is protected everywhere.
 fn named(path: &str) -> bool {
+    // All of them have one of these.
+    if !path.contains(['.', '_']) && !(path.contains('/') && path.len() > 16) { return false; }
     let path = path.to_ascii_lowercase();
     let parts = || path.split('/').filter(|part| !matches!(*part, "" | "."));
     let own = |part: &str| NAMES.contains(&part) || [".claude.json", ".claude-", ".codex-"].iter().any(|start| part.starts_with(start)) && !part.ends_with("-plugin");
@@ -105,11 +154,13 @@ fn named(path: &str) -> bool {
 }
 
 /// Names of keys and logins in any folder.
-fn credential(name: &str) -> bool {
+pub(super) fn credential(name: &str) -> bool {
     let name = name.to_lowercase();
     let end = name.rsplit_once('.').map_or("", |(_, end)| end);
     NAMES.contains(&&*name) || [".env", ".claude.json", "id_rsa", "id_ed25519", "id_ecdsa"].iter().any(|start| name.starts_with(start)) && !HARMLESS.contains(&&*name)
-        || matches!(end, "pem" | "key" | "p12" | "pfx" | "kdbx" | "keystore" | "jks" | "gpg")
+        || matches!(end, "pem" | "key" | "p12" | "pfx" | "kdbx" | "keystore" | "jks" | "gpg" | "env" | "tfvars" | "tfstate" | "ovpn" | "ppk" | "age")
+        || name.contains(".tfstate.") || name.contains(".tfvars.") || name.starts_with("wg") && end == "conf"
+        || !matches!(end, "md") && !CODE.contains(&end) && ["service-account", "service_account", "serviceaccount"].iter().any(|start| name.starts_with(start))
         || matches!(&*name, "auth.json" | "hosts.yml" | "rclone.conf" | ".npmrc" | "credentials" | "credentials.json" | "credentials.toml" | "keyrings" | "secrets"
             | "secrets.json" | "secrets.toml" | "secrets.yml" | "secrets.yaml" | "cookies" | "cookies.sqlite")
 }
@@ -131,6 +182,15 @@ pub(super) fn home(closed: &[PathBuf]) -> Option<PathBuf> {
     resolve(Path::new(""), closed.iter().filter_map(|place| place.parent()).find(is_home)?)
 }
 
+/// Whether a file of git or ripgrep takes back that something with a hidden name is left out.
+fn takes_back(rules: &Path) -> bool {
+    let Ok(file) = fs::File::open(rules) else { return false };
+    let mut text = Vec::new();
+    if file.take(MAX_SCRIPT + 1).read_to_end(&mut text).is_err() || text.len() as u64 > MAX_SCRIPT { return true; }
+    let hidden = |part: &str| part.starts_with(['.', '*', '?', '[', '\\']) && !HARMLESS.contains(&part);
+    String::from_utf8_lossy(&text).lines().filter_map(|rule| rule.strip_prefix('!')).any(|rule| rule.trim_end().split('/').any(hidden))
+}
+
 /// Whether the settings of a repository name no program that git would start to show something.
 fn quiet_config(config: &Path) -> bool {
     let mut text = String::new();
@@ -139,9 +199,12 @@ fn quiet_config(config: &Path) -> bool {
     let mut section = String::new();
     text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with(['#', ';'])).all(|line| {
         if let Some(name) = line.strip_prefix('[') {
+            // Only `[name]` and `[name "part"]`: git reads what stands behind the bracket as a setting.
             let Some(name) = name.strip_suffix(']') else { return false };
-            section = name.split([' ', '.']).next().unwrap_or_default().to_ascii_lowercase();
-            return true;
+            let (name, part) = name.split_once([' ', '\t']).map_or((name, None), |(name, part)| (name, Some(part.trim_start())));
+            let quoted = |part: &str| part.strip_prefix('"').and_then(|part| part.strip_suffix('"')).is_some_and(|part| !part.contains(['"', '\\']));
+            section = name.to_ascii_lowercase();
+            return !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && part.is_none_or(quoted);
         }
         let key = line.split(['=', ' ', '\t']).next().unwrap_or_default().to_ascii_lowercase();
         !line.ends_with('\\') && match &*section {
@@ -149,7 +212,6 @@ fn quiet_config(config: &Path) -> bool {
             "core" => matches!(&*key, "repositoryformatversion" | "filemode" | "bare" | "logallrefupdates" | "ignorecase" | "precomposeunicode"
                 | "symlinks" | "autocrlf" | "safecrlf" | "eol" | "quotepath"),
             "remote" => matches!(&*key, "url" | "pushurl" | "fetch" | "tagopt" | "prune" | "gh-resolved"),
-            "extensions" => key == "objectformat",
             _ => false,
         }
     })
@@ -164,6 +226,7 @@ pub(super) struct Outside<'a> {
     project: &'a Path,
     closed: &'a [PathBuf],
     home: PathBuf,
+    budget: Rc<Budget>,
     /// Whether what lies in the project is as good as it is anywhere else. Not in a crew of the home folder.
     inside: bool,
     temp: Vec<PathBuf>,
@@ -175,7 +238,7 @@ pub(super) struct Outside<'a> {
 
 impl<'a> Outside<'a> {
     /// None if the home folder is not known: then nothing outside is ordinary.
-    pub fn new(project: &'a Path, closed: &'a [PathBuf]) -> Option<Self> {
+    pub fn new(project: &'a Path, closed: &'a [PathBuf], budget: Rc<Budget>) -> Option<Self> {
         let home = home(closed)?;
         let real = |path: PathBuf| resolve(Path::new(""), &path);
         let temp = [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()].into_iter().filter_map(real).collect();
@@ -186,11 +249,12 @@ impl<'a> Outside<'a> {
         let starts = programs.into_iter().filter(|path| path.is_absolute()).chain(links(&home, true)).chain(links(&home.join(".config"), false))
             .filter_map(real).filter(|place| below(place, &home) && !below(&home, place)).collect();
         let inside = !closed.iter().any(|place| below(place, project) || below(project, place));
-        Some(Self { project, closed, home, inside, temp, starts, reads: false })
+        Some(Self { project, closed, home, budget, inside, temp, starts, reads: false })
     }
 
     /// What a real path is.
     fn place(&self, real: &Path) -> Reach {
+        if !self.budget.spend(300) { return Reach::Protected; }
         if self.closed.iter().any(|place| below(real, place)) { return Reach::Protected; }
         let holds = |real: &Path| self.closed.iter().any(|place| below(place, real));
         if self.inside && let Ok(rest) = real.strip_prefix(self.project) {
@@ -202,7 +266,7 @@ impl<'a> Outside<'a> {
             let parts = real.components().skip(self.home.components().count()).map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>();
             let hidden = |parts: &[std::borrow::Cow<str>]| parts.iter().any(|part| part.starts_with('.') && !(self.reads && HARMLESS.contains(&&**part)));
             let settings = self.reads && matches!(&parts[..], [config, name, rest @ ..] if config == ".config" && READABLE.contains(&&**name) && !hidden(rest));
-            let known = settings || !hidden(&parts) && !matches!(parts[0].to_ascii_lowercase().as_str(), "bin" | "library");
+            let known = settings || self.reads && installed(&parts) || !hidden(&parts) && !matches!(parts[0].to_ascii_lowercase().as_str(), "bin" | "library");
             // Also a folder that has one of them in it.
             known && (self.reads || !self.starts.iter().any(|place| below(real, place) || below(place, real)))
         } else if let Some(temp) = self.temp.iter().find(|temp| below(real, temp)) {
@@ -216,6 +280,10 @@ impl<'a> Outside<'a> {
         if ordinary { Reach::Ordinary } else { Reach::Doubt }
     }
 
+    fn real(&self, base: &Path, path: &Path) -> Option<PathBuf> {
+        if self.budget.walk(path.to_str()?) { resolve(base, path) } else { None }
+    }
+
     /// A path as a tool of an agent names it, from the real folder `base`.
     pub fn path(&self, base: &Path, path: &Path) -> Reach {
         let Some(text) = path.to_str() else { return Reach::Doubt };
@@ -223,7 +291,7 @@ impl<'a> Outside<'a> {
         let path = self.expand_home(text);
         if path.to_str().is_some_and(|path| path.starts_with('~')) { return Reach::Doubt; }
         if ["null", "zero", "stdin", "stdout", "stderr", "tty", "random", "urandom"].iter().any(|name| text.strip_prefix("/dev/") == Some(name)) { return Reach::Ordinary; }
-        let Some(real) = resolve(base, &path) else { return Reach::Doubt };
+        let Some(real) = self.real(base, &path) else { return Reach::Doubt };
         // Such a folder is not there, and only root can make one: it is an address of a web page.
         if real.components().nth(1).is_some_and(|first| Path::new("/").join(first).symlink_metadata().is_err()) { return Reach::Ordinary; }
         self.place(&real)
@@ -235,33 +303,48 @@ impl<'a> Outside<'a> {
         let own = |real: &Path| self.inside && real.starts_with(self.project);
         let (mut worst, mut away) = (Reach::Ordinary, false);
         let root = Path::new("/");
-        for (path, search) in places.seen.borrow().iter().filter(|(path, _)| !resolve(root, path).is_some_and(|real| own(&real))) {
+        let mut looked = HashSet::new();
+        for (path, search) in places.seen.borrow().iter() {
+            if !looked.insert((path, search.map(|search| (search.hidden, search.git, search.links)))) || self.real(root, path).is_some_and(|real| own(&real)) { continue; }
             away = true;
             if self.path(root, path) != Reach::Ordinary { return Some(Class::Protected); }
             if let Some(search) = search { worst = worst.max(self.search(root, path, *search)); }
         }
         if worst >= Reach::Protected { return Some(Class::Protected); }
-        let quiet = worst == Reach::Ordinary && places.repositories.borrow().iter().all(|folder| own(folder) || self.repository(folder));
+        let repositories = places.repositories.borrow().iter().cloned().collect::<HashSet<_>>();
+        let quiet = worst == Reach::Ordinary && repositories.iter().all(|folder| own(folder) || self.repository(folder)) && !self.budget.spent();
         quiet.then_some(if away { Class::ReadOutside } else { Class::Look })
     }
 
     /// What a search finds in a folder: `Doubt` also if there is too much to look at.
     pub fn search(&self, base: &Path, path: &Path, search: Search) -> Reach {
-        let Some(real) = path.to_str().and_then(|text| resolve(base, &self.expand_home(text))) else { return Reach::Doubt };
+        let Some(real) = path.to_str().and_then(|text| self.real(base, &self.expand_home(text))) else { return Reach::Doubt };
+        let public = real.strip_prefix(&self.home).is_ok_and(|rest| installed(&rest.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>()));
+        // `.ignore` and its like can bring back what is hidden, also from a folder above.
+        let mut found = !search.hidden && !public && real.ancestors().skip(1).any(|folder| [".gitignore", ".ignore", ".rgignore", ".git/info/exclude"].iter().any(|name| takes_back(&folder.join(name))));
+        let mut hidden = Reach::Ordinary;
         let (mut left, mut worst, mut folders) = (MAX_ENTRIES, Reach::Ordinary, vec![real]);
         while let Some(folder) = folders.pop() {
             for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
-                if left == 0 { return Reach::Doubt; }
+                if left == 0 || !self.budget.enter() || !self.budget.spend(100) { return Reach::Doubt; }
                 left -= 1;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with('.') && !search.hidden || name == ".git" && !search.git { continue; }
+                if name.starts_with('.') && !search.hidden || name == ".git" && !search.git {
+                    if search.hidden { continue; }
+                    if matches!(&*name, ".gitignore" | ".ignore" | ".rgignore") { found |= takes_back(&entry.path()); }
+                    if name == ".git" { found |= takes_back(&entry.path().join("info/exclude")); }
+                    if credential(&name) { hidden = Reach::Protected; } else if !HARMLESS.contains(&&*name) { hidden = hidden.max(Reach::Doubt); }
+                    continue;
+                }
+                // A key in published code belongs to nobody.
+                if public && entry.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
                 if credential(&name) { return Reach::Protected; }
                 if name.starts_with('.') && !HARMLESS.contains(&&*name) || suspicious(Path::new(&*name)) { worst = Reach::Doubt; }
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => folders.push(entry.path()),
                     Ok(kind) if kind.is_symlink() && search.links => {
-                        let found = resolve(&folder, Path::new(&entry.file_name())).map_or(Reach::Doubt, |real| self.place(&real));
+                        let found = self.real(&folder, Path::new(&entry.file_name())).map_or(Reach::Doubt, |real| self.place(&real));
                         // A folder behind it would have to be searched too.
                         worst = worst.max(if entry.path().is_dir() { found.max(Reach::Doubt) } else { found });
                         if worst >= Reach::Protected { return worst; }
@@ -271,7 +354,7 @@ impl<'a> Outside<'a> {
                 }
             }
         }
-        worst
+        if found { worst.max(hidden) } else { worst }
     }
 
     /// Whether git may show something of the repository around a folder: its settings and hooks can start programs.
@@ -283,16 +366,19 @@ impl<'a> Outside<'a> {
                 if folder.join("HEAD").symlink_metadata().is_ok() && folder.join("objects").exists() { return false; }
                 continue;
             };
-            let common = if meta.is_dir() && !git.join("commondir").exists() { git } else if meta.is_file() {
+            let (own, common) = if meta.is_dir() && !git.join("commondir").exists() { (git.clone(), git) } else if meta.is_file() {
                 // A worktree names its folder in the repository.
                 let own = fs::read_to_string(&git).ok().and_then(|text| resolve(folder, Path::new(text.trim().strip_prefix("gitdir:")?.trim())));
                 let Some(own) = own.filter(|own| fs::read_to_string(own.join("commondir")).is_ok_and(|text| text.trim() == "../..")) else { return false };
                 let Some(common) = own.ancestors().nth(2).filter(|common| common.ends_with(".git") && own.starts_with(common.join("worktrees"))) else { return false };
-                common.to_path_buf()
+                let common = common.to_path_buf();
+                (own, common)
             } else { return false };
             let place = |folder: &Path| self.place(folder) == Reach::Ordinary;
-            // Git also asks the repositories in it, each with settings of its own.
-            return folder.join(".gitmodules").symlink_metadata().is_err() && place(folder) && common.parent().is_some_and(place) && quiet_config(&common.join("config"))
+            // Git also asks the repositories in it, each with settings of its own. Its index knows them.
+            let alone = || self.budget.spend(own.join("index").metadata().map_or(0, |meta| meta.len() as usize / 8))
+                && super::local::index(&own).is_some_and(|files| files.iter().all(|(mode, _)| *mode != 0o160_000));
+            return folder.join(".gitmodules").symlink_metadata().is_err() && alone() && place(folder) && common.parent().is_some_and(place) && quiet_config(&common.join("config"))
                 && common.join("hooks/post-index-change").symlink_metadata().is_err();
         }
         true
@@ -304,18 +390,21 @@ impl<'a> Outside<'a> {
     }
 
     /// The worst place that a line comes near to. `scripts`: files that it runs are read too.
-    pub fn line(&self, place: &Place, text: &str, scripts: bool) -> Reach {
+    /// Also tells whether the line leaves the project.
+    pub fn line(&self, place: &Place, text: &str, scripts: bool) -> (Reach, bool) {
         // The whole text without any grammar first, only for names that need no context.
-        if self.text(text, &[], false) == Reach::Protected { return Reach::Protected; }
+        if self.text(text, &[], false) == Reach::Protected { return (Reach::Protected, false); }
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { outside: self, place, vars, commands: Vec::new(), texts: Vec::new(), bodies: Vec::new(), repeats, worst: Reach::Ordinary };
+        let new = |vars| Shell { outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, worst: Reach::Ordinary };
         // Twice, because a variable can be used above the place where it is set.
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
         shell.unfold();
         shell = new(shell.vars);
         shell.read(text, 0);
-        shell.judge(scripts)
+        let (reach, away) = shell.judge(scripts);
+        // What nobody looked at to its end may be anything.
+        (if self.budget.spent() { reach.max(Reach::Protected) } else { reach }, away)
     }
 
     fn expand_home(&self, text: &str) -> PathBuf {
@@ -329,12 +418,14 @@ impl<'a> Outside<'a> {
     /// names of programs count too, but for words of a language and `hyprctl`, which scripts ask about their windows.
     fn text(&self, text: &str, folders: &[PathBuf], code: bool) -> Reach {
         if pieces(text).any(|word| word.contains("/.") && named(word) && !self.is_project_name(word)) { return Reach::Protected; }
+        if !self.budget.spend(text.len()) { return Reach::Protected; }
         let text = without_urls(text);
         let (mut worst, mut seen) = (Reach::Ordinary, HashSet::new());
         if ["homedir", "expanduser", "Path.home", "getpwuid"].iter().any(|word| text.contains(word)) { worst = Reach::Doubt; }
         let plain = text.replace(['\'', '"', '\\'], "");
         for text in [&text, &plain] {
             for word in pieces(text).filter(|word| word.len() > 1) {
+                if !self.budget.spend(15) { return Reach::Protected; }
                 if !seen.insert(word) { continue; }
                 let first = word.split('/').next().unwrap_or_default();
                 let found = if named(word) && !self.is_project_name(word) {
@@ -365,6 +456,19 @@ fn pieces(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric() && !"_-./~".contains(c)).filter(|word| !word.is_empty())
 }
 
+/// Whether parts of a path below the home folder are the source of installed code: of cargo, of rustup and of node.
+fn installed(parts: &[std::borrow::Cow<str>]) -> bool {
+    let parts = parts.iter().map(|part| &**part).collect::<Vec<_>>();
+    let hidden = |parts: &[&str]| parts.iter().any(|part| part.starts_with('.') && !HARMLESS.contains(part));
+    let rest = match &parts[..] {
+        [".cargo", "registry", "src", rest @ ..] | [".cargo", "git", "checkouts", rest @ ..] | [".rustup", "toolchains", rest @ ..]
+        | [".nvm", "versions", "node", _, "lib", "node_modules", rest @ ..] | [".local", "share", "mise", "installs", "node", _, "lib", "node_modules", rest @ ..]
+        | [".npm-global" | ".local", "lib", "node_modules", rest @ ..] => rest,
+        _ => return false,
+    };
+    !hidden(rest)
+}
+
 /// An address of the web is no path, but `file://` is one.
 fn without_urls(text: &str) -> String {
     let (mut out, mut rest) = (String::new(), text);
@@ -387,18 +491,26 @@ struct Shell<'a> {
     place: &'a Place,
     vars: HashMap<String, Vec<String>>,
     commands: Vec<Vec<Word>>,
-    /// Quoted words with more than one word in them, and texts for a program or a file.
-    texts: Vec<String>,
-    /// Here-documents, which a shell of the line can run.
-    bodies: Vec<String>,
+    /// The commands that read what frag does not see from a pipe, and whether the one that is being read does.
+    fed: HashSet<usize>,
+    pipe: bool,
+    /// Texts for a program or a file, each with the number of its command.
+    texts: Vec<(usize, String)>,
+    /// The same before it is known whether a shell of the line runs them.
+    bodies: Vec<(usize, String)>,
     /// A loop or a function can change the folder more than once.
     repeats: bool,
+    /// The line goes to a folder that is not known.
+    lost: bool,
     worst: Reach,
 }
 
 /// The words of the command that is being read.
 #[derive(Default)]
-struct Open { words: Vec<Word>, word: Option<Word>, heres: Vec<(String, bool, bool)> }
+struct Open { words: Vec<Word>, word: Option<Word>, heres: Vec<Here> }
+
+/// What ends the text of a here-document, whether that is quoted, whether tabs before it count, and its command.
+type Here = (String, bool, bool, usize);
 
 impl Open {
     fn push(&mut self, text: &str) { self.word.get_or_insert_with(|| vec![String::new()]).iter_mut().for_each(|word| word.push_str(text)); }
@@ -438,26 +550,41 @@ fn quote_end(text: &str) -> Option<usize> {
     None
 }
 
-fn is_name(text: &str) -> bool {
+pub(super) fn is_name(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn base(word: &str) -> &str { word.rsplit('/').next().unwrap_or(word) }
+pub(super) fn base(word: &str) -> &str { word.rsplit('/').next().unwrap_or(word) }
 
 fn is_shell(word: &str) -> bool { SHELLS.contains(&word) || matches!(base(word), "bash" | "sh" | "zsh" | "dash" | "fish" | "ksh") }
 
 impl Shell<'_> {
     fn doubt(&mut self) { self.worst = self.worst.max(Reach::Doubt); }
 
+    /// No ordinary line is so deep or so long.
+    fn give_up(&mut self) { self.worst = self.worst.max(Reach::Protected); }
+
+    /// Whether frag does not see what the last command gives to a pipe.
+    fn unseen(&self) -> bool {
+        let Some(last) = self.commands.last() else { return true };
+        !tells(last) || last.iter().flatten().any(|word| word.contains(UNKNOWN)) || self.fed.contains(&(self.commands.len() - 1)) && last[0][0] == "cat"
+    }
+
     /// Splits a shell text into commands. What it cannot follow is a doubt.
     fn read(&mut self, text: &str, depth: usize) {
-        if depth > MAX_DEPTH { return self.doubt(); }
+        if depth > MAX_DEPTH { return self.give_up(); }
         let (mut rest, mut open) = (text, Open::default());
         while let Some(c) = rest.chars().next() {
+            // A letter goes to every value of the word.
+            if !self.outside.budget.spend(3 + open.word.as_ref().map_or(0, Vec::len)) { return self.doubt(); }
             rest = &rest[c.len_utf8()..];
             match c {
                 '\n' => { self.end(&mut open); rest = self.heres(&mut open, rest, depth); }
-                ';' | '|' | '&' | '(' | ')' => self.end(&mut open),
+                '|' if !rest.starts_with('|') => { self.end(&mut open); self.pipe = self.unseen(); }
+                ';' | '|' | '&' | '(' | ')' => {
+                    self.end(&mut open);
+                    if c == '|' { rest = &rest[1..]; }
+                }
                 _ if c.is_whitespace() => self.close(&mut open),
                 '#' if open.word.is_none() => rest = rest.find('\n').map_or("", |end| &rest[end..]),
                 '<' if rest.starts_with('<') && !rest.starts_with("<<") => {
@@ -466,7 +593,7 @@ impl Shell<'_> {
                     rest = rest[1 + usize::from(tabs)..].trim_start_matches([' ', '\t']);
                     let end = rest.find(|c: char| c.is_whitespace() || ";|&<>()".contains(c)).unwrap_or(rest.len());
                     let name = rest[..end].replace(['\'', '"', '\\'], "");
-                    open.heres.push((name.clone(), name.len() < end, tabs));
+                    open.heres.push((name.clone(), name.len() < end, tabs, self.commands.len()));
                     rest = &rest[end..];
                 }
                 '<' | '>' => {
@@ -500,7 +627,9 @@ impl Shell<'_> {
                 '*' | '?' => open.push(&ANY.to_string()),
                 '[' | '{' => {
                     let close = if c == '[' { ']' } else { '}' };
-                    let end = rest.find(|c: char| c.is_whitespace() || c == close).filter(|end| *end > 0 && rest[*end..].starts_with(close));
+                    let end = rest.find(|c: char| c.is_whitespace() || c == close);
+                    self.outside.budget.spend(end.unwrap_or(rest.len()) / 4);
+                    let end = end.filter(|end| *end > 0 && rest[*end..].starts_with(close));
                     match end {
                         Some(end) if c == '[' || rest[..end].contains(',') || rest[..end].contains("..") => {
                             // Every part of `{a,b}` may hold more than a name.
@@ -523,8 +652,10 @@ impl Shell<'_> {
 
     /// Text between double quotes, or of a here-document whose end is not quoted.
     fn expanded(&mut self, text: &str, open: &mut Open, depth: usize) {
+        if depth > MAX_DEPTH { return self.give_up(); }
         let mut rest = text;
         while let Some(at) = rest.find(['$', '`', '\\']) {
+            if !self.outside.budget.spend((8 + at / 8) * open.word.as_ref().map_or(1, Vec::len)) { return self.doubt(); }
             open.push(&rest[..at]);
             let c = rest.as_bytes()[at];
             rest = &rest[at + 1..];
@@ -580,10 +711,11 @@ impl Shell<'_> {
                 // `\${a:-~/x}`: the other value stands in it.
                 let at = body.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(body.len());
                 let mut other = Open::default();
-                self.expanded(body[at..].trim_start_matches([':', '-', '=', '+', '?']), &mut other, depth);
+                self.expanded(body[at..].trim_start_matches([':', '-', '=', '+', '?']), &mut other, depth + 1);
                 self.close(&mut other);
                 self.commands.extend(other.words.into_iter().map(|word| vec![vec![":".into()], word]));
                 if body[..at].ends_with("HOME") || body.starts_with('!') { self.doubt(); }
+                if secret(&body[..at]) && !self.vars.contains_key(&body[..at]) { self.worst = self.worst.max(Reach::Protected); }
                 open.push(&unknown);
             }
             return &inner[end + 1..];
@@ -627,7 +759,7 @@ impl Shell<'_> {
         let set = self.vars.get(name);
         let upper = name.to_ascii_uppercase();
         let secret = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "CREDENTIAL"].iter().any(|part| upper.contains(part));
-        if set.is_none() && secret { self.worst = self.worst.max(Reach::Doubt); }
+        if set.is_none() && secret { self.worst = self.worst.max(if self::secret(name) { Reach::Protected } else { Reach::Doubt }); }
         values.extend(set.into_iter().flatten().filter(|value| !values.contains(value)).cloned().collect::<Vec<_>>());
         if values.is_empty() { values.push(UNKNOWN.to_string()); }
         let word = open.word.take().unwrap_or_else(|| vec![String::new()]);
@@ -636,12 +768,15 @@ impl Shell<'_> {
             values.truncate(1);
             if values[0].len() > 1_000 { values[0] = UNKNOWN.to_string(); }
         }
+        let bytes = word.iter().map(String::len).sum::<usize>() * values.len() + values.iter().map(String::len).sum::<usize>() * word.len();
+        if !self.outside.budget.spend(30 + bytes / 8) { values = vec![UNKNOWN.to_string()]; }
         open.word = Some(word.iter().flat_map(|word| values.iter().map(move |value| format!("{word}{value}"))).collect());
     }
 
     /// Ends a word, and sets the variable if it sets one. A variable keeps all its values.
     fn close(&mut self, open: &mut Open) {
         let Some(word) = open.word.take() else { return };
+        self.outside.budget.spend(10 + word.iter().map(String::len).sum::<usize>() / 8);
         for (name, value) in word.iter().filter_map(|word| word.split_once('=')) {
             let (name, more) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
             if is_name(name) { self.set(name, if more { UNKNOWN.to_string() } else { value.to_owned() }); }
@@ -651,6 +786,7 @@ impl Shell<'_> {
 
     fn set(&mut self, name: &str, value: String) {
         let values = self.vars.entry(name.into()).or_default();
+        self.outside.budget.spend(values.len() * (2 + value.len() / 32));
         if !values.contains(&value) { values.push(value); }
         if values.len() > MAX_VALUES { values.truncate(MAX_VALUES); self.doubt(); }
     }
@@ -660,8 +796,10 @@ impl Shell<'_> {
         let words = std::mem::take(&mut open.words);
         let at = words.iter().position(|word| !matches!(word[0].as_str(), "do" | "then" | "else" | "while" | "until" | "if" | "elif" | "!"));
         let words = words.into_iter().skip(at.unwrap_or(0)).collect::<Vec<_>>();
+        let fed = std::mem::take(&mut self.pipe);
         match words.first().map(|word| word[0].as_str()) {
-            None => return,
+            // `|` before a new line.
+            None => { self.pipe = fed; return }
             Some("for" | "select") if words.len() > 1 => {
                 let name = words[1][0].clone();
                 // Without `in` it goes through the arguments.
@@ -673,13 +811,15 @@ impl Shell<'_> {
             }
             _ => {}
         }
+        if fed { self.fed.insert(self.commands.len()); }
+        self.outside.budget.spend(60);
         self.commands.push(words);
         if self.commands.len() > MAX_WORDS { self.commands.truncate(MAX_WORDS); self.doubt(); }
     }
 
     /// Takes the texts of the here-documents of the line that has ended.
     fn heres<'t>(&mut self, open: &mut Open, mut rest: &'t str, depth: usize) -> &'t str {
-        for (name, quoted, tabs) in std::mem::take(&mut open.heres) {
+        for (name, quoted, tabs, at) in std::mem::take(&mut open.heres) {
             let mut size = 0;
             let mut found = false;
             for line in rest.split_inclusive('\n') {
@@ -691,11 +831,11 @@ impl Shell<'_> {
             let body = &rest[..size];
             rest = rest[size..].find('\n').map_or("", |end| &rest[size + end..]);
             if quoted {
-                self.bodies.push(body.into());
+                self.bodies.push((at, body.into()));
             } else {
                 let mut text = Open::default();
                 self.expanded(body, &mut text, depth);
-                self.bodies.extend(text.word.unwrap_or_default());
+                self.bodies.extend(text.word.unwrap_or_default().into_iter().map(|text| (at, text)));
             }
         }
         rest
@@ -706,49 +846,81 @@ impl Shell<'_> {
         let mut seen = 0;
         for depth in 1.. {
             let new = &self.commands[seen..];
-            let run = |words: &&Vec<Word>| words.iter().flatten().any(|word| is_shell(word) || matches!(base(word), "watch" | "script"))
+            let shell = |words: &Vec<Word>| words.iter().flatten().any(|word| is_shell(word));
+            let run = |words: &&Vec<Word>| shell(words) || words.iter().flatten().any(|word| matches!(base(word), "watch" | "script"))
                 || words.iter().take(1).flatten().any(|word| matches!(word.as_str(), "eval" | "trap"));
-            let mut more = new.iter().filter(run).flatten().flatten()
-                .filter(|word| word.contains(|c: char| c.is_whitespace() || ";|&$`<>()".contains(c))).cloned().collect::<Vec<_>>();
-            seen = self.commands.len();
-            self.texts.extend(self.bodies.iter().cloned());
-            let bodies = std::mem::take(&mut self.bodies);
             // With `-c` a shell reads no file and no text.
             let gives = |words: &Vec<Word>| words.iter().any(|word| word.iter().any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('c')));
-            if self.commands.iter().any(|words| words.iter().flatten().any(|word| is_shell(word)) && !gives(words)) { more.extend(bodies); }
+            // What a program prints and a shell then runs is nobody's text if it comes from the network.
+            let loads = self.commands.iter().flatten().flatten().any(|word| is_loader(word));
+            let mut more = HashSet::new();
+            for words in new.iter().filter(run) {
+                let script = shell(words) && gives(words);
+                let text = |word: &&String| word.contains(|c: char| c.is_whitespace() || loads && c == UNKNOWN || ";|&$`<>()".contains(c)) || script && !word.starts_with('-') && !is_shell(word);
+                for word in words.iter().flatten().filter(text) {
+                    if self.outside.budget.spend(10 + word.len() / 8) { more.insert(word.clone()); }
+                }
+            }
+            seen = self.commands.len();
+            let bodies = std::mem::take(&mut self.bodies);
+            if self.commands.iter().any(|words| shell(words) && !gives(words)) { more.extend(bodies.iter().map(|(_, body)| body.clone())); }
+            self.texts.extend(bodies);
             if more.is_empty() { return; }
-            if depth > MAX_DEPTH { return self.doubt(); }
+            if depth > MAX_DEPTH || self.outside.budget.spent() { return self.give_up(); }
             for text in more { self.read(&text, depth); }
         }
     }
 
-    /// `scripts`: a file that is run counts with its text.
-    fn judge(mut self, scripts: bool) -> Reach {
+    /// `scripts`: a file that is run counts with its text. Also tells whether a command stands outside the project.
+    fn judge(mut self, scripts: bool) -> (Reach, bool) {
         self.unfold();
         let commands = std::mem::take(&mut self.commands);
-        if commands.iter().flatten().map(Vec::len).sum::<usize>() > MAX_WORDS { return Reach::Doubt; }
+        if commands.iter().flatten().map(Vec::len).sum::<usize>() > MAX_WORDS { return (Reach::Protected, false); }
         let (folders, named) = self.folders(&commands);
+        let away = folders.iter().any(|folder| !folder.starts_with(self.outside.project));
         let mut worst = self.worst.max(self.sends(&commands));
         for folder in &folders { worst = worst.max(self.outside.place(folder)); }
-        for text in &self.texts { worst = worst.max(self.outside.text(text, &folders, true)); }
-        let mut globs = 0;
-        for words in &commands {
-            let quiet = shows_words(words);
-            worst = worst.max(program(words));
+        for (at, text) in &self.texts {
+            let code = commands.get(*at).is_some_and(|words| runs_code(words) || tells(words) && commands.get(at + 1).is_some_and(|words| runs_code(words)));
+            if code && deletes(text) { return (Reach::Sensitive, away); }
+            worst = worst.max(self.outside.text(text, &folders, true));
+        }
+        let loaded = (0..commands.len()).filter(|at| commands[*at].iter().flatten().any(|word| is_loader(word))).collect::<HashSet<_>>();
+        // Also where the pipe behind it leads.
+        let loads = (0..commands.len()).filter(|at| loaded.contains(at) || self.fed.contains(at) && at.checked_sub(1).is_some_and(|at| loaded.contains(&at))).collect::<Vec<_>>();
+        let (mut globs, mut run) = (0, HashSet::new());
+        for (at, words) in commands.iter().enumerate() {
+            if !self.outside.budget.spend(10 * words.len() * words.iter().map(Vec::len).max().unwrap_or(1)) { break; }
+            let (quiet, code) = (shows_words(words), runs_code(words));
+            worst = worst.max(program(words, self.fed.contains(&at)));
+            if !loads.is_empty() && runs_loaded(words, loads.iter().filter(|load| **load != at).map(|load| &commands[*load])) { worst = worst.max(Reach::Doubt); }
             for word in words.iter().flatten() {
-                let found = if word.contains(char::is_whitespace) {
+                if self.outside.budget.spent() { break; }
+                let found = if word.contains(char::is_whitespace) || code && word.contains('(') {
+                    if code && deletes(word) { return (Reach::Sensitive, away); }
                     let whole = word.starts_with(['/', '~']) && !word.contains('\n');
                     let whole = if whole { self.outside.path(Path::new("/"), Path::new(word)) } else { Reach::Ordinary };
                     if climbs(word) { Reach::Doubt } else { whole.max(self.outside.text(word, &folders, !quiet)) }
+                } else if self.lost && self.in_home(word, &mut globs) {
+                    Reach::Protected
                 } else {
                     self.word(word, &folders, &named, &mut globs)
                 };
                 worst = worst.max(found);
             }
-            if scripts { worst = worst.max(self.scripts(words, &folders)); }
+            if scripts || away { worst = worst.max(self.scripts(words, &folders, &mut run)); }
             if worst == Reach::Sensitive { break; }
         }
-        worst
+        (worst, away)
+    }
+
+    /// Whether a word is something private in the home folder, where `cd` goes if a variable is empty.
+    fn in_home(&self, word: &str, globs: &mut usize) -> bool {
+        let first = word.split('/').next().unwrap_or_default();
+        let home = &self.outside.home;
+        !first.is_empty() && !first.starts_with(['-', '~']) && !matches!(first, "." | "..") && !word.contains(UNKNOWN)
+            && self.outside.budget.walk(first) && (first.starts_with('.') && first.contains(ANY) || home.join(first).symlink_metadata().is_ok())
+            && self.word(word, std::slice::from_ref(home), &[], globs) != Reach::Ordinary
     }
 
     /// The folders a command of the line may stand in, and the ones that are named, from where `..` may start.
@@ -758,13 +930,15 @@ impl Shell<'_> {
         let once = commands.iter().filter(changes).count() == 1 && !self.repeats;
         for words in commands.iter().filter(changes) {
             let at = words.iter().position(|word| matches!(word[0].as_str(), "cd" | "pushd")).unwrap_or(0);
-            let Some(target) = words[at + 1..].iter().find(|word| !word[0].starts_with('-')) else {
-                // Alone it goes home, and `cd -` to where the line was before.
-                if words.len() == at + 1 { self.doubt(); }
-                continue;
+            // Alone it goes home, and `cd -` to where the line was before.
+            let home = vec!["~".to_owned()];
+            let target = match words[at + 1..].iter().find(|word| !word[0].starts_with('-')) {
+                Some(target) => target,
+                None if words[at + 1..].iter().any(|word| word[0] == "-") || words[at][0] == "pushd" => continue,
+                None => &home,
             };
             for target in target {
-                if target.contains([ANY, UNKNOWN]) { self.doubt(); continue; }
+                if target.contains([ANY, UNKNOWN]) { self.lost = true; self.doubt(); continue; }
                 let climbs = target.split('/').any(|part| part == "..");
                 if climbs && !once { self.doubt(); }
                 for base in folders.clone() {
@@ -772,16 +946,17 @@ impl Shell<'_> {
                     // The shell drops the name of a link for `..`, the file system goes to where it leads.
                     let short = climbs.then(|| without_dots(&base.join(&path)));
                     for path in [Some(path), short].into_iter().flatten() {
-                        let Some(real) = resolve(&base, &path) else { self.doubt(); continue };
+                        let Some(real) = self.outside.real(&base, &path) else { self.doubt(); continue };
                         if !folders.contains(&real) { folders.push(real); }
                     }
                 }
                 if folders.len() > MAX_FOLDERS { folders.truncate(MAX_FOLDERS); self.doubt(); }
             }
+            if self.outside.budget.spent() { break; }
         }
         let mut named = Vec::new();
         for word in commands.iter().flatten().flatten().filter(|word| word.starts_with(['/', '~']) && !word.contains([ANY, UNKNOWN])) {
-            let Some(real) = resolve(Path::new("/"), &self.outside.expand_home(word)) else { continue };
+            let Some(real) = self.outside.real(Path::new("/"), &self.outside.expand_home(word)) else { continue };
             if real.is_file() || named.contains(&real) { continue; }
             if named.len() == MAX_FOLDERS { self.doubt(); break; }
             named.push(real);
@@ -820,7 +995,8 @@ impl Shell<'_> {
             if *globs > 50 { return worst.max(Reach::Doubt); }
             let glob = if piece.starts_with("~/") { self.outside.expand_home(piece).to_string_lossy().into_owned() } else { piece.to_owned() };
             for folder in folders {
-                let Ok(found) = Place::new(folder.clone(), folder.clone(), &[]).expand(&glob) else { return worst.max(Reach::Doubt) };
+                let place = Place { budget: self.outside.budget.clone(), ..Place::new(folder.clone(), folder.clone(), &[]) };
+                let Ok(found) = place.expand(&glob) else { return worst.max(Reach::Doubt) };
                 // A shell finds no hidden file unless the pattern says so.
                 let hidden = |path: &str| path.split('/').zip(glob.split('/')).any(|(name, part)| name.starts_with('.') && !part.starts_with('.'));
                 for path in found.iter().filter(|path| !hidden(path)) { worst = worst.max(self.outside.path(folder, Path::new(path))); }
@@ -832,21 +1008,22 @@ impl Shell<'_> {
     fn literal(&self, path: &str, folders: &[PathBuf], named_folders: &[PathBuf]) -> Reach {
         if path.starts_with(['/', '~']) { return self.outside.path(Path::new("/"), Path::new(path)); }
         let climbs = path.split('/').any(|part| part == "..");
-        // A plain word is a file only if it is there.
-        let there = |folder: &&PathBuf| path.contains('/') || climbs || folder.join(path).symlink_metadata().is_ok();
+        // A plain word is a file only if it is there, or has a name that only a file has.
+        let there = |folder: &&PathBuf| path.contains('/') || climbs || path.starts_with('.') && path.len() > 1 || folder.join(path).symlink_metadata().is_ok();
         folders.iter().chain(named_folders.iter().filter(|_| climbs)).filter(there)
             .map(|folder| self.outside.path(folder, Path::new(path))).max().unwrap_or(Reach::Ordinary)
     }
 
     /// Files that a command runs. Those of the project may name any place, as its other code.
-    fn scripts(&self, words: &[Word], folders: &[PathBuf]) -> Reach {
-        let runs = |word: &String| is_shell(word) || INTERPRETERS.contains(&base(word)) || base(word).starts_with("python");
+    fn scripts(&self, words: &[Word], folders: &[PathBuf], seen: &mut HashSet<PathBuf>) -> Reach {
+        let runs = |word: &String| is_shell(word) || interprets(base(word));
         let all = words.iter().position(|word| word.iter().any(runs));
         let files = words.iter().skip(all.map_or(0, |at| at + 1)).take(if all.is_some() { usize::MAX } else { 1 });
         let mut worst = Reach::Ordinary;
         for word in files.flatten().filter(|word| all.is_some() || word.contains('/')).filter(|word| !word.contains([ANY, UNKNOWN])) {
             for folder in folders {
-                let Some(real) = resolve(folder, &self.outside.expand_home(word)).filter(|real| real.is_file()) else { continue };
+                let Some(real) = self.outside.real(folder, &self.outside.expand_home(word)).filter(|real| real.is_file()) else { continue };
+                if !seen.insert(real.clone()) { continue; }
                 let own = real.starts_with(self.outside.project);
                 if !own && !below(&real, &self.outside.home) && !self.outside.temp.iter().any(|temp| below(&real, temp)) { continue; }
                 let mut text = Vec::new();
@@ -868,18 +1045,37 @@ impl Shell<'_> {
     /// Whether the line gives data to a server that is not on this computer.
     fn sends(&self, commands: &[Vec<Word>]) -> Reach {
         let all = || commands.iter().flatten().flatten();
+        if commands.iter().any(|words| gives_by_http(&words.iter().map(|word| word[0].as_str()).collect::<Vec<_>>())) { return Reach::Protected; }
         if !all().any(|word| matches!(base(word), "curl" | "wget")) { return Reach::Ordinary; }
         let gives = |word: &String| ["--data", "--form", "--json", "--upload-file", "--post-", "--body-"].iter().any(|start| word.starts_with(start))
             || ["POST", "PUT", "PATCH", "DELETE"].iter().any(|method| word.trim_start_matches("-X").trim_start_matches("--request=") == *method)
             || word.starts_with('-') && !word.starts_with("--") && word.contains(['d', 'F', 'T']);
         if !commands.iter().filter(|words| !shows_words(words)).flatten().flatten().any(gives) { return Reach::Ordinary; }
-        let here = |url: &str| ["127.0.0.1", "localhost", "[::1]"].iter().filter_map(|host| url.strip_prefix(host)).any(|rest| {
-            let rest = rest.strip_prefix(':').map_or(rest, |rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()));
-            rest.is_empty() || rest.starts_with(['/', '?'])
-        });
         let mut urls = all().filter_map(|word| word.split_once("://")).map(|(_, url)| url).peekable();
         if urls.peek().is_some() && urls.all(here) { Reach::Ordinary } else { Reach::Doubt }
     }
+}
+
+/// Whether an address, without its scheme, is on this computer.
+fn here(url: &str) -> bool {
+    ["127.0.0.1", "localhost", "[::1]"].iter().filter_map(|host| url.strip_prefix(host)).any(|rest| {
+        let rest = rest.strip_prefix(':').map_or(rest, |rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()));
+        rest.is_empty() || rest.starts_with(['/', '?'])
+    })
+}
+
+/// `http POST x.example a=b`: HTTPie and xh take the method, the address and the data as words.
+fn gives_by_http(words: &[&str]) -> bool {
+    let words = begins(words);
+    let Some((program, rest)) = words.split_first() else { return false };
+    if !matches!(base(program), "http" | "https" | "xh" | "xhs") { return false; }
+    let mut operands = rest.iter().filter(|word| !word.starts_with('-')).peekable();
+    let method = operands.next_if(|word| word.bytes().all(|b| b.is_ascii_uppercase()));
+    let Some(url) = operands.next() else { return false };
+    let url = url.split_once("://").map_or(*url, |(_, url)| url);
+    let local = here(url) || url.strip_prefix(':').is_some_and(|port| port.is_empty() || port.starts_with(|c: char| c.is_ascii_digit() || c == '/'));
+    let data = operands.any(|word| word.contains(['=', '@']) && !word.contains("=="));
+    !local && (data || method.is_some_and(|method| !matches!(*method, "GET" | "HEAD" | "OPTIONS")))
 }
 
 /// Whether something unknown may make another path of what stands behind it: `$X/id`, `~/Work/${X}h/id`, `$X.bashrc`.
@@ -916,7 +1112,8 @@ fn shows_words(words: &[Word]) -> bool {
 }
 
 /// Whether a command acts on the system, on another machine or with an account.
-fn program(words: &[Word]) -> Reach {
+/// `fed`: with input that frag does not see.
+fn program(words: &[Word], fed: bool) -> Reach {
     let mut worst = Reach::Ordinary;
     if words.iter().take(1).flatten().any(|word| word.starts_with(UNKNOWN)) { worst = Reach::Doubt; }
     // A program can come from a variable with more than one value.
@@ -930,18 +1127,93 @@ fn program(words: &[Word]) -> Reach {
             SHOWS.iter().any(|(program, verbs)| *program == names[at] && next.is_some_and(|next| verbs.contains(next)))
         };
         let git = names.iter().position(|name| *name == "git");
-        if names.first().is_some_and(|name| FIRST.contains(name)) || git.is_some_and(|at| git_keeps(&names[at + 1..]))
+        if begins(&names).first().is_some_and(|name| FIRST.contains(name)) || git.is_some_and(|at| git_keeps(&names[at + 1..]))
             || !shows_words(&words) && (0..names.len()).any(|at| PROGRAMS.contains(&names[at]) && !shows(at))
             || WITH.iter().any(|(programs, with)| names.iter().position(|name| programs.contains(name)).is_some_and(|at| names[at + 1..].iter().any(|word| with.contains(word))))
+            || shows_secrets(&words.iter().map(|word| word[0].as_str()).collect::<Vec<_>>()) || strikes(&names)
         { return Reach::Protected; }
         // `| sh`: nobody sees what it runs.
         let reads = |words: &[&str]| {
             let options = words.iter().take_while(|word| word.starts_with('-')).collect::<Vec<_>>();
             options.len() == words.len() || options.iter().any(|option| !option.starts_with("--") && option.contains('s'))
         };
-        if names.iter().position(|name| is_shell(name)).is_some_and(|at| reads(&names[at + 1..])) { worst = Reach::Doubt; }
+        if names.iter().position(|name| is_shell(name)).is_some_and(|at| reads(&names[at + 1..])) || matches!(begins(&names), ["source" | "."]) { worst = Reach::Doubt; }
+        let blind = |words: &[&str]| words.iter().all(|word| word.starts_with('-') && (word.starts_with("--") || !word.contains(['c', 'e', 'm', 'p'])));
+        if fed && begins(&names).split_first().is_some_and(|(name, rest)| interprets(name) && blind(rest.strip_prefix(&["run"]).unwrap_or(rest))) { worst = Reach::Doubt; }
     }
     worst
+}
+
+/// Whether a command runs a file that others of the line load from the network.
+fn runs_loaded<'c>(words: &[Word], loads: impl Iterator<Item = &'c Vec<Word>>) -> bool {
+    let names = names(words);
+    let Some(program) = begins(&names).first().copied() else { return false };
+    let mut words = words.iter().map(|word| word[0].as_str()).skip_while(|word| base(word) != program);
+    let first = words.next().filter(|word| word.contains('/') && !word.contains("://"));
+    let runs = is_shell(program) || interprets(program);
+    // Also behind its options, whatever these are.
+    let files = words.take_while(|_| runs).filter(|word| !word.starts_with('-')).chain(first).map(base).filter(|file| !file.is_empty()).collect::<HashSet<_>>();
+    !files.is_empty() && loads.into_iter().any(|load| {
+        // The name in an address is that of a file only then.
+        let named = load.iter().flatten().any(|word| base(word) == "wget" || word == "--remote-name" || word.starts_with('-') && !word.starts_with("--") && word.contains('O'));
+        load.iter().flatten().any(|word| files.contains(base(word)) && (named || !word.contains("://")))
+    })
+}
+
+fn is_loader(word: &str) -> bool { matches!(base(word), "curl" | "wget" | "aria2c") }
+
+/// Whether a program runs code of a language.
+fn interprets(name: &str) -> bool { INTERPRETERS.contains(&name) || name.starts_with("python") }
+
+fn runs_code(words: &[Word]) -> bool { begins(&names(words)).first().is_some_and(|name| interprets(name)) }
+
+/// Whether a command only passes on a text that stands in the line.
+fn tells(words: &[Word]) -> bool {
+    let names = names(words);
+    matches!(names.first(), Some(&("echo" | "printf"))) || names == ["cat"]
+}
+
+/// Whether code deletes files, by the best known names for it.
+fn deletes(code: &str) -> bool {
+    ["rmSync", "rmdirSync", "unlinkSync", "rmtree", "removedirs", "os.remove", "os.unlink", "os.rmdir", "fs.unlink", "fs.rm", "fsp.rm", "fsp.unlink", "promises.rm",
+        "promises.unlink", ".unlink(", "FileUtils.rm", "File.delete", "Deno.remove", "fs.remove", "removeSync"].iter().any(|name| code.contains(name))
+}
+
+/// Whether a variable of this name holds a login.
+fn secret(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["TOKEN", "PASSWORD", "SECRET", "PASSWD", "CREDENTIALS"].iter().any(|end| name.ends_with(end)) || name.split('_').any(|part| matches!(part, "TOKEN" | "SECRET" | "PASSWORD"))
+        || ["API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY"].iter().any(|part| name.contains(part))
+}
+
+/// Whether a command prints the environment, where logins stand.
+fn shows_secrets(words: &[&str]) -> bool {
+    let set = |word: &&&str| word.split_once('=').is_some_and(|(name, _)| is_name(name));
+    let mut words = words.iter().skip_while(set);
+    let plain = |word: &&str| ["HOME", "PATH", "USER", "SHELL", "LANG", "TERM", "PWD", "EDITOR", "DISPLAY", "WAYLAND_DISPLAY", "TMPDIR", "NODE_ENV"].contains(word) || word.starts_with("XDG_") || word.starts_with("LC_");
+    match words.next().map(|word| base(word)) {
+        Some("env") => loop {
+            match words.next() {
+                None => return true,
+                Some(&("-u" | "-C" | "--unset" | "--chdir")) => _ = words.next(),
+                Some(word) if word.starts_with('-') || set(&word) => {}
+                Some(_) => return false,
+            }
+        },
+        Some("printenv") => { let mut names = words.filter(|word| !word.starts_with('-')).peekable(); names.peek().is_none() || !names.all(plain) }
+        Some("export" | "declare" | "typeset") => words.all(|word| word.starts_with('-')),
+        Some("set") => words.next().is_none(),
+        _ => false,
+    }
+}
+
+/// `kill -9 -1` ends all that runs. tmux takes the start of the name of a command, and what it types can answer a question.
+fn strikes(names: &[&str]) -> bool {
+    match begins(names).split_first() {
+        Some((&"kill", rest)) => rest.iter().skip(1).any(|word| *word == "-1"),
+        Some((&"tmux", rest)) => rest.iter().any(|word| ["send", "paste", "pipe", "respawn", "source", "bind"].iter().any(|start| word.starts_with(start))),
+        _ => false,
+    }
 }
 
 /// Whether git changes its settings, another repository or something it cannot bring back.

@@ -70,6 +70,9 @@ impl Seen {
 
     fn numbers(&self) -> (u32, u64, i64, u64) { (self.mode, self.size, self.mtime, self.ino) }
 
+    /// Whether these are the numbers of a file that was not written since.
+    pub fn is(&self, meta: &fs::Metadata) -> bool { self.numbers() == Self::of(meta).numbers() }
+
     pub fn is_link(&self) -> bool { self.mode & 0o170000 == 0o120000 }
 
     pub fn is_submodule(&self) -> bool { self.mode & 0o170000 == 0o160000 }

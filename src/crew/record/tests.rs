@@ -571,7 +571,9 @@ fn secret_files_have_no_content() {
         }
         assert!(files.iter().any(|file| file.path == repo.join(".env")) && files.iter().any(|file| file.path == repo.join("new.pem")));
         for file in files.iter().filter(|file| !file.path.ends_with("config.txt")) {
-            assert!(matches!(file.undo, Undo::No(_)) && file.added + file.removed == 0, "{file:?}");
+            // Its old content was no secret, so that one can come back.
+            let back = file.path.ends_with("later.txt") && matches!(file.undo, Undo::Ask(_));
+            assert!((matches!(file.undo, Undo::No(_)) || back) && file.added + file.removed == 0, "{file:?}");
         }
         let text = recorder.diff(Some(1), None, 0, usize::MAX).unwrap() + &recorder.diff(None, None, 0, usize::MAX).unwrap();
         assert!(text.contains(".netrc: it may hold a secret") && !text.contains("hunter2") && !text.contains("HUNTER"), "{text}");
@@ -972,7 +974,7 @@ fn exact_edits_keep_the_limits() {
     }
     let (files, _) = recorder.end(1).unwrap();
     assert_eq!(names(&f.home, &files), ["M Projects/app/lib/lib.c", "M large", "M plain.txt"]);
-    assert!(matches!(&files[1].undo, Undo::No(why) if why.contains("too large")), "{files:?}");
+    assert!(matches!(&files[1].undo, Undo::No(why) if why.contains("someone else")), "{files:?}");
     assert!(matches!(&files[2].undo, Undo::No(why) if why.contains("secret")), "{files:?}");
     let text = stored(&f);
     assert!(!text.contains("crew words") && !text.contains("secret words"));
@@ -1186,4 +1188,33 @@ fn linked_files_count_to_the_limit_of_the_places() {
     let scan = places::scan(&f.home, 5, |path| path.starts_with("/usr/local"), |_| false);
     assert_eq!(scan.files.len(), 5);
     assert!(targets.iter().all(|target| scan.left_out.contains(target)), "{:?}", scan.left_out);
+}
+
+/// `keeps` lets an edit run without a question, so what it says must hold at the end of the job.
+#[test]
+fn what_frag_says_it_keeps_can_be_brought_back() {
+    let f = fixture();
+    let repo = f.repo();
+    let folder = f.folder(&[("key.md", "old\n"), ("large.md", "old\n"), ("shared.md", "old\n"), ("late.md", "old\n")]);
+    let [key, large, shared, late, new] = ["key.md", "large.md", "shared.md", "late.md", "new.md"].map(|name| folder.join(name));
+    let mut recorder = f.open(&repo);
+    recorder.begin(1).unwrap();
+    let much = "x".repeat(MAX_FILE as usize + 1);
+    for (file, content) in [(&key, "key is sk-ant-api03-abcdef1234567890\n"), (&large, much.as_str()), (&shared, "crew\n"), (&late, much.as_str()), (&new, "key is sk-ant-api03-abcdef1234567890\n")] {
+        assert!(recorder.keeps(1, std::slice::from_ref(file)).unwrap(), "{}", file.display());
+        act(&mut recorder, 1, std::slice::from_ref(file), || put(file, content));
+        assert!(recorder.keeps(1, std::slice::from_ref(file)).unwrap(), "its own edit is no reason: {}", file.display());
+    }
+    // The user's own words would be lost with the next edit.
+    put(&shared, "the user's\n");
+    assert!(!recorder.keeps(1, std::slice::from_ref(&shared)).unwrap() && !recorder.keeps(1, &[key.clone(), shared.clone()]).unwrap());
+    act(&mut recorder, 1, std::slice::from_ref(&shared), || put(&shared, "crew again\n"));
+    assert!(!recorder.keeps(1, std::slice::from_ref(&shared)).unwrap(), "it stays so");
+    let (files, _) = recorder.end(1).unwrap();
+    for file in &files { assert_eq!(matches!(file.undo, Undo::Ask(_)), file.path != shared, "{file:?}"); }
+    put(&late, &"y".repeat(MAX_FILE as usize + 1));
+    assert!(recorder.undo(1, &late).unwrap_err().to_string().contains("changed after the job") && late.metadata().unwrap().len() > MAX_FILE);
+    for file in [&key, &large, &new] { recorder.undo(1, file).unwrap(); }
+    assert_eq!((fs::read_to_string(&key).unwrap(), fs::read_to_string(&large).unwrap(), new.exists()), ("old\n".into(), "old\n".into(), false));
+    assert!(!stored(&f).contains("sk-ant") && !recorder.diff(None, None, 0, usize::MAX).unwrap().contains("sk-ant"));
 }

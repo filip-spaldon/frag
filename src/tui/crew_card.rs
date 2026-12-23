@@ -113,7 +113,7 @@ fn text(def: &CrewDef, class: Class, role: &str, card: &Card) -> (String, Vec<St
         Class::Look => " that looks at this computer",
         Class::Sensitive => " that publishes, deletes or runs an agent",
         Class::Unclear if command => " frag cannot judge",
-        Class::EditInside | Class::CommandInside => " in the project",
+        Class::EditInside | Class::CommandInside | Class::Local => " in the project",
         _ => "",
     };
     let (wants, text) = match &request.kind {

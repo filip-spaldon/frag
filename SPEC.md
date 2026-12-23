@@ -1314,7 +1314,7 @@ foreign servers, so Agy roles keep their native servers.
 - A Codex request with a reason is to run outside the sandbox. What frag's policy would allow by its text alone is
   then judged as something unknown: a card, outside `bypass`. Three exceptions in `auto`: commands that only look or read, with
   programs no file of the project can change; tests and builds of the project (`policy::only_builds`: cargo, npm, go, make, just,
-  pytest), which then can reach the network and files elsewhere, as those of Claude can; and edits, whose paths say all that they do. An answer for the whole crew neither covers it nor
+  pytest; behind `--` of cargo only a short list of options), which then can reach the network and files elsewhere, as those of Claude can; and edits, whose paths say all that they do. An answer for the whole crew neither covers it nor
   can be given for it.
 - A new mode counts for frag's policy from the next request. A running Codex turn keeps its sandbox and the new one
   comes with the next turn (`Applied::NextTurn`). A Claude role that started in `plan` has no edit tools and has to

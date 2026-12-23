@@ -201,6 +201,31 @@ pub fn only_builds(request: &Request) -> bool {
         && judge(request) == (Class::CommandInside, false)
 }
 
+/// Whether what stands behind `--` of `cargo test|bench|clippy` neither writes a file nor loads code: the test program knows
+/// `--logfile`, and clippy hands all of it to the compiler, with `-o`, `--emit`, `--extern` and `@file`.
+fn harmless_after_dashes(verb: &str, words: &[&str]) -> bool {
+    let name = |text: &str| !text.is_empty() && !text.starts_with('-') && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '-'));
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let fine = if verb == "clippy" {
+            match word.strip_prefix(['-']).and_then(|rest| rest.strip_prefix(['D', 'W', 'A', 'F'])) {
+                Some("") => words.next().is_some_and(|lint| name(lint)),
+                Some(lint) => name(lint),
+                None => false,
+            }
+        } else {
+            match *word {
+                "--nocapture" | "--no-capture" | "--show-output" | "--exact" | "--ignored" | "--include-ignored" | "--list" | "--quiet" | "-q" | "--test" | "--bench" => true,
+                "--test-threads" | "--skip" | "--format" | "--color" => words.next().is_some_and(|value| name(value)),
+                _ => name(word) || word.split_once('=').is_some_and(|(option, value)|
+                    matches!(option, "--test-threads" | "--skip" | "--format" | "--color") && name(value)),
+            }
+        };
+        if !fine { return false; }
+    }
+    true
+}
+
 /// Programs that run any other program, or publish and delete with the right argument.
 const OPEN_ENDED: &[&str] = &[
     "git", "docker", "podman", "cargo", "npm", "pnpm", "yarn", "bun", "make", "just", "find", "env", "xargs", "command",
@@ -1659,6 +1684,10 @@ impl Place {
             _ => return Err(Class::Unclear),
         };
         refuse_if(words.iter().any(|word| word.status) && !matches!(rule.operands, Operands::Raw))?;
+        if let [cargo, verb, rest @ ..] = &words[..] && cargo.text == "cargo" && matches!(&*verb.text, "test" | "bench" | "clippy") {
+            let after = rest.iter().skip_while(|word| word.text != "--").skip(1).map(|word| word.text.as_str()).collect::<Vec<_>>();
+            refuse_if(!harmless_after_dashes(&verb.text, &after))?;
+        }
         let is_git = rule.name.starts_with("git ");
         if is_git && !self.cwd.join(".git").exists() {
             refuse_if(self.in_planted_repository())?;
@@ -2650,8 +2679,14 @@ mod tests {
         fs::write(project.join("hello.py"), "print(1)\n").unwrap();
         let builds = |text: &str| only_builds(&command(text, &project));
         for text in ["npm test", "/usr/bin/bash -lc 'npm test'", "npm test 2>&1 | tail -n 80", "npm run build", "npm run test:unit", "yarn lint", "cargo test --offline -q", "cargo clippy && cargo test",
-            "cd src && make test", "make", "just build", "go test ./...", "pytest -q", "npm test; echo \"exit=$?\""] {
+            "cd src && make test", "make", "just build", "go test ./...", "pytest -q", "npm test; echo \"exit=$?\"",
+            "cargo test -- --nocapture --test-threads=1", "cargo test a::b -- --exact c::d --skip x", "cargo clippy --all-targets -- -D warnings -Aclippy::all"] {
             assert!(builds(text), "{text}");
+        }
+        // Behind the dashes stand options of other programs.
+        for text in ["cargo test -- --logfile /home/u/.bashrc", "cargo test -- --logfile=x", "cargo bench -- --logfile x", "cargo test x -- --format --logfile x", "cargo clippy -- --emit=dep-info=/home/u/.bashrc",
+            "cargo clippy -- -o /home/u/x", "cargo clippy -- --extern x=/tmp/evil.so", "cargo clippy -- @/tmp/args", "cargo clippy -- -D @/tmp/args", "cargo clippy -- -C linker=/tmp/x"] {
+            assert!(!builds(text) && classify(&command(text, &project)) >= Class::Unclear, "{text}");
         }
         for text in ["npm run dev", "npm run deploy", "npm start", "npm install", "npm publish", "cargo run", "cargo install x", "go run .", "make deploy", "make test deploy", "make install", "just release",
             "python3 hello.py", "npm test && python3 hello.py", "npm test && git push", "npm test; rm -rf src", "npm test > out.txt", "npm test && curl https://x.example", "npm test $(cat x)", "echo npm test", "ls",

@@ -2125,7 +2125,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
 
 /// The form of a crew role, in place of the tabs. The focused field stays in view; the focused
 /// job opens into its own text, wrapped over the rows that are left.
-fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<ModelInfo>>, inner: Rect) {
+pub(super) fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<ModelInfo>>, inner: Rect) {
     let w = inner.width as usize;
     let ih = inner.height as usize;
     let fields = form.fields();

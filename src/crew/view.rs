@@ -2,7 +2,7 @@
 
 use super::JobId;
 use super::db::{self, Card, Event, JobState, Kind, State};
-use super::def::{COORDINATOR, CrewDef};
+use super::def::{COORDINATOR, CrewDef, RoleDef};
 use crate::store::Store;
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -52,6 +52,10 @@ pub struct View {
     pub open: Vec<(JobId, Vec<String>)>,
     /// Live commands/skills published by a running Coordinator process, if any.
     pub coordinator_commands: Option<Vec<super::driver::AgentCommand>>,
+    /// What roles that still work become; none turns one off.
+    pub next_roles: BTreeMap<String, Option<RoleDef>>,
+    /// The roles that are turned off, or will be, as they become when they are turned on again.
+    pub off_roles: BTreeMap<String, RoleDef>,
     /// The turn the crew works on, and the last event read.
     now: usize,
     last: i64,
@@ -60,7 +64,7 @@ pub struct View {
 impl View {
     pub fn open(store: &Store, session: &str) -> Result<Self> {
         let mut view = Self { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), now: 0, last: 0 };
         view.update(store, session)?;
         Ok(view)
     }
@@ -80,6 +84,8 @@ impl View {
         self.coordinator_commands = runtime.get("coordinator_commands")
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .filter(|list: &Vec<super::driver::AgentCommand>| !list.is_empty());
+        self.next_roles = runtime.get("next_roles").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
+        self.off_roles = runtime.get("off_roles").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
         for event in db::events(conn, session, self.last)? {
             self.last = event.id;
             self.add(event);
@@ -179,7 +185,7 @@ mod tests {
 
     fn view(events: &[(i64, Kind, &str, Value)]) -> View {
         let mut view = View { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), now: 0, last: 0 };
         for (id, kind, text, payload) in events {
             let parent = payload["parent"].as_i64();
             view.add(Event { id: *id, at: 0, kind: *kind, role: Some(COORDINATOR.into()), job: payload["job"].as_i64(), parent,

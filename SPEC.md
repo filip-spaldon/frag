@@ -1441,8 +1441,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
   only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
-  changes view, `/roles` a read-only view of the roles (agent, model, effort, own subagents `yes`/`no`), and `/stop`
-  stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
+  changes view, `/roles` the roles (next point), and `/stop` stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
   while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads (Claude:
   `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
   `.agents/skills` of the project; Agy: also its `config/skills.json`), run once
@@ -1459,6 +1458,18 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   and asks its agent before it writes anything: a command the agent does not know is refused and leaves the process, its
   tasks, the title, the log and the open items as they were. One that is taken opens a paused or finished crew as a
   message does.
+- **Roles of a running crew** (`/roles`, `src/tui/crew_roles.rs`, `set_role` in `src/crew/runner/commands.rs`). The page
+  lists each role with its agent, model, effort, own subagents, access, run rule and job, the Coordinator first. `↑↓` or
+  a click choose, `enter` opens the form of the settings (§16.1) and saves with `enter`, `x` turns a role off or on
+  again; the Coordinator can change but not be turned off. A change is for this crew only and never touches
+  `config.toml`; a crew keeps the roles it was made with, so changes in the settings reach only new crews. A role that
+  rests changes at once. One in a turn or with running background tasks changes when that has ended, before its next
+  turn; until then the page shows what it becomes (`next_roles` in `crews.runtime_json`, so it outlives a restart), a
+  notice names background tasks it waits for, the last wish counts, and a wish for what the role already is takes the
+  change back. A role to be turned off still gets its turn for the background task its job waited for. A change that would break the crew's rules is refused and stays in the form. Another model goes on in the
+  role's native session; another agent starts a new one with a summary, and what the user allowed the role ends. A role
+  that is turned off gives its waiting jobs back to the Coordinator, which starts again to learn its roles, and keeps its
+  definition in `off_roles`.
 
 `frag crew` leaves a command in the inbox of the crew's process, and starts that first when there is none. `new`, `say` and
 `open` then print what happens until the crew rests; Ctrl+C ends only the printing. `answer` and `stop` return when the crew

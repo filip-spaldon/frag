@@ -106,6 +106,10 @@ frag crew answer <id> <question> once|crew|no [reason]
 frag crew ls | log <id> | stop <id>
 ```
 
+`/roles` in the window changes the agent, model or effort of a role while the crew runs, and turns a role off or on
+(`x`), for this crew only; a role that works changes once its work has ended. The roles of new crews are in the settings
+(`,`, tab Crew).
+
 The window shows one answer per message and one line per role. `enter` opens the details, `c` the
 changes, `/` the commands and the Coordinator's skills.
 

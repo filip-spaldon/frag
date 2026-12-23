@@ -6,10 +6,12 @@ use super::crew_card::{self, Answer};
 use super::crew_changes::Changes;
 use super::crew_input::Wrapped;
 use super::crew_post::{Draft, Outgoing, Post};
+use super::crew_roles::{self, Roles};
 use super::crew_talk::{self, Item};
 use super::input::Input;
 use super::mouse::{self, Target};
 use super::open_dialog::OpenForm;
+use super::role_form::{Field, RoleForm};
 use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, dim, key, warn};
 use super::{crew_detail, ui};
@@ -18,7 +20,7 @@ use crate::config::{Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
 use crate::crew::commands::{self, CommandKind, Resolved, Skills, SlashMenu, WindowCommand};
 use crate::crew::db::{self, Card, Command, Fate, State};
-use crate::crew::def::{COORDINATOR, CrewDef, Mode, RunRule};
+use crate::crew::def::{COORDINATOR, CrewDef, Mode};
 use crate::crew::runner::Runner;
 use crate::crew::view::View;
 use crate::git;
@@ -64,8 +66,7 @@ enum Page {
     /// One item in full, or the card. The first row shown.
     Detail(Option<Item>, usize),
     Changes(Box<Changes>, usize),
-    /// Read-only view of the crew's roles. The first row shown.
-    Roles(usize),
+    Roles(Roles),
 }
 
 struct SlashPopup {
@@ -312,10 +313,22 @@ impl CrewWindow {
         let moved = |top: usize| if down { top + by } else { top.min(end).saturating_sub(by) };
         match &mut self.page {
             Page::Talk => self.top = Some(moved(self.top.unwrap_or(end))).filter(|top| *top < end),
-            Page::Detail(_, top) | Page::Roles(top) => *top = moved(*top).min(end),
+            Page::Detail(_, top) => *top = moved(*top).min(end),
+            Page::Roles(roles) if roles.form.is_some() => {}
+            Page::Roles(roles) => {
+                let last = crew_roles::rows(&self.view, self.post.pending()).len().saturating_sub(1);
+                roles.sel = if down { (roles.sel + 1).min(last) } else { roles.sel.saturating_sub(1) };
+            }
             Page::Changes(changes, top) if changes.diff.is_some() => *top = moved(*top).min(end),
             Page::Changes(changes, _) => changes.step(down),
         }
+    }
+
+    fn roles(&self) -> Vec<crew_roles::Row> { crew_roles::rows(&self.view, self.post.pending()) }
+
+    /// The agent whose models the open form of a role offers.
+    pub(super) fn form_agent(&self) -> Option<crate::model::AgentKind> {
+        if let Page::Roles(Roles { form: Some(form), .. }) = &self.page { Some(form.agent()) } else { None }
     }
 
     /// The keys that do something now, for the last row.
@@ -323,7 +336,16 @@ impl CrewWindow {
         let hint = |name: &str, what, rank| (name.to_owned(), what, rank);
         let list = if self.alone { "Close" } else { "List" };
         match &self.page {
-            Page::Detail(None, _) | Page::Roles(_) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
+            // The form names its keys itself.
+            Page::Roles(roles) if roles.form.is_some() => Vec::new(),
+            Page::Roles(roles) => {
+                let mut keys = vec![hint("enter", "Change", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)];
+                if let Some(row) = self.roles().get(roles.sel).filter(|row| row.name != COORDINATOR) {
+                    keys.insert(1, hint("x", if row.wanted().1 { "Turn off" } else { "Turn on" }, 0));
+                }
+                keys
+            }
+            Page::Detail(None, _) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
             Page::Detail(..) => vec![hint("↑↓", "Scroll", 1), hint("c", "Changes", 0), hint("esc", "Back", 0)],
             Page::Changes(changes, _) => match &changes.diff {
                 Some(diff) if diff.undo.is_some() => vec![hint("y", "Bring it back", 0), hint("↑↓", "Scroll", 1), hint("esc", "Leave it", 0)],
@@ -670,6 +692,7 @@ impl App {
 
     pub(super) fn crew_paste(&mut self, text: &str) {
         let Screen::Crew(window) = &mut self.screen else { return };
+        if let Page::Roles(Roles { form: Some(form), .. }) = &mut window.page && form.field == Field::Job { return form.paste(text); }
         // The line is not in sight in another view.
         if !matches!(window.page, Page::Talk) { return; }
         window.input.paste(text);
@@ -718,7 +741,7 @@ impl App {
             Ok(Resolved::Window(WindowCommand::Roles)) => {
                 window.input.clear();
                 window.slash = None;
-                window.page = Page::Roles(0);
+                window.page = Page::Roles(Roles::default());
             }
             Ok(Resolved::Window(WindowCommand::Changes)) => {
                 window.input.clear();
@@ -770,12 +793,52 @@ impl App {
                 KeyCode::Char('c') if k.modifiers.is_empty() => self.show_changes(),
                 _ => {}
             },
-            Page::Roles(_) => match k.code {
-                KeyCode::Esc => window.page = Page::Talk,
-                KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
-                _ => {}
-            },
+            Page::Roles(_) => self.roles_key(k),
             Page::Changes(..) => self.changes_key(k),
+        }
+    }
+
+    fn roles_key(&mut self, k: KeyEvent) {
+        let Screen::Crew(window) = &mut self.screen else { return };
+        let rows = window.roles();
+        let Page::Roles(roles) = &mut window.page else { return };
+        if let Some(form) = &mut roles.form {
+            match k.code {
+                KeyCode::Esc => roles.form = None,
+                // With `alt` or `shift` it is a line break in the job.
+                KeyCode::Enter if k.modifiers.is_empty() => {
+                    let (name, role) = (form.role.clone(), form.result());
+                    if let Err(error) = crew_roles::check(&window.view, &rows, &name, Some(&role)) {
+                        form.error = Some(format!("{error:#}"));
+                        return;
+                    }
+                    roles.form = None;
+                    let same = rows.iter().any(|row| row.name == name && row.wanted() == (&role, true));
+                    if !same { self.send_crew(Some(Command::SetRole { name, role: Some(role) })); }
+                }
+                _ => form.key(k, &self.ctx.cfg.enabled_agents(), self.live.models(form.agent())),
+            }
+            return;
+        }
+        let row = rows.get(roles.sel);
+        match k.code {
+            KeyCode::Esc => window.page = Page::Talk,
+            KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
+            KeyCode::Enter => if let Some(row) = row {
+                let crew = format!("{} (only this one)", window.view.name);
+                roles.form = Some(Box::new(RoleForm::new(crew, row.name.clone(), row.wanted().0.clone())));
+                self.live.retry_models();
+            },
+            KeyCode::Char('x') if k.modifiers.is_empty() && let Some(row) = row => {
+                let (def, on) = row.wanted();
+                let role = (!on).then(|| def.clone());
+                match crew_roles::check(&window.view, &rows, &row.name, role.as_ref()) {
+                    _ if row.name == COORDINATOR => self.error("you talk to the Coordinator: it can change, but not be turned off"),
+                    Err(error) => self.error(format!("{error:#}")),
+                    Ok(()) => self.send_crew(Some(Command::SetRole { name: row.name.clone(), role })),
+                }
+            }
+            _ => {}
         }
     }
 
@@ -962,6 +1025,7 @@ impl App {
                 std::mem::replace(&mut window.selected, item) == item
             }
             Page::Changes(changes, _) => std::mem::replace(&mut changes.sel, at) == at,
+            Page::Roles(roles) if roles.form.is_none() => std::mem::replace(&mut roles.sel, at) == at,
             Page::Detail(..) | Page::Roles(_) => return,
         };
         if chosen { self.on_key(KeyCode::Enter.into()); }
@@ -998,7 +1062,7 @@ fn head(window: &CrewWindow, paths: &Paths, width: usize) -> Line<'static> {
 
 pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     let free = app.dialog.is_none();
-    let paths = &app.ctx.paths;
+    let (paths, live) = (&app.ctx.paths, &app.live);
     let Screen::Crew(window) = &mut app.screen else { return };
     // The question can go while it is read.
     if matches!(window.page, Page::Detail(None, _)) && window.asks().is_none() { window.page = Page::Talk; }
@@ -1018,11 +1082,11 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
             };
             draw_text(f, body, window, lines);
         }
-        Page::Roles(_) => {
-            let width = usize::from(body.width).saturating_sub(2);
-            let lines = roles_lines(&window.view.def, width);
-            draw_text(f, body, window, lines);
+        Page::Roles(Roles { form: Some(form), .. }) => {
+            let area = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
+            ui::draw_role(f, form, live.models(form.agent()), area);
         }
+        Page::Roles(_) => draw_roles(f, body, window),
         Page::Changes(changes, _) => match &changes.diff {
             Some(diff) => {
                 let mut ask = Vec::new();
@@ -1046,10 +1110,32 @@ fn draw_text(f: &mut Frame, area: Rect, window: &mut CrewWindow, lines: Vec<Line
     let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
     (window.rows, window.height) = (lines.len(), usize::from(area.height));
     let end = window.end();
-    let (Page::Detail(_, top) | Page::Changes(_, top) | Page::Roles(top)) = &mut window.page else { return };
+    let (Page::Detail(_, top) | Page::Changes(_, top)) = &mut window.page else { return };
     *top = (*top).min(end);
     selection::register(Region::Crew, area, *top, Document::lines(&lines).into());
     f.render_widget(Paragraph::new(lines.into_iter().skip(*top).take(window.height).collect::<Vec<_>>()), area);
+}
+
+fn draw_roles(f: &mut Frame, area: Rect, window: &mut CrewWindow) {
+    let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
+    let rows = window.roles();
+    let height = usize::from(area.height);
+    let Page::Roles(roles) = &mut window.page else { return };
+    roles.sel = roles.sel.min(rows.len().saturating_sub(1));
+    let lines = crew_roles::lines(&rows, roles.sel, usize::from(area.width));
+    // The whole chosen role is in sight, its first line above all.
+    let of_chosen = |(_, row): &(Line, Option<usize>)| *row == Some(roles.sel);
+    let start = lines.iter().position(of_chosen).unwrap_or(0);
+    let end = lines.iter().rposition(of_chosen).map_or(0, |at| at + 1);
+    let start = if roles.sel == 0 { 0 } else { start };
+    roles.top = roles.top.max(end.saturating_sub(height)).min(start).min(lines.len().saturating_sub(height));
+    let top = roles.top;
+    (window.rows, window.height) = (lines.len(), height);
+    for (y, (line, row)) in lines.into_iter().skip(top).take(height).enumerate() {
+        let place = mouse::row(area, y);
+        if let Some(row) = row { mouse::hit(place, Target::Row(row, "crew".into())); }
+        f.render_widget(Paragraph::new(line), place);
+    }
 }
 
 fn draw_changes(f: &mut Frame, area: Rect, window: &mut CrewWindow, paths: &Paths) {
@@ -1245,35 +1331,6 @@ fn mode_picker_lines(selected: usize, current: Mode, width: usize, max_rows: usi
             spans.push(Span::styled(desc, dim()));
         }
         lines.push(Line::from(spans));
-    }
-    lines
-}
-
-fn roles_lines(def: &CrewDef, width: usize) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::styled("Roles (read-only)", bold())];
-    let mut order: Vec<(&str, &crate::crew::def::RoleDef)> = Vec::new();
-    if let Some(lead) = def.roles.get(COORDINATOR) { order.push((COORDINATOR, lead)); }
-    for (name, role) in &def.roles {
-        if name != COORDINATOR { order.push((name.as_str(), role)); }
-    }
-    for (name, role) in order {
-        lines.push(Line::default());
-        lines.push(Line::from(vec![
-            Span::styled(crew_talk::role_name(name), bold()),
-            Span::styled(" · ", dim()),
-            Span::styled(role.agent.name(), theme::agent(role.agent)),
-        ]));
-        let model = if role.model.is_empty() { "default" } else { role.model.as_str() };
-        let effort = if role.effort.is_empty() { "default" } else { role.effort.as_str() };
-        let subagents = if role.subagents { "yes" } else { "no" };
-        let spec = format!("model: {model} · effort: {effort} · own subagents: {subagents}");
-        lines.extend(crew_talk::marked("  ", &spec, theme::plain(), width, usize::MAX));
-        if name != COORDINATOR || !role.job.is_empty() {
-            let run = match role.run { RunRule::OnRequest => "on request", RunRule::AfterChanges => "after changes" };
-            let mut detail = format!("access: {} · run: {run}", role.access.as_str());
-            if !role.job.is_empty() { detail.push_str(&format!(" · {}", role.job)); }
-            lines.extend(crew_talk::marked("  ", &detail, dim(), width, usize::MAX));
-        }
     }
     lines
 }

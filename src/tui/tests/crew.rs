@@ -876,7 +876,7 @@ fn slash_menu_navigation_completion_and_frag_commands() {
         typed: Some("/review lib.rs".into()),
     });
 
-    // /roles opens a read-only view showing agent, model, effort, own subagents yes/no.
+    // /roles shows agent, model, effort, own subagents yes/no.
     {
         let mut saved = db::load(&c.runner.conn, &c.sid).unwrap();
         saved.def.roles.get_mut("planner").unwrap().subagents = false;
@@ -1058,5 +1058,106 @@ fn tokens_per_job_and_role() {
     for width in [50, 100] {
         let detail = c.see(width, 30);
         assert!(detail.contains("40k new input") && detail.contains("900k cached input") && detail.contains("1k output"), "{detail}");
+    }
+}
+
+/// A crew with `/roles` open.
+fn with_roles() -> Crew {
+    let mut c = crew();
+    let fake = crate::live::tests::Fake::default();
+    let model = |id: &str, efforts: &[&str]| crate::live::ModelInfo { id: id.into(), efforts: efforts.iter().map(|e| e.to_string()).collect(), ..Default::default() };
+    fake.catalogs.lock().unwrap().insert(AgentKind::Claude, vec![model("opus", &["low", "high"]), model("sonnet", &[])]);
+    c.f.app.live = crate::live::Live::with(std::sync::Arc::new(fake));
+    type_str(&mut c.f.app, "/roles");
+    c.key(KeyCode::Enter);
+    c
+}
+
+#[test]
+fn roles_change_agent_model_and_effort() {
+    let mut c = with_roles();
+    let out = c.see(100, 40);
+    assert!(out.contains("▌ Coordinator") && out.contains("for this crew only") && out.contains("enter Change") && !out.contains("Turn off"), "{out}");
+    c.key(KeyCode::Down);
+    assert!(c.see(100, 40).contains("▌ Executor · Codex"));
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 40);
+    assert!(out.contains("executor · crew default (only this one)") && out.contains("Save"), "{out}");
+    let agent = |c: &Crew| if let Screen::Crew(window) = &c.f.app.screen { window.form_agent() } else { None };
+    for _ in 0..3 { if agent(&c) != Some(AgentKind::Claude) { c.key(KeyCode::Right); } }
+    assert_eq!(agent(&c), Some(AgentKind::Claude));
+    catalog(&mut c.f.app, AgentKind::Claude);
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Right);
+    c.key(KeyCode::Down);
+    for _ in 0..2 { c.key(KeyCode::Right); }
+    c.key(KeyCode::Enter);
+    let Command::SetRole { name, role: Some(role) } = c.told() else { panic!("no role was sent") };
+    assert_eq!((name.as_str(), role.agent, role.model.as_str(), role.effort.as_str()), ("executor", AgentKind::Claude, "opus", "high"));
+    assert_eq!(role.job, CrewDef::built_in().roles["executor"].job);
+    // The runner keeps it until the role has ended its work.
+    save(&c, None, json!({"next_roles": {"executor": role}}));
+    let out = c.see(100, 40);
+    assert!(out.contains("▌ Executor · Codex") && out.contains("→ Claude · model: opus · effort: high, once its work has ended"), "{out}");
+    // Saved without a change it sends nothing.
+    c.key(KeyCode::Enter);
+    c.key(KeyCode::Enter);
+    c.told_nothing();
+    c.key(KeyCode::Esc);
+    assert!(!c.see(100, 40).contains("for this crew only"));
+}
+
+#[test]
+fn roles_turn_off_and_on_but_not_the_coordinator() {
+    let mut c = with_roles();
+    c.press('x');
+    assert!(c.see(100, 40).contains("not be turned off"));
+    c.told_nothing();
+    let at = locate(&mut c.f.app, "Tester");
+    click(&mut c.f.app, at);
+    c.press('x');
+    assert_eq!(c.told(), Command::SetRole { name: "tester".into(), role: None });
+    let mut saved = db::load(&c.runner.conn, &c.sid).unwrap();
+    let tester = saved.def.roles.remove("tester").unwrap();
+    let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder: None, runtime: json!({"off_roles": {"tester": tester}}) };
+    db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
+    let out = c.see(100, 40);
+    assert!(out.contains("▌ Tester · Claude · off") && out.contains("x Turn on"), "{out}");
+    c.press('x');
+    assert_eq!(c.told(), Command::SetRole { name: "tester".into(), role: Some(tester) });
+}
+
+#[test]
+fn a_role_that_does_not_fit_stays_in_its_form() {
+    let mut c = with_roles();
+    let at = locate(&mut c.f.app, "Tester");
+    click(&mut c.f.app, at);
+    click(&mut c.f.app, at);
+    // Access write after every change could loop.
+    for _ in 0..3 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Right);
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 40);
+    assert!(out.contains("could loop") && out.contains("tester · crew default"), "{out}");
+    c.told_nothing();
+    c.key(KeyCode::Esc);
+    assert!(c.see(100, 40).contains("▌ Tester"));
+}
+
+#[test]
+fn the_chosen_role_is_in_sight_at_every_size() {
+    let mut c = with_roles();
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        for _ in 0..5 { c.key(KeyCode::Up); }
+        assert!(c.see(w, h).contains("▌ Coordinator"), "{w}x{h}");
+        for name in ["Executor", "Planner", "Reviewer", "Tester"] {
+            c.key(KeyCode::Down);
+            let out = c.see(w, h);
+            assert!(out.contains(&format!("▌ {name}")), "{w}x{h} {name}: {out}");
+        }
+        c.key(KeyCode::Enter);
+        let out = c.see(w, h);
+        assert!(out.contains("Agent") && out.contains("esc Back"), "{w}x{h}: {out}");
+        c.key(KeyCode::Esc);
     }
 }

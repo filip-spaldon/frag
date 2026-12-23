@@ -40,14 +40,130 @@ fn another_model_keeps_the_session() {
 }
 
 #[test]
-fn a_role_that_works_cannot_change() {
+fn a_role_that_works_changes_after_its_work() {
+    let mut crew = Crew::new();
+    let codex = crew_without_checks(Mode::Auto).roles.remove("executor").unwrap();
+    let claude = RoleDef { agent: AgentKind::Claude, model: "opus".into(), ..codex.clone() };
+    crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
+    crew.agents.turn("executor", [Step::Ask(command("cargo install x"), vec![report("done", "One."), done("")])]);
+    crew.agents.turn("executor", [report("done", "Two."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Both.")]);
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    // The last word counts.
+    crew.tell(set("executor", None));
+    crew.tell(set("executor", Some(claude.clone())));
+    let view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    assert_eq!((&view.def.roles["executor"], &view.next_roles["executor"]), (&codex, &Some(claude.clone())));
+    assert_eq!(crew.agents.world().started.iter().filter(|start| start.role == "executor").count(), 1);
+    assert_eq!(crew.allow(Scope::Once), State::Idle);
+    let agents: Vec<_> = crew.agents.world().started.iter().filter(|start| start.role == "executor").map(|start| (start.def.agent, start.def.model.clone())).collect();
+    assert_eq!(agents, [(AgentKind::Codex, String::new()), (AgentKind::Claude, "opus".into())]);
+    assert_eq!([crew.job(1).state, crew.job(2).state], [JobState::Done, JobState::Done]);
+    let view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    assert!(view.def.roles["executor"] == claude && view.next_roles.is_empty());
+}
+
+#[test]
+fn a_change_back_while_the_role_works_changes_nothing() {
+    let mut crew = Crew::new();
+    let codex = crew_without_checks(Mode::Auto).roles.remove("executor").unwrap();
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    crew.agents.turn("executor", [Step::Wait]);
+    crew.say("go");
+    crew.tell(set("executor", None));
+    crew.tell(set("executor", Some(codex)));
+    crew.tell(Command::Stop);
+    let view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    assert!(view.def.roles.contains_key("executor") && view.next_roles.is_empty() && view.off_roles.is_empty());
+}
+
+#[test]
+fn a_change_that_waits_outlives_a_restart() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    crew.agents.turn("executor", [Step::Wait]);
+    crew.say("go");
+    crew.tell(set("executor", None));
+    crew.restore();
+    crew.run();
+    let view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    assert!(!view.def.roles.contains_key("executor") && view.off_roles.contains_key("executor") && view.next_roles.is_empty());
+    assert_eq!(crew.job(1).state, JobState::Partial);
+}
+
+#[test]
+fn a_role_changes_once_its_background_task_has_ended() {
+    let task = |running| BackgroundTask { id: "b1".into(), title: "npm run dev".into(), running, ok: Some(true) };
+    let changed = || Step::Event(DriverEvent::BackgroundChanged);
+    let mut crew = Crew::new();
+    crew.agents.world().tasks.insert("executor".into(), vec![task(true)]);
+    crew.agents.turn(COORDINATOR, [give("executor", "start it")]);
+    crew.agents.turn("executor", [changed(), report("done", "It runs."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("It runs.")]);
+    crew.say("go");
+    crew.tell(set("executor", None));
+    assert!(crew.texts(Kind::Notice).iter().any(|text| text.contains("executor changes") && text.contains("npm run dev")));
+    let on = |crew: &Crew| db::load(&crew.store.conn, &crew.session).unwrap().def.roles.contains_key("executor");
+    assert!(on(&crew));
+    crew.tell(Command::StopTask { role: "executor".into(), task: "b1".into() });
+    assert!(!on(&crew));
+}
+
+#[test]
+fn a_role_to_be_turned_off_ends_the_job_that_waited_for_a_task() {
+    let task = |running| BackgroundTask { id: "b1".into(), title: "cargo test".into(), running, ok: Some(true) };
+    let changed = || Step::Event(DriverEvent::BackgroundChanged);
+    let waits = json!({"status":"partial","did":"Started the tests.","why":"they run","waits_for":["b1"]});
+    let mut crew = Crew::new();
+    crew.agents.world().tasks.insert("executor".into(), vec![task(true)]);
+    let agents = crew.agents.clone();
+    let end = Step::Do(Box::new(move || { agents.world().tasks.insert("executor".into(), vec![task(false)]); }));
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![give("executor", "test it"), done("")])]);
+    crew.agents.turn("executor", [changed(), Step::Ask(command("cargo install y"), vec![Step::Call("crew_report", waits), done(""), end, changed()])]);
+    crew.agents.turn("executor", [report("done", "Tests passed."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Passed.")]);
+    crew.say("go");
+    crew.allow(Scope::Once);
+    crew.tell(set("executor", None));
+    assert_eq!(crew.allow(Scope::Once), State::Idle);
+    assert_eq!((crew.job(1).state, crew.answers()), (JobState::Done, vec!["Passed.".to_owned()]));
+    assert!(!db::load(&crew.store.conn, &crew.session).unwrap().def.roles.contains_key("executor"));
+}
+
+#[test]
+fn turned_off_and_on_a_role_keeps_what_the_user_wanted_last() {
+    let mut crew = Crew::new();
+    let codex = crew_without_checks(Mode::Auto).roles.remove("executor").unwrap();
+    let claude = RoleDef { agent: AgentKind::Claude, model: "opus".into(), ..codex };
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    crew.agents.turn("executor", [Step::Wait]);
+    crew.say("go");
+    crew.tell(set("executor", Some(claude.clone())));
+    crew.tell(set("executor", None));
+    crew.tell(Command::Stop);
+    let view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    assert!(!view.def.roles.contains_key("executor"));
+    assert_eq!(view.off_roles["executor"], claude);
+}
+
+#[test]
+fn a_role_turned_off_can_be_turned_on_again_as_it_was() {
+    let mut crew = Crew::new();
+    let planner = crew_without_checks(Mode::Auto).roles.remove("planner").unwrap();
+    crew.tell(set("planner", None));
+    let view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    assert_eq!(view.off_roles["planner"], planner);
+    crew.tell(set("planner", Some(view.off_roles["planner"].clone())));
+    let view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    assert!(view.def.roles["planner"] == planner && view.off_roles.is_empty());
+}
+
+#[test]
+fn a_role_that_is_turned_off_gives_its_job_back() {
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [give("executor", "wait"), give("planner", "plan it")]);
     crew.agents.turn("executor", [Step::Wait]);
     crew.say("go");
-    let role = crew_without_checks(Mode::Auto).roles.remove("executor");
-    assert!(crew.refused(set("executor", role)).contains("works"));
-    assert!(crew.refused(set("executor", None)).contains("works"));
     assert!(crew.refused(set(COORDINATOR, None)).contains("coordinator"));
     assert!(crew.refused(set("nobody", None)).contains("nobody"));
     // Its waiting job goes back to the Coordinator.

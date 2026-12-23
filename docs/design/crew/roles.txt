@@ -1,0 +1,24 @@
+ hello · default · auto · roles                                 ~/proj · master
+
+ Changes here are for this crew only. New crews take their roles from the
+ settings.
+
+   Coordinator · Claude
+     model: default · effort: default · own subagents: yes
+
+ ▌ Executor · Codex · off
+
+   Planner · Agy
+     model: default · effort: default · own subagents: yes
+     access: read · run: on request · Plans larger work: what to change, in
+     which order, and what could go wrong.
+
+   Reviewer · Agy
+     model: default · effort: default · own subagents: yes
+     access: read · run: after changes · Reviews the diff for bugs and
+     security problems.
+
+   Tester · Claude
+     model: default · effort: default · own subagents: yes
+     access: tests · run: after changes · Runs the checks for the change and
+ enter Change   x Turn on   ↑↓ Move   esc Back

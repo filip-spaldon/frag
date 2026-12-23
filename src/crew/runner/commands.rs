@@ -24,7 +24,7 @@ impl Runner {
             // The agent may have taken back what the user answers, ended what he stops, or begun a turn by itself. It is not
             // read within the transaction.
             if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish
-                | Command::RunCommand { .. }) {
+                | Command::RunCommand { .. } | Command::SetRole { .. }) {
                 read_ahead(&mut self.roles);
             }
             // Taken stays taken when the rest is not written: nobody does a command twice.
@@ -227,11 +227,58 @@ impl Runner {
         Ok(())
     }
 
-    /// Changes a role, or turns it off without a definition.
+    /// Changes a role, or turns it off without a definition. One that works changes once it has ended its work.
     fn set_role(&mut self, name: &str, role: Option<RoleDef>) -> Result<()> {
         ensure!(valid_name(name), "'{name}' is no name for a role");
-        ensure!(self.roles.get(name).is_none_or(|live| live.turn.is_none()), "{name} works now");
-        ensure!(self.roles.get(name).is_none_or(|live| live.tasks.is_empty()), "{name} has running tasks");
+        ensure!(role.is_some() || self.def.roles.contains_key(name), "no role '{name}'");
+        // The crew has to be whole also after what still waits.
+        let mut def = self.def.clone();
+        let wanted = (name.to_owned(), role.clone());
+        for (name, role) in self.runtime.next_roles.clone().into_iter().chain([wanted]) {
+            match role { Some(role) => def.roles.insert(name, role), None => def.roles.remove(&name) };
+        }
+        def.validate()?;
+        if self.def.roles.get(name) == role.as_ref() {
+            self.runtime.next_roles.remove(name);
+            self.runtime.off_roles.remove(name);
+            return Ok(());
+        }
+        // Turned on again it is what the user wanted last, also when it never was that.
+        match (&role, self.runtime.next_roles.get(name)) {
+            (None, Some(Some(wanted))) => _ = self.runtime.off_roles.insert(name.into(), wanted.clone()),
+            (Some(_), _) => _ = self.runtime.off_roles.remove(name),
+            _ => {}
+        }
+        if !self.is_busy(name, role.is_none()) { return self.change_role(name, role); }
+        self.runtime.next_roles.insert(name.into(), role);
+        let tasks: Vec<_> = self.running_tasks().into_iter().filter(|task| task.0 == name).collect();
+        if !tasks.is_empty() {
+            let text = format!("{name} changes once its background tasks have ended: {}. Stop them or wait.", Self::task_names(&tasks));
+            self.event(Entry::new(Kind::Notice, &text).role(name))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a change would end what the role does. One to be turned off also gets its turn for the task its job waited for.
+    fn is_busy(&self, name: &str, off: bool) -> bool {
+        self.roles.get(name).is_some_and(|live| live.turn.is_some() || !live.tasks.is_empty() || live.speaks_first())
+            || self.flow.ready().is_some_and(|id| self.flow.job(id).is_some_and(|job| job.role == name)
+                && (self.begins_itself(id) || off && !self.is_limited(name, self.agent_for(name, Some(id)))))
+    }
+
+    /// Changes a role that has ended its work since the user asked for it.
+    pub(super) fn change_roles(&mut self) -> Result<bool> {
+        let Some((name, role)) = self.runtime.next_roles.iter().find(|(name, role)| !self.is_busy(name, role.is_none()))
+            .map(|(name, role)| (name.clone(), role.clone())) else { return Ok(false) };
+        if let Err(error) = self.change_role(&name, role) {
+            if is_lost(&error) { return Err(error); }
+            self.runtime.next_roles.remove(&name);
+            self.event(Entry::new(Kind::Error, &format!("{name} stays as it is: {error:#}")).role(&name))?;
+        }
+        Ok(true)
+    }
+
+    fn change_role(&mut self, name: &str, role: Option<RoleDef>) -> Result<()> {
         let mut def = self.def.clone();
         let old = match &role {
             Some(role) => def.roles.insert(name.into(), role.clone()),
@@ -244,6 +291,11 @@ impl Runner {
         if other_agent && name == COORDINATOR { self.locks[1] = ActiveSessionLock::try_acquire_agent(&self.paths, &self.session, def.roles[name].agent)?; }
         self.close(name)?;
         if role.is_none() { self.hand_back(name)?; }
+        self.runtime.next_roles.remove(name);
+        match (&role, &old) {
+            (None, Some(old)) => _ = self.runtime.off_roles.entry(name.into()).or_insert_with(|| old.clone()),
+            _ => _ = self.runtime.off_roles.remove(name),
+        }
         self.def = def;
         self.flow.set_after_changes(after_changes(&self.def));
         // The Coordinator's first text lists the roles.

@@ -12,7 +12,7 @@ mod turns;
 mod waits;
 
 use super::db::{self, Entry, Kind, State};
-use super::def::{COORDINATOR, CrewDef, RunRule};
+use super::def::{COORDINATOR, CrewDef, RoleDef, RunRule};
 use super::driver::{self, Driver, DriverEvent, RoleStart};
 use super::flow::Flow;
 use super::record::Recorder;
@@ -71,6 +71,12 @@ struct Runtime {
     coordinator_commands: Option<Vec<driver::AgentCommand>>,
     #[serde(deserialize_with = "requests::read_grants", skip_serializing_if = "BTreeMap::is_empty")]
     grants: Grants,
+    /// What the user wants of roles that still work; none turns one off.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    next_roles: BTreeMap<String, Option<RoleDef>>,
+    /// What the roles that are turned off, or will be, become when they are turned on again.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    off_roles: BTreeMap<String, RoleDef>,
 }
 
 pub struct Runner {
@@ -280,6 +286,8 @@ impl Runner {
         let mut moved = self.obey()?;
         moved |= self.listen()?;
         moved |= self.atomic(Self::watch)?;
+        // All of them before the next turn starts.
+        while self.atomic(Self::change_roles)? { moved = true; }
         moved |= self.atomic(Self::go_on)?;
         Ok(if moved { Progress::Moved } else { Progress::Rests(self.state) })
     }

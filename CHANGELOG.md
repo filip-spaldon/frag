@@ -28,6 +28,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
   - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/stop`) and the Coordinator's skills.
+  - `/roles` changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
+    A role that works changes once its work has ended.
   - Programs a role leaves running are listed with their output and can be stopped; their results go back to the role.
   - Before a job frag warns when more than 95 % of the agent's quota is used, and offers another agent or to wait.
   - Crews are defined in `config.toml` (`[crews.<name>]`) or in Settings → Crew. `frag crew new|open|say|answer|ls|log|stop`

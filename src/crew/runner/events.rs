@@ -100,6 +100,9 @@ impl Runner {
                 if let Some(turn) = &mut self.live(role).turn { turn.failure = error; }
             }
             DriverEvent::ToolStart { id, name, summary } => {
+                // Work goes on after this message, so whoever watches reads it now.
+                let said = self.live(role).turn.as_mut().and_then(|turn| (!turn.text.is_empty() && !std::mem::replace(&mut turn.said, true)).then(|| turn.text.clone()));
+                if let Some(said) = said { log(self, Kind::Said, &said, json!({}))?; }
                 log(self, Kind::Tool, &summary, json!({"id": id, "name": name}))?;
                 if let Some(turn) = &mut self.live(role).turn {
                     if name.starts_with("mcp__frag-crew__") { turn.crew_calls.insert(id.clone()); }
@@ -137,7 +140,9 @@ impl Runner {
                 turn.parts.clear();
                 // Only the last message counts as the answer, and it is not known before the end.
                 let earlier = std::mem::replace(&mut turn.text, text.clone());
-                if !earlier.is_empty() && earlier != text { log(self, Kind::Said, &earlier, json!({}))?; }
+                let told = turn.said;
+                turn.said &= earlier == text;
+                if !told && !earlier.is_empty() && earlier != text { log(self, Kind::Said, &earlier, json!({}))?; }
             }
             DriverEvent::TextDelta(text) => {
                 if let Some(turn) = &mut self.live(role).turn && turn.parts.len() + text.len() <= PARTS { turn.parts.push_str(&text); }

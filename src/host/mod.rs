@@ -1191,7 +1191,8 @@ mod tests {
         fs::create_dir(&runtime).unwrap();
         let dir = dir_of(&tmp.path().join("d".repeat(SOCKET_PATH_MAX))).unwrap();
         for unusable in [None, Some("".into()), Some("run".into()), Some(tmp.path().join("missing").into())] {
-            assert!(Host::bind_in(&dir, "h1", unusable).is_err_and(|e| e.to_string().contains("too long")));
+            let why = Host::bind_in(&dir, "h1", unusable.clone()).err().map(|e| format!("{e:#}"));
+            assert!(why.as_ref().is_some_and(|why| why.contains("too long")), "{unusable:?}: {why:?}");
         }
         let mut host = Host::bind_in(&dir, "h1", Some(runtime.clone().into())).unwrap();
         host.publish(&info("h1", "far away")).unwrap();

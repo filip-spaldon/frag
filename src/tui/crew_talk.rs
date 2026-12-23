@@ -142,7 +142,7 @@ impl Rows<'_> {
             self.add(item, markdown::render(&printable(&event.text), "  ", self.width, plain()));
             for option in strings(event, "options") { self.text(item, "  · ", option, plain(), usize::MAX); }
         } else if turn.taken && !turn.messages.iter().any(|message| message.dropped)
-            && (at + 1 < self.view.turns.len() || matches!(self.view.state, State::Idle | State::Done)) && !turn.messages.is_empty() {
+            && (at + 1 < self.view.turns.len() && !(at == self.view.now && self.view.state == State::Works) || matches!(self.view.state, State::Idle | State::Done)) && !turn.messages.is_empty() {
             self.add(item, [Line::styled("  no answer · enter shows what was done", dim())]);
         } else if !turn.taken && self.view.state == State::Works {
             self.add(item, [Line::styled("  the crew reads this next", dim())]);
@@ -253,10 +253,15 @@ impl Rows<'_> {
             "works" if !job => {
                 self.gap();
                 let head = format!("  {} {}  ", crew_motion::mark(self.step), speaker(&self.view.def, crate::crew::def::COORDINATOR));
-                let words = head_fit(printable(&now(&self.view.doing(None, now_ms()))).as_ref(), self.width.min(COLUMNS).saturating_sub(head.width()));
+                let doing = self.view.doing(None, now_ms());
+                let words = head_fit(printable(&now(&doing)).as_ref(), self.width.min(COLUMNS).saturating_sub(head.width()));
                 let mut spans = vec![Span::styled(head, accent())];
                 spans.extend(crew_motion::lit(&words, self.step));
                 self.rows.push(Row { line: Line::from(spans), item: None, live: true });
+                if let Some(said) = doing.said {
+                    let said = head_fit(&printable(&said), self.width.min(COLUMNS).saturating_sub(4));
+                    self.rows.push(Row { line: Line::styled(format!("    {said}"), dim()), item: None, live: true });
+                }
                 return;
             }
             "waits" => "◌ waits for a quota".into(),

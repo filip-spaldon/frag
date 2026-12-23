@@ -184,6 +184,18 @@ fn changed(path: &Path) -> Step { Step::Event(DriverEvent::FileChange { path: pa
 /// The text without what frag marks as its own.
 fn own_words(text: &str) -> String { noise::user_text(text) }
 
+/// Whoever watches reads what the agent says when it goes on to work, not when it says the next thing.
+#[test]
+fn a_message_before_a_tool_is_in_the_log_at_once_and_only_once() {
+    let mut crew = Crew::new();
+    let tool = |id: &str| Step::Event(DriverEvent::ToolStart { id: id.into(), name: "Read".into(), summary: "a.rs".into() });
+    crew.agents.turn(COORDINATOR, [say("I look."), tool("1"), tool("2"), say("One more."), tool("3"), say("Two files."), done("Two files.")]);
+    assert_eq!(crew.say("how many files?"), State::Idle);
+    assert_eq!((crew.answers(), crew.texts(Kind::Said)), (vec!["Two files.".to_owned()], vec!["I look.".to_owned(), "One more.".into()]));
+    let kinds: Vec<Kind> = db::events(&crew.store.conn, &crew.session, 0).unwrap().iter().map(|event| event.kind).filter(|kind| matches!(kind, Kind::Said | Kind::Tool)).collect();
+    assert_eq!(kinds, [Kind::Said, Kind::Tool, Kind::Tool, Kind::Said, Kind::Tool]);
+}
+
 #[test]
 fn a_question_is_answered_without_other_roles() {
     let mut crew = Crew::new();

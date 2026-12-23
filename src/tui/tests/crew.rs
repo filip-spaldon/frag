@@ -887,6 +887,17 @@ fn a_long_command_shows_its_start_and_enter_all_of_it() {
 }
 
 #[test]
+fn a_message_the_crew_works_on_is_not_without_an_answer() {
+    let mut c = crew();
+    let first = c.asks("first");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Works).unwrap();
+    c.write(Entry::new(Kind::Said, "I look at it.").role("coordinator").parent(first));
+    c.write(Entry::new(Kind::User, "second"));
+    let out = c.see(100, 30);
+    assert!(!out.contains("no answer") && out.contains("the crew reads this next") && out.contains("I look at it."), "{out}");
+}
+
+#[test]
 fn what_the_mouse_is_on_stands_out() {
     let mut c = crew();
     c.f.app.ctx.cfg.frag.mouse = true;

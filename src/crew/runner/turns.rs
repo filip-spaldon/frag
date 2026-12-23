@@ -68,6 +68,8 @@ pub(super) struct Turn {
     /// The last message, and the parts of one that did not come as a whole.
     pub text: String,
     pub parts: String,
+    /// Whether the log has that message already.
+    pub said: bool,
     /// Why the agent could not finish.
     pub failure: String,
     pub requests: BTreeMap<String, Open>,

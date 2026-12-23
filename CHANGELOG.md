@@ -21,7 +21,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
   your language, and the roles as lines with status, time and tokens; `enter` shows the details.
   - Five modes with the same meaning in every agent: Ask, Edits, Auto, Plan, Bypass. A question of any role is a card in
-    the window: once, until the crew ends, or no with a reason. What was refused or failed stays listed until it is solved.
+    the window: once, until the crew ends, or no with a reason. In Auto a role runs the scripts of the project without a
+    question, unless their text publishes, deletes or starts an agent. What was refused or failed stays listed until it is solved.
     Private folders, the agents' own configs and files that start programs always count as outside the project.
   - `c` shows what the crew changed: from git in a git project, else from frag's own record, also for files outside the
     project, with diffs and undo. The crew works on the current branch.

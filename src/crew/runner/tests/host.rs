@@ -47,7 +47,7 @@ impl Stage {
             hosts::serve(&stage.paths, &stage.dir, &name, runner, idle, Notifier::with_program(&stage.notify))
         });
         let hosted = Hosted { dir: self.dir.clone(), id: id.into(), thread: Some(thread) };
-        until("the host", || hosted.ended() || host::list(&self.dir).iter().any(|host| host.id == id));
+        until("the host", || hosted.ended() || host::list(&self.dir).iter().any(|host| host.id == id && host.state != host::RunState::Starting));
         hosted
     }
 

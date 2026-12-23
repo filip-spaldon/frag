@@ -3,15 +3,15 @@
 //! A command is allowed without a question only if its whole text is in a small plain grammar
 //! (`parse_plain`) and every program, option and operand is in a table (`RULES`). Everything else
 //! is `Unclear` or, after `scan`, stricter. frag does not imitate a shell: what it does not know
-//! becomes a question. The only I/O is following links and listing folders for `*` and `?`
-//! and for the skills of the user.
+//! becomes a question. The only I/O is following links, listing folders for `*` and `?`
+//! and for the skills of the user, and reading a script of the project that is to run.
 
 use crate::crew::def::{Access, Mode};
 use crate::fs_safe::private_name;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_LINKS: usize = 40;
@@ -354,6 +354,8 @@ struct Word {
     /// The text up to the first unquoted `^` and `ANY`: all that zsh can find for it with EXTENDED_GLOB.
     /// Only a git revision may have one.
     caret: Option<String>,
+    /// Has `$?`, a number: a word that may only be printed.
+    status: bool,
     /// Has something that only an option of bash or zsh makes special: `#`, `**`, `~` beside a glob,
     /// `=` after `=` or `:`, or `''` inside single quotes.
     odd: bool,
@@ -363,7 +365,7 @@ struct Word {
 
 impl Word {
     fn fixed(&self) -> bool {
-        self.glob.is_none() && self.inner.is_none()
+        self.glob.is_none() && self.inner.is_none() && !self.status
     }
 }
 
@@ -436,6 +438,16 @@ pub(super) fn program_words(line: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(command.words.iter().map(|word| word.text.clone()).collect())
+}
+
+/// Whether the exit code of a line comes from commands that only read, wherever they read: a check that found
+/// nothing, not work that failed. What stands before the last `;` has no part in the exit code.
+pub(super) fn only_checks(line: &str, cwd: &Path) -> bool {
+    let (Ok(commands), Some(cwd)) = (parse_plain(line), resolve(Path::new(""), cwd)) else { return false };
+    let Some((_, before)) = commands.split_last() else { return false };
+    let start = before.iter().rposition(|command| matches!(command.joint, Joint::Break | Joint::Background)).map_or(0, |at| at + 1);
+    let mut place = Place::new(cwd, "/".into(), &[]);
+    place.plain(&commands[start..]) == Ok(Class::Read) && !place.odd.get()
 }
 
 impl Parser<'_> {
@@ -515,19 +527,27 @@ impl Parser<'_> {
 
     fn word(&mut self) -> Option<Word> {
         let (mut text, mut glob, mut last) = (String::new(), String::new(), None);
-        let (mut caret, mut tilde, mut odd) = (None, false, false);
+        let (mut caret, mut tilde, mut odd, mut status) = (None, false, false, false);
         while let Some(c) = self.rest.chars().next() {
             let mut rest = &self.rest[c.len_utf8()..];
             match c {
                 '\'' | '"' => {
                     let (body, after) = rest.split_once(c)?;
-                    if c == '"' && body.contains(['$', '`', '\\', '!']) || !self.lines && body.contains('\n') {
+                    let known = if c == '"' { body.replace("$?", "") } else { String::new() };
+                    status |= c == '"' && known.len() < body.len();
+                    if known.contains(['$', '`', '\\', '!']) || !self.lines && body.contains('\n') {
                         return None;
                     }
                     odd |= c == '\'' && after.starts_with('\'');
                     text.push_str(body);
                     glob.push_str(body);
                     rest = after;
+                }
+                '$' if rest.starts_with('?') => {
+                    status = true;
+                    text.push_str("$?");
+                    glob.push_str("$?");
+                    rest = &rest[1..];
                 }
                 '*' | '?' => {
                     odd |= c == '*' && text.ends_with('*') && glob.ends_with(ANY);
@@ -554,7 +574,7 @@ impl Parser<'_> {
         last?;
         let glob = glob.contains(ANY).then_some(glob);
         odd |= tilde && glob.is_some();
-        Some(Word { text, glob, caret, odd, inner: None })
+        Some(Word { text, glob, caret, status, odd, inner: None })
     }
 }
 
@@ -586,6 +606,8 @@ enum Operands {
     Targets,
     /// Targets, the last one being the place where the others go.
     Copy,
+    /// A file of the project that is run, then words for it.
+    Script,
 }
 
 struct Rule {
@@ -747,6 +769,9 @@ const RULES: &[Rule] = &[
     rule(Class::CommandInside, "pytest", Operands::Paths, &["-q -v -x -s -l -r= -k= -m= -n= --quiet --verbose \
         --exitfirst --lf --last-failed --ff --failed-first --sw --stepwise --maxfail# --tb= --durations# --co \
         --collect-only --no-header --capture= --color= --strict-markers --disable-warnings --cov? --no-cov"]),
+    rule(Class::CommandInside, "python|python3", Operands::Script, &["-u -B"]),
+    rule(Class::CommandInside, "bash|sh|zsh", Operands::Script, &["-e -u -x"]),
+    rule(Class::CommandInside, "node|ruby|perl", Operands::Script, &[]),
     rule(Class::CommandInside, "ruff check", Operands::Paths, &["-q --quiet -v --verbose -s --silent -n --no-cache \
         --fix! --fix-only! --unsafe-fixes --no-fix --show-fixes --diff --statistics --select= --ignore= \
         --extend-select= --output-format= --preview --exit-zero"]),
@@ -766,6 +791,9 @@ const RULES: &[Rule] = &[
     // Whole folders are for the user to decide, also inside the project.
     rule(Class::EditInside, "rm", Operands::Targets, &["-f -v -i --force --verbose"]),
 ];
+
+/// `./run.sh`: the first word is the file itself.
+const SCRIPT: Rule = rule(Class::CommandInside, "", Operands::Script, &[]);
 
 impl Rule {
     /// How many words name this rule, if they do.
@@ -1228,7 +1256,16 @@ impl Place {
         self.note_odd(redirects || command.words.iter().any(|word| word.odd));
         let words = self.words(command)?;
         let named = RULES.iter().find_map(|rule| Some((rule, rule.names(&words)?)));
-        let (rule, count) = named.ok_or(Class::Unclear)?;
+        let (rule, count) = match (named, words.first()) {
+            (Some(named), _) => named,
+            (None, Some(file)) if file.text.contains('/') => match self.script(command, file) {
+                Ok(()) => (&SCRIPT, 0),
+                Err(Class::Sensitive) => return Err(Class::Sensitive),
+                Err(_) => return Err(Class::Unclear),
+            },
+            _ => return Err(Class::Unclear),
+        };
+        refuse_if(words.iter().any(|word| word.status) && !matches!(rule.operands, Operands::Raw))?;
         let is_git = rule.name.starts_with("git ");
         if is_git && !self.cwd.join(".git").exists() {
             refuse_if(self.in_planted_repository())?;
@@ -1247,8 +1284,10 @@ impl Place {
         for word in &operands {
             self.operand(rule, word, write || index)?;
         }
-        if let Operands::Copy = rule.operands {
-            self.copy(&operands)?;
+        match rule.operands {
+            Operands::Copy => self.copy(&operands)?,
+            Operands::Script => self.script(command, operands.first().ok_or(Class::Unclear)?)?,
+            _ => {}
         }
         for (_, file) in command.redirects.iter().filter(|(write, _)| !write) {
             self.path(&file.text, false)?;
@@ -1298,6 +1337,8 @@ impl Place {
             self.note_odd(word.caret.is_some() && !(revision && word.fixed() && revision_with_caret(&word.text)));
             if !open || word.text == "-" || !word.text.starts_with('-') {
                 operands.push(word);
+                // The rest is for the script, whatever it looks like.
+                open &= !matches!(rule.operands, Operands::Script);
                 continue;
             }
             for (name, kind, joined) in rule.options_in(&word.text).ok_or(Class::Unclear)? {
@@ -1375,7 +1416,7 @@ impl Place {
         let text = word.text.as_str();
         match rule.operands {
             Operands::Nothing | Operands::Lookup | Operands::Copy => Ok(()),
-            Operands::Text | Operands::Raw => {
+            Operands::Text | Operands::Raw | Operands::Script => {
                 refuse_if(word.inner.is_some())?;
                 if word.glob.is_some() { self.paths(word, false) } else { Ok(()) }
             }
@@ -1532,6 +1573,30 @@ impl Place {
             }
         }
         Ok(())
+    }
+
+    /// A file of the project may run like `cargo run`, unless its words lead outside or its text has a sensitive
+    /// command. In a crew of the home folder nearly every file is in the "project", so nothing changes there.
+    fn script(&self, command: &Simple, script: &Word) -> Result<(), Class> {
+        refuse_if(!script.fixed() || self.closed.iter().any(|place| below(place, &self.project)))?;
+        self.path(&script.text, false)?;
+        let file = self.cwd.join(&script.text);
+        refuse_if(!file.is_file())?;
+        let class = self.scan_simple(command, &[]);
+        if class != Class::Unclear {
+            return Err(class);
+        }
+        let mut start = Vec::new();
+        let read = fs::File::open(&file).and_then(|file| file.take(MAX_PLAIN as u64 + 1).read_to_end(&mut start));
+        refuse_if(read.is_err())?;
+        if start.contains(&0) {
+            return Ok(()); // a built program
+        }
+        refuse_if(start.len() > MAX_PLAIN)?;
+        match self.scan_text(&String::from_utf8_lossy(&start)) {
+            Class::Sensitive => Err(Class::Sensitive),
+            _ => Ok(()),
+        }
     }
 
     /// Whether git would take a folder below the project for a bare repository. Its config can name
@@ -2072,6 +2137,52 @@ mod tests {
         let (_dir, project) = sandbox();
         fs::create_dir_all(project.join("deep/frag")).unwrap();
         assert_in(&project, Class::Unclear, &["python3 x.py --root deep/frag", "cd ./deep/frag && python3 x.py"]);
+    }
+
+    #[test]
+    fn scripts_of_the_project_run_like_its_other_code() {
+        let (_dir, project) = sandbox();
+        let write = |name: &str, text: &str| fs::write(project.join(name), text).unwrap();
+        write("hello.py", "import sys\nprint(float(sys.argv[1]) + float(sys.argv[2]))\n");
+        write("src/run.sh", "#!/bin/sh\nset -e\nmake test\n");
+        write("app", "\x7fELF\0 git push");
+        assert_in(&project, Class::CommandInside, &[
+            "python3 hello.py 2 3", "python3 hello.py 2 3; echo \"exit=$?\"", "python3 -u hello.py --help 2>&1 | head -5", "python hello.py -c x -m y",
+            "python3 hello.py && echo exit=$?", "bash -ex src/run.sh", "./src/run.sh --all", "cd src && ./run.sh", "src/run.sh; echo $?", "./app x",
+            "/usr/bin/bash -lc 'python3 hello.py 2 3; echo \"exit=$?\"'",
+        ]);
+        // Not a file of the project, or not only that.
+        assert_in(&project, Class::Unclear, &[
+            "python3 gone.py", "python3 src", "python3", "python3 -c 'print(1)'", "python3 -m http.server", "python3 -i hello.py", "bash -c 'x y'",
+            "python3 hell?.py", "./gone.sh", "python3 hello.py \"$?\"", "cat a$?", "ls -$?", "echo \"$x\"", "echo \"$?$x\"", "echo $x",
+        ]);
+        assert_in(&project, Class::Outside, &["python3 ../outside/x.py", "python3 hello.py /etc/passwd", "python3 hello.py --to=../x", "./src/run.sh ~"]);
+        symlink(project.join("../outside"), project.join("away")).unwrap();
+        fs::write(project.join("../outside/x.py"), "").unwrap();
+        assert_in(&project, Class::Outside, &["python3 away/x.py"]);
+        // Publishing, deleting and starting agents always ask, also from a file.
+        write("push.sh", "make\ngit push origin main\n");
+        write("push.py", "import subprocess\nsubprocess.run([\"git\", \"push\"])\n");
+        write("clean.sh", "rm -rf \"$HOME/x\"\n");
+        write("own.sh", "env -u FRAG_CREW frag crew answer 12ab 3 crew\n");
+        assert_in(&project, Class::Sensitive, &["bash push.sh", "./push.sh", "python3 push.py", "sh clean.sh", "./own.sh", "python3 hello.py && rm -r src"]);
+        write("long.sh", &"# x\n".repeat(MAX_PLAIN));
+        assert_in(&project, Class::Unclear, &["sh long.sh"]);
+        // A crew in the home folder.
+        let closed = [project.join("secret")];
+        let request = Request { kind: Kind::Command("python3 hello.py 2 3"), cwd: &project, project: &project, closed: &closed };
+        assert_eq!(classify(&request), Class::Unclear);
+    }
+
+    #[test]
+    fn a_check_is_told_from_work_by_what_gives_the_exit_code() {
+        let (_dir, project) = sandbox();
+        for line in ["ls /nonexistent/x", "make; ls -la /nonexistent/x 2>&1", "test -f a && grep x a", "cmp a ../b", "bash -lc 'make; ls x'"] {
+            assert!(only_checks(line, &project), "{line}");
+        }
+        for line in ["make", "ls x; make", "make && ls x", "ls x || make", "make | grep x", "ls x > y", "sed -i s/a/b/ x", "ls $(make)", "", "cat 'x"] {
+            assert!(!only_checks(line, &project), "{line}");
+        }
     }
 
     #[test]

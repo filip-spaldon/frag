@@ -1303,7 +1303,8 @@ The flow (`src/crew/flow.rs`) runs one item at a time:
 Results (`src/crew/report.rs`). A role's report has a status (`done`, `partial`,
 `blocked`), what it did and did not, why, its checks and what it waits for; without one its last
 message is a `partial` report. frag adds what it saw: changed files, moved refs, commands whose last
-run failed (with the last 600 characters of output; a command that only reads is not listed),
+run failed (with the last 600 characters of output; not listed is a line whose exit code comes from a command that
+only reads, wherever it reads, unless a sandbox seems to have refused it: `ls` of a file that is not there yet),
 refused permissions, background tasks, and files that are no tests but were changed by a role with access `tests`. A failed command is passed later when the
 same command, or the same one with fewer last words (`cargo test` after `cargo test foo`), succeeds
 after it in the same folder: it is no open item, and the Coordinator gets it as one line after the
@@ -1315,7 +1316,8 @@ failed line had it. A failure that looks like a sandbox refusal (`Read-only file
 system`, `Operation not permitted`, `Permission denied`, name resolution) is cleared only by the
 success of the same line in the same folder. Open items are a status other than `done`, work not done,
 failed commands, unsolved refusals (not those of the role's own `access`) and what the role still
-waits for; a job is finished only without any. The text for the Coordinator has first what frag saw,
+waits for; a job is finished only without any. Files that only changed meanwhile, neither in the project nor named by the
+agent, are listed for the user but not for the Coordinator. The text for the Coordinator has first what frag saw,
 then the open items, then what the role says it did and checked; only the role's words are cut to the room. Every list and string of a role is limited, and items are one line each.
 
 Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
@@ -1638,11 +1640,16 @@ Every running item is one host process of its own (`src/host/`), detached from t
     `cat`, `grep`, `rg`, `find`, `command -v NAME`, bounded `sed` scripts with `p`/`q`/`d`/`=`/`s` and
     read-only flags, `jq` with field selectors, …), commands that run the project's code or change the
     git index `CommandInside` (`cargo`, `npm|pnpm|yarn`, `go`, `make`, `just`, `pytest`, `ruff check`,
-    `git add`, `git restore --staged`), and `cargo fmt`, `--fix`, `mkdir`, `touch`, `cp`, `mv`, `rm`
+    `git add`, `git restore --staged`, and a script or program that is a file of the project, started by its path or by
+    `python`, `bash`, `sh`, `zsh`, `node`, `ruby` or `perl`), and `cargo fmt`, `--fix`, `mkdir`, `touch`, `cp`, `mv`, `rm`
     with fixed paths inside `EditInside`. An option or operand the table does not name makes the command
     `Unclear`. An operand outside the project makes it `Outside`. Only a `sed`/`jq` script that its
     small grammar accepts is kept out of the word scan. A command with a rejected script is
     scanned whole and is at least `Outside`, so it is a card and never left to the agent in `auto`.
+    A **script** is read first (up to 32 KiB, more is `Unclear`; a built program is not): publishing, deleting or
+    starting an agent in its text makes it `Sensitive`, and so do such words behind it; a path outside makes it
+    `Outside`. In a crew of the home folder, where nearly every file is in the "project", a script stays `Unclear`.
+    `$?` may stand in a word that `echo` prints.
   - **Everything else** is at best `Unclear`. A deliberately crude word scan, blind to quoting, can only
     make it stricter: `Outside` for network programs, package installs, git commands that write and
     paths outside; `Sensitive` for publishing, `rm` and its relatives, `sudo`, `chmod` and

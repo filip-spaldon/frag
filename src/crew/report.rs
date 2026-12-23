@@ -2,7 +2,7 @@
 //! model, so every list and string is limited where it leaves this module.
 
 use super::Tokens;
-use super::policy::{Class, Kind, Request, classify, program_words};
+use super::policy::{Class, Kind, Request, classify, only_checks, program_words};
 use super::record::{ChangedFile, RefMove};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -210,8 +210,8 @@ fn program(line: &str) -> String {
 impl Facts {
     /// Notes the end of a command: a failure stays until the same line succeeds in the same folder. A
     /// later success of the same command without its last words, there too, marks it as passed later,
-    /// unless a sandbox refused it. A command that only reads is not listed, as a search that finds nothing also ends
-    /// with an error.
+    /// unless a sandbox refused it. A command that only reads is not listed, nor a line that ends with one: a search
+    /// that finds nothing also ends with an error.
     pub fn ran(&mut self, line: &str, cwd: &Path, project: &Path, exit: i32, output: &str) {
         self.failed.retain(|failed| failed.line != line || failed.cwd != cwd);
         if exit == 0 {
@@ -220,7 +220,8 @@ impl Facts {
                     failed.passed_later = Some(by);
                 }
             }
-        } else if classify(&Request { kind: Kind::Command(line), cwd, project, closed: &[] }) != Class::Read {
+        } else if classify(&Request { kind: Kind::Command(line), cwd, project, closed: &[] }) != Class::Read
+            && (sandbox_refused(output) || !only_checks(line, cwd)) {
             let start = output.char_indices().rev().nth(TAIL - 1).map_or(0, |(at, _)| at);
             self.failed.push(FailedCommand { line: line.to_string(), exit, tail: output[start..].to_string(),
                 cwd: cwd.to_path_buf(), refused: sandbox_refused(output), passed_later: None });
@@ -349,11 +350,12 @@ impl JobResult {
         text
     }
 
-    /// What frag saw and is not open.
+    /// What frag saw and is not open. Files that only changed meanwhile are the user's to see: other programs write
+    /// them, and the Coordinator would explain them.
     fn facts(&self, text: &mut String) {
-        section(text, "changed files", self.facts.changed.iter().map(|file| {
-            let also = if file.named { "" } else { " (changed meanwhile)" };
-            format!("{} {} +{} -{}{also}", file.status, line(&file.path.to_string_lossy()), file.added, file.removed)
+        let own: Vec<&ChangedFile> = self.facts.changed.iter().filter(|file| file.named).collect();
+        section(text, "changed files", own.iter().map(|file| {
+            format!("{} {} +{} -{}", file.status, line(&file.path.to_string_lossy()), file.added, file.removed)
         }));
         let later: Vec<(&String, &String)> = self.facts.failed.iter()
             .filter_map(|command| Some((command.passed_later.as_ref()?, &command.line))).collect();
@@ -535,6 +537,24 @@ mod tests {
         ran(&mut facts, "grep -rn needle src", 1, "");
         ran(&mut facts, "git diff --exit-code | grep x", 1, "");
         assert_eq!(facts.failed.len(), 1);
+    }
+
+    #[test]
+    fn a_check_that_finds_nothing_leaves_no_open_item() {
+        let mut result = job(Outcome::Done);
+        ran(&mut result.facts, "python3 hello.py --help; ls -la /nonexistent/copy.py 2>&1", 2, "ls: cannot access '/nonexistent/copy.py': No such file or directory");
+        assert!(result.finished(), "{:?}", result.open_items());
+        ran(&mut result.facts, "ls /root/x", 2, "ls: cannot access '/root/x': Permission denied");
+        assert_eq!(result.open_items().len(), 1, "what a sandbox refused is told");
+    }
+
+    #[test]
+    fn files_of_other_programs_are_not_for_the_coordinator() {
+        let file = |path: &str, named| ChangedFile { path: path.into(), status: 'M', added: 0, removed: 0, named, undo: Undo::Yes };
+        let mut result = job(Outcome::Done);
+        result.facts.changed = vec![file("/home/u/.claude.json", false), file("src/lib.rs", true)];
+        let text = result.for_coordinator(8_000);
+        assert!(text.contains("src/lib.rs") && !text.contains(".claude.json"), "{text}");
     }
 
     #[test]

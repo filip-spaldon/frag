@@ -385,11 +385,11 @@ fn skills_of_the_folders_stay_and_go_out_as_an_instruction() -> Result<()> {
 }
 
 #[test]
-fn a_command_that_waits_or_was_left_is_not_running() -> Result<()> {
+fn a_command_that_waits_stays_one_task_and_one_that_was_left_is_not_running() -> Result<()> {
     let mut driver = stub(None)?;
     prompt(&mut driver)?;
     let mut update = frames("task23-agy-background.jsonl")[0].clone();
-    for (status, running) in [("in_progress", 1), ("pending", 0), ("in_progress", 1)] {
+    for (status, running) in [("pending", 0), ("in_progress", 1), ("pending", 1), ("in_progress", 1)] {
         update["params"]["update"]["status"] = json!(status);
         driver.frame(update.clone())?;
         assert_eq!(driver.background()?.len(), running, "{status}");
@@ -397,6 +397,16 @@ fn a_command_that_waits_or_was_left_is_not_running() -> Result<()> {
     end_turn(&mut driver)?;
     assert!(driver.background()?.is_empty());
     assert!(!driver.events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { .. })), "nobody said how it ended");
+
+    // A no to it: it did not run, so nothing failed.
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    for (status, running) in [("in_progress", 1), ("pending", 1), ("failed", 0)] {
+        update["params"]["update"]["status"] = json!(status);
+        driver.frame(update.clone())?;
+        assert_eq!(driver.background()?.len(), running, "{status}");
+    }
+    assert!(!driver.events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { .. })));
     Ok(())
 }
 

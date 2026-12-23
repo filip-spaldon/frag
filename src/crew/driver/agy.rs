@@ -25,6 +25,8 @@ struct Tool {
     line: Option<String>,
     files: BTreeSet<PathBuf>,
     running: bool,
+    /// It ran, and then Agy asked whether it may.
+    waits: bool,
     ended: bool,
     exit_reported: bool,
 }
@@ -328,12 +330,16 @@ impl AgyDriver {
             return;
         }
         if !completed {
-            // Pending: the command waits for permission.
+            // Pending: the command waits for permission. Agy may have said before that it runs: it is the same task then.
             let running = match update["status"].as_str() {
                 Some("in_progress") => tool.line.is_some() && !tool.ended,
-                Some("pending") => false,
                 _ => tool.running,
             };
+            match update["status"].as_str() {
+                Some("in_progress") => tool.waits = false,
+                Some("pending") => tool.waits = tool.running,
+                _ => {}
+            }
             if std::mem::replace(&mut tool.running, running) != running {
                 self.events.push_back(DriverEvent::BackgroundChanged);
             }
@@ -351,6 +357,11 @@ impl AgyDriver {
                     path: path.to_string_lossy().into_owned(), content: None,
                 }));
             }
+        }
+        // It never ran.
+        if std::mem::take(&mut tool.waits) && !ok {
+            tool.running = false;
+            self.events.push_back(DriverEvent::BackgroundChanged);
         }
         // A failed update can precede the output. Keep its task until the output or the prompt reply.
         if tool.running && (ok || !output.is_null()) && let Some(line) = &tool.line {

@@ -26,6 +26,9 @@ pub fn prompt(crew: &CrewDef, name: &str, role: &RoleDef) -> String {
     if role.agent == crate::model::AgentKind::Agy {
         text.push_str("\nDo not leave programs running. Stop commands and servers before you finish the turn.");
     }
+    if role.agent == crate::model::AgentKind::Codex && role.access != Access::Read {
+        text.push_str("\nIf the sandbox blocks a command you need, as tests that open a port, ask to run it outside the sandbox.");
+    }
     text
 }
 

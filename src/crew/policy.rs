@@ -976,6 +976,9 @@ const RULES: &[Rule] = &[
     rule(Class::CommandInside, "pytest", Operands::Paths, &["-q -v -x -s -l -r= -k= -m= -n= --quiet --verbose \
         --exitfirst --lf --last-failed --ff --failed-first --sw --stepwise --maxfail# --tb= --durations# --co \
         --collect-only --no-header --capture= --color= --strict-markers --disable-warnings --cov? --no-cov"]),
+    // They only look at the syntax.
+    rule(Class::CommandInside, "node --check|-c", Operands::Files, &[]),
+    rule(Class::CommandInside, "bash|sh -n", Operands::Files, &[]),
     rule(Class::CommandInside, "python|python3", Operands::Script, &["-u -B"]),
     rule(Class::CommandInside, "bash|sh|zsh", Operands::Script, &["-e -u -x"]),
     rule(Class::CommandInside, "node|ruby|perl", Operands::Script, &[]),
@@ -2626,7 +2629,10 @@ mod tests {
             "python3 hello.py 2 3", "python3 hello.py 2 3; echo \"exit=$?\"", "python3 -u hello.py --help 2>&1 | head -5", "python hello.py -c x -m y",
             "python3 hello.py && echo exit=$?", "bash -ex src/run.sh", "./src/run.sh --all", "cd src && ./run.sh", "src/run.sh; echo $?", "./app x",
             "/usr/bin/bash -lc 'python3 hello.py 2 3; echo \"exit=$?\"'",
+            "node --check hello.py; echo \"a exit=$?\"; node --check src/run.sh; echo \"b exit=$?\"", "node -c hello.py && npm test", "bash -n src/run.sh",
         ]);
+        assert_in(&project, Class::Unclear, &["node --test", "node --check -r ./hello.py hello.py", "bash -n -c x"]);
+        assert_in(&project, Class::Protected, &["node --check ../outside/x.py"]);
         // The file is written by the same line.
         fs::write(project.join("push.txt"), "git push origin main\n").unwrap();
         assert_in(&project, Class::Unclear, &["cp push.txt hello.py && python3 hello.py", "mv push.txt src/run.sh; ./src/run.sh", "cat push.txt > hello.py; python hello.py"]);

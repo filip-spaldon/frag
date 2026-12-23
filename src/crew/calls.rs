@@ -102,7 +102,7 @@ pub fn tools(role: &str) -> Value {
         tool("crew_report", "End your job: what you did and what you did not. Call it last.", &["status", "did"], json!({
             "status": {"type": "string", "enum": ["done", "partial", "blocked"]},
             "did": {"type": "string"},
-            "not_done": list("What is left of the job"),
+            "not_done": list("What is left of the job. Leave it out if nothing is"),
             "why": {"type": "string", "description": "What stopped you, unless the job is done"},
             "checks": list("What you ran to check the work, with the result"),
             "waits_for": list("Ids of your background tasks whose result you need to finish"),
@@ -160,6 +160,16 @@ pub fn report(calls: &[(i64, Call)], last_message: &str) -> Report {
         }
     }
     let mut report = report.unwrap_or_else(|| Report::from_last_message(last_message));
+    if report.status == Outcome::Done {
+        // "Nothing left" is not something left. What stands behind it is kept.
+        let nothing = |item: &String| {
+            let first = item.trim().split(|c: char| !c.is_alphanumeric() && c != '/').next().unwrap_or_default().to_lowercase();
+            matches!(&*first, "" | "nothing" | "none" | "n/a" | "nic" | "nichts" | "rien" | "nada")
+        };
+        let (none, left) = std::mem::take(&mut report.not_done).into_iter().partition::<Vec<_>, _>(nothing);
+        report.not_done = left;
+        for item in none.iter().filter(|item| item.trim().contains(' ')) { report.did = format!("{} {}", report.did.trim_end(), item.trim()); }
+    }
     if let Some((question, options)) = asked {
         report.status = Outcome::Partial;
         let options = if options.is_empty() { String::new() } else { format!(" ({})", options.join(" / ")) };
@@ -415,6 +425,14 @@ mod tests {
         crew.call(&role, "crew_report", json!({"status": "done", "did": "Fixed it.", "checks": ["cargo test"]})).unwrap();
         let done = result("t1");
         assert!(done.finished() && done.report.did == "Fixed it." && done.report.checks == ["cargo test"], "{done:?}");
+
+        // "Nothing" is no open item, and what it says besides is not lost.
+        let role = crew.turn("executor", "t9");
+        crew.call(&role, "crew_report", json!({"status": "done", "did": "Ran the tests.", "not_done": ["Nothing left. The page was not opened.", "none", "N/A"]})).unwrap();
+        let done = result("t9");
+        assert!(done.finished() && done.report.did == "Ran the tests. Nothing left. The page was not opened.", "{done:?}");
+        crew.call(&role, "crew_report", json!({"status": "done", "did": "Ran them.", "not_done": ["The docs"]})).unwrap();
+        assert!(!result("t9").finished());
 
         let role = crew.turn("executor", "t2");
         let said = crew.call(&role, "crew_ask", json!({"question": "Which port?", "options": ["80", "8080"]})).unwrap();

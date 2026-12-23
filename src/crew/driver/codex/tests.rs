@@ -466,6 +466,10 @@ fn lean_role_starts_without_foreign_servers_and_plugins() -> Result<()> {
         assert!(params["config"].get("mcp_servers.frag.enabled").is_none());
         assert_eq!(params["config"]["mcp_servers.frag-crew"]["command"], "/stub/frag");
         assert_eq!(params["config"]["mcp_servers.frag-crew"]["env"]["FRAG_CREW_DRIVER"], "driver");
+        for name in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"] {
+            let set = std::env::var(name).ok().filter(|value| !value.is_empty());
+            assert_eq!(params["config"]["mcp_servers.frag-crew"]["env"][name].as_str(), set.as_deref(), "{name}: the server opens the crew's own database");
+        }
         // The thread to resume can be the user's, with a name of its own.
         assert_eq!(calls.iter().any(|call| call["method"] == "thread/name/set"), resume.is_none());
         let sent = &calls.last().unwrap()["params"]["input"][0]["text"];

@@ -291,7 +291,10 @@ pub(crate) struct RoleServers { pub program: PathBuf }
 
 impl RoleServers {
     pub(crate) fn stdio(&self, role: &RoleStart<'_>) -> Value {
-        let env: std::collections::BTreeMap<_, _> = role.environment().into_iter().collect();
+        // Codex starts its servers with few variables: without these frag would open another database than the crew's.
+        let places: Vec<_> = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"].into_iter()
+            .filter_map(|name| Some((name, std::env::var(name).ok().filter(|value| !value.is_empty())?))).collect();
+        let env: std::collections::BTreeMap<_, _> = places.iter().map(|(name, value)| (*name, value.as_str())).chain(role.environment()).collect();
         json!({
             "frag": {"command": self.program, "args": ["mcp"], "env": env},
             "frag-crew": {"command": self.program, "args": ["mcp", "--crew"], "env": env},

@@ -1670,6 +1670,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     `Protected` is always a card: private places, keys and logins, what the agents and frag keep, files that start programs, accounts,
     the system, unknown tools, and what frag cannot tell from these. `Sensitive` (publishing, deleting, starting an agent) is one too. In the other modes
     all of these are cards as before.
+  - **Syntax checks** (`node --check`, `bash -n`) of project files are project commands, also for a role that only runs tests.
   - **Notes of agents**: Markdown files in `~/.codex/memories` and `~/.agents/memory` count as an ordinary read, because agents
     are told to read them before they work. Writing them, links out of there and all else in those homes stay closed.
   - **Reading outside**: a search counts with all it can find (at most 20,000 entries are looked at); one that could reach a login file is

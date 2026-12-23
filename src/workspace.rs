@@ -570,9 +570,13 @@ fn escape_curl_config_str(s: &str) -> Result<String> {
     Ok(out)
 }
 
+/// The body of a request, for curl to read; `host::sweep` removes what a crash left.
 struct PrivateTempFile {
     path: PathBuf,
 }
+
+/// Then the pid of the process that sends it.
+pub(crate) const BODY_PREFIX: &str = "frag-ws-";
 
 impl PrivateTempFile {
     fn write_json(bytes: &[u8]) -> Result<Self> {
@@ -581,7 +585,7 @@ impl PrivateTempFile {
             None => crate::host::dir()?,
         };
         for _ in 0..8 {
-            let name = format!("frag-ws-{}-{}.json", std::process::id(), uuid::Uuid::new_v4());
+            let name = format!("{BODY_PREFIX}{}-{}.json", std::process::id(), uuid::Uuid::new_v4());
             let path = dir.join(name);
             match adapters::create_private(&path) {
                 Ok(mut f) => {
@@ -621,7 +625,7 @@ pub(crate) fn request_cancelled() -> bool {
     })
 }
 
-/// Apply the worker's cancellation, deadline, and runtime directory to every curl request in this operation.
+/// Apply the worker's cancellation, deadline, and data directory to every curl request in this operation.
 pub(crate) fn with_request_control<T>(
     cancelled: &Arc<AtomicBool>, deadline: Option<Instant>, data_dir: Option<&Path>, f: impl FnOnce() -> T,
 ) -> T {
@@ -5311,15 +5315,14 @@ mod tests {
     }
 
     #[test]
-    fn private_temp_file_uses_runtime_dir_not_tmp() {
+    fn a_request_body_is_written_to_the_data_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(tmp.path());
-        let expected_dir = crate::host::dir_of(&paths.data_dir).unwrap();
+        let expected_dir = paths.data_dir.join("run");
         let cancelled = Arc::new(AtomicBool::new(false));
         let path = with_request_control(&cancelled, None, Some(&paths.data_dir), || {
             let file = PrivateTempFile::write_json(b"{\"hello\":true}").unwrap();
             assert_eq!(file.path.parent(), Some(expected_dir.as_path()));
-            assert_ne!(file.path.parent(), Some(std::env::temp_dir().as_path()));
             file.path.clone()
         });
         assert!(!path.exists(), "payload file must be deleted on drop");

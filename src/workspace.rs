@@ -1497,6 +1497,9 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
     let (st, s_body) = curl_request(target, "GET", &sess_path, None)?;
     ensure_pull_success(st, &s_body)?;
     let s_val: Value = serde_json::from_str(&s_body).context("parsing workspace sessions response")?;
+    // The server lists every session or says that it could not. An answer without a list, or one that says there is
+    // more, tells nothing about the others.
+    let whole = s_val["sessions"].is_array() && s_val["cursor"].is_null() && s_val["truncated"] != true;
     let summaries: Vec<RemoteSessionSummary> = s_val
         .get("sessions")
         .cloned()
@@ -1510,6 +1513,13 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
             && sync::withdraw_restored(store, &ws_id, &here, &sum.shared_by, source, sum.rev, &sum.id)?
         {
             withdrawals.insert(sum.id.clone());
+        }
+    }
+    if whole {
+        // What the server has no longer was made private or removed.
+        let listed: HashSet<&str> = summaries.iter().map(|sum| sum.id.as_str()).collect();
+        for row in store.list_shared_sessions_cache(Some(&ws_id))?.iter().filter(|row| !listed.contains(row.id.as_str())) {
+            store.conn.execute("DELETE FROM shared_sessions_cache WHERE workspace=?1 AND id=?2", [&ws_id, &row.id])?;
         }
     }
 
@@ -1544,6 +1554,8 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
         }
         sessions_synced += 1;
     }
+    // One was perhaps made private meanwhile.
+    sync::forget_withdrawn(&store.conn)?;
 
     let assets_updated = sync_workspace_assets_inner(paths, &ws_id, target, true)?;
 
@@ -2711,6 +2723,7 @@ pub fn list_remote_sessions(
             })?;
         }
     }
+    sync::forget_withdrawn(&store.conn)?;
 
     Ok(sessions)
 }

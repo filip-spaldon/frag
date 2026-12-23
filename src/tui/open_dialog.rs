@@ -13,11 +13,13 @@ use crate::cli::Ctx;
 use crate::config::KeyAction;
 use crate::store::SharedSessionCacheRow;
 use crate::sync::{self, SavedShare};
-use crate::{git, launch, open, teammate, workspace};
+use crate::{git, ingest, launch, open, teammate, workspace};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Span};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,6 +152,20 @@ impl OpenForm {
     }
 }
 
+/// The native files of the dialog's session are read on a thread of their own.
+pub(super) struct Reading {
+    pub done: Receiver<anyhow::Result<bool>>,
+    pub until: Instant,
+    /// The row `enter` was pressed on: it opens when all is read.
+    pub opens: Option<usize>,
+}
+
+/// The longest `enter` waits for the turns that were written since. The agent asks for them once more.
+const READ_LIMIT: Duration = Duration::from_secs(2);
+const READS: &str = "reading the newest turns…";
+/// Within this time a dialog just opens.
+const AT_ONCE: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 40 });
+
 /// The branch checked out in `folder`, when it is a git folder.
 fn branch(folder: &str) -> Option<String> {
     let mut git = Command::new("git");
@@ -163,9 +179,67 @@ impl App {
     pub(super) fn open_dialog(&mut self, session: Option<&str>) {
         self.poll_running();
         match self.open_form(session) {
-            Ok(form) => self.dialog = Some(Dialog::Open(Box::new(form))),
+            Ok(form) => {
+                self.dialog = Some(Dialog::Open(Box::new(form)));
+                if let Some(session) = session { self.read_session(session, None); }
+            }
             Err(e) => self.error(format!("{e:#}")),
         }
+    }
+
+    /// The agents may have worked since the last index run, which only follows the end of an agent.
+    fn read_session(&mut self, session: &str, opens: Option<usize>) {
+        #[cfg(test)]
+        if self.ctx.store.conn.path().is_none_or(str::is_empty) {
+            // No other thread can see such a database.
+            let (tx, done) = std::sync::mpsc::channel();
+            let _ = tx.send(Ok(true));
+            self.reading = Some(Reading { done, until: Instant::now() + READ_LIMIT, opens });
+            return;
+        }
+        let done = ingest::read_session(&self.ctx.paths, &self.ctx.cfg, session, READ_LIMIT);
+        self.reading = Some(Reading { done, until: Instant::now() + READ_LIMIT, opens });
+    }
+
+    /// Shows in the dialog what was read, and opens the row the user chose.
+    pub(super) fn take_reading(&mut self) {
+        let Some(Reading { done, until, .. }) = &self.reading else { return };
+        if matches!(done.try_recv(), Err(TryRecvError::Empty)) && Instant::now() < *until { return; }
+        let opens = self.reading.take().and_then(|reading| reading.opens);
+        if self.msg.as_ref().is_some_and(|msg| msg.text == READS) { self.msg = None; }
+        let Some(Dialog::Open(mut form)) = self.dialog.take_if(|dialog| matches!(dialog, Dialog::Open(_))) else { return };
+        if let Err(e) = self.read_natives(&mut form) { form.error = Some(format!("{e:#}")); }
+        match opens {
+            Some(sel) => {
+                form.sel = sel;
+                self.open_chosen(form);
+            }
+            None => self.dialog = Some(Dialog::Open(form)),
+        }
+    }
+
+    fn read_natives(&self, f: &mut OpenForm) -> anyhow::Result<()> {
+        let Some(sid) = &f.session else { return Ok(()) };
+        for row in &mut f.rows { row.native = open::current(&self.ctx.paths, &self.ctx.store, sid, row.agent)?; }
+        f.handoff = !self.ctx.store.session(sid)?.chain.is_empty();
+        Ok(())
+    }
+
+    /// Opens the chosen row with all that stands in the native files now.
+    fn read_and_open(&mut self, mut f: Box<OpenForm>) {
+        let Some(session) = f.session.clone() else { return self.open_chosen(f) };
+        self.poll_running();
+        self.read_running(Some(&session), &mut f.rows);
+        // The window of an agent that runs is only shown.
+        if f.rows.get(f.sel).is_some_and(|row| row.running.is_some()) { return self.open_chosen(f); }
+        self.read_session(&session, Some(f.sel));
+        self.dialog = Some(Dialog::Open(f));
+        let soon = Instant::now() + AT_ONCE;
+        while self.reading.is_some() && Instant::now() < soon {
+            std::thread::sleep(Duration::from_millis(2));
+            self.take_reading();
+        }
+        if self.reading.is_some() { self.info(READS); }
     }
 
     /// Continues a teammate's session as a new one, in a folder of the user.
@@ -250,8 +324,13 @@ impl App {
     pub(super) fn open_key(&mut self, mut f: Box<OpenForm>, k: KeyEvent) {
         let share = f.reader().is_some() && self.ctx.cfg.keys.matches(KeyAction::Share, k);
         match k.code {
-            KeyCode::Esc => return,
-            KeyCode::Enter => return self.open_chosen(f),
+            KeyCode::Esc => {
+                self.reading = None;
+                return;
+            }
+            // It opens in a moment, as it is.
+            _ if self.reading.as_ref().is_some_and(|reading| reading.opens.is_some()) => {}
+            KeyCode::Enter => return self.read_and_open(f),
             KeyCode::Up => f.step(false),
             KeyCode::Down => f.step(true),
             code => match f.input() {

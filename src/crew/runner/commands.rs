@@ -4,8 +4,8 @@ use super::events::{STOP_LIMIT, still_run};
 use super::turns::End;
 use super::*;
 use crate::crew::db::{Card, Command};
-use crate::crew::def::{Mode, RoleDef, valid_name};
-use crate::crew::driver::Applied;
+use crate::crew::def::{Mode, RoleDef, role_name, valid_name};
+use crate::crew::driver::{Applied, NO_ROOM};
 use crate::crew::flow::Input;
 use crate::crew::images;
 use crate::crew::report::{clip, flat};
@@ -24,7 +24,7 @@ impl Runner {
             // The agent may have taken back what the user answers, ended what he stops, or begun a turn by itself. It is not
             // read within the transaction.
             if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish
-                | Command::RunCommand { .. } | Command::SetRole { .. }) {
+                | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::SetRole { .. }) {
                 read_ahead(&mut self.roles);
             }
             // Taken stays taken when the rest is not written: nobody does a command twice.
@@ -126,6 +126,7 @@ impl Runner {
                 let (name, command) = (name.to_owned(), self.command.take());
                 self.after_commit(move |this| this.run_command(command, &name, &args, &typed))
             }
+            Command::MakeRoom { role } => self.make_room(&role),
             Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),
             Command::Finish => {
@@ -157,6 +158,23 @@ impl Runner {
         ensure!(tasks.is_empty() || !self.roles.get(COORDINATOR).is_some_and(|live| live.restart),
             "the Coordinator has to start again, and that would end its background tasks: {}. Stop them first", Self::task_names(&tasks));
         Ok(())
+    }
+
+    /// Lets the agent of a role sum up the session it has. The others may work meanwhile.
+    fn make_room(&mut self, role: &str) -> Result<()> {
+        ensure!(self.def.roles.contains_key(role), "no role '{role}'");
+        let (agent, name) = (self.def.roles[role].agent, role_name(role));
+        ensure!(agent != AgentKind::Agy, "{name} ({}): {NO_ROOM}", agent.name());
+        ensure!(self.halted != Some(State::Paused), "the crew is paused; let it go on first");
+        ensure!(self.halted.is_none(), "the crew has ended");
+        let live = self.live(role);
+        ensure!(live.turn.is_none() && !live.speaks_first(), "{name} works; it can make room once it rests");
+        // Its process cannot stay: it has to start again, or it is that of another agent for one job.
+        let ends = live.restart || live.process.as_ref().is_some_and(|process| process.alternate_job.is_some());
+        ensure!(!ends || live.tasks.is_empty(), "{name} has to start again, and that would end its background tasks. Stop them or wait");
+        ensure!(!self.is_limited(role, agent), "the quota of {name} is used up");
+        ensure!(db::native(&self.store.conn, &self.session, role)?.is_some(), "{name} has not worked yet, so its context is empty");
+        self.begin(role, Todo::room())
     }
 
     /// An agent can begin a turn by itself at any time, and frag has not looked at it yet.
@@ -301,7 +319,12 @@ impl Runner {
         // The Coordinator's first text lists the roles.
         self.live(COORDINATOR).restart = true;
         // Another agent has not seen what the user allowed, nor the session.
-        if other_agent || role.is_none() { db::set_native(&self.store.conn, &self.session, name, None)?; }
+        if other_agent || role.is_none() {
+            db::set_native(&self.store.conn, &self.session, name, None)?;
+            self.runtime.contexts.remove(name);
+        }
+        // Another model has another size, and only its agent knows it.
+        if other_model && let Some(context) = self.runtime.contexts.get_mut(name) { context.size = None; }
         if other_agent || role.is_none() || other_access { self.runtime.grants.remove(name); }
         if other_agent || other_model {
             let jobs: Vec<JobId> = self.flow.open().filter(|(_, job)| job.role == name).map(|(id, _)| id).collect();

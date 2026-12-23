@@ -77,6 +77,9 @@ struct Runtime {
     /// What the roles that are turned off, or will be, become when they are turned on again.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     off_roles: BTreeMap<String, RoleDef>,
+    /// How full the native session of each role is.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    contexts: BTreeMap<String, super::ContextUse>,
 }
 
 pub struct Runner {
@@ -346,6 +349,9 @@ impl Runner {
     fn agent(&self, role: &str) -> AgentKind {
         self.roles.get(role).and_then(|live| live.process.as_ref()).map_or_else(|| self.def.roles[role].agent, |process| process.agent)
     }
+
+    /// `Executor (Codex)`.
+    fn speaker(&self, role: &str) -> String { format!("{} ({})", super::def::role_name(role), self.agent(role).name()) }
 
     fn event(&self, event: Entry) -> Result<i64> { db::event(&self.store.conn, &self.session, event) }
 

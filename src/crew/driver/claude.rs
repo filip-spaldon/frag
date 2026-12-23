@@ -135,6 +135,13 @@ pub(super) struct ClaudeDriver {
     tasks: BTreeMap<String, Task>,
     commands: Vec<AgentCommand>,
     commands_seen: bool,
+    /// Claude's own list of tasks by their ids, and the calls that make a new one.
+    plan: Vec<(String, PlanStep)>,
+    new_steps: BTreeMap<String, String>,
+    room: Room,
+    /// The model of the role's last message, and what fits in its context. Claude says that only at the end of a turn.
+    model: String,
+    window: Option<u64>,
 }
 
 impl ClaudeDriver {
@@ -166,6 +173,7 @@ impl ClaudeDriver {
             unanswered: VecDeque::new(),
             hooks: BTreeMap::new(), tools: BTreeMap::new(), passed: BTreeMap::new(), refused: VecDeque::new(),
             agents: BTreeMap::new(), tasks: BTreeMap::new(), commands: Vec::new(), commands_seen: false,
+            plan: Vec::new(), new_steps: BTreeMap::new(), room: Room::default(), model: String::new(), window: None,
         }
     }
 
@@ -344,6 +352,16 @@ impl ClaudeDriver {
                 self.events.push_back(DriverEvent::BackgroundChanged);
             }
             Some("task_updated" | "task_notification") => self.task_done(frame),
+            Some("compact_boundary") if is_own(frame) => {
+                let size = |name| frame["compact_metadata"][name].as_u64();
+                let mut made = self.room.made();
+                if let DriverEvent::Compacted { before, after } = &mut made {
+                    *before = size("pre_tokens").or(*before);
+                    *after = size("post_tokens");
+                }
+                self.room.now = None;
+                self.events.push_back(made);
+            }
             _ => {}
         }
     }
@@ -546,6 +564,8 @@ impl ClaudeDriver {
             self.protocol("too many blocks in Claude message");
             return;
         }
+        let own = is_own(frame);
+        if own && frame["type"] == "assistant" { self.fills(&frame["message"]); }
         for block in rows(blocks) {
             match block["type"].as_str() {
                 Some("text") if frame["type"] == "assistant" => {
@@ -563,10 +583,12 @@ impl ClaudeDriver {
                     let summary = match &kind {
                         OwnedKind::Command(line) | OwnedKind::Skill(line) => line.as_str(),
                         OwnedKind::Read(path) => path.to_str().unwrap_or(name),
+                        OwnedKind::Edit(paths) => paths.first().and_then(|path| path.to_str()).unwrap_or(name),
                         _ => block["input"]["description"].as_str().unwrap_or(name),
                     };
                     self.events.push_back(DriverEvent::ToolStart { id: id.into(), name: name.into(), summary: summary.into() });
                     self.track_tool(id, kind);
+                    if own { self.plans(id, name, &block["input"]); }
                 }
                 Some("tool_result") => self.tool_result(frame, block),
                 _ => {}
@@ -574,9 +596,50 @@ impl ClaudeDriver {
         }
     }
 
+    /// All that Claude sent for this message, with its answer, is what fills its context now.
+    fn fills(&mut self, message: &Value) {
+        let parts = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"];
+        let used = parts.iter().filter_map(|name| message["usage"][name].as_u64()).sum();
+        let Some(event) = self.room.fills(Some(used), self.window) else { return };
+        strings(&message["model"]).clone_into(&mut self.model);
+        self.events.push_back(event);
+    }
+
+    fn plans(&mut self, id: &str, tool: &str, input: &Value) {
+        match tool {
+            "TodoWrite" => return self.events.push_back(plan(&input["todos"], "content")),
+            // Its number comes with the result.
+            "TaskCreate" if self.new_steps.len() < MAX_PENDING => {
+                self.new_steps.insert(id.into(), strings(&input["subject"]).into());
+                return;
+            }
+            "TaskUpdate" => {}
+            _ => return,
+        }
+        let Some(at) = self.plan.iter().position(|(id, _)| *id == number(&input["taskId"])) else { return };
+        if input["status"] == "deleted" { self.plan.remove(at); } else {
+            let step = &mut self.plan[at].1;
+            if !input["status"].is_null() { step.state = StepState::read(&input["status"]); }
+            if let Some(subject) = input["subject"].as_str() { subject.clone_into(&mut step.text); }
+        }
+        self.tell_plan();
+    }
+
+    fn new_step(&mut self, text: String, result: &Value) {
+        let id = number(&result["task"]["id"]);
+        if id.is_empty() || text.trim().is_empty() || self.plan.len() >= MAX_PENDING { return; }
+        // The list stays for the whole session. After its end another piece of work begins.
+        if self.plan.iter().all(|(_, step)| step.state == StepState::Done) { self.plan.clear(); }
+        self.plan.push((id, PlanStep { text, state: StepState::Todo }));
+        self.tell_plan();
+    }
+
+    fn tell_plan(&mut self) { self.events.push_back(DriverEvent::Plan(self.plan.iter().map(|(_, step)| step.clone()).collect())); }
+
     fn tool_result(&mut self, frame: &Value, block: &Value) {
         let id = strings(&block["tool_use_id"]);
         let ok = block["is_error"] != true;
+        if let Some(text) = self.new_steps.remove(id).filter(|_| ok) { self.new_step(text, &frame["tool_use_result"]); }
         let content = &block["content"];
         let summary = content.as_str().map_or_else(|| content.to_string(), str::to_owned);
         let tail = clipped_tail(&summary);
@@ -637,6 +700,12 @@ impl ClaudeDriver {
                 totals.cached = totals.cached.saturating_add(number("cacheReadInputTokens"));
                 totals.out = totals.out.saturating_add(number("outputTokens"));
             }
+            // Those of its subagents stand there too.
+            let own = models.iter().find(|(name, entry)| **name == self.model || name.split('[').next() == Some(&self.model) || entry["canonicalModel"] == self.model.as_str())
+                .or_else(|| models.iter().next().filter(|_| models.len() == 1));
+            self.window = own.and_then(|(_, entry)| entry["contextWindow"].as_u64()).or(self.window);
+            let used = self.room.now.map(|(used, _)| used);
+            self.events.extend(self.room.fills(used, self.window));
         }
         let delta = Tokens {
             new: totals.new.saturating_sub(self.usage.new), cached: totals.cached.saturating_sub(self.usage.cached),
@@ -697,6 +766,12 @@ fn remember(ids: &mut VecDeque<String>, id: &str) -> bool {
     true
 }
 
+/// Whether a frame is about the role's own session, not one of a subagent.
+fn is_own(frame: &Value) -> bool { frame["parent_tool_use_id"].is_null() && frame["agent_id"].is_null() }
+
+/// An id that is a number or a text.
+fn number(id: &Value) -> String { id.as_str().map_or_else(|| id.as_u64().map_or_else(String::new, |id| id.to_string()), str::to_owned) }
+
 fn exit_code(summary: &str) -> Option<i32> {
     let (_, code) = summary.rsplit_once(" (exit code ")?;
     code.strip_suffix(')')?.parse().ok()
@@ -737,7 +812,7 @@ fn tool_kind(name: &str, input: &Value, cwd: &Path) -> OwnedKind {
         "Skill" => input["skill"].as_str().filter(|name| !name.is_empty()).map(|name| {
             OwnedKind::Skill([name, input["args"].as_str().unwrap_or_default()].join(" ").trim_end().into())
         }),
-        "ToolSearch" => Some(OwnedKind::Tool { server: String::new(), name: name.into() }),
+        "ToolSearch" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" => Some(OwnedKind::Tool { server: String::new(), name: name.into() }),
         _ => name.strip_prefix("mcp__").and_then(|name| name.split_once("__")).and_then(|(server, name)|
             (!server.is_empty() && !name.is_empty()).then(|| OwnedKind::Tool { server: server.into(), name: name.into() })),
     }.unwrap_or(OwnedKind::Unknown)
@@ -853,6 +928,8 @@ impl Driver for ClaudeDriver {
         let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
         self.write_turn(json!(text))
     }
+
+    fn make_room(&mut self) -> Result<()> { self.run_command("compact", "") }
 
     fn native_id(&self) -> Option<&str> { Some(&self.native_id) }
 

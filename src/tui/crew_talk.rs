@@ -1,6 +1,6 @@
 //! The conversation of a crew as rows: one answer per turn, the roles only as lines below it.
 
-use super::{crew_motion, markdown, pictures};
+use super::{crew_motion, crew_progress, markdown, pictures};
 use super::theme::{self, accent, bold, dim, err, ok, plain, warn};
 use super::ui::{head_fit, wrap_line};
 use crate::cli::plain as printable;
@@ -38,11 +38,7 @@ pub(super) struct Row {
     pub live: bool,
 }
 
-/// A role as the user reads it: `Executor`.
-pub(super) fn role_name(role: &str) -> String {
-    let mut chars = role.chars();
-    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
-}
+pub(super) use crate::crew::def::role_name;
 
 /// `Executor (Codex)`.
 pub(super) fn speaker(def: &CrewDef, role: &str) -> String {
@@ -98,7 +94,7 @@ pub(super) fn tokens(tokens: Tokens) -> Option<String> {
 }
 
 /// Columns of the conversation in which time and tokens stand at the right.
-const COLUMNS: usize = 100;
+pub(super) const COLUMNS: usize = 100;
 
 struct Rows<'a> {
     view: &'a View,
@@ -142,10 +138,14 @@ impl Rows<'_> {
             self.add(item, markdown::render(&printable(&event.text), "  ", self.width, plain()));
             for option in strings(event, "options") { self.text(item, "  · ", option, plain(), usize::MAX); }
         } else if turn.taken && !turn.messages.iter().any(|message| message.dropped)
-            && (at + 1 < self.view.turns.len() || matches!(self.view.state, State::Idle | State::Done)) && !turn.messages.is_empty() {
+            && (at + 1 < self.view.turns.len() && !(at == self.view.now && self.view.state == State::Works) || matches!(self.view.state, State::Idle | State::Done)) && !turn.messages.is_empty() {
             self.add(item, [Line::styled("  no answer · enter shows what was done", dim())]);
         } else if !turn.taken && self.view.state == State::Works {
             self.add(item, [Line::styled("  the crew reads this next", dim())]);
+        }
+        if let Some(story) = self.view.story(at) {
+            self.gap();
+            self.add(item, crew_progress::story(&story, self.width));
         }
         if turn.events.iter().any(|event| news(&event)) { self.gap(); }
         for event in turn.events.iter().filter(news) {
@@ -172,8 +172,9 @@ impl Rows<'_> {
         for job in jobs {
             let (mut mark, mut word, style) = status(job);
             let runs = job.job.state == JobState::Runs;
-            let mut said = None;
+            let (mut said, mut plan) = (None, crate::crew::progress::Plan::default());
             if runs {
+                plan = view.plan(job.job.id, now_ms());
                 let doing = view.doing(Some(job.job.id), now_ms());
                 mark = crew_motion::mark(self.step);
                 (word, said) = (now(&doing), doing.said);
@@ -197,7 +198,9 @@ impl Rows<'_> {
             if !columns.is_empty() { spans.push(Span::styled(format!("{}{columns}", " ".repeat(gap)), dim())); }
             let item = Some(Item::Job(job.job.id));
             self.rows.push(Row { line: Line::from(spans), item, live: runs });
-            if let Some(said) = said {
+            if !plan.0.is_empty() {
+                self.rows.push(Row { line: crew_progress::step(&plan, said.as_deref(), wide), item, live: true });
+            } else if let Some(said) = said {
                 let said = head_fit(&printable(&said), wide.saturating_sub(4));
                 self.rows.push(Row { line: Line::styled(format!("    {said}"), dim()), item, live: true });
             }
@@ -252,11 +255,18 @@ impl Rows<'_> {
         let text: String = match word {
             "works" if !job => {
                 self.gap();
-                let head = format!("  {} {}  ", crew_motion::mark(self.step), speaker(&self.view.def, crate::crew::def::COORDINATOR));
-                let words = head_fit(printable(&now(&self.view.doing(None, now_ms()))).as_ref(), self.width.min(COLUMNS).saturating_sub(head.width()));
+                let room = self.view.only_room();
+                let head = format!("  {} {}  ", crew_motion::mark(self.step), speaker(&self.view.def, room.unwrap_or(crate::crew::def::COORDINATOR)));
+                let doing = self.view.doing(None, now_ms());
+                let words = if room.is_some() { "makes room in its context".into() } else { now(&doing) };
+                let words = head_fit(printable(&words).as_ref(), self.width.min(COLUMNS).saturating_sub(head.width()));
                 let mut spans = vec![Span::styled(head, accent())];
                 spans.extend(crew_motion::lit(&words, self.step));
                 self.rows.push(Row { line: Line::from(spans), item: None, live: true });
+                if let Some(said) = doing.said.filter(|_| room.is_none()) {
+                    let said = head_fit(&printable(&said), self.width.min(COLUMNS).saturating_sub(4));
+                    self.rows.push(Row { line: Line::styled(format!("    {said}"), dim()), item: None, live: true });
+                }
                 return;
             }
             "waits" => "◌ waits for a quota".into(),

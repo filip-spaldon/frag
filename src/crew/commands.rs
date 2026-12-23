@@ -21,11 +21,12 @@ const MAX_DESCRIPTION: usize = 240;
 const MAX_WARNING: usize = 160;
 
 /// Frag's own crew commands (design §6.5).
-pub const FRAG_COMMANDS: [(&str, &str); 5] = [
+pub const FRAG_COMMANDS: [(&str, &str); 6] = [
     ("mode", "Change the crew's permission mode"),
     ("roles", "Show the crew's roles"),
     ("changes", "Show files changed by the crew"),
     ("usage", "Show the limits and the usage of every agent"),
+    ("context", "Show how full the context of every role is, and make room"),
     ("stop", "Stop the running turn and drop waiting messages"),
 ];
 
@@ -133,6 +134,8 @@ pub enum WindowCommand {
     Changes,
     /// `/usage`: open the usage dialog.
     Usage,
+    /// `/context`: open the page with the context of each role.
+    Context,
 }
 
 /// What a submitted input line resolves to.
@@ -259,6 +262,10 @@ pub fn resolve(line: &str, skills: &Skills) -> Result<Resolved> {
         "usage" => {
             ensure!(args.is_empty(), "/usage takes no arguments");
             return Ok(Resolved::Window(WindowCommand::Usage));
+        }
+        "context" => {
+            ensure!(args.is_empty(), "/context takes no arguments");
+            return Ok(Resolved::Window(WindowCommand::Context));
         }
         "stop" => {
             ensure!(args.is_empty(), "/stop takes no arguments");
@@ -572,6 +579,7 @@ mod tests {
             ("roles", CommandKind::Frag),
             ("changes", CommandKind::Frag),
             ("usage", CommandKind::Frag),
+            ("context", CommandKind::Frag),
             ("stop", CommandKind::Frag),
             ("review", CommandKind::Skill),
             ("migrate", CommandKind::Skill),
@@ -581,8 +589,8 @@ mod tests {
         for entry in &all.entries {
             assert!(!entry.description.contains('\n') && !entry.description.contains('\t'), "{entry:?}");
         }
-        assert_eq!(all.entries[5].description, "Review diff with details");
-        assert_eq!(all.entries[6].description, "Run DB migrations");
+        assert_eq!(all.entries[6].description, "Review diff with details");
+        assert_eq!(all.entries[7].description, "Run DB migrations");
 
         // Filtered while typing: frag command still precedes matching skill.
         let m = entries("/m", &skills);
@@ -599,11 +607,13 @@ mod tests {
         let failed = Skills::Unavailable("permission denied".into());
         let menu = entries("/", &failed);
         assert_eq!(menu.unavailable.as_deref(), Some("skills unavailable: permission denied"));
-        assert_eq!(menu.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["mode", "roles", "changes", "usage", "stop"]);
+        assert_eq!(menu.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["mode", "roles", "changes", "usage", "context", "stop"]);
         assert_eq!(resolve("/stop", &failed).unwrap(), Resolved::Runner(Command::Stop));
         assert_eq!(resolve("/mode auto", &failed).unwrap(), Resolved::Runner(Command::Mode(Mode::Auto)));
         assert_eq!(resolve("/roles", &failed).unwrap(), Resolved::Window(WindowCommand::Roles));
         assert_eq!(resolve("/changes", &failed).unwrap(), Resolved::Window(WindowCommand::Changes));
+        assert_eq!(resolve("/context", &failed).unwrap(), Resolved::Window(WindowCommand::Context));
+        assert!(resolve("/context now", &failed).is_err());
         let err = resolve("/review", &failed).unwrap_err().to_string();
         assert!(err.contains("skills unavailable") && err.contains("permission denied"), "{err}");
     }
@@ -624,6 +634,7 @@ mod tests {
             ("roles", CommandKind::Frag),
             ("changes", CommandKind::Frag),
             ("usage", CommandKind::Frag),
+            ("context", CommandKind::Frag),
             ("stop", CommandKind::Frag),
             ("skill:stop", CommandKind::Skill),
             ("skill:mode", CommandKind::Skill),

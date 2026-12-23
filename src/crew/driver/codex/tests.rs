@@ -1,4 +1,5 @@
 use super::*;
+use super::super::tests::facts;
 use crate::{crew::def::{Access, RoleDef, RunRule}, model::AgentKind};
 
 /// The role's own folder differs from the `/project` the fixtures name. The child repeats what it is sent.
@@ -769,5 +770,49 @@ fn a_second_try_uses_up_the_first_yes() -> Result<()> {
     driver.frame(again)?;
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::PermissionCancelled { id }) if id == "1"));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Request { id, .. }) if id == "2"));
+    Ok(())
+}
+
+#[test]
+fn a_plan_and_the_context_are_those_of_the_role() -> Result<()> {
+    let mut driver = working()?;
+    driver.children.insert("child-thread".into(), "helper".into());
+    for thread in ["role-thread", "child-thread"] {
+        driver.frame(json!({"method":"turn/plan/updated","params":{"threadId":thread,"turnId":"turn","explanation":null,
+            "plan":[{"step":"server","status":"completed"},{"step":"page","status":"inProgress"},{"step":"phone","status":"pending"}]}}))?;
+        for used in [58_000, 58_000, 61_000] {
+            driver.frame(json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":"turn","tokenUsage":{
+                "total":{"totalTokens":900_000},"last":{"totalTokens":used},"modelContextWindow":258_000}}}))?;
+        }
+    }
+    assert_eq!(facts(&mut driver.events), ["server:Done page:Doing phone:Todo", "58000 of Some(258000)", "61000 of Some(258000)"]);
+    Ok(())
+}
+
+#[test]
+fn codex_makes_room_in_a_turn_of_its_own() -> Result<()> {
+    let mut driver = replay()?;
+    let usage = |used: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"role-thread","turnId":"turn",
+        "tokenUsage":{"total":{},"last":{"totalTokens":used},"modelContextWindow":258_000}}});
+    driver.frame(usage(231_000))?;
+    driver.make_room()?;
+    let asked = sent(&mut driver);
+    assert_eq!((&asked["method"], &asked["params"]), (&json!("thread/compact/start"), &json!({"threadId":"role-thread"})));
+    // The reply is empty: only the events name the turn.
+    driver.frame(json!({"id":asked["id"],"result":{}}))?;
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"turn"}}}))?;
+    let item = |method: &str| json!({"method":method,"params":{"threadId":"role-thread","turnId":"turn","item":{"type":"contextCompaction","id":"c"}}});
+    driver.frame(item("item/started"))?;
+    driver.frame(usage(40_000))?;
+    driver.frame(item("item/completed"))?;
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"turn","status":"completed"}}}))?;
+    assert_eq!(driver.events.iter().filter(|event| matches!(event, DriverEvent::TurnDone { cut: false, .. })).count(), 1);
+    assert_eq!(facts(&mut driver.events), ["231000 of Some(258000)", "40000 of Some(258000)", "Some(231000) to Some(40000)"]);
+    // One that Codex refuses ends as well, and its process stays.
+    driver.make_room()?;
+    let asked = sent(&mut driver);
+    driver.frame(json!({"id":asked["id"],"error":{"code":-32600,"message":"nothing to compact"}}))?;
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { text, cut: false, .. } if text == "nothing to compact")));
+    assert!(driver.turn.is_none());
     Ok(())
 }

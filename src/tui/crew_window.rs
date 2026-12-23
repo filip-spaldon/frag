@@ -4,6 +4,7 @@
 use super::app::{App, Dialog, HerdrNews, Msg, Screen, UsageForm};
 use super::crew_card::{self, Answer};
 use super::crew_changes::Changes;
+use super::crew_context::{self, Contexts};
 use super::crew_input::Wrapped;
 use super::crew_names::Names;
 use super::crew_post::{Draft, Outgoing, Post};
@@ -23,6 +24,7 @@ use crate::crew::cli::{self, NOT_DONE};
 use crate::crew::commands::{self, CommandKind, Resolved, Skills, SlashMenu, WindowCommand};
 use crate::crew::db::{self, Card, Command, Fate, State, TaskState};
 use crate::crew::def::{COORDINATOR, CrewDef, Mode};
+use crate::crew::driver::NO_ROOM;
 use crate::crew::images;
 use crate::crew::mentions::{self, Listing};
 use crate::crew::runner::Runner;
@@ -30,7 +32,7 @@ use crate::crew::view::View;
 use crate::git;
 use crate::host::crew::{self as hosts, Crews, Start};
 use crate::live::{Live, shown_spec};
-use crate::model::now_ms;
+use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -76,6 +78,7 @@ enum Page {
     Detail(Option<Item>, usize),
     Changes(Box<Changes>, usize),
     Roles(Roles),
+    Context(Contexts),
 }
 
 struct SlashPopup {
@@ -227,7 +230,7 @@ impl CrewWindow {
     /// Something in sight moves: somebody works.
     pub(super) fn moves(&self) -> bool {
         let task = matches!(self.page, Page::Detail(Some(Item::Task(at)), _) if self.view.tasks.get(at).is_some_and(|task| task.state == TaskState::Works));
-        let shown = matches!(self.page, Page::Talk | Page::Detail(Some(_), _) | Page::Roles(Roles { form: None, .. }));
+        let shown = matches!(self.page, Page::Talk | Page::Detail(Some(_), _) | Page::Roles(Roles { form: None, .. }) | Page::Context(_));
         self.runs && (task || shown && self.view.state == State::Works)
     }
 
@@ -397,6 +400,7 @@ impl CrewWindow {
                 let last = crew_roles::rows(&self.view, self.post.pending()).len().saturating_sub(1);
                 roles.sel = if down { (roles.sel + 1).min(last) } else { roles.sel.saturating_sub(1) };
             }
+            Page::Context(context) => context.step(&self.view, down),
             Page::Changes(changes, top) if changes.diff.is_some() => *top = moved(*top).min(end),
             Page::Changes(changes, _) => changes.step(down),
         }
@@ -445,6 +449,7 @@ impl CrewWindow {
                 }
                 keys
             }
+            Page::Context(_) => vec![hint("enter", "Make room now", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
             Page::Detail(None, _) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
             Page::Detail(..) => vec![hint("↑↓", "Scroll", 1), hint("c", "Changes", 0), hint("esc", "Back", 0)],
             Page::Changes(changes, _) => match &changes.diff {
@@ -948,6 +953,10 @@ impl App {
                 window.clear_line();
                 window.page = Page::Roles(Roles::default());
             }
+            Ok(Resolved::Window(WindowCommand::Context)) => {
+                window.clear_line();
+                window.page = Page::Context(Contexts::default());
+            }
             Ok(Resolved::Window(WindowCommand::Usage)) => {
                 window.clear_line();
                 self.dialog = Some(Dialog::Usage(Box::new(UsageForm::new(&self.ctx))));
@@ -1005,7 +1014,24 @@ impl App {
                 _ => {}
             },
             Page::Roles(_) => self.roles_key(k),
+            Page::Context(_) => self.context_key(k),
             Page::Changes(..) => self.changes_key(k),
+        }
+    }
+
+    fn context_key(&mut self, k: KeyEvent) {
+        let Screen::Crew(window) = &mut self.screen else { return };
+        let Page::Context(context) = &window.page else { return };
+        match k.code {
+            KeyCode::Esc => window.page = Page::Talk,
+            KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
+            KeyCode::Enter => match crew_context::roles(&window.view).get(context.sel) {
+                // The crew would only refuse it, and may have to start for that.
+                Some((role, AgentKind::Agy)) => { let who = crew_talk::speaker(&window.view.def, role); self.error(format!("{who}: {NO_ROOM}")); }
+                Some((role, _)) => { let role = role.to_string(); self.send_crew(Some(Command::MakeRoom { role })); }
+                None => {}
+            },
+            _ => {}
         }
     }
 
@@ -1130,7 +1156,7 @@ impl App {
                         menu.entries.into_iter().nth(at)
                     });
                     if let Some(entry) = marked {
-                        let space = if entry.kind == CommandKind::Frag && matches!(entry.name.as_str(), "roles" | "changes" | "usage" | "stop") { "" } else { " " };
+                        let space = if entry.kind == CommandKind::Frag && matches!(entry.name.as_str(), "roles" | "changes" | "usage" | "context" | "stop") { "" } else { " " };
                         let text = format!("/{}{space}", entry.name);
                         window.input.clear();
                         window.input.paste(&text);
@@ -1264,6 +1290,7 @@ impl App {
             }
             Page::Changes(changes, _) => std::mem::replace(&mut changes.sel, at) == at,
             Page::Roles(roles) if roles.form.is_none() => std::mem::replace(&mut roles.sel, at) == at,
+            Page::Context(context) => std::mem::replace(&mut context.sel, at) == at,
             Page::Detail(..) | Page::Roles(_) => return,
         };
         if chosen { self.on_key(KeyCode::Enter.into()); }
@@ -1283,6 +1310,7 @@ fn head(window: &CrewWindow, paths: &Paths, width: usize) -> Line<'static> {
     let page = match window.page {
         Page::Changes(..) => " · changes",
         Page::Roles(_) => " · roles",
+        Page::Context(_) => " · context",
         _ => "",
     };
     let name = &window.view.name;
@@ -1327,6 +1355,10 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
             ui::draw_role(f, form, live.models(form.agent()), area, false);
         }
         Page::Roles(_) => draw_roles(f, body, window, live),
+        Page::Context(_) => {
+            let Page::Context(context) = &mut window.page else { return };
+            (window.rows, window.height) = context.draw(f, body, &window.view, window.post.pending());
+        }
         Page::Changes(changes, _) => match &changes.diff {
             Some(diff) => {
                 let mut ask = Vec::new();

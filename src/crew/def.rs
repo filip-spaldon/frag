@@ -145,6 +145,12 @@ pub fn valid_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// A role as the user reads it: `Executor`.
+pub fn role_name(role: &str) -> String {
+    let mut chars = role.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
 impl CrewDef {
     /// The crew `default` when `config.toml` does not define one.
     pub fn built_in() -> Self {

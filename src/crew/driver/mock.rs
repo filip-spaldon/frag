@@ -213,6 +213,11 @@ impl Driver for MockDriver {
         self.begin(format!("/{name} {args}").into())
     }
 
+    fn make_room(&mut self) -> Result<()> {
+        ensure!(self.agent != AgentKind::Agy, NO_ROOM);
+        self.begin("(make room)".into())
+    }
+
     fn native_id(&self) -> Option<&str> { Some(&self.native_id) }
 
     fn poll(&mut self) -> Result<Option<DriverEvent>> {

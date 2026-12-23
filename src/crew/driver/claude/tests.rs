@@ -1,4 +1,5 @@
 use super::*;
+use super::super::tests::facts;
 use crate::adapters::claude::{role_command, role_files};
 use crate::crew::def::{Access, RunRule};
 use crate::crew::policy::decide_request;
@@ -735,4 +736,59 @@ fn task_line_lives_and_ends() -> Result<()> {
     assert!(tasks.iter().any(|task| task.id == "id-4" && task.running));
     assert!(tasks.iter().any(|task| task.id == "id-3" && !task.running && task.ok == Some(true)));
     Ok(())
+}
+
+#[test]
+fn a_plan_comes_from_claudes_own_lists() {
+    let mut driver = parser();
+    let call = |id: &str, name: &str, input: Value| json!({"type":"assistant","session_id":NATIVE,"message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}});
+    let result = |id: &str, result: Value| json!({"type":"user","session_id":NATIVE,"tool_use_result":result,"message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}});
+    let todos = json!({"todos":[{"content":"server","status":"completed","activeForm":"Writing it"},{"content":"page","status":"in_progress"},{"content":"phone","status":"pending"}]});
+    driver.frame(&call("a", "TodoWrite", todos.clone())).unwrap();
+    assert_eq!(facts(&mut driver.events), ["server:Done page:Doing phone:Todo"]);
+    // The plan of a subagent is not that of the role.
+    let mut foreign = call("b", "TodoWrite", todos);
+    foreign["parent_tool_use_id"] = json!("agent");
+    driver.frame(&foreign).unwrap();
+    assert!(facts(&mut driver.events).is_empty());
+
+    for (id, subject) in [("1", "server"), ("2", "page")] {
+        driver.frame(&call(id, "TaskCreate", json!({"subject":subject,"description":"long"}))).unwrap();
+        driver.frame(&result(id, json!({"task":{"id":id,"subject":subject}}))).unwrap();
+    }
+    driver.frame(&call("c", "TaskUpdate", json!({"taskId":"1","status":"completed"}))).unwrap();
+    driver.frame(&call("d", "TaskUpdate", json!({"taskId":"2","status":"in_progress","subject":"the page"}))).unwrap();
+    driver.frame(&call("e", "TaskUpdate", json!({"taskId":"9","status":"completed"}))).unwrap();
+    driver.frame(&call("f", "TaskUpdate", json!({"taskId":"1","status":"deleted"}))).unwrap();
+    assert_eq!(facts(&mut driver.events), ["server:Todo", "server:Todo page:Todo", "server:Done page:Todo", "server:Done the page:Doing", "the page:Doing"]);
+}
+
+#[test]
+fn the_context_is_that_of_the_roles_own_session() {
+    let mut driver = parser();
+    let says = |model: &str, used: u64| json!({"type":"assistant","session_id":NATIVE,"message":{"model":model,"content":[],
+        "usage":{"input_tokens":3,"cache_read_input_tokens":used - 1003,"cache_creation_input_tokens":900,"output_tokens":100}}});
+    driver.begin_turn();
+    driver.frame(&says("claude-opus-5-6", 37_000)).unwrap();
+    let mut foreign = says("claude-haiku", 9_000);
+    foreign["parent_tool_use_id"] = json!("agent");
+    driver.frame(&foreign).unwrap();
+    // Only the end of a turn says how much fits, for every model that was used.
+    driver.frame(&json!({"type":"result","subtype":"success","session_id":NATIVE,"result":"ok","modelUsage":{
+        "claude-haiku":{"contextWindow":200_000},"claude-opus-5-6[1m]":{"contextWindow":1_000_000}}})).unwrap();
+    assert_eq!(facts(&mut driver.events), ["37000 of None", "37000 of Some(1000000)"]);
+    driver.frame(&says("claude-opus-5-6", 52_000)).unwrap();
+    assert_eq!(facts(&mut driver.events), ["52000 of Some(1000000)"]);
+}
+
+#[test]
+fn claude_makes_room_with_its_own_command() {
+    let mut driver = echo();
+    driver.make_room().unwrap();
+    let Some(Item::Json(frame)) = driver.child.read_until(Instant::now() + CONTROL_TIMEOUT) else { panic!("nothing was sent") };
+    assert_eq!((&frame["type"], &frame["message"]["content"]), (&json!("user"), &json!("/compact")));
+    let made = |data: Value| json!({"type":"system","subtype":"compact_boundary","session_id":NATIVE,"compact_metadata":data});
+    driver.frame(&made(json!({"trigger":"manual","pre_tokens":231_000,"post_tokens":40_000}))).unwrap();
+    driver.frame(&made(json!({"trigger":"auto","pre_tokens":180_000}))).unwrap();
+    assert_eq!(facts(&mut driver.events), ["Some(231000) to Some(40000)", "Some(180000) to None"]);
 }

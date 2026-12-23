@@ -541,7 +541,7 @@ fields scroll horizontally. Screen actions take precedence over editing keys.
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
 Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title, then the agents with a linked
 session, the one used last first: `Claude, Codex`, shortened to `CL CX` or left out when the title
-needs the room), State, Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
+needs the room; a crew's session says `Crew · default`, shortened to `Crew`), State, Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
 markers, shown as `22k` or `<1k`), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
@@ -553,7 +553,7 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | switch to the agent that runs the session, or open its crew; else the open dialog (see below), or a remote snapshot |
+| `enter` | switch to the agent that runs the session, or open its crew while that works, waits or needs the user; else the open dialog (see below), or a remote snapshot |
 | `x` | stop the agents or the crew that run the session in the background (confirmation) |
 | `n` | new session: the open dialog with a folder field |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |

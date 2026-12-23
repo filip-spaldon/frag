@@ -580,7 +580,8 @@ fn undo_row_uses_its_turn_and_path() {
 fn a_crew_takes_messages_and_goes_on() {
     let (mut f, sid, folder) = crewed();
     crew_does(&mut f.app, &sid, db::State::Paused);
-    f.app.on_key(code(KeyCode::Enter));
+    for _ in 0..2 { f.app.on_key(code(KeyCode::Enter)); }
+    f.app.settle();
     for (w, h) in [(120, 30), (60, 16), (160, 8)] {
         let out = render(&mut f.app, w, h);
         assert!(["build it", "paused", "❯ add the button", "Go on", "List"].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");

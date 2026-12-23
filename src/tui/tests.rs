@@ -4684,6 +4684,36 @@ fn crewed() -> (Fx, String, std::path::PathBuf) {
     (f, sid, folder)
 }
 
+/// The user goes between a crew and its agents, both ways (asked for on 2026-12-23).
+#[test]
+fn enter_on_a_crew_asks_unless_it_is_busy() {
+    let (mut f, sid, folder) = crewed();
+    let list = render(&mut f.app, 120, 30);
+    let row = list.lines().find(|line| line.contains("build it")).unwrap().to_owned();
+    assert!(row.contains("Crew · default") && !row.contains("Claude"), "{list}");
+    for host in [false, true] {
+        if host { crew_host(&mut f, &sid, &folder); }
+        for state in [db::State::Idle, db::State::Done, db::State::Paused] {
+            crew_does(&mut f.app, &sid, state);
+            f.app.on_key(code(KeyCode::Enter));
+            let out = render(&mut f.app, 120, 30);
+            assert!(out.contains("❯ Crew     continue · default") && out.contains("Claude") && out.contains("Codex"), "{host} {state:?}: {out}");
+            f.app.on_key(code(KeyCode::Esc));
+            assert!(matches!(f.app.screen, Screen::List));
+        }
+        crew_does(&mut f.app, &sid, db::State::NeedsYou);
+        f.app.on_key(code(KeyCode::Enter));
+        f.app.settle();
+        assert!(f.app.dialog.is_none() && matches!(f.app.screen, Screen::Crew(_)), "{host}: {}", render(&mut f.app, 120, 30));
+        f.app.screen = Screen::List;
+    }
+    // The second enter opens the crew.
+    crew_does(&mut f.app, &sid, db::State::Idle);
+    for _ in 0..2 { f.app.on_key(code(KeyCode::Enter)); }
+    f.app.settle();
+    assert!(matches!(f.app.screen, Screen::Crew(_)), "{}", render(&mut f.app, 120, 30));
+}
+
 fn event(app: &App, sid: &str, kind: Kind, text: &str) {
     db::event(&app.ctx.store.conn, sid, db::Entry::new(kind, text)).unwrap();
 }
@@ -4911,7 +4941,7 @@ fn in_herdr_a_crew_opens_in_a_tab_and_its_window_reports() {
     let stub = crate::herdr::tests::Stub::new();
     f.app.herdr = Some(stub.herdr());
     f.app.herdr_answers();
-    f.app.on_key(code(KeyCode::Enter));
+    for _ in 0..2 { f.app.on_key(code(KeyCode::Enter)); }
     f.app.settle();
     assert!(matches!(f.app.screen, Screen::List));
     assert!(stub.calls().iter().any(|call| call.starts_with("pane run w1:p2 ") && call.ends_with(&format!("crew open {sid}"))), "{:?}", stub.calls());

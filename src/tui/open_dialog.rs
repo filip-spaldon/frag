@@ -49,7 +49,7 @@ pub struct CrewRow {
     pub names: Vec<String>,
     pub at: usize,
     pub mode: Mode,
-    /// The session has a crew: its state.
+    /// The session has a crew: its state. `names` is then the one name.
     pub state: Option<&'static str>,
     /// The user was told what bypass means.
     warned: bool,
@@ -280,7 +280,7 @@ impl App {
             None => self.ctx.store.last_agent()?,
         };
         let crew = CrewRow {
-            names: CrewDef::names(&self.ctx.cfg), at: 0, mode: self.crew_mode("default"),
+            names: session.and_then(|sid| self.crew_names.get(sid)).map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: self.crew_mode("default"),
             state: session.filter(|sid| self.crews.contains_key(*sid)).map(|sid| self.state_word(sid)), warned: false,
         };
         let sel = if crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
@@ -529,8 +529,8 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         ]));
     }
     let crew = match f.crew.state {
-        Some("") => "continue".to_string(),
-        Some(state) => format!("continue · {state}"),
+        Some("") => format!("continue · {}", f.crew.names[0]),
+        Some(state) => format!("continue · {} · {state}", f.crew.names[0]),
         None => format!("new · {} · {}", f.crew.names[f.crew.at], f.crew.mode.as_str()),
     };
     lines.push(Line::from(vec![

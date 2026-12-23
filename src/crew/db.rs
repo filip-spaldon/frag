@@ -148,6 +148,12 @@ pub fn states(conn: &Connection) -> Result<HashMap<String, State>> {
     Ok(query.query_map([], |row| Ok((row.get(0)?, from_word(row.get(1)?)?)))?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The names of the crews, by their session.
+pub fn names(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut query = conn.prepare_cached("SELECT session_id,name FROM crews")?;
+    Ok(query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
 pub struct Summary {
     pub session: String,
     pub title: String,

@@ -1123,6 +1123,7 @@ pub struct App {
     pub running: Vec<Running>,
     /// What the crews do, by their session.
     pub crews: HashMap<String, crew::db::State>,
+    pub(super) crew_names: HashMap<String, String>,
     pub(super) crew_calls: CrewCalls,
     /// Sessions whose agent went while nobody looked, and whether it was done then.
     pub finished: HashMap<String, bool>,
@@ -1180,6 +1181,7 @@ impl App {
             reading: None,
             running: Vec::new(),
             crews: HashMap::new(),
+            crew_names: HashMap::new(),
             crew_calls: CrewCalls::default(),
             finished: HashMap::new(),
             stops: HashMap::new(),
@@ -1727,6 +1729,9 @@ impl App {
         let seen = |r: &Running| (r.row_id(), r.id().to_string(), r.state, r.attached);
         let crews = crew::db::states(&self.ctx.store.conn)?;
         let changed = !now.iter().map(seen).eq(self.running.iter().map(seen)) || crews != self.crews;
+        if crews.len() != self.crew_names.len() || crews.keys().any(|sid| !self.crew_names.contains_key(sid)) {
+            self.crew_names = crew::db::names(&self.ctx.store.conn)?;
+        }
         (self.running, self.crews) = (now, crews);
         Ok(changed)
     }
@@ -1765,6 +1770,21 @@ impl App {
         } else {
             ""
         }
+    }
+
+    /// Who a session lives in, as the list says it: its crew, else the agents; the second is for little room.
+    pub(super) fn lives_in(&self, row: &str) -> [Vec<ratatui::text::Span<'static>>; 2] {
+        use ratatui::text::Span;
+        if let Some(name) = self.crew_names.get(row) {
+            return [vec![Span::styled(format!("Crew · {name}"), theme::bold())], vec![Span::styled("Crew", theme::bold())]];
+        }
+        let used = self.agents.get(row).map_or(&[][..], Vec::as_slice);
+        [theme::agents(used), theme::agent_codes(used)]
+    }
+
+    /// The crew of a row is at something the user follows or has to answer.
+    fn crew_is_busy(&self, row: &str) -> bool {
+        self.crews.contains_key(row) && matches!(self.state_word(row), "works" | "needs you" | "waits")
     }
 
     pub(super) fn switch_to(&mut self, place: &Place) {
@@ -2156,7 +2176,7 @@ impl App {
         }
         self.poll_running();
         // One agent runs it: switch to that. With two, the dialog asks which.
-        if let [r] = self.running_in(&s.id)[..] {
+        if let [r] = self.running_in(&s.id)[..] && (r.crew.is_none() || self.crew_is_busy(&s.id)) {
             let place = r.place.clone();
             self.finished.remove(&s.id);
             return self.switch_to(&place);
@@ -2166,7 +2186,7 @@ impl App {
         if s.id.starts_with("new:") {
             return self.refresh();
         }
-        if self.crews.contains_key(&s.id) && self.running_in(&s.id).is_empty() {
+        if self.crew_is_busy(&s.id) && self.running_in(&s.id).is_empty() {
             return self.open_crew(&s.id);
         }
         if launch::is_session_active(&self.ctx.paths, &s.id) {

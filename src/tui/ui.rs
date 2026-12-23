@@ -459,7 +459,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         _ => 0,
     };
     let want = app.sessions.iter()
-        .map(|s| Line::raw(s.title.as_str()).width() + 4 + app.agents.get(&s.id).map_or(0, |a| width(&theme::agents(a))))
+        .map(|s| Line::raw(s.title.as_str()).width() + 4 + width(&app.lives_in(&s.id)[0]))
         .max().unwrap_or(0).min(44);
     let layout = |cols: &[SortCol]| {
         let rest = w.saturating_sub(cols.iter().map(|c| fixed(*c) + 2).sum());
@@ -516,10 +516,9 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .map(|(i, s)| {
             let on = i == app.sel;
             let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
-            let used = app.agents.get(&s.id).map_or(&[][..], Vec::as_slice);
             // The names, or their codes where the title would get too short; a narrow list drops them.
             let room = session_w.saturating_sub(2);
-            let agents = [theme::agents(used), theme::agent_codes(used)].into_iter()
+            let agents = app.lives_in(&s.id).into_iter()
                 .find(|spans| !spans.is_empty() && room.saturating_sub(width(spans) + 2) >= 14.min(Line::raw(s.title.as_str()).width()))
                 .unwrap_or_default();
             let taken = if agents.is_empty() { 0 } else { width(&agents) + 2 };
@@ -707,6 +706,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                                 _ if s.stays_here() => Span::styled("not shared here", theme::dim()),
                                 _ => Span::styled("team", theme::ok()),
                             }),
+                            WsCol::Agent if app.crews.contains_key(&s.id) => Cell::from(Span::styled("Crew", bold())),
                             WsCol::Agent => Cell::from(Line::from(theme::agent_codes(&s.chain))),
                             WsCol::LastActive => Cell::from(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)),
                         })

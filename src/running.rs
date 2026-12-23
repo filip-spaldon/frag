@@ -238,6 +238,15 @@ pub fn runs_native(store: &Store, hosts: &[HostInfo], agent: AgentKind, native: 
             && (listed(&s.id) || s.lives())))
 }
 
+/// Whether the host of this session is ending: its agent is gone, and frag still reads what it wrote.
+pub fn ends(store: &Store, hosts: &[HostInfo], session: &str, agent: AgentKind, native: Option<&str>) -> Result<bool> {
+    let records = starts(store)?;
+    let recorded = |h: &HostInfo| records.iter().any(|(s, _)| s.id == h.id && s.native.as_deref() == native);
+    let mut found = hosts.iter().filter(|h| h.kind == HostKind::Agent && h.agent == Some(agent)
+        && (h.session.as_deref() == Some(session) || native.is_some() && (h.native.as_deref() == native || recorded(h)))).peekable();
+    Ok(found.peek().is_some() && found.all(|h| h.state == RunState::Done))
+}
+
 /// The start runs this session: by its record, or by its native session.
 fn starts_of(store: &Store, start: &Start, session: &str) -> Result<bool> {
     Ok(start.session.as_deref() == Some(session) || match &start.native {

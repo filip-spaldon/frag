@@ -285,14 +285,16 @@ pub(super) fn below(path: &Path, place: &Path) -> bool {
 }
 
 /// Whether the real place of `path` is in a skill of the user, which every role may read: a folder with a
-/// SKILL.md right in `~/.agents/skills`, or the place such a link leads to. That place may be a skill in
+/// SKILL.md right in `~/.agents/skills` or Agy's `~/.gemini/config/skills`, or the place such a link leads to. That place may be a skill in
 /// an agent's home, but no other closed place and nothing that holds one.
 fn in_skill(request: &Request, path: &Path) -> bool {
     let root = Path::new("");
     let Some(real) = resolve(root, request.cwd).and_then(|cwd| resolve(&cwd, path)) else { return false };
     let named = |place: &Path, names: &[&str]| place.file_name().is_some_and(|name| names.iter().any(|own| name == *own));
-    request.closed.iter().filter(|place| named(place, &[".agents"])).any(|agents| {
-        let (Some(home), Some(skills)) = (resolve(root, agents), resolve(root, &agents.join("skills"))) else { return false };
+    let folders = [(".agents", "skills"), (".gemini", "config/skills")];
+    let mut folders = request.closed.iter().flat_map(|place| folders.iter().filter(|(name, _)| named(place, &[*name])).map(move |(_, skills)| (place, skills)));
+    folders.any(|(agents, skills)| {
+        let (Some(home), Some(skills)) = (resolve(root, agents), resolve(root, &agents.join(skills))) else { return false };
         let is_skill = |folder: &PathBuf| {
             let own = folder.parent() == Some(&skills);
             let theirs = folder.parent().is_some_and(|parent| named(parent, &["skills"]));
@@ -1075,8 +1077,22 @@ const AFTER: [(&[&str], &[&str], Class); 4] = [
     ], Class::Outside),
 ];
 
+/// The program of `git grep -O<program>`, which opens what was found. Git also takes the option behind other
+/// letters, and its long name, `--open-files-in-pager=<program>`, cut short.
+fn grep_pager(word: &str) -> Option<&str> {
+    if let Some(long) = word.strip_prefix("--") {
+        return long.starts_with("op").then(|| long.split_once('=').map_or("", |(_, program)| program));
+    }
+    // The rest of the word belongs to the first of these letters.
+    let letters = word.strip_prefix('-')?;
+    letters[letters.find(['O', 'e', 'f', 'm', 'A', 'B', 'C'])?..].strip_prefix('O')
+}
+
 fn starts_nothing(words: &[&str]) -> bool {
     let two = words.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    if two == "git grep" && words.iter().any(|word| grep_pager(word).is_some()) {
+        return false;
+    }
     words.first().is_some_and(|program| STARTS_NOTHING.contains(program))
         || STARTS_NOTHING.contains(&two.as_str())
         || words.first() == Some(&"rg") && !words.iter().any(|word| *word == "--pre" || word.starts_with("--pre="))
@@ -1561,7 +1577,7 @@ impl Place {
             if starts_nothing(&words) {
                 return false;
             }
-            let part = words.join(" ");
+            let part = words.iter().flat_map(|word| [*word, grep_pager(word).unwrap_or_default()]).collect::<Vec<_>>().join(" ");
             let words = part.split(|c: char| !c.is_alphanumeric() && !"_-./~".contains(c)).filter(|w| !w.is_empty()).collect::<Vec<_>>();
             for (i, word) in words.iter().enumerate() {
                 let name = word.rsplit('/').next().unwrap_or(word);
@@ -1945,6 +1961,72 @@ mod tests {
         // The whole folder is searched, also what is private in it.
         assert_eq!(class(Kind::Read(&skills.join("own"))), Class::Outside);
         assert_eq!(class(Kind::Read(&home.join("dotfiles/other.md"))), Class::Outside);
+    }
+
+    #[test]
+    fn agys_own_skills_are_read_without_a_question() {
+        let (_dir, home, _) = home();
+        let (own, app) = (home.join(".gemini/config/skills"), home.join("Projects/app"));
+        for file in [".gemini/config/skills/own/SKILL.md", ".gemini/config/skills/own/.env", ".gemini/config/skills/plain/a.md", ".gemini/config/x.json",
+            ".gemini/settings.json", ".gemini/SKILL.md", ".gemini/skills/x/SKILL.md", ".agents/skills/shared/SKILL.md", ".ssh/SKILL.md"] {
+            fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+            fs::write(home.join(file), "x\n").unwrap();
+        }
+        for (target, name) in [(".agents/skills/shared", "shared"), (".gemini", "gemini"), (".ssh", "ssh")] {
+            symlink(home.join(target), own.join(name)).unwrap();
+        }
+        let closed = crate::fs_safe::closed_places(&crate::config::Paths::with_home(&home), &app);
+        let class = |kind: Kind| classify(&Request { kind, cwd: &app, project: &app, closed: &closed });
+        for path in ["own/SKILL.md", "shared/SKILL.md"] {
+            let path = own.join(path);
+            let request = Request { kind: Kind::Read(&path), cwd: &app, project: &app, closed: &closed };
+            assert_eq!(decide_request(Mode::Plan, Access::Read, false, &request), Verdict::Allow, "{path:?}");
+            assert_eq!(class(Kind::Edit(std::slice::from_ref(&path))), Class::Outside, "{path:?}");
+            assert!(class(Kind::Command(&format!("cat {}", path.display()))) >= Class::Outside, "{path:?}");
+        }
+        for path in ["", "own", "own/.env", "plain/a.md", "../x.json", "../../settings.json", "../../skills/x/SKILL.md", "gemini/SKILL.md", "ssh/SKILL.md"] {
+            assert_eq!(class(Kind::Read(&own.join(path))), Class::Outside, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_crew_in_the_dotfiles_works_there_as_in_any_project() {
+        let (_dir, home, _) = home();
+        let project = home.join("dotfiles");
+        let paths = crate::config::Paths::with_home(&home);
+        let class = |kind: Kind| {
+            let closed = crate::fs_safe::closed_places(&paths, &project);
+            classify(&Request { kind, cwd: &project, project: &project, closed: &closed })
+        };
+        for text in ["rg x", "grep -rn x .", "find . -name zshrc", "cat zshrc"] {
+            assert_eq!(class(Kind::Command(text)), Class::Read, "{text}");
+        }
+        assert_eq!(class(Kind::Command("git add -A")), Class::CommandInside);
+        assert_eq!(class(Kind::Read(&project)), Class::Read);
+        assert_eq!(class(Kind::Edit(&[project.join("zshrc")])), Class::EditInside);
+        assert_eq!(class(Kind::Edit(&[home.join(".bashrc")])), Class::Outside);
+        // A private place that a link leads to stays closed.
+        fs::create_dir(project.join("aws")).unwrap();
+        symlink("dotfiles/aws", home.join(".aws")).unwrap();
+        assert_eq!(class(Kind::Read(&project.join("aws/credentials"))), Class::Outside);
+        assert_eq!(class(Kind::Command("rg x")), Class::Outside);
+    }
+
+    #[test]
+    fn git_grep_opens_what_it_finds_in_a_program() {
+        for text in ["git grep -Oclaude x", "git grep -nOclaude x", "git grep -5O/usr/bin/codex x", "git grep '-Oagy -p x' y",
+            "git grep --open-files-in-pager=claude x", "git grep --open=claude x", "git grep --op=claude x", "git -C src grep -lOclaude x",
+            "git grep --open-files-in-pager='frag crew say a b' x"] {
+            assert_eq!(classify(&command(text, project())), Class::Sensitive, "{text}");
+        }
+        for text in ["git grep -Oless x", "git grep -O x"] {
+            assert_eq!(classify(&command(text, project())), Class::Unclear, "{text}");
+        }
+        // These are only searched for.
+        for text in ["git grep -n claude", "git grep -eO claude", "git grep -o claude", "git grep --only-matching claude"] {
+            assert_eq!(classify(&command(text, project())), Class::Read, "{text}");
+        }
+        assert_eq!(classify(&command("git grep --no-index claude", project())), Class::Unclear);
     }
 
     #[test]

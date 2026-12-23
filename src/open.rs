@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Why a plan with a handoff or news and no message is refused; the dialog then asks for one.
 pub const NEEDS_MESSAGE: &str = "write a first message to hand over";
@@ -300,9 +301,12 @@ impl TabRequest {
     }
 }
 
-/// Takes the session for a start; `herdr` says that it goes into a tab.
+/// Takes the session for a start; `herdr` says that it goes into a tab. It does not wait: a window asks this
+/// while it draws. The start of a host waits for one that is ending.
 pub fn prepare(paths: &Paths, store: &Store, plan: &OpenPlan, herdr: bool) -> Result<Prepared> {
-    free(paths, store, plan)?;
+    if free(paths, store, plan)? && (herdr || launch::running_agents(paths, plan.session.as_deref().unwrap_or_default()).contains(&plan.agent)) {
+        return Err(still_read(plan));
+    }
     // One start of a session at a time; a new one has no session to guard.
     let lock = plan.session.as_deref().map(|sid| launch::ActiveSessionLock::try_acquire_start(paths, sid, plan.agent)
         .map_err(|_| anyhow::anyhow!("{} already runs this session", plan.agent.name()))).transpose()?;
@@ -374,9 +378,13 @@ pub fn launch(paths: &Paths, store: &Store, cfg: &Config, herdr: Option<&Herdr>,
     Ok(launched)
 }
 
-/// Refuses a session that another window, or another start of the same agent, holds.
-fn free(paths: &Paths, store: &Store, plan: &OpenPlan) -> Result<()> {
-    let Some(sid) = &plan.session else { return Ok(()) };
+/// How long a start waits for the host of an agent that has just ended.
+const ENDING: Duration = Duration::from_secs(5);
+
+/// Refuses a session that another window, or another start of the same agent, holds. True when only a host that
+/// is ending does.
+fn free(paths: &Paths, store: &Store, plan: &OpenPlan) -> Result<bool> {
+    let Some(sid) = &plan.session else { return Ok(false) };
     if launch::is_session_active(paths, sid) {
         bail!("session is already open in another frag window");
     }
@@ -385,9 +393,31 @@ fn free(paths: &Paths, store: &Store, plan: &OpenPlan) -> Result<()> {
     if launch::running_agents(paths, sid).contains(&plan.agent)
         || plan.native_id().map(|native| running::runs_native(store, &hosts, plan.agent, native)).transpose()? == Some(true)
     {
+        if running::ends(store, &hosts, sid, plan.agent, plan.native_id())? {
+            return Ok(true);
+        }
         bail!("{} already runs this session", plan.agent.name());
     }
-    Ok(())
+    Ok(false)
+}
+
+fn still_read(plan: &OpenPlan) -> anyhow::Error {
+    anyhow::anyhow!("{} just ended and frag still reads this session; try again in a moment", plan.agent.name())
+}
+
+/// `free`, once a host that is ending is gone.
+fn wait_free(paths: &Paths, store: &Store, plan: &OpenPlan) -> Result<()> {
+    let (until, mut ending) = (Instant::now() + ENDING, false);
+    loop {
+        match free(paths, store, plan) {
+            Ok(false) => return Ok(()),
+            Ok(true) if Instant::now() >= until => return Err(still_read(plan)),
+            // Its files go before its process does.
+            Err(err) if !ending || Instant::now() >= until => return Err(err),
+            found => ending |= found.is_ok(),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn title(store: &Store, plan: &OpenPlan) -> Result<String> {
@@ -427,7 +457,7 @@ fn drop_start(store: &Store, plan: &OpenPlan, private: Option<&private_start::Wi
 /// has, as a terminal would.
 pub fn start(paths: &Paths, store: &Store, cfg: &Config, plan: &OpenPlan, (rows, cols): (u16, u16),
              spawn: impl FnOnce(&[OsString], &Path) -> Result<HostInfo>) -> Result<HostInfo> {
-    free(paths, store, plan)?;
+    wait_free(paths, store, plan)?;
     let mut args: Vec<OsString> = vec!["agent".into()];
     let options = [
         ("session", plan.session.as_deref()),
@@ -1059,6 +1089,31 @@ mod tests {
         // A process that took the pid since is not that host.
         running::record(&fx.store, &start_of(host::own_process().ok().map(|(pid, ticks)| (pid, ticks + 1)))).unwrap();
         assert_eq!(open().unwrap_err().to_string(), "started");
+    }
+
+    #[test]
+    fn a_session_whose_agent_just_ended_waits_for_its_host() {
+        let fx = Fx::new();
+        let sid = fx.native(None, AgentKind::Codex, OLD, 1_000);
+        let hosts = host::dir_of(&fx.paths.data_dir).unwrap();
+        let mut info = crate::running::tests::info("h1", None, AgentKind::Codex, fx.dir.path());
+        info.native = Some(OLD.into());
+        let p = fx.plan(Some(&sid), AgentKind::Codex, None, false).unwrap();
+        let open = || start(&fx.paths, &fx.store, &Config::default(), &p, (24, 80), |_, _| bail!("started"));
+        crate::running::tests::put(&hosts, &info);
+        assert_eq!(open().unwrap_err().to_string(), "Codex already runs this session");
+        info.state = host::RunState::Done;
+        crate::running::tests::put(&hosts, &info);
+        // A window asks this on its own thread, so nothing waits here.
+        prepare(&fx.paths, &fx.store, &p, false).unwrap();
+        assert_eq!(prepare(&fx.paths, &fx.store, &p, true).err().unwrap().to_string(), "Codex just ended and frag still reads this session; try again in a moment");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::fs::remove_file(hosts.join("h1.json")).unwrap();
+            });
+            assert_eq!(open().unwrap_err().to_string(), "started");
+        });
     }
 
     #[test]

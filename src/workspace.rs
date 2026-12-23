@@ -2091,15 +2091,32 @@ pub fn list_workspace_topics(paths: &Paths, ws_name: &str) -> Result<Vec<RemoteT
     Ok(topics)
 }
 
-pub fn fetch_topic_brief(
-    store: &Store,
-    paths: &Paths,
-    ws_name: &str,
-    slug: &str,
-) -> Result<RemoteTopicBrief> {
-    let binding = Binding::load(paths, ws_name)?;
-    let ws_id = validate_path_segment("workspace", ws_name)?;
-    let clean_slug = validate_path_segment("topic", slug)?.to_ascii_lowercase();
+/// The notes of a topic, and why a team was not asked. Without a name only the folder's own team is.
+pub fn topic_brief(store: &Store, paths: &Paths, cfg: &Config, dir: &Path, workspace: Option<&str>, slug: &str) -> Result<(RemoteTopicBrief, Option<String>)> {
+    let team = match workspace {
+        Some(name) => cfg.workspaces.remote.iter().find(|ws| ws.name.eq_ignore_ascii_case(name)),
+        None => cfg.workspace_for(&resolve_project(dir, &paths.home).keys),
+    };
+    let Some(team) = team else {
+        let why = workspace.is_none() && !cfg.workspaces.remote.is_empty();
+        let why = why.then(|| "(no team was asked, as this folder has none of its own: --workspace NAME asks one)".to_string());
+        return Ok((local_topic_brief(store, workspace, slug)?, why));
+    };
+    let local = || local_topic_brief(store, Some(&team.name), slug);
+    let asked = Binding::load(paths, &team.name).and_then(|binding| match TeamWords::pass(store, paths, cfg, &binding, dir, slug, now_ms()) {
+        Ok(topic) => fetch_topic_brief(store, &binding, &topic).map(Ok),
+        Err(why) => Ok(Err(why)),
+    });
+    match asked {
+        Ok(Ok(brief)) => Ok((brief, None)),
+        Ok(Err(why)) => Ok((local()?, Some(from_last_sync(paths, &team.name, &format!("was not asked, as {why}"))))),
+        Err(err) => local().and_then(|cached| if cached.is_empty() { Err(err) } else { Ok((cached, None)) }),
+    }
+}
+
+fn fetch_topic_brief(store: &Store, binding: &Binding, topic: &TeamWords) -> Result<RemoteTopicBrief> {
+    let ws_id = validate_path_segment("workspace", &binding.ws.name)?;
+    let clean_slug = validate_path_segment("topic", &topic.0)?.to_ascii_lowercase();
     let path = format!(
         "/v1/workspaces/{}/topics/{}/brief",
         pct_encode(&ws_id),
@@ -4392,6 +4409,47 @@ mod tests {
         assert!(cut.contains("fail") && !cut.contains(&token), "{cut}");
         crate::private_start::record_locked(&store, &paths, AgentKind::Claude, None, dir.path(), &[], now_ms()).unwrap();
         assert!(words("lock").is_err());
+    }
+
+    #[test]
+    fn a_topic_goes_only_to_the_folders_own_team_or_a_named_one() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let server = MockHttpServer::spawn_full(move |_method, path, _headers, _body| {
+            seen.lock().unwrap().push(path.to_string());
+            (200, json!({ "topic": "locks" }).to_string())
+        });
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            allow_insecure_http: true,
+            ..Default::default()
+        });
+        test_bind(&paths, &cfg, "eng", "frag_ws_tok");
+        let store = Store::open_in_memory().unwrap();
+        let folder = dir.path().join("app");
+        std::fs::create_dir(&folder).unwrap();
+        let ask = |cfg: &Config, ws: Option<&str>, slug: &str| topic_brief(&store, &paths, cfg, &folder, ws, slug).unwrap().1;
+        let count = || asked.lock().unwrap().len();
+        assert!(ask(&cfg, None, "merger-x").unwrap().contains("--workspace NAME"));
+        assert_eq!(count(), 0);
+        assert_eq!(ask(&cfg, Some("ENG"), "locks"), None);
+        assert_eq!(*asked.lock().unwrap(), ["/v1/workspaces/eng/topics/locks/brief"]);
+        let mut own = cfg.clone();
+        own.workspaces.remote[0].projects = vec![resolve_project(&folder, &paths.home).keys[0].clone()];
+        assert_eq!(ask(&own, None, "locks"), None);
+        assert_eq!(count(), 2);
+        // Not a secret, and nothing after private work.
+        assert!(ask(&cfg, Some("eng"), &format!("ghp_{}", "a1B2c3D4e5F6".repeat(3))).unwrap().contains("holds a secret"));
+        crate::private_start::record_locked(&store, &paths, AgentKind::Claude, None, &folder, &[], now_ms()).unwrap();
+        assert!(ask(&own, None, "merger-x").unwrap().contains("private or personal work"));
+        assert_eq!(count(), 2);
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub fn private_places(paths: &Paths) -> Vec<PathBuf> {
 
 /// What a crew's role may not touch without a question, also where the crew was opened in home: the
 /// private places, `~/.agents`, and what starts programs by itself. A crew opened right in one of the
-/// latter works there as in any project.
+/// latter works there as in any project, and so does one in the folder of dotfiles their links lead to.
 pub fn closed_places(paths: &Paths, project: &Path) -> Vec<PathBuf> {
     let private = [".ssh", ".claude", ".claude.json", ".codex", ".gemini", ".aws", ".gnupg", ".agents"];
     let starts = [
@@ -35,10 +35,13 @@ pub fn closed_places(paths: &Paths, project: &Path) -> Vec<PathBuf> {
     // Both names of the home, so that a place made later is known too, and where links lead.
     let homes = [Some(paths.home.clone()), paths.home.canonicalize().ok()];
     let all = |names: &[&str]| homes.iter().flatten().flat_map(|home| names.iter().map(|name| home.join(name)))
-        .flat_map(|place| [place.canonicalize().ok(), Some(place)]).flatten().collect::<Vec<_>>();
+        .map(|place| (place.canonicalize().ok(), place)).collect::<Vec<_>>();
+    let real = project.canonicalize().unwrap_or_else(|_| project.into());
+    let inside = |place: &Path| place.starts_with(project) || place.starts_with(&real);
     let mut places = private_places(paths);
-    places.extend(all(&private));
-    places.extend(all(&starts).into_iter().filter(|place| !project.starts_with(place)));
+    places.extend(all(&private).into_iter().flat_map(|(target, place)| [target, Some(place)]).flatten());
+    places.extend(all(&starts).into_iter().flat_map(|(target, place)| [target.filter(|target| inside(&place) || !inside(target)), Some(place)])
+        .flatten().filter(|place| !project.starts_with(place)));
     places.sort();
     places.dedup();
     places

@@ -1655,40 +1655,10 @@ pub fn memory_topic(slug: String, ws_opt: Option<String>) -> Result<()> {
     let ctx = Ctx::open()?;
     let target_ws = ws_opt.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    let remote_cfg = target_ws
-        .and_then(|name| {
-            if name.eq_ignore_ascii_case("personal") {
-                None
-            } else {
-                ctx.cfg
-                    .workspaces
-                    .remote
-                    .iter()
-                    .find(|w| w.name.eq_ignore_ascii_case(name))
-            }
-        })
-        .or_else(|| {
-            if target_ws.is_some() {
-                None
-            } else {
-                ctx.cfg.workspaces.remote.first()
-            }
-        });
-
-    let brief = if let Some(ws) = remote_cfg {
-        match workspace::fetch_topic_brief(&ctx.store, &ctx.paths, &ws.name, &slug) {
-            Ok(b) => b,
-            Err(err) => {
-                let cached = workspace::local_topic_brief(&ctx.store, Some(&ws.name), &slug)?;
-                if cached.is_empty() {
-                    return Err(err);
-                }
-                cached
-            }
-        }
-    } else {
-        workspace::local_topic_brief(&ctx.store, target_ws, &slug)?
-    };
+    let (brief, why) = workspace::topic_brief(&ctx.store, &ctx.paths, &ctx.cfg, &std::env::current_dir()?, target_ws, &slug)?;
+    if let Some(why) = why {
+        eprintln!("{}", plain(&why));
+    }
 
     if brief.is_empty() {
         println!("no notes found for topic '{}'", plain(&slug));

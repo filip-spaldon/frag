@@ -1601,10 +1601,11 @@ Every running item is one host process of its own (`src/host/`), detached from t
   - **Closed places** (`fs_safe::closed_places`) count as outside whatever the project is, for reads, edits and
     commands: the private places and `~/.agents`, and files that start programs by themselves (`.bashrc`,
     `.bash_profile`, `.profile`, `.zshrc`, `.zshenv`, `~/.config/fish`, `~/.config/autostart`, `~/.config/systemd`,
-    `~/.local/bin`), these unless the project lies inside one. A folder that contains one is touched with it:
+    `~/.local/bin`), these unless the project lies inside one, and where only a link outside the project leads into it (a
+    crew in the folder of the dotfiles) the file there is an ordinary one. A folder that contains one is touched with it:
     `rm -r ~/.config`, a recursive read of `~`. Other files below `~/.config` are ordinary edits in a crew opened in home.
   - **The user's skills** are the one exception: a file read or search (not a command, not an edit) counts as `Read`,
-    for every agent, mode and role, when its real place lies in a skill of `~/.agents/skills`: a folder right in it with a
+    for every agent, mode and role, when its real place lies in a skill of `~/.agents/skills` or `~/.gemini/config/skills`: a folder right in it with a
     `SKILL.md`, or the place such a link leads to. That place may be a folder of `skills` in `~/.claude`, `~/.codex` or
     `~/.gemini`, but no other closed place and none that holds one, such as home. Not covered: a link that leads out of
     the skill, private names in it (`.env`, `.git`, …), and a folder that holds such a name.

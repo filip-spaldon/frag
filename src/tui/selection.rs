@@ -303,6 +303,8 @@ mod tests {
         let copied = |text: &str, lang, width| Document::lines(&rows(text, lang, "  $ ", width)).text;
         let command = "cargo test --quiet && cargo clippy --quiet | tail";
         for width in [20, 30, 60] { assert_eq!(copied(command, Lang::Shell, width), command, "{width}"); }
+        let command = "git status --short; ls public | head -3;  cat server.js & wait";
+        for width in [20, 30, 60] { assert_eq!(copied(command, Lang::Shell, width), command, "{width}"); }
         for width in [30, 60] { assert_eq!(copied("a = 1\n\nb = 2", Lang::Python, width), "a = 1\n\nb = 2", "{width}"); }
     }
 

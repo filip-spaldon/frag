@@ -624,7 +624,7 @@ job stands there beside frag's status.
   room now, Claude through its `/compact`, Codex through `thread/compact/start`. For Agy frag has no such call and says so.
 - **Code** (`src/tui/code.rs`): commands in the details, the whole question, code in answers and diffs have colors and, from two lines on,
   line numbers, which a copied selection leaves out. frag's own small reader knows the shell with its heredocs, scripts, Python, Rust, Lua,
-  SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks before each `&&`, `;` and `|`.
+  SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks after each `;` and before each `&&`, and at a pipe that does not fit.
 - The details of what still runs, `/roles`, `/context` and the State column of the list move like the conversation. In the details each part stands apart.
 - **Mouse**: what a click would act on stands out below the mouse, everywhere in frag. A key press takes that away.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did

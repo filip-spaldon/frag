@@ -325,16 +325,30 @@ pub(super) fn wrap(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
     }
 }
 
-/// A long line of commands with a break after each; the light text of a joint begins the next command.
+/// A long line of commands with a break after each `;` and before each `&&`. A pipe stays in one row if it fits.
 fn commands(spans: Vec<Span<'static>>, room: usize) -> Vec<Vec<Span<'static>>> {
-    if spans.iter().map(Span::width).sum::<usize>() <= room { return vec![spans]; }
-    let mut rows = vec![Vec::new()];
-    for span in spans {
-        let joint = span.style == theme::code(Code::Joint);
-        if joint && rows.last().is_some_and(|row: &Vec<Span>| !row.is_empty()) { rows.push(Vec::new()); }
-        if let Some(row) = rows.last_mut() { row.push(span); }
-    }
-    rows
+    let wide = |row: &[Span]| row.iter().map(Span::width).sum::<usize>() > room;
+    if !wide(&spans) { return vec![spans]; }
+    let split = |spans: Vec<Span<'static>>, before: &[&str], after: &[&str]| {
+        let mut rows = vec![Vec::new()];
+        let mut ended = false;
+        for mut span in spans {
+            let joint = if span.style == theme::code(Code::Joint) { span.content.trim().to_owned() } else { String::new() };
+            if ended {
+                // The space between two commands stays in the row above.
+                let text = span.content.trim_start().to_owned();
+                let space = span.content[..span.content.len() - text.len()].to_owned();
+                if let Some(row) = rows.last_mut().filter(|_| !space.is_empty()) { row.push(Span::styled(space, span.style)); }
+                if text.is_empty() { continue; }
+                span.content = text.into();
+            }
+            if (ended || before.contains(&&*joint)) && rows.last().is_some_and(|row: &Vec<Span>| !row.is_empty()) { rows.push(Vec::new()); }
+            ended = after.contains(&&*joint);
+            if let Some(row) = rows.last_mut() { row.push(span); }
+        }
+        rows
+    };
+    split(spans, &["&&", "||"], &[";", "&"]).into_iter().flat_map(|row| if wide(&row) { split(row, &["|", "|&"], &[]) } else { vec![row] }).collect()
 }
 
 /// Code in rows of `width`. Several lines have numbers; one line has `mark` before it.
@@ -402,5 +416,6 @@ mod tests {
         assert_eq!(text(&rows("a\nb", Lang::Plain, "  $ ", 30)), ["  │ a", "  │ b"]);
         assert_eq!(text(&rows("cargo test", Lang::Shell, "  $ ", 60)), ["  $ cargo test"]);
         assert_eq!(text(&rows("cargo test --quiet && cargo clippy --quiet | tail", Lang::Shell, "  $ ", 30)), ["  $ cargo test --quiet ", "    && cargo clippy --quiet ", "    | tail"]);
+        assert_eq!(text(&rows("git status --short; ls public | head -3; cat server.js", Lang::Shell, "  $ ", 30)), ["  $ git status --short; ", "    ls public | head -3; ", "    cat server.js"]);
     }
 }

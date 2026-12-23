@@ -294,6 +294,7 @@ impl App {
                     None => self.search.as_mut().map(|s| &mut s.query),
                     _ => None,
                 } { input.place(at); }
+                if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) { self.sync_line(); }
             }
             Target::Row(i, _) if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) => self.click_crew(i),
             Target::Row(i, _) => {

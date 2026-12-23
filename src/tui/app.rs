@@ -3662,7 +3662,7 @@ impl App {
         if let Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) = &self.dialog {
             need.models.push(form.agent());
         }
-        if let Screen::Crew(window) = &self.screen { need.models.extend(window.model_agents().into_iter().filter(|agent| enabled.contains(agent))); }
+        if let Screen::Crew(window) = &self.screen { need.models.extend(window.model_agents().into_iter().filter(|agent| enabled.contains(agent) || window.form_agent() == Some(*agent))); }
         need.quota.retain(|agent| enabled.contains(agent));
         self.live.tick(&self.ctx.paths, &self.ctx.cfg, &need, now);
         if let State::Ready(models, _) = self.live.models(agy) {
@@ -3674,6 +3674,7 @@ impl App {
         self.publishing = None;
         self.auto = None;
         self.mouse.clipboard.shutdown();
+        self.drop_unsent_images();
         if let (Screen::Crew(_), Some(herdr)) = (&self.screen, &self.herdr) {
             let _ = herdr.release_crew(now_ms());
         }

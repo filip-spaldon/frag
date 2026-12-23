@@ -265,7 +265,10 @@ impl RoleForm {
                 let default = models.iter().find(|m| m.default).map_or("", |m| &m.id);
                 let ids: Vec<String> = default.is_empty().then(String::new).into_iter().chain(models.iter().map(|m| m.id.clone())).collect();
                 let now = if def.model.is_empty() { default } else { &def.model }.to_owned();
-                def.model = step(&ids, &now, by);
+                let next = step(&ids, &now, by);
+                // A role that followed the agent's default does so again when the user comes back to it.
+                let followed = self.original.as_ref().is_none_or(|was| was.agent != def.agent || was.model.is_empty());
+                def.model = if next == default && followed { String::new() } else { next };
                 // An effort the new model does not have goes back to the default.
                 if !efforts(models, &def.model).contains(&def.effort) {
                     def.effort.clear();
@@ -286,4 +289,25 @@ impl RoleForm {
 fn efforts(models: &[ModelInfo], model: &str) -> Vec<String> {
     let found = models.iter().find(|m| if model.is_empty() { m.default } else { m.id == model });
     std::iter::once(String::new()).chain(found.into_iter().flat_map(|m| m.efforts.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coming_back_to_the_default_model_follows_the_agent_again() {
+        let model = |id: &str, default| ModelInfo { id: id.into(), resolved: id.into(), default, ..ModelInfo::default() };
+        let models = State::Ready(vec![model("opus", true), model("sonnet", false)], 0);
+        for (was, back) in [("", ""), ("opus", "opus")] {
+            let mut def = RoleForm::added("default".into(), "tester".into()).def;
+            def.model = was.into();
+            let mut form = RoleForm::new("default".into(), "tester".into(), def);
+            form.field = Field::Model;
+            form.change(1, &[], &models);
+            assert_eq!(form.def.model, "sonnet");
+            form.change(-1, &[], &models);
+            assert_eq!(form.def.model, back);
+        }
+    }
 }

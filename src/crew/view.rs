@@ -11,7 +11,8 @@ pub struct Message {
     pub id: i64,
     pub at: i64,
     pub text: String,
-    pub images: Vec<std::path::PathBuf>,
+    /// With the numbers its text gives them.
+    pub images: Vec<(usize, std::path::PathBuf)>,
     /// Stop dropped it before anybody read it.
     pub dropped: bool,
 }
@@ -49,6 +50,10 @@ fn skill(event: &Event) -> Option<&str> {
     let name = if event.payload["name"] == "Skill" {
         event.text.split_whitespace().next().filter(|name| *name != "Skill")?
     } else {
+        let mut words = event.text.split_whitespace();
+        let reads = ["read", "view", "open", "cat", "bat", "head", "sed", "less"];
+        // A path alone is a file that was read.
+        if !reads.contains(&words.next()?.to_lowercase().as_str()) && words.next().is_some() { return None; }
         event.text.split_once("/SKILL.md")?.0.rsplit(['/', ' ', '"', '\'']).next()?
     };
     (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))).then_some(name)
@@ -160,7 +165,7 @@ impl View {
             self.job_agents.insert(job, agent);
         }
         if event.kind == Kind::User {
-            let messages = vec![Message { id: event.id, at: event.at, images: db::images(&event), text: event.text, dropped: false }];
+            let messages = vec![Message { id: event.id, at: event.at, images: db::numbered_images(&event), text: event.text, dropped: false }];
             return self.turns.push(Turn { messages, ..Turn::default() });
         }
         if event.kind == Kind::NotSent {

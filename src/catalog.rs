@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 /// For the whole probe; the child's process group is killed at the end.
 const LIMIT: Duration = Duration::from_secs(20);
 const MAX_PAGES: usize = 20;
+/// For one answer about Claude's settings, which an older version may not give.
+const SETTINGS_WAIT: Duration = Duration::from_secs(3);
 
 /// Catalog and quota renewal share Claude's OAuth state.
 pub(crate) fn lock_claude_query() -> MutexGuard<'static, ()> {
@@ -45,22 +47,23 @@ pub fn fetch(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelI
     command.current_dir(cwd.path());
     let mut models = if agent == AgentKind::Claude { claude(&mut command, end) } else { codex(&mut command, end) }?;
     ensure!(!models.is_empty(), "{} offered no models", agent.name());
-    let (model, effort) = crate::config::own_choice(paths, agent);
-    own_defaults(&mut models, model, effort);
+    if agent == AgentKind::Codex {
+        let (model, effort) = crate::config::codex_choice(paths);
+        set_default(&mut models, model);
+        if effort.is_some() { for model in &mut models { model.default_effort.clone_from(&effort); } }
+    }
     Ok(models)
 }
 
-/// The user's own settings of the agent come before what the agent recommends.
-fn own_defaults(models: &mut Vec<ModelInfo>, model: Option<String>, effort: Option<String>) {
-    if let Some(model) = model.filter(|model| model != "default") {
-        let at = models.iter().position(|known| known.id == model).or_else(|| models.iter().position(|known| known.resolved == model));
-        let at = at.unwrap_or_else(|| {
-            models.push(ModelInfo { id: model.clone(), resolved: model.clone(), name: model, ..ModelInfo::default() });
-            models.len() - 1
-        });
-        for (n, known) in models.iter_mut().enumerate() { known.default = n == at; }
-    }
-    if effort.is_some() { for known in models { known.default_effort.clone_from(&effort); } }
+/// What the user has set in the agent itself comes before what the agent recommends.
+fn set_default(models: &mut Vec<ModelInfo>, model: Option<String>) {
+    let Some(model) = model else { return };
+    let at = models.iter().position(|known| known.id == model).or_else(|| models.iter().position(|known| known.resolved == model));
+    let at = at.unwrap_or_else(|| {
+        models.push(ModelInfo { id: model.clone(), resolved: model.clone(), name: model, ..ModelInfo::default() });
+        models.len() - 1
+    });
+    for (n, known) in models.iter_mut().enumerate() { known.default = n == at; }
 }
 
 pub(crate) fn claude_query(cfg: &Config) -> Command {
@@ -96,7 +99,26 @@ fn claude(command: &mut Command, end: Instant) -> Result<Vec<ModelInfo>> {
     let frame = child.reply(end, |frame| frame["type"] == "control_response" && frame["response"]["request_id"] == "1")
         .context("Claude initialize failed")?;
     ensure!(frame["response"]["subtype"] == "success", "Claude rejected initialize");
-    Ok(claude_models(&frame["response"]["response"]))
+    let mut models = claude_models(&frame["response"]["response"]);
+    claude_defaults(&mut models, |id, request| {
+        child.send(&json!({"type":"control_request","request_id":id,"request":request})).ok()?;
+        let end = end.min(Instant::now() + SETTINGS_WAIT);
+        let frame = child.reply(end, |frame| frame["type"] == "control_response" && frame["response"]["request_id"] == id).ok()?;
+        (frame["response"]["subtype"] == "success").then(|| frame["response"]["response"]["applied"].clone())
+    });
+    Ok(models)
+}
+
+/// The model Claude Code takes by itself, and the effort it takes for each model, from its settings and its own
+/// defaults. The changed model is only that of this process. An older Claude Code that does not answer leaves them unknown.
+fn claude_defaults(models: &mut Vec<ModelInfo>, mut ask: impl FnMut(&str, Value) -> Option<Value>) {
+    let Some(now) = ask("now", json!({"subtype":"get_settings"})) else { return };
+    set_default(models, now["model"].as_str().map(str::to_owned));
+    for (n, model) in models.iter_mut().enumerate().filter(|(_, model)| !model.efforts.is_empty()) {
+        if ask(&format!("model-{n}"), json!({"subtype":"set_model","model":model.id})).is_none() { continue; }
+        let Some(applied) = ask(&format!("applied-{n}"), json!({"subtype":"get_settings"})) else { return };
+        if applied["model"] == model.resolved.as_str() { model.default_effort = applied["effort"].as_str().map(str::to_owned); }
+    }
 }
 
 fn codex(command: &mut Command, end: Instant) -> Result<Vec<ModelInfo>> {
@@ -190,17 +212,26 @@ mod tests {
     }
 
     #[test]
-    fn the_users_own_settings_name_the_default() {
+    fn the_agents_own_settings_name_the_default() {
         let model = |id: &str, resolved: &str, default| ModelInfo { id: id.into(), resolved: resolved.into(), default, efforts: vec!["low".into(), "high".into()], ..Default::default() };
         let mut models = vec![model("opus", "claude-opus-5-6", true), model("sonnet", "claude-sonnet-5-6", false)];
-        own_defaults(&mut models, None, Some("high".into()));
+        let mut current = String::from("claude-opus-5-6");
+        claude_defaults(&mut models, |_, request| {
+            if let Some(id) = request["model"].as_str() { current = format!("claude-{id}-5-6"); }
+            Some(json!({"model": current, "effort": if current.contains("opus") { "high" } else { "low" }}))
+        });
         let shown = |models: &[ModelInfo], model: &str, effort: &str| crate::live::shown_spec(&crate::live::State::Ready(models.to_vec(), 0), model, effort);
         let pair = |model: &str, effort: &str| (model.to_owned(), effort.to_owned());
         assert_eq!(shown(&models, "", ""), pair("opus-5.6", "default (high)"));
-        assert_eq!(shown(&models, "sonnet", "low"), pair("sonnet-5.6", "low"));
-        own_defaults(&mut models, Some("claude-sonnet-5-6".into()), None);
-        assert_eq!(shown(&models, "", ""), pair("sonnet-5.6", "default (high)"));
-        own_defaults(&mut models, Some("claude-opus-4-8[1m]".into()), Some("odd".into()));
+        assert_eq!(shown(&models, "sonnet", ""), pair("sonnet-5.6", "default (low)"));
+        assert_eq!(shown(&models, "sonnet", "high"), pair("sonnet-5.6", "high"));
+        // One that does not know the question changes nothing.
+        let before = models.clone();
+        claude_defaults(&mut models, |_, _| None);
+        assert_eq!(models, before);
+        set_default(&mut models, Some("claude-sonnet-5-6".into()));
+        assert_eq!(shown(&models, "", ""), pair("sonnet-5.6", "default (low)"));
+        set_default(&mut models, Some("claude-opus-4-8[1m]".into()));
         assert_eq!(shown(&models, "", ""), pair("opus-4.8[1m]", "default"));
         assert_eq!(shown(&models, "claude-haiku-4-5-20251001", ""), pair("haiku-4.5", "default"));
         assert_eq!(shown(&[], "", ""), pair("default", "default"));

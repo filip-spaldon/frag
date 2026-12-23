@@ -28,7 +28,10 @@ sessions over. Update `frag-server` first, then join each workspace again.
     project, with diffs and undo. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
-  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/stop`) and the Coordinator's skills.
+  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/stop`) and the Coordinator's skills.
+  - `@` names a skill, a file or a folder anywhere in a message, with a list and `tab` completion. `ctrl+v` adds an image
+    from the clipboard; terminals with kitty graphics show it below the message.
+  - Models show with their whole name, and a default effort says which one it is.
   - `/roles` changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
     A role that works changes once its work has ended.
   - Programs a role leaves running are listed with their output and can be stopped; their results go back to the role.

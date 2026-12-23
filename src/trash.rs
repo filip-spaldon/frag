@@ -251,6 +251,7 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
         if d.exists() {
             fs::remove_dir_all(&d)?;
         }
+        crate::crew::images::remove(paths, id)?;
         store.purge_session(id)?;
     }
     Ok(ids.len())

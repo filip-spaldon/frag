@@ -13,8 +13,7 @@
 
 
 
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
- enter Go on   / Commands   ↑ Select   shift+tab Mode   ctrl+] List
+
+ enter Go on   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List

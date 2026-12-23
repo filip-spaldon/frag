@@ -1,7 +1,5 @@
  todo stranka · default · auto                                                       ~/app · master
 
- ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
-   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
    Server a stranka su hotove, testy este nie.
 
@@ -10,11 +8,12 @@
    ◐ Executor  Codex  works          8 min   41k
 
  ❯ pridaj aj tmavy rezim
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ! Executor (Codex) wants to run a command that publishes, deletes or runs an agent:
    rm -r data
    1 once · 2 until the crew ends · 3 no, say why
    1 more question after this one
+────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
- enter Whole question   / Commands   ↑ Select   shift+tab Mode   ctrl+] List
+
+ enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List

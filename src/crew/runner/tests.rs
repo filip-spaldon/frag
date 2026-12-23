@@ -353,14 +353,15 @@ fn images_go_with_their_message_as_private_copies() {
     fs::write(&shot, b"GIF89a\x01\0\x01\0").unwrap();
     crew.agents.turn(COORDINATOR, [done("A pixel.")]);
     crew.agents.turn(COORDINATOR, [done("Nothing new.")]);
-    crew.tell(Command::Images { text: "what is this?".into(), images: vec![shot.clone()] });
+    crew.tell(Command::Images { text: "what is this?".into(), images: vec![shot.clone()], numbers: vec![4] });
     fs::remove_file(&shot).unwrap();
     crew.say("and now?");
     let sent: Vec<Vec<PathBuf>> = crew.agents.world().sent.iter().map(|(_, turn)| turn.images.clone()).collect();
     assert_eq!((sent[0].len(), sent[1].len()), (1, 0));
     assert!(sent[0][0].starts_with(&crew.paths.data_dir) && sent[0][0].exists());
+    assert!(crew.agents.world().sent[0].1.text.contains("The attached images are, in this order: [Image #4]."));
     let many = vec![shot; 11];
-    assert!(crew.refused(Command::Images { text: String::new(), images: many }).contains("10"));
+    assert!(crew.refused(Command::Images { text: String::new(), images: many, numbers: Vec::new() }).contains("10"));
 }
 
 #[test]

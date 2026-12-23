@@ -668,7 +668,8 @@ pub enum Scope {
 #[serde(rename_all = "snake_case")]
 pub enum Command {
     Message(String),
-    Images { text: String, images: Vec<PathBuf> },
+    /// `numbers` are those of the images' marks in the text; none from the command line.
+    Images { text: String, images: Vec<PathBuf>, #[serde(default)] numbers: Vec<usize> },
     Stop,
     /// CLI stop requires a decision for live tasks. The window uses StopTask for individual rows.
     StopWithTasks { stop_tasks: Option<bool> },
@@ -761,6 +762,15 @@ pub fn cancel_old(conn: &Connection, session: &str) -> Result<()> {
 /// When a role last called a tool of the crew.
 pub fn last_call(conn: &Connection, session: &str) -> Result<i64> {
     Ok(conn.query_row("SELECT COALESCE(MAX(created_at),0) FROM crew_inbox WHERE session_id=?1 AND kind='call'", [session], |row| row.get(0))?)
+}
+
+/// The images of a message with the numbers it gives them.
+pub fn numbered_images(event: &Event) -> Vec<(usize, PathBuf)> {
+    super::images::numbered(&event.text, &images(event), &image_numbers(event))
+}
+
+pub fn image_numbers(event: &Event) -> Vec<usize> {
+    event.payload["numbers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|n| n.try_into().ok()).collect()
 }
 
 /// Where the images of a message lie.

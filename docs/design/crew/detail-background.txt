@@ -1,4 +1,4 @@
- todo stranka · default · auto                                                       ~/app · master
+ todo stranka · default · auto                                                    ~/app · master +1
 
  Executor · Codex
    $ npm run dev

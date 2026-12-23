@@ -1239,29 +1239,16 @@ fn native_codex_choice(paths: &Paths) -> Option<(Option<String>, Option<String>,
     let file = paths.agent_root(AgentKind::Codex).join("config.toml");
     let mtime = fs::metadata(&file).ok()?.modified().ok()?;
     let ms = mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
-    let table: toml::Table = toml::from_str(&fs::read_to_string(&file).ok()?).ok()?;
-    let get = |k: &str| table.get(k).and_then(toml::Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
-    let model = get("model");
-    model.is_some().then(|| (model, get("model_reasoning_effort"), ms))
+    let (model, effort) = codex_choice(paths);
+    model.is_some().then_some((model, effort, ms))
 }
 
-/// The model and the effort the user has set in Claude Code or Codex itself.
-pub fn own_choice(paths: &Paths, agent: AgentKind) -> (Option<String>, Option<String>) {
-    let root = paths.agent_root(agent);
-    let read = |file: &str| fs::read_to_string(root.join(file)).ok();
-    let set = |value: Option<&str>| value.filter(|value| !value.is_empty()).map(str::to_owned);
-    match agent {
-        AgentKind::Claude => {
-            let doc: serde_json::Value = read("settings.json").and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-            (set(doc["model"].as_str()), set(doc["effortLevel"].as_str()))
-        }
-        AgentKind::Codex => {
-            let table: toml::Table = read("config.toml").and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
-            let get = |key: &str| set(table.get(key).and_then(toml::Value::as_str));
-            (get("model"), get("model_reasoning_effort"))
-        }
-        AgentKind::Agy => (None, None),
-    }
+/// The model and the effort the user has set in Codex itself.
+pub fn codex_choice(paths: &Paths) -> (Option<String>, Option<String>) {
+    let file = paths.agent_root(AgentKind::Codex).join("config.toml");
+    let table: toml::Table = fs::read_to_string(file).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+    let get = |key: &str| table.get(key).and_then(toml::Value::as_str).filter(|value| !value.is_empty()).map(str::to_owned);
+    (get("model"), get("model_reasoning_effort"))
 }
 
 /// The model label and modification time (ms) of Agy's settings.

@@ -25,6 +25,7 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `later` | Not finished, after more messages |
 | `selected` | Chosen with ↑ |
 | `background` | Runs in the background |
+| `image` | Image and loaded skills |
 | `waiting` | Next message waits, an error |
 | `paused` | Paused |
 
@@ -49,8 +50,10 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | Screen | Shows |
 |---|---|
 | `commands` | / commands and skills |
+| `names` | @ skills and files |
 | `mode` | /mode |
 | `bypass` | Bypass asks first |
+| `usage` | /usage |
 
 ## Details and changes
 

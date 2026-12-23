@@ -597,6 +597,19 @@ job stands there beside frag's status.
   set, they are bold instead. An empty row stands between message, answer, notices and role lines; a role's agent, status, time and
   tokens are dim. A rule stands above the input line, in the color of a warning while a question waits. In the detail
   each speaker, and in the changes each group, has a head with a rule. An empty crew says how to begin.
+- **Images and skills.** Below a message stand its images (`└ [Image #1]`), each with a small framed picture, and the
+  skills the crew loaded for it (`└ Skills: …`). The picture (`src/tui/pictures.rs`, PNG only) needs ghostty or kitty, asked at the
+  start (kitty graphics query); elsewhere, also in tmux and herdr, only the label stands there. A label keeps its number for the
+  whole conversation, and the agent is told which image has which.
+- **The `@` list** (`src/tui/crew_names.rs`, `src/crew/mentions.rs`). `@` at the start of a word offers the Coordinator's skills and
+  the files and folders of the project, anywhere in the text; `@~/`, `@/` and `@../` lead elsewhere. `tab` completes and goes into
+  a folder, `enter` takes the marked entry, `esc` closes the list. The text keeps the `@` word; frag tells the agent which
+  skill or path it means, and the agent reads it itself.
+- **`ctrl+v`** takes an image from the clipboard (`src/tui/paste.rs`, `wl-paste` or `xclip`): `[Image #1]` stands in the line and
+  the image goes with the message; deleting the label leaves the image out. Text in the clipboard is pasted as text. The private copy of an image that
+  was not sent goes with the next message or when frag closes, those of a crew when the trash is emptied.
+- **Keys** stand in the last rows, with an empty row below them from 20 rows of height on. Commands, the `@` list and
+  questions have a rule between them and the input line from 12 rows on.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
   not do) is listed at the end, at most three points a job with a row each, until it is solved or dismissed with `x`. Once the user has
   written again, one line with the number of points reminds of it; `enter` shows them all.
@@ -1460,12 +1473,12 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   what that one still says belongs to its own last turn. While background tasks of the role run, the next turn waits for them,
   and one notice names them: stop them or wait.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
-  crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/stop`) and then the live skills of the
+  crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/usage`, `/stop`) and then the live skills of the
   Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
   closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
   only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
-  changes view, `/roles` the roles (next point), and `/stop` stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
+  changes view, `/roles` the roles (next point), `/usage` the usage of every agent that is turned on, and `/stop` stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
   while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads (Claude:
   `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
   `.agents/skills` of the project; Agy: also its `config/skills.json`), run once

@@ -1,7 +1,7 @@
 //! What is on its way to a crew, and what did not get there. It belongs to the crew: a window that closes leaves it behind.
 
 use crate::crew::db::{Command, Decision};
-use crate::crew::images::marks;
+use crate::crew::images::numbered;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
@@ -21,7 +21,7 @@ impl Draft {
     fn of(command: Command) -> Option<Self> {
         match command {
             Command::Message(text) => Some(Self { literal: text.starts_with('/'), text, refuses: None, images: BTreeMap::new() }),
-            Command::Images { text, images } => Some(Self { literal: text.starts_with('/'), images: marks(&text).into_iter().zip(images).collect(), text, refuses: None }),
+            Command::Images { text, images, numbers } => Some(Self { literal: text.starts_with('/'), images: numbered(&text, &images, &numbers).into_iter().collect(), text, refuses: None }),
             Command::RunCommand { typed: Some(text), .. } => Some(Self { text, refuses: None, literal: false, images: BTreeMap::new() }),
             Command::Decide { request, decision: Decision::Deny { reason }, .. } if !reason.is_empty() => Some(Self { text: reason, refuses: Some(request), literal: false, images: BTreeMap::new() }),
             _ => None,

@@ -39,6 +39,33 @@ pub fn put(paths: &Paths, session: &str, bytes: &[u8]) -> Result<PathBuf> {
     Ok(copy)
 }
 
+/// Images with the numbers their text gives them. The command line gives none: those count from one.
+pub fn numbered(text: &str, images: &[PathBuf], numbers: &[usize]) -> Vec<(usize, PathBuf)> {
+    let marks = marks(text);
+    images.iter().enumerate().map(|(at, path)| {
+        let number = numbers.get(at).or(if numbers.is_empty() { marks.get(at) } else { None });
+        (number.copied().unwrap_or(at + 1), path.clone())
+    }).collect()
+}
+
+/// Deletes copies that no message of the crew has and none on its way.
+pub fn drop_unused(conn: &rusqlite::Connection, session: &str, copies: impl IntoIterator<Item = PathBuf>) {
+    for copy in copies {
+        let Some(name) = copy.file_name().and_then(|name| name.to_str()) else { continue };
+        let used = conn.query_row("SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND instr(payload_json,?2))
+            OR EXISTS(SELECT 1 FROM crew_inbox WHERE session_id=?1 AND instr(payload_json,?2))", [session, name], |row| row.get(0));
+        if used.is_ok_and(|used: bool| !used) { let _ = fs::remove_file(copy); }
+    }
+}
+
+/// Deletes all copies of a crew.
+pub fn remove(paths: &Paths, session: &str) -> Result<()> {
+    match fs::remove_dir_all(folder(paths, session)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Width and height of a PNG in pixels; none for other files.
 pub fn png_size(path: &Path) -> Option<(u32, u32)> {
     let mut head = [0; 24];

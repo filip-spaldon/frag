@@ -13,8 +13,7 @@
    the crew reads this next
 
 
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
- enter Details   / Commands   ↑ Select   shift+tab Mode   ctrl+] List
+
+ enter Details   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List

@@ -9,12 +9,11 @@
 
 
 
-
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ! Executor (Codex) wants to load a skill:
    frontend-design:frontend-design
    1 once · 3 no, say why
+────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
- enter Whole question   / Commands   ↑ Select   shift+tab Mode   ctrl+] List
+
+ enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List

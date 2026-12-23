@@ -315,8 +315,19 @@ impl CrewWindow {
         Some(if claude { Skills::from_protocol(skills.list().iter().filter(|skill| skill.name.contains(':')).cloned().collect()) } else { skills })
     }
 
-    /// The images the text names, in its order.
-    fn attached(&self, text: &str) -> Vec<PathBuf> { images::marks(text).iter().filter_map(|n| self.images.get(n).cloned()).collect() }
+    /// The images the text names, in its order, with their numbers.
+    fn attached(&self, text: &str) -> Vec<(usize, PathBuf)> { images::marks(text).into_iter().filter_map(|n| Some((n, self.images.get(&n)?.clone()))).collect() }
+
+    fn clear_line(&mut self) {
+        self.input.clear();
+        (self.slash, self.names) = (None, None);
+    }
+
+    /// The copies of images nothing here will send any more.
+    fn left_images(&mut self, sent: &[(usize, PathBuf)]) -> Vec<PathBuf> {
+        let kept: Vec<&PathBuf> = self.post.kept.iter().flat_map(|draft| draft.images.values()).chain(sent.iter().map(|(_, path)| path)).collect();
+        std::mem::take(&mut self.images).into_values().filter(|path| !kept.contains(&path)).collect()
+    }
 
     /// Where the mark of an image right before the cursor begins.
     fn mark_before(&self) -> Option<usize> {
@@ -329,7 +340,7 @@ impl CrewWindow {
         let shown = self.view.turns.iter().flat_map(|turn| &turn.messages).map(|message| message.text.as_str());
         let pending = self.post.pending().filter_map(|command| if let Command::Images { text, .. } = command { Some(text.as_str()) } else { None });
         let kept = self.post.kept.iter().map(|draft| draft.text.as_str());
-        shown.chain(pending).chain(kept).flat_map(images::marks).chain(self.images.keys().copied()).max().map_or(1, |n| n.saturating_add(1))
+        shown.chain(pending).chain(kept).chain([self.input.text()]).flat_map(images::marks).chain(self.images.keys().copied()).max().map_or(1, |n| n.saturating_add(1))
     }
 
     /// The question the user says no to, else the oldest without an answer.
@@ -385,6 +396,11 @@ impl CrewWindow {
     }
 
     fn roles(&self) -> Vec<crew_roles::Row> { crew_roles::rows(&self.view, self.post.pending()) }
+
+    /// The agent of the open form. It offers its models even when the agent is turned off for new crews.
+    pub(super) fn form_agent(&self) -> Option<crate::model::AgentKind> {
+        if let Page::Roles(Roles { form: Some(form), .. }) = &self.page { Some(form.agent()) } else { None }
+    }
 
     /// The agents whose models the roles name or the open form offers.
     pub(super) fn model_agents(&self) -> Vec<crate::model::AgentKind> {
@@ -530,6 +546,15 @@ impl App {
         let line = (!text.is_empty()).then(|| Draft { text: text.to_owned(), refuses: window.refusing, literal: window.literal, images: window.images.clone() });
         let post = Post { line, left: true, ..std::mem::take(&mut window.post) };
         self.crew_calls.posts.insert(window.session.clone(), post);
+    }
+
+    /// frag closes: a text that was not sent is gone, and its images with it.
+    pub(super) fn drop_unsent_images(&mut self) {
+        self.put_away();
+        for (session, post) in &mut self.crew_calls.posts {
+            let drafts = post.line.take().into_iter().chain(std::mem::take(&mut post.kept));
+            images::drop_unused(&self.ctx.store.conn, session, drafts.flat_map(|draft| draft.images.into_values()));
+        }
     }
 
     fn leave_crew(&mut self) {
@@ -830,7 +855,7 @@ impl App {
     }
 
     /// The line or its cursor has changed.
-    fn sync_line(&mut self) {
+    pub(super) fn sync_line(&mut self) {
         self.sync_slash();
         self.sync_names();
     }
@@ -868,6 +893,7 @@ impl App {
     fn take_name(&mut self, into: bool) {
         let Screen::Crew(window) = &mut self.screen else { return };
         let Some((start, text)) = window.names.as_ref().and_then(|names| names.take(into)) else { return };
+        if !window.input.before_cursor().get(start..).is_some_and(|word| word.starts_with('@')) { return self.sync_line(); }
         window.input.replace(start..window.input.before_cursor().len(), &text);
         self.sync_line();
     }
@@ -907,34 +933,28 @@ impl App {
         let skills = window.effective_skills();
         match commands::resolve(&text, &skills) {
             Ok(Resolved::Window(WindowCommand::Mode)) => {
-                window.input.clear();
-                window.slash = None;
+                window.clear_line();
                 let at = Mode::ALL.iter().position(|mode| *mode == window.current_mode()).unwrap_or(0);
                 window.mode_picker = Some(at);
             }
             Ok(Resolved::Window(WindowCommand::Roles)) => {
-                window.input.clear();
-                window.slash = None;
+                window.clear_line();
                 window.page = Page::Roles(Roles::default());
             }
             Ok(Resolved::Window(WindowCommand::Usage)) => {
-                window.input.clear();
-                window.slash = None;
+                window.clear_line();
                 self.dialog = Some(Dialog::Usage(Box::new(UsageForm::new(&self.ctx))));
             }
             Ok(Resolved::Window(WindowCommand::Changes)) => {
-                window.input.clear();
-                window.slash = None;
+                window.clear_line();
                 self.show_changes();
             }
             Ok(Resolved::Runner(Command::Mode(Mode::Bypass))) => {
-                window.input.clear();
-                window.slash = None;
+                window.clear_line();
                 window.mode = Some((Mode::Bypass, Instant::now()));
             }
             Ok(Resolved::Runner(command)) => {
-                window.input.clear();
-                window.slash = None;
+                window.clear_line();
                 window.top = None;
                 self.send_crew(Some(command));
             }
@@ -1175,9 +1195,11 @@ impl App {
         let command = if let Some(id) = window.refusing.take() {
             Some(crew_card::refusal(id, text.trim().to_owned()))
         } else if !text.trim().is_empty() {
-            let images = window.attached(&text);
-            window.images.clear();
-            Some(if images.is_empty() { Command::Message(text) } else { Command::Images { text, images } })
+            let attached = window.attached(&text);
+            let left = window.left_images(&attached);
+            images::drop_unused(&self.ctx.store.conn, &window.session, left);
+            let (numbers, images): (Vec<_>, Vec<_>) = attached.into_iter().unzip();
+            Some(if images.is_empty() { Command::Message(text) } else { Command::Images { text, images, numbers } })
         } else if window.rests() {
             (window.view.state == State::Paused).then_some(Command::Pause(false))
         } else if window.asks().is_some() {
@@ -1435,9 +1457,8 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
 
     let word = window.word();
     let waiting = window.post.pending().filter_map(|command| match command {
-        Command::Message(text) => Some((text.as_str(), [].as_slice())),
-        Command::Images { text, images } => Some((text.as_str(), images.as_slice())),
-        Command::RunCommand { typed: Some(text), .. } => Some((text.as_str(), [].as_slice())),
+        Command::Message(text) | Command::RunCommand { typed: Some(text), .. } => Some((text.as_str(), Vec::new())),
+        Command::Images { text, images, numbers } => Some((text.as_str(), images::numbered(text, images, numbers))),
         _ => None,
     });
     let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2));

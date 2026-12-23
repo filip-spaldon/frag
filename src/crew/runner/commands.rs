@@ -54,13 +54,13 @@ impl Runner {
         match command {
             Command::Message(text) => {
                 ensure!(!text.trim().is_empty(), "the message is empty");
-                self.message(&text, Vec::new())
+                self.message(&text, json!({"images": []}))
             }
-            Command::Images { text, images: files } => {
+            Command::Images { text, images: files, numbers } => {
                 ensure!(!files.is_empty(), "no images");
                 ensure!(files.len() <= images::MAX_IMAGES, "a message has at most {} images", images::MAX_IMAGES);
-                let copies = files.iter().map(|file| images::keep(&self.paths, &self.session, file)).collect::<Result<_>>()?;
-                self.message(&text, copies)
+                let copies = files.iter().map(|file| images::keep(&self.paths, &self.session, file)).collect::<Result<Vec<_>>>()?;
+                self.message(&text, json!({"images": copies, "numbers": numbers}))
             }
             Command::Stop => {
                 self.stop()?;
@@ -184,8 +184,8 @@ impl Runner {
         })
     }
 
-    fn message(&mut self, text: &str, images: Vec<PathBuf>) -> Result<()> {
-        self.event(Entry::new(Kind::User, text).with(json!({"images": images})))?;
+    fn message(&mut self, text: &str, images: serde_json::Value) -> Result<()> {
+        self.event(Entry::new(Kind::User, text).with(images))?;
         if self.halted == Some(State::Paused) || self.runtime.todo.as_ref().is_some_and(|todo| todo.job.is_some()) {
             self.set_aside()?;
         }

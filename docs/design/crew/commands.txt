@@ -11,16 +11,15 @@
    ✓ Tester    Claude  done           2 min   12k
 
 
-
-
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯ /mode     Change the crew's permission mode
    /roles    Show the crew's roles
    /changes  Show files changed by the crew
+   /usage    Show the limits and the usage of every agent
    /stop     Stop the running turn and drop waiting messages
    /review   Review the diff for bugs and risks
    /release  Prepare changelog and release notes
+────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯ /
+
  enter Run   tab Complete   ↑↓ Select   esc Close

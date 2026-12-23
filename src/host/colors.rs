@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 
 /// In the order of OSC 10, 11 and 12.
 const OSC: [&[u8]; 3] = [b"\x1b]10;", b"\x1b]11;", b"\x1b]12;"];
-/// The last question but one: whether the terminal takes pictures of the kitty protocol. Others ignore it.
-const QUERY: &[u8] = b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+const COLOR_QUERY: &[u8] = b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07";
+/// Whether the terminal takes pictures of the kitty protocol.
+const PICTURE_QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
+/// Every terminal answers it, so it ends the replies.
+const END_QUERY: &[u8] = b"\x1b[c";
 const SGR_MOUSE: &[u8] = b"\x1b[<";
 const DA: &[u8] = b"\x1b[?";
 const PICTURE: &[u8] = b"\x1b_G";
@@ -42,6 +45,14 @@ impl Colors {
             *old = new.or(*old);
         }
     }
+}
+
+/// Only kitty and ghostty place pictures at the characters frag writes. Others say yes to the question and draw boxes,
+/// and tmux takes it for a title.
+fn may_draw(var: impl Fn(&str) -> Option<String>) -> bool {
+    let is = |name: &str, values: &[&str]| var(name).is_some_and(|value| values.contains(&value.as_str()));
+    var("TMUX").is_none() && var("HERDR_ENV").is_none()
+        && (is("TERM", &["xterm-kitty", "xterm-ghostty"]) || is("TERM", &["xterm-256color"]) && is("TERM_PROGRAM", &["ghostty"]))
 }
 
 static KNOWN: OnceLock<Colors> = OnceLock::new();
@@ -155,7 +166,8 @@ fn ask() -> bool {
         return false;
     }
     let mut out = io::stdout().lock();
-    let _ = out.write_all(QUERY).and_then(|_| out.flush());
+    let picture = if may_draw(|name| std::env::var(name).ok()) { PICTURE_QUERY } else { b"" };
+    let _ = out.write_all(&[COLOR_QUERY, picture, END_QUERY].concat()).and_then(|_| out.flush());
     true
 }
 
@@ -409,6 +421,15 @@ mod tests {
         let mut merged = colors;
         merged.update(one);
         assert_eq!(merged, Colors([colors.0[0], one.0[1], colors.0[2]]));
+    }
+
+    #[test]
+    fn only_terminals_that_place_pictures_are_asked() {
+        let of = |vars: &'static [(&str, &str)]| may_draw(|name| vars.iter().find(|(known, _)| *known == name).map(|(_, value)| value.to_string()));
+        assert!(of(&[("TERM", "xterm-kitty")]) && of(&[("TERM", "xterm-ghostty")]));
+        assert!(of(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "ghostty")]));
+        for vars in [&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "WezTerm")][..], &[("TERM", "tmux-256color"), ("TERM_PROGRAM", "ghostty")],
+            &[("TERM", "xterm-ghostty"), ("TMUX", "/tmp/tmux")], &[("TERM", "xterm-ghostty"), ("HERDR_ENV", "1")], &[]] { assert!(!of(vars)); }
     }
 
     #[test]

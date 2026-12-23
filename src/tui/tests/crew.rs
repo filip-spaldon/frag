@@ -842,7 +842,7 @@ fn an_image_from_the_clipboard_goes_with_its_message() {
     let out = render(&mut c.f.app, 100, 30);
     assert!(out.contains("└ [Image #1]") && out.contains("╭────") && !out.contains("[Image #2]"), "{out}");
     super::super::pictures::turn_on(false);
-    let Command::Images { text, images } = c.told() else { panic!("no image was sent") };
+    let Command::Images { text, images, .. } = c.told() else { panic!("no image was sent") };
     assert_eq!((text.as_str(), images.len()), ("look at [Image #1] please", 1));
     assert_eq!(std::fs::read(&images[0]).unwrap(), PNG);
     let takes = c.write(Entry::new(Kind::User, &text).with(json!({"images": images})));
@@ -864,6 +864,63 @@ fn an_image_from_the_clipboard_goes_with_its_message() {
     clip(&mut c, Err(anyhow::anyhow!("the clipboard is empty")));
     ctrl_v(&mut c);
     until(&mut c, "the error", |out| out.contains("the clipboard is empty"));
+}
+
+/// What a skill of the Coordinator looks like.
+fn a_skill(c: &Crew, name: &str) {
+    let skill = c.f.app.ctx.paths.home.join(".claude/skills").join(name);
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), format!("---\nname: {name}\ndescription: About {name}\n---\n")).unwrap();
+}
+
+#[test]
+fn the_at_list_never_outlives_its_word() {
+    let mut c = crew();
+    std::fs::create_dir_all(c.folder.join("src")).unwrap();
+    a_skill(&c, "review");
+    type_str(&mut c.f.app, "/rev");
+    until(&mut c, "the skill", |out| out.contains("About review"));
+    type_str(&mut c.f.app, "iew @src");
+    until(&mut c, "the folder", |out| out.contains("src/"));
+    c.key(KeyCode::Enter);
+    assert!(!render(&mut c.f.app, 100, 30).contains("src/  "));
+    c.key(KeyCode::Tab);
+    assert_eq!(line(&c), "");
+    // A click leaves the word: tab has nothing to complete there.
+    type_str(&mut c.f.app, "look at @sr");
+    until(&mut c, "the folder", |out| out.contains("src/"));
+    if let Screen::Crew(window) = &mut c.f.app.screen { window.input.place(2); }
+    c.key(KeyCode::Tab);
+    assert_eq!(line(&c), "look at @sr");
+}
+
+#[test]
+fn an_image_keeps_its_number_and_goes_when_nobody_needs_it() {
+    use super::super::paste::Clip;
+    let mut c = crew();
+    let copies = |c: &Crew| std::fs::read_dir(c.f.app.ctx.paths.data_dir.join("crew-images").join(&c.sid)).map_or(0, |files| files.count());
+    clip(&mut c, Ok(Clip::Image(PNG.into())));
+    // A number the text already names is taken.
+    c.f.app.on_paste("the log said [Image #1] here: ");
+    ctrl_v(&mut c);
+    until(&mut c, "the image", |out| out.contains("[Image #2]"));
+    ctrl_v(&mut c);
+    until(&mut c, "one more", |out| out.contains("[Image #3]"));
+    assert_eq!(copies(&c), 2);
+    c.key(KeyCode::Backspace);
+    c.key(KeyCode::Backspace);
+    assert!(!line(&c).contains("[Image #3]"));
+    c.key(KeyCode::Enter);
+    let Command::Images { text, images, numbers } = c.told() else { panic!("no image was sent") };
+    assert_eq!((images.len(), numbers.as_slice(), copies(&c)), (1, &[2][..], 1), "{text}");
+    assert!(render(&mut c.f.app, 100, 30).contains("└ [Image #2]"));
+    // What was never sent goes when frag closes; what was sent stays.
+    until(&mut c, "an empty line", |_| true);
+    ctrl_v(&mut c);
+    until(&mut c, "the next", |out| out.contains("[Image #3]") || out.contains("[Image #4]"));
+    assert_eq!(copies(&c), 2);
+    c.f.app.shutdown();
+    assert_eq!(copies(&c), 1);
 }
 
 #[test]
@@ -1500,7 +1557,7 @@ fn screens() {
     until(&mut c, "the image", |out| out.contains("[Image #1]"));
     super::super::pictures::turn_on(true);
     c.key(KeyCode::Enter);
-    let Command::Images { text, images } = c.told() else { panic!("no image was sent") };
+    let Command::Images { text, images, .. } = c.told() else { panic!("no image was sent") };
     let takes = c.write(Entry::new(Kind::User, &text).with(json!({"images": images})));
     let turn = c.turn("coordinator", None, json!({"takes": takes, "message": text}));
     c.write(Entry::new(Kind::Tool, "frontend-design").role("coordinator").parent(turn).with(json!({"id": "1", "name": "Skill"})));

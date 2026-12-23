@@ -10,11 +10,10 @@
 
 
 
-
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ! The crew has done three rounds of jobs for this message. Go on?
    1 go on · 3 stop
+────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
- enter Whole question   / Commands   ↑ Select   shift+tab Mode   ctrl+] List
+
+ enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List

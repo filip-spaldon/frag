@@ -3,8 +3,8 @@
  executor · crew default (only this one)
 
  ▸ Agent      ‹ Claude ›
-   Model      ‹ opus · loading ›
-   Effort     ‹ high · loading ›
+   Model      ‹ opus-5.6 ›
+   Effort     ‹ high ›
    Access     ‹ write ›
    Run        ‹ on request ›
    Subagents  ‹ yes ›
@@ -14,5 +14,5 @@
 
 
 
- ↑↓ Field   ←→ Change   enter Save   esc Back
 
+ ↑↓ Field   ←→ Change   enter Save   esc Back

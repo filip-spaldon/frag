@@ -9,12 +9,11 @@
 
 
 
-
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ! Executor (Codex) wants to change files outside the project or in a protected place:
    /etc/hosts
    1 once · 2 until the crew ends · 3 no, say why
+────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
- enter Whole question   / Commands   ↑ Select   shift+tab Mode   ctrl+] List
+
+ enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List

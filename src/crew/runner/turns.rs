@@ -202,6 +202,8 @@ impl Runner {
                     }
                 }
                 if message.trim().is_empty() { notes.push_str("\nThe user sent only images."); }
+                let numbers: Vec<String> = messages.iter().flat_map(db::image_numbers).map(crate::crew::images::mark).collect();
+                if !numbers.is_empty() { let _ = write!(notes, "\nThe attached images are, in this order: {}.", numbers.join(", ")); }
                 if let Some(named) = mentions::note(&self.paths, self.agent(COORDINATOR), self.recorder.cwd(), &message) {
                     notes.push('\n');
                     notes.push_str(&named);

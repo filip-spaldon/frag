@@ -30,7 +30,7 @@ pub(super) fn lines(view: &View, item: Item, width: usize, shown: Shown) -> Vec<
             let Some(turn) = view.turns.get(at) else { return Vec::new() };
             for message in &turn.messages {
                 page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX));
-                page.lines.extend(images(&message.text, &message.images, width).into_iter().map(|(line, _)| line));
+                page.lines.extend(images(&message.images, width).into_iter().map(|(line, _)| line));
             }
             for event in &turn.events { page.event(event); }
         }

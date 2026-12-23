@@ -10,11 +10,10 @@
 
 
 
-
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────
- ! The quota of Executor (Codex) is used up. frag goes on at 2026-12-23 18:43.
+ ! The quota of Executor (Codex) is used up. frag goes on at 2026-12-23 19:43.
    1 try now · 3 give up
+────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
- enter Whole question   / Commands   ↑ Select   shift+tab Mode   ctrl+] List
+
+ enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List

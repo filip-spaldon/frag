@@ -110,7 +110,7 @@ pub fn run(command: CrewCmd) -> Result<()> {
         }
         CrewCmd::Say { session, text, images } => {
             let images = images.iter().map(std::path::absolute).collect::<std::io::Result<Vec<_>>>()?;
-            let command = if images.is_empty() { Command::Message(text) } else { Command::Images { text, images } };
+            let command = if images.is_empty() { Command::Message(text) } else { Command::Images { text, images, numbers: Vec::new() } };
             (crew(&ctx.store, &session)?, Some(command))
         }
         CrewCmd::Answer { session, question, answer, reason } => {

@@ -596,12 +596,13 @@ fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
     let root = paths.agent_root(AgentKind::Agy);
     let mut out = LiveQuota { source: default_source(AgentKind::Agy).into(), ..LiveQuota::default() };
 
-    let token_path = root.join("antigravity-cli/antigravity-oauth-token");
-    if !token_path.exists() {
+    // Agy keeps its login in this file or in the keyring of the desktop, and only it knows whether that is valid.
+    let own = root.join("antigravity-cli");
+    if !own.is_dir() {
         out.status = Some("not signed in (run `agy`)".into());
         return out;
     }
-    out.account = read_agy_email(&token_path);
+    out.account = read_agy_email(&own.join("antigravity-oauth-token"));
 
     let bin = &cfg.agent(AgentKind::Agy).binary;
     let output = match QueryChild::output(&mut agy_usage_command(bin), &[], Instant::now() + Duration::from_secs(18)) {
@@ -1160,6 +1161,19 @@ printf '\nGemini Models\tFive Hour Limit Remaining\t50%%\t2026-12-22T03:54:36Z\n
         let quota = fetch_agy_live(&paths, &cfg);
         assert_eq!(quota.status, None);
         assert_eq!(quota.limits[0].percent, 0.5);
+        assert_eq!(quota.account.as_deref(), Some("fixture@example.invalid"));
+
+        // The login is in the keyring: no token file, and Agy answers all the same.
+        fs::remove_file(profile.join("antigravity-oauth-token")).unwrap();
+        let quota = fetch_agy_live(&paths, &cfg);
+        assert_eq!((quota.status, quota.account), (None, None));
+        assert_eq!(quota.limits[0].percent, 0.5);
+
+        // Agy was never used here: it is not started.
+        fs::remove_dir_all(&profile).unwrap();
+        let quota = fetch_agy_live(&paths, &cfg);
+        assert_eq!(quota.status.as_deref(), Some("not signed in (run `agy`)"));
+        assert!(quota.limits.is_empty());
     }
 
     #[test]

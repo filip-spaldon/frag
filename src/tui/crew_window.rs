@@ -19,7 +19,7 @@ use crate::cli::home_rel;
 use crate::config::{Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
 use crate::crew::commands::{self, CommandKind, Resolved, Skills, SlashMenu, WindowCommand};
-use crate::crew::db::{self, Card, Command, Fate, State};
+use crate::crew::db::{self, Card, Command, Fate, State, TaskState};
 use crate::crew::def::{COORDINATOR, CrewDef, Mode};
 use crate::crew::runner::Runner;
 use crate::crew::view::View;
@@ -194,6 +194,12 @@ impl CrewWindow {
 
     fn word(&self) -> &'static str { cli::word(self.view.state, self.runs) }
 
+    /// What stops a task, when frag still can.
+    fn stoppable(&self, at: usize) -> Option<Command> {
+        let task = self.view.tasks.get(at).filter(|task| self.runs && task.state == TaskState::Works && !task.may_run)?;
+        Some(Command::StopTask { role: task.role.clone(), task: task.native_id.clone() })
+    }
+
     /// Whether an empty message lets the crew go on.
     fn rests(&self) -> bool { matches!(self.word(), "paused" | "stopped") }
 
@@ -364,7 +370,7 @@ impl CrewWindow {
                 let mut keys = vec![hint("enter", "Details", 0), hint("c", "Changes", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)];
                 match self.selected {
                     Some(Item::Open(_)) => keys.insert(0, hint("x", "Dismiss", 0)),
-                    Some(Item::Task(_)) => keys.insert(0, hint("x", "Stop it", 0)),
+                    Some(Item::Task(at)) if self.stoppable(at).is_some() => keys.insert(0, hint("x", "Stop it", 0)),
                     _ => {}
                 }
                 keys
@@ -955,8 +961,8 @@ impl App {
             }
             KeyCode::Char('x') if plain && let Some(Item::Task(at)) = window.selected => {
                 window.selected = None;
-                let stop = window.view.tasks.get(at).map(|task| Command::StopTask { role: task.role.clone(), task: task.native_id.clone() });
-                self.send_crew(stop);
+                let stop = window.stoppable(at);
+                if stop.is_some() { self.send_crew(stop); }
             }
             _ => {
                 window.selected = None;
@@ -1222,7 +1228,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         Command::RunCommand { typed: Some(text), .. } => Some(text.as_str()),
         _ => None,
     });
-    let rows = crew_talk::rows(&window.view, word, waiting, width.saturating_sub(2));
+    let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2));
     window.items.clear();
     for (at, row) in rows.iter().enumerate() {
         let Some(item) = row.item else { continue };

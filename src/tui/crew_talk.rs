@@ -164,7 +164,10 @@ impl Rows<'_> {
             let item = Some(Item::Open(*job));
             let role = self.view.jobs.get(job).map_or(crate::crew::def::COORDINATOR, |job| job.job.role.as_str());
             let points = points(items, role);
-            let old = self.view.turns.iter().rposition(|turn| turn.jobs.contains(job)).is_some_and(|at| at + 1 < self.view.turns.len());
+            // The Coordinator's own points are of the last message for which something of it failed.
+            let of = |turn: &Turn| turn.jobs.contains(job) || *job == 0 && turn.events.iter().any(|event| event.job.is_none()
+                && (event.kind == Kind::Refused || event.kind == Kind::Command && event.payload["exit"].as_i64().unwrap_or(0) != 0));
+            let old = self.view.turns.iter().rposition(of).is_some_and(|at| at + 1 < self.view.turns.len());
             self.gap();
             let count = if old { format!(": {}", super::ui::plural(points.len(), "point", "points")) } else { String::new() };
             let head = format!("Not finished{count}");
@@ -180,8 +183,10 @@ impl Rows<'_> {
     }
 
     /// What still runs in the background, whichever message it was started for.
-    fn tasks(&mut self) {
-        let runs = |task: &&Task| !task.in_turn && (task.state == TaskState::Works || task.may_run);
+    /// One that frag could not stop is told until the user goes on. `alive`: the crew has a process.
+    fn tasks(&mut self, alive: bool) {
+        let wrote = self.view.turns.iter().rev().find_map(|turn| turn.messages.last()).map_or(0, |message| message.at);
+        let runs = |task: &&Task| !task.in_turn && if task.may_run { task.ended.is_none_or(|at| at >= wrote) } else { alive && task.state == TaskState::Works };
         if self.view.tasks.iter().any(|task| runs(&task)) { self.gap(); }
         for (at, task) in self.view.tasks.iter().enumerate().filter(|(_, task)| runs(task)) {
             let word = if task.may_run { "may still run".into() } else { span(now_ms() - task.started) };
@@ -256,8 +261,8 @@ pub(super) fn marked(mark: &str, text: &str, style: Style, width: usize, most: u
     }).collect()
 }
 
-/// The conversation in rows of `width`. `word`: the crew's state. `waiting`: messages on their way to the crew.
-pub(super) fn rows<'a>(view: &View, word: &str, waiting: impl Iterator<Item = &'a str>, width: usize) -> Vec<Row> {
+/// The conversation in rows of `width`. `word`: the crew's state. `alive`: it has a process. `waiting`: messages on their way to the crew.
+pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = &'a str>, width: usize) -> Vec<Row> {
     let mut rows = Rows { view, width, rows: Vec::new() };
     for (at, turn) in view.turns.iter().enumerate() { rows.turn(at, turn); }
     let last = view.turns.last().and_then(|turn| turn.messages.last()).map(|message| message.text.as_str());
@@ -270,8 +275,7 @@ pub(super) fn rows<'a>(view: &View, word: &str, waiting: impl Iterator<Item = &'
         rows.gap();
         rows.text(None, "  ", "/roles shows who is in this crew.", dim(), usize::MAX);
     }
-    // Without its process nothing of it runs.
-    if word != "stopped" { rows.tasks(); }
+    rows.tasks(alive);
     rows.state(word);
     rows.open();
     rows.rows

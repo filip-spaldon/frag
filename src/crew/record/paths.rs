@@ -14,11 +14,36 @@ const SYSTEM: [&str; 4] = ["/proc", "/sys", "/dev", "/usr/lib"];
 /// is followed by the file it leads to. Paths that are certain come first.
 pub fn paths_in_command(line: &str, cwd: &Path, home: &Path) -> Vec<PathBuf> {
     let mut found = Found::new(cwd, home);
-    found.read(&line[..line.floor_char_boundary(MAX_TEXT)], false);
+    // The files the line itself names come before those its texts speak of, however long these are.
+    let (line, texts) = apart_from_texts(line);
+    for text in [line, texts] { found.read(&text[..text.floor_char_boundary(MAX_TEXT)], false); }
     let Found { mut sure, maybe, .. } = found;
     sure.extend(maybe);
     sure.truncate(MAX_PATHS);
     sure
+}
+
+/// The lines of commands, and the here-documents between them. A line that only looks like the start of one does no
+/// harm: both parts are read.
+fn apart_from_texts(text: &str) -> (String, String) {
+    let (mut commands, mut texts) = (String::new(), String::new());
+    let mut ends = std::collections::VecDeque::new();
+    for line in text.split_inclusive('\n') {
+        if let Some(end) = ends.front() {
+            match line.trim_start_matches('\t').strip_prefix(end).filter(|rest| rest.trim_end().chars().all(|c| "'\")".contains(c))) {
+                Some(rest) => { commands.push_str(rest); ends.pop_front(); }
+                None => texts.push_str(line),
+            }
+            continue;
+        }
+        commands.push_str(line);
+        for start in line.replace("<<<", "").split("<<").skip(1) {
+            let name = start.trim_start_matches(['-', ' ', '\'', '"', '\\']);
+            let name = name.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default();
+            if !name.is_empty() { ends.push_back(name.to_owned()); }
+        }
+    }
+    (commands, texts)
 }
 
 /// The same for the text of a script. Scripts it starts itself are not read.
@@ -336,6 +361,20 @@ mod tests {
         assert!(f.command("cat /proc/self/status /sys/power/state /usr/lib/os-release > /dev/null").iter()
             .all(|path| path.starts_with(home)), "system folders are left out");
         assert!(!f.command("cat ~/none/file").contains(&home.join("none/file")), "neither the file nor its folder is there");
+    }
+
+    #[test]
+    fn a_long_text_hides_no_file_of_its_line() {
+        let f = fixture();
+        let imports = (0..300).map(|n| format!("import './m{n}.js'; // it's /* all */\n")).collect::<String>();
+        for text in [imports.as_str(), &"x".repeat(80 << 10)] {
+            let line = format!("cat > new.js <<'EOF'\n{text}\nEOF\ncat > ~/plan.txt <<'EOF'\nx\nEOF\nrm a");
+            f.names(&line, &[f.cwd.join("new.js"), f.home.join("plan.txt"), f.cwd.join("a")]);
+            f.names(&format!("bash -lc \"{}\"", line.replace("*/", "")), &[f.cwd.join("new.js"), f.home.join("plan.txt"), f.cwd.join("a")]);
+        }
+        // What a program gets as its text can name files that it writes.
+        f.names("python3 - <<'EOF'\nopen('/etc/x')\nEOF", &[Path::new("/etc").canonicalize().unwrap().join("x")]);
+        assert!(f.command("cat > a <<'EOF'\n/* text */\nEOF").iter().all(|path| path.starts_with(&f.home)));
     }
 
     #[test]

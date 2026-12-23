@@ -422,23 +422,28 @@ fn parse_plain(text: &str) -> Result<Vec<Simple>, String> {
     if text.len() > MAX_HERE || !text.contains("<<") && odd(text) {
         return Err(text.to_owned());
     }
-    let list = |text: &str, lines| {
+    let list = |text: &str, lines| -> Result<(Vec<Simple>, bool), String> {
         let mut parser = Parser { rest: text, lines, length: text.len(), comments: Vec::new(), pending: Vec::new(), heres: Vec::new() };
         let commands = parser.list(false).ok_or_else(|| without(text, &parser.comments))?;
-        if odd(&without(text, &parser.heres)) { Err(text.to_owned()) } else { Ok(commands) }
+        Ok((commands, odd(&without(text, &parser.heres))))
     };
+    let plain = |(commands, odd): (Vec<Simple>, bool), text: &str| if odd { Err(text.to_owned()) } else { Ok(commands) };
+    let controls = |text: &str| text.chars().filter(|c| c.is_control() && *c != '\n').count();
     // Codex sends every command as `/usr/bin/bash -lc '…'`; this one shell is taken off.
-    if let [Simple { words, redirects, here: None, joint: Joint::End | Joint::Break }] = &list(text, true)?[..]
+    if let [Simple { words, redirects, here: None, joint: Joint::End | Joint::Break }] = &list(text, true)?.0[..]
         && let ([shell, flag, script], []) = (&words[..], &redirects[..])
         && SHELLS.contains(&shell.text.as_str())
         && matches!(flag.text.as_str(), "-c" | "-lc")
         && script.fixed()
+        // What is odd in the script is judged with its own here-documents known.
+        && controls(text) == controls(&script.text)
+        && text.len() - script.text.len().min(text.len()) <= MAX_PLAIN
     {
-        let mut commands = list(&script.text, false)?;
+        let mut commands = plain(list(&script.text, false)?, &script.text)?;
         commands[0].words[0].odd |= script.odd || script.caret.is_some();
         return Ok(commands);
     }
-    list(text, false)
+    plain(list(text, false)?, text)
 }
 
 /// The words of a text that is one plain command. None for any other text, and for a command that
@@ -1243,9 +1248,11 @@ impl Place {
             }
             Err(text) => self.scan_text(&text),
         };
-        // Next to a command that is not known, the text it brings along can be one too.
+        // Next to a command that is not known, the text it brings along can be one too. Next to one that runs the
+        // project's code it can be a part of that code.
         let class = match class {
-            Class::Read | Class::OwnTool | Class::Delegate | Class::EditInside | Class::CommandInside => class,
+            Class::Read | Class::OwnTool | Class::Delegate | Class::EditInside => class,
+            Class::CommandInside if heres.iter().all(|text| self.scan_text(text) != Class::Sensitive) => class,
             _ => heres.iter().fold(class, |worst, text| worst.max(self.scan_text(text))),
         };
         (class, self.edits.get())
@@ -2228,6 +2235,16 @@ mod tests {
             "cat > a.txt <<'EOF'\nx\nEOF\nx\nclaude -p x", "cat > a.txt <<EOF\n$(git push)\nEOF"] {
             assert_eq!(classify(&command(line, &project)), Class::Sensitive, "{line}");
         }
+        // The text can be the code that the same line runs.
+        for line in ["cat > Makefile <<'EOF'\nall:\n\tgit push && rm -rf /home/u\nEOF\nmake", "cat > package.json <<'EOF'\n{\"scripts\":{\"test\":\"claude -p x\"}}\nEOF\nnpm test",
+            "cat > build.rs <<'EOF'\nfn main() { run(\"git push\") }\nEOF\ncargo build"] {
+            assert_eq!(classify(&command(line, &project)), Class::Sensitive, "{line}");
+        }
+        assert_eq!(classify(&command("cat > test/a.js <<'EOF'\nget('/api/todos');\nEOF\nnpm test", &project)), Class::CommandInside);
+        // Codex wraps every line.
+        assert_eq!(classify(&command("bash -lc \"cat > a.txt <<'EOF'\n\tx\nEOF\"", &project)), Class::EditInside);
+        assert!(classify(&command("bash -lc \"ls\tx\"", &project)) >= Class::Unclear);
+        assert!(classify(&command("bash\t-lc \"ls\"", &project)) >= Class::Unclear);
         assert_eq!(program_words("python3 - <<'EOF'\nx\nEOF"), None);
     }
 

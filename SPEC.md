@@ -601,7 +601,8 @@ job stands there beside frag's status.
   not do) is listed at the end, at most three points a job with a row each, until it is solved or dismissed with `x`. Once the user has
   written again, one line with the number of points reminds of it; `enter` shows them all.
 - **In the background**: each task that still runs has a line `↻ command` with its role and time, whichever message it
-  was started for. `enter` shows its command and last output, `x` stops it.
+  was started for. `enter` shows its command and last output, `x` stops it. One that frag could not stop reads
+  "may still run" until the user writes again.
 
 - `enter` sends; with an empty line it lets a paused or stopped crew go on, else shows the whole question or the last
   turn. `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
@@ -1647,7 +1648,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
     option and operand is in a table; frag does not imitate a shell. The grammar: words of plain
     characters, `'…'`, `"…"` without expansion, `*` and `?`, unquoted `#` comments at a word boundary
     up to newline, trailing `;`, a here-document of `cat` (the end word quoted, or a text without `$`, backticks and
-    backslashes; up to 256 KiB; the text is content, not commands), joined by `&&`, `||`, `;`, `|` and newlines;
+    backslashes; up to 256 KiB; the text is content, not commands, but a word of publishing, deleting or starting an agent
+    in it makes a line `Sensitive` that also runs the project's code), joined by `&&`, `||`, `;`, `|` and newlines;
     `2>&1`, output to `/dev/null`, `< file`, `<( one reading command )`; `> file` and `>> file` count as
     an edit of that file. One outer `bash|sh|zsh -c|-lc` is taken off, `cd <folder> &&` counts only at
     the start (parts after `;`, newline, `||`, or `&` are judged in both folders and take the strictest

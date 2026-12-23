@@ -431,6 +431,15 @@ fn card_shows_who_what_why() {
     assert_eq!(c.told(), Command::Decide { request: fourth, decision: Decision::Deny { reason: "not 1 now".into() }, scope: Scope::Once });
 }
 
+#[test]
+fn a_card_names_the_skill() {
+    let mut c = crew();
+    let request = OwnedRequest { kind: OwnedKind::Skill("frontend-design".into()), cwd: c.folder.clone(), agent_note: None };
+    db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "load the skill frontend-design".into(), request, lasting: false }).unwrap();
+    let out = c.see(100, 30);
+    assert!(out.contains("Executor (Codex) wants to load a skill:") && out.contains("  frontend-design") && out.contains("1 once · 3 no"), "{out}");
+}
+
 fn save(c: &Crew, recorder: Option<&Recorder>, runtime: Value) {
     let saved = db::load(&c.runner.conn, &c.sid).unwrap();
     let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder, runtime };
@@ -723,6 +732,9 @@ fn what_the_coordinator_left_open_is_listed_once_and_can_go() {
     let out = c.see(100, 30);
     assert!(["Coordinator · Claude", "cargo install failed", "exit 101"].iter().all(|text| out.contains(text)), "{out}");
     c.key(KeyCode::Esc);
+    let next = c.asks("and now?");
+    c.answers(next, "Nothing new.");
+    assert!(c.see(100, 30).contains("! Not finished: 1 point · Coordinator"));
     c.press('x');
     assert_eq!(c.told(), Command::Dismiss(0));
 }
@@ -1195,6 +1207,18 @@ fn what_runs_in_the_background_shows_its_output_and_can_be_stopped() {
     assert_eq!(c.told(), Command::StopTask { role: "executor".into(), task: "b1".into() });
     c.write(Entry::new(Kind::ToolEnd, "").role("executor").with(json!({"background_ended": "b1", "ok": true})));
     assert!(!c.see(100, 30).contains("in the background"));
+    // One that frag could not stop is told until the next message, and there is nothing to press.
+    let task = json!({"background_task": {"id": "b2", "command": {"line": "npm run watch"}}});
+    c.write(Entry::new(Kind::Tool, "").role("executor").with(task));
+    c.write(Entry::new(Kind::ToolEnd, "").role("executor").with(json!({"background_ended": "b2", "may_run": true})));
+    assert!(c.see(100, 30).contains("may still run"));
+    c.key(KeyCode::Up);
+    assert!(!c.see(100, 30).contains("Stop it"));
+    c.press('x');
+    c.told_nothing();
+    std::thread::sleep(Duration::from_millis(5));
+    c.asks("go on");
+    assert!(!c.see(100, 30).contains("may still run"));
 }
 
 /// Every screen of a crew as it is drawn, for `docs/design/crew`: the cells with their colors, one file each in

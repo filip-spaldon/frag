@@ -8,10 +8,11 @@ use crate::{curation, noise, sync, workspace};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -83,6 +84,11 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         (seg, _) => seg,
     };
     if mtime < index_since && seg.as_ref().is_none_or(|s| s.session_id.is_none()) {
+        return Ok(FileReport::default());
+    }
+    // Deleted with its session: only an import, which knows no start date, brings it back.
+    let purged = |id: &str| Ok::<_, anyhow::Error>(seg.is_none() && index_since != i64::MIN && store.was_purged(&segment_id(agent, id))?);
+    if let Some(id) = path_id.as_deref() && purged(id)? {
         return Ok(FileReport::default());
     }
     if let Some(id) = path_id.as_deref() && store.is_crew_native(agent, id)? {
@@ -165,6 +171,9 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         // Not an agent session: its id could reach a command line as an option.
         store.put_ingest_state(&state_for(0))?;
         return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
+    }
+    if purged(&native_id)? {
+        return Ok(FileReport::default());
     }
     if store.is_crew_native(agent, &native_id)? {
         store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
@@ -331,7 +340,7 @@ pub fn older_sessions(store: &Store, paths: &Paths, agent: Option<AgentKind>, cw
         for path in adapter.discover()? {
             let Some(native_id) = adapter.native_id_from_path(&path) else { continue };
             let Ok(stamp) = file_stamp(kind, &path) else { continue };
-            if stamp.mtime >= index_since || store.is_crew_native(kind, &native_id)?
+            if stamp.mtime >= index_since && !store.was_purged(&segment_id(kind, &native_id))? || store.is_crew_native(kind, &native_id)?
                 || store.segment(&segment_id(kind, &native_id))?.is_some_and(|s| s.session_id.is_some())
             {
                 continue;
@@ -430,8 +439,57 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     if rep.files_changed > 0 {
         store.refresh_copies()?;
     }
+    // A database that cannot be written holds back no pass.
+    let _ = store.set_indexed(now_ms());
     rep.elapsed = t0.elapsed();
     Ok(rep)
+}
+
+/// Reads what the native files of one session hold now, before an agent takes it over: its own files first, then those
+/// frag does not know yet, as the session may go on in one. False when that was not all of it.
+fn run_session(store: &Store, paths: &Paths, cfg: &Config, session: &str, until: Instant) -> Result<bool> {
+    sync::refresh_here(store, paths, cfg)?;
+    let (index_since, noise_res) = (store.index_since()?, noise::compile(&cfg.noise.extra_patterns));
+    let (mut whole, mut changed) = (true, false);
+    let mut read = |adapter: &dyn Adapter, path: &Path| {
+        ingest_file_opts(store, adapter, path, &noise_res, Some(&paths.data_dir), index_since, Some((cfg, paths))).map(|r| changed |= r.changed)
+    };
+    for segment in store.session_segments(session)? {
+        let path = Path::new(&segment.transcript_path);
+        whole &= !path.is_file() || (Instant::now() < until && read(adapters::adapter(segment.agent, paths).as_ref(), path).is_ok());
+    }
+    let known: HashSet<String> = store.conn.prepare("SELECT transcript_path FROM segments WHERE session_id IS NOT NULL")?
+        .query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for kind in AgentKind::ALL {
+        let adapter = adapters::adapter(kind, paths);
+        for path in adapter.discover().unwrap_or_default().iter().filter(|path| !known.contains(path.to_string_lossy().as_ref())) {
+            whole &= Instant::now() < until;
+            if !whole { break; }
+            let _ = read(adapter.as_ref(), path);
+        }
+    }
+    if changed { store.refresh_copies()?; }
+    Ok(whole)
+}
+
+/// `run_session` on a thread and a connection of its own, so that nobody waits longer than he wants.
+pub fn read_session(paths: &Paths, cfg: &Config, session: &str, limit: Duration) -> Receiver<Result<bool>> {
+    let (done, result) = std::sync::mpsc::channel();
+    let (paths, cfg, session, until) = (paths.clone(), cfg.clone(), session.to_owned(), Instant::now() + limit);
+    std::thread::spawn(move || {
+        let _ = done.send(Store::open(&paths.db).and_then(|store| run_session(&store, &paths, &cfg, &session, until)));
+    });
+    result
+}
+
+/// `run` in the same way: what an answer about all sessions needs. It reads on when nobody waits any more.
+pub fn read_all(paths: &Paths, cfg: &Config) -> Receiver<Result<bool>> {
+    let (done, result) = std::sync::mpsc::channel();
+    let (paths, cfg) = (paths.clone(), cfg.clone());
+    std::thread::spawn(move || {
+        let _ = done.send(Store::open(&paths.db).and_then(|store| run(&store, &paths, &cfg, false)).map(|_| true));
+    });
+    result
 }
 
 /// Claude Code keeps a `/btw` side question only in its prompt history (`history.jsonl` in
@@ -681,7 +739,8 @@ mod tests {
         let paths = Paths::with_home(dir.path());
         let store = Store::open_in_memory()?;
         assert_eq!(future_start(&store)?, None);
-        let ahead = crate::model::now_ms() + 3 * 3_600_000;
+        // Not a whole number of minutes: the warning names them, and time passes between two calls.
+        let ahead = crate::model::now_ms() + 3 * 3_600_000 + 30_000;
         store.set_index_since(ahead)?;
         let warning = future_start(&store)?.unwrap();
         assert!(warning.contains("in the future"), "{warning}");

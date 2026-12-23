@@ -442,6 +442,9 @@ pub fn reopen(session: String) -> Result<()> {
     if !r.kept.is_empty() {
         eprintln!("frag: move the file at that path away and run `frag reopen {}` again; the trash copy is in {}", short(&sid), trash::session_dir(&ctx.paths, &sid).display());
     }
+    for f in &r.unknown {
+        eprintln!("frag: kept in the trash, frag does not know where it was: {}", plain(&f.display().to_string()));
+    }
     println!("{} -> active", short(&sid));
     Ok(())
 }
@@ -638,7 +641,10 @@ pub fn memory_search(
         exclude_other_projects: false,
         ..Default::default()
     };
-    let hits = memory::index::query(&ctx.store, &ctx.paths, &ctx.cfg, &opts)?;
+    let (hits, notes) = memory::index::query_noted(&ctx.store, &ctx.paths, &ctx.cfg, &opts)?;
+    for note in notes {
+        eprintln!("frag: {}", plain(&note));
+    }
     if json {
         let v: Vec<_> = hits
             .iter()
@@ -1108,7 +1114,7 @@ pub fn workspace_ls() -> Result<()> {
 
 fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
     if ctx.cfg.workspaces.remote.is_empty() {
-        writeln!(out, "no remote workspaces configured (run `frag workspace join <url> --workspace <id> --token <tok>`)")?;
+        writeln!(out, "no remote workspaces configured (run `frag workspace join <url> --workspace <id>`)")?;
         return Ok(());
     }
     let tokens = config::load_workspace_tokens(&ctx.paths);
@@ -1146,17 +1152,50 @@ fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Reads a secret that must not stand on a command line: typed in the terminal without echo, or the
+/// first line of a pipe.
+fn read_secret(prompt: &str) -> Result<String> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    use std::io::{BufRead, IsTerminal, Write};
+    let mut secret = String::new();
+    if !std::io::stdin().is_terminal() {
+        std::io::stdin().lock().read_line(&mut secret)?;
+        return Ok(secret.trim().to_string());
+    }
+    struct Raw;
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+            eprintln!();
+        }
+    }
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    let _raw = Raw;
+    loop {
+        let Event::Key(key) = read()? else { continue };
+        match key.code {
+            _ if key.kind == KeyEventKind::Release => {}
+            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => bail!("stopped"),
+            KeyCode::Enter => return Ok(secret.trim().to_string()),
+            KeyCode::Backspace => drop(secret.pop()),
+            KeyCode::Char(c) => secret.push(c),
+            _ => {}
+        }
+    }
+}
+
 pub fn workspace_join(
     url: String,
     workspace: String,
-    token: String,
     topics: Vec<String>,
     projects: Vec<String>,
     ca_cert: Option<PathBuf>,
     allow_insecure_http: bool,
 ) -> Result<()> {
     let ctx = Ctx::open()?;
+    let token = read_secret("token (not shown): ")?;
     let joined_without_project = projects.is_empty();
     let res = workspace::join_workspace(
         &ctx.store,

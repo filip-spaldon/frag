@@ -150,20 +150,20 @@ fn assemble(paths: &Paths, session: Option<String>, agent: AgentKind, cwd: PathB
         (Some(text), _) => args.extend(["--".into(), text.into()]),
         (None, Some(line)) if agent == AgentKind::Claude => args.extend(["--append-system-prompt".into(), line.into()]),
         (None, Some(line)) => {
-            // Its value cannot be told: a first message leaves the user's settings alone.
-            let value = match codex_instructions(paths).map_err(|_| anyhow::anyhow!(NEEDS_MESSAGE))? {
-                Some(own) => format!("{own}\n\n{line}"),
-                None => line,
-            };
-            args.extend(["-c".into(), format!("developer_instructions={}", toml::Value::from(value)).into()]);
+            // The option replaces the user's own instructions, and joined to it they could be read by every user of
+            // the machine. A first message leaves them where they are.
+            if !matches!(codex_instructions(paths), Ok(None)) {
+                bail!(NEEDS_MESSAGE);
+            }
+            args.extend(["-c".into(), format!("developer_instructions={}", toml::Value::from(line)).into()]);
         }
         (None, None) => {}
     }
     Ok(OpenPlan { session, agent, cwd, kind, link, from: None, private: false, workspace: "personal".into(), args })
 }
 
-/// The user's own `developer_instructions` as the active profile has them: the start option
-/// replaces them, so frag joins both. An error when the value cannot be told.
+/// The user's own `developer_instructions` as the active profile has them. An error when the value
+/// cannot be told.
 fn codex_instructions(paths: &Paths) -> Result<Option<String>> {
     let file = paths.agent_root(AgentKind::Codex).join("config.toml");
     let text = match std::fs::read_to_string(&file) {
@@ -424,15 +424,12 @@ fn drop_start(store: &Store, plan: &OpenPlan, private: Option<&private_start::Wi
 pub fn start(paths: &Paths, store: &Store, cfg: &Config, plan: &OpenPlan, (rows, cols): (u16, u16),
              spawn: impl FnOnce(&[OsString], &Path) -> Result<HostInfo>) -> Result<HostInfo> {
     free(paths, plan)?;
-    let title = title(store, plan)?;
     let mut args: Vec<OsString> = vec!["agent".into()];
     let options = [
         ("session", plan.session.as_deref()),
         ("link", plan.link.as_deref()),
         ("agent", Some(plan.agent.as_str())),
         ("native", plan.native_id()),
-        // `=` keeps a title that starts with a dash a value.
-        ("title", Some(title.as_str())),
     ];
     args.extend(options.into_iter().filter_map(|(name, value)| value.map(|v| format!("--{name}={v}").into())));
     let colors = crate::host::colors::known();
@@ -660,35 +657,32 @@ mod tests {
         let claude = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
         assert_eq!(args(&claude), strings(&["--session-id", &chosen(&claude), "--append-system-prompt", &line(&claude)]));
 
-        let codex = fx.plan(Some(&sid), AgentKind::Codex, None, false).unwrap();
-        let got = args(&codex);
-        assert_eq!((got.len(), got[0].as_str()), (2, "-c"));
-        let value = got[1].strip_prefix("developer_instructions=").unwrap();
-        let parsed: toml::Table = toml::from_str(&format!("v = {value}")).unwrap();
-        assert_eq!(parsed["v"].as_str().unwrap(), format!("Be \"brief\".\nAlways.\n\n{}", line(&codex)));
+        // Every user of the machine can read a command line: the user's own instructions never stand on it.
+        assert_eq!(fx.plan(Some(&sid), AgentKind::Codex, None, false).unwrap_err().to_string(), NEEDS_MESSAGE);
+        let codex = fx.plan(Some(&sid), AgentKind::Codex, Some("go"), false).unwrap();
+        assert_eq!(args(&codex), strings(&["--", &format!("{}\n\ngo", line(&codex))]));
     }
 
     #[test]
-    fn codex_handoff_keeps_active_profile_instructions() {
+    fn codex_handoff_leaves_the_users_instructions_alone() {
         let fx = Fx::new();
         let config = fx.paths.agent_root(AgentKind::Codex).join("config.toml");
         let registered = std::fs::read_to_string(&config).unwrap();
         let sid = fx.native(None, AgentKind::Agy, OLD, 10);
-        for (profile, expected) in [
-            ("[profiles.work]\ndeveloper_instructions = 'profile rules'", Some("profile rules")),
-            ("[profiles.work]\nmodel = 'example'", Some("global rules")),
-            ("[profiles.other]\ndeveloper_instructions = 'wrong profile'", None),
-            ("[profiles.work]\ndeveloper_instructions = 123", None),
+        for (global, profile, alone) in [
+            ("", "[profiles.work]\ndeveloper_instructions = 'profile rules'", false),
+            ("global rules", "[profiles.work]\nmodel = 'example'", false),
+            ("", "[profiles.work]\nmodel = 'example'", true),
+            ("", "[profiles.other]\ndeveloper_instructions = 'wrong profile'", false),
+            ("", "[profiles.work]\ndeveloper_instructions = 123", false),
         ] {
             std::fs::write(&config, format!(
-                "profile = 'work'\ndeveloper_instructions = 'global rules'\n{registered}\n{profile}"
+                "profile = 'work'\ndeveloper_instructions = '{global}'\n{registered}\n{profile}"
             )).unwrap();
             let planned = fx.plan(Some(&sid), AgentKind::Codex, None, true);
-            if let Some(expected) = expected {
+            if alone {
                 let plan = planned.unwrap();
-                let got = args(&plan);
-                let parsed: toml::Table = toml::from_str(&got[1]).unwrap();
-                assert_eq!(parsed["developer_instructions"].as_str().unwrap(), format!("{expected}\n\n{}", line(&plan)));
+                assert_eq!(args(&plan)[1], format!("developer_instructions={}", toml::Value::from(line(&plan))));
             } else {
                 assert_eq!(planned.unwrap_err().to_string(), NEEDS_MESSAGE);
                 assert!(fx.plan(Some(&sid), AgentKind::Codex, Some("go"), true).is_ok());
@@ -843,10 +837,9 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
         assert_eq!((row.0.as_str(), row.1.as_str(), row.2.as_str()), (sid.as_str(), "claude", OLD));
         assert!(row.3 > 0, "news starts after the last item of this session");
-        let title = fx.store.session(&sid).unwrap().title;
         let head = [
             "agent".to_string(), format!("--session={sid}"), format!("--link={}", p.link.as_deref().unwrap()),
-            "--agent=claude".into(), format!("--native={OLD}"), format!("--title={title}"), "--rows=30".into(),
+            "--agent=claude".into(), format!("--native={OLD}"), "--rows=30".into(),
             "--cols=100".into(), "--".into(), "my-claude".into(), "--resume".into(), OLD.into(),
         ];
         assert_eq!(launched.borrow()[..head.len()], head);

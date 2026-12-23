@@ -36,8 +36,8 @@ mod tui;
 mod usage;
 mod workspace;
 
-use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand};
+use anyhow::{Context, Result, bail};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -209,8 +209,6 @@ enum HostCmd {
         #[arg(long)]
         native: Option<String>,
         #[arg(long)]
-        title: String,
-        #[arg(long)]
         rows: u16,
         #[arg(long)]
         cols: u16,
@@ -321,12 +319,12 @@ enum WorkspaceCmd {
     /// List configured remote workspaces
     Ls,
     /// Join a remote team workspace
+    ///
+    /// Asks for the token, or reads it from standard input.
     Join {
         url: String,
         #[arg(long)]
         workspace: String,
-        #[arg(long)]
-        token: String,
         #[arg(long, value_delimiter = ',')]
         topics: Vec<String>,
         #[arg(long, value_delimiter = ',')]
@@ -439,6 +437,26 @@ enum ServerCmd {
 
 /// The whole program. Modules stay private, so the compiler reports code nothing reaches from here;
 /// a module still being built is `pub` until something uses it.
+/// The subcommand of a command line, such as "crew answer"; empty for the window.
+fn command_name(mut matches: &clap::ArgMatches) -> String {
+    let mut words = Vec::new();
+    while let Some((word, below)) = matches.subcommand() {
+        words.push(word);
+        matches = below;
+    }
+    words.join(" ")
+}
+
+/// What a role of a crew may run: the commands that only read, and its own servers. The others speak
+/// for the user.
+fn role_may(command: &str) -> Result<()> {
+    if crew::policy::FRAG_READS.contains(&command) || ["mcp", "index"].contains(&command) {
+        return Ok(());
+    }
+    let shown = format!("frag {command}");
+    bail!("a role of a crew cannot run `{}`: only the user can, in a terminal of their own", shown.trim_end())
+}
+
 pub fn run() -> Result<()> {
     // `frag ls | head` closes stdout early: exit quietly instead of panicking.
     let default_hook = std::panic::take_hook();
@@ -448,7 +466,11 @@ pub fn run() -> Result<()> {
         }
         default_hook(info);
     }));
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    if std::env::var_os("FRAG_CREW").is_some_and(|v| !v.is_empty()) {
+        role_may(&command_name(&matches))?;
+    }
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.cmd {
         Some(Cmd::Crew { command }) => crew::cli::run(command),
         Some(Cmd::Index { full }) => cli::index(full),
@@ -494,12 +516,11 @@ pub fn run() -> Result<()> {
             WorkspaceCmd::Join {
                 url,
                 workspace,
-                token,
                 topics,
                 projects,
                 ca_cert,
                 allow_insecure_http,
-            } => cli::workspace_join(url, workspace, token, topics, projects, ca_cert, allow_insecure_http),
+            } => cli::workspace_join(url, workspace, topics, projects, ca_cert, allow_insecure_http),
             WorkspaceCmd::Sync { name } => cli::workspace_sync(name),
             WorkspaceCmd::Rm { name } => cli::workspace_rm(name),
             WorkspaceCmd::Assets { cmd } => match cmd {
@@ -531,10 +552,10 @@ pub fn run() -> Result<()> {
         Some(Cmd::Watch) => cli::watch(),
         Some(Cmd::Setup { undo }) => setup::cmd(undo),
         Some(Cmd::Host { dir, id, cmd }) => match cmd {
-            HostCmd::Agent { session, link, agent, native, title, rows, cols, colors, command } => {
+            HostCmd::Agent { session, link, agent, native, rows, cols, colors, command } => {
                 let agent = agent.map(|a| model::AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}'"))).transpose()?;
                 let colors = host::Colors::from_arg(&colors);
-                let run = host::agent::AgentRun { session, link, agent, native, title, rows, cols, colors, command };
+                let run = host::agent::AgentRun { session, link, agent, native, rows, cols, colors, command };
                 host::agent::handle_stop_signal()?;
                 host::agent::run(&config::Paths::from_env()?, &dir, &id, run)
             }
@@ -618,8 +639,6 @@ mod tests {
             "https://frag.example.com",
             "--workspace",
             "acme",
-            "--token",
-            "frag_ws_abc",
             "--topics",
             "auth,deploy",
             "--projects",
@@ -635,7 +654,6 @@ mod tests {
                     WorkspaceCmd::Join {
                         url,
                         workspace,
-                        token,
                         topics,
                         projects,
                         ca_cert,
@@ -644,7 +662,6 @@ mod tests {
             }) => {
                 assert_eq!(url, "https://frag.example.com");
                 assert_eq!(workspace, "acme");
-                assert_eq!(token, "frag_ws_abc");
                 assert_eq!(topics, vec!["auth", "deploy"]);
                 assert_eq!(projects, vec!["api"]);
                 assert_eq!(ca_cert.as_deref(), Some(std::path::Path::new("/tmp/ca.pem")));
@@ -652,6 +669,8 @@ mod tests {
             }
             _ => panic!("expected Workspace Join"),
         }
+        assert!(Cli::try_parse_from(["frag", "workspace", "join", "https://x", "--workspace", "acme", "--token", "t"]).is_err(),
+            "every user of the machine can read a command line");
 
         let cli = Cli::try_parse_from([
             "frag",

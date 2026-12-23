@@ -461,6 +461,23 @@ impl Store {
         Ok(())
     }
 
+    /// When the whole index was last brought up to date.
+    pub fn indexed_at(&self) -> Result<Option<i64>> {
+        let value: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key='indexed_at'", [], |r| r.get(0)).optional()?;
+        Ok(value.and_then(|v| v.parse().ok()))
+    }
+
+    /// Written once a minute at most: other processes look again after each write.
+    pub fn set_indexed(&self, now: i64) -> Result<()> {
+        if self.indexed_at()?.is_none_or(|at| (now - at).abs() >= 60_000) {
+            self.conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('indexed_at', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [now.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Whether the TUI has offered `frag setup` already; it does so once.
     pub fn setup_offered(&self) -> Result<bool> {
         Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='setup_offered')", [], |r| r.get(0))?)
@@ -1405,6 +1422,12 @@ impl Store {
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map([since], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Folders with a private start that is recent or still open.
+    pub fn private_start_cwds_since(&self, since: i64) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT DISTINCT cwd FROM private_starts WHERE started_at >= ?1 OR ended_at >= ?1 OR ended_at IS NULL")?;
+        Ok(st.query_map([since], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Number of sessions `list_sessions` would return (ignoring `limit`).

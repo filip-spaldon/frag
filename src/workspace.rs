@@ -1225,7 +1225,7 @@ pub fn join_workspace(
     let url = validate_server_url(&opts.url, opts.allow_insecure_http)?;
     let token = opts.token.trim();
     if token.is_empty() {
-        bail!("--token is required");
+        bail!("no token was given");
     }
     let ca_cert = opts
         .ca_cert
@@ -1995,16 +1995,40 @@ pub fn try_auto_publish_note(
     }
 }
 
+/// Words of the user or an agent on their way to a team's server. `pass` is the one gate for them.
+pub(crate) struct TeamWords(String);
+
+impl TeamWords {
+    /// Secrets are cut out. `None`: the words stay here, as private or personal work in `dir` may be what
+    /// they are about. All work in a folder of no team is personal; there only a private run counts.
+    pub(crate) fn pass(store: &Store, paths: &Paths, cfg: &Config, binding: &Binding, dir: &Path, words: &str, now: i64) -> Option<Self> {
+        let of_a_team = !cfg.workspaces_for_project(&resolve_project(dir, &paths.home).keys).is_empty();
+        let quiet = if of_a_team { private_today(store, paths, dir, now) } else {
+            worked_in(paths, dir, store.private_start_cwds_since(now - DAY_MS))
+        };
+        (!quiet).then(|| TeamWords(binding.firewall().scan(words, ScanPolicy::Redact).sanitized))
+    }
+}
+
+/// Why an answer has of a team only what the last sync left.
+pub(crate) fn from_last_sync(paths: &Paths, ws: &str, why: &str) -> String {
+    let age = load_workspace_state(paths, ws).last_synced_at.map_or_else(|| "of unknown age".into(), |at| format_brief_age(now_ms(), at));
+    format!("(team '{ws}' {why}: this is the last sync, {age})")
+}
+
+pub(crate) const NO_ANSWER: &str = "did not answer";
+pub(crate) const NOT_ASKED: &str = "was not asked, as this folder had private or personal work in the last day";
+
 pub(crate) fn search_workspace(
     binding: &Binding,
-    query: &str,
-    topic: Option<&str>,
+    query: &TeamWords,
+    topic: Option<&TeamWords>,
     project: Option<&str>,
     limit: usize,
 ) -> Result<Vec<RemoteSearchHit>> {
     let req_body = json!({
-        "query": query,
-        "topic": topic,
+        "query": query.0,
+        "topic": topic.map(|topic| &topic.0),
         "project": project,
         "kinds": ["note"],
         "limit": limit.clamp(1, 100),
@@ -2013,14 +2037,9 @@ pub(crate) fn search_workspace(
 }
 
 /// Searches the turns of the team's shared sessions on the server.
-pub fn search_remote_sessions(
-    paths: &Paths,
-    ws_name: &str,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<RemoteSessionHit>> {
-    let req_body = json!({ "query": query, "kinds": ["session"], "limit": limit.clamp(1, 100) });
-    post_search(&Binding::load(paths, ws_name)?, &req_body)
+pub(crate) fn search_remote_sessions(binding: &Binding, query: &TeamWords, limit: usize) -> Result<Vec<RemoteSessionHit>> {
+    let req_body = json!({ "query": query.0, "kinds": ["session"], "limit": limit.clamp(1, 100) });
+    post_search(binding, &req_body)
 }
 
 fn post_search<T: serde::de::DeserializeOwned>(
@@ -2255,10 +2274,9 @@ fn format_team_brief(
     ws: &str,
     project: &str,
     clean_text: &str,
-    offline_age: Option<&str>,
+    suffix: &str,
 ) -> String {
     let project = clip_chars(&one_line_brief(project), BRIEF_PROJECT_LABEL_MAX_CHARS);
-    let suffix = offline_age.map_or_else(String::new, |age| format!(", offline copy {age}"));
     let label = format!("Team brief for {project} (workspace '{ws}'{suffix}).");
     frame_team_brief(&label, clean_text, BRIEF_CHARS)
 }
@@ -2266,6 +2284,13 @@ fn format_team_brief(
 /// Whether a private or personal session worked in this project in the last day.
 /// When that cannot be told, keep project goals and automatic notes local.
 pub(crate) fn private_today(store: &Store, paths: &Paths, dir: &Path, now: i64) -> bool {
+    worked_in(paths, dir, store.private_or_personal_cwds_since(now - DAY_MS))
+}
+
+const DAY_MS: i64 = 24 * 60 * 60_000;
+
+/// Whether one of the folders is in the project of `dir`; yes when that cannot be told.
+fn worked_in(paths: &Paths, dir: &Path, cwds: Result<Vec<String>>) -> bool {
     // A remote groups worktrees. Without it, the project path distinguishes identical basenames.
     let project = |dir: &Path| {
         let scope = resolve_project(dir, &paths.home);
@@ -2273,7 +2298,7 @@ pub(crate) fn private_today(store: &Store, paths: &Paths, dir: &Path, now: i64) 
             .or_else(|| scope.keys.iter().find(|key| key.starts_with("path:"))).cloned()
     };
     let Some(target) = project(dir) else { return true };
-    store.private_or_personal_cwds_since(now - 24 * 60 * 60_000).map_or(true, |cwds| {
+    cwds.map_or(true, |cwds| {
         cwds.iter().any(|cwd| !cwd.is_empty() && project(Path::new(cwd)).as_deref() == Some(target.as_str()))
     })
 }
@@ -2311,12 +2336,9 @@ pub fn team_project_brief(
         bound_key
     };
     let fw = binding.firewall();
-    let policy = if binding.meta.secret_policy.eq_ignore_ascii_case("redact") { ScanPolicy::Redact } else { ScanPolicy::Strict };
-    let goal = goal.filter(|_| !private_today(store, paths, cwd, now_ms))
-        .and_then(|goal| {
-            let report = fw.scan(goal, policy);
-            report.allowed.then(|| clip_chars(&one_line_brief(&report.sanitized), BRIEF_GOAL_MAX_CHARS))
-        }).filter(|goal| !goal.is_empty());
+    let words = goal.map(|goal| TeamWords::pass(store, paths, &cfg, &binding, cwd, goal, now_ms));
+    let kept_back = if matches!(words, Some(None)) { ", asked without your goal, as this folder had private or personal work in the last day" } else { "" };
+    let goal = words.flatten().map(|goal| clip_chars(&one_line_brief(&goal.0), BRIEF_GOAL_MAX_CHARS)).filter(|goal| !goal.is_empty());
     let req = match goal {
         Some(goal) => json!({ "project": project, "goal": goal }),
         None => json!({ "project": project }),
@@ -2332,7 +2354,7 @@ pub fn team_project_brief(
             if matches!(save_cached_brief(store, ws, bound_key, &clean, now_ms, epoch), Ok(false)) {
                 return Ok(None);
             }
-            return Ok(Some(format_team_brief(&ws.name, project, &clean, None)));
+            return Ok(Some(format_team_brief(&ws.name, project, &clean, kept_back)));
         }
         Err(e) if e.downcast_ref::<NetworkRequestError>().is_none()
             && !e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) => return Err(e),
@@ -2342,7 +2364,7 @@ pub fn team_project_brief(
     let Some((cached, fetched_at)) = load_cached_brief(store, ws, bound_key, epoch)? else { bail!(failed) };
     let age = format_brief_age(now_ms, fetched_at);
     let clean = fw.scan(&cached, ScanPolicy::Redact).sanitized;
-    Ok(Some(format_team_brief(&ws.name, project, &clean, Some(&age))))
+    Ok(Some(format_team_brief(&ws.name, project, &clean, &format!(", offline copy {age}{kept_back}"))))
 }
 
 /// Builds a grouped `RemoteTopicBrief` directly from the local SQLite `memory_pages` +
@@ -3580,9 +3602,10 @@ pub fn server_init(dir: &Path, external_pg: bool) -> Result<ServerInitReport> {
          over an SSH tunnel), enter `FRAG_BOOTSTRAP_SECRET`, create the admin user and workspace, then\n\
          issue per-member `rw` or `ro` tokens. Members join with:\n\n\
          ```sh\n\
-         frag workspace join <url> --workspace <id> --token <token> --projects <project>\n\
+         frag workspace join <url> --workspace <id> --projects <project>\n\
          frag workspace sync\n\
          ```\n\n\
+         `join` asks for the token; a script gives it on standard input.\n\n\
          **Backup and restore** (`pg_dump` custom format, mode `0600`):\n\n\
          ```sh\n\
          {database}./deploy/backup.sh /path/to/frag-$(date -u +%Y%m%d).dump\n\
@@ -4329,9 +4352,17 @@ mod tests {
             ..Default::default()
         });
         test_bind(&paths, &cfg, "eng", "frag_ws_tok");
-        let hits = search_remote_sessions(&paths, "eng", "lock", 5).unwrap();
+        let binding = Binding::load(&paths, "eng").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let words = |text: &str| TeamWords::pass(&store, &paths, &cfg, &binding, dir.path(), text, now_ms());
+        let hits = search_remote_sessions(&binding, &words("lock").unwrap(), 5).unwrap();
         assert_eq!((hits[0].id.as_str(), hits[0].turn, hits[0].author.as_str()), ("snap-1", 4, "bob"));
-        assert!(search_workspace(&Binding::load(&paths, "eng").unwrap(), "lock", None, None, 5).unwrap().is_empty());
+        assert!(search_workspace(&binding, &words("lock").unwrap(), None, None, 5).unwrap().is_empty());
+        // No word passes with a secret in it, and none from a folder with a private run.
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        assert!(!words(&format!("why does {token} fail")).unwrap().0.contains(&token));
+        crate::private_start::record_locked(&store, &paths, AgentKind::Claude, None, dir.path(), &[], now_ms()).unwrap();
+        assert!(words("lock").is_none());
     }
 
     #[test]

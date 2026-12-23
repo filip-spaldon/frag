@@ -88,26 +88,42 @@ fn copy_without_links(input: &mut impl std::io::Read, to: &Path) -> Result<()> {
     result.with_context(|| format!("copying to {}", to.display()))
 }
 
-/// Moves files into `dir` and records the originals in `dir/manifest.json`.
+/// Moves files into `dir` and records the originals in `dir/manifest.json`, each before it moves: a move
+/// that is cut short leaves an entry without a file, never a file without an entry.
 /// An existing manifest is extended.
 pub fn move_files(files: &[PathBuf], dir: &Path) -> Result<Manifest> {
     fs::create_dir_all(dir)?;
-    let mut m = read_manifest(dir).unwrap_or_default();
+    let mut m = read_manifest(dir)?.unwrap_or_default();
     for (i, f) in files.iter().enumerate() {
         if !f.exists() {
             continue;
         }
         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
         let stored = dir.join(format!("{}-{}", m.entries.len() + i, name));
-        move_file(f, &stored)?;
-        m.entries.push(Entry { original: f.clone(), stored });
-        fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&m)?)?;
+        m.entries.push(Entry { original: f.clone(), stored: stored.clone() });
+        write_manifest(dir, &m)?;
+        if let Err(e) = move_file(f, &stored) {
+            m.entries.pop();
+            write_manifest(dir, &m)?;
+            return Err(e);
+        }
     }
     Ok(m)
 }
 
-pub fn read_manifest(dir: &Path) -> Option<Manifest> {
-    serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).ok()?).ok()
+fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
+    crate::config::write_private_file(&dir.join("manifest.json"), &serde_json::to_string_pretty(m)?)
+}
+
+/// None: there is no manifest. One that cannot be read is an error: it may name files.
+pub fn read_manifest(dir: &Path) -> Result<Option<Manifest>> {
+    let file = dir.join("manifest.json");
+    let text = match fs::read_to_string(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text.with_context(|| format!("reading {}", file.display()))?,
+    };
+    serde_json::from_str(&text).map(Some)
+        .with_context(|| format!("{} is damaged; the transcripts are still beside it", file.display()))
 }
 
 /// What a restore did: files moved back, and the originals whose path was taken (their files
@@ -116,12 +132,14 @@ pub fn read_manifest(dir: &Path) -> Option<Manifest> {
 pub struct Restored {
     pub moved: usize,
     pub kept: Vec<PathBuf>,
+    /// Files in the trash that no entry names: frag does not know where they were.
+    pub unknown: Vec<PathBuf>,
 }
 
 /// Moves the files of a manifest back. A file whose original path is taken stays in the trash,
 /// and so does the directory until nothing is left in it.
 pub fn restore_dir(dir: &Path) -> Result<Restored> {
-    let Some(m) = read_manifest(dir) else { return Ok(Restored::default()) };
+    let Some(m) = read_manifest(dir)? else { return Ok(Restored::default()) };
     let mut r = Restored::default();
     let mut left = Vec::new();
     for e in m.entries {
@@ -139,10 +157,13 @@ pub fn restore_dir(dir: &Path) -> Result<Restored> {
         move_file(&e.stored, &e.original)?;
         r.moved += 1;
     }
-    if left.is_empty() {
-        fs::remove_dir_all(dir)?;
+    let named = |path: &Path| path.file_name() == Some("manifest.json".as_ref()) || left.iter().any(|e| e.stored.file_name() == path.file_name());
+    r.unknown = fs::read_dir(dir)?.map(|entry| Ok(entry?.path())).collect::<Result<Vec<_>>>()?.into_iter().filter(|path| !named(path)).collect();
+    if left.is_empty() && r.unknown.is_empty() {
+        fs::remove_file(dir.join("manifest.json"))?;
+        fs::remove_dir(dir)?;
     } else {
-        fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&Manifest { entries: left })?)?;
+        write_manifest(dir, &Manifest { entries: left })?;
     }
     Ok(r)
 }
@@ -329,7 +350,7 @@ mod tests {
         let result = restore_dir(&trash)?;
         assert_eq!(result.kept, vec![file.clone()]);
         assert_eq!(fs::read_link(file)?, Path::new("pending"));
-        assert_eq!(read_manifest(&trash), Some(manifest));
+        assert_eq!(read_manifest(&trash)?, Some(manifest));
         Ok(())
     }
 
@@ -345,8 +366,8 @@ mod tests {
         assert_eq!(m.entries.len(), 1);
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(&m.entries[0].stored).unwrap(), "data");
-        assert_eq!(read_manifest(&tdir).unwrap(), m);
-        assert_eq!(restore_dir(&tdir).unwrap(), Restored { moved: 1, kept: vec![] });
+        assert_eq!(read_manifest(&tdir).unwrap(), Some(m));
+        assert_eq!(restore_dir(&tdir).unwrap(), Restored { moved: 1, kept: vec![], unknown: vec![] });
         assert_eq!(fs::read_to_string(&a).unwrap(), "data");
         assert!(!tdir.exists());
     }
@@ -363,11 +384,11 @@ mod tests {
         // Sync brought back an older copy of a.
         fs::write(&a, "older").unwrap();
         let r = restore_dir(&tdir).unwrap();
-        assert_eq!(r, Restored { moved: 1, kept: vec![a.clone()] });
+        assert_eq!(r, Restored { moved: 1, kept: vec![a.clone()], unknown: vec![] });
         assert_eq!(fs::read_to_string(&a).unwrap(), "older");
         assert_eq!(fs::read_to_string(&b).unwrap(), "b");
         // The newer copy is still in the trash, and only it is listed.
-        let m = read_manifest(&tdir).unwrap();
+        let m = read_manifest(&tdir).unwrap().unwrap();
         assert_eq!(m.entries.len(), 1);
         assert_eq!(fs::read_to_string(&m.entries[0].stored).unwrap(), "newer");
         // Once the path is free, it comes back.
@@ -375,6 +396,55 @@ mod tests {
         assert_eq!(restore_dir(&tdir).unwrap().moved, 1);
         assert_eq!(fs::read_to_string(&a).unwrap(), "newer");
         assert!(!tdir.exists());
+    }
+
+    #[test]
+    fn a_file_is_named_before_it_moves() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, tdir) = (d.path().join("a.jsonl"), d.path().join("trash/s1"));
+        fs::write(&a, "data").unwrap();
+        fs::create_dir_all(&tdir).unwrap();
+        // The move fails: its place is taken. Nothing is left of its entry.
+        fs::write(tdir.join("0-a.jsonl"), "taken").unwrap();
+        assert!(move_files(std::slice::from_ref(&a), &tdir).is_err());
+        assert_eq!(read_manifest(&tdir).unwrap(), Some(Manifest::default()));
+        // Cut short between the entry and the move: a restore finds nothing to do.
+        write_manifest(&tdir, &Manifest { entries: vec![Entry { original: a.clone(), stored: tdir.join("2-a.jsonl") }] }).unwrap();
+        fs::remove_file(tdir.join("0-a.jsonl")).unwrap();
+        assert_eq!(restore_dir(&tdir).unwrap(), Restored::default());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "data");
+        assert!(!tdir.exists());
+    }
+
+    #[test]
+    fn restore_never_deletes_a_file_no_entry_names() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, tdir) = (d.path().join("a.jsonl"), d.path().join("trash/s1"));
+        fs::write(&a, "data").unwrap();
+        move_files(std::slice::from_ref(&a), &tdir).unwrap();
+        let stray = tdir.join("2-b.jsonl");
+        fs::write(&stray, "other").unwrap();
+        assert_eq!(restore_dir(&tdir).unwrap(), Restored { moved: 1, kept: vec![], unknown: vec![stray.clone()] });
+        assert_eq!(fs::read_to_string(&stray).unwrap(), "other");
+    }
+
+    #[test]
+    fn a_damaged_manifest_stops_the_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("test", "/w", "external").unwrap();
+        store.set_status(&sid, "trashed").unwrap();
+        let (a, tdir) = (d.path().join("a.jsonl"), session_dir(&paths, &sid));
+        fs::write(&a, "data").unwrap();
+        move_files(std::slice::from_ref(&a), &tdir).unwrap();
+        fs::write(tdir.join("manifest.json"), "{\"entries\": [").unwrap();
+        assert!(reopen(&store, &paths, &sid).unwrap_err().to_string().contains("manifest.json is damaged"));
+        assert_eq!(store.session(&sid).unwrap().status, "trashed");
+        assert_eq!(fs::read_to_string(tdir.join("0-a.jsonl")).unwrap(), "data");
+        fs::write(&a, "newer").unwrap();
+        assert!(move_files(std::slice::from_ref(&a), &tdir).is_err(), "the names in it are not overwritten");
     }
 
     #[test]

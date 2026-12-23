@@ -219,9 +219,11 @@ admin user and workspace, then issue per-member `rw` or `ro` tokens. Members
 join with:
 
 ```sh
-frag workspace join <url> --workspace <id> --token <token> --projects <project>
+frag workspace join <url> --workspace <id> --projects <project>
 frag workspace sync
 ```
+
+`join` asks for the token; a script gives it on standard input.
 
 **Backup and restore** (`pg_dump` custom format, mode `0600`)
 

@@ -266,21 +266,24 @@ fn two_members_share_via_server_and_mcp() {
         (alice_dir.path(), &alice_app, &token_a),
         (bob_dir.path(), &bob_app, &token_b),
     ] {
-        let out = frag_cmd(root, cwd)
+        let mut join = frag_cmd(root, cwd)
             .args([
                 "workspace",
                 "join",
                 &base_url,
                 "--workspace",
                 "eng",
-                "--token",
-                token,
                 "--projects",
                 "app",
                 "--allow-insecure-http",
             ])
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        writeln!(join.stdin.take().unwrap(), "{token}").unwrap();
+        let out = join.wait_with_output().unwrap();
         assert!(
             out.status.success(),
             "frag workspace join failed: {}\n{}",

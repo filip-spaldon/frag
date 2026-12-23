@@ -125,9 +125,7 @@ fn protected(ctx: &Ctx) -> Result<()> {
         }
         None => println!("protected paths: first snapshot saved ({} entries)", new.len()),
     }
-    fs::create_dir_all(&ctx.paths.state_dir)?;
-    fs::write(&snap_file, serde_json::to_string(&new)?)?;
-    Ok(())
+    crate::config::write_private_file(&snap_file, &serde_json::to_string(&new)?)
 }
 
 /// The user's allow rules that an agent applies before it asks frag, per agent. True: a rule among them

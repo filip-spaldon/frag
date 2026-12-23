@@ -523,8 +523,8 @@ pub fn apply(
         index::write_memory(target, None, path, bytes, false)?;
     }
     if remember {
-        fs::create_dir_all(state).with_context(|| format!("creating {}", state.display()))?;
-        fs::write(state.join(DECISIONS), serde_json::to_vec_pretty(&known)?).context("saving the picks")?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(state).with_context(|| format!("creating {}", state.display()))?;
+        crate::config::write_private_file(&state.join(DECISIONS), &serde_json::to_string_pretty(&known)?).context("saving the picks")?;
     }
     let written: Vec<PathBuf> = writes.into_keys().collect();
     let outer_repo = outer_repo(target)?;

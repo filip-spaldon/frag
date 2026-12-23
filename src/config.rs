@@ -101,12 +101,14 @@ impl Paths {
         }
     }
 
-    /// Creates frag's own directories. The data dir is private (0700).
+    /// Creates frag's own directories. The data and state dirs are private (0700).
     pub fn ensure(&self) -> Result<()> {
         for d in [&self.data_dir, &self.generated, &self.trash, &self.state_dir] {
             fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
         }
-        fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700))?;
+        for d in [&self.data_dir, &self.state_dir] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
+        }
         Ok(())
     }
 
@@ -1041,7 +1043,8 @@ pub(crate) fn backup_text(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_private_file(path: &Path, text: &str) -> Result<()> {
+/// Writes a file only the user can read (0600), whole or not at all.
+pub(crate) fn write_private_file(path: &Path, text: &str) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1272,6 +1275,18 @@ fn fill_agent(agent: &mut AgentCfg, def: &AgentCfg, table: &toml::Table, name: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_and_state_are_private() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        fs::set_permissions(&paths.state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        paths.ensure().unwrap();
+        for dir in [&paths.data_dir, &paths.state_dir] {
+            assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700, "{}", dir.display());
+        }
+    }
 
     #[test]
     fn saving_a_crew_keeps_the_comments_of_its_values() {

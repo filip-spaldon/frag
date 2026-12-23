@@ -5,6 +5,7 @@
 use crate::config::{AccessRole, AutoPublishMode, Config, Paths, RemoteWorkspaceCfg};
 use crate::crew::calls;
 use crate::handoff;
+use crate::ingest;
 use crate::memory::frontmatter::fold_text;
 use crate::memory::privacy::Scrubber;
 use crate::memory::{MemoryTier, QueryHit, QueryOpts, WriteNoteReq, index as memory_index, resolve_project};
@@ -12,14 +13,16 @@ use crate::model::{AgentKind, local_time};
 use crate::setup::READ_TOOLS;
 use crate::store::{SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Store};
 use crate::teammate;
-use crate::workspace::{self, PublishNoteInput, RemoteSessionTurn};
+use crate::workspace::{self, Binding, PublishNoteInput, RemoteSessionTurn, TeamWords};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
-use std::cell::{Cell, OnceCell};
-use std::collections::HashSet;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// Conservative chars-per-token for mixed output (code, logs, prose).
 const CHARS_PER_TOKEN: usize = 3;
@@ -30,6 +33,11 @@ const MAX_TURN_SPAN: i64 = 50;
 const WIDE_SEARCH: usize = 200;
 const BRIEF_SESSIONS: usize = 3;
 const BRIEF_GOAL_HITS: usize = 5;
+/// What the servers of teams get for one call, all requests together.
+const TEAM_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
+/// How often a history call reads the agents' files first, and how long it waits for that.
+const READ_EVERY: Duration = Duration::from_secs(10);
+const READ_WAIT: Duration = Duration::from_secs(2);
 /// Generous upper bound for a single JSON-RPC stdio line (4 MiB).
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -45,6 +53,7 @@ pub fn serve(crew_tools: bool) -> Result<()> {
         crew: std::env::var_os("FRAG_CREW").is_some_and(|v| !v.is_empty()),
         caller,
         paths,
+        readings: RefCell::default(),
     };
     let stdin = std::io::stdin();
     let out = std::io::stdout().lock();
@@ -65,6 +74,19 @@ pub struct Server {
     crew: bool,
     /// Set in `frag mcp --crew`: who calls the crew's tools.
     caller: Option<calls::Caller>,
+    /// The last reading of the agents' files, per session; the empty name stands for all.
+    readings: RefCell<HashMap<String, Reading>>,
+}
+
+struct Reading {
+    since: Instant,
+    /// Until it ended.
+    result: Option<Receiver<Result<bool>>>,
+    whole: bool,
+}
+
+impl Reading {
+    fn fresh(&self) -> bool { self.whole && self.since.elapsed() < READ_EVERY }
 }
 
 /// The name each agent gives in `clientInfo`.
@@ -113,6 +135,7 @@ fn tools() -> Value {
                 "session": {"type": "string", "description": "Only this session (id or its start). With scope team and no query: prints it"},
                 "cwd": {"type": "string", "description": "Only sessions in this folder"},
                 "scope": {"type": "string", "enum": ["auto", "all", "team"], "description": "auto: sessions of this folder's workspace; all: every local one; team: shared by teammates"},
+                "workspace": {"type": "string", "description": "With scope team: the team, if not this folder's"},
                 "limit": {"type": "integer", "default": 10},
                 "max_tokens": {"type": "integer", "default": 4000}
             }}
@@ -308,6 +331,56 @@ impl Server {
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<String> {
+        let stale = match name {
+            "history_search" if args["scope"] == "team" => None,
+            "history_search" | "history_show" | "history_tool_output" => self.read_first(self.session_id(args).ok()),
+            _ => None,
+        };
+        // A note keeps its own limits: it is written, not looked up.
+        let run = || self.answer(name, args);
+        let text = if name == "memory_write" { run() } else {
+            workspace::with_request_control(&Default::default(), Some(Instant::now() + TEAM_WAIT), Some(&self.paths.data_dir), run)
+        }?;
+        // First, as a long answer is cut at its end.
+        Ok(match stale {
+            Some(stale) => format!("{stale}\n{text}"),
+            None => text,
+        })
+    }
+
+    /// Reads what the agents wrote since: nothing else may run that keeps the index up to date. A line
+    /// for the answer when that did not end in time.
+    fn read_first(&self, session: Option<String>) -> Option<String> {
+        let mut readings = self.readings.borrow_mut();
+        if readings.get("").is_some_and(Reading::fresh) {
+            return None;
+        }
+        let session = session.unwrap_or_default();
+        let start = || Reading {
+            since: Instant::now(), whole: false,
+            result: Some(if session.is_empty() { ingest::read_all(&self.paths, &self.cfg) } else {
+                ingest::read_session(&self.paths, &self.cfg, &session, READ_WAIT)
+            }),
+        };
+        let reading = readings.entry(session.clone()).or_insert_with(start);
+        if reading.result.is_none() && reading.since.elapsed() >= READ_EVERY {
+            *reading = start();
+        }
+        if let Some(result) = &reading.result {
+            match result.recv_timeout(READ_WAIT) {
+                Err(RecvTimeoutError::Timeout) => {}
+                ended => (reading.whole, reading.result) = (matches!(ended, Ok(Ok(true))), None),
+            }
+        }
+        if reading.whole {
+            return None;
+        }
+        let age = self.store().ok().and_then(|store| store.indexed_at().ok()?)
+            .map_or_else(|| "of unknown age".into(), |at| workspace::format_brief_age(crate::model::now_ms(), at));
+        Some(format!("(frag could not read the agents' newest files; its index is {age})"))
+    }
+
+    fn answer(&self, name: &str, args: &Value) -> Result<String> {
         match name {
             "session_handoff" => self.session_handoff(args),
             "project_brief" => self.project_brief(args),
@@ -353,14 +426,17 @@ impl Server {
         self.team_of(dir).map_or_else(|| "personal".into(), |ws| ws.name.clone())
     }
 
-    /// Where to look for what teammates shared: the folder's own team, elsewhere every joined one.
-    fn teams(&self, dir: &Path) -> Result<Vec<&str>> {
-        let teams: Vec<&str> = match self.team_of(dir) {
-            Some(ws) => vec![&ws.name],
-            None => self.cfg.workspaces.remote.iter().map(|ws| ws.name.as_str()).collect(),
-        };
-        ensure!(!teams.is_empty(), "no team workspace is joined");
-        Ok(teams)
+    /// The team to ask for what teammates shared: the one that is named, else the folder's own.
+    fn team(&self, args: &Value, dir: &Path) -> Result<&str> {
+        let joined = &self.cfg.workspaces.remote;
+        ensure!(!joined.is_empty(), "no team workspace is joined");
+        let names = || joined.iter().map(|ws| ws.name.as_str()).collect::<Vec<_>>().join(", ");
+        match text_arg(args, "workspace") {
+            Some(name) => joined.iter().find(|ws| ws.name.eq_ignore_ascii_case(name)).map(|ws| ws.name.as_str())
+                .with_context(|| format!("no team workspace '{name}' is joined (joined: {})", names())),
+            None => self.team_of(dir).map(|ws| ws.name.as_str())
+                .with_context(|| format!("this folder has no team of its own; name one in `workspace`: {}", names())),
+        }
     }
 
     /// The newest `n` sessions, in `dir` and below when given.
@@ -369,7 +445,7 @@ impl Server {
             cwd_prefix: dir.map(|d| d.display().to_string()),
             statuses: vec!["active".into(), "archived".into()],
             workspace,
-            limit: dir.is_none().then_some(n),
+            limit: (dir.is_none() && n < usize::MAX).then_some(n),
             ..Default::default()
         })?;
         // The filter compares text: `/a/app` also gives `/a/app-old`.
@@ -395,25 +471,56 @@ impl Server {
             ensure!(!query.is_empty(), "query is required to search a session; history_show prints its turns");
             workspace = None;
         }
+        // What an agent reads can end in a shared answer: private sessions of a team's folder show up only when asked for.
+        let quiet: HashSet<String> = match &workspace {
+            Some(ws) if self.team_of(&folder).is_some() => self.sessions(None, Some(ws.clone()), usize::MAX)?
+                .into_iter().filter(SessionRow::stays_here).map(|s| s.id).collect(),
+            _ => HashSet::new(),
+        };
+        let left_out = |n: usize| match n {
+            0 => None,
+            1 => Some("(1 private session left out; scope \"all\" covers it)".to_string()),
+            _ => Some(format!("({n} private sessions left out; scope \"all\" covers them)")),
+        };
         let nothing = |what: &str| match &workspace {
             Some(ws) if !self.cfg.workspaces.remote.is_empty() => format!("{what} in workspace '{ws}'; scope \"all\" covers every local session"),
             _ => what.to_string(),
         };
         if query.is_empty() {
-            let rows = self.sessions(within, workspace.clone(), limit)?;
-            return Ok(if rows.is_empty() { nothing("no sessions") } else { rows.iter().map(session_line).collect::<Vec<_>>().join("\n") });
+            let mut rows = self.sessions(within, workspace.clone(), if quiet.is_empty() { limit } else { usize::MAX })?;
+            let all = rows.len();
+            rows.retain(|s| !quiet.contains(&s.id));
+            let left = left_out(all - rows.len());
+            rows.truncate(limit);
+            let lines = if rows.is_empty() { vec![nothing("no sessions")] } else { rows.iter().map(session_line).collect() };
+            return Ok(lines.into_iter().chain(left).collect::<Vec<_>>().join("\n"));
         }
         let store = self.store()?;
-        let fetch = if within.is_some() { WIDE_SEARCH } else { limit };
-        let mut hits = store.search_for_agent_in_workspace(query, named.as_deref(), workspace.as_deref(), fetch, named.is_some())?;
-        let mut side = store.search_side(query, named.as_deref(), workspace.as_deref(), fetch, named.is_some())?;
+        let fetch = if within.is_some() || !quiet.is_empty() { WIDE_SEARCH } else { limit };
+        // Private sessions may fill a whole fetch.
+        let (mut hits, mut side) = (Vec::new(), Vec::new());
+        for fetch in [fetch, WIDE_SEARCH * 50] {
+            hits = store.search_for_agent_in_workspace(query, named.as_deref(), workspace.as_deref(), fetch, named.is_some())?;
+            side = store.search_side(query, named.as_deref(), workspace.as_deref(), fetch, named.is_some())?;
+            let shown = |id: &String| !quiet.contains(id);
+            let enough = |found: usize, shown: usize| found < fetch || shown >= limit;
+            if quiet.is_empty() || (enough(hits.len(), hits.iter().filter(|h| shown(&h.session_id)).count())
+                && enough(side.len(), side.iter().filter(|h| shown(&h.session_id)).count())) {
+                break;
+            }
+        }
         if within.is_some() {
             let here: HashSet<String> = self.sessions(within, workspace.clone(), usize::MAX)?.into_iter().map(|s| s.id).collect();
             hits.retain(|h| here.contains(&h.session_id));
             side.retain(|h| here.contains(&h.session_id));
         }
+        let private: HashSet<&String> = hits.iter().map(|h| &h.session_id).chain(side.iter().map(|h| &h.session_id))
+            .filter(|id| quiet.contains(*id)).collect();
+        let left = left_out(private.len());
+        hits.retain(|h| !quiet.contains(&h.session_id));
+        side.retain(|h| !quiet.contains(&h.session_id));
         if hits.is_empty() && side.is_empty() {
-            return Ok(nothing("no matches"));
+            return Ok([nothing("no matches")].into_iter().chain(left).collect::<Vec<_>>().join("\n"));
         }
         // Side questions are few: when both fill the limit, they get up to half of it.
         if hits.len() + side.len() > limit {
@@ -435,6 +542,7 @@ impl Server {
                 }
             }))
             .chain(side.iter().map(|h| format!("{} t{} btw: {}", short_id(&h.session_id), h.turn, snippet(&h.snippet))))
+            .chain(left)
             .collect::<Vec<_>>()
             .join("\n"))
     }
@@ -442,41 +550,40 @@ impl Server {
     /// Sessions teammates shared: the list, the turns that match, or one session. The server
     /// answers; without it, what the last sync left.
     fn team_sessions(&self, args: &Value, folder: &Path, query: &str, limit: usize) -> Result<String> {
-        let teams = self.teams(folder)?;
+        let ws = self.team(args, folder)?;
         let store = self.store()?;
         let session = text_arg(args, "session");
         if let Some(id) = session.filter(|_| query.is_empty()) {
-            return self.team_session(&teams, id);
+            return self.team_session(ws, id);
         }
         let resolved_session = match session {
-            Some(prefix) => self.resolve_team_session_id(&teams, prefix)?.map(|(_, id, _)| id),
+            Some(prefix) => self.resolve_team_session_id(ws, prefix)?.map(|(id, _)| id),
             None => None,
         };
-        let mut out = Vec::new();
         let mut failed = None;
-        for ws in &teams {
-            let found = if query.is_empty() {
-                workspace::list_remote_sessions_readonly(&self.paths, ws, None)
-                    .map(|rows| rows.iter().map(|s| shared_line(&s.id, &s.shared_by, &s.title, &s.summary, s.turn_count)).collect())
-            } else {
-                let fetch = if session.is_some() { WIDE_SEARCH } else { limit };
-                workspace::search_remote_sessions(&self.paths, ws, query, fetch)
-                    .map(|hits| hits.iter().map(|h| shared_hit(&h.id, h.turn, &h.author, &h.title, &h.excerpt)).collect())
-            };
-            let lines: Vec<String> = match found {
-                Ok(lines) => lines,
-                Err(e) => {
-                    failed = Some(e);
-                    if query.is_empty() {
-                        let rows = cached_sessions(store, ws)?;
-                        rows.iter().map(|(s, turns)| shared_line(&s.id, &s.shared_by, &s.title, &s.summary, turns.len())).collect()
-                    } else {
-                        search_cached_sessions(store, ws, query)?
-                    }
+        let found = if query.is_empty() {
+            workspace::list_remote_sessions_readonly(&self.paths, ws, None)
+                .map(|rows| Some(rows.iter().map(|s| shared_line(&s.id, &s.shared_by, &s.title, &s.summary, s.turn_count)).collect()))
+        } else {
+            let fetch = if session.is_some() { WIDE_SEARCH } else { limit };
+            Binding::load(&self.paths, ws).and_then(|binding| {
+                TeamWords::pass(store, &self.paths, &self.cfg, &binding, folder, query, crate::model::now_ms())
+                    .map(|words| workspace::search_remote_sessions(&binding, &words, fetch)).transpose()
+            }).map(|hits| hits.map(|hits| hits.iter().map(|h| shared_hit(&h.id, h.turn, &h.author, &h.title, &h.excerpt)).collect()))
+        };
+        let asked = matches!(found, Ok(Some(_)));
+        let mut out: Vec<String> = match found {
+            Ok(Some(lines)) => lines,
+            found => {
+                failed = found.err();
+                if query.is_empty() {
+                    let rows = cached_sessions(store, ws)?;
+                    rows.iter().map(|(s, turns)| shared_line(&s.id, &s.shared_by, &s.title, &s.summary, turns.len())).collect()
+                } else {
+                    search_cached_sessions(store, ws, query)?
                 }
-            };
-            out.extend(lines);
-        }
+            }
+        };
         if let Some(prefix) = session {
             match resolved_session.as_deref() {
                 Some(full) => out.retain(|line| line.split(' ').next() == Some(full)),
@@ -487,42 +594,30 @@ impl Server {
         if !out.is_empty() {
             out.insert(0, teammate::announce_quoted().trim_end().to_string());
         }
+        let why = if failed.is_some() { workspace::NO_ANSWER } else { workspace::NOT_ASKED };
         match failed {
             Some(e) if out.is_empty() => return Err(e),
-            Some(_) => out.push("(from the last sync: the team's server did not answer)".into()),
-            None if out.is_empty() => out.push(if query.is_empty() { "no shared sessions" } else { "no matches" }.into()),
-            None => {}
+            _ if out.is_empty() => out.push(if query.is_empty() { "no shared sessions" } else { "no matches" }.into()),
+            _ => {}
+        }
+        if !asked {
+            out.push(workspace::from_last_sync(&self.paths, ws, why));
         }
         Ok(out.join("\n"))
     }
 
-    /// Resolves a full team session id or unique prefix across `teams` (live list when reachable,
-    /// cache when offline). Returns `(workspace, full_id, from_cache)`.
-    fn resolve_team_session_id(&self, teams: &[&str], id_or_prefix: &str) -> Result<Option<(String, String, bool)>> {
-        let store = self.store()?;
-        let mut matches: Vec<(String, String, bool)> = Vec::new();
-        for &ws in teams {
-            match workspace::list_remote_sessions_readonly(&self.paths, ws, None) {
-                Ok(rows) => {
-                    for s in rows {
-                        if s.id.starts_with(id_or_prefix) {
-                            matches.push((ws.to_string(), s.id, false));
-                        }
-                    }
-                }
-                Err(_) => {
-                    for (row, _) in cached_sessions(store, ws)? {
-                        if row.id.starts_with(id_or_prefix) {
-                            matches.push((ws.to_string(), row.id, true));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(exact) = matches.iter().find(|(_, id, _)| id == id_or_prefix).cloned() {
+    /// Resolves a full team session id or unique prefix (live list when reachable, cache when
+    /// offline). Returns `(full_id, from_cache)`.
+    fn resolve_team_session_id(&self, ws: &str, id_or_prefix: &str) -> Result<Option<(String, bool)>> {
+        let (ids, cached): (Vec<String>, bool) = match workspace::list_remote_sessions_readonly(&self.paths, ws, None) {
+            Ok(rows) => (rows.into_iter().map(|s| s.id).collect(), false),
+            Err(_) => (cached_sessions(self.store()?, ws)?.into_iter().map(|(row, _)| row.id).collect(), true),
+        };
+        let matches: Vec<(String, bool)> = ids.into_iter().filter(|id| id.starts_with(id_or_prefix)).map(|id| (id, cached)).collect();
+        if let Some(exact) = matches.iter().find(|(id, _)| id == id_or_prefix).cloned() {
             return Ok(Some(exact));
         }
-        let mut unique_ids: Vec<&str> = matches.iter().map(|(_, id, _)| id.as_str()).collect();
+        let mut unique_ids: Vec<&str> = matches.iter().map(|(id, _)| id.as_str()).collect();
         unique_ids.sort_unstable();
         unique_ids.dedup();
         match unique_ids.len() {
@@ -532,9 +627,9 @@ impl Server {
         }
     }
 
-    fn team_session(&self, teams: &[&str], id: &str) -> Result<String> {
+    fn team_session(&self, ws: &str, id: &str) -> Result<String> {
         let store = self.store()?;
-        let format_session = |ws: &str, title: &str, by: &str, summary: &str, turns: &[RemoteSessionTurn], from_cache: bool| {
+        let format_session = |title: &str, by: &str, summary: &str, turns: &[RemoteSessionTurn], from_cache: bool| {
             let mut out = format!("{} by @{} (workspace '{ws}'). A teammate's session.\n", one_line(title), author(by));
             out.push_str(&teammate::announce_quoted());
             if !summary.trim().is_empty() {
@@ -544,36 +639,31 @@ impl Server {
                 out.push_str(&format!("#{n} {}:\n{}\n", one_line(&turn.role), quoted(&turn.text)));
             }
             if from_cache {
-                out.push_str("(from the last sync: the team's server did not answer)\n");
+                out.push_str(&workspace::from_last_sync(&self.paths, ws, workspace::NO_ANSWER));
+                out.push('\n');
             }
             out
         };
 
-        let mut failed = None;
-        for &ws in teams {
-            match workspace::fetch_remote_session_readonly(&self.paths, ws, id) {
-                Ok(rec) => return Ok(format_session(ws, &rec.title, &rec.shared_by, &rec.summary, &rec.turns, false)),
-                Err(e) => failed = Some(e),
-            }
-        }
-        if let Some((ws, full_id, from_cache)) = self.resolve_team_session_id(teams, id)? {
+        let mut failed = match workspace::fetch_remote_session_readonly(&self.paths, ws, id) {
+            Ok(rec) => return Ok(format_session(&rec.title, &rec.shared_by, &rec.summary, &rec.turns, false)),
+            Err(e) => e,
+        };
+        if let Some((full_id, from_cache)) = self.resolve_team_session_id(ws, id)? {
             if !from_cache && full_id != id {
-                match workspace::fetch_remote_session_readonly(&self.paths, &ws, &full_id) {
-                    Ok(rec) => return Ok(format_session(&ws, &rec.title, &rec.shared_by, &rec.summary, &rec.turns, false)),
-                    Err(e) => failed = Some(e),
+                match workspace::fetch_remote_session_readonly(&self.paths, ws, &full_id) {
+                    Ok(rec) => return Ok(format_session(&rec.title, &rec.shared_by, &rec.summary, &rec.turns, false)),
+                    Err(e) => failed = e,
                 }
             }
-            if let Some(row) = store.get_shared_session_cache(&full_id)?.filter(|row| row.workspace.eq_ignore_ascii_case(&ws))
+            if let Some(row) = store.get_shared_session_cache(&full_id)?.filter(|row| row.workspace.eq_ignore_ascii_case(ws))
                 && !row.is_list_only()
             {
                 let turns = row.snapshot()?;
-                return Ok(format_session(&ws, &row.title, &row.shared_by, &row.summary, &turns, true));
+                return Ok(format_session(&row.title, &row.shared_by, &row.summary, &turns, true));
             }
         }
-        match failed {
-            Some(e) => Err(e.context(format!("shared session '{id}' cannot be read"))),
-            None => bail!("no team workspace is joined"),
-        }
+        Err(failed.context(format!("shared session '{id}' cannot be read")))
     }
 
     fn session_handoff(&self, args: &Value) -> Result<String> {
@@ -974,7 +1064,7 @@ impl Server {
         let folder = self.folder(args)?;
         let store = self.store()?;
         let _ = memory_index::sync_local(store, &self.paths, &self.cfg);
-        let hits = memory_index::query(
+        let (hits, notes) = memory_index::query_noted(
             store,
             &self.paths,
             &self.cfg,
@@ -996,7 +1086,7 @@ impl Server {
             },
         )?;
         if hits.is_empty() {
-            return Ok("no matches".into());
+            return Ok(["no matches".into()].into_iter().chain(notes).collect::<Vec<_>>().join("\n"));
         }
         let mut out = Vec::with_capacity(hits.len());
         for h in hits {
@@ -1025,6 +1115,7 @@ impl Server {
             }
             out.push(line);
         }
+        out.extend(notes);
         Ok(out.join("\n"))
     }
 
@@ -1502,7 +1593,7 @@ mod tests {
     use crate::workspace::{RemoteNoteRecord, RemoteSessionRecord};
 
     fn serving(store: Store, paths: Paths, cfg: Config, dir: &Path) -> Server {
-        Server { store: store.into(), paths, cfg, agent: Cell::new(None), cwd: dir.into(), crew: false, caller: None }
+        Server { store: store.into(), paths, cfg, agent: Cell::new(None), cwd: dir.into(), crew: false, caller: None, readings: RefCell::default() }
     }
 
     /// Calls a tool about one session.
@@ -2131,6 +2222,7 @@ mod tests {
 
         let mut s = serving(store, paths.clone(), cfg, &dir.path().join("Projects/misc"));
 
+        crate::sync::test_share(s.store().unwrap(), &s_team_a, "team-a");
         // The folder's team is the default for a list and for a search; "all" covers the rest.
         for query in ["", "zebra"] {
             let own = text(&rpc_call(&s, "history_search", json!({"query": query})));
@@ -2438,6 +2530,7 @@ mod tests {
             cwd: dir.into(),
             crew: false,
             caller: None,
+            readings: RefCell::default(),
         }
     }
 
@@ -2692,12 +2785,14 @@ mod tests {
         assert!(ask(&s, json!({"scope":"team"})).contains("snap-l | @bob | Only listed\n"));
         assert!(ask(&s, json!({"scope":"team","session":"snap-l"})).starts_with("error:"));
 
-        // An unbound folder: every joined team; without one it says so.
+        // A folder of no team: only a team that is named; without one it says so.
         let far = fresh(dir.path(), Path::new("/"), cfg);
         share(&far, "acme", "snap-a", "Deadlock in sync", "why does sync hang");
         share(&far, "other", "snap-o", "Other team", "why does sync hang");
-        let list = ask(&far, json!({"scope":"team"}));
-        assert!(list.contains("snap-a") && list.contains("snap-o"), "{list}");
+        assert!(ask(&far, json!({"scope":"team"})).contains("name one in `workspace`: acme, other"));
+        let list = ask(&far, json!({"scope":"team","workspace":"Other"}));
+        assert!(!list.contains("snap-a") && list.contains("snap-o"), "{list}");
+        assert!(ask(&far, json!({"scope":"team","workspace":"nope"})).contains("no team workspace 'nope' is joined"));
         let alone = fresh(dir.path(), Path::new("/"), Config::default());
         assert!(ask(&alone, json!({"scope":"team"})).contains("no team workspace"));
     }
@@ -2871,6 +2966,98 @@ mod tests {
                 store.conn.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", rusqlite::params![other, now + i]).unwrap();
             }
         });
+    }
+
+    /// A server for a folder of team `eng` that takes connections and never answers.
+    fn silent_team(dir: &Path) -> (Server, PathBuf, std::net::TcpListener) {
+        let app = dir.join("Projects/app");
+        std::fs::create_dir_all(app.join(".git")).unwrap();
+        let paths = Paths::with_home(dir);
+        paths.ensure().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(RemoteWorkspaceCfg {
+            url: format!("http://{}", listener.local_addr().unwrap()), allow_insecure_http: true, ..team("eng", &["app"])
+        });
+        workspace::test_bind(&paths, &cfg, "eng", "frag_ws_tok");
+        let s = fresh(dir, &app, cfg);
+        workspace::cache_remote_session_record(s.store().unwrap(), "eng", &RemoteSessionRecord {
+            id: "snap-a".into(), title: "Birds".into(), summary: String::new(), topics: vec![], shared_by: "bob".into(),
+            agent: "claude".into(), version: 3, turns: vec![RemoteSessionTurn { role: "user".into(), text: "the pelican lands".into(), ts: None }],
+            crew: None, tools_included: false, updated_at: "2026-02-01T00:00:00Z".into(),
+        }).unwrap();
+        (s, app, listener)
+    }
+
+    #[test]
+    fn words_of_a_folder_with_private_work_do_not_reach_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, app, listener) = silent_team(dir.path());
+        add_session(s.store().unwrap(), AgentKind::Claude, "p1", &app.display().to_string(), "mine", "ok", crate::model::now_ms());
+        for (tool, args) in [
+            ("history_search", json!({"scope":"team","query":"pelican"})),
+            ("memory_query", json!({"query":"pelican"})),
+            ("memory_query", json!({"query":"pelican","workspace":"eng","topic":"birds"})),
+        ] {
+            let out = text(&s.call(&json!({"name":tool,"arguments":args})));
+            assert!(out.contains("team 'eng' was not asked") && (tool == "memory_query" || out.contains("snap-a")), "{tool}: {out}");
+        }
+        // From a folder of no team only a team that is named is asked.
+        let other = dir.path().display().to_string();
+        let out = text(&s.call(&json!({"name":"memory_query","arguments":{"query":"pelican","workspace":"all","cwd":other}})));
+        assert!(out.contains("not asked, only their last sync: eng"), "{out}");
+        assert!(matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock), "the server was asked");
+    }
+
+    #[test]
+    fn a_silent_server_holds_a_call_only_until_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _, _listener) = silent_team(dir.path());
+        let start = Instant::now();
+        // The list, to tell which session is meant, and the search: one deadline for both.
+        let out = text(&s.call(&json!({"name":"history_search","arguments":{"scope":"team","query":"pelican","session":"snap"}})));
+        assert!(start.elapsed() < TEAM_WAIT + Duration::from_secs(1), "{:?}", start.elapsed());
+        assert!(out.contains("the pelican lands") && out.contains("(team 'eng' did not answer: this is the last sync, "), "{out}");
+    }
+
+    #[test]
+    fn private_sessions_of_a_team_folder_show_up_only_when_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, app, _listener) = silent_team(dir.path());
+        let (store, app) = (s.store().unwrap(), app.display().to_string());
+        let shared = add_session(store, AgentKind::Claude, "s1", &app, "pelican plan", "shared reply", 1_000);
+        crate::sync::test_share(store, &shared, "eng");
+        for n in 0..3 {
+            let private = add_session(store, AgentKind::Claude, &format!("p{n}"), &app, "pelican secret", "private reply", 2_000 + n);
+            store.set_session_workspace(&private, "eng", "private").unwrap();
+        }
+        let ask = |args: Value| text(&s.call(&json!({"name":"history_search","arguments":args})));
+        for args in [json!({"limit":1}), json!({"limit":1,"query":"pelican"}), json!({"cwd":app,"query":"pelican"})] {
+            let out = ask(args);
+            assert!(out.contains(short_id(&shared)) && !out.contains("secret"), "{out}");
+            assert!(out.ends_with("(3 private sessions left out; scope \"all\" covers them)"), "{out}");
+        }
+        assert!(ask(json!({"scope":"all","query":"pelican"})).contains("secret"));
+    }
+
+    #[test]
+    fn a_history_call_reads_what_was_written_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fresh(dir.path(), dir.path(), Config::default());
+        let id = "0190b000-0000-7000-8000-0000000000c2";
+        let file = s.paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        s.store().unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        std::fs::write(&file, format!("{}\n{}\n", json!({"type":"user","uuid":"u1","timestamp":at,"cwd":"/p/app","message":{"role":"user","content":"count the herons"}}),
+            json!({"type":"assistant","uuid":"a1","timestamp":at,"cwd":"/p/app","message":{"role":"assistant","content":[{"type":"text","text":"two of them stand in the reeds, ".repeat(3)}]}}))).unwrap();
+        let ask = || text(&s.call(&json!({"name":"history_search","arguments":{"query":"herons","scope":"all"}})));
+        let out = ask();
+        assert!(out.contains("count the") && !out.contains("could not read"), "{out}");
+        // A reading that does not end is said, with the age of what there is.
+        s.readings.borrow_mut().insert(String::new(), Reading { since: Instant::now(), whole: false, result: Some(std::sync::mpsc::channel().1) });
+        assert!(ask().starts_with("(frag could not read the agents' newest files; its index is from just now)\n"));
     }
 
     #[test]
@@ -3293,8 +3480,8 @@ mod tests {
         quoted(&ask("history_show", json!({"session":"own-1234","turns":"0-9"})), 3);
         quoted(&ask("history_tool_output", json!({"session":"own-1234","ref":"t1#1"})), 1);
         quoted(&ask("history_search", json!({"scope":"all","query":"forged"})), 3);
-        quoted(&ask("history_search", json!({"scope":"team","session":"snap-f"})), 4);
-        quoted(&ask("history_search", json!({"scope":"team","query":"forged"})), 3);
+        quoted(&ask("history_search", json!({"scope":"team","workspace":"eng","session":"snap-f"})), 4);
+        quoted(&ask("history_search", json!({"scope":"team","workspace":"eng","query":"forged"})), 3);
     }
 
     #[test]
@@ -3319,7 +3506,7 @@ mod tests {
         // 1. Offline single-session read carries offline notice, and unique prefix works.
         let read = text(&s.call(&json!({"name":"history_search","arguments":{"scope":"team","session":"snap-alpha"}})));
         assert!(read.contains("#0 user:\n> pelican alpha"), "{read}");
-        assert!(read.contains("(from the last sync: the team's server did not answer)"), "missing offline notice: {read}");
+        assert!(read.contains("did not answer: this is the last sync, of unknown age)"), "missing offline notice: {read}");
 
         // 2. Prefix search with query works; ambiguous prefix fails.
         let hit = text(&s.call(&json!({"name":"history_search","arguments":{"scope":"team","session":"snap-beta","query":"pelican"}})));

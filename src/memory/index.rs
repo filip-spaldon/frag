@@ -5,6 +5,7 @@ use crate::config::{Config, Paths};
 use crate::memory::{MemoryKind, MemoryStatus, MemoryTier, ProjectScope, embed, frontmatter, privacy, resolve_project, slugify};
 use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
+use crate::workspace::{self, Binding, TeamWords};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -1040,13 +1041,18 @@ pub fn retention_score(
 /// Searches indexed memory pages using safe FTS5 BM25, optional embedding blending,
 /// project-scope weighting, retention decay, 1-hop link expansion, and remote workspace RRF merge.
 pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Result<Vec<QueryHit>> {
+    Ok(query_noted(store, paths, cfg, opts)?.0)
+}
+
+/// `query`, and a line for each team whose server was not asked or did not answer.
+pub fn query_noted(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Result<(Vec<QueryHit>, Vec<String>)> {
     let limit = if opts.limit == 0 { 10 } else { opts.limit };
     let now = now_ms();
     let proj_scope = opts.cwd.as_deref().map(|c| resolve_project(c, &paths.home));
 
     let tokens = query_tokens(&opts.query);
     if tokens.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let active_ws = effective_active_workspace(opts);
@@ -1265,7 +1271,7 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
     }
 
     // Live remote workspace search (best-effort, silently falls back to cached SQLite rows).
-    let remote_lists = fetch_remote_query_lists(paths, cfg, proj_scope.as_ref(), opts, limit);
+    let (remote_lists, notes) = fetch_remote_query_lists(store, paths, cfg, proj_scope.as_ref(), opts, limit);
     let hits = if remote_lists.is_empty() {
         local_hits.truncate(limit);
         local_hits
@@ -1284,7 +1290,7 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
         log_use(store, hits.iter().take(ACCESS_LOG_HIT_LIMIT).map(|hit| (hit.path.as_str(), signal(hit))), now);
     }
 
-    Ok(hits)
+    Ok((hits, notes))
 }
 
 /// Counts the use of notes, which slows their aging. A busy or read-only database must not fail a read.
@@ -1357,20 +1363,24 @@ fn select_auto_remote_targets<'a>(
 }
 
 fn fetch_remote_query_lists(
+    store: &Store,
     paths: &Paths,
     cfg: &Config,
     proj_scope: Option<&ProjectScope>,
     opts: &QueryOpts,
     limit: usize,
-) -> Vec<Vec<QueryHit>> {
+) -> (Vec<Vec<QueryHit>>, Vec<String>) {
     let ws_req = opts.workspace.trim();
     if ws_req.eq_ignore_ascii_case("personal") || cfg.workspaces.remote.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
+    let own = cfg.workspaces_for_project(proj_scope.map_or(&[], |p| p.keys.as_slice()));
+    let is_own = |ws: &crate::config::RemoteWorkspaceCfg| own.iter().any(|own| own.name == ws.name);
 
     let active_ws = effective_active_workspace(opts);
     let targets: Vec<&crate::config::RemoteWorkspaceCfg> = match ws_req.to_ascii_lowercase().as_str() {
-        "all" => cfg.workspaces.remote.iter().collect(),
+        // The words go to another team only when it is named.
+        "all" => own.clone(),
         "auto" | "" => select_auto_remote_targets(cfg, proj_scope, active_ws.as_deref()),
         specific => cfg
             .workspaces
@@ -1380,24 +1390,29 @@ fn fetch_remote_query_lists(
             .collect(),
     };
 
-    if targets.is_empty() {
-        return Vec::new();
+    let mut notes = Vec::new();
+    if ws_req.eq_ignore_ascii_case("all") {
+        let others: Vec<&str> = cfg.workspaces.remote.iter().filter(|ws| !is_own(ws)).map(|ws| ws.name.as_str()).collect();
+        if !others.is_empty() {
+            notes.push(format!("(not asked, only their last sync: {}; a team that is not this folder's is asked when `workspace` names it)", others.join(", ")));
+        }
     }
-
-    let project_hint = proj_scope.map(|p| p.slug.as_str()).filter(|s| *s != "global");
     let mut lists = Vec::new();
 
     for ws in targets {
-        let Ok(Some(binding)) = crate::workspace::Binding::find(paths, &ws.name) else {
+        let Ok(Some(binding)) = Binding::find(paths, &ws.name) else {
             continue;
         };
-        let Ok(raw_hits) = crate::workspace::search_workspace(
-            &binding,
-            &opts.query,
-            opts.topic.as_deref(),
-            project_hint,
-            limit,
-        ) else {
+        let pass = |words: &str| TeamWords::pass(store, paths, cfg, &binding, opts.cwd.as_deref()?, words, now_ms());
+        let Some(words) = pass(&opts.query) else {
+            notes.push(workspace::from_last_sync(paths, &ws.name, workspace::NOT_ASKED));
+            continue;
+        };
+        let topic = opts.topic.as_deref().and_then(pass);
+        // The name of a folder says something too.
+        let project = proj_scope.map(|p| p.slug.as_str()).filter(|s| *s != "global" && is_own(ws));
+        let Ok(raw_hits) = workspace::search_workspace(&binding, &words, topic.as_ref(), project, limit) else {
+            notes.push(workspace::from_last_sync(paths, &ws.name, workspace::NO_ANSWER));
             continue;
         };
 
@@ -1439,7 +1454,7 @@ fn fetch_remote_query_lists(
         }
     }
 
-    lists
+    (lists, notes)
 }
 
 fn rrf_merge_hits(

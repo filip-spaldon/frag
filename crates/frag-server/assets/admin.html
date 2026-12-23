@@ -1076,8 +1076,12 @@
               <button type="submit" class="btn primary" id="tok-create-btn">Create token</button>
             </form>
             <div id="tok-created" class="hidden" style="margin-top:14px">
-              <div style="font-size:12.5px; color:var(--warn); margin-bottom:6px; font-weight:500">Shown once — copy the token or join command now:</div>
+              <div style="font-size:12.5px; color:var(--warn); margin-bottom:6px; font-weight:500">Shown once — copy the token now; the join command asks for it:</div>
               <div class="cmd-box">
+                <span id="tok-raw"></span>
+                <button type="button" class="btn sm" id="tok-raw-copy-btn">Copy token</button>
+              </div>
+              <div class="cmd-box" style="margin-top:6px">
                 <span id="tok-cmd"></span>
                 <button type="button" class="btn sm" id="tok-copy-btn">Copy command</button>
               </div>
@@ -1531,6 +1535,7 @@
   }
 
   function clearTransientSecrets() {
+    if ($('tok-raw')) $('tok-raw').textContent = '';
     if ($('tok-cmd')) $('tok-cmd').textContent = '';
     if ($('tok-created')) $('tok-created').classList.add('hidden');
   }
@@ -2868,9 +2873,9 @@
         method: 'POST',
         body
       });
-      const cmd = res.join_command || (res.token ? `frag workspace join ${window.location.origin} --workspace ${state.activeWs} --token ${res.token}` : '');
-      if (cmd) {
-        $('tok-cmd').textContent = cmd;
+      if (res.token) {
+        $('tok-raw').textContent = res.token;
+        $('tok-cmd').textContent = res.join_command || `frag workspace join ${window.location.origin} --workspace ${state.activeWs}`;
         $('tok-created').classList.remove('hidden');
       }
       $('tok-user').value = '';
@@ -3219,6 +3224,11 @@
 
     // Tokens
     $('form-create-token').addEventListener('submit', createToken);
+    $('tok-raw-copy-btn').addEventListener('click', () => {
+      const token = $('tok-raw').textContent;
+      if (navigator.clipboard) navigator.clipboard.writeText(token).catch(() => {});
+      toast('Copied token');
+    });
     $('tok-copy-btn').addEventListener('click', () => {
       const cmd = $('tok-cmd').textContent;
       if (navigator.clipboard) navigator.clipboard.writeText(cmd).catch(() => {});

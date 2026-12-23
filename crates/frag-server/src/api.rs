@@ -1123,8 +1123,8 @@ async fn create_token_handler(
         .await?;
 
     let base_url = state.effective_base_url(&headers);
-    let join_command =
-        format!("frag workspace join {base_url} --workspace {ws} --token {raw_token}");
+    // Without the token: every user of a machine can read a command line. frag asks for it.
+    let join_command = format!("frag workspace join {base_url} --workspace {ws}");
 
     let _ = state
         .store
@@ -3501,14 +3501,7 @@ mod tests {
         let raw_tok = created["token"].as_str().unwrap().to_string();
         let tok_id = created["summary"]["id"].as_str().unwrap().to_string();
         assert!(raw_tok.starts_with("frag_ws_"));
-        assert!(
-            created["join_command"]
-                .as_str()
-                .unwrap()
-                .contains(&format!(
-                    "frag workspace join https://hub.example.test --workspace alpha --token {raw_tok}"
-                ))
-        );
+        assert_eq!(created["join_command"], "frag workspace join https://hub.example.test --workspace alpha");
 
         // Listing tokens NEVER exposes raw token or hash
         let (st, _, list) = send(

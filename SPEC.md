@@ -92,7 +92,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md` | yes, private remote |
 | `~/.agents/memory/` | the memory all agents share: curated notes and `MEMORY.md` (§16.3) | local repository, no remote |
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json` | never |
-| `~/.local/state/frag/` | `frag.log`, `setup.json` (what `frag setup --undo` takes back, 0600), `memory-backups/` and `memory-picks.json` (`frag memory merge`) | never |
+| `~/.local/state/frag/` | 0700 like the data folder: `frag.log`, `setup.json` (what `frag setup --undo` takes back, 0600), `memory-backups/` and `memory-picks.json` (`frag memory merge`) | never |
 | `$XDG_RUNTIME_DIR/frag/`, without that variable `~/.local/share/frag/run/` | state file, socket and log of each background process (0700 dir / 0600 files, §16.6) | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store uses the resolved directory. Opening another connection preserves process locks.
@@ -254,9 +254,14 @@ breaks and tabs; over 100 KiB it is refused before the start.
   `[frag:<link>] Call the frag tool session_handoff with link "<link>" first.`, an empty line and
   the message. Both need frag set up in the agent (`frag setup`).
 - A handoff without a message spends no turn: the line goes into `--append-system-prompt`
-  (Claude) or `-c developer_instructions=` (Codex, after the user's own from its `config.toml`,
-  as the active profile has them). Agy, news for a session that continues, and a Codex config whose
-  value cannot be told need a message: `write a first message to hand over`.
+  (Claude) or `-c developer_instructions=` (Codex). Agy, news for a session that continues, and Codex
+  when its `config.toml` has `developer_instructions` of the user's own (as the active profile has them) or
+  cannot be read need a message: `write a first message to hand over`. The option would replace those
+  instructions, joined to them it would show them (below), and frag knows no way to give them in a file.
+- **Limit**: the first message is an argument of the agent's program, also for a private session. While
+  the agent runs, every user of the machine who may read `/proc` can read it. frag puts neither the session's
+  title nor the user's own instructions there: a host reads the title from the database. Only `herdr tab create`
+  gets the title as its `--label`, for the moment that command runs.
 - The `agent_links` row is stored only when the agent starts: a new Claude session and a continued
   one with their native id; for news `since_ts` and `since_item` are the time and id of the native
   session's last item. An item is news when it is later than that time, one without a time when its
@@ -316,12 +321,18 @@ never come from stored reasoning; unlike local search, they include tool calls a
 are checked before any arithmetic, so extreme values are errors. `history_search` skips hidden sessions (§13, Hidden
 sessions) unless the search names a session.
 
+Before a history call about local sessions, `frag mcp` reads the agents' files on a thread of its own: all
+of them, or first those of the session that is named, at most every 10 s. The call waits 2 s for it. When it has
+not ended or failed, the first line of the answer says so with the age of the index.
+All requests of one call to a team's server share one deadline of 5 s. A team that did not answer until then
+is answered from the last sync, with its age.
+
 | Tool | Arguments | Returns |
 |---|---|---|
 | `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
 | `project_brief` | `goal?`, `cwd?` | at most 6,000 characters, with short rules and names first. In a team-bound folder, fetches the server brief (≤ 2 s). Temporary availability failures can use a stored copy with its age. Local context includes project notes, goal hits and three newest sessions |
 | `skill_read` | `name`, `workspace?`, `cwd?` | Teammate-authored `SKILL.md`, quoted and named as team content to use only as far as it serves the user's request, and the paths of its other files under the skill's folder in frag's data directory (only in that team's folder or by naming `workspace`; refuses `/`, `..`, symlinks and escapes). A text over the limit ends with `[truncated: true; …]` and names the file with the rest (below `<frag's data folder>` when the path would take more than a quarter of the limit) |
-| `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
+| `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `workspace?` (with scope `team`), `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
 | `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `cwd?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `session`, `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
 | `memory_query` | `query`, `scope="auto"`, `workspace="auto"`, `topic?`, `kind?`, `cwd?`, `limit=8`, `include_stale=false`, `include_archive=false`, `max_tokens` | compact ranked hits (`id`, `path`, `workspace`, `kind`, `scope`, `score`, `snippet`) |
@@ -330,8 +341,17 @@ sessions) unless the search names a session.
 
 - `history_search` scopes: `auto` is the workspace of the folder (`personal` when it has none),
   `all` every local session, `team` the sessions teammates shared: listed, searched, or with
-  `session` and no query printed. `team` asks the workspace server (the folder's team, elsewhere
-  every joined one) and falls back to the last sync, which it says (for single-session reads too).
+  `session` and no query printed. In a team's folder `auto` leaves out private sessions and those not shared
+  with the server and account of now, and says how many: what an agent reads can end in a shared answer.
+  `all` and a named session show them. `team` asks the server of the folder's team, or of the one `workspace`
+  names; in a folder of no team it must be named. It falls back to the last sync, which it says with its
+  age (for single-session reads too).
+- **Words that go to a team's server** (a search, a topic, the goal of a brief) pass one gate
+  (`workspace::TeamWords`). When a private or personal session, or a private start, worked in this project in
+  the last day, they stay here and the answer says so. In a folder of no team, where all work is personal, only a
+  private start counts. Else the workspace firewall redacts them, with its own patterns. `memory_query` with
+  `workspace="all"` asks only the folder's own team; it searches the notes of the others in the last sync and
+  names them. A team that is not the folder's own does not get the project's name.
   Session ids may be shortened when unique, for `team` too (ambiguous prefixes error). Messages of a
   shared session are numbered `#0`, `#1`, … as on the server.
 - `memory_write` without `workspace` goes to the folder's team when the role may write and the
@@ -340,9 +360,8 @@ sessions) unless the search names a session.
   (shown or hidden, in any workspace, with no row cap) was active in the last day, it stays
   personal and the reply says so: the server does not know which session calls.
 - The brief applies the secret filter before cutting to 6,000 characters. In a bound folder it
-  fetches `POST /v1/workspaces/{ws}/brief`. It sends the goal through the workspace firewall,
-  including its own patterns, only if no private or personal session and no private start worked
-  in this project during the last day. Automatic `memory_write` uses the same privacy check.
+  fetches `POST /v1/workspaces/{ws}/brief`. The goal passes the gate above; a brief that was asked
+  without it says so. Automatic `memory_write` uses the same privacy check.
   A stored brief is scoped to the server URL, workspace ID and bound project key. Leaving clears
   that workspace's briefs. Only network failures and 5xx responses permit use of a stored copy
   with its age (for example, `from 3 h ago`). Whatever fails without a copy to use (a refusal, an answer
@@ -404,6 +423,8 @@ summary), and when there are none the answer is one line.
   ordinary session, which is never shared by its folder.
 - **Paginated Codex threads**: a rollout that says its history is paginated and holds no items is
   not indexed; `frag doctor` lists it as `not readable yet`.
+- **Purged sessions** (§18): a transcript whose session was purged from the trash is not indexed again, also
+  when it is still there and grows. `frag import` lists it and brings it back.
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
 - **Live**: an inotify watcher on the native roots runs whenever frag runs.
 - **Memory capture** runs from `frag memory capture` and `frag watch` idle (§16.3).
@@ -968,7 +989,9 @@ the non-invasive model:
   the session records `sync_status = "secret_blocked"` (pausing automatic retries until resolved)
   and the user recovers via TUI `p` (`Enable redact-on-push & retry sync` or `Downgrade session to
   private`).
-- **Auto-capture & sync**: `frag workspace join <url> --workspace <id> --token <tok>` verifies the
+- **Auto-capture & sync**: `frag workspace join <url> --workspace <id>` asks for the token on the
+  terminal without showing it, or reads the first line of standard input. It is never an argument: a command line stands
+  in the shell history and in the process list. The admin page shows the token and the command apart. Join verifies the
   token, stores policy metadata, and runs initial sync (`frag workspace sync` refreshes
   incremental notes into `memory_pages`, session headers into `shared_sessions_cache`, and
   workspace assets). The name `personal` is reserved for local sessions: join refuses a remote
@@ -985,7 +1008,7 @@ the non-invasive model:
   `auto_publish` (stricter of local config and last synced server setting via
   `workspace::effective_auto_publish`) is not `manual`, and no record of the session is older than
   the last `join` (`joined_at` in `workspaces-state.json`). A later `cd`, an import, a continuation
-  frag cannot link and a session indexed again after a purge bind nothing. Leaving a workspace
+  frag cannot link and a session imported again after a purge bind nothing. Leaving a workspace
   (`frag workspace rm` or `x` in Settings → Workspaces) warns and asks (or refuses when
   non-interactive) if private removals still wait for the server; confirming deletes the workspace's
   `outbox` rows and resets its sessions to `personal`/`private` in one transaction, noting that
@@ -1538,7 +1561,14 @@ Every running item is one host process of its own (`src/host/`), detached from t
   `write`; `Class`, from harmless to strict: `Read`, `OwnTool`, `Delegate`, `EditInside`,
   `CommandInside`, `Unclear`, `Outside`, `Sensitive`). Callers use `decide_request`. Its only I/O is
   following links and listing folders for globs.
-  - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git` are `Outside`.
+  - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git`, `.claude`, `.codex`,
+    `.gemini`, `.agents` and `.mcp.json` inside the project are `Outside`: a card for each, without a lasting grant for
+    the folder. Reading them stays free.
+  - **Closed places** (`fs_safe::closed_places`) count as outside whatever the project is, for reads, edits and
+    commands: the private places and `~/.agents`, and files that start programs by themselves (`.bashrc`,
+    `.bash_profile`, `.profile`, `.zshrc`, `.zshenv`, `~/.config/fish`, `~/.config/autostart`, `~/.config/systemd`,
+    `~/.local/bin`), these unless the project lies inside one. A folder that contains one is touched with it:
+    `rm -r ~/.config`, a recursive read of `~`. Other files below `~/.config` are ordinary edits in a crew opened in home.
   - **Commands** are allowed only if the whole text is in a small plain grammar and every program,
     option and operand is in a table; frag does not imitate a shell. The grammar: words of plain
     characters, `'…'`, `"…"` without expansion, `*` and `?`, unquoted `#` comments at a word boundary
@@ -1566,8 +1596,15 @@ Every running item is one host process of its own (`src/host/`), detached from t
     make it stricter: `Outside` for network programs, package installs, git commands that write and
     paths outside; `Sensitive` for publishing, `rm` and its relatives, `sudo`, `chmod` and
     `git push|reset|clean|checkout|restore|stash` (stash hides the user's unfinished work).
+    `Sensitive` too: starting `claude`, `codex` or `agy`, and `frag` with any command but those of `policy::FRAG_READS`,
+    also behind a path, a wrapper or a shell. As a second barrier `frag` itself, when `FRAG_CREW` is set, runs only
+    those, `mcp` and `index`: a role cannot answer a card or change a mode for the user.
+    Limits: a program copied to another name, a name held in a variable, text piped into a shell and the project's own
+    code are not seen, and neither is committed private content in the output of `git diff` or `git log -p`.
   - **Tools** are known by exact server and name: the reading tools of `frag` and the `crew_*` tools of
     `frag-crew` are `OwnTool`. `memory_write` and every unknown name are `Outside`.
+    Claude's `Agent` is `Delegate` only with the fields `description`, `prompt`, `subagent_type`, `model`, `effort` and
+    `run_in_background`; another one, such as `isolation`, makes it an unknown request. `Glob` reads where its pattern begins.
   - Unknown requests are `Unclear` and never allowed outside `bypass`; in `auto` they are a card.
     `Access::Read` refuses everything except `Read`, `OwnTool` and `Delegate` in every mode, `bypass`
     included. `Access::Tests` limits edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,
@@ -1623,7 +1660,8 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   to a free name and sync the copy before removing the source.
 - Restoring preserves any occupied directory entry (e.g. sync brought back an older copy):
   that file and its manifest entry stay in the trash, frag reports it, and the trash directory
-  goes only once nothing is left in it.
+  goes only once nothing is left in it. A file enters the manifest before it moves. A manifest that cannot be read
+  stops the restore, and a file it does not name stays in the trash and is reported.
 - A native session id must be a hyphenated UUID (as in the agents' file names). Ingest skips
   other transcripts.
 - `frag show` escapes control characters (newline and tab stay), so a

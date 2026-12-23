@@ -32,7 +32,6 @@ pub struct AgentRun {
     pub agent: Option<AgentKind>,
     /// The native session, when it is known before the start.
     pub native: Option<String>,
-    pub title: String,
     /// The terminal size until a client attaches.
     pub rows: u16,
     pub cols: u16,
@@ -179,6 +178,12 @@ impl Drop for Program {
 pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     let guard = super::upgrade_guard(&paths.data_dir)?;
     let schema = super::schema(&paths.db)?;
+    // Not on the command line, which every user of the machine can read.
+    let title = match (&run.session, run.agent) {
+        (Some(sid), _) => crate::store::Store::open(&paths.db).and_then(|store| store.session(sid)).map(|row| row.title).unwrap_or_default(),
+        (None, Some(agent)) => format!("new {} session", agent.name()),
+        (None, None) => String::new(),
+    };
     // One program per session and agent: the second start fails here.
     let lock = match (&run.session, run.agent) {
         (Some(sid), Some(agent)) => Some(crate::launch::ActiveSessionLock::try_acquire_agent(paths, sid, agent)?),
@@ -210,7 +215,7 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     let (pid, start_ticks) = super::own_process()?;
     let mut info = HostInfo {
         id: id.into(), kind: HostKind::Agent, pid, start_ticks, session: run.session, link: run.link, agent: run.agent,
-        native: run.native, cwd, title: run.title, started_at: crate::model::now_ms(),
+        native: run.native, cwd, title, started_at: crate::model::now_ms(),
         attached: false, schema, state: RunState::Works,
     };
     host.publish(&info)?;
@@ -402,7 +407,7 @@ pub(crate) mod tests {
             drop(Store::open(&paths.db).unwrap()); // frag has made it before it starts a host
             let script = script.replace("$HERE", home.path().to_str().unwrap());
             let run = AgentRun {
-                session: None, link: Some("9c1e44d0".into()), agent, native: None, title: "stub".into(), rows: 24, cols: 80, colors: Colors::default(),
+                session: None, link: Some("9c1e44d0".into()), agent, native: None, rows: 24, cols: 80, colors: Colors::default(),
                 command: ["/bin/sh", "-c", &script].map(OsString::from).to_vec(),
             };
             let dir = home.path().join("frag");
@@ -622,7 +627,7 @@ pub(crate) mod tests {
     fn a_program_runs_in_a_terminal_and_its_end_is_reported() {
         let mut host = Running::start(r#"stty size > "$HERE/size"; read -r line; echo "ECHO:$line"; exit 7"#, None);
         let info = host.info().unwrap();
-        assert_eq!((info.kind, info.title.as_str(), info.link.as_deref()), (HostKind::Agent, "stub", Some("9c1e44d0")));
+        assert_eq!((info.kind, info.title.as_str(), info.link.as_deref()), (HostKind::Agent, "", Some("9c1e44d0")));
         assert_eq!((info.schema, info.cwd), (crate::store::SCHEMA_VERSION, std::env::current_dir().unwrap()));
         until("the size", || std::fs::read_to_string(host.here().join("size")).is_ok_and(|s| s == "24 80\n"));
         let term = host.attach(30, 100);
@@ -641,7 +646,7 @@ pub(crate) mod tests {
         let paths = Paths::with_home(home.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let run = AgentRun {
-            session: None, link: None, agent: None, native: None, title: String::new(), rows: 24, cols: 80, colors: Colors::default(),
+            session: None, link: None, agent: None, native: None, rows: 24, cols: 80, colors: Colors::default(),
             command: vec!["/nonexistent/agent".into()],
         };
         let err = super::run(&paths, home.path(), "h1", run).unwrap_err();

@@ -2274,6 +2274,9 @@ impl App {
                 r.kept.len(),
                 r.kept[0].display()
             )),
+            Ok(r) if !r.unknown.is_empty() => self.error(format!(
+                "{} -> active, {} restored; frag does not know where this was: {}", cli::short(&id), r.moved, r.unknown[0].display()
+            )),
             Ok(r) if r.moved > 0 => self.info(format!("{} -> active, {} transcript file(s) restored", cli::short(&id), r.moved)),
             Ok(_) => self.info(format!("{} -> active", cli::short(&id))),
             Err(e) => self.error(format!("{e:#}")),

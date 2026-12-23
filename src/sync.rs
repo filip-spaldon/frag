@@ -2771,15 +2771,16 @@ mod tests {
     }
 
     #[test]
-    fn a_purged_session_that_is_indexed_again_stays_personal() {
+    fn a_purged_session_comes_back_only_by_an_import_and_stays_personal() {
         let t = bound();
         let app = t.folder("app");
         let session = t.native(NATIVE, &[user(&app, now_ms(), "a question")]).unwrap();
         make_private(&t.store, &session.id).unwrap();
         t.store.purge_session(&session.id).unwrap();
-        let again = t.native(NATIVE, &[]).unwrap();
-        assert_ne!(again.id, session.id);
-        assert_eq!(again.workspace, "personal");
+        assert!(t.native(NATIVE, &[user(&app, now_ms(), "one more")]).is_none(), "the trash was final");
+        let again = ingest::import(&t.store, &t.paths, AgentKind::Claude, NATIVE).unwrap();
+        assert_ne!(again, session.id);
+        assert_eq!(t.store.session(&again).unwrap().workspace, "personal");
         assert_eq!(t.queued(), [(session.id, "removed".to_string())]);
     }
 

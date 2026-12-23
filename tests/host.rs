@@ -29,7 +29,7 @@ fn frag_host_agent_runs_a_command_line_in_a_terminal() {
     std::fs::create_dir(&dir).unwrap();
     let mut host = KillOnDrop(frag(&home)
         .args(["host", "--id", "h1", "--dir"]).arg(&dir)
-        .args(["agent", "--title", "login flow", "--link", "9c1e44d0", "--rows", "30", "--cols", "100", "--"])
+        .args(["agent", "--link", "9c1e44d0", "--rows", "30", "--cols", "100", "--"])
         .args(["/bin/sh", "-c", "/usr/bin/stty size; pwd; read -r line; exit 5"])
         .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
     let end = Instant::now() + Duration::from_secs(10);
@@ -41,7 +41,7 @@ fn frag_host_agent_runs_a_command_line_in_a_terminal() {
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!((info.kind, info.pid, info.cwd.as_path()), (HostKind::Agent, host.0.id() as i32, home.as_path()));
-    assert_eq!((info.title.as_str(), info.link.as_deref(), info.session, info.agent), ("login flow", Some("9c1e44d0"), None, None));
+    assert_eq!((info.title.as_str(), info.link.as_deref(), info.session, info.agent), ("", Some("9c1e44d0"), None, None));
 
     let stream = UnixStream::connect(dir.join("h1.sock")).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

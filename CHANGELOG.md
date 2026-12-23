@@ -5,6 +5,19 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- Crew: an agent can no longer answer its own cards or start another agent through a command. `frag` commands that act for
+  you, and `claude`, `codex` and `agy`, always ask, and `frag` refuses them inside a role.
+- Crew in your home folder: private folders, `~/.agents`, shell start files, autostart, systemd units and `~/.local/bin` count
+  as outside the project. Changes to `.claude`, `.codex`, `.gemini`, `.agents` and `.mcp.json` in a project ask every time.
+- Agents' searches in a team's folder: your words stay on this machine while there was private or personal work today,
+  secrets are cut out, and in a folder of no team only a team that is named is asked.
+- `history_search` in a team's folder leaves out private sessions and says how many.
+- `frag mcp` reads new turns before it searches, also when no other frag runs, and a team's server that does not answer holds
+  a call for at most 5 seconds. The answer then says how old its data is.
+- Restoring from the trash never deletes a transcript that frag does not know, and a damaged list of files is an error.
+- A session purged from the trash comes back only with `frag import`.
+- Session titles and your own Codex instructions no longer stand in the process list. With `developer_instructions` in
+  Codex's config, a handoff to Codex needs a first message.
 - Team sharing checks the chosen server and account again when queuing. Holds and automatic notes stay local after a destination change.
 - Sync verifies receipt identities, retries token rejection automatically, and tracks withdrawals per server copy.
 - Share confirmations name workspace moves. Converted crews keep their original dialog when the native transcript changes.
@@ -223,6 +236,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   in `README.md`.
 
 ### Changed
+- `frag workspace join` asks for the token, or reads it from standard input; `--token` is gone. Update `frag-server` too: its
+  admin page shows the token and the join command apart.
 - Memory notes now live in `~/.agents/memory`, shared by all agents (was `~/.config/frag/memory`).
   Older notes show up after `frag memory merge --apply`.
 - Sharing a session never waits for the server. Only the dialog is sent.

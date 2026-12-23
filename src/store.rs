@@ -302,11 +302,6 @@ impl DatabaseFile {
     }
 
     fn needs_schema(&self) -> Result<bool> {
-        self.probe(needs_schema)
-    }
-
-    /// Reads a database of any version and writes nothing, no sidecar either.
-    fn probe<T>(&self, read: fn(&Connection) -> Result<T>) -> Result<T> {
         use rusqlite::OpenFlags;
         let sidecar = |suffix: &str| {
             let mut path = self.path.clone().into_os_string();
@@ -317,10 +312,10 @@ impl DatabaseFile {
         if !wal.try_exists()? {
             // A plain read-only SQLite connection can create WAL sidecars even for a
             // checkpointed database. In immutable mode SQLite only reads the main file.
-            return read(&self.connect_uri("immutable=1")?);
+            return needs_schema(&self.connect_uri("immutable=1")?);
         }
         if sidecar("-shm").try_exists()? {
-            let result = self.connect_uri("readonly_shm=1").and_then(|conn| read(&conn));
+            let result = self.connect_uri("readonly_shm=1").and_then(|conn| needs_schema(&conn));
             match result {
                 Err(ref err) if err.is::<rusqlite::Error>() => {}
                 result => return result,
@@ -332,7 +327,7 @@ impl DatabaseFile {
         let copy = temp.path().join("probe.db");
         std::fs::copy(&self.path, &copy)?;
         std::fs::copy(wal, temp.path().join("probe.db-wal"))?;
-        read(&Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?)
+        needs_schema(&Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?)
     }
 
     fn connect_uri(&self, query: &str) -> Result<Connection> {
@@ -378,17 +373,29 @@ impl DatabaseFile {
     }
 }
 
-/// The version of a database, also an old one, and the ids of its sessions.
+/// The version of a database, also an old one, and the ids of its sessions. SQLite gets a private copy only: it would
+/// delete a WAL that it does not take for one of this database.
 pub(crate) fn inspect(path: &Path) -> Result<(i64, Vec<String>)> {
-    DatabaseFile::resolve(path, false)?.probe(|conn| {
-        let version = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let sessions = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sessions')";
-        if !conn.query_row(sessions, [], |r| r.get::<_, bool>(0))? {
-            return Ok((version, Vec::new()));
+    let temp = tempfile::tempdir()?;
+    let copy = temp.path().join("copy.db");
+    for suffix in ["", "-journal", "-wal"] {
+        let named = |path: &Path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        };
+        if named(path).try_exists()? {
+            std::fs::copy(named(path), named(&copy)).with_context(|| format!("reading {}", named(path).display()))?;
         }
-        let ids = conn.prepare("SELECT id FROM sessions ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok((version, ids))
-    })
+    }
+    let conn = Connection::open(&copy)?;
+    let version = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let sessions = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sessions')";
+    if !conn.query_row(sessions, [], |r| r.get::<_, bool>(0))? {
+        return Ok((version, Vec::new()));
+    }
+    let ids = conn.prepare("SELECT id FROM sessions ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok((version, ids))
 }
 
 fn needs_schema(conn: &Connection) -> Result<bool> {

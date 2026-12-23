@@ -1631,7 +1631,7 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   secrets). Remote workspace tokens (`workspaces.local.toml`) and sync state
   are stored with mode `0600`, and remote URLs require `https://` outside loopback unless
   `--allow-insecure-http` is explicitly configured.
-- `frag reset` (`src/reset.rs`) starts from zero: it sets `frag.db` aside and deletes what earlier versions left.
+- `frag reset` (`src/reset.rs`) starts from zero: it sets the database aside and deletes what earlier versions left.
   - **The list** is fixed: in the config folder `memory`, `skills`, `AGENTS.md`, `overlays`, `agents`, `roles`, `claude`,
     `codex`, `agy`, `mcp.toml` and `mcp.local.toml`; in the data folder `env`, `env-ws`, `generated`,
     `snapshots/<id>.git` for each session id of the database (crews of earlier versions; the present ones use other
@@ -1641,15 +1641,23 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   - `--plan` prints the paths with their sizes, what is left alone, the sessions that only the old agent homes have with their
     place in the backup, and what is in the way now. It changes nothing and needs no backup.
   - `--backup DIR` is required for the reset: `DIR/config` and `DIR/data` are copies of the two folders. Each file on the list
-    must be there byte for byte, as another file, and each link with the same target; otherwise nothing is deleted.
-  - It refuses without a terminal, while a host runs or starts, while another process has `frag.db` open (Linux: `/proc`, macOS:
-    `lsof`; Linux lets nobody look into a few system processes, which are passed over), when a listed path, or a folder on the
-    way to it, is a link, when another file system is mounted in it, and when it overlaps an agent's home, `~/.agents`, the
-    backup or the target of a link in one of these (a skill of an agent may be a link into the old shared layer).
-  - It asks for the word `reset`; there is no `--yes`. Then it takes the lock that keeps hosts from starting, repeats every
-    check, and compares with the list that was shown. The database is checkpointed and held exclusively meanwhile. Each file is
-    deleted by itself, only if it is still the one that was checked, and links are never followed: a file that came later stays,
-    with its folder. The database is renamed last and never deleted, so a reset that was stopped half way is simply run again.
+    must be there byte for byte, each link with the same target and each folder as a folder, never through a link and never as
+    the original itself (device and inode). Sockets and pipes hold nothing: they are named and need no copy.
+  - It refuses without a terminal, with a `HOME` that is not absolute, while a host runs or starts, and while a process of the
+    user has a file or folder of the list or the database open, works or runs in there, or has `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
+    `HOME` there; it names the program (Linux: `/proc`, macOS: `lsof` and `ps`). A process of the user that the system lets nobody look
+    into is named, and refused when it is frag or an agent. It also refuses when a listed path, or a folder on the way to it, is a
+    link or on another file system, and when it is, holds or lies in an agent's home, `~/.agents`, the backup or the target
+    of a link in one of these (a skill of an agent may be a link into the old shared layer), however that is spelled.
+  - It asks for the word `reset`; there is no `--yes`, and what was typed before the question does not count. Then it takes the
+    lock that keeps hosts from starting, repeats every check, and compares with the list that was shown.
+  - **Rename first, then delete**: everything on the list moves into a private folder `reset-<epoch>` in the config or data folder
+    it was in. The database moves with its WAL, as the files are, to `frag.db.v<version>.<epoch>`; SQLite reads only a private copy
+    of it. Then the processes are checked again, the backup is written to the disk, and what lies in `reset-<epoch>` is
+    compared with the backup once more. Only what is equal is deleted, each file by itself and only if it is still the one that was
+    compared. What changed, came later or cannot be compared stays there and is named at the end.
+  - A stopped reset leaves such a folder; the next run goes on with it. It looks for a copy at the old place in the backup and
+    at the place in `reset-<epoch>`, so a new backup works too.
 - `frag rm` moves the frag session to trash (frag records only by default).
 - Native deletion (`frag rm --native`, or the option in the TUI delete dialog) happens only after
   an explicit interactive confirmation that lists every native file (D5). There is no `--yes`

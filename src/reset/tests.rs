@@ -186,7 +186,7 @@ fn old_database_is_kept_aside() {
     let f = Fixture::new();
     f.reset(&f.backup(), || "reset".into()).unwrap();
     let kept: Vec<_> = children(&f.paths.data_dir).unwrap().into_iter().filter(|p| p.to_str().unwrap().contains("frag.db")).collect();
-    let [kept] = &kept[..] else { panic!("{kept:?}") };
+    let [kept, _, _] = &kept[..] else { panic!("{kept:?}") };
     let epoch = kept.file_name().unwrap().to_str().unwrap().strip_prefix("frag.db.v9.").unwrap();
     assert!(epoch.parse::<i64>().is_ok_and(|secs| (crate::model::now_ms() / 1000 - secs).abs() < 600), "{epoch}");
     let ids = |path: &Path| crate::store::inspect(path).unwrap();
@@ -250,7 +250,7 @@ fn reset_refuses() {
     let (pid, start_ticks) = crate::host::own_process().unwrap();
     let host = crate::host::HostInfo {
         id: "a1".into(), kind: crate::host::HostKind::Crew, pid, start_ticks, session: Some(OLD_CREW.into()), link: None, agent: None,
-        native: None, cwd: f.paths.home.clone(), title: "my crew".into(), started_at: 1, attached: false, schema: 10, state: crate::host::RunState::Idle,
+        native: None, cwd: f.paths.home.clone(), title: "my crew".into(), started_at: 1, attached: false, socket: None, schema: 10, state: crate::host::RunState::Idle,
     };
     fs::create_dir_all(&f.hosts).unwrap();
     let state = f.hosts.join("a1.json");
@@ -271,7 +271,7 @@ fn reset_refuses() {
     let mut other = Command::new("sh").args(["-c", "exec 3<\"$1\"; echo ready; read stop", "sh"]).arg(&f.paths.db)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     other.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
-    f.refused(&backup, "frag.db open");
+    f.refused(&backup, "has open");
     drop(other.stdin.take());
     other.wait().unwrap();
     assert_same(&before, &tree(&f.root()), "at the end");
@@ -291,14 +291,6 @@ fn a_change_while_it_asks_stops_the_reset() {
     let err = f.reset(&backup, || { f.put(&skill); "reset".into() }).unwrap_err();
     assert!(err.to_string().contains("something changed"), "{err:#}");
     assert!(skill.exists() && f.paths.db.exists() && f.paths.data_dir.join("env-ws/eng/x").exists());
-
-    // Later than the last check: the new file and its folder stay.
-    let plan = Plan::build(&f.paths, Some(&backup)).unwrap();
-    f.put(&new);
-    fs::write(&skill, "mine").unwrap();
-    let failed: Vec<_> = plan.entries.iter().filter(|e| e.remove().is_err()).map(|e| e.path.clone()).collect();
-    assert!(failed.contains(&skill) && failed.contains(&new.parent().unwrap().to_path_buf()), "{failed:?}");
-    assert!(new.exists() && fs::read_to_string(&skill).unwrap() == "mine");
 }
 
 #[test]
@@ -322,17 +314,6 @@ fn a_symlinked_frag_folder_is_not_followed() {
     fs::rename(config, &dotfiles).unwrap();
     symlink(&dotfiles, config).unwrap();
     f.refused(&backup, "frag is a link");
-
-    // A folder that becomes a link after the last check.
-    let f = Fixture::new();
-    let plan = Plan::build(&f.paths, None).unwrap();
-    let (skills, moved) = (f.paths.config_dir.join("skills"), f.root().join("moved"));
-    fs::rename(&skills, &moved).unwrap();
-    symlink(&moved, &skills).unwrap();
-    for entry in plan.entries.iter().filter(|e| e.path.starts_with(&skills)) {
-        assert!(entry.remove().is_err());
-    }
-    assert!(moved.join("one/SKILL.md").exists());
 }
 
 #[test]
@@ -341,8 +322,8 @@ fn mounts_and_locked_folders_are_no_place_to_delete() {
     assert!(mounts().unwrap().contains(&PathBuf::from("/proc")));
     let f = Fixture::new();
     let (backup, env) = (f.backup(), f.paths.data_dir.join("env"));
-    let guard = |mount: PathBuf| Guard { protected: Vec::new(), mounts: vec![mount] };
-    let list = |guard: Guard| Plan::default().list(&f.paths.data_dir, "data", Path::new("env"), &guard);
+    let guard = |mount: PathBuf| Guard { mounts: vec![mount], ..Guard::new(&f.paths, None).unwrap() };
+    let list = |guard: Guard| List::default().add(&areas(&f.paths)[1], None, Path::new("env"), &guard);
     list(guard(f.root())).unwrap();
     for mount in [env.clone(), env.join("claude/projects")] {
         assert!(list(guard(mount)).unwrap_err().to_string().contains("mounted"));
@@ -354,19 +335,258 @@ fn mounts_and_locked_folders_are_no_place_to_delete() {
 }
 
 #[test]
-fn a_second_run_finishes_after_a_stop() {
+fn only_an_answer_to_the_question_counts() {
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: two valid places for the descriptors, which get one owner each.
+    let (mut master, slave) = unsafe {
+        assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    master.write_all(b"reset\n").unwrap();
+    forget_typed(slave.as_fd()).unwrap();
+    master.write_all(b"no\n").unwrap();
+    let mut answer = String::new();
+    io::BufRead::read_line(&mut io::BufReader::new(slave), &mut answer).unwrap();
+    assert_eq!(answer, "no\n");
+    assert!(["frag", "claude", "codex", "codex-linux-san", "agy"].iter().all(|name| is_agent(name)) && !is_agent("systemd"));
+}
+
+fn at(hook: impl FnMut(&str) -> Result<()> + 'static) {
+    AT.set(Some(Box::new(hook)));
+}
+
+/// What a reset left aside: the files in `reset-<epoch>` below `root`.
+fn aside(root: &Path) -> Vec<PathBuf> {
+    let folders = children(root).unwrap().into_iter().filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("reset-"));
+    folders.flat_map(|folder| tree(&folder).into_keys().filter(|p| !p.symlink_metadata().unwrap().is_dir()).collect::<Vec<_>>()).collect()
+}
+
+/// Runs `then` while a shell that ran `script` lives.
+fn while_running(shell: &mut Command, script: &str, then: impl FnOnce()) {
+    let mut child = shell.args(["-c", &format!("{script}\necho ready; read stop")]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
+    then();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_process_in_a_listed_place_stops_the_reset() {
     let f = Fixture::new();
+    let env = f.paths.data_dir.join("env");
+    symlink(&f.paths.data_dir, f.root().join("alias")).unwrap();
     let backup = f.backup();
-    let count = Plan::build(&f.paths, None).unwrap().entries.len();
-    for stop in [1, count / 2, count - 1] {
-        let plan = Plan::build(&f.paths, Some(&backup)).unwrap();
-        let already = count - plan.entries.len();
-        for entry in &plan.entries[..stop - already] {
-            entry.remove().unwrap();
+    let log = env.join(format!("codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-{ONLY_IN_ENV}.jsonl"));
+    let sh = || Command::new("sh");
+    let refused = || {
+        f.refused(&backup, "sh (process ");
+        assert!(f.plan().unwrap().contains("Not possible now: sh (process "));
+    };
+    while_running(sh().env("LOG", &log), "exec 3>>\"$LOG\"", refused);
+    while_running(sh().current_dir(env.join("claude")), "", refused);
+    for (var, place) in [("CLAUDE_CONFIG_DIR", env.join("claude")), ("CODEX_HOME", f.root().join("alias/env/codex")), ("HOME", env.join("agy"))] {
+        while_running(sh().env(var, place), "", refused);
+    }
+    // One that comes between the last check and the renames is found before anything is deleted.
+    let (data, before) = (f.paths.data_dir.clone(), tree(&env).len());
+    let child = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = child.clone();
+    at(move |name| {
+        if name == "checked" {
+            *slot.borrow_mut() = Some(Command::new("sleep").arg("60").current_dir(data.join("env/claude")).spawn()?);
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        Ok(())
+    });
+    let err = format!("{:#}", f.reset(&backup, || "reset".into()).unwrap_err());
+    AT.set(None);
+    let mut child = child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(err.contains("run it again") && err.contains("sleep (process "), "{err}");
+    let moved = children(&f.paths.data_dir).unwrap().into_iter().find(|p| p.to_str().unwrap().contains("/reset-")).unwrap();
+    assert_eq!(tree(&moved.join("env")).len(), before);
+    f.reset(&backup, || "reset".into()).unwrap();
+    assert!(!moved.exists());
+}
+
+#[test]
+fn the_wal_is_set_aside_as_it_is() {
+    for broken in [false, true] {
+        let f = Fixture::new();
+        let wal = f.paths.data_dir.join("frag.db-wal");
+        if broken {
+            let mut bytes = fs::read(&wal).unwrap();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 0xff;
+            fs::write(&wal, bytes).unwrap();
+        } else {
+            fs::write(&f.paths.db, "").unwrap();
+        }
+        fs::write(f.paths.data_dir.join("frag.db-journal"), "journal").unwrap();
+        let before = tree(&f.root());
+        f.plan().unwrap();
+        assert_same(&before, &tree(&f.root()), "plan");
+        f.reset(&f.backup(), || "reset".into()).unwrap();
+        let after = tree(&f.paths.data_dir);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let kept: Vec<_> = after.iter().filter(|(p, _)| p.to_str().unwrap().contains("/frag.db.v")
+                && p.to_str().unwrap().rsplit_once('.').unwrap().1.trim_start_matches(|c: char| c.is_ascii_digit()) == suffix).collect();
+            assert_eq!(kept.len(), 1, "{suffix}");
+            assert!(*kept[0].1 == before[&f.paths.data_dir.join(format!("frag.db{suffix}"))], "{suffix} {broken}");
+        }
+        assert!(!f.paths.db.exists());
+    }
+}
+
+#[test]
+fn a_backup_that_leads_back_is_none() {
+    let f = Fixture::new();
+    fs::create_dir(f.paths.data_dir.join("generated/empty")).unwrap();
+    let backup = f.backup();
+    for name in ["env/claude/skills", "generated/empty"] {
+        let copy = backup.join("data").join(name);
+        let aside = f.root().join("aside");
+        fs::rename(&copy, &aside).unwrap();
+        f.refused(&backup, name);
+        symlink(f.paths.data_dir.join(name), &copy).unwrap();
+        f.refused(&backup, name);
+        fs::remove_file(&copy).unwrap();
+        fs::rename(&aside, &copy).unwrap();
     }
     f.reset(&backup, || "reset".into()).unwrap();
-    assert!(!f.paths.db.exists() && !f.paths.data_dir.join(format!("snapshots/{OLD_CREW}.git")).exists());
+}
+
+#[test]
+fn an_active_home_is_known_under_any_spelling() {
+    let f = Fixture::new();
+    symlink(&f.paths.data_dir, f.root().join("alias")).unwrap();
+    fs::create_dir(f.root().join("x")).unwrap();
+    for home in [f.root().join("alias/env/claude"), f.root().join("x/../home/.local/share/frag/env/claude"), f.root().join("alias/env")] {
+        let paths = Paths::with_home(&f.paths.home).with_agent_root(AgentKind::Claude, home.clone());
+        let err = format!("{:#}", run(&paths, &f.hosts, true, None, false, &mut Vec::new(), || panic!("asked")).unwrap_err());
+        assert!(err.contains("in use or protected"), "{home:?}: {err}");
+    }
+    let mut paths = Paths::with_home(&f.paths.home);
+    paths.home = "home".into();
+    let err = run(&paths, &f.hosts, true, None, false, &mut Vec::new(), || panic!("asked")).unwrap_err();
+    assert!(err.to_string().contains("HOME"), "{err:#}");
+}
+
+#[test]
+fn what_the_backup_does_not_have_stays() {
+    let f = Fixture::new();
+    let backup = f.backup();
+    let env = f.paths.data_dir.join("env/claude");
+    let skills = f.paths.config_dir.join("skills");
+    let (place, linked, outside) = (env.clone(), skills.clone(), f.root().join("outside"));
+    let target = outside.clone();
+    // Later than the last check: a new version of a file, a new file, and a folder that becomes a link.
+    at(move |name| {
+        if name == "checked" {
+            fs::write(place.join("new"), "second version")?;
+            fs::rename(place.join("new"), place.join("settings.json"))?;
+            fs::write(place.join("projects/p/new.jsonl"), "new")?;
+            fs::rename(&linked, &target)?;
+            symlink(&target, &linked)?;
+        }
+        Ok(())
+    });
+    let out = f.reset(&backup, || "reset".into()).unwrap();
+    AT.set(None);
+    let kept = [aside(&f.paths.config_dir), aside(&f.paths.data_dir)].concat();
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    for path in &kept {
+        assert!(out.contains(path.to_str().unwrap()), "{path:?}: {out}");
+    }
+    let settings = kept.iter().find(|p| p.ends_with("env/claude/settings.json")).unwrap();
+    assert!(fs::read(settings).unwrap() == b"second version" && outside.join("one/SKILL.md").exists());
+    assert!(!env.exists() && !f.paths.db.exists() && skills.symlink_metadata().is_err());
+
+    // Another run has nothing to ask, but names them; it takes them once the backup has them, also as a copy of today.
     let again = f.reset(&backup, || panic!("nothing to ask")).unwrap();
-    assert!(again.contains("Nothing to reset."), "{again}");
+    assert!(again.contains(settings.to_str().unwrap()) && again.contains("Nothing to reset."), "{again}");
+    fs::copy(settings, backup.join("data/env/claude/settings.json")).unwrap();
+    let today = backup.join("data").join(kept[1].strip_prefix(&f.paths.data_dir).unwrap());
+    f.put(&today);
+    fs::copy(&kept[1], &today).unwrap();
+    f.reset(&backup, || "reset".into()).unwrap();
+    assert!(aside(&f.paths.data_dir).is_empty() && aside(&f.paths.config_dir).len() == 1);
+}
+
+#[test]
+fn hard_links_go_in_one_run() {
+    let f = Fixture::new();
+    let one = f.paths.data_dir.join("env/claude/settings.json");
+    for n in 0..4 {
+        fs::hard_link(&one, f.paths.data_dir.join(format!("env/claude/link{n}"))).unwrap();
+    }
+    f.reset(&f.backup(), || "reset".into()).unwrap();
+    assert!(!f.paths.data_dir.join("env").exists() && aside(&f.paths.data_dir).is_empty());
+}
+
+#[test]
+fn sockets_and_pipes_are_named_and_go() {
+    let f = Fixture::new();
+    let backup = f.backup();
+    let (socket, pipe) = (f.paths.data_dir.join("env/s.sock"), f.paths.data_dir.join("env/codex/pipe"));
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let out = f.reset(&backup, || "reset".into()).unwrap();
+    assert!(out.contains(socket.to_str().unwrap()) && out.contains(pipe.to_str().unwrap()), "{out}");
+    assert!(!f.paths.data_dir.join("env").exists() && aside(&f.paths.data_dir).is_empty());
+}
+
+#[test]
+fn a_refusal_names_the_link_and_the_folder() {
+    let f = Fixture::new();
+    let up = f.paths.home.join(".claude/up");
+    symlink(f.root(), &up).unwrap();
+    f.refused(&f.backup(), up.to_str().unwrap());
+    fs::remove_file(up).unwrap();
+    let locked = f.paths.home.join(".claude/locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let err = format!("{:#}", f.plan().unwrap_err());
+    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    assert!(err.contains("links") && err.contains(locked.to_str().unwrap()), "{err}");
+}
+
+/// Stops at every rename and at some of the deletions; the next run always ends as one that was never stopped.
+#[test]
+fn a_run_after_a_stop_ends_the_same() {
+    let names = |f: &Fixture| -> Vec<String> {
+        let digits = |p: &Path| p.strip_prefix(f.root()).unwrap().to_str().unwrap().split("v9.").map(|s| s.trim_start_matches(|c: char| c.is_ascii_digit())).collect();
+        tree(&f.root()).into_keys().map(|p| digits(&p)).collect()
+    };
+    let mut ends: Vec<Vec<String>> = Vec::new();
+    for stop in (0..26).chain((26..).step_by(11)) {
+        let f = Fixture::new();
+        let backup = f.backup();
+        let (mut left, reached) = (stop, std::rc::Rc::new(std::cell::Cell::new(false)));
+        let flag = reached.clone();
+        at(move |_| {
+            left -= 1;
+            flag.set(left < 0);
+            ensure!(left >= 0, "stopped here");
+            Ok(())
+        });
+        let first = f.reset(&backup, || "reset".into());
+        AT.set(None);
+        if reached.get() {
+            let err = format!("{:#}", first.unwrap_err());
+            assert!(err.contains("run it again") && err.contains("stopped here"), "{stop}: {err}");
+            f.reset(&backup, || "reset".into()).unwrap();
+        } else {
+            first.unwrap();
+        }
+        let kept: Vec<_> = children(&f.paths.data_dir).unwrap().into_iter().filter(|p| p.to_str().unwrap().contains("/frag.db")).collect();
+        assert!(kept.len() == 3 && kept.iter().all(|p| p.to_str().unwrap().starts_with(kept[0].to_str().unwrap())), "{stop}: {kept:?}");
+        ends.push(names(&f));
+        assert_eq!(ends.first(), ends.last(), "{stop}");
+        if !reached.get() {
+            assert!(stop > 40);
+            break;
+        }
+    }
 }

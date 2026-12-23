@@ -48,6 +48,10 @@ pub fn known() -> Colors {
     KNOWN.get().copied().unwrap_or_default()
 }
 
+/// Stands in for a terminal that said its colors.
+#[cfg(test)]
+pub(crate) fn pretend(colors: Colors) { let _ = KNOWN.set(colors); }
+
 fn rgb(reply: &[u8]) -> Option<[u8; 3]> {
     let mut parts = std::str::from_utf8(reply).ok()?.strip_prefix("rgb:")?.split('/');
     let mut result = [0; 3];

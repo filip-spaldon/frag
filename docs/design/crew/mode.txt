@@ -1,0 +1,26 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
+   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+   Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
+
+   Spustenie: node server.js, potom http://127.0.0.1:3210.
+
+   ✓ Executor  Codex   done           8 min   41k
+   ✓ Tester    Claude  done           2 min   12k
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+   ask     ask before every edit and command
+   edits   allow project edits, ask before commands
+ ❯ auto   (current)  allow known project work, ask outside
+   plan    read-only; refuse edits and commands
+   bypass  allow everything without asking (confirms first)
+ ❯
+ enter Choose   ↑↓ Select   esc Back

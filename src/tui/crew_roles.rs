@@ -67,13 +67,18 @@ fn or_default(value: &str) -> &str { if value.is_empty() { "default" } else { va
 pub(super) fn lines(rows: &[Row], sel: usize, width: usize) -> Vec<(Line<'static>, Option<usize>)> {
     let head = "Changes here are for this crew only. New crews take their roles from the settings.";
     let mut lines: Vec<_> = crew_talk::marked("", head, dim(), width, usize::MAX).into_iter().map(|line| (line, None)).collect();
+    lines.push((Line::default(), None));
+    let widest = |text: fn(&Row) -> usize| rows.iter().map(text).max().unwrap_or(0) + 2;
+    let (names, agents) = (widest(|row| row.name.chars().count()), widest(|row| row.def.agent.name().len()));
     for (at, row) in rows.iter().enumerate() {
         let (name, def) = (&row.name, &row.def);
-        lines.push((Line::default(), None));
         let mark = if at == sel { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
-        let mut title = vec![mark, Span::styled(crew_talk::role_name(name), if row.on { bold() } else { dim() }), Span::styled(" · ", dim()),
-            Span::styled(def.agent.name(), if row.on { theme::agent(def.agent) } else { dim() })];
-        if !row.on { title.push(Span::styled(" · off", warn())); }
+        let mut title = vec![mark, Span::styled(format!("{:<names$}", crew_talk::role_name(name)), if row.on { bold() } else { dim() }),
+            Span::styled(format!("{:<agents$}", def.agent.name()), if row.on { theme::agent(def.agent) } else { dim() })];
+        title.push(if row.on {
+            let spec = format!("model: {} · effort: {}", or_default(&def.model), or_default(&def.effort));
+            Span::raw(super::ui::head_fit(&spec, width.saturating_sub(2 + names + agents)))
+        } else { Span::styled("off", warn()) });
         let mut text = vec![Line::from(title)];
         match &row.next {
             Some(Some(next)) => text.extend(crew_talk::marked("    → ", &format!("{} · model: {} · effort: {}, once its work has ended",
@@ -81,16 +86,13 @@ pub(super) fn lines(rows: &[Row], sel: usize, width: usize) -> Vec<(Line<'static
             Some(None) => text.extend(crew_talk::marked("    → ", "off, once its work has ended", accent(), width, usize::MAX)),
             None => {}
         }
-        if row.on {
+        // The rest only of the chosen one, so that all roles are in sight.
+        if row.on && at == sel {
             let subagents = if def.subagents { "yes" } else { "no" };
-            let spec = format!("model: {} · effort: {} · own subagents: {subagents}", or_default(&def.model), or_default(&def.effort));
-            text.extend(crew_talk::marked("    ", &spec, theme::plain(), width, usize::MAX));
-            if name != COORDINATOR || !def.job.is_empty() {
-                let run = match def.run { RunRule::OnRequest => "on request", RunRule::AfterChanges => "after changes" };
-                let mut detail = format!("access: {} · run: {run}", def.access.as_str());
-                if !def.job.is_empty() { detail.push_str(&format!(" · {}", def.job)); }
-                text.extend(crew_talk::marked("    ", &detail, dim(), width, usize::MAX));
-            }
+            let run = match def.run { RunRule::OnRequest => "on request", RunRule::AfterChanges => "after changes" };
+            let work = if name == COORDINATOR { String::new() } else { format!("access: {} · run: {run} · ", def.access.as_str()) };
+            text.extend(crew_talk::marked("    ", &format!("{work}own subagents: {subagents}"), dim(), width, usize::MAX));
+            if !def.job.is_empty() { text.extend(crew_talk::marked("    ", &def.job, dim(), width, usize::MAX)); }
         }
         lines.extend(text.into_iter().map(|line| (line, Some(at))));
     }

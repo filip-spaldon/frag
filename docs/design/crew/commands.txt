@@ -1,24 +1,26 @@
- kvoty · default · auto                                ~/Projects/frag · dev +3
+ todo stranka · default · auto                                                       ~/app · master
 
- ❯ pridaj 5h, 7d a 3P 7d
-   Hotovo, crew ukazuje vsetky tri hodnoty. Testy presli.
-   ✓ Executor  Codex   7 files        6 min   41k
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
+   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+   Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
+
+   Spustenie: node server.js, potom http://127.0.0.1:3210.
+
+   ✓ Executor  Codex   done           8 min   41k
    ✓ Tester    Claude  done           2 min   12k
-   ✓ Reviewer  Agy     done           1 min    8k
 
 
 
 
 
 
-
-
+────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯ /mode     Change the crew's permission mode
    /roles    Show the crew's roles
    /changes  Show files changed by the crew
    /stop     Stop the running turn and drop waiting messages
-   /caveman  Terse caveman voice for replies
-   /release  Prepare changelog and release notes
    /review   Review the diff for bugs and risks
+   /release  Prepare changelog and release notes
  ❯ /
  enter Run   tab Complete   ↑↓ Select   esc Close

@@ -17,6 +17,8 @@ use std::path::{Component, Path, PathBuf};
 const MAX_LINKS: usize = 40;
 /// A longer command is never plain, so nobody waits for its paths to be looked up.
 const MAX_PLAIN: usize = 32 * 1024;
+/// The same with the files it brings along (`cat > x <<'EOF'`).
+const MAX_HERE: usize = 256 * 1024;
 /// Results of one glob, and folder entries looked at for all globs of a command.
 const MAX_MATCHES: usize = 1_000;
 const MAX_ENTRIES: usize = 20_000;
@@ -31,6 +33,8 @@ pub enum OwnedKind {
     Tool { server: String, name: String },
     Network(String),
     Delegate,
+    /// Load a skill, which can bring commands of its own: as little known as `Unknown`, but it has a name.
+    Skill(String),
     Unknown,
 }
 
@@ -50,7 +54,7 @@ impl OwnedRequest {
             OwnedKind::Tool { server, name } => Kind::Tool { server, name },
             OwnedKind::Network(target) => Kind::Network(target),
             OwnedKind::Delegate => Kind::Delegate,
-            OwnedKind::Unknown => Kind::Unknown,
+            OwnedKind::Skill(_) | OwnedKind::Unknown => Kind::Unknown,
         };
         Request { kind, cwd: &self.cwd, project, closed }
     }
@@ -374,6 +378,8 @@ struct Simple {
     words: Vec<Word>,
     /// Files other than /dev/null: whether it is written, and which.
     redirects: Vec<(bool, Word)>,
+    /// The text of a `<<`, which the shell hands over as it stands.
+    here: Option<String>,
     joint: Joint,
 }
 
@@ -394,28 +400,35 @@ struct Parser<'a> {
     lines: bool,
     length: usize,
     comments: Vec<(usize, usize)>,
+    /// Each `<<` of this line: its command, the word that ends its text, and whether that is quoted.
+    pending: Vec<(usize, String, bool)>,
+    /// Where these texts stand.
+    heres: Vec<(usize, usize)>,
+}
+
+fn without(text: &str, parts: &[(usize, usize)]) -> String {
+    let mut left = String::new();
+    let mut start = 0;
+    for &(from, to) in parts {
+        left.push_str(&text[start..from]);
+        start = to;
+    }
+    left + &text[start..]
 }
 
 /// The plain commands, or text for the fallback scan with any recognized comments removed.
 fn parse_plain(text: &str) -> Result<Vec<Simple>, String> {
-    if text.len() > MAX_PLAIN || text.chars().any(|c| c.is_control() && c != '\n') {
+    let odd = |text: &str| text.len() > MAX_PLAIN || text.chars().any(|c| c.is_control() && c != '\n');
+    if text.len() > MAX_HERE || !text.contains("<<") && odd(text) {
         return Err(text.to_owned());
     }
     let list = |text: &str, lines| {
-        let mut parser = Parser { rest: text, lines, length: text.len(), comments: Vec::new() };
-        parser.list(false).ok_or_else(|| {
-            let mut uncommented = String::new();
-            let mut start = 0;
-            for (from, to) in parser.comments {
-                uncommented.push_str(&text[start..from]);
-                start = to;
-            }
-            uncommented.push_str(&text[start..]);
-            uncommented
-        })
+        let mut parser = Parser { rest: text, lines, length: text.len(), comments: Vec::new(), pending: Vec::new(), heres: Vec::new() };
+        let commands = parser.list(false).ok_or_else(|| without(text, &parser.comments))?;
+        if odd(&without(text, &parser.heres)) { Err(text.to_owned()) } else { Ok(commands) }
     };
     // Codex sends every command as `/usr/bin/bash -lc '…'`; this one shell is taken off.
-    if let [Simple { words, redirects, joint: Joint::End | Joint::Break }] = &list(text, true)?[..]
+    if let [Simple { words, redirects, here: None, joint: Joint::End | Joint::Break }] = &list(text, true)?[..]
         && let ([shell, flag, script], []) = (&words[..], &redirects[..])
         && SHELLS.contains(&shell.text.as_str())
         && matches!(flag.text.as_str(), "-c" | "-lc")
@@ -432,7 +445,7 @@ fn parse_plain(text: &str) -> Result<Vec<Simple>, String> {
 /// only shows what it would do.
 pub(super) fn program_words(line: &str) -> Option<Vec<String>> {
     let commands = parse_plain(line).ok()?;
-    let [command @ Simple { joint: Joint::End | Joint::Break, .. }] = &commands[..] else { return None };
+    let [command @ Simple { here: None, joint: Joint::End | Joint::Break, .. }] = &commands[..] else { return None };
     let shows = ["--no-run", "--dry-run", "--list", "--collect-only", "--help", "--version", "-h", "-V"];
     if command.words.iter().any(|word| shows.contains(&word.text.as_str())) {
         return None;
@@ -443,7 +456,9 @@ pub(super) fn program_words(line: &str) -> Option<Vec<String>> {
 /// Whether the exit code of a line comes from commands that only read, wherever they read: a check that found
 /// nothing, not work that failed. What stands before the last `;` has no part in the exit code.
 pub(super) fn only_checks(line: &str, cwd: &Path) -> bool {
-    let (Ok(commands), Some(cwd)) = (parse_plain(line), resolve(Path::new(""), cwd)) else { return false };
+    // Where they read is no matter here, so any folder can stand for the home folder.
+    let line = line.replace(" ~/", " /home/");
+    let (Ok(commands), Some(cwd)) = (parse_plain(&line), resolve(Path::new(""), cwd)) else { return false };
     let Some((_, before)) = commands.split_last() else { return false };
     let start = before.iter().rposition(|command| matches!(command.joint, Joint::Break | Joint::Background)).map_or(0, |at| at + 1);
     let mut place = Place::new(cwd, "/".into(), &[]);
@@ -462,6 +477,44 @@ impl Parser<'_> {
         rest.is_some()
     }
 
+    /// `<<END`, up to the end of that word. Its text begins on the next line.
+    fn here(&mut self, command: usize) -> Option<()> {
+        self.rest = self.rest.trim_start_matches(' ');
+        let quote = ["'", "\""].into_iter().find(|quote| self.eat(quote));
+        let end = self.rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(self.rest.len());
+        let (name, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        if name.is_empty() || quote.is_some_and(|quote| !self.eat(quote)) || self.pending.iter().any(|(other, ..)| *other == command) {
+            return None;
+        }
+        self.pending.push((command, name.into(), quote.is_some()));
+        Some(())
+    }
+
+    /// Takes the texts of the `<<` of the line that has just ended.
+    fn heres(&mut self, commands: &mut [Simple]) -> Option<()> {
+        for (n, (command, name, quoted)) in std::mem::take(&mut self.pending).into_iter().enumerate() {
+            if n > 0 && !self.eat("\n") {
+                return None;
+            }
+            let from = self.length - self.rest.len();
+            let mut size = 0;
+            for line in self.rest.split_inclusive('\n') {
+                if line.strip_suffix('\n').unwrap_or(line) == name { break; }
+                size += line.len();
+            }
+            let (text, rest) = self.rest.split_at(size);
+            self.rest = rest.strip_prefix(name.as_str())?;
+            // Without quotes the shell puts variables and the output of commands into it.
+            if !quoted && text.contains(['$', '`', '\\']) {
+                return None;
+            }
+            commands.get_mut(command)?.here = Some(text.into());
+            self.heres.push((from, from + size));
+        }
+        Some(())
+    }
+
     /// Commands up to the end, or up to the `)` of a `<( )`.
     fn list(&mut self, nested: bool) -> Option<Vec<Simple>> {
         let mut commands: Vec<Simple> = Vec::new();
@@ -475,6 +528,9 @@ impl Parser<'_> {
             }
             let end = if nested { self.eat(")") } else { self.rest.is_empty() };
             if end {
+                if !self.pending.is_empty() {
+                    return None;
+                }
                 if !command.words.is_empty() {
                     commands.push(command);
                 } else if !command.redirects.is_empty()
@@ -493,10 +549,13 @@ impl Parser<'_> {
                 } else if token != "\n" || !command.redirects.is_empty() {
                     return None;
                 }
+                if token == "\n" {
+                    self.heres(&mut commands)?;
+                }
                 continue;
             }
             if self.eat("<(") {
-                let inner = if nested { return None } else { self.list(true)? };
+                let inner = if nested || !self.pending.is_empty() { return None } else { self.list(true)? };
                 let [inner] = <[Simple; 1]>::try_from(inner).ok()?;
                 if inner.joint != Joint::End {
                     return None;
@@ -504,6 +563,8 @@ impl Parser<'_> {
                 command.words.push(Word { text: "/dev/fd/63".into(), inner: Some(Box::new(inner)), ..Word::default() });
             } else if self.eat("2>&1") {
                 // Both outputs together: nothing to check.
+            } else if !self.rest.starts_with("<<<") && self.eat("<<") {
+                if nested { return None } else { self.here(commands.len())? }
             } else if let Some(arrow) = ["2>", "&>", ">>", ">", "<"].into_iter().find(|arrow| self.eat(arrow)) {
                 self.rest = self.rest.trim_start_matches(' ');
                 let file = self.word().filter(Word::fixed)?;
@@ -541,7 +602,7 @@ impl Parser<'_> {
                     let known = if c == '"' { body.replace("$?", "") } else { String::new() };
                     status |= c == '"' && known.len() < body.len();
                     // zsh would calculate `$?[…]`, and that can set a variable.
-                    if body.contains("$?[") && c == '"' || known.contains(['$', '`', '\\', '!']) || !self.lines && body.contains('\n') {
+                    if body.contains("$?[") && c == '"' || known.contains(['$', '`', '\\', '!']) || body.contains('\n') && !(self.lines && self.pending.is_empty()) {
                         return None;
                     }
                     odd |= c == '\'' && after.starts_with('\'');
@@ -757,6 +818,7 @@ const RULES: &[Rule] = &[
     first(|format| format.starts_with('+'), &[], read("date", Operands::Nothing, &["-u -R -I? -d= -r@ --utc \
         --iso-8601? --rfc-3339= --date= --reference@"])),
     read("which", Operands::Text, &["-a -s --all"]),
+    read("ss", Operands::Nothing, &["-l -t -u -x -n -p -a -4 -6 -H --listening --tcp --udp --numeric --processes --all --no-header"]),
     read("command -v", Operands::Lookup, &[]),
     first(jq_filter, &[], read("jq", Operands::Paths, &["-r -c -e -s -n -S -a -j -M -C -R --raw-output \
         --compact-output --exit-status --slurp --null-input --sort-keys --join-output --raw-input --tab --indent#"])),
@@ -1168,14 +1230,23 @@ impl Place {
     }
 
     fn command(mut self, text: &str) -> (Class, bool) {
+        let mut heres = Vec::new();
         let class = match parse_plain(text) {
-            Ok(commands) => match self.plain(&commands) {
-                Ok(class) if !self.odd.get() => class,
-                Ok(class) | Err(class) => {
-                    commands.iter().fold(class, |worst, command| worst.max(self.scan_simple(command, &[])))
+            Ok(commands) => {
+                heres.extend(commands.iter().filter_map(|command| command.here.clone()));
+                match self.plain(&commands) {
+                    Ok(class) if !self.odd.get() => class,
+                    Ok(class) | Err(class) => {
+                        commands.iter().fold(class, |worst, command| worst.max(self.scan_simple(command, &[])))
+                    }
                 }
-            },
+            }
             Err(text) => self.scan_text(&text),
+        };
+        // Next to a command that is not known, the text it brings along can be one too.
+        let class = match class {
+            Class::Read | Class::OwnTool | Class::Delegate | Class::EditInside | Class::CommandInside => class,
+            _ => heres.iter().fold(class, |worst, text| worst.max(self.scan_text(text))),
         };
         (class, self.edits.get())
     }
@@ -1183,7 +1254,7 @@ impl Place {
     /// The strictest class of allowed commands, or why they are not.
     fn plain(&mut self, mut commands: &[Simple]) -> Result<Class, Class> {
         let mut original = None;
-        if let [Simple { words, redirects, joint: Joint::And }, next @ ..] = commands
+        if let [Simple { words, redirects, here: None, joint: Joint::And }, next @ ..] = commands
             && let ([cd, folder], []) = (&words[..], &redirects[..])
             && cd.text == "cd"
             && folder.fixed()
@@ -1263,6 +1334,8 @@ impl Place {
         let redirects = command.redirects.iter().any(|(_, file)| file.odd || file.caret.is_some());
         self.note_odd(redirects || command.words.iter().any(|word| word.odd));
         let words = self.words(command)?;
+        // Any other program could take the text as commands.
+        refuse_if(command.here.is_some() && !matches!(&words[..], [program] if program.text == "cat"))?;
         let named = RULES.iter().find_map(|rule| Some((rule, rule.names(&words)?)));
         let (rule, count) = match (named, words.first()) {
             (Some(named), _) => named,
@@ -2131,6 +2204,34 @@ mod tests {
     }
 
     #[test]
+    fn a_file_written_from_the_command_line_is_an_edit() {
+        let (_dir, project) = sandbox();
+        let text = "'use strict';\n// all of /etc and ~/x: `rm -rf /` $(git push) \\\n\tfetch('/api');\n/* claude */\n";
+        let long = "const a = '/usr/bin'; // rm\n".repeat(2_000);
+        for line in [
+            format!("cat > src/app.js <<'EOF'\n{text}EOF"), format!("cat <<\"END\" > src/app.js\n{text}END\n"), format!("cat > src/app.js << 'EOF'\n{long}EOF"),
+            format!("mkdir -p public test && cat > package.json <<'EOF'\n{text}EOF\nprintf 'data/\\n' > .gitignore\ncat >> test/a.js <<'EOF'\n{text}EOF\nls test"),
+            "cat > a.txt <<EOF\nplain /etc/passwd\nEOF".into(), "cat > a.txt <<'A' && cat > b.txt <<'B'\nrm x\nA\nrm y\nB\nls".into(),
+        ] {
+            assert_eq!(classify(&command(&line, &project)), Class::EditInside, "{line:.200}");
+        }
+        assert_eq!(classify(&command("cat <<'EOF'\nrm x\nEOF", &project)), Class::Read);
+        // The text is not over, is changed by the shell, or goes to a program or a file that is not known.
+        for line in ["cat > a.txt <<'EOF'\nx\nEOF \nls", "cat > a.txt <<'EOF'", "cat > a.txt <<EOF\n$HOME\nEOF", "cat > a.txt <<-'EOF'\nx\nEOF", "bash <<'EOF'\nls\nEOF",
+            "python3 - <<'EOF'\nprint(1)\nEOF", "cat <<'EOF' | bash\nls\nEOF", "cat > a.txt <<'A' <<'B'\nx\nA\ny\nB", "cat <<'EOF'\nx\nEOF\nnobody-knows-this"] {
+            assert!(classify(&command(line, &project)) >= Class::Unclear, "{line}");
+        }
+        for line in ["cat > ../out.txt <<'EOF'\nx\nEOF", "cat > .git/hooks/pre-commit <<'EOF'\nx\nEOF"] {
+            assert!(classify(&command(line, &project)) >= Class::Outside, "{line}");
+        }
+        for line in ["bash <<'EOF'\ngit push\nEOF", "cat <<'EOF' | bash\ngit push\nEOF", "cat > a.txt <<'EOF'\nx\nEOF\nrm -r src", "cat > run.sh <<'EOF'\ngit push\nEOF\nbash run.sh",
+            "cat > a.txt <<'EOF'\nx\nEOF\nx\nclaude -p x", "cat > a.txt <<EOF\n$(git push)\nEOF"] {
+            assert_eq!(classify(&command(line, &project)), Class::Sensitive, "{line}");
+        }
+        assert_eq!(program_words("python3 - <<'EOF'\nx\nEOF"), None);
+    }
+
+    #[test]
     fn frag_and_the_agents_are_started_only_after_a_card() {
         assert_all(Class::Sensitive, &[
             "frag crew answer 12ab 3 crew", "frag", "frag crew new 'do it'", "frag crew say 12ab go", "frag setup", "frag rm 12ab", "frag reset",
@@ -2201,7 +2302,8 @@ mod tests {
     #[test]
     fn a_check_is_told_from_work_by_what_gives_the_exit_code() {
         let (_dir, project) = sandbox();
-        for line in ["ls /nonexistent/x", "make; ls -la /nonexistent/x 2>&1", "test -f a && grep x a", "cmp a ../b", "bash -lc 'make; ls x'"] {
+        for line in ["git status --short && git ls-files && node --version; ss -ltnp | grep -w 3210; ls ~/Work/x ~/Work/y 2>&1; which chromium firefox",
+            "ls /nonexistent/x", "make; ls -la /nonexistent/x 2>&1", "test -f a && grep x a", "cmp a ../b", "bash -lc 'make; ls x'"] {
             assert!(only_checks(line, &project), "{line}");
         }
         for line in ["set -e; cargo test; ls target", "cargo test || exit 1\ngrep -c x y", "exec make; ls", "trap x EXIT; ls y", "./own; ls x",
@@ -2471,7 +2573,7 @@ mod tests {
             "> a",
             "cat {a,b}",
             "echo {1..3}",
-            "cat <<EOF\nx\nEOF",
+            "cat <<EOF\n$x\nEOF",
             "cat <<< x",
             "(ls)",
             "ls [ab]*",

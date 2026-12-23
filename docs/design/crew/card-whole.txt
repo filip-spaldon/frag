@@ -1,0 +1,20 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+  ! Executor (Codex) wants to run a command outside the project:
+    curl -s http://127.0.0.1:3210/api/todos | node -e 'const s = require("fs").readFileSync(0,
+    "utf8"); console.log(JSON.parse(s).length); const s = require("fs").readFileSync(0, "utf8");
+    console.log(JSON.parse(s).length); const s = require("fs").readFileSync(0, "utf8");
+    console.log(JSON.parse(s).length); const s = require("fs").readFileSync(0, "utf8");
+    console.log(JSON.parse(s).length); const s = require("fs").readFileSync(0, "utf8");
+    console.log(JSON.parse(s).length); const s = require("fs").readFileSync(0, "utf8");
+    console.log(JSON.parse(s).length); const s = require("fs").readFileSync(0, "utf8");
+    console.log(JSON.parse(s).length); const s = require("fs").readFileSync(0, "utf8");
+    console.log(JSON.parse(s).length); const s = require("fs").readFileSync(0, "utf8");
+    console.log(JSON.parse(s).length); '
+    1 once · 2 until the crew ends · 3 no, say why
+
+
+
+
+
+ ↑↓ Scroll   esc Back

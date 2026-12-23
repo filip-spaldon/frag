@@ -53,6 +53,12 @@ sessions over. Update `frag-server` first, then join each workspace again.
   `frag server init` writes them for a new server.
 
 ### Changed
+- **New look of the crew window.** Your messages stand on a soft background of their own, answers, roles and notices have
+  room between them, and a rule separates the line you write in. The list "Open" is now "Not finished": short points
+  without repeated words, one line once you have gone on. What roles run in the background has a row; `enter` shows
+  its output, `x` stops it.
+- A role that writes a project file with `cat > file <<'EOF'` no longer causes a wrong "outside the project" question, a
+  question about a skill names the skill, and looking for programs that are not installed no longer counts as a failure.
 - frag reads the agents' own homes (the active Omarchy account, else `~/.claude`, `~/.codex`, `~/.gemini`) instead of
   private copies. Only sessions used since the new database are listed; `frag import` lists and brings older ones.
 - Settings → Instructions edits `~/.agents/AGENTS.md`.

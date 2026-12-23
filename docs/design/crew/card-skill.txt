@@ -1,0 +1,20 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
+   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+   ◐ Executor  Codex  works          8 min   41k
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ! Executor (Codex) wants to load a skill:
+   frontend-design:frontend-design
+   1 once · 3 no, say why
+ ❯
+ enter Whole question   / Commands   ↑ Select   shift+tab Mode   ctrl+] List

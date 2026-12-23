@@ -362,7 +362,11 @@ impl CrewWindow {
             Page::Talk if self.refusing.is_some() => vec![hint("enter", "Refuse", 0), hint("esc", "Back", 0)],
             Page::Talk if self.selected.is_some() => {
                 let mut keys = vec![hint("enter", "Details", 0), hint("c", "Changes", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)];
-                if matches!(self.selected, Some(Item::Open(_))) { keys.insert(0, hint("x", "Dismiss", 0)); }
+                match self.selected {
+                    Some(Item::Open(_)) => keys.insert(0, hint("x", "Dismiss", 0)),
+                    Some(Item::Task(_)) => keys.insert(0, hint("x", "Stop it", 0)),
+                    _ => {}
+                }
                 keys
             }
             Page::Talk => {
@@ -949,6 +953,11 @@ impl App {
                 window.selected = None;
                 self.send_crew(Some(Command::Dismiss(job)));
             }
+            KeyCode::Char('x') if plain && let Some(Item::Task(at)) = window.selected => {
+                window.selected = None;
+                let stop = window.view.tasks.get(at).map(|task| Command::StopTask { role: task.role.clone(), task: task.native_id.clone() });
+                self.send_crew(stop);
+            }
             _ => {
                 window.selected = None;
                 window.input.key_line(k);
@@ -1113,7 +1122,12 @@ fn draw_text(f: &mut Frame, area: Rect, window: &mut CrewWindow, lines: Vec<Line
     let (Page::Detail(_, top) | Page::Changes(_, top)) = &mut window.page else { return };
     *top = (*top).min(end);
     selection::register(Region::Crew, area, *top, Document::lines(&lines).into());
-    f.render_widget(Paragraph::new(lines.into_iter().skip(*top).take(window.height).collect::<Vec<_>>()), area);
+    for (y, line) in lines.into_iter().skip(*top).take(window.height).enumerate() {
+        let row = mouse::row(area, y);
+        // A background goes to both edges.
+        if line.style.bg.is_some() { f.render_widget(ratatui::widgets::Block::new().style(line.style), Rect { x: row.x - 1, width: row.width + 2, ..row }); }
+        f.render_widget(Paragraph::new(line), row);
+    }
 }
 
 fn draw_roles(f: &mut Frame, area: Rect, window: &mut CrewWindow) {
@@ -1186,7 +1200,8 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     if height >= 12 {
         let kept = window.post.kept.len();
         if kept > 0 { below.push(Line::styled(format!("   {} not sent: back here once the line is empty", ui::plural(kept, "text", "texts")), dim())); }
-        below.insert(0, Line::default());
+        let asks = window.asks().is_some() && window.mode_picker.is_none() && !window.slash_visible();
+        below.insert(0, Line::styled("─".repeat(width), if asks { warn() } else { theme::line() }));
     }
     let [talk, card, line] = Layout::vertical([Constraint::Min(1), Constraint::Length(below.len() as u16), Constraint::Length(input_rows as u16)]).areas(area);
     // The last row of a card names its keys.
@@ -1233,6 +1248,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         let chosen = row.item.is_some() && row.item == window.selected;
         let mut line = row.line;
         line.spans.insert(0, if chosen { Span::styled("▌", accent()) } else { Span::raw(" ") });
+        if line.style.bg.is_some() { f.render_widget(ratatui::widgets::Block::new().style(line.style), area); }
         f.render_widget(Paragraph::new(line), area);
     }
 }

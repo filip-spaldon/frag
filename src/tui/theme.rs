@@ -1,5 +1,5 @@
 //! Styles and text formats of the TUI.
-//! Uses the terminal ANSI palette. With `NO_COLOR` set, only text modifiers remain.
+//! Uses the terminal ANSI palette, but for the soft background of `chat_user`. With `NO_COLOR` set, only text modifiers remain.
 
 use crate::model::AgentKind;
 use std::sync::OnceLock;
@@ -64,6 +64,27 @@ pub fn removed() -> Style {
 /// The user's messages.
 pub fn you() -> Style {
     fg(Color::Green).add_modifier(Modifier::BOLD)
+}
+/// Behind the user's own words in a crew: the terminal's background, a little lighter or darker. Without a color
+/// where the terminal does not say its own or shows only 16.
+pub fn chat_user() -> Style {
+    static BAND: OnceLock<Style> = OnceLock::new();
+    *BAND.get_or_init(|| {
+        let var = |name| std::env::var(name).unwrap_or_default().to_ascii_lowercase();
+        let (term, color) = (var("TERM"), var("COLORTERM"));
+        let exact = color.contains("truecolor") || color.contains("24bit") || term.contains("direct") || term.contains("truecolor");
+        let [_, background, _] = crate::host::colors::known().0;
+        background.filter(|_| colored() && exact).map_or(Style::new(), |rgb| Style::new().bg(soft(rgb)))
+    })
+}
+/// The user's own words: bold where no background marks them.
+pub fn chat_text() -> Style {
+    if chat_user().bg.is_some() { plain() } else { bold() }
+}
+fn soft(rgb: [u8; 3]) -> Color {
+    let light = rgb.iter().zip([0.299, 0.587, 0.114]).map(|(v, part)| f32::from(*v) * part).sum::<f32>() >= 127.5;
+    let [r, g, b] = rgb.map(|v| (0.89 * f32::from(v) + if light { 0.0 } else { 0.11 * 255.0 }).round() as u8);
+    Color::Rgb(r, g, b)
 }
 pub fn agent(a: AgentKind) -> Style {
     fg(match a {
@@ -226,6 +247,13 @@ mod tests {
         assert_eq!(last_active(ago(Duration::days(10)), n), "Nov 18");
         assert_eq!(last_active(ago(Duration::days(400)), n), "Oct 24, 2025");
         assert_eq!(last_active(None, n), "–");
+    }
+
+    #[test]
+    fn the_soft_background_stays_near_the_terminals_own() {
+        assert_eq!(soft([35, 34, 31]), Color::Rgb(59, 58, 56));
+        assert_eq!(soft([250, 250, 250]), Color::Rgb(223, 223, 223));
+        assert_eq!(chat_user(), Style::new(), "no terminal was asked in a test");
     }
 
     #[test]

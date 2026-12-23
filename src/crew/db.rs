@@ -279,7 +279,7 @@ pub struct Task {
     pub state: TaskState,
     pub tail: String,
     /// It ended in the turn that started it.
-    in_turn: bool,
+    pub(crate) in_turn: bool,
     /// frag could not stop it before its agent ended.
     pub(crate) may_run: bool,
 }

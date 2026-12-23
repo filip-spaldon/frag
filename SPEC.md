@@ -590,8 +590,18 @@ with `"continue a teammate's session with an agent first, then start a crew in i
 **Crew window** (`src/tui/crew_window.rs`, screens in `docs/design/crew/`). A conversation: the user's messages, one answer
 of the crew to each, and the roles only as lines below it with frag's own status, time and tokens. Progress texts, reports
 and commands are behind `enter` (a turn, a job or an open item, chosen with `↑↓` or the mouse); a role's own word on its
-job stands there beside frag's status. What a job or the Coordinator left open stays listed at the end until it is solved or
-dismissed with `x`.
+job stands there beside frag's status.
+
+- **Look.** The user's messages stand on a soft background from edge to edge: the terminal's own (OSC 11), 11 % lighter or
+  darker (`theme::chat_user`). Where the terminal does not say its background, shows no exact colors or `NO_COLOR` is
+  set, they are bold instead. An empty row stands between message, answer, notices and role lines; a role's agent, status, time and
+  tokens are dim. A rule stands above the input line, in the color of a warning while a question waits. In the detail
+  each speaker, and in the changes each group, has a head with a rule. An empty crew says how to begin.
+- **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
+  not do) is listed at the end, at most three points a job with a row each, until it is solved or dismissed with `x`. Once the user has
+  written again, one line with the number of points reminds of it; `enter` shows them all.
+- **In the background**: each task that still runs has a line `↻ command` with its role and time, whichever message it
+  was started for. `enter` shows its command and last output, `x` stops it.
 
 - `enter` sends; with an empty line it lets a paused or stopped crew go on, else shows the whole question or the last
   turn. `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
@@ -1636,7 +1646,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
   - **Commands** are allowed only if the whole text is in a small plain grammar and every program,
     option and operand is in a table; frag does not imitate a shell. The grammar: words of plain
     characters, `'…'`, `"…"` without expansion, `*` and `?`, unquoted `#` comments at a word boundary
-    up to newline, trailing `;`, joined by `&&`, `||`, `;`, `|` and newlines;
+    up to newline, trailing `;`, a here-document of `cat` (the end word quoted, or a text without `$`, backticks and
+    backslashes; up to 256 KiB; the text is content, not commands), joined by `&&`, `||`, `;`, `|` and newlines;
     `2>&1`, output to `/dev/null`, `< file`, `<( one reading command )`; `> file` and `>> file` count as
     an edit of that file. One outer `bash|sh|zsh -c|-lc` is taken off, `cd <folder> &&` counts only at
     the start (parts after `;`, newline, `||`, or `&` are judged in both folders and take the strictest
@@ -1674,7 +1685,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
     `frag-crew` are `OwnTool`. `memory_write` and every unknown name are `Outside`.
     Claude's `Agent` is `Delegate` only with the fields `description`, `prompt`, `subagent_type`, `model`, `effort` and
     `run_in_background`; another one, such as `isolation`, makes it an unknown request. `Glob` reads where its pattern begins.
-  - Unknown requests are `Unclear` and never allowed outside `bypass`; in `auto` they are a card.
+  - Unknown requests are `Unclear` and never allowed outside `bypass`; in `auto` they are a card. Loading a skill is one of
+    them, but its card names the skill.
     `Access::Read` refuses everything except `Read`, `OwnTool` and `Delegate` in every mode, `bypass`
     included. `Access::Tests` limits edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,
     `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*_tests.rs`); other edits, and every edit made by a

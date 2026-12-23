@@ -1,6 +1,7 @@
 //! What the crew changed, over all its turns: files with their diff and undo, and moved refs.
 
 use super::crew_detail::made;
+use super::crew_talk::ruled;
 use super::theme::{self, accent, bold, dim, warn};
 use super::ui::{plural, spread, truncate_left};
 use crate::cli::plain as printable;
@@ -26,7 +27,7 @@ struct File {
 }
 
 #[derive(Clone, Copy)]
-enum Row { Title(&'static str), File(usize), Fold(usize), Ref(usize) }
+enum Row { Gap, Title(&'static str, usize), File(usize), Fold(usize), Ref(usize) }
 
 /// A diff on the screen, with what `y` brings back.
 pub(super) struct Diff {
@@ -99,10 +100,14 @@ impl Changes {
         for (place, title) in [(Place::Project, "Project"), (Place::Outside, "Outside the project"), (Place::Also, "")] {
             let files: Vec<usize> = (0..self.files.len()).filter(|&at| self.files[at].place == place).collect();
             if files.is_empty() { continue; }
-            rows.push(if place == Place::Also { Row::Fold(files.len()) } else { Row::Title(title) });
+            if !rows.is_empty() { rows.push(Row::Gap); }
+            rows.push(if place == Place::Also { Row::Fold(files.len()) } else { Row::Title(title, files.len()) });
             if place != Place::Also || self.unfolded { rows.extend(files.into_iter().map(Row::File)); }
         }
-        if !self.refs.is_empty() { rows.push(Row::Title("Refs")); }
+        if !self.refs.is_empty() {
+            if !rows.is_empty() { rows.push(Row::Gap); }
+            rows.push(Row::Title("Refs", 0));
+        }
         rows.extend((0..self.refs.len()).map(Row::Ref));
         rows
     }
@@ -143,7 +148,10 @@ impl Changes {
 
     fn text(&self, turn: i64, path: &Path) -> Result<Vec<Line<'static>>> {
         let text = self.recorder.diff(Some(turn), Some(path), 0, DIFF + 1)?;
-        let mut lines: Vec<Line> = text.lines().map(|line| {
+        // The title names the file.
+        let names = |line: &&str| ["diff --git ", "index ", "--- ", "+++ "].iter().any(|start| line.starts_with(start));
+        let first = text.lines().take_while(|line| !line.starts_with("@@")).count();
+        let mut lines: Vec<Line> = text.lines().enumerate().filter(|(at, line)| *at >= first || !names(line)).map(|(_, line)| {
             let style = match line.as_bytes().first() {
                 Some(b'+') if !line.starts_with("+++") => theme::added(),
                 Some(b'-') if !line.starts_with("---") => theme::removed(),
@@ -183,7 +191,11 @@ impl Changes {
             let choice = choices.iter().position(|(at, _)| *at == n);
             let mark = if choice.is_some() && n == chosen { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
             let line = match row {
-                Row::Title(title) => Line::styled(title, bold()),
+                Row::Gap => Line::default(),
+                Row::Title(title, files) => {
+                    let count = if files > 0 { plural(files, "file", "files") } else { String::new() };
+                    ruled(vec![Span::styled(title, bold())], &count, width)
+                }
                 Row::Fold(files) => Line::from(vec![mark,
                     Span::raw(format!("{} {} also changed", if self.unfolded { "▾" } else { "▸" }, plural(files, "file", "files")))]),
                 Row::Ref(at) => {

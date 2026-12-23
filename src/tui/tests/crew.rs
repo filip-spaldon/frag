@@ -174,23 +174,28 @@ fn open_items_stay_visible() {
     c.job(1, "tester", JobState::Partial, Some(report(Outcome::Done, "", &["the README"])));
     c.job(2, "executor", JobState::Partial, Some(report(Outcome::Done, "", &["the changelog"])));
     c.answers(turn, "Nearly done.");
-    assert!(c.see(100, 30).contains("Tester: not done: the README"));
-    // Also under later answers.
+    let out = c.see(100, 30);
+    assert!(out.contains("! Not finished · Tester · ↑ to read or dismiss") && out.contains("- the README"), "{out}");
+    // Under later answers a line reminds of them.
     let turn = c.asks("something else");
     c.answers(turn, "Sure.");
     let out = c.see(100, 30);
-    let item = out.find("Tester: not done: the README").expect("open item");
-    assert!(item > out.find("Sure.").unwrap() && out.contains("Executor: not done: the changelog"), "{out}");
+    let item = out.find("! Not finished: 1 point · Tester").expect("open item");
+    assert!(item > out.find("Sure.").unwrap() && out.contains("! Not finished: 1 point · Executor") && !out.contains("the README"), "{out}");
     // Solved.
     db::set_report(&c.runner.conn, &c.sid, 2, &report(Outcome::Done, "", &[])).unwrap();
     let out = c.see(100, 30);
-    assert!(!out.contains("the changelog") && out.contains("the README"), "{out}");
-    // Dismissed.
+    assert!(!out.contains("· Executor") && out.contains("· Tester"), "{out}");
+    // All of it is behind its line.
     c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    assert!(c.see(100, 30).contains("- the README"));
+    c.key(KeyCode::Esc);
+    // Dismissed.
     c.press('x');
     assert_eq!(c.told(), Command::Dismiss(1));
     db::dismiss(&c.runner.conn, &c.sid, 1).unwrap();
-    assert!(!c.see(100, 30).contains("the README"));
+    assert!(!c.see(100, 30).contains("Not finished"));
 }
 
 #[test]
@@ -889,8 +894,10 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     type_str(&mut c.f.app, "/roles");
     c.key(KeyCode::Enter);
     let out = c.see(80, 24);
-    assert!(["Coordinator", "Claude", "Executor", "Codex", "gpt-6", "high", "own subagents: yes", "own subagents: no"]
+    assert!(["Coordinator", "Claude", "Executor", "Codex", "gpt-6", "high", "own subagents: yes"]
         .iter().all(|needle| out.contains(needle)), "{out}");
+    for _ in 0..2 { c.key(KeyCode::Down); }
+    assert!(c.see(80, 24).contains("own subagents: no"));
     c.key(KeyCode::Esc);
 
     // /changes opens the changes view.
@@ -1079,7 +1086,7 @@ fn roles_change_agent_model_and_effort() {
     let out = c.see(100, 40);
     assert!(out.contains("▌ Coordinator") && out.contains("for this crew only") && out.contains("enter Change") && !out.contains("Turn off"), "{out}");
     c.key(KeyCode::Down);
-    assert!(c.see(100, 40).contains("▌ Executor · Codex"));
+    assert!(c.see(100, 40).contains("▌ Executor     Codex   model: default"));
     c.key(KeyCode::Enter);
     let out = c.see(100, 40);
     assert!(out.contains("executor · crew default (only this one)") && out.contains("Save"), "{out}");
@@ -1098,7 +1105,7 @@ fn roles_change_agent_model_and_effort() {
     // The runner keeps it until the role has ended its work.
     save(&c, None, json!({"next_roles": {"executor": role}}));
     let out = c.see(100, 40);
-    assert!(out.contains("▌ Executor · Codex") && out.contains("→ Claude · model: opus · effort: high, once its work has ended"), "{out}");
+    assert!(out.contains("▌ Executor     Codex") && out.contains("→ Claude · model: opus · effort: high, once its work has ended"), "{out}");
     // Saved without a change it sends nothing.
     c.key(KeyCode::Enter);
     c.key(KeyCode::Enter);
@@ -1122,7 +1129,7 @@ fn roles_turn_off_and_on_but_not_the_coordinator() {
     let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder: None, runtime: json!({"off_roles": {"tester": tester}}) };
     db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
     let out = c.see(100, 40);
-    assert!(out.contains("▌ Tester · Claude · off") && out.contains("x Turn on"), "{out}");
+    assert!(out.contains("▌ Tester       Claude  off") && out.contains("x Turn on"), "{out}");
     c.press('x');
     assert_eq!(c.told(), Command::SetRole { name: "tester".into(), role: Some(tester) });
 }
@@ -1160,4 +1167,224 @@ fn the_chosen_role_is_in_sight_at_every_size() {
         assert!(out.contains("Agent") && out.contains("esc Back"), "{w}x{h}: {out}");
         c.key(KeyCode::Esc);
     }
+}
+
+fn serves(c: &Crew) -> i64 {
+    let task = json!({"background_task": {"id": "b1", "command": {"line": "npm run dev"}}, "task_tail": "listening on http://127.0.0.1:3000\n"});
+    c.write(Entry::new(Kind::Tool, "").role("executor").with(task))
+}
+
+#[test]
+fn what_runs_in_the_background_shows_its_output_and_can_be_stopped() {
+    let mut c = crew();
+    let turn = c.asks("start the server");
+    let start = serves(&c);
+    c.answers(turn, "It runs on port 3000.");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    let out = c.see(100, 30);
+    assert!(out.contains("↻ npm run dev  Executor · in the background"), "{out}");
+    c.key(KeyCode::Up);
+    assert!(c.see(100, 30).contains("x Stop it"));
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 30);
+    assert!(out.contains("$ npm run dev") && out.contains("works · ") && out.contains("listening on"), "{out}");
+    db::update_task_tail(&c.runner.conn, &c.sid, start, "GET / 200\n").unwrap();
+    assert!(c.see(100, 30).contains("GET / 200"));
+    c.key(KeyCode::Esc);
+    c.press('x');
+    assert_eq!(c.told(), Command::StopTask { role: "executor".into(), task: "b1".into() });
+    c.write(Entry::new(Kind::ToolEnd, "").role("executor").with(json!({"background_ended": "b1", "ok": true})));
+    assert!(!c.see(100, 30).contains("in the background"));
+}
+
+/// Every screen of a crew as it is drawn, for `docs/design/crew`: the cells with their colors, one file each in
+/// `FRAG_SCREENS`. Run it alone with `COLORTERM=truecolor`.
+#[test]
+#[ignore = "writes the reference screens"]
+fn screens() {
+    let Some(to) = std::env::var_os("FRAG_SCREENS").map(PathBuf::from) else { return };
+    crate::host::colors::pretend(crate::host::Colors([None, Some([0x23, 0x22, 0x1f]), None]));
+    let shoot = |c: &mut Crew, name: &str, w: u16, h: u16| {
+        // Times, tokens and tasks as of real work.
+        c.runner.conn.execute_batch("UPDATE crew_jobs SET started_at=COALESCE(ended_at,CAST(unixepoch('subsec')*1000 AS INTEGER))-CASE role WHEN 'executor' THEN 480000 ELSE 130000 END;
+            UPDATE crew_jobs SET facts_json=replace(facts_json,'40000','11000') WHERE role='tester';
+            UPDATE crew_events SET text=CASE role WHEN 'executor' THEN 'Create the server, the page and the tests in this folder.' ELSE 'Run the tests and try the API.' END WHERE kind='job';").unwrap();
+        look(&mut c.f.app);
+        let buffer = render_buffer(&mut c.f.app, w, h);
+        let rows: Vec<Vec<Value>> = buffer.content.chunks_exact(usize::from(w)).map(|row| {
+            let mut runs: Vec<(String, String, String, u16)> = Vec::new();
+            for cell in row {
+                let (fg, bg, how) = (format!("{:?}", cell.fg), format!("{:?}", cell.bg), cell.modifier.bits());
+                match runs.last_mut() {
+                    Some(run) if (&run.1, &run.2, run.3) == (&fg, &bg, how) => run.0.push_str(cell.symbol()),
+                    _ => runs.push((cell.symbol().into(), fg, bg, how)),
+                }
+            }
+            runs.into_iter().map(|run| json!(run)).collect()
+        }).collect();
+        std::fs::write(to.join(format!("{name}.json")), json!({"w": w, "h": h, "rows": rows}).to_string()).unwrap();
+    };
+    const FIRST: &str = "Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov, REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.";
+    let empty = || {
+        let c = crew();
+        c.runner.conn.execute("DELETE FROM crew_events", []).unwrap();
+        c.runner.rename_session(&c.sid, "todo stranka").unwrap();
+        let sid = c.sid.clone();
+        let mut c = c;
+        c.f.app.show_crew(&sid, false);
+        c
+    };
+    let does = |c: &mut Crew, state| { db::set_state(&c.runner.conn, &c.sid, state).unwrap(); c.f.app.poll_running(); };
+    // The first message with two jobs; `left`: the Tester left something.
+    let done = |c: &mut Crew, left: &[&str]| {
+        let turn = c.asks(FIRST);
+        c.write(Entry::new(Kind::Said, "Pozriem projekt a zadam to Executorovi.").role("coordinator").parent(turn));
+        c.job(1, "executor", JobState::Done, Some(report(Outcome::Done, "Server, stranka a testy su hotove.", &[])));
+        let work = c.turn("executor", Some(1), json!({}));
+        c.write(Entry::new(Kind::Command, "node --test").role("executor").job(Some(1)).parent(work).with(json!({"exit": 0})));
+        c.write(Entry::new(Kind::Result, "Server, stranka a testy su hotove.").role("executor").job(Some(1)).with(json!({"status": "done", "open": []})));
+        c.job(2, "tester", if left.is_empty() { JobState::Done } else { JobState::Partial }, Some(report(if left.is_empty() { Outcome::Done } else { Outcome::Partial }, "API je overene.", left)));
+        let check = c.turn("tester", Some(2), json!({}));
+        c.write(Entry::new(Kind::Command, "node --test").role("tester").job(Some(2)).parent(check).with(json!({"exit": 0})));
+        c.write(Entry::new(Kind::Result, "API je overene.").role("tester").job(Some(2)).with(json!({"status": "done", "open": []})));
+        c.answers(turn, "Todo appka je hotova: `node --test` preslo 16/16 a API reaguje spravne.\n\nSpustenie: `node server.js`, potom http://127.0.0.1:3210.");
+        turn
+    };
+    const LEFT: [&str; 2] = ["Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie", "Kontrast textu na tlacidlach"];
+    let ask = |c: &Crew, kind| {
+        let request = OwnedRequest { kind, cwd: c.folder.clone(), agent_note: None };
+        db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "x".into(), lasting: !matches!(request.kind, OwnedKind::Skill(_)), request }).unwrap()
+    };
+
+    let mut c = empty();
+    does(&mut c, db::State::Idle);
+    shoot(&mut c, "new", 100, 18);
+    let turn = c.asks(FIRST);
+    c.job(1, "executor", JobState::Runs, None);
+    does(&mut c, db::State::Works);
+    shoot(&mut c, "works", 100, 20);
+    let kinds = [("card-command", OwnedKind::Command("cargo install --offline --locked --path .".into())), ("card-edit", OwnedKind::Edit(vec!["/etc/hosts".into()])),
+        ("card-skill", OwnedKind::Skill("frontend-design:frontend-design".into())), ("card-network", OwnedKind::Network("https://example.com/api".into()))];
+    for (name, kind) in kinds {
+        let card = ask(&c, kind);
+        does(&mut c, db::State::NeedsYou);
+        shoot(&mut c, name, 100, 20);
+        if name == "card-command" {
+            shoot(&mut c, "narrow", 50, 24);
+            std::thread::sleep(Duration::from_millis(310));
+            c.press('3');
+            type_str(&mut c.f.app, "najprv spusti testy");
+            shoot(&mut c, "card-refuse", 100, 20);
+            c.key(KeyCode::Esc);
+        }
+        db::settle(&c.runner.conn, card, None).unwrap();
+    }
+    let reset = Some(crate::model::now_ms() + 5_000_000);
+    let cards = [("card-quota", Card::Quota { until: reset, hits: 1, agent: None }), ("card-rounds", Card::Rounds),
+        ("card-quota-warning", Card::QuotaWarning { job: 1, agent: AgentKind::Codex, alternative: Some(AgentKind::Claude), label: "Weekly".into(), percent: 0.93, reset })];
+    for (name, card) in cards {
+        let id = db::add_card(&c.runner.conn, &c.sid, "executor", 0, &card).unwrap();
+        shoot(&mut c, name, 100, 20);
+        db::settle(&c.runner.conn, id, None).unwrap();
+    }
+    does(&mut c, db::State::Paused);
+    shoot(&mut c, "paused", 100, 20);
+    c.answers(turn, "Server a stranka su hotove, testy este nie.");
+    c.write(Entry::new(Kind::Error, "The Claude process ended: exit 1").role("coordinator").parent(turn));
+    db::set_state(&c.runner.conn, &c.sid, db::State::Works).unwrap();
+    c.write(Entry::new(Kind::User, "pridaj aj tmavy rezim"));
+    shoot(&mut c, "waiting", 100, 20);
+    ask(&c, OwnedKind::Command("rm -r data".into()));
+    ask(&c, OwnedKind::Command("npm install".into()));
+    let long = format!("curl -s http://127.0.0.1:3210/api/todos | node -e '{}'", "const s = require(\"fs\").readFileSync(0, \"utf8\"); console.log(JSON.parse(s).length); ".repeat(9));
+    does(&mut c, db::State::NeedsYou);
+    shoot(&mut c, "cards", 100, 20);
+    c.runner.conn.execute("UPDATE crew_inbox SET status='done' WHERE kind='card'", []).unwrap();
+    ask(&c, OwnedKind::Command(long));
+    shoot(&mut c, "card-long", 100, 20);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "card-whole", 100, 20);
+
+    let mut c = empty();
+    done(&mut c, &[]);
+    does(&mut c, db::State::Idle);
+    shoot(&mut c, "chat", 100, 22);
+    save(&c, None, json!({"coordinator_commands": [{"name": "review", "about": "Review the diff for bugs and risks"}, {"name": "release", "about": "Prepare changelog and release notes"}]}));
+    c.press('/');
+    shoot(&mut c, "commands", 100, 26);
+    c.key(KeyCode::Esc);
+    c.key(KeyCode::Backspace);
+    type_str(&mut c.f.app, "/mode");
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "mode", 100, 26);
+    c.key(KeyCode::Esc);
+    for _ in 0..2 { c.key(KeyCode::BackTab); }
+    shoot(&mut c, "bypass", 100, 22);
+    c.key(KeyCode::Esc);
+
+    serves(&c);
+    shoot(&mut c, "background", 100, 22);
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "detail-background", 100, 16);
+
+    let mut c = empty();
+    done(&mut c, &LEFT);
+    does(&mut c, db::State::Idle);
+    shoot(&mut c, "not-finished", 100, 24);
+    let turn = c.asks("ako to cele spustim?");
+    c.answers(turn, "```\ncd ~/Work/todo\nnode server.js\n```\nPotom otvor http://127.0.0.1:3210. Server zastavis cez Ctrl+C.");
+    let turn = c.asks("vyzera to dobre");
+    c.answers(turn, "Super. Zmeny ostavaju necommitnute, ako si chcel.");
+    shoot(&mut c, "later", 100, 32);
+    c.key(KeyCode::Up);
+    shoot(&mut c, "selected", 100, 32);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "detail-job", 100, 24);
+    c.key(KeyCode::Esc);
+    c.key(KeyCode::Esc);
+
+    let mut c = empty();
+    let turn = done(&mut c, &[]);
+    let outside = c.f.dir.path().join("notes.txt");
+    std::fs::write(&outside, "old\n").unwrap();
+    changed(&c, turn, &outside);
+    does(&mut c, db::State::Idle);
+    c.see(100, 24);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "detail-turn", 100, 30);
+    c.press('c');
+    shoot(&mut c, "changes", 100, 18);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "diff", 100, 18);
+    c.key(KeyCode::Esc);
+    c.key(KeyCode::Down);
+    c.press('u');
+    shoot(&mut c, "undo", 100, 18);
+
+    let mut c = with_roles();
+    c.runner.rename_session(&c.sid, "todo stranka").unwrap();
+    shoot(&mut c, "roles", 100, 16);
+    c.key(KeyCode::Down);
+    let mut next = CrewDef::built_in().roles["executor"].clone();
+    (next.agent, next.model, next.effort) = (AgentKind::Claude, "opus".into(), "high".into());
+    save(&c, None, json!({"next_roles": {"executor": next}}));
+    shoot(&mut c, "roles-change", 100, 18);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "role-form", 100, 18);
+    c.key(KeyCode::Esc);
+    c.key(KeyCode::Esc);
+    does(&mut c, db::State::Works);
+    c.key(KeyCode::Esc);
+    shoot(&mut c, "list", 100, 18);
+    c.press('q');
+    shoot(&mut c, "quit", 100, 22);
+    c.key(KeyCode::Esc);
+    c.press('n');
+    shoot(&mut c, "start", 100, 26);
+    c.key(KeyCode::Esc);
+    c.press(',');
+    let at = locate(&mut c.f.app, " Crew");
+    click(&mut c.f.app, at);
+    shoot(&mut c, "settings", 100, 30);
 }

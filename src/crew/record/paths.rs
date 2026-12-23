@@ -190,7 +190,9 @@ impl<'a> Found<'a> {
         let Some(path) = self.path(word) else { return };
         let folder = word.contains(['/', '$']) || word.starts_with('~');
         if is_pattern(&path) {
-            if folder || !script {
+            // `/*` begins a comment in many languages; as a pattern it would name the whole system.
+            let system = path.parent() == Some(Path::new("/"));
+            if !system && (folder || !script) {
                 for path in self.matching(&path) { self.push(&path, true); }
             }
         } else if into || folder || path.symlink_metadata().is_ok() {

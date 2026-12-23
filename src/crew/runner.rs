@@ -424,10 +424,9 @@ impl Runner {
 
     /// Shows once which folders are too large to be recorded.
     fn tell_left_out(&mut self, known: &BTreeSet<PathBuf>) -> Result<()> {
-        for folder in self.left_out().difference(known) {
-            let text = format!("{} has too many files: frag can miss changes in it", folder.display());
-            self.event(Entry::new(Kind::Notice, &text))?;
-        }
+        let new: Vec<String> = self.left_out().difference(known).map(|folder| folder.display().to_string()).collect();
+        if new.is_empty() { return Ok(()); }
+        self.event(Entry::new(Kind::Notice, &format!("too many files, so frag can miss changes in: {}", new.join(", "))))?;
         Ok(())
     }
 

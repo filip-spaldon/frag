@@ -1,0 +1,18 @@
+ todo stranka · default · auto · roles                                               ~/app · master
+
+ executor · crew default (only this one)
+
+ ▸ Agent      ‹ Claude ›
+   Model      ‹ opus · loading ›
+   Effort     ‹ high · loading ›
+   Access     ‹ write ›
+   Run        ‹ on request ›
+   Subagents  ‹ yes ›
+   Lean       ‹ default (no) ›
+   Job        ‹ Implements a change and verifies it. ›
+
+
+
+
+ ↑↓ Field   ←→ Change   enter Save   esc Back
+

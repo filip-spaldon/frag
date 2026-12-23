@@ -1,9 +1,9 @@
 //! Everything of a turn or a job, behind `enter`: progress texts, reports, commands.
 
-use super::crew_talk::{Item, marked, role_name, span, status, strings, time};
+use super::crew_talk::{Item, marked, points, role_name, ruled, span, status, strings, time, yours};
 use super::markdown;
 use super::theme::{self, accent, bold, dim, err, plain, warn};
-use super::ui::{plural, spread};
+use super::ui::plural;
 use crate::cli::plain as printable;
 use crate::crew::JobId;
 use crate::crew::db::{Event, Kind};
@@ -24,11 +24,12 @@ pub(super) fn lines(view: &View, item: Item, width: usize) -> Vec<Line<'static>>
     match item {
         Item::Turn(at) => {
             let Some(turn) = view.turns.get(at) else { return Vec::new() };
-            for message in &turn.messages { page.text("❯ ", &message.text, bold()); }
+            for message in &turn.messages { page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX)); }
             for event in &turn.events { page.event(event); }
         }
         Item::Open(0) => page.coordinator(),
         Item::Job(id) | Item::Open(id) => page.job(id),
+        Item::Task(at) => page.task(at),
     }
     page.lines
 }
@@ -55,8 +56,10 @@ impl Page<'_> {
     }
 
     fn open(&mut self, id: JobId) {
-        let open = self.view.open.iter().find(|(job, _)| *job == id);
-        for item in open.into_iter().flat_map(|(_, items)| items) { self.text("! ", &role_name(item), warn()); }
+        let Some((_, items)) = self.view.open.iter().find(|(job, _)| *job == id) else { return };
+        let role = self.view.jobs.get(&id).map_or(COORDINATOR, |job| job.job.role.as_str());
+        self.lines.extend([Line::default(), Line::styled("! Not finished", warn().patch(bold()))]);
+        for text in points(items, role) { self.text("  - ", text, plain()); }
     }
 
     /// What the Coordinator left open, with the commands it ran and what was refused.
@@ -83,6 +86,16 @@ impl Page<'_> {
         for event in self.view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.job == Some(id)) { self.event(event); }
     }
 
+    fn task(&mut self, at: usize) {
+        let Some(task) = self.view.tasks.get(at) else { return };
+        self.head(&task.role, None);
+        self.text("  $ ", &task.line, bold());
+        let state = if task.may_run { "may still run: frag could not stop it" } else { task.state.as_str() };
+        self.text("  ", &format!("{state} · {}", span(task.ended.unwrap_or_else(crate::model::now_ms) - task.started)), dim());
+        self.lines.push(Line::default());
+        if task.tail.trim().is_empty() { self.text("  ", "No output yet.", dim()); } else { self.text("  ", &task.tail, plain()); }
+    }
+
     /// A head where another role goes on.
     fn speaks(&mut self, event: &Event, role: &str) {
         if self.speaker.as_deref() == Some(role) { return; }
@@ -91,8 +104,8 @@ impl Page<'_> {
             .or_else(|| self.view.def.roles.get(role).map(|role| role.agent));
         let mut head = vec![Span::styled(if role == "frag" { role.to_owned() } else { role_name(role) }, bold())];
         head.extend(agent.map(|agent| Span::styled(format!(" · {}", agent.name()), theme::agent(agent))));
-        let at = Span::styled(theme::head_time(event.at, &mut Some(chrono::Local::now().date_naive()), crate::model::now_ms()), dim());
-        self.lines.extend([Line::default(), spread(head, vec![at], self.width)]);
+        let at = theme::head_time(event.at, &mut Some(chrono::Local::now().date_naive()), crate::model::now_ms());
+        self.lines.extend([Line::default(), ruled(head, &at, self.width)]);
     }
 
     fn event(&mut self, event: &Event) {

@@ -1,0 +1,20 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
+   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+   ◐ Executor  Codex  works          8 min   41k
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ! The quota of Executor (Codex) is used up. frag goes on at 2026-12-23 18:43.
+   1 try now · 3 give up
+ ❯
+ enter Whole question   / Commands   ↑ Select   shift+tab Mode   ctrl+] List

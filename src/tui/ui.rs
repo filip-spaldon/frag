@@ -539,7 +539,8 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
                     }
                     SortCol::State => {
                         let word = app.state_word(&s.id);
-                        Cell::from(Span::styled(word, state_style(word)))
+                        // The colors of the selected row are the ones to read on it.
+                        Cell::from(Span::styled(word, if on { Style::new() } else { state_style(word) }))
                     }
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
                     SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),

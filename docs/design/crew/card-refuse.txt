@@ -1,0 +1,20 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
+   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+   ◐ Executor  Codex  works          8 min   41k
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ! Executor (Codex) wants to run a command outside the project:
+   cargo install --offline --locked --path .
+   1 once · 2 until the crew ends · 3 no, say why
+ why not ❯ najprv spusti testy
+ enter Refuse   esc Back

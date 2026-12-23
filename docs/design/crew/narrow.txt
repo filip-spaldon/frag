@@ -1,13 +1,11 @@
- kvoty · default · auto  ~/Projects/frag · dev +3
+ todo stranka · default · auto     ~/app · master
 
- ❯ pridaj 5h, 7d a 3P 7d
-   Hotovo, crew ukazuje vsetky tri hodnoty.
-   Testy presli.
-   ✓ Executor  Codex   7 files        6 min   41k
-   ✓ Tester    Claude  done           2 min   12k
-   ✓ Reviewer  Agy     done           1 min    8k
+ ❯ Vytvor webovu stranku na todos, frontend aj
+   backend. Backend v Node bez externych
+   balickov, REST API a ukladanie do suboru.
+   Nech pekne vyzera aj na mobile.
 
- ❯ naistaluj to
+   ◐ Executor  Codex  works          8 min   41k
 
 
 
@@ -17,14 +15,10 @@
 
 
 
-
-
-
-
-
- ! Coordinator (Claude) wants to run a command
+──────────────────────────────────────────────────
+ ! Executor (Codex) wants to run a command
    outside the project:
    cargo install --offline --locked --path .
    1 once · 2 until the crew ends · 3 no, say why
  ❯
- enter Whole question  ↑ Select  ctrl+] List
+ enter Whole question  / Commands  ctrl+] List

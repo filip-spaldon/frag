@@ -110,6 +110,7 @@ fn text(def: &CrewDef, (project, closed): (&Path, &[PathBuf]), role: &str, card:
         OwnedKind::Tool { server, name } => ("use a tool".into(), vec![format!("{name} of {server}")]),
         OwnedKind::Network(target) => ("connect to the network".into(), vec![target.clone()]),
         OwnedKind::Delegate => ("start a subagent".into(), Vec::new()),
+        OwnedKind::Skill(name) => ("load a skill".into(), vec![name.clone()]),
         OwnedKind::Unknown => ("do something frag does not know".into(), vec![what.clone()]),
     };
     let end = if text.is_empty() { "" } else { ":" };

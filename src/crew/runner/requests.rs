@@ -95,6 +95,7 @@ fn describe(request: &OwnedRequest) -> String {
         OwnedKind::Tool { server, name } => format!("use the tool {name} of {server}"),
         OwnedKind::Network(target) => format!("connect to {target}"),
         OwnedKind::Delegate => "start a subagent".into(),
+        OwnedKind::Skill(name) => format!("load the skill {name}"),
         OwnedKind::Unknown => "do something frag does not know".into(),
     }
 }
@@ -135,7 +136,7 @@ impl Runner {
     /// What the present mode says. No mode lets through by itself what frag does not know.
     fn permission(&self, role: &str, request: &OwnedRequest, escalated: bool) -> Verdict {
         let def = &self.def.roles[role];
-        if request.kind == OwnedKind::Unknown && def.access != Access::Read { return Verdict::Card; }
+        if matches!(request.kind, OwnedKind::Skill(_) | OwnedKind::Unknown) && def.access != Access::Read { return Verdict::Card; }
         let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
         let known = request.as_request(self.recorder.project(), &self.closed);
         match judge(known) {

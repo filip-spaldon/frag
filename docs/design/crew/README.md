@@ -1,17 +1,82 @@
 # Crew window: reference screens
 
 The agreed look of the crew window (SPEC, "Crew window"). Compare every change of it with captures of the real
-TUI beside these screens. `<screen>.txt` is the content, 80x24 unless named; `<screen>.png` is the same screen
-with its colors (from the terminal's 16, here Tokyo Night). The interface is English; the messages are the user's.
+TUI beside these screens. `<screen>.txt` is the content, 100 columns wide unless named; `<screen>.png` is the same
+screen with its colors (the terminal's 16 and the soft background of the user's messages, here of a warm dark theme).
+The interface is English; the messages are the user's.
+
+The screens are what frag draws. After a change of the look write them again:
+
+```
+mkdir -p /tmp/screens
+COLORTERM=truecolor FRAG_SCREENS=/tmp/screens cargo test --offline --lib -- --ignored --exact tui::tests::crew::screens
+```
+
+Each file there holds the rows of one screen as runs of `[text, foreground, background, modifiers]`.
+
+## Conversation
 
 | Screen | Shows |
 |---|---|
-| `chat` | the conversation: one answer per turn, roles only as lines below it |
-| `card` | a role asks for a permission |
-| `detail` | `enter`: everything of one turn |
-| `changes` | `enter`, `c`: the files the crew changed, outside files with undo, "also changed" folded |
-| `open-items` | what a job left open stays above the line until it is solved or dismissed |
-| `quit` | `q` in the list while a crew works |
-| `narrow` | 50x30 with a card |
-| `roles` | `/roles`: the roles of this crew; `enter` changes one, `x` turns it off or on |
-| `commands` | `/` above the input: frag's commands first, then the Coordinator's skills |
+| `new` | New crew |
+| `works` | A role works |
+| `chat` | Answer |
+| `not-finished` | Something was not finished |
+| `later` | Not finished, after more messages |
+| `selected` | Chosen with ↑ |
+| `background` | Runs in the background |
+| `waiting` | Next message waits, an error |
+| `paused` | Paused |
+
+## Questions
+
+| Screen | Shows |
+|---|---|
+| `card-command` | Command |
+| `card-edit` | Files |
+| `card-skill` | Skill |
+| `card-network` | Network |
+| `card-refuse` | No, say why |
+| `cards` | More questions wait |
+| `card-long` | Long command |
+| `card-whole` | Long command after enter |
+| `card-quota` | Quota used up |
+| `card-quota-warning` | Quota nearly used up |
+| `card-rounds` | Three rounds |
+
+## Commands and mode
+
+| Screen | Shows |
+|---|---|
+| `commands` | / commands and skills |
+| `mode` | /mode |
+| `bypass` | Bypass asks first |
+
+## Details and changes
+
+| Screen | Shows |
+|---|---|
+| `detail-turn` | All of one message |
+| `detail-job` | All of one job |
+| `detail-background` | Background output |
+| `changes` | Changes |
+| `diff` | Diff |
+| `undo` | Undo asks first |
+
+## Roles
+
+| Screen | Shows |
+|---|---|
+| `roles` | /roles |
+| `roles-change` | A change waits for the role |
+| `role-form` | Change a role |
+| `settings` | Settings, Crew |
+
+## Around the window
+
+| Screen | Shows |
+|---|---|
+| `list` | Session list |
+| `start` | New session with a crew |
+| `quit` | Closing frag |
+| `narrow` | Narrow, 50 columns |

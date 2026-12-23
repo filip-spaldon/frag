@@ -4,7 +4,7 @@ use super::markdown;
 use super::theme::{self, accent, bold, dim, err, ok, plain, warn};
 use super::ui::{head_fit, wrap_line};
 use crate::cli::plain as printable;
-use crate::crew::db::{Event, JobState, Kind, State};
+use crate::crew::db::{Event, JobState, Kind, State, Task, TaskState};
 use crate::crew::def::CrewDef;
 use crate::crew::view::{Job, Turn, View};
 use crate::crew::{JobId, Tokens};
@@ -15,7 +15,7 @@ use unicode_width::UnicodeWidthStr;
 
 /// Rows of a long message of the user; the detail has all of it.
 const MESSAGE: usize = 6;
-/// Open items of one job, likewise.
+/// Unfinished points of one job, a row each, likewise.
 const OPEN: usize = 3;
 
 /// What can be chosen in the conversation.
@@ -25,6 +25,8 @@ pub(super) enum Item {
     Job(JobId),
     /// What a job left open, or the Coordinator: 0.
     Open(JobId),
+    /// Something in the background, by its place among the crew's tasks.
+    Task(usize),
 }
 
 pub(super) struct Row {
@@ -96,7 +98,8 @@ impl Rows<'_> {
         self.rows.extend(lines.into_iter().map(|line| Row { line, item, live: false }));
     }
 
-    fn gap(&mut self) { if !self.rows.is_empty() { self.add(None, [Line::default()]); } }
+    /// An empty row before something else, once.
+    fn gap(&mut self) { if self.rows.last().is_some_and(|row| !row.line.spans.is_empty()) { self.add(None, [Line::default()]); } }
 
     /// Text behind a mark, wrapped below itself.
     fn text(&mut self, item: Option<Item>, mark: &str, text: &str, style: Style, most: usize) {
@@ -110,9 +113,11 @@ impl Rows<'_> {
         self.gap();
         let item = Some(Item::Turn(at));
         for message in &turn.messages {
-            self.text(item, "❯ ", &message.text, bold(), MESSAGE);
+            self.add(item, yours(&message.text, theme::chat_text(), self.width, MESSAGE));
             if message.dropped { self.add(item, [Line::styled("  not sent: the crew was stopped", dim())]); }
         }
+        // What waits says so right below the message.
+        if answer.is_some() || turn.taken { self.gap(); }
         if let Some(event) = answer {
             self.add(item, markdown::render(&printable(&event.text), "  ", self.width, plain()));
             for option in strings(event, "options") { self.text(item, "  · ", option, plain(), usize::MAX); }
@@ -122,10 +127,12 @@ impl Rows<'_> {
         } else if !turn.taken && self.view.state == State::Works {
             self.add(item, [Line::styled("  the crew reads this next", dim())]);
         }
+        if turn.events.iter().any(|event| news(&event)) { self.gap(); }
         for event in turn.events.iter().filter(news) {
             let (mark, style) = if event.kind == Kind::Error { ("  ✗ ", err()) } else { ("  · ", dim()) };
             self.text(item, mark, &event.text, style, 2);
         }
+        if !turn.jobs.is_empty() { self.gap(); }
         self.jobs(turn);
     }
 
@@ -142,21 +149,48 @@ impl Rows<'_> {
             let mut text = format!("{:<names$}  {:<agents$}  ", role_name(&job.job.role), agent(job));
             let spare = self.width.saturating_sub(4 + text.width());
             text = head_fit(&text, self.width.saturating_sub(4 + word.width()));
-            let mut spans = vec![Span::styled(format!("  {mark} "), style), Span::raw(text)];
+            let name = text.char_indices().nth(names + 2).map_or(text.len(), |(at, _)| at);
+            let mut spans = vec![Span::styled(format!("  {mark} "), style), Span::raw(text[..name].to_owned()), Span::styled(text[name..].to_owned(), dim())];
             let columns = format!("{word:<9} {:>10} {:>5}", time(job).unwrap_or_default(), tokens(job.job.seen.tokens).unwrap_or_default());
             spans.push(Span::styled(if spare >= columns.trim_end().width() { columns.trim_end().to_owned() } else { word }, dim()));
             self.rows.push(Row { line: Line::from(spans), item: Some(Item::Job(job.job.id)), live: job.job.state == JobState::Runs });
         }
     }
 
+    /// What was not finished. Its points only stand below the message they belong to; once the user has gone on, a
+    /// line reminds of them.
     fn open(&mut self) {
-        if self.view.open.is_empty() { return; }
-        self.gap();
-        self.add(None, [Line::styled("  Open", bold())]);
         for (job, items) in &self.view.open {
             let item = Some(Item::Open(*job));
-            for text in items.iter().take(OPEN) { self.text(item, "  ! ", &role_name(text), warn(), 2); }
-            if items.len() > OPEN { self.add(item, [Line::styled(format!("    and {} more", items.len() - OPEN), dim())]); }
+            let role = self.view.jobs.get(job).map_or(crate::crew::def::COORDINATOR, |job| job.job.role.as_str());
+            let points = points(items, role);
+            let old = self.view.turns.iter().rposition(|turn| turn.jobs.contains(job)).is_some_and(|at| at + 1 < self.view.turns.len());
+            self.gap();
+            let count = if old { format!(": {}", super::ui::plural(points.len(), "point", "points")) } else { String::new() };
+            let head = format!("Not finished{count}");
+            let about = head_fit(&format!(" · {} · ↑ to read or dismiss", role_name(role)), self.width.saturating_sub(2 + head.width()));
+            self.add(item, [Line::from(vec![Span::styled("! ", warn().patch(bold())), Span::styled(head, warn()), Span::styled(about, dim())])]);
+            if old { continue; }
+            for text in points.iter().take(OPEN) {
+                let text = printable(text).replace(['\n', '\t'], " ");
+                self.add(item, [Line::from(vec![Span::styled("  - ", dim()), Span::raw(head_fit(&text, self.width.saturating_sub(4)))])]);
+            }
+            if points.len() > OPEN { self.add(item, [Line::styled(format!("    and {} more", points.len() - OPEN), dim())]); }
+        }
+    }
+
+    /// What still runs in the background, whichever message it was started for.
+    fn tasks(&mut self) {
+        let runs = |task: &&Task| !task.in_turn && (task.state == TaskState::Works || task.may_run);
+        if self.view.tasks.iter().any(|task| runs(&task)) { self.gap(); }
+        for (at, task) in self.view.tasks.iter().enumerate().filter(|(_, task)| runs(task)) {
+            let word = if task.may_run { "may still run".into() } else { span(now_ms() - task.started) };
+            let about = format!("  {} · in the background · {word}", role_name(&task.role));
+            let line = printable(task.line.trim()).replace(['\n', '\t'], " ");
+            let line = head_fit(&line, self.width.saturating_sub(4 + about.width()).max(8));
+            let about = head_fit(&about, self.width.saturating_sub(4 + line.width()));
+            let line = Line::from(vec![Span::styled("  ↻ ", accent()), Span::raw(line), Span::styled(about, dim())]);
+            self.rows.push(Row { line, item: Some(Item::Task(at)), live: true });
         }
     }
 
@@ -170,12 +204,39 @@ impl Rows<'_> {
             "stopped" => "■ stopped: the crew's process has ended · enter goes on".into(),
             _ => return,
         };
+        self.gap();
         self.add(None, [Line::styled(format!("  {}", head_fit(&text, self.width.saturating_sub(2))), accent())]);
     }
 }
 
 pub(super) fn strings<'a>(event: &'a Event, name: &str) -> impl Iterator<Item = &'a str> {
     event.payload[name].as_array().into_iter().flatten().filter_map(|value| value.as_str())
+}
+
+/// The open items of a role without what their head says already.
+pub(super) fn points<'a>(items: &'a [String], role: &str) -> Vec<&'a str> {
+    let mut points: Vec<&str> = items.iter().map(|item| {
+        let text = item.strip_prefix(role).and_then(|rest| rest.strip_prefix(": ")).unwrap_or(item);
+        ["partial: ", "blocked: ", "not done: "].iter().find_map(|word| text.strip_prefix(word)).unwrap_or(text)
+    }).collect();
+    // The word alone tells nothing beside what was not done.
+    let word = |text: &str| matches!(text, "partial" | "blocked");
+    if points.iter().any(|text| !word(text)) { points.retain(|text| !word(text)); }
+    points
+}
+
+/// The user's own words.
+pub(super) fn yours(text: &str, style: Style, width: usize, most: usize) -> Vec<Line<'static>> {
+    marked("❯ ", text, style, width, most).into_iter().map(|line| line.style(theme::chat_user())).collect()
+}
+
+/// A head with a line up to what stands at its end.
+pub(super) fn ruled(mut head: Vec<Span<'static>>, end: &str, width: usize) -> Line<'static> {
+    let used: usize = head.iter().map(Span::width).sum();
+    let end = if end.is_empty() { String::new() } else { format!(" {end}") };
+    let rule = width.saturating_sub(used + 1 + end.width());
+    if rule > 0 { head.extend([Span::styled(format!(" {}", "─".repeat(rule)), theme::line()), Span::styled(end, dim())]); }
+    Line::from(head)
 }
 
 /// Text behind a mark, wrapped below itself, in at most `most` rows.
@@ -202,8 +263,15 @@ pub(super) fn rows<'a>(view: &View, word: &str, waiting: impl Iterator<Item = &'
     let last = view.turns.last().and_then(|turn| turn.messages.last()).map(|message| message.text.as_str());
     for text in waiting.filter(|text| Some(*text) != last) {
         rows.gap();
-        rows.text(None, "❯ ", text, dim(), MESSAGE);
+        rows.add(None, yours(text, dim(), width, MESSAGE));
     }
+    if rows.rows.is_empty() && matches!(word, "idle" | "") {
+        rows.text(None, "  ", "Write what you want done. Small things the Coordinator does itself, larger work goes to the roles.", dim(), usize::MAX);
+        rows.gap();
+        rows.text(None, "  ", "/roles shows who is in this crew.", dim(), usize::MAX);
+    }
+    // Without its process nothing of it runs.
+    if word != "stopped" { rows.tasks(); }
     rows.state(word);
     rows.open();
     rows.rows

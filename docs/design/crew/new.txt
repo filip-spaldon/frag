@@ -1,0 +1,18 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+   Write what you want done. Small things the Coordinator does itself, larger work goes to the
+   roles.
+
+   /roles shows who is in this crew.
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+ enter Details   / Commands   ↑ Select   shift+tab Mode   ctrl+] List

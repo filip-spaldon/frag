@@ -1,0 +1,30 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
+   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 17:20
+   Pozriem projekt a zadam to Executorovi.
+   → Executor: Show all three.
+
+ Executor · Codex ─────────────────────────────────────────────────────────────────────────── 17:20
+   $ node --test
+   Reports done:
+   Server, stranka a testy su hotove.
+
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 17:20
+   → Tester: Show all three.
+
+ Tester · Claude ──────────────────────────────────────────────────────────────────────────── 17:20
+   $ node --test
+   Reports done:
+   API je overene.
+
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 17:20
+   Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
+
+   Spustenie: node server.js, potom http://127.0.0.1:3210.
+   changed 2 files · c shows them
+
+
+ ↑↓ Scroll   c Changes   esc Back

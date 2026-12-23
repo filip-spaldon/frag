@@ -453,7 +453,8 @@ fn changed(c: &Crew, turn: i64, outside: &Path) {
     recorder.begin(turn).unwrap();
     recorder.before(turn, &[outside.to_owned()]).unwrap();
     std::fs::write(c.folder.join("quota.rs"), "fn quota() {}\n").unwrap();
-    std::fs::write(outside, "new\n").unwrap();
+    let new = std::fs::read_to_string(outside).unwrap().replace("old", "new").replace("count = 1", "count = 20").replace("  return list;", "  // The newest first.\n  return list.reverse();");
+    std::fs::write(outside, new).unwrap();
     recorder.after(turn, &[outside.to_owned()]).unwrap();
     let (mut files, _) = recorder.end(turn).unwrap();
     save(c, Some(&recorder), json!({}));
@@ -883,6 +884,24 @@ fn a_long_command_shows_its_start_and_enter_all_of_it() {
     c.key(KeyCode::Enter);
     let out = c.see(100, 60);
     assert!(out.contains("row-3-") && out.contains("row-40-") && !out.contains("more rows"), "{out}");
+}
+
+#[test]
+fn what_the_mouse_is_on_stands_out() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    c.asks_for("executor", "a command", true);
+    let bright = |c: &mut Crew| render_buffer(&mut c.f.app, 120, 30).content.iter().filter(|cell| cell.bg == ratatui::style::Color::DarkGray).map(|cell| cell.symbol().to_owned()).collect::<String>();
+    c.see(120, 30);
+    assert_eq!(bright(&mut c), "");
+    let (x, y) = locate(&mut c.f.app, "until the crew ends");
+    let move_to = |c: &mut Crew, x, y| c.f.app.drag_mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Moved, column: x, row: y, modifiers: crossterm::event::KeyModifiers::NONE });
+    assert!(move_to(&mut c, x, y) && bright(&mut c).trim() == "until the crew ends");
+    assert!(!move_to(&mut c, x + 1, y), "the same thing needs no new frame");
+    assert!(move_to(&mut c, 50, 5) && bright(&mut c).is_empty());
+    move_to(&mut c, x, y);
+    c.f.app.mouse.cancel_press();
+    assert_eq!(bright(&mut c), "", "a key takes over");
 }
 
 #[test]
@@ -1331,7 +1350,7 @@ fn roles_change_agent_model_and_effort() {
     let out = c.see(100, 40);
     assert!(out.contains("▌ Coordinator") && out.contains("for this crew only") && out.contains("enter Change") && !out.contains("Turn off"), "{out}");
     c.key(KeyCode::Down);
-    assert!(c.see(100, 40).contains("▌ Executor     Codex   model: default · effort: default"));
+    assert!(c.see(100, 40).contains("▌ Executor       Codex   model: default · effort: default"));
     c.key(KeyCode::Enter);
     let out = c.see(100, 40);
     assert!(out.contains("executor · crew default (only this one)") && out.contains("Save"), "{out}");
@@ -1350,7 +1369,7 @@ fn roles_change_agent_model_and_effort() {
     // The runner keeps it until the role has ended its work.
     save(&c, None, json!({"next_roles": {"executor": role}}));
     let out = c.see(100, 40);
-    assert!(out.contains("▌ Executor     Codex") && out.contains("→ Claude · model: opus · effort: high, once its work has ended"), "{out}");
+    assert!(out.contains("▌ Executor       Codex") && out.contains("→ Claude · model: opus · effort: high, once its work has ended"), "{out}");
     // Saved without a change it sends nothing.
     c.key(KeyCode::Enter);
     c.key(KeyCode::Enter);
@@ -1374,7 +1393,7 @@ fn roles_turn_off_and_on_but_not_the_coordinator() {
     let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder: None, runtime: json!({"off_roles": {"tester": tester}}) };
     db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
     let out = c.see(100, 40);
-    assert!(out.contains("▌ Tester       Claude  off") && out.contains("x Turn on"), "{out}");
+    assert!(out.contains("▌ Tester         Claude  off") && out.contains("x Turn on"), "{out}");
     c.press('x');
     assert_eq!(c.told(), Command::SetRole { name: "tester".into(), role: Some(tester) });
 }
@@ -1521,6 +1540,19 @@ fn screens() {
     does(&mut c, db::State::Works);
     acts(&c, 1, "executor");
     shoot(&mut c, "works", 100, 20);
+    let script = "python3 - <<'EOF'\nimport json\n\n# One task is enough.\nwith open('todos.json', 'w') as file:\n    json.dump([{'text': 'mlieko', 'done': False}], file)\nEOF";
+    let work = c.turn("executor", Some(1), json!({}));
+    for (line, exit) in [("ls -la && node --version", 0), ("node --test 2>&1 | tail -20", 1), (script, 0)] {
+        c.write(Entry::new(Kind::Command, line).role("executor").job(Some(1)).parent(work).with(json!({"exit": exit})));
+    }
+    acts(&c, 1, "executor");
+    c.see(100, 20);
+    for _ in 0..8 { c.key(KeyCode::Up); }
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "detail-works", 100, 34);
+    c.key(KeyCode::Esc);
+    c.key(KeyCode::Esc);
     let kinds = [("card-command", OwnedKind::Command("cargo install --offline --locked --path .".into())), ("card-edit", OwnedKind::Edit(vec!["/etc/hosts".into()])),
         ("card-skill", OwnedKind::Skill("frontend-design:frontend-design".into())), ("card-network", OwnedKind::Network("https://example.com/api".into()))];
     for (name, kind) in kinds {
@@ -1554,14 +1586,14 @@ fn screens() {
     shoot(&mut c, "waiting", 100, 20);
     ask(&c, OwnedKind::Command("rm -r data".into()));
     ask(&c, OwnedKind::Command("npm install".into()));
-    let long = format!("curl -s http://127.0.0.1:3210/api/todos | node -e '{}'", "const s = require(\"fs\").readFileSync(0, \"utf8\"); console.log(JSON.parse(s).length); ".repeat(9));
+    let long = "V=~/Work/todo-verify; mkdir -p $V && cat > $V/check.js <<'EOF'\n'use strict';\n// Opens the page and adds one task.\nconst { spawn } = require('node:child_process');\nconst URL_ = 'http://127.0.0.1:3210/';\n\nasync function main() {\n  const server = spawn('node', ['server.js'], { stdio: 'ignore' });\n  await new Promise((resolve) => setTimeout(resolve, 700));\n  const tasks = await (await fetch(`${URL_}api/todos`)).json();\n  console.log(tasks.length === 0 ? 'PASS' : 'FAIL');\n  server.kill();\n}\n\nmain();\nEOF\ncd $V && node check.js 2>&1 | tail -5; rm -f \"$V/check.js\"".to_owned();
     does(&mut c, db::State::NeedsYou);
     shoot(&mut c, "cards", 100, 20);
     c.runner.conn.execute("UPDATE crew_inbox SET status='done' WHERE kind='card'", []).unwrap();
     ask(&c, OwnedKind::Command(long));
     shoot(&mut c, "card-long", 100, 20);
     c.key(KeyCode::Enter);
-    shoot(&mut c, "card-whole", 100, 20);
+    shoot(&mut c, "card-whole", 100, 30);
 
     let mut c = empty();
     done(&mut c, &[]);
@@ -1629,8 +1661,8 @@ fn screens() {
 
     let mut c = empty();
     let turn = done(&mut c, &[]);
-    let outside = c.f.dir.path().join("notes.txt");
-    std::fs::write(&outside, "old\n").unwrap();
+    let outside = c.f.dir.path().join("store.js");
+    std::fs::write(&outside, "'use strict';\n\nconst fs = require('node:fs');\nconst count = 1;\n\nfunction load(file) {\n  const list = JSON.parse(fs.readFileSync(file, 'utf8'));\n  return list;\n}\n").unwrap();
     changed(&c, turn, &outside);
     does(&mut c, db::State::Idle);
     c.see(100, 24);
@@ -1638,10 +1670,10 @@ fn screens() {
     shoot(&mut c, "detail-turn", 100, 30);
     c.press('c');
     shoot(&mut c, "changes", 100, 18);
-    c.key(KeyCode::Enter);
-    shoot(&mut c, "diff", 100, 18);
-    c.key(KeyCode::Esc);
     c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "diff", 100, 22);
+    c.key(KeyCode::Esc);
     c.press('u');
     shoot(&mut c, "undo", 100, 18);
 

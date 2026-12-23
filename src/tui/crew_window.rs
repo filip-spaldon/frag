@@ -16,7 +16,7 @@ use super::paste::{self, Clip};
 use super::role_form::{Field, RoleForm};
 use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, dim, key, warn};
-use super::{crew_detail, pictures, ui};
+use super::{code, crew_detail, pictures, ui};
 use crate::cli::home_rel;
 use crate::config::{Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
@@ -224,10 +224,14 @@ impl CrewWindow {
         Some(Command::StopTask { role: task.role.clone(), task: task.native_id.clone() })
     }
 
-    /// Whether an empty message lets the crew go on.
     /// Something in sight moves: somebody works.
-    pub(super) fn moves(&self) -> bool { matches!(self.page, Page::Talk) && self.runs && self.view.state == State::Works }
+    pub(super) fn moves(&self) -> bool {
+        let task = matches!(self.page, Page::Detail(Some(Item::Task(at)), _) if self.view.tasks.get(at).is_some_and(|task| task.state == TaskState::Works));
+        let shown = matches!(self.page, Page::Talk | Page::Detail(Some(_), _) | Page::Roles(Roles { form: None, .. }));
+        self.runs && (task || shown && self.view.state == State::Works)
+    }
 
+    /// Whether an empty message lets the crew go on.
     fn rests(&self) -> bool { matches!(self.word(), "paused" | "stopped") }
 
     /// What was not sent stands in the line again once that is empty. Not while a card waits for a digit.
@@ -1331,7 +1335,8 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
                     ask.push(Line::styled("Bring it back as it was before this change?", warn().patch(bold())));
                 }
                 let mut lines = vec![Line::styled(diff.title.clone(), bold())];
-                lines.extend(diff.lines.iter().flat_map(|line| ui::wrap_line(line, usize::from(body.width).saturating_sub(2))));
+                lines.push(Line::default());
+                lines.extend(diff.lines.iter().flat_map(|line| code::wrap(line, usize::from(body.width).saturating_sub(2))));
                 let [text, below] = Layout::vertical([Constraint::Min(1), Constraint::Length(ask.len() as u16)]).areas(body);
                 f.render_widget(Paragraph::new(ask), Rect { x: below.x + 1, width: below.width.saturating_sub(1), ..below });
                 draw_text(f, text, window, lines);

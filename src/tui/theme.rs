@@ -118,6 +118,29 @@ pub fn selected() -> Style {
     }
 }
 
+/// What a part of code is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code { Plain, Comment, Text, Number, Word, Call, Name, Mark, Joint }
+
+pub fn code(code: Code) -> Style {
+    match code {
+        Code::Plain => plain(),
+        Code::Comment => dim().add_modifier(Modifier::ITALIC),
+        Code::Text => fg(Color::Green),
+        Code::Number => fg(Color::Yellow),
+        Code::Word => fg(Color::Magenta),
+        Code::Call => fg(Color::Blue),
+        Code::Name => fg(Color::Cyan),
+        Code::Mark => fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        Code::Joint => fg(Color::Red),
+    }
+}
+
+/// What the mouse is on and a click would do something with.
+pub fn hover() -> Style {
+    if colored() { Style::new().bg(Color::DarkGray).remove_modifier(Modifier::DIM) } else { Style::new().add_modifier(Modifier::UNDERLINED) }
+}
+
 /// Secondary text.
 pub fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)

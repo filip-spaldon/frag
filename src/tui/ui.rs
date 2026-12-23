@@ -1,7 +1,7 @@
 //! Rendering. Styles and text formats come from `theme` (ANSI palette only, `NO_COLOR` aware).
 
 use super::input::{self, Input};
-use super::{crew_window, open_dialog};
+use super::{crew_motion, crew_window, open_dialog};
 use crate::running::Place;
 use super::app::*;
 use super::role_form::{self, Ask, Field, RoleForm};
@@ -44,6 +44,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         f.render_widget(Paragraph::new(message).style(theme::bold()), area);
         mouse::hit(area, Target::Status);
     }
+    mouse::hover(f.buffer_mut(), &app.mouse);
     app.finish_mouse(f.area());
     app.mouse.selection.paint(f);
 }
@@ -541,7 +542,9 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
                     SortCol::State => {
                         let word = app.state_word(&s.id);
                         // The colors of the selected row are the ones to read on it.
-                        Cell::from(Span::styled(word, if on { Style::new() } else { state_style(word) }))
+                        let style = if on { Style::new() } else { state_style(word) };
+                        let mark = if word == "works" { format!("{} ", crew_motion::mark(crew_motion::step())) } else { String::new() };
+                        Cell::from(Line::from(vec![Span::styled(mark, style), Span::styled(word, style)]))
                     }
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
                     SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),

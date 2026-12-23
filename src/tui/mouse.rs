@@ -1,7 +1,7 @@
 //! Each frame records controls in paint order. Only the top layer receives input.
 use super::{app::{App, Dialog, Screen, View}, theme};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{layout::{Position, Rect}, text::Line};
+use ratatui::{buffer::Buffer, layout::{Position, Rect}, style::Modifier, text::Line};
 use std::{cell::RefCell, time::{Duration, Instant}};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -133,6 +133,31 @@ pub(super) struct Mouse {
     pressed: Option<(Hit, Position)>,
     last: Option<(Instant, Position, Hit)>,
     scope: String,
+    /// Where the mouse is, once it has moved.
+    over: Option<Position>,
+}
+
+/// What a click here would do something with.
+fn on(hits: &[Hit], at: Position) -> Option<&Hit> {
+    hits.iter().rev().find(|hit| hit.rect.contains(at) && !matches!(hit.target, Target::Wheel | Target::Cycle(..)))
+        .filter(|hit| !matches!(hit.target, Target::Text(_) | Target::Status))
+}
+
+/// Marks what the mouse is on, with all rows of the same entry. Called once all of the frame is drawn.
+pub(super) fn hover(buffer: &mut Buffer, mouse: &Mouse) {
+    let Some(at) = mouse.over else { return };
+    FRAME.with_borrow(|map| {
+        let Some(hits) = map else { return };
+        let Some(hit) = on(hits, at) else { return };
+        let rows = |other: &&Hit| *other == hit || matches!(hit.target, Target::Row(..)) && other.target == hit.target;
+        for hit in hits.iter().filter(rows) {
+            for place in hit.rect.intersection(buffer.area).positions() {
+                let cell = &mut buffer[place];
+                // A key drawn as a button has its own background.
+                if !cell.modifier.contains(Modifier::REVERSED) { cell.set_style(theme::hover()); }
+            }
+        }
+    });
 }
 
 impl Mouse {
@@ -142,6 +167,7 @@ impl Mouse {
     }
 
     pub(super) fn cancel_press(&mut self) {
+        self.over = None;
         self.pressed = None;
         self.last = None;
         self.hits.clear();
@@ -158,6 +184,13 @@ impl Mouse {
         self.scope = scope;
         self.size = size;
         self.hits = hits;
+    }
+
+    /// The mouse is somewhere else. Says whether something else stands out now.
+    fn moved(&mut self, to: Option<Position>) -> bool {
+        let before = self.over.and_then(|at| on(&self.hits, at)).cloned();
+        self.over = to;
+        before.as_ref() != to.and_then(|at| on(&self.hits, at))
     }
 
     pub(super) fn gesture(&mut self, event: MouseEvent) -> Option<(Target, bool)> {
@@ -210,7 +243,9 @@ impl App {
     }
 
     pub(super) fn drag_mouse(&mut self, event: MouseEvent) -> bool {
+        if event.kind == MouseEventKind::Moved { return self.mouse.moved(Some(Position::new(event.column, event.row))); }
         if !matches!(event.kind, MouseEventKind::Drag(_)) { return false; }
+        self.mouse.over = None;
         self.mouse.pressed = None;
         self.mouse.last = None;
         if !self.ctx.cfg.frag.mouse || !event.modifiers.is_empty() { return self.mouse.selection.clear(); }

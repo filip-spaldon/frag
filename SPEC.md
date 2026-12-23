@@ -614,6 +614,11 @@ job stands there beside frag's status.
   a few words what it does (`edits public/app.js`, `runs node --test · 40 s`, `thinks`), with the last thing it said below. The words
   come from the agent's tool events; no model is asked. The mark turns and a light runs over the words, a step every 100 ms, only while the
   crew works. Time and tokens stand at the right. A job that waits names the role it waits for.
+- **Code** (`src/tui/code.rs`): commands in the details, the whole question, code in answers and diffs have colors and, from two lines on,
+  line numbers, which a copied selection leaves out. frag's own small reader knows the shell with its heredocs, scripts, Python, Rust, Lua,
+  SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks before each `&&`, `;` and `|`.
+- The details of what still runs, `/roles` and the State column of the list move like the conversation. In the details each part stands apart.
+- **Mouse**: what a click would act on stands out below the mouse, everywhere in frag. A key press takes that away.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
   not do) is listed at the end, at most three points a job with a row each, until it is solved or dismissed with `x`. Once the user has
   written again, one line with the number of points reminds of it; `enter` shows them all.

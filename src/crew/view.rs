@@ -86,7 +86,7 @@ pub struct View {
     /// The roles that are turned off, or will be, as they become when they are turned on again.
     pub off_roles: BTreeMap<String, RoleDef>,
     /// The turn the crew works on, and the last event read.
-    now: usize,
+    pub now: usize,
     last: i64,
 }
 

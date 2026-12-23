@@ -1,5 +1,6 @@
 //! What the crew changed, over all its turns: files with their diff and undo, and moved refs.
 
+use super::code::{self, Lang, Reader};
 use super::crew_detail::made;
 use super::crew_talk::ruled;
 use super::theme::{self, accent, bold, dim, warn};
@@ -10,6 +11,7 @@ use crate::crew::record::{ChangedFile, Recorder, RefMove, Undo};
 use crate::crew::view::View;
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::path::{Path, PathBuf};
 
@@ -28,6 +30,13 @@ struct File {
 
 #[derive(Clone, Copy)]
 enum Row { Gap, Title(&'static str, usize), File(usize), Fold(usize), Ref(usize) }
+
+/// The first line of a part of a diff, before and after.
+fn hunk(line: &str) -> Option<(usize, usize)> {
+    let mut words = line.strip_prefix("@@ -")?.split_whitespace();
+    let start = |word: &str| word.split(',').next()?.parse().ok();
+    Some((start(words.next()?)?, start(words.next()?.strip_prefix('+')?)?))
+}
 
 /// A diff on the screen, with what `y` brings back.
 pub(super) struct Diff {
@@ -151,16 +160,42 @@ impl Changes {
         // The title names the file.
         let names = |line: &&str| ["diff --git ", "index ", "--- ", "+++ "].iter().any(|start| line.starts_with(start));
         let first = text.lines().take_while(|line| !line.starts_with("@@")).count();
-        let mut lines: Vec<Line> = text.lines().enumerate().filter(|(at, line)| *at >= first || !names(line)).map(|(_, line)| {
-            let style = match line.as_bytes().first() {
-                Some(b'+') if !line.starts_with("+++") => theme::added(),
-                Some(b'-') if !line.starts_with("---") => theme::removed(),
-                Some(b'@') => accent(),
-                Some(b' ') => theme::plain(),
-                _ => dim(),
+        let lang = Lang::of_path(path);
+        let mut reader = Reader::new(lang);
+        let digits = text.lines().filter_map(hunk).map(|(old, new)| (old.max(new) + text.lines().count()).to_string().len()).max().unwrap_or(1);
+        let (mut old, mut new) = (0, 0);
+        let mut lines: Vec<Line> = Vec::new();
+        for (at, line) in text.lines().enumerate().filter(|(at, line)| *at >= first || !names(line)) {
+            let shown = printable(line).replace('\t', "    ");
+            let numbered = |n: usize, style: Style, sign: &str, code: Vec<Span<'static>>| {
+                let mut spans = vec![Span::styled(format!("{n:>digits$} │ "), style), Span::styled(sign.to_owned(), style)];
+                spans.extend(code);
+                Line::from(spans)
             };
-            Line::styled(printable(line).replace('\t', "    "), style)
-        }).collect();
+            match line.as_bytes().first() {
+                Some(b'@') if let Some(starts) = hunk(line) => {
+                    (old, new) = starts;
+                    reader = Reader::new(lang);
+                    if at > first { lines.push(Line::default()); }
+                    lines.push(Line::styled(shown, accent()));
+                }
+                // What is new reads as code; what went and what stays keep back.
+                Some(b'+') if at >= first => {
+                    lines.push(numbered(new, theme::added(), "+", code::spans(&mut reader, &shown[1..])));
+                    new += 1;
+                }
+                Some(b'-') if at >= first => {
+                    lines.push(numbered(old, theme::removed(), "-", vec![Span::styled(shown[1..].to_owned(), theme::removed())]));
+                    old += 1;
+                }
+                Some(b' ') if at >= first => {
+                    let code = code::spans(&mut reader, &shown[1..]).into_iter().map(|span| span.patch_style(dim())).collect();
+                    lines.push(numbered(new, dim(), " ", code));
+                    (old, new) = (old + 1, new + 1);
+                }
+                _ => lines.push(Line::styled(shown, dim())),
+            }
+        }
         if lines.is_empty() { lines.push(Line::styled("frag kept no content of this change", dim())); }
         if text.len() > DIFF { lines.push(Line::styled("… the rest is left out", warn())); }
         Ok(lines)

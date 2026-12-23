@@ -33,6 +33,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
     from the clipboard; terminals with kitty graphics show it below the message.
   - A role that works shows what it does now, with a small animation. A question shows the start of a long command and its
     keys as buttons; `enter` shows all of it.
+  - Commands, code in answers and diffs have colors and line numbers. What the mouse is on stands out, everywhere in frag.
   - Models show with their whole name, and a default effort says which one it is.
   - `/roles` changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
     A role that works changes once its work has ended.

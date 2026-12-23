@@ -1743,6 +1743,15 @@ impl App {
         here
     }
 
+    /// Something in sight moves: somebody works.
+    pub(super) fn moves(&self) -> bool {
+        match &self.screen {
+            Screen::Crew(window) => window.moves(),
+            Screen::List => self.dialog.is_none() && self.search.is_none() && self.sessions.iter().any(|s| self.state_word(&s.id) == "works"),
+            Screen::Detail(_) => false,
+        }
+    }
+
     /// What the State column says about a row.
     pub(super) fn state_word(&self, row: &str) -> &'static str {
         if let Some(r) = self.running_in(row).first() {

@@ -6,6 +6,7 @@ mod crew_card;
 mod crew_changes;
 mod crew_detail;
 mod crew_input;
+mod code;
 mod crew_motion;
 mod crew_names;
 mod crew_post;
@@ -42,10 +43,10 @@ use std::time::{Duration, Instant};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
-// SGR coordinates and motion only while a button is pressed.
+// SGR coordinates and all motion: what the mouse is on stands out. A terminal without 1003 keeps 1002.
 fn capture(enabled: bool) -> Result<()> {
     let mut out = stdout().lock();
-    out.write_all(if enabled { b"\x1b[?1006h\x1b[?1000h\x1b[?1002h" } else { b"\x1b[?1002l\x1b[?1000l\x1b[?1006l" })?;
+    out.write_all(if enabled { b"\x1b[?1006h\x1b[?1000h\x1b[?1002h\x1b[?1003h" } else { b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l" })?;
     out.flush()?;
     Ok(())
 }
@@ -215,8 +216,8 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
         if late.is_some() && Instant::now() >= expires && let Some(filter) = late.take() {
             filter.expire(&mut keys);
         }
-        let crew = matches!(&app.screen, app::Screen::Crew(window) if window.moves());
-        let mut wait = Duration::from_millis(if animating { 33 } else if crew { crew_motion::STEP } else { 500 });
+        let moves = app.moves();
+        let mut wait = Duration::from_millis(if animating { 33 } else if moves { crew_motion::STEP } else { 500 });
         if late.is_some() {
             wait = wait.min(expires.saturating_duration_since(Instant::now()));
         }

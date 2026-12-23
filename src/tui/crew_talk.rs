@@ -84,7 +84,7 @@ pub(super) fn time(job: &Job) -> Option<String> {
 }
 
 /// What a role does, and for how long once that is worth a word.
-fn now(doing: &crate::crew::doing::Doing) -> String {
+pub(super) fn now(doing: &crate::crew::doing::Doing) -> String {
     match doing.since.map(|since| now_ms() - since) {
         Some(ms) if ms >= 10_000 => format!("{} · {}", doing.words, span(ms)),
         _ => doing.words.clone(),

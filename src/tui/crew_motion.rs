@@ -1,7 +1,7 @@
 //! What moves in the crew window while somebody works: the mark turns and a light runs over the words.
 
 use super::theme::{accent, bold, plain};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::style::Style;
 
 const MARKS: [&str; 4] = ["◐", "◓", "◑", "◒"];
@@ -15,6 +15,14 @@ const DARK: usize = 14;
 pub(super) fn step() -> usize { if cfg!(test) { 0 } else { (crate::model::now_ms() / STEP as i64) as usize } }
 
 pub(super) fn mark(step: usize) -> &'static str { MARKS[step / 2 % MARKS.len()] }
+
+/// What somebody does now: the turning mark and its words with the light.
+pub(super) fn now(words: &str) -> Line<'static> {
+    let step = step();
+    let mut spans = vec![Span::styled(format!("  {} ", mark(step)), accent())];
+    spans.extend(lit(words, step));
+    Line::from(spans)
+}
 
 /// The words with the light where it is at this step.
 pub(super) fn lit(text: &str, step: usize) -> Vec<Span<'static>> {

@@ -1,9 +1,9 @@
 //! `/roles` of the crew window: who plays which role in this crew, and what the user changes about it.
 
-use super::crew_talk;
+use super::{crew_motion, crew_talk};
 use super::role_form::RoleForm;
 use super::theme::{self, accent, bold, dim, warn};
-use crate::crew::db::Command;
+use crate::crew::db::{Command, JobState, State};
 use crate::crew::def::{COORDINATOR, CrewDef, RoleDef, RunRule};
 use crate::crew::view::View;
 use crate::model::AgentKind;
@@ -28,6 +28,8 @@ pub(super) struct Row {
     /// None: it stays. Without a definition it is turned off.
     next: Option<Option<RoleDef>>,
     again: Option<RoleDef>,
+    /// It works at this moment.
+    works: bool,
 }
 
 impl Row {
@@ -53,7 +55,10 @@ pub(super) fn rows<'a>(view: &View, sent: impl Iterator<Item = &'a Command>) -> 
     let again = |name: &String| view.off_roles.get(name).cloned();
     let all: BTreeMap<&String, (&RoleDef, bool)> = view.off_roles.iter().map(|(name, def)| (name, (def, false)))
         .chain(view.def.roles.iter().map(|(name, def)| (name, (def, true)))).collect();
-    let mut rows: Vec<Row> = all.into_iter().map(|(name, (def, on))| Row { name: name.clone(), def: def.clone(), on, next: next.remove(name), again: again(name) }).collect();
+    let runs = |name: &str| view.jobs.values().any(|job| job.job.state == JobState::Runs && job.job.role == name);
+    let any = view.jobs.values().any(|job| job.job.state == JobState::Runs);
+    let works = |name: &str| view.state == State::Works && if name == COORDINATOR { !any } else { runs(name) };
+    let mut rows: Vec<Row> = all.into_iter().map(|(name, (def, on))| Row { name: name.clone(), def: def.clone(), on, next: next.remove(name), again: again(name), works: works(name) }).collect();
     rows.sort_by_key(|row| row.name != COORDINATOR);
     rows
 }
@@ -72,11 +77,12 @@ pub(super) fn lines(rows: &[Row], sel: usize, width: usize, shown: &dyn Fn(&Role
     let mut lines: Vec<_> = crew_talk::marked("", head, dim(), width, usize::MAX).into_iter().map(|line| (line, None)).collect();
     lines.push((Line::default(), None));
     let widest = |text: fn(&Row) -> usize| rows.iter().map(text).max().unwrap_or(0) + 2;
-    let (names, agents) = (widest(|row| row.name.chars().count()), widest(|row| row.def.agent.name().len()));
+    let (names, agents) = (widest(|row| row.name.chars().count()) + 2, widest(|row| row.def.agent.name().len()));
     for (at, row) in rows.iter().enumerate() {
         let (name, def) = (&row.name, &row.def);
         let mark = if at == sel { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
-        let mut title = vec![mark, Span::styled(format!("{:<names$}", crew_talk::role_name(name)), if row.on { bold() } else { dim() }),
+        let mut title = vec![mark, Span::styled(crew_talk::role_name(name), if row.on { bold() } else { dim() }),
+            Span::styled(format!("{:<1$}", if row.works { format!(" {}", crew_motion::mark(crew_motion::step())) } else { String::new() }, names - name.chars().count()), accent()),
             Span::styled(format!("{:<agents$}", def.agent.name()), if row.on { theme::agent(def.agent) } else { dim() })];
         title.push(if row.on {
             let (model, effort) = shown(def);

@@ -1,6 +1,7 @@
 //! What frag asks the user in the crew window: who wants what, and why it is asked.
 
 use super::crew_talk::speaker;
+use super::code::{self, Lang};
 use super::theme::{self, bold, dim, plain, warn};
 use super::ui::wrap_line;
 use crate::cli::plain as printable;
@@ -136,7 +137,12 @@ pub(super) fn lines(def: &CrewDef, place: (&Path, &[PathBuf]), role: &str, card:
     let mut lines = row(" ! ", &head, warn());
     let whole = height == usize::MAX;
     let quiet = if whole { plain() } else { dim() };
-    let mut body: Vec<Line> = what.iter().flat_map(|text| text.lines()).flat_map(|text| row("   ", text, quiet)).collect();
+    let mut body: Vec<Line> = match card {
+        // Whole, a command reads like in an editor.
+        Card::Permission { request, .. } if whole && matches!(request.kind, OwnedKind::Command(_)) =>
+            what.iter().flat_map(|text| code::rows(&printable(text), Lang::Shell, "   ", width)).collect(),
+        _ => what.iter().flat_map(|text| text.lines()).flat_map(|text| row("   ", text, quiet)).collect(),
+    };
     let mut reason: Vec<Line> = note.iter().flat_map(|note| note.lines()).flat_map(|text| row("   ", text, dim())).collect();
     let mut gone = 0;
     if !whole {

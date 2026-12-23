@@ -1,7 +1,7 @@
 //! Lightweight terminal Markdown renderer for the crew window.
 //! Uses only the 16-color styles from `theme` and wraps cleanly to any width.
 
-use super::{theme, ui::{head_fit, wrap_line}};
+use super::{code::{self, Lang}, theme, ui::{head_fit, wrap_line}};
 use ratatui::{style::{Modifier, Style}, text::{Line, Span}};
 
 /// Renders inline Markdown (`code`, **bold**, *italic*, [label](url)) into styled spans.
@@ -134,31 +134,31 @@ pub(super) fn render(text: &str, indent: &str, width: usize, base: Style) -> Vec
     let mut in_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 0usize;
+    let (mut code, mut lang) = (String::new(), Lang::Plain);
+    let block = |lines: &mut Vec<Line<'static>>, code: &mut String, lang| {
+        if !code.is_empty() { lines.extend(code::rows(&std::mem::take(code), lang, &format!("{indent}│ "), width)); }
+    };
 
     for raw in text.lines() {
         let trimmed = raw.trim();
-        if let Some((ch, len, lang)) = fence_marker(trimmed) {
+        if let Some((ch, len, name)) = fence_marker(trimmed) {
             if !in_fence {
                 in_fence = true;
                 fence_char = ch;
                 fence_len = len;
-                if !lang.is_empty() {
-                    let prefix = format!("{indent}│ ");
-                    lines.push(Line::from(vec![
-                        Span::styled(head_fit(&prefix, width), theme::dim()),
-                        Span::styled(head_fit(lang, width.saturating_sub(Span::raw(&prefix).width())), theme::dim()),
-                    ]));
-                }
+                lang = Lang::of(name.split_whitespace().next().unwrap_or(""));
+                if !name.is_empty() { lines.push(Line::styled(head_fit(&format!("{indent}{name}"), width), theme::dim())); }
                 continue;
-            } else if ch == fence_char && len >= fence_len && lang.is_empty() {
+            } else if ch == fence_char && len >= fence_len && name.is_empty() {
                 in_fence = false;
+                block(&mut lines, &mut code, lang);
                 continue;
             }
         }
 
         if in_fence {
-            let bar = format!("{indent}│ ");
-            push_prefixed(&mut lines, vec![Span::styled(raw.to_owned(), base)], &bar, &bar, theme::dim(), width);
+            code.push_str(raw);
+            code.push('\n');
             continue;
         }
 
@@ -233,6 +233,7 @@ pub(super) fn render(text: &str, indent: &str, width: usize, base: Style) -> Vec
         push_prefixed(&mut lines, inline(raw.trim_end(), base), indent, indent, base, width);
     }
 
+    block(&mut lines, &mut code, lang);
     if lines.is_empty() {
         lines.push(Line::raw(head_fit(indent, width)));
     }
@@ -322,7 +323,7 @@ mod tests {
         assert!(text.contains("  • First item"), "{text}");
         assert!(text.contains("    • Nested"), "{text}");
         assert!(text.contains("  1. Step one"), "{text}");
-        assert!(text.contains("  │ sh\n  │ echo **raw**"), "{text}");
+        assert!(text.contains("  sh\n  │ echo **raw**"), "{text}");
         assert!(!text.contains("```"), "{text}");
         // Verify heading is bold and inline bold has BOLD modifier.
         assert!(lines[0].spans.iter().any(|s| s.content.contains("Plan") && s.style.add_modifier.contains(Modifier::BOLD)));

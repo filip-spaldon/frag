@@ -244,10 +244,10 @@ fn what_leaves_the_sandbox_is_not_judged_by_its_text() {
         crew.say("go") == State::NeedsYou
     };
     let mut crew = Crew::new();
-    assert!(!asks(&mut crew, command("cargo test")));
-    assert!(leaves(&mut crew, "cargo test"));
+    assert!(!asks(&mut crew, command("cargo run")));
+    assert!(leaves(&mut crew, "cargo run"));
     let (request, _, what) = crew.card();
-    assert_eq!(what, "cargo test");
+    assert_eq!(what, "cargo run");
     let lasting = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
     assert!(crew.refused(lasting).contains("once"));
     crew.allow(Scope::Once);
@@ -262,7 +262,7 @@ fn what_leaves_the_sandbox_is_not_judged_by_its_text() {
     let last = crew.agents.world().decisions.pop();
     assert!(matches!(last, Some(agents::Decision::Deny { .. })), "{last:?}");
     crew.tell(Command::Mode(Mode::Bypass));
-    assert!(!leaves(&mut crew, "cargo test"));
+    assert!(!leaves(&mut crew, "cargo run"));
     let last = crew.agents.world().decisions.pop();
     assert_eq!(last, Some(agents::Decision::Allow));
 }
@@ -508,9 +508,9 @@ fn a_quiet_edit_outside_the_project_is_recorded() {
     assert!(changes.contains("-old") && changes.contains("+new"), "{changes}");
 }
 
-/// The sandbox of Codex hides processes and ports, and it lets nothing write beside the project.
+/// The sandbox of Codex hides processes and ports, tests cannot open one, and it lets nothing write beside the project.
 #[test]
-fn looking_and_kept_edits_may_leave_the_sandbox_in_auto() {
+fn looking_tests_and_kept_edits_may_leave_the_sandbox_in_auto() {
     let mut def = crew_without_checks(Mode::Auto);
     def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Codex;
     let mut crew = Crew::with(def);
@@ -520,17 +520,19 @@ fn looking_and_kept_edits_may_leave_the_sandbox_in_auto() {
         crew.say("go") == State::NeedsYou
     };
     let edit = |path: PathBuf| OwnedKind::Edit(vec![path]);
-    for kind in [command("ss -ltnp | grep -w 3210"), command("pgrep -af node"), command("ls ~/notes"), command("cat lib.rs | head -3"), edit(home.join("notes.md"))] {
+    for kind in [command("ss -ltnp | grep -w 3210"), command("pgrep -af node"), command("ls ~/notes"), command("cat lib.rs | head -3"), edit(home.join("notes.md")),
+        command("cargo test"), command("npm test 2>&1 | tail -5"), command("npm run build")] {
         assert!(!leaves(&mut crew, kind.clone()), "{kind:?}");
         assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{kind:?}");
     }
-    for kind in [command("node --version"), command("git status"), command("cat ~/.ssh/config"), command("ls ~/notes > a"), command("ss -ltn; cargo test"), edit(project.join("lib.rs")), edit(home.join(".bashrc"))] {
+    for kind in [command("node --version"), command("git status"), command("cat ~/.ssh/config"), command("ls ~/notes > a"), command("ss -ltn; cargo test"), edit(project.join("lib.rs")), edit(home.join(".bashrc")),
+        command("cargo run"), command("npm run dev"), command("npm test && git push"), command("npm install")] {
         assert!(leaves(&mut crew, kind.clone()), "{kind:?}");
         crew.deny("no");
     }
     for mode in [Mode::Ask, Mode::Edits] {
         crew.tell(Command::Mode(mode));
-        for kind in [command("ss -ltn"), edit(home.join("notes.md"))] {
+        for kind in [command("ss -ltn"), command("cargo test"), edit(home.join("notes.md"))] {
             assert!(leaves(&mut crew, kind.clone()), "{mode:?} {kind:?}");
             crew.deny("no");
         }

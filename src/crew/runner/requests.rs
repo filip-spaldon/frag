@@ -171,6 +171,8 @@ impl Runner {
             Verdict::Agent if escalated && matches!(request.kind, OwnedKind::Edit(_)) => Verdict::Agent,
             // The sandbox hides processes and ports, so looking at them has to leave it.
             Verdict::Allow if escalated && self.def.mode == Mode::Auto && def.access == Access::Write && policy::only_looks(&known) => Verdict::Allow,
+            // The user decided so on 2026-12-23: a question at each run of the tests is one too many.
+            Verdict::Allow if escalated && self.def.mode == Mode::Auto && policy::only_builds(&known) => Verdict::Allow,
             Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
             // Only Claude judges what is deleted.
             Verdict::Agent if self.agent(role) != AgentKind::Claude && policy::removes(&known) => Verdict::Card,

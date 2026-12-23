@@ -25,7 +25,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
     question, unless their text publishes, deletes or starts an agent. What was refused or failed stays listed until it is solved.
     It judges ordinary work outside the project itself, and looking at processes and ports or reading ordinary files needs no
     question. Publishing, deleting, starting an agent, private folders, keys, the agents' own configs, files that start programs,
-    accounts, showing secrets, typing into other terminals, downloaded code and the system always ask.
+    accounts, showing secrets, typing into other terminals, downloaded code and the system always ask. Codex runs the tests
+    and builds of the project outside its sandbox without a question when they need it.
   - `c` shows what the crew changed: from git in a git project, else from frag's own record, also for files outside the
     project, with diffs and undo. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a

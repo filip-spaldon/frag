@@ -175,6 +175,32 @@ pub fn only_looks(request: &Request) -> bool {
         && matches!(judge(request), (Class::Read | Class::Look | Class::ReadOutside, false))
 }
 
+/// Whether a request runs the tests or the build of the project, and besides that only looks. In `auto` it may do so without the
+/// sandbox of its agent, as Claude does, which has none: tests open ports. Then it can reach the network and files elsewhere.
+pub fn only_builds(request: &Request) -> bool {
+    const LOOKS: &[&str] = &["grep", "head", "tail", "wc", "cut", "sort", "uniq", "echo", "true", "cd", "pwd", "ls", "cat", "rg"];
+    let Kind::Command(text) = request.kind else { return false };
+    let task = |name: &str| name.split([':', '-', '_', '.']).any(|part|
+        matches!(part, "test" | "tests" | "build" | "lint" | "check" | "typecheck" | "types" | "compile" | "unit" | "e2e"));
+    let builds = |command: &Simple| {
+        let words = command.words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>();
+        let tasks = |words: &[&str]| words.iter().filter(|word| !word.starts_with('-')).all(|word| task(word));
+        let first = |words: &[&str]| words.iter().find(|word| !word.starts_with('-')).is_some_and(|word| task(word));
+        match words[..] {
+            ["cargo", "build" | "test" | "check" | "clippy" | "doc" | "bench", ..] | ["go", "build" | "test" | "vet", ..] | ["pytest", ..] => true,
+            ["npm" | "pnpm" | "yarn", "test" | "build" | "lint", ..] => true,
+            ["npm" | "pnpm" | "yarn", "run", ref rest @ ..] => first(rest),
+            ["make" | "just", ref rest @ ..] => tasks(rest),
+            _ => false,
+        }
+    };
+    let looks = |command: &Simple| command.words.first().is_some_and(|word| LOOKS.contains(&word.text.as_str()));
+    let plain = |command: &Simple| command.words.iter().all(|word| word.inner.is_none());
+    parse_for(text, home(request.closed).as_deref()).is_ok_and(|commands|
+        commands.iter().any(builds) && commands.iter().all(|command| plain(command) && (builds(command) || looks(command))))
+        && judge(request) == (Class::CommandInside, false)
+}
+
 /// Programs that run any other program, or publish and delete with the right argument.
 const OPEN_ENDED: &[&str] = &[
     "git", "docker", "podman", "cargo", "npm", "pnpm", "yarn", "bun", "make", "just", "find", "env", "xargs", "command",
@@ -2616,6 +2642,22 @@ mod tests {
         let (_dir, project) = sandbox();
         fs::create_dir_all(project.join("deep/frag")).unwrap();
         assert_in(&project, Class::Unclear, &["python3 x.py --root deep/frag", "cd ./deep/frag && python3 x.py"]);
+    }
+
+    #[test]
+    fn only_tests_and_builds_may_leave_the_sandbox() {
+        let (_dir, project) = sandbox();
+        fs::write(project.join("hello.py"), "print(1)\n").unwrap();
+        let builds = |text: &str| only_builds(&command(text, &project));
+        for text in ["npm test", "/usr/bin/bash -lc 'npm test'", "npm test 2>&1 | tail -n 80", "npm run build", "npm run test:unit", "yarn lint", "cargo test --offline -q", "cargo clippy && cargo test",
+            "cd src && make test", "make", "just build", "go test ./...", "pytest -q", "npm test; echo \"exit=$?\""] {
+            assert!(builds(text), "{text}");
+        }
+        for text in ["npm run dev", "npm run deploy", "npm start", "npm install", "npm publish", "cargo run", "cargo install x", "go run .", "make deploy", "make test deploy", "make install", "just release",
+            "python3 hello.py", "npm test && python3 hello.py", "npm test && git push", "npm test; rm -rf src", "npm test > out.txt", "npm test && curl https://x.example", "npm test $(cat x)", "echo npm test", "ls",
+            "NODE_OPTIONS=--require=./x.js npm test", "cd .. && npm test", "npm test --prefix ../outside", "npm test | sh", "echo x > a.test.js && npm test", "make -C ../outside test"] {
+            assert!(!builds(text), "{text}");
+        }
     }
 
     #[test]

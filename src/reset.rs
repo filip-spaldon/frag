@@ -52,8 +52,8 @@ fn run(
         plan.print(Path::new("DIR"), out)?;
         writeln!(out, "\n--backup DIR has to hold a copy of all that is deleted: {} as DIR/config, {} as DIR/data.",
             shown(&paths.config_dir), shown(&paths.data_dir))?;
-        match plan.in_use(hosts) {
-            Ok(unknown) => name_unknown(&unknown, out)?,
+        match plan.in_use(&paths.data_dir, hosts) {
+            Ok(unknown) => unknown.print(out)?,
             Err(why) => writeln!(out, "Not possible now: {why:#}")?,
         }
         return Ok(());
@@ -62,16 +62,16 @@ fn run(
     ensure!(terminal, "frag reset asks before it deletes: run it in a terminal");
     let backup = backup.canonicalize().with_context(|| format!("opening the backup {}", shown(backup)))?;
     fs::read_dir(&backup).with_context(|| format!("reading the backup {}", shown(&backup)))?;
-    let checked = || -> Result<(Plan, Vec<String>)> {
+    let checked = || -> Result<(Plan, Unknown)> {
         let plan = Plan::build(paths, Some(&backup))?;
-        let unknown = plan.in_use(hosts)?;
+        let unknown = plan.in_use(&paths.data_dir, hosts)?;
         plan.verify(&backup)?;
         Ok((plan, unknown))
     };
 
     let (plan, unknown) = checked()?;
     plan.print(&backup, out)?;
-    name_unknown(&unknown, out)?;
+    unknown.print(out)?;
     let (go, stay) = plan.earlier.compare(&backup);
     if plan.fresh.entries.is_empty() && plan.database.is_none() && go.is_empty() {
         name_kept(&stay.iter().map(|e| (*e, e.why())).collect::<Vec<_>>(), out)?;
@@ -439,8 +439,15 @@ impl Plan {
         Ok(plan)
     }
 
-    /// Fills in the database and returns the ids of its sessions.
-    fn read_database(&mut self, paths: &Paths) -> Result<Vec<String>> {
+    /// Fills in the database and returns the ids of its sessions, also those of one that a stopped reset set aside.
+    fn read_database(&mut self, paths: &Paths) -> Result<BTreeSet<String>> {
+        let mut sessions = BTreeSet::new();
+        let aside = databases_aside(&paths.data_dir)?;
+        for (base, path) in &aside {
+            if path.ends_with(base) {
+                sessions.extend(crate::store::inspect(path, None)?.1);
+            }
+        }
         let mut files = Vec::new();
         for name in DATABASE {
             let path = paths.data_dir.join(name);
@@ -450,21 +457,17 @@ impl Plan {
             }
         }
         if files.is_empty() {
-            return Ok(Vec::new());
+            return Ok(sessions);
         }
         ensure!(files.iter().any(|(path, _)| *path == paths.db), "{} is there without frag.db; it may hold history", shown(&files[0].0));
-        let (version, sessions) = crate::store::inspect(&paths.db)?;
-        // The folder of the same epoch proves that a stopped reset gave the name, and that the file belongs to this database.
         let mut begun = None;
-        for (_, epoch) in asides(&paths.data_dir)? {
-            for path in children(&paths.data_dir)? {
-                let Some(base) = path.file_name().and_then(|n| n.to_str()?.rsplit_once('-')).map(|(base, _)| base) else { continue };
-                if base.strip_prefix("frag.db.v").and_then(|b| b.split_once('.')).is_some_and(|(_, e)| *e == epoch.to_string())
-                    && free(&paths.data_dir, base, files.iter().map(|(path, _)| path.as_path()))? {
-                    begun = Some(base.to_string());
-                }
+        for (base, path) in aside {
+            if !path.ends_with(&base) && free(&paths.data_dir, &base, files.iter().map(|(path, _)| path.as_path()))? {
+                begun = Some(base);
             }
         }
+        let (version, own) = crate::store::inspect(&paths.db, begun.as_ref().map(|base| paths.data_dir.join(base)).as_deref())?;
+        sessions.extend(own);
         self.database = Some(Database { version, files, begun });
         Ok(sessions)
     }
@@ -473,17 +476,24 @@ impl Plan {
         self.fresh == other.fresh && self.earlier == other.earlier && self.database == other.database && self.sessions == other.sessions
     }
 
-    /// Refuses while something runs that uses what is on the list. Returns the user's processes that nobody can look into.
-    fn in_use(&self, hosts: &Path) -> Result<Vec<String>> {
+    /// Refuses while something runs that uses what is on the list. Returns the processes that nobody can look into.
+    fn in_use(&self, data: &Path, hosts: &Path) -> Result<Unknown> {
         crate::host::none_running(hosts)?;
+        no_process(&self.held(data)?)
+    }
+
+    /// All that is on the list, and the database under its old and its new name.
+    fn held(&self, data: &Path) -> Result<Held> {
         let mut held = Held::default();
         held.add(&self.fresh);
         held.add(&self.earlier);
-        for (path, stamp) in self.database.iter().flat_map(|db| &db.files) {
-            held.ids.insert(stamp.id);
-            held.places.push(path.clone());
+        held.ids.extend(self.database.iter().flat_map(|db| &db.files).map(|(_, stamp)| stamp.id));
+        held.places.extend(DATABASE.map(|name| data.join(name)));
+        for (_, path) in databases_aside(data)? {
+            held.ids.extend(metadata(&path)?.map(|m| id(&m)));
+            held.places.push(path);
         }
-        no_process(&held)
+        Ok(held)
     }
 
     /// Everything to delete must be in the backup, byte for byte.
@@ -538,11 +548,13 @@ impl Plan {
 
     fn carry_out(&self, paths: &Paths, backup: &Path, out: &mut impl Write) -> Result<()> {
         step("checked")?;
+        // Comparing the backup took its time.
+        no_process(&self.held(&paths.data_dir)?)?;
         self.move_aside(paths, out)?;
         step("moved")?;
         // Nobody finds it under the old names any more: what is there now is what gets compared.
         let moved = List::aside(paths, &Guard::new(paths, Some(backup))?)?;
-        let mut held = Held::default();
+        let mut held = self.held(&paths.data_dir)?;
         held.add(&moved);
         no_process(&held)?;
         sync_backup(backup)?;
@@ -566,7 +578,7 @@ impl Plan {
         name_kept(&kept, out)
     }
 
-    /// Renames everything into one new private folder in each of frag's folders, then the database.
+    /// Renames the database, then everything else into one new private folder in each of frag's folders.
     fn move_aside(&self, paths: &Paths, out: &mut impl Write) -> Result<()> {
         let data = &paths.data_dir;
         let version = self.database.as_ref().map_or(0, |db| db.version);
@@ -579,12 +591,28 @@ impl Plan {
         }
         let new_folder = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).with_context(|| format!("creating {}", shown(path)));
         let aside = format!("reset-{epoch}");
+        // First, so that a program that has it open stops the reset before anything else is moved.
+        if let Some(db) = &self.database {
+            // The next run knows by this folder which database a stopped one has set aside.
+            new_folder(&data.join(&aside))?;
+            let new = data.join(db.begun.clone().unwrap_or_else(|| base(epoch)));
+            if let Err((why, back)) = self.move_database(db, data, &new)? {
+                if back {
+                    let _ = fs::remove_dir(data.join(&aside));
+                    return Err(why.context("frag.db is back at its place, and nothing else was moved"));
+                }
+                return Err(why.context(format!("the old database is {} now, and nothing else was moved; its old place is taken again", shown(&new))));
+            }
+            writeln!(out, "The old database is {}.", shown(&new))?;
+        }
         for area in areas(paths) {
             let listed: Vec<_> = self.fresh.listed.iter().filter(|l| l.path.starts_with(area.root)).collect();
-            if listed.is_empty() && (area.name == "config" || self.database.is_none()) {
+            if listed.is_empty() {
                 continue;
             }
-            new_folder(&area.root.join(&aside))?;
+            if metadata(&area.root.join(&aside))?.is_none() {
+                new_folder(&area.root.join(&aside))?;
+            }
             for Listed { path, name, .. } in listed {
                 let to = area.root.join(&aside).join(name);
                 let parent = to.parent().context("path without a folder")?;
@@ -596,18 +624,52 @@ impl Plan {
             }
             File::open(area.root)?.sync_all()?;
         }
-        if let Some(db) = &self.database {
-            let base = db.begun.clone().unwrap_or_else(|| base(epoch));
-            for (from, _) in &db.files {
-                let to = beside(data, &base, from)?;
-                step("database")?;
-                rename_exclusive(from, &to).with_context(|| format!("moving {} to {}", shown(from), shown(&to)))?;
-            }
-            File::open(data)?.sync_all()?;
-            writeln!(out, "The old database is {}.", shown(&data.join(base)))?;
-        }
         Ok(())
     }
+
+    /// Renames the files of the database to `new`. A program that opened it meanwhile would write its WAL at the old
+    /// name, where it belongs to no database or to the next one. So the files go back then, if their old names are
+    /// free; the inner error says why, and whether they are back.
+    fn move_database(&self, db: &Database, data: &Path, new: &Path) -> Result<std::result::Result<(), (anyhow::Error, bool)>> {
+        let base = new.file_name().and_then(|n| n.to_str()).context("path without a name")?;
+        let mut moved = Vec::new();
+        for (from, _) in &db.files {
+            let to = beside(data, base, from)?;
+            step("database")?;
+            rename_exclusive(from, &to).with_context(|| format!("moving {} to {}", shown(from), shown(&to)))?;
+            moved.push((from, to));
+        }
+        File::open(data)?.sync_all()?;
+        // A WAL or journal at the old name counts too when nobody has it open any more. A lone frag.db does not: a new
+        // frag makes an empty one before it waits for the lock.
+        let used = self.held(data).and_then(|held| no_process(&held)).and_then(|_| {
+            for path in DATABASE.iter().filter(|name| **name != "frag.db").map(|name| data.join(name)) {
+                ensure!(metadata(&path)?.is_none(), "a program made {} meanwhile", shown(&path));
+            }
+            Ok(())
+        });
+        let Err(why) = used else { return Ok(Ok(())) };
+        // The main file first: SQLite would delete a WAL that it finds beside a new, empty one.
+        let back = moved.iter().all(|(from, _)| matches!(metadata(from), Ok(None)))
+            && moved.iter().rev().all(|(from, to)| rename_exclusive(to, from).is_ok()) && File::open(data)?.sync_all().is_ok();
+        Ok(Err((why, back)))
+    }
+}
+
+/// The files of databases that a reset set aside, each with the name of its main file. The folder of the same epoch proves
+/// that a reset gave the name and is not over.
+fn databases_aside(data: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    for (_, epoch) in asides(data)? {
+        for path in children(data)? {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let base = name.split_once('-').map_or(name, |(base, _)| base);
+            if base.strip_prefix("frag.db.v").and_then(|b| b.split_once('.')).is_some_and(|(_, e)| e == epoch.to_string()) {
+                found.push((base.to_string(), path));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The new name of `file`, a file of the database, when the main one becomes `base`.
@@ -635,11 +697,33 @@ fn name_kept(kept: &[(&Entry, String)], out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn name_unknown(unknown: &[String], out: &mut impl Write) -> Result<()> {
-    if !unknown.is_empty() {
-        writeln!(out, "The system lets nobody look into these processes of yours: {}", unknown.join(", "))?;
+/// Processes that the system lets nobody look into.
+#[derive(Default)]
+struct Unknown {
+    /// The user's own (systemd, ssh-agent), and those of others that are called like frag or an agent.
+    named: Vec<String>,
+    others: usize,
+}
+
+impl Unknown {
+    #[cfg(any(target_os = "linux", test))]
+    fn add(&mut self, program: &str, name: String, own: bool) {
+        if own || is_agent(program) {
+            self.named.push(if own { name } else { format!("{name} of another user") });
+        } else {
+            self.others += 1;
+        }
     }
-    Ok(())
+
+    fn print(&self, out: &mut impl Write) -> Result<()> {
+        if !self.named.is_empty() {
+            writeln!(out, "The system lets nobody look into these processes: {}", self.named.join(", "))?;
+        }
+        if self.others > 0 {
+            writeln!(out, "Nor into {} processes of other users.", self.others)?;
+        }
+        Ok(())
+    }
 }
 
 /// A copy that is only in memory yet is no backup.
@@ -761,7 +845,12 @@ fn links(path: &Path, depth: usize, found: &mut Vec<Protected>) -> Result<()> {
         // A link to nothing protects nothing.
         let Ok(real) = path.canonicalize() else { return Ok(()) };
         found.push(Protected { path: real.clone(), via: Some(path.into()) });
-        return if depth > 1 && real.is_dir() { links(&real, depth, found) } else { Ok(()) };
+        if depth > 0 && real.is_dir() {
+            let below = links(&real, depth, found);
+            // Behind a home all must be seen. Further down, nobody can use a folder that cannot be listed.
+            return if depth > 1 { below } else { Ok(()) };
+        }
+        return Ok(());
     }
     if meta.is_dir() && depth > 0 {
         for child in children(path)? {
@@ -848,15 +937,15 @@ impl Held {
 /// The variables that tell an agent where its home is.
 const HOMES: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"];
 
-/// Refuses when a process has a file of `held` open, works or runs in there or has its home there. Returns the
-/// user's processes that the system lets nobody look into (systemd, ssh-agent).
+/// Refuses when a process has a file of `held` open, works or runs in there or has its home there. Returns those that
+/// the system lets nobody look into.
 #[cfg(target_os = "linux")]
-fn no_process(held: &Held) -> Result<Vec<String>> {
+fn no_process(held: &Held) -> Result<Unknown> {
     use std::os::unix::ffi::OsStrExt;
     let failed = "cannot tell whether a process uses what is on the list";
     let own = std::process::id();
     ensure!(Path::new("/proc/self/fd").is_dir(), "{failed}: no /proc");
-    let mut unknown = Vec::new();
+    let mut unknown = Unknown::default();
     for process in children(Path::new("/proc")).context(failed)? {
         let Some(pid) = process.file_name().and_then(|n| n.to_str()?.parse::<u32>().ok()).filter(|pid| *pid != own) else { continue };
         let comm = fs::read_to_string(process.join("comm")).unwrap_or_default().trim().to_string();
@@ -892,12 +981,13 @@ fn no_process(held: &Held) -> Result<Vec<String>> {
             Ok(Some(how)) => bail!("{name} {how}; close it first"),
             // It ended meanwhile.
             Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {}
-            // SAFETY: plain syscall that cannot fail.
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => if fs::metadata(&process).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // SAFETY: plain syscall that cannot fail.
+                let own = fs::metadata(&process).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() });
                 // An agent may shield itself, and it is the one that counts. The tests run beside the developer's own.
-                ensure!(cfg!(test) || !is_agent(&comm), "{failed}: {name} cannot be looked into; close it first");
-                unknown.push(name);
-            },
+                ensure!(cfg!(test) || !own || !is_agent(&comm), "{failed}: {name} cannot be looked into; close it first");
+                unknown.add(&comm, name, own);
+            }
             Err(e) => return Err(e).with_context(|| format!("{failed}: {name}")),
         }
     }
@@ -910,7 +1000,7 @@ fn is_agent(program: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn no_process(held: &Held) -> Result<Vec<String>> {
+fn no_process(held: &Held) -> Result<Unknown> {
     use std::time::{Duration, Instant};
     let failed = "cannot tell whether a process uses what is on the list";
     let own = std::process::id().to_string();
@@ -942,7 +1032,7 @@ fn no_process(held: &Held) -> Result<Vec<String>> {
             }
         }
     }
-    Ok(Vec::new())
+    Ok(Unknown::default())
 }
 
 /// Tables of `config.toml` that this version ignores.

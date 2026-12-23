@@ -189,7 +189,7 @@ fn old_database_is_kept_aside() {
     let [kept, _, _] = &kept[..] else { panic!("{kept:?}") };
     let epoch = kept.file_name().unwrap().to_str().unwrap().strip_prefix("frag.db.v9.").unwrap();
     assert!(epoch.parse::<i64>().is_ok_and(|secs| (crate::model::now_ms() / 1000 - secs).abs() < 600), "{epoch}");
-    let ids = |path: &Path| crate::store::inspect(path).unwrap();
+    let ids = |path: &Path| crate::store::inspect(path, None).unwrap();
     let (version, sessions) = ids(kept);
     assert!(version == 9 && sessions.contains(&OLD_CREW.to_string()), "{sessions:?}");
     drop(crate::store::Store::open(&f.paths.db).unwrap());
@@ -361,6 +361,109 @@ fn aside(root: &Path) -> Vec<PathBuf> {
     folders.flat_map(|folder| tree(&folder).into_keys().filter(|p| !p.symlink_metadata().unwrap().is_dir()).collect::<Vec<_>>()).collect()
 }
 
+/// A shell that runs `script` in `folder` and then lives until its input ends.
+fn shell_in(folder: &Path, script: &str) -> std::process::Child {
+    let mut child = Command::new("sh").args(["-c", &format!("cd \"$1\"; {script}\ncd /; echo ready; read stop"), "sh"]).arg(folder)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdout.as_mut().unwrap().read_exact(&mut [0; 6]).unwrap();
+    child
+}
+
+#[test]
+fn who_opens_the_database_meanwhile_stops_the_reset() {
+    // Before the first rename; then before the main file is renamed, which is the third step: once only the file that
+    // was there, once also a new WAL at the old name, once a WAL that nobody has open.
+    for (step, nth, script, back) in [("checked", 1, "exec 3<>frag.db", true), ("database", 1, "exec 3<>frag.db", true), ("database", 3, "exec 3<>frag.db", true),
+        ("database", 3, "exec 3<>frag.db 4>frag.db-wal", false), ("database", 3, "echo late > frag.db-wal", false)] {
+        let f = Fixture::new();
+        let (backup, data) = (f.backup(), f.paths.data_dir.clone());
+        let mut before = tree(&f.root());
+        let child = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (slot, place, mut seen) = (child.clone(), data.clone(), 0);
+        at(move |name| {
+            assert!(crate::host::reset_lock(&place).is_err(), "a new frag could start at {name}");
+            assert!(name != "move", "a folder is moved before the database is safe");
+            seen += usize::from(name == step);
+            if name == step && seen == nth {
+                *slot.borrow_mut() = Some(shell_in(&place, script));
+            }
+            Ok(())
+        });
+        let case = format!("{step} {nth} {script}");
+        let result = f.reset(&backup, || "reset".into());
+        AT.set(None);
+        let mut child = child.take().unwrap();
+        let mut after = tree(&f.root());
+        let err = format!("{:#}", result.expect_err(&case));
+        assert!(!script.starts_with("exec") || err.contains(&format!("sh (process {}) has open", child.id())), "{case}: {err}");
+        assert!(err.contains("frag.db"), "{case}: {err}");
+        after.remove(&data.join("upgrade.lock"));
+        if !back {
+            assert!(after.remove(&data.join("frag.db-wal")).is_some() && err.contains("/frag.db.v9."), "{case}: {err}");
+            for suffix in ["", "-wal", "-shm"] {
+                let kept = after.keys().find(|p| p.to_str().unwrap().contains("/frag.db.v9.") && p.to_str().unwrap().trim_end_matches(suffix).ends_with(|c: char| c.is_ascii_digit())
+                    && p.to_str().unwrap().ends_with(suffix)).unwrap().clone();
+                assert!(after.remove(&kept) == before.remove(&data.join(format!("frag.db{suffix}"))), "{case} {suffix}");
+            }
+            after.retain(|path, _| !path.to_str().unwrap().contains("/reset-"));
+        }
+        assert_same(&before, &after, &case);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        // SQLite deletes its WAL when the last program closes the database.
+        if !back {
+            fs::remove_file(data.join("frag.db-wal")).unwrap();
+        }
+        f.reset(&backup, || "reset".into()).unwrap();
+        assert!(!data.join("env").exists() && !data.join(format!("snapshots/{OLD_CREW}.git")).exists() && aside(&data).is_empty(), "{case}");
+        assert_eq!(children(&data).unwrap().iter().filter(|p| p.to_str().unwrap().contains("/frag.db")).count(), 3, "{case}");
+    }
+}
+
+/// The old database that a stop left under its new name is still in use there.
+#[test]
+fn a_database_set_aside_by_a_stopped_run_is_still_watched() {
+    let f = Fixture::new();
+    let backup = f.backup();
+    at(|name| if name == "move" { bail!("stopped here") } else { Ok(()) });
+    f.reset(&backup, || "reset".into()).unwrap_err();
+    AT.set(None);
+    let kept = children(&f.paths.data_dir).unwrap().into_iter().find(|p| p.to_str().unwrap().contains("/frag.db.v9.")).unwrap();
+    while_running(Command::new("sh").env("DB", kept), "exec 3<>\"$DB\"", || f.refused(&backup, "sh (process "));
+    f.reset(&backup, || "reset".into()).unwrap();
+}
+
+#[test]
+fn links_behind_a_linked_skills_folder_count() {
+    let f = Fixture::new();
+    let (skills, dot) = (f.paths.home.join(".claude/skills"), f.paths.home.join("dot"));
+    fs::remove_dir_all(&skills).unwrap();
+    fs::create_dir(&dot).unwrap();
+    symlink(&dot, &skills).unwrap();
+    symlink(f.paths.config_dir.join("skills/one"), dot.join("one")).unwrap();
+    f.refused(&f.backup(), dot.join("one").to_str().unwrap());
+    // Nobody can use what lies in a closed folder.
+    fs::set_permissions(&dot, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let plan = f.plan();
+    fs::set_permissions(&dot, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    plan.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn processes_of_others_are_only_counted() {
+    let hidden = fs::read_dir("/proc/1/fd").is_err();
+    let plan = Fixture::new().plan().unwrap();
+    assert_eq!(plan.lines().filter(|line| line.contains("processes of other users")).count(), usize::from(hidden), "{plan}");
+    let (mut unknown, mut out) = (Unknown::default(), Vec::new());
+    for (program, own) in [("sshd", false), ("codex", false), ("cron", false), ("systemd", true)] {
+        unknown.add(program, format!("{program} (process 7)"), own);
+    }
+    unknown.print(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "The system lets nobody look into these processes: codex (process 7) of another user, systemd (process 7)
+Nor into 2 processes of other users.\n");
+}
+
 /// Runs `then` while a shell that ran `script` lives.
 fn while_running(shell: &mut Command, script: &str, then: impl FnOnce()) {
     let mut child = shell.args(["-c", &format!("{script}\necho ready; read stop")]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -392,7 +495,7 @@ fn a_process_in_a_listed_place_stops_the_reset() {
     let child = std::rc::Rc::new(std::cell::RefCell::new(None));
     let slot = child.clone();
     at(move |name| {
-        if name == "checked" {
+        if name == "move" && slot.borrow().is_none() {
             *slot.borrow_mut() = Some(Command::new("sleep").arg("60").current_dir(data.join("env/claude")).spawn()?);
             std::thread::sleep(std::time::Duration::from_millis(100));
         }

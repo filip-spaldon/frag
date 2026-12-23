@@ -25,7 +25,7 @@ use crate::store::Store;
 use crate::{open, sync, workspace};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use requests::Grant;
+use requests::Grants;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -69,6 +69,8 @@ struct Runtime {
     /// Live commands/skills reported by the running Coordinator process; cleared when it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coordinator_commands: Option<Vec<driver::AgentCommand>>,
+    #[serde(deserialize_with = "requests::read_grants", skip_serializing_if = "BTreeMap::is_empty")]
+    grants: Grants,
 }
 
 pub struct Runner {
@@ -116,7 +118,6 @@ struct Live {
     /// Read, but not looked at yet.
     events: VecDeque<DriverEvent>,
     turn: Option<Turn>,
-    grants: BTreeMap<AgentKind, Vec<Grant>>,
     /// The process has to start again before its next turn. Until then no turn of it has tools of the crew.
     restart: bool,
     /// The background tasks that run.

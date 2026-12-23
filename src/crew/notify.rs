@@ -24,7 +24,7 @@ impl Notifier {
     pub fn observe(&mut self, store: &Store, session: &str, state: State, shown: impl FnOnce() -> bool) -> Result<()> {
         if self.seen.replace(state).is_none_or(|before| before == state) { return Ok(()); }
         let text = match state {
-            State::NeedsYou => "needs you",
+            State::NeedsYou | State::Asks => "needs you",
             State::Idle if db::last_is(&store.conn, session, Kind::Answer)? => "has answered",
             State::Idle if db::last_is(&store.conn, session, Kind::Error)? => "has failed",
             // A pause by the user writes no notice.

@@ -74,10 +74,16 @@ impl Runner {
         self.quota_check = None;
         let mut choice = JobQuota::default();
         if let Some(window) = quota.near_limit((self.clock)()) {
+            let enabled = Config::load(&self.paths).map(|cfg| cfg.enabled_agents()).unwrap_or_default();
             let alternative = self.def.roles.values().map(|def| def.agent).chain(AgentKind::ALL)
-                .find(|other| *other != agent && (*other != AgentKind::Agy || self.def.roles[role].subagents))
-                .expect("Claude or Codex can be offered");
-            let text = format!("{} · Use {} once, go on, or wait.", warning_text(agent, window), alternative.name());
+                .find(|other| *other != agent && enabled.contains(other) && (*other != AgentKind::Agy || self.def.roles[role].subagents));
+            let choices = match (alternative, window.resets_at_ms) {
+                (Some(other), Some(_)) => format!("Use {} once, go on, or wait.", other.name()),
+                (Some(other), None) => format!("Use {} once, or go on.", other.name()),
+                (None, Some(_)) => "Go on, or wait.".into(),
+                (None, None) => "Go on?".into(),
+            };
+            let text = format!("{} · {choices}", warning_text(agent, window));
             choice.card = Some(self.show(role, 0, &text, &Card::QuotaWarning {
                 job, agent, alternative, label: window.label.clone(), percent: window.percent,
                 reset: window.resets_at_ms,
@@ -94,14 +100,12 @@ impl Runner {
         let choice = self.runtime.job_quota.get_mut(job).filter(|choice| choice.card == Some(id)).context("this job no longer waits for quota")?;
         let text = match decision {
             Decision::UseAlternative => {
-                choice.alternate = Some(*alternative);
+                choice.alternate = Some(alternative.context("no other agent is turned on for this job")?);
                 "use another agent for this job"
             }
             Decision::Allow => "go on",
             Decision::WaitForQuota => {
-                // With no advertised reset, keep the card available for the user to start the job.
-                let Some(reset) = reset else { return Ok(()) };
-                choice.until = Some(*reset);
+                choice.until = Some(reset.context("frag does not know when the quota resets, so it cannot wait for it")?);
                 "wait for the quota reset"
             }
             Decision::Deny { .. } => bail!("choose use-alternative, once (go on), or wait"),

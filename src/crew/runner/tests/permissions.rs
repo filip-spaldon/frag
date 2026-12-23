@@ -100,12 +100,74 @@ fn an_answer_for_the_crew_holds_for_the_same_command_of_the_same_role() {
     assert!(!asks(&mut crew, line()));
     assert!(matches!(crew.agents.world().decisions.last(), Some(agents::Decision::Deny { .. })));
     crew.tell(Command::Mode(Mode::Auto));
-    assert!(!asks(&mut crew, line()));
+    assert!(asks(&mut crew, line()), "a stricter mode ended it");
+    crew.allow(Scope::Crew);
     crew.tell(Command::Finish);
     assert!(asks(&mut crew, line()));
-    crew.allow(Scope::Crew);
-    crew.restore();
+}
+
+/// The process of a crew ends when nobody needs it for a while. What the user allowed does not.
+#[test]
+fn an_answer_for_the_crew_outlives_its_process() {
+    let line = || command("cargo install --path .");
+    let mut crew = Crew::new();
+    let notes = crew.paths.home.join("notes");
+    fs::create_dir_all(&notes).unwrap();
     assert!(asks(&mut crew, line()));
+    crew.allow(Scope::Crew);
+    assert!(asks(&mut crew, OwnedKind::Edit(vec![notes.join("a.md")])));
+    crew.allow(Scope::Crew);
+    crew.tell(Command::Pause(true));
+    crew.restore();
+    assert!(!asks(&mut crew, line()));
+    assert!(!asks(&mut crew, OwnedKind::Edit(vec![notes.join("b.md")])));
+    assert!(asks(&mut crew, command("cargo install --path . --force")), "nothing wider");
+    crew.deny("no");
+    crew.tell(Command::Finish);
+    crew.restore();
+    assert!(asks(&mut crew, line()), "the crew has ended");
+}
+
+#[test]
+fn a_changed_role_or_a_stricter_mode_ends_what_was_allowed() {
+    let line = || command("cargo install --path .");
+    let changed = |change: fn(&mut RoleDef)| {
+        let mut role = crew_without_checks(Mode::Auto).roles.remove("executor").unwrap();
+        change(&mut role);
+        Command::SetRole { name: "executor".into(), role: Some(role) }
+    };
+    for (what, command, ends) in [
+        ("job", changed(|role| role.job.push_str(" Be brief.")), false),
+        ("less strict", Command::Mode(Mode::Bypass), false),
+        ("agent", changed(|role| role.agent = AgentKind::Claude), true),
+        ("access", changed(|role| role.access = crate::crew::def::Access::Tests), true),
+        ("stricter", Command::Mode(Mode::Edits), true),
+    ] {
+        let mut crew = Crew::new();
+        crew.agents.turn(COORDINATOR, [give("executor", "install it")]);
+        crew.agents.turn("executor", [Step::Ask(line(), vec![report("done", "ok"), done("")])]);
+        crew.agents.turn(COORDINATOR, [done("ok")]);
+        assert_eq!(crew.say("go"), State::NeedsYou);
+        crew.allow(Scope::Crew);
+        crew.tell(command);
+        crew.restore();
+        assert_eq!(crew.runner.as_ref().unwrap().runtime.grants.is_empty(), ends, "{what}");
+    }
+}
+
+#[test]
+fn an_allowance_that_cannot_be_read_is_none() {
+    let line = || command("cargo install --path .");
+    for broken in [json!(7), json!({"coordinator": {"gemini": [], "claude": [{"everything": true}, 3]}}),
+        json!({"coordinator": {"claude": [{"command": {"line": "cargo install --path ."}}, {"command": {"line": "cargo install --path .", "cwd": "/", "all": 1}}]}})] {
+        let mut crew = Crew::new();
+        assert!(asks(&mut crew, line()));
+        crew.allow(Scope::Crew);
+        crew.kill();
+        crew.store.conn.execute("UPDATE crews SET runtime_json=json_set(runtime_json,'$.grants',json(?1))", [broken.to_string()]).unwrap();
+        crew.restore();
+        assert!(asks(&mut crew, line()), "{broken}");
+    }
 }
 
 #[test]
@@ -533,7 +595,7 @@ fn review_26b_an_answer_that_the_agent_does_not_take_is_none() {
         let scope = if decision == Decision::Allow { Scope::Crew } else { Scope::Once };
         assert!(crew.refused(Command::Decide { request, decision, scope }).contains("no answer was possible"));
         assert!(crew.cards().is_empty());
-        assert!(crew.runner.as_mut().unwrap().live(COORDINATOR).grants.is_empty());
+        assert!(crew.runner.as_ref().unwrap().runtime.grants.is_empty());
         assert!(still_refused(&crew) && !crew.open_items().iter().any(|item| item.contains("never")), "{:?}", crew.open_items());
         assert_eq!(crew.texts(Kind::Settled).last().unwrap(), "withdrawn");
     }
@@ -547,7 +609,7 @@ fn review_26b_a_yes_the_agent_cannot_take_is_no_permission() {
     let (request, ..) = crew.card();
     let answer = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
     assert!(crew.refused(answer).contains("cannot take a yes"));
-    assert!(crew.runner.as_mut().unwrap().live(COORDINATOR).grants.is_empty());
+    assert!(crew.runner.as_ref().unwrap().runtime.grants.is_empty());
     assert!(crew.texts(Kind::Settled).last().unwrap().starts_with("refused"));
 }
 
@@ -563,7 +625,7 @@ fn review_26b_what_cannot_be_recorded_is_not_allowed_for_the_crew() {
     let (request, ..) = crew.card();
     let answer = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
     assert!(crew.refused(answer).contains("could not record"));
-    assert!(crew.runner.as_mut().unwrap().live(COORDINATOR).grants.is_empty());
+    assert!(crew.runner.as_ref().unwrap().runtime.grants.is_empty());
     assert!(!crew.texts(Kind::Settled).iter().any(|text| text.contains("allowed")), "{:?}", crew.texts(Kind::Settled));
     assert!(matches!(crew.agents.world().decisions.last(), Some(agents::Decision::Deny { .. })));
 }

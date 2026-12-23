@@ -1,7 +1,7 @@
 //! `frag crew`: crews without the window. A command goes to the crew's own process, which is started when there is
 //! none; a message is then followed until the crew rests.
 
-use super::db::{self, Card, Command, Decision, Event, Fate, Kind, Scope, State};
+use super::db::{self, Command, Decision, Event, Fate, Kind, Scope, State};
 use super::def::CrewDef;
 use super::runner::Runner;
 use crate::cli::{Ctx, home_rel, plain, relative_time, short, truncate};
@@ -161,13 +161,12 @@ pub(super) fn follow(store: &Store, crews: &Crews, session: &str, command: Optio
     let state = loop {
         // The state first: what led to it is written by then.
         let (runs, state) = (crews.runs(session), db::state(&store.conn, session)?);
-        let asks = db::cards(&store.conn, session)?.iter().any(|(_, _, card)| matches!(card, Card::Permission { .. }));
         for event in db::events(&store.conn, session, last)? {
             last = event.id;
             if let Some(text) = line(session, &event) { out.write_all(text.as_bytes())?; }
         }
         out.flush()?;
-        if !asks && !goes_on(state) { break state; }
+        if !goes_on(state) { break state; }
         ensure!(runs, "the crew's process has ended; frag crew open {} goes on", short(session));
         std::thread::sleep(PAUSE);
     };
@@ -175,8 +174,9 @@ pub(super) fn follow(store: &Store, crews: &Crews, session: &str, command: Optio
     Ok(out.write_all(open_items(store, session)?.as_bytes())?)
 }
 
-/// Whether a crew in this state goes on without the user.
-fn goes_on(state: State) -> bool { matches!(state, State::Works | State::Waits) }
+/// Whether a crew in this state goes on without the user. The process of one that asks for a permission still works on
+/// it; a new process takes the question back.
+fn goes_on(state: State) -> bool { matches!(state, State::Works | State::Waits | State::Asks) }
 
 /// Gives a crew a command and waits until it is done. One that a process had taken is never given to the next.
 pub(super) fn taken(store: &Store, crews: &Crews, session: &str, command: &Command) -> Result<()> {
@@ -214,9 +214,9 @@ pub(super) fn list(store: &Store, paths: &Paths) -> Result<String> {
 /// The state of a crew in one word. One that should go on needs its process.
 pub fn word(state: State, runs: bool) -> &'static str {
     match state {
-        State::Works | State::Waits if !runs => "stopped",
+        State::Works | State::Waits | State::Asks if !runs => "stopped",
         State::Works => "works",
-        State::NeedsYou => "needs you",
+        State::NeedsYou | State::Asks => "needs you",
         State::Waits => "waits",
         State::Idle => "idle",
         State::Paused => "paused",
@@ -265,7 +265,7 @@ pub fn line(session: &str, event: &Event) -> Option<String> {
         }
         Kind::Changes => format!("{role} changed:\n{text}\n"),
         Kind::Card => {
-            let answers = if event.payload["quota_warning"] == true { "use-alternative|once|wait" } else { "once|crew|no [why]" };
+            let answers = event.payload["answers"].as_str().unwrap_or("once|crew|no [why]");
             format!("! {role}: {text}\n  frag crew answer {} {} {answers}\n", short(session), event.payload["card"])
         }
         Kind::Settled => format!("  {text}\n"),

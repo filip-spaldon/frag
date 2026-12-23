@@ -281,7 +281,7 @@ fn needs_you_notifies_once() {
     let (window, other) = (hosts::show(&stage.dir, &crew.session).unwrap(), hosts::show(&stage.dir, &crew.session).unwrap());
     drop(other);
     crew.writes_to("once more");
-    until("the second card", || crew.state() == State::NeedsYou);
+    until("the second card", || crew.state() == State::Asks);
     allow(&crew);
     until("the second answer", || crew.state() == State::Idle);
     std::thread::sleep(Duration::from_millis(300));

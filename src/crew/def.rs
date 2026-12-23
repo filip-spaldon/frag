@@ -33,6 +33,17 @@ impl Mode {
             Mode::Bypass => "bypass",
         }
     }
+
+    /// How much runs without a question: a higher number is less strict.
+    pub fn freedom(self) -> u8 {
+        match self {
+            Mode::Plan => 0,
+            Mode::Ask => 1,
+            Mode::Edits => 2,
+            Mode::Auto => 3,
+            Mode::Bypass => 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

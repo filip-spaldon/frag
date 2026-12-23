@@ -21,6 +21,8 @@ pub enum State {
     Works,
     /// Only the user can go on.
     NeedsYou,
+    /// So it is read when an agent waits for a permission: without its process nobody waits.
+    Asks,
     /// A quota is used up.
     Waits,
     Idle,
@@ -132,12 +134,15 @@ pub fn set_state(conn: &Connection, session: &str, state: State) -> Result<()> {
 }
 
 pub fn state(conn: &Connection, session: &str) -> Result<State> {
-    Ok(conn.query_row("SELECT status FROM crews WHERE session_id=?1", [session], |row| from_word(row.get(0)?))?)
+    Ok(conn.query_row(&format!("SELECT {STATE} FROM crews c WHERE c.session_id=?1"), [session], |row| from_word(row.get(0)?))?)
 }
+
+const STATE: &str = "CASE WHEN c.status='needs_you' AND EXISTS(SELECT 1 FROM crew_inbox i WHERE i.session_id=c.session_id AND i.kind='card'
+    AND i.status IN ('open','answering') AND json_extract(i.payload_json,'$.card')='permission') THEN 'asks' ELSE c.status END";
 
 /// What every crew does now, by its session.
 pub fn states(conn: &Connection) -> Result<HashMap<String, State>> {
-    let mut query = conn.prepare_cached("SELECT session_id,status FROM crews")?;
+    let mut query = conn.prepare_cached(&format!("SELECT c.session_id,{STATE} FROM crews c"))?;
     Ok(query.query_map([], |row| Ok((row.get(0)?, from_word(row.get(1)?)?)))?.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -152,8 +157,8 @@ pub struct Summary {
 
 /// All crews outside the trash, the last used first.
 pub fn crews(conn: &Connection) -> Result<Vec<Summary>> {
-    let mut query = conn.prepare("SELECT s.id,s.title,c.name,s.cwd,c.status,c.updated_at FROM crews c JOIN sessions s ON s.id=c.session_id
-        WHERE s.status<>'trashed' ORDER BY c.updated_at DESC, s.id")?;
+    let mut query = conn.prepare(&format!("SELECT s.id,s.title,c.name,s.cwd,{STATE},c.updated_at FROM crews c JOIN sessions s ON s.id=c.session_id
+        WHERE s.status<>'trashed' ORDER BY c.updated_at DESC, s.id"))?;
     let rows = query.query_map([], |row| Ok(Summary { session: row.get(0)?, title: row.get(1)?, name: row.get(2)?, cwd: row.get(3)?,
         state: from_word(row.get(4)?)?, updated_at: row.get(5)? }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -602,7 +607,8 @@ pub enum Card {
     Rounds,
     /// The quota of a role is used up: try again now? `agent`: the one that hit it; older cards do not name it.
     Quota { until: Option<i64>, hits: u32, #[serde(default)] agent: Option<AgentKind> },
-    QuotaWarning { job: JobId, agent: AgentKind, alternative: AgentKind, label: String, percent: f64, reset: Option<i64> },
+    /// Without another agent that is turned on, or without the time of the reset, that choice is not there.
+    QuotaWarning { job: JobId, agent: AgentKind, alternative: Option<AgentKind>, label: String, percent: f64, reset: Option<i64> },
 }
 
 pub fn add_card(conn: &Connection, session: &str, role: &str, turn: i64, card: &Card) -> Result<i64> {

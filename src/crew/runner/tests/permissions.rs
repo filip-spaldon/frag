@@ -421,6 +421,19 @@ fn edits_outside_the_project_are_quiet_in_auto_where_something_stands_behind_the
     }
 }
 
+/// Claude judges the loading of a skill in auto, as it does outside frag. What the skill does then is judged step by step.
+#[test]
+fn a_skill_is_left_to_the_check_of_claude_in_auto_only() {
+    let skill = || OwnedKind::Skill("frontend-design".into());
+    for (agent, mode, asked) in [(AgentKind::Claude, Mode::Auto, false), (AgentKind::Claude, Mode::Edits, true), (AgentKind::Claude, Mode::Ask, true), (AgentKind::Codex, Mode::Auto, true), (AgentKind::Agy, Mode::Auto, true)] {
+        let mut def = crew_without_checks(mode);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        assert_eq!(asks(&mut crew, skill()), asked, "{agent:?} {mode:?}");
+        if asked { crew.deny("no"); } else { assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Agent)); }
+    }
+}
+
 /// Reading what is neither private nor in the project does no harm, whoever checks it.
 #[test]
 fn plain_reading_outside_the_project_is_quiet_in_auto_with_every_agent() {

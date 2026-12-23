@@ -23,7 +23,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
   - Five modes with the same meaning in every agent: Ask, Edits, Auto, Plan, Bypass. A question of any role is a card in
     the window: once, until the crew ends, or no with a reason. In Auto a role runs the scripts of the project without a
     question, unless their text publishes, deletes or starts an agent. What was refused or failed stays listed until it is solved.
-    Private folders, the agents' own configs and files that start programs always count as outside the project.
+    It judges ordinary work outside the project itself, and looking at processes and ports or reading ordinary files needs no
+    question. Publishing, deleting, starting an agent, private folders, keys, the agents' own configs, files that start programs,
+    accounts and the system always ask.
   - `c` shows what the crew changed: from git in a git project, else from frag's own record, also for files outside the
     project, with diffs and undo. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a

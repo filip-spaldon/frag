@@ -139,6 +139,9 @@ impl Runner {
     /// What the present mode says. No mode lets through by itself what frag does not know.
     fn permission(&self, role: &str, request: &OwnedRequest, escalated: bool) -> Verdict {
         let def = &self.def.roles[role];
+        // The commands of a skill are judged one by one later. Loading one is left to Claude's own check in `auto`.
+        let checked = matches!(request.kind, OwnedKind::Skill(_)) && self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude;
+        if checked { return Verdict::Agent; }
         if matches!(request.kind, OwnedKind::Skill(_) | OwnedKind::Unknown) && def.access != Access::Read { return Verdict::Card; }
         let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
         let known = request.as_request(self.recorder.project(), &self.closed);

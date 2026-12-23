@@ -1311,7 +1311,8 @@ foreign servers, so Agy roles keep their native servers.
 - A command frag cannot judge in `auto` (`Verdict::Agent`): Codex runs it in its sandbox; Claude's own check
   decides, and what it gives back is a card; in Agy it is a card.
 - A Codex request with a reason is to run outside the sandbox. What frag's policy would allow by its text alone is
-  then judged as something unknown: a card, outside `bypass`. An answer for the whole crew neither covers it nor
+  then judged as something unknown: a card, outside `bypass`. Two exceptions in `auto`: commands that only look or read, with
+  programs no file of the project can change, and edits, whose paths say all that they do. An answer for the whole crew neither covers it nor
   can be given for it.
 - A new mode counts for frag's policy from the next request. A running Codex turn keeps its sandbox and the new one
   comes with the next turn (`Applied::NextTurn`). A Claude role that started in `plan` has no edit tools and has to
@@ -1659,10 +1660,19 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one classifier and decision table
   for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`: `read`, `tests`,
   `write`; `Class`, from harmless to strict: `Read`, `OwnTool`, `Delegate`, `EditInside`,
-  `CommandInside`, `Unclear`, `Outside`, `Sensitive`). Callers use `decide_request`. Its only I/O is
-  following links and listing folders for globs and skills.
+  `CommandInside`, `Look`, `ReadOutside`, `Unclear`, `Outside`, `Protected`, `Sensitive`). Callers use `decide_request`. Its only I/O is
+  following links, listing folders and reading scripts and the settings of git.
+  - **`auto` is judged by the role** (`src/crew/policy/outside.rs`). `Look` (processes, ports, windows, versions) and `ReadOutside`
+    (only reads ordinary files, some outside the project) run without a question. `Unclear` and `Outside` (ordinary files and programs
+    outside the project) go to the check of the agent itself: Claude decides, Codex runs it in its sandbox, Agy has no such check, so
+    there it is a card. An edit outside by Codex or Agy runs without a card only if the recorder can bring back every file of it.
+    `Protected` is always a card: private places, keys and logins, what the agents and frag keep, files that start programs, accounts,
+    the system, unknown tools, and what frag cannot tell from these. `Sensitive` (publishing, deleting, starting an agent) is one too. In the other modes
+    all of these are cards as before.
+  - **Reading outside**: a search counts with all it can find (at most 20,000 entries are looked at); one that could reach a login file is
+    a card. Git shows another repository without a question only if its settings and hooks start nothing.
   - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git`, `.claude`, `.codex`,
-    `.gemini`, `.agents` and `.mcp.json` inside the project are `Outside`: a card for each, without a lasting grant for
+    `.gemini`, `.agents` and `.mcp.json` inside the project are `Protected`: a card for each, without a lasting grant for
     the folder or for a command that names such a file. The rule holds where a stored grant is used as well. Reading them stays free.
   - **Closed places** (`fs_safe::closed_places`) count as outside whatever the project is, for reads, edits and
     commands: the private places and `~/.agents`, and files that start programs by themselves (`.bashrc`,
@@ -1700,7 +1710,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     with fixed paths inside `EditInside`. An option or operand the table does not name makes the command
     `Unclear`. An operand outside the project makes it `Outside`. Only a `sed`/`jq` script that its
     small grammar accepts is kept out of the word scan. A command with a rejected script is
-    scanned whole and is at least `Outside`, so it is a card and never left to the agent in `auto`.
+    scanned whole and is at least `Outside`.
     A **script** is read first (up to 32 KiB, more is `Unclear`; a built program is not): publishing, deleting or
     starting an agent in its text makes it `Sensitive`, and so do such words behind it; a path outside makes it
     `Outside`, also behind a link. One that an earlier command of the line may write is `Unclear`. In a crew of the home folder, where nearly every file is in the "project", a script stays `Unclear`.
@@ -1715,11 +1725,12 @@ Every running item is one host process of its own (`src/host/`), detached from t
     Limits: a program copied to another name, a name held in a variable, text piped into a shell and the project's own
     code are not seen, and neither is committed private content in the output of `git diff` or `git log -p`.
   - **Tools** are known by exact server and name: the reading tools of `frag` and the `crew_*` tools of
-    `frag-crew` are `OwnTool`. `memory_write` and every unknown name are `Outside`.
+    `frag-crew` are `OwnTool`. `memory_write` and every unknown name are `Protected`; a foreign tool
+    whose name says that it only reads (`get_…`, `search_…`) is `Outside`.
     Claude's `Agent` is `Delegate` only with the fields `description`, `prompt`, `subagent_type`, `model`, `effort` and
     `run_in_background`; another one, such as `isolation`, makes it an unknown request. `Glob` reads where its pattern begins.
-  - Unknown requests are `Unclear` and never allowed outside `bypass`; in `auto` they are a card. Loading a skill is one of
-    them, but its card names the skill.
+  - Unknown requests are never allowed outside `bypass`; in `auto` they are a card. Loading a skill is one of
+    them, but its card names the skill, and in `auto` Claude's own check decides about it for a role with full access.
     `Access::Read` refuses everything except `Read`, `OwnTool` and `Delegate` in every mode, `bypass`
     included. `Access::Tests` limits edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,
     `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*_tests.rs`); other edits, and every edit made by a

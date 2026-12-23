@@ -936,8 +936,8 @@ agent hooks (N1):
 - **Hookless automatic capture & maintenance**: deterministic zero-LLM episode capture runs
   from `frag memory capture` and after 5 minutes of session idle in `frag watch`. With
   `auto_capture = false`, or `llm_extract` other than `"auto"` (`"manual"`, `"off"`), a crew makes no
-  memory pass (§16.5): no model is called and no note is written. Otherwise a model is used
-  only by `frag memory capture --llm`, for sessions with at least `min_llm_turns` (default 4), and by
+  memory pass (§16.5): no model is called and no note is written. Besides that pass a model is
+  used only by `frag memory capture --llm`, for sessions with at least `min_llm_turns` (default 4), and by
   `frag memory consolidate --llm`. Extraction and consolidation try `memory.llm_command` first and
   `memory.llm_fallback_command` if it fails. An empty command is skipped. The runner uses the agents'
   active homes, bounded output and a timeout. By default it runs Claude and Codex

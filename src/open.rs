@@ -3,7 +3,7 @@
 
 use crate::config::{Config, Paths};
 use crate::herdr::{Herdr, PaneAgent, Started};
-use crate::host::HostInfo;
+use crate::host::{self, HostInfo};
 use crate::model::{AgentKind, now_ms};
 use crate::store::{SharedSessionCacheRow, Store, new_session_id, segment_id};
 use crate::teammate::{self, Teammate};
@@ -302,7 +302,7 @@ impl TabRequest {
 
 /// Takes the session for a start; `herdr` says that it goes into a tab.
 pub fn prepare(paths: &Paths, store: &Store, plan: &OpenPlan, herdr: bool) -> Result<Prepared> {
-    free(paths, plan)?;
+    free(paths, store, plan)?;
     // One start of a session at a time; a new one has no session to guard.
     let lock = plan.session.as_deref().map(|sid| launch::ActiveSessionLock::try_acquire_start(paths, sid, plan.agent)
         .map_err(|_| anyhow::anyhow!("{} already runs this session", plan.agent.name()))).transpose()?;
@@ -331,7 +331,7 @@ pub fn finish(paths: &Paths, store: &Store, cfg: &Config, prepared: Prepared, fo
     let record = |tab: &PaneAgent| started(store, plan, prepared.private.as_ref(), &running::Start {
         id: tab.pane.clone(), session: plan.session.clone(), agent: plan.agent, native: plan.native_id().map(str::to_string),
         cwd: plan.cwd.clone(), tab: Some(tab.tab.clone()), before: prepared.before.clone(), workspace: plan.workspace.clone(),
-        started_at: prepared.started_at,
+        started_at: prepared.started_at, process: None,
     });
     let mut notice = None;
     match found {
@@ -375,12 +375,16 @@ pub fn launch(paths: &Paths, store: &Store, cfg: &Config, herdr: Option<&Herdr>,
 }
 
 /// Refuses a session that another window, or another start of the same agent, holds.
-fn free(paths: &Paths, plan: &OpenPlan) -> Result<()> {
+fn free(paths: &Paths, store: &Store, plan: &OpenPlan) -> Result<()> {
     let Some(sid) = &plan.session else { return Ok(()) };
     if launch::is_session_active(paths, sid) {
         bail!("session is already open in another frag window");
     }
-    if launch::running_agents(paths, sid).contains(&plan.agent) {
+    let hosts = host::list(&host::dir_of(&paths.data_dir)?);
+    // A host has no lock until frag knew its session, so its native session counts too.
+    if launch::running_agents(paths, sid).contains(&plan.agent)
+        || plan.native_id().map(|native| running::runs_native(store, &hosts, plan.agent, native)).transpose()? == Some(true)
+    {
         bail!("{} already runs this session", plan.agent.name());
     }
     Ok(())
@@ -423,7 +427,7 @@ fn drop_start(store: &Store, plan: &OpenPlan, private: Option<&private_start::Wi
 /// has, as a terminal would.
 pub fn start(paths: &Paths, store: &Store, cfg: &Config, plan: &OpenPlan, (rows, cols): (u16, u16),
              spawn: impl FnOnce(&[OsString], &Path) -> Result<HostInfo>) -> Result<HostInfo> {
-    free(paths, plan)?;
+    free(paths, store, plan)?;
     let mut args: Vec<OsString> = vec!["agent".into()];
     let options = [
         ("session", plan.session.as_deref()),
@@ -447,6 +451,7 @@ pub fn start(paths: &Paths, store: &Store, cfg: &Config, plan: &OpenPlan, (rows,
         Ok(host) => started(store, plan, private.as_ref(), &running::Start {
             id: host.id.clone(), session: plan.session.clone(), agent: plan.agent, native: plan.native_id().map(str::to_string),
             cwd: plan.cwd.clone(), tab: None, before, workspace: plan.workspace.clone(), started_at,
+            process: Some((host.pid, host.start_ticks)),
         })?,
         Err(_) => drop_start(store, plan, private.as_ref())?,
     }
@@ -913,7 +918,7 @@ mod tests {
                 running::record(&fx.store, &running::Start {
                     id: "w1:p7".into(), session: Some(sid.clone()), agent: AgentKind::Claude, native: None,
                     cwd: fx.dir.path().into(), tab: Some("w1:t7".into()), before: Vec::new(), workspace: "personal".into(),
-                    started_at: 1,
+                    started_at: 1, process: None,
                 }).unwrap();
             }
             stub.list(&[agent]);
@@ -990,7 +995,7 @@ mod tests {
         assert_eq!((hosted.get(), fx.links()), (0, 1));
 
         // Certainly nothing there: a host, one line, one link.
-        fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
+        fx.store.conn.execute_batch("DELETE FROM agent_links; DELETE FROM starts").unwrap();
         stub.answer("agent.list.after.json", &crate::herdr::tests::Stub::listing(&[]));
         let p = fx.plan(Some(&sid), AgentKind::Claude, Some("go"), true).unwrap();
         let Launched::Host(_, Some(why)) = launch_in(&fx, &stub, &p, &hosted).unwrap() else { panic!("no host") };
@@ -998,7 +1003,7 @@ mod tests {
         assert_eq!((hosted.get(), fx.links()), (1, 1));
 
         // herdr cannot say: the tab is closed first.
-        fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
+        fx.store.conn.execute_batch("DELETE FROM agent_links; DELETE FROM starts").unwrap();
         std::fs::remove_file(stub.path("started")).unwrap();
         stub.answer("agent.list.after.err", "gone");
         assert!(matches!(launch_in(&fx, &stub, &p, &hosted).unwrap(), Launched::Host(_, Some(_))));
@@ -1006,7 +1011,7 @@ mod tests {
         assert_eq!((hosted.get(), fx.links()), (2, 1));
 
         // It does not close: nothing else is started, and the link stays for the agent that may run.
-        fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
+        fx.store.conn.execute_batch("DELETE FROM agent_links; DELETE FROM starts").unwrap();
         std::fs::remove_file(stub.path("started")).unwrap();
         stub.answer("tab.close.err", "gone");
         let err = launch_in(&fx, &stub, &p, &hosted).err().unwrap().to_string();
@@ -1015,7 +1020,7 @@ mod tests {
         std::fs::remove_file(stub.path("tab.close.err")).unwrap();
 
         // No tab, so no agent: a host.
-        fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
+        fx.store.conn.execute_batch("DELETE FROM agent_links; DELETE FROM starts").unwrap();
         std::fs::remove_file(stub.path("started")).unwrap();
         stub.answer("tab.create.err", r#"{"id":"cli","error":{"code":"workspace_not_found","message":"no workspace"}}"#);
         assert!(matches!(launch_in(&fx, &stub, &p, &hosted).unwrap(), Launched::Host(_, Some(_))));
@@ -1035,6 +1040,25 @@ mod tests {
         }).unwrap();
         assert!(matches!(launched, Launched::Host(_, Some(_))) && hosted.get() == 1);
         assert_eq!(stub.calls().last().unwrap(), "tab close w1:t2");
+    }
+
+    #[test]
+    fn a_session_whose_host_lost_its_files_is_not_opened_again() {
+        let fx = Fx::new();
+        let sid = fx.native(None, AgentKind::Codex, OLD, 1_000);
+        // Started as a new one, so without a lock of the session; frag found the native session later.
+        let start_of = |process| running::Start {
+            id: "h1".into(), session: None, agent: AgentKind::Codex, native: Some(OLD.into()), cwd: fx.dir.path().into(), tab: None,
+            before: Vec::new(), workspace: "personal".into(), started_at: 10_000, process,
+        };
+        running::record(&fx.store, &start_of(Some(host::own_process().unwrap()))).unwrap();
+        let p = fx.plan(Some(&sid), AgentKind::Codex, None, false).unwrap();
+        assert_eq!(p.native_id(), Some(OLD));
+        let open = || start(&fx.paths, &fx.store, &Config::default(), &p, (24, 80), |_, _| bail!("started"));
+        assert_eq!(open().unwrap_err().to_string(), "Codex already runs this session");
+        // A process that took the pid since is not that host.
+        running::record(&fx.store, &start_of(host::own_process().ok().map(|(pid, ticks)| (pid, ticks + 1)))).unwrap();
+        assert_eq!(open().unwrap_err().to_string(), "started");
     }
 
     #[test]

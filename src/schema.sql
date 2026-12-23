@@ -29,9 +29,6 @@ CREATE TABLE segments (
   native_id        TEXT NOT NULL,
   transcript_path  TEXT NOT NULL,
   cwd              TEXT NOT NULL,
-  origin           TEXT NOT NULL DEFAULT 'native' CHECK (origin IN ('native','transferred')),
-  transferred_from TEXT,
-  import_bytes     INTEGER NOT NULL DEFAULT 0,
   title            TEXT,
   model            TEXT,
   effort           TEXT,
@@ -262,7 +259,9 @@ CREATE TABLE starts (
   before TEXT NOT NULL DEFAULT '[]',
   workspace TEXT NOT NULL DEFAULT 'personal',
   started_at INTEGER NOT NULL,
-  recorded_at INTEGER NOT NULL
+  recorded_at INTEGER NOT NULL,
+  -- The process of its host: the record stays while it lives.
+  pid INTEGER, start_ticks INTEGER
 );
 -- A start of a new session the user wanted private. Kept, as its session may be indexed much later.
 CREATE TABLE private_starts (

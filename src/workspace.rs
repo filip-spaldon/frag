@@ -570,9 +570,13 @@ fn escape_curl_config_str(s: &str) -> Result<String> {
     Ok(out)
 }
 
+/// The body of a request, for curl to read; `host::sweep` removes what a crash left.
 struct PrivateTempFile {
     path: PathBuf,
 }
+
+/// Then the pid of the process that sends it.
+pub(crate) const BODY_PREFIX: &str = "frag-ws-";
 
 impl PrivateTempFile {
     fn write_json(bytes: &[u8]) -> Result<Self> {
@@ -581,7 +585,7 @@ impl PrivateTempFile {
             None => crate::host::dir()?,
         };
         for _ in 0..8 {
-            let name = format!("frag-ws-{}-{}.json", std::process::id(), uuid::Uuid::new_v4());
+            let name = format!("{BODY_PREFIX}{}-{}.json", std::process::id(), uuid::Uuid::new_v4());
             let path = dir.join(name);
             match adapters::create_private(&path) {
                 Ok(mut f) => {
@@ -621,7 +625,7 @@ pub(crate) fn request_cancelled() -> bool {
     })
 }
 
-/// Apply the worker's cancellation, deadline, and runtime directory to every curl request in this operation.
+/// Apply the worker's cancellation, deadline, and data directory to every curl request in this operation.
 pub(crate) fn with_request_control<T>(
     cancelled: &Arc<AtomicBool>, deadline: Option<Instant>, data_dir: Option<&Path>, f: impl FnOnce() -> T,
 ) -> T {
@@ -1497,6 +1501,9 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
     let (st, s_body) = curl_request(target, "GET", &sess_path, None)?;
     ensure_pull_success(st, &s_body)?;
     let s_val: Value = serde_json::from_str(&s_body).context("parsing workspace sessions response")?;
+    // The server lists every session or says that it could not. An answer without a list, or one that says there is
+    // more, tells nothing about the others.
+    let whole = s_val["sessions"].is_array() && s_val["cursor"].is_null() && s_val["truncated"] != true;
     let summaries: Vec<RemoteSessionSummary> = s_val
         .get("sessions")
         .cloned()
@@ -1510,6 +1517,13 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
             && sync::withdraw_restored(store, &ws_id, &here, &sum.shared_by, source, sum.rev, &sum.id)?
         {
             withdrawals.insert(sum.id.clone());
+        }
+    }
+    if whole {
+        // What the server has no longer was made private or removed.
+        let listed: HashSet<&str> = summaries.iter().map(|sum| sum.id.as_str()).collect();
+        for row in store.list_shared_sessions_cache(Some(&ws_id))?.iter().filter(|row| !listed.contains(row.id.as_str())) {
+            store.conn.execute("DELETE FROM shared_sessions_cache WHERE workspace=?1 AND id=?2", [&ws_id, &row.id])?;
         }
     }
 
@@ -1544,6 +1558,8 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
         }
         sessions_synced += 1;
     }
+    // One was perhaps made private meanwhile.
+    sync::forget_withdrawn(&store.conn)?;
 
     let assets_updated = sync_workspace_assets_inner(paths, &ws_id, target, true)?;
 
@@ -1999,14 +2015,20 @@ pub fn try_auto_publish_note(
 pub(crate) struct TeamWords(String);
 
 impl TeamWords {
-    /// Secrets are cut out. `None`: the words stay here, as private or personal work in `dir` may be what
-    /// they are about. All work in a folder of no team is personal; there only a private run counts.
-    pub(crate) fn pass(store: &Store, paths: &Paths, cfg: &Config, binding: &Binding, dir: &Path, words: &str, now: i64) -> Option<Self> {
+    /// The error says why they stay here. Private or personal work in `dir` may be what they are about; all work in
+    /// a folder of no team is personal, there only a private run counts. A secret is cut out only when the
+    /// policy of the team is to redact; else nothing of the text goes.
+    pub(crate) fn pass(store: &Store, paths: &Paths, cfg: &Config, binding: &Binding, dir: &Path, words: &str, now: i64) -> Result<Self, &'static str> {
         let of_a_team = !cfg.workspaces_for_project(&resolve_project(dir, &paths.home).keys).is_empty();
         let quiet = if of_a_team { private_today(store, paths, dir, now) } else {
             worked_in(paths, dir, store.private_start_cwds_since(now - DAY_MS))
         };
-        (!quiet).then(|| TeamWords(binding.firewall().scan(words, ScanPolicy::Redact).sanitized))
+        if quiet {
+            return Err("this folder had private or personal work in the last day");
+        }
+        let policy = if binding.meta.secret_policy.eq_ignore_ascii_case("redact") { ScanPolicy::Redact } else { ScanPolicy::Strict };
+        let report = binding.firewall().scan(words, policy);
+        if report.allowed { Ok(TeamWords(report.sanitized)) } else { Err("the text holds a secret, which the policy of this team forbids to send") }
     }
 }
 
@@ -2017,7 +2039,6 @@ pub(crate) fn from_last_sync(paths: &Paths, ws: &str, why: &str) -> String {
 }
 
 pub(crate) const NO_ANSWER: &str = "did not answer";
-pub(crate) const NOT_ASKED: &str = "was not asked, as this folder had private or personal work in the last day";
 
 pub(crate) fn search_workspace(
     binding: &Binding,
@@ -2337,8 +2358,11 @@ pub fn team_project_brief(
     };
     let fw = binding.firewall();
     let words = goal.map(|goal| TeamWords::pass(store, paths, &cfg, &binding, cwd, goal, now_ms));
-    let kept_back = if matches!(words, Some(None)) { ", asked without your goal, as this folder had private or personal work in the last day" } else { "" };
-    let goal = words.flatten().map(|goal| clip_chars(&one_line_brief(&goal.0), BRIEF_GOAL_MAX_CHARS)).filter(|goal| !goal.is_empty());
+    let kept_back = match words {
+        Some(Err(why)) => format!(", asked without your goal: {why}"),
+        _ => String::new(),
+    };
+    let goal = words.and_then(Result::ok).map(|goal| clip_chars(&one_line_brief(&goal.0), BRIEF_GOAL_MAX_CHARS)).filter(|goal| !goal.is_empty());
     let req = match goal {
         Some(goal) => json!({ "project": project, "goal": goal }),
         None => json!({ "project": project }),
@@ -2354,7 +2378,7 @@ pub fn team_project_brief(
             if matches!(save_cached_brief(store, ws, bound_key, &clean, now_ms, epoch), Ok(false)) {
                 return Ok(None);
             }
-            return Ok(Some(format_team_brief(&ws.name, project, &clean, kept_back)));
+            return Ok(Some(format_team_brief(&ws.name, project, &clean, &kept_back)));
         }
         Err(e) if e.downcast_ref::<NetworkRequestError>().is_none()
             && !e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) => return Err(e),
@@ -2733,6 +2757,7 @@ pub fn list_remote_sessions(
             })?;
         }
     }
+    sync::forget_withdrawn(&store.conn)?;
 
     Ok(sessions)
 }
@@ -4360,9 +4385,13 @@ mod tests {
         assert!(search_workspace(&binding, &words("lock").unwrap(), None, None, 5).unwrap().is_empty());
         // No word passes with a secret in it, and none from a folder with a private run.
         let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
-        assert!(!words(&format!("why does {token} fail")).unwrap().0.contains(&token));
+        assert!(words(&format!("why does {token} fail")).is_err(), "a strict team gets nothing of the text");
+        let mut redacting = Binding::load(&paths, "eng").unwrap();
+        redacting.meta.secret_policy = "redact".into();
+        let cut = TeamWords::pass(&store, &paths, &cfg, &redacting, dir.path(), &format!("why does {token} fail"), now_ms()).unwrap().0;
+        assert!(cut.contains("fail") && !cut.contains(&token), "{cut}");
         crate::private_start::record_locked(&store, &paths, AgentKind::Claude, None, dir.path(), &[], now_ms()).unwrap();
-        assert!(words("lock").is_none());
+        assert!(words("lock").is_err());
     }
 
     #[test]
@@ -5342,15 +5371,14 @@ mod tests {
     }
 
     #[test]
-    fn private_temp_file_uses_runtime_dir_not_tmp() {
+    fn a_request_body_is_written_to_the_data_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(tmp.path());
-        let expected_dir = crate::host::dir_of(&paths.data_dir).unwrap();
+        let expected_dir = paths.data_dir.join("run");
         let cancelled = Arc::new(AtomicBool::new(false));
         let path = with_request_control(&cancelled, None, Some(&paths.data_dir), || {
             let file = PrivateTempFile::write_json(b"{\"hello\":true}").unwrap();
             assert_eq!(file.path.parent(), Some(expected_dir.as_path()));
-            assert_ne!(file.path.parent(), Some(std::env::temp_dir().as_path()));
             file.path.clone()
         });
         assert!(!path.exists(), "payload file must be deleted on drop");

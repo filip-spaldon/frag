@@ -195,6 +195,7 @@ pub fn share(store: &Store, key: &str, ws: &str) -> Result<()> {
          WHERE key=?1 AND workspace!=?2 AND want='shared'",
         params![key, ws],
     )?;
+    forget_withdrawn(&store.conn)?;
     store.set_session_sync_status(key, "")?;
     store.conn.execute(
         "INSERT INTO outbox (workspace, server, actor, url, key, want, rev) VALUES (?1,?2,?3,?4,?5,'shared',1)
@@ -253,6 +254,14 @@ pub fn withdraw(store: &Store, key: &str) -> Result<()> {
         "UPDATE outbox SET rev=rev+(want!='removed'), want='removed', next_at=0, tries=0, last_error=NULL WHERE key=?1",
         [key],
     )?;
+    forget_withdrawn(&store.conn)
+}
+
+/// The user's own copies that are to go are no sessions of teammates: a pull may have brought them here.
+pub(crate) fn forget_withdrawn(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM shared_sessions_cache WHERE (workspace, id) IN
+           (SELECT workspace, json_extract(sent_json, '$.snapshot') FROM outbox WHERE want='removed')", [])?;
     Ok(())
 }
 
@@ -264,7 +273,7 @@ fn withdraw_kept(conn: &rusqlite::Connection, ws: &str) -> Result<()> {
            AND key IN (SELECT id FROM sessions WHERE share_mode='private' OR workspace!=?1)",
         [ws],
     )?;
-    Ok(())
+    forget_withdrawn(conn)
 }
 
 /// A pull saw the copy `actor` has of a session at the joined server. True when it is to go: it is hidden and, if its
@@ -842,6 +851,8 @@ impl Queue<'_> {
                     } else {
                         // Removed by someone else (an admin, another machine): stays removed.
                         // Confirm the tombstone only for this copy. A newer wish can retry above it.
+                        self.store.conn.execute("DELETE FROM shared_sessions_cache WHERE workspace=?1 AND id=?2",
+                            params![self.ws, row.sent.snapshot])?;
                         let sent = Sent { rev: current, ..Sent::default() };
                         let changed = self.store.conn.execute(
                             &format!("UPDATE outbox SET want='removed', rev=?6, sent_json=?7, next_at=0,
@@ -1276,6 +1287,8 @@ mod tests {
         lose_answer: bool,
         /// Serve `GET /sessions/{id}` with the stored session record.
         serve_detail: bool,
+        /// List only these many sessions, and say that there are more.
+        list_only: Option<usize>,
         /// Part of the ids this server gives, its own one too, so that two servers differ.
         name: String,
         /// How often it was asked who it is.
@@ -1399,7 +1412,10 @@ mod tests {
                                     })
                                 }).collect();
                                 sessions.sort_by_key(|item| item["id"].as_str().unwrap_or_default().to_string());
-                                (200, json!({"sessions": sessions}))
+                                match hub.list_only {
+                                    None => (200, json!({"sessions": sessions})),
+                                    Some(n) => { sessions.truncate(n); (200, json!({"sessions": sessions, "truncated": true})) }
+                                }
                             } else if path.contains("/notes?") {
                                 (200, json!({"notes": []}))
                             } else if path.contains("/sessions/") && hub.serve_detail {
@@ -1895,6 +1911,44 @@ mod tests {
         assert!(second.lock().unwrap().requests.is_empty());
         t.rejoin("server", &first, "alice");
         assert_eq!((t.flush().removed, t.server_texts()), (1, None));
+    }
+
+    #[test]
+    fn a_private_session_leaves_the_lists_and_the_offline_search_of_both_sides() {
+        let t = team();
+        t.hub.lock().unwrap().serve_detail = true;
+        assert_eq!(t.flush().sent, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let bob = Paths::with_home(dir.path());
+        bob.ensure().unwrap();
+        let (bob_cfg, bob_store) = (join_as(&bob, "server", &t.url(), "bob"), Store::open(&bob.db).unwrap());
+        let sync_bob = || workspace::sync_all_workspaces(&bob_store, &bob, &bob_cfg, Some("eng"));
+        let found = |store: &Store| (store.list_shared_sessions_cache(Some("eng")).unwrap().len(),
+            crate::mcp::search_cached_sessions(store, "eng", "pelican").unwrap().len());
+        sync_bob().unwrap();
+        workspace::sync_all_workspaces(&t.store, &t.paths, &t.cfg, Some("eng")).unwrap();
+        assert_eq!((found(&t.store), found(&bob_store)), ((1, 1), (1, 1)));
+
+        t.private();
+        assert_eq!(found(&t.store), (0, 0), "at once, before the server knows");
+        // The server still has it.
+        workspace::sync_all_workspaces(&t.store, &t.paths, &t.cfg, Some("eng")).unwrap();
+        assert_eq!(found(&t.store), (0, 0));
+        assert_eq!(t.flush().removed, 1);
+        workspace::sync_all_workspaces(&t.store, &t.paths, &t.cfg, Some("eng")).unwrap();
+        assert_eq!(found(&t.store), (0, 0));
+
+        // A sync that did not get the whole list takes nothing away.
+        t.hub.lock().unwrap().list_only = Some(0);
+        sync_bob().unwrap();
+        assert_eq!(found(&bob_store), (1, 1));
+        t.hub.lock().unwrap().list_only = None;
+        t.hub.lock().unwrap().refuse = Some(500);
+        assert!(sync_bob().is_err());
+        assert_eq!(found(&bob_store), (1, 1));
+        t.hub.lock().unwrap().refuse = None;
+        sync_bob().unwrap();
+        assert_eq!(found(&bob_store), (0, 0));
     }
 
     #[test]
@@ -2816,7 +2870,8 @@ mod tests {
     fn start(t: &Team, plan: &open::OpenPlan, meanwhile: impl FnOnce()) -> Result<crate::host::HostInfo> {
         open::start(&t.paths, &t.store, &t.cfg, plan, (24, 80), |_, cwd| {
             meanwhile();
-            Ok(crate::running::tests::info("h1", None, plan.agent, cwd))
+            // It ends at once.
+            Ok(crate::host::HostInfo { start_ticks: 1, ..crate::running::tests::info("h1", None, plan.agent, cwd) })
         })
     }
 

@@ -223,6 +223,20 @@ fn a_used_up_quota_names_the_agent_that_hit_it() {
     }
 }
 
+/// Without another agent or the time of the reset, the key would do nothing.
+#[test]
+fn a_quota_warning_offers_only_what_works() {
+    let mut c = crew();
+    for (alternative, reset) in [(Some(AgentKind::Claude), Some(1)), (None, Some(1)), (Some(AgentKind::Claude), None), (None, None)] {
+        let card = Card::QuotaWarning { job: 1, agent: AgentKind::Codex, alternative, label: "Weekly".into(), percent: 0.96, reset };
+        let id = db::add_card(&c.runner.conn, &c.sid, "executor", 0, &card).unwrap();
+        let out = c.see(100, 30);
+        assert!(out.contains("2 go on"), "{out}");
+        assert_eq!((out.contains("use Claude once"), out.contains("3 wait")), (alternative.is_some(), reset.is_some()), "{out}");
+        db::settle(&c.runner.conn, id, None).unwrap();
+    }
+}
+
 #[test]
 fn a_refusal_whose_question_is_gone_is_no_message() {
     let mut c = crew();
@@ -599,6 +613,35 @@ fn a_message_to_a_stopped_crew_is_not_sent_when_its_window_opens_again() {
 }
 
 #[test]
+fn a_question_whose_agent_is_gone_is_not_shown() {
+    let mut c = crew();
+    let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = starts.clone();
+    c.f.app.crew_calls.start = std::sync::Arc::new(move |_, _, _| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        anyhow::bail!("no process in this test")
+    });
+    c.asks("install it");
+    c.asks_for("coordinator", "cargo install x", true);
+    let sid = c.sid.clone();
+    crew_does(&mut c.f.app, &sid, db::State::NeedsYou);
+    let out = c.see(100, 30);
+    assert!(out.contains("cargo install x") && out.contains("Whole question") && out.contains("1 once"), "{out}");
+    std::fs::remove_file(c.f.app.hosts.clone().unwrap().join("c1.json")).unwrap();
+    let out = c.see(100, 30);
+    assert!(!out.contains("cargo install x") && !out.contains("needs you") && out.contains("stopped") && out.contains("Go on"), "{out}");
+    c.f.app.poll_running();
+    assert_eq!(c.f.app.state_word(&sid), "stopped");
+    std::thread::sleep(Duration::from_millis(310));
+    c.press('1');
+    c.told_nothing();
+    c.key(KeyCode::Backspace);
+    c.key(KeyCode::Enter);
+    let end = Instant::now() + Duration::from_secs(10);
+    while starts.load(std::sync::atomic::Ordering::SeqCst) == 0 { assert!(Instant::now() < end, "nothing was started"); }
+}
+
+#[test]
 fn a_message_its_process_did_not_take_is_sent_again() {
     let mut c = crew();
     // The next process is one the test makes.
@@ -772,8 +815,8 @@ fn what_is_written_stays_when_the_window_is_left() {
 #[test]
 fn slash_menu_navigation_completion_and_frag_commands() {
     let mut c = crew();
-    // Seed one valid skill and one broken SKILL.md in ~/.agents/skills.
-    let skills_root = c.f.app.ctx.paths.home.join(".agents/skills");
+    // Seed one valid skill and one broken SKILL.md in Claude's folder.
+    let skills_root = c.f.app.ctx.paths.agent_root(AgentKind::Claude).join("skills");
     std::fs::create_dir_all(skills_root.join("review")).unwrap();
     std::fs::write(skills_root.join("review/SKILL.md"), "---\nname: review\ndescription: Review the diff\n---\n").unwrap();
     std::fs::create_dir_all(skills_root.join("broken")).unwrap();

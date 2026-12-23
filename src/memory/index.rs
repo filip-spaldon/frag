@@ -1403,12 +1403,14 @@ fn fetch_remote_query_lists(
         let Ok(Some(binding)) = Binding::find(paths, &ws.name) else {
             continue;
         };
-        let pass = |words: &str| TeamWords::pass(store, paths, cfg, &binding, opts.cwd.as_deref()?, words, now_ms());
-        let Some(words) = pass(&opts.query) else {
-            notes.push(workspace::from_last_sync(paths, &ws.name, workspace::NOT_ASKED));
-            continue;
+        let pass = |words: &str| TeamWords::pass(store, paths, cfg, &binding, opts.cwd.as_deref().ok_or("its folder is not known")?, words, now_ms());
+        let (words, topic) = match pass(&opts.query).and_then(|words| Ok((words, opts.topic.as_deref().map(pass).transpose()?))) {
+            Ok(passed) => passed,
+            Err(why) => {
+                notes.push(workspace::from_last_sync(paths, &ws.name, &format!("was not asked, as {why}")));
+                continue;
+            }
         };
-        let topic = opts.topic.as_deref().and_then(pass);
         // The name of a folder says something too.
         let project = proj_scope.map(|p| p.slug.as_str()).filter(|s| *s != "global" && is_own(ws));
         let Ok(raw_hits) = workspace::search_workspace(&binding, &words, topic.as_ref(), project, limit) else {
@@ -3702,11 +3704,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_workspace_uses_frag_workspace_env_not_config_active() {
+    fn auto_workspace_uses_only_the_frag_workspace_variable() {
         let mut cfg = Config::default();
-        cfg.workspaces.active = "config-active-ws".into();
         cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
-            name: "config-active-ws".into(),
+            name: "other-ws".into(),
             url: "https://a.example.test".into(),
             projects: vec!["other-repo".into()],
             ..Default::default()
@@ -3724,7 +3725,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Mutable cfg.workspaces.active must NOT bleed into auto resolution.
         assert!(resolve_auto_remote_names_with(&cfg, Some(&proj), None).is_empty());
         assert!(select_auto_remote_targets(&cfg, Some(&proj), None).is_empty());
 

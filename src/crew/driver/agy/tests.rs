@@ -64,7 +64,7 @@ fn stub(resume: Option<&'static str>) -> Result<AgyDriver> {
     let mut command = Command::new("python3");
     command.args(["-u", "-c", STUB, ROOT]);
     let def = role_def();
-    AgyDriver::launch(command, &start_role(&def, resume), RoleServers { program: "/fixture/frag".into() })
+    AgyDriver::launch(command, &start_role(&def, resume), RoleServers { program: "/fixture/frag".into() }, &Paths::with_home(Path::new("/fixture")))
 }
 
 fn frames(name: &str) -> Vec<Value> {
@@ -350,6 +350,39 @@ fn the_role_text_and_a_refusal_go_out_together() -> Result<()> {
     Ok(())
 }
 
+/// Agy's protocol lists only its own commands; it finds the skills in its folders by itself, but takes none as a command.
+#[test]
+fn skills_of_the_folders_stay_and_go_out_as_an_instruction() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let cwd = home.path().join("app");
+    let write = |file: PathBuf, name: &str| {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, format!("---\nname: {name}\ndescription: About {name}\n---\n")).unwrap();
+    };
+    let notes = cwd.join(".agents/skills/notes/SKILL.md");
+    write(notes.clone(), "notes");
+    write(home.path().join(".agents/skills/plan/SKILL.md"), "plan");
+    let mut driver = stub(None)?;
+    (driver.paths, driver.cwd) = (Paths::with_home(home.path()), cwd);
+    let names = |driver: &mut AgyDriver| driver.commands().unwrap().into_iter().map(|command| command.name).collect::<Vec<_>>();
+    assert!(names(&mut driver).is_empty(), "the window reads the folders until Agy has told its commands");
+    driver.update(&json!({"sessionUpdate":"available_commands_update","availableCommands":[
+        {"name":"/plan","description":"Agy's own"}, {"name":"compact","description":"Shorter"}, {"name":"/","description":"none"}]}));
+    assert_eq!(names(&mut driver), ["plan", "compact", "notes"]);
+    assert_eq!(driver.commands()?[0].about, "Agy's own");
+
+    driver.run_command("notes", "all of it")?;
+    let sent = echo(&mut driver)["text"].as_str().unwrap().to_owned();
+    assert!(sent.starts_with("<frag-crew>\nRole brief.\n\n") && sent.contains(&notes.display().to_string()), "{sent}");
+    assert!(sent.ends_with("</frag-crew>\n\n/notes all of it"), "{sent}");
+    end_turn(&mut driver)?;
+    driver.run_command("plan", "it")?;
+    assert_eq!(echo(&mut driver)["text"], "/plan it");
+    end_turn(&mut driver)?;
+    assert!(driver.check_command("other").is_err() && driver.check_command("/plan").is_err());
+    Ok(())
+}
+
 #[test]
 fn a_command_that_waits_or_was_left_is_not_running() -> Result<()> {
     let mut driver = stub(None)?;
@@ -370,7 +403,7 @@ fn a_command_that_waits_or_was_left_is_not_running() -> Result<()> {
 fn agy_refuses_to_start_a_role_without_subagents() {
     let def = RoleDef { subagents: false, ..role_def() };
     let started = AgyDriver::launch(Command::new("/fixture/must-not-run"), &start_role(&def, None),
-        RoleServers { program: "/fixture/frag".into() });
+        RoleServers { program: "/fixture/frag".into() }, &Paths::with_home(Path::new("/fixture")));
     assert!(started.is_err_and(|error| error.to_string().contains("cannot switch its subagents off")));
 }
 

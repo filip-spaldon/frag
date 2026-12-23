@@ -14,25 +14,48 @@ use serde_json::json;
 
 const STOPPED: &str = "the user stopped the crew";
 
-/// What the user allowed a role until the crew ends. It is never written down.
-#[derive(PartialEq)]
+/// What the user allowed a role until the crew ends. It is kept with the crew, as its process can end long before.
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Grant {
     Command { line: String, cwd: PathBuf },
     /// Edits of files that lie in this folder itself.
     Folder(PathBuf),
 }
 
+/// By the role and its agent.
+pub(super) type Grants = BTreeMap<String, BTreeMap<AgentKind, Vec<Grant>>>;
+
+/// One that cannot be read is none: the user is asked again.
+pub(super) fn read_grants<'de, D: serde::Deserializer<'de>>(stored: D) -> Result<Grants, D::Error> {
+    let roles = serde_json::Value::deserialize(stored)?;
+    let mut grants = Grants::new();
+    for (role, agents) in roles.as_object().into_iter().flatten() {
+        for (agent, list) in agents.as_object().into_iter().flatten() {
+            let Ok(agent) = serde_json::from_value(json!(agent)) else { continue };
+            let list = list.as_array().into_iter().flatten().filter_map(|grant| serde_json::from_value(grant.clone()).ok());
+            grants.entry(role.clone()).or_default().insert(agent, list.collect());
+        }
+    }
+    Ok(grants)
+}
+
 impl Grant {
-    /// What an answer for the whole crew allows. Nothing where frag cannot say what the same request would be.
-    /// Nor where each edit is a question: `project` and `closed` tell where that is.
-    fn of(request: &OwnedRequest, project: &Path, closed: &[PathBuf]) -> Vec<Self> {
+    /// What an answer for the whole crew allows. Nothing where frag cannot say what the same request would be, or cannot
+    /// write it down. Nor where each edit is a question: `project` and `closed` tell where that is.
+    fn of(request: &OwnedRequest, project: &Path, closed: &[PathBuf], home: &Path) -> Vec<Self> {
+        let asks = |real: &Path| policy::guarded(real.strip_prefix(project).unwrap_or(real)) || closed.iter().any(|place| policy::below(real, place));
         match &request.kind {
+            OwnedKind::Command(_) if request.cwd.to_str().is_none() => Vec::new(),
+            // By its words too: a folder that is not there yet resolves to nothing.
+            OwnedKind::Command(line) if line.split(|c: char| c.is_whitespace() || "'\"=;|&<>()`".contains(c)).any(|word| policy::guarded(Path::new(word)))
+                || paths_in_command(line, &request.cwd, home).iter().any(|path| asks(path) || resolved(path).last().is_some_and(|real| asks(real))) => Vec::new(),
             OwnedKind::Command(line) => vec![Self::Command { line: line.clone(), cwd: request.cwd.clone() }],
             OwnedKind::Edit(paths) => {
                 let folder = |path: &PathBuf| {
                     let real = resolved(&request.cwd.join(path)).pop()?;
-                    let asks = policy::guarded(real.strip_prefix(project).unwrap_or(&real)) || closed.iter().any(|place| policy::below(&real, place));
-                    if asks { None } else { real.parent().map(Path::to_path_buf) }
+                    if asks(&real) { return None; }
+                    real.parent().filter(|folder| folder.to_str().is_some()).map(Path::to_path_buf)
                 };
                 paths.iter().map(folder).collect::<Option<Vec<_>>>().unwrap_or_default().into_iter().map(Self::Folder).collect()
             }
@@ -94,7 +117,7 @@ impl Runner {
         }
         let grants = if escalated { Vec::new() } else { self.grants(&request) };
         let agent = self.agent(role);
-        let granted = !grants.is_empty() && self.live(role).grants.get(&agent)
+        let granted = !grants.is_empty() && self.runtime.grants.get(role).and_then(|agents| agents.get(&agent))
             .is_some_and(|allowed| grants.iter().all(|grant| allowed.contains(grant)));
         match verdict {
             // Nothing stands behind Antigravity, so there the user decides.
@@ -107,7 +130,7 @@ impl Runner {
         }
     }
 
-    fn grants(&self, request: &OwnedRequest) -> Vec<Grant> { Grant::of(request, self.recorder.project(), &self.closed) }
+    fn grants(&self, request: &OwnedRequest) -> Vec<Grant> { Grant::of(request, self.recorder.project(), &self.closed, &self.paths.home) }
 
     /// What the present mode says. No mode lets through by itself what frag does not know.
     fn permission(&self, role: &str, request: &OwnedRequest, escalated: bool) -> Verdict {
@@ -185,8 +208,9 @@ impl Runner {
                     this.approved(&role, &id, &request, paths, decision == agents::Decision::Agent)?;
                     let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
                     if lasting {
+                        // Each use of a stored one comes through `grants` too, so none counts where each edit is a question.
                         let (agent, grants) = (this.agent(&role), this.grants(&request));
-                        this.live(&role).grants.entry(agent).or_default().extend(grants);
+                        this.runtime.grants.entry(role.clone()).or_default().entry(agent).or_default().extend(grants);
                     }
                     this.end_request(&role, &id, answer.as_ref(), if lasting { "allowed until the crew ends" } else { "allowed once" }, &Ok(()))
                 }
@@ -287,7 +311,11 @@ impl Runner {
         let id = db::add_card(&self.store.conn, &self.session, role, turn, card)?;
         let event = Entry::new(Kind::Card, text).role(role);
         let event = match card {
-            Card::QuotaWarning { job, .. } => event.job(Some(*job)).with(json!({"card": id, "quota_warning": true})),
+            Card::QuotaWarning { job, alternative, reset, .. } => {
+                let answers: Vec<&str> = [("use-alternative", alternative.is_some()), ("once", true), ("wait", reset.is_some())]
+                    .into_iter().filter(|(_, there)| *there).map(|(answer, _)| answer).collect();
+                event.job(Some(*job)).with(json!({"card": id, "answers": answers.join("|")}))
+            }
             _ => event.with(json!({"card": id})),
         };
         self.event(event)?;

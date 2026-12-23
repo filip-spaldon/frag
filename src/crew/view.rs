@@ -114,7 +114,7 @@ impl View {
         let last = |kinds: &[Kind]| turn.events.iter().rev().find(|event| kinds.contains(&event.kind)).map(|event| event.id);
         self.cards.is_empty() && match self.state {
             State::Idle | State::NeedsYou | State::Done => true,
-            State::Works | State::Waits => false,
+            State::Works | State::Waits | State::Asks => false,
             // Paused after the answer to all results, or in the middle.
             State::Paused => last(&[Kind::Answer, Kind::Question]).is_some_and(|answer| last(&[Kind::Result]).is_none_or(|result| result < answer)),
         }

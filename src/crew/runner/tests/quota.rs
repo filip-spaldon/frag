@@ -191,15 +191,39 @@ fn quota_alternative_is_for_one_job_and_survives_restore() {
     crew.agents.turn("executor", [report("done", "First."), done("")]);
     ends_well(&crew, "executor");
     assert_eq!(crew.say("go"), State::NeedsYou);
-    let (request, _, Card::QuotaWarning { alternative, .. }) = &crew.cards()[0] else { panic!("no quota warning") };
+    let (request, _, Card::QuotaWarning { alternative: Some(alternative), .. }) = &crew.cards()[0] else { panic!("no quota warning") };
     assert_ne!(*alternative, AgentKind::Codex);
-    assert_eq!(crew.tell(Command::Decide { request: *request, decision: Decision::WaitForQuota, scope: Scope::Once }), State::NeedsYou);
+    let wait = crew.refused(Command::Decide { request: *request, decision: Decision::WaitForQuota, scope: Scope::Once });
+    assert!(wait.contains("does not know when the quota resets"), "{wait}");
+    assert_eq!(crew.run(), State::NeedsYou);
     crew.restore();
     assert_eq!(crew.tell(Command::Decide { request: *request, decision: Decision::UseAlternative, scope: Scope::Once }), State::Idle);
     let world = crew.agents.world();
     let agents: Vec<_> = world.started.iter().filter(|start| start.role == "executor").map(|start| start.def.agent).collect();
     assert_eq!(agents, [*alternative, AgentKind::Codex]);
     assert_eq!(crew.runner.as_ref().unwrap().def.roles["executor"].agent, AgentKind::Codex);
+}
+
+/// The user turned the others off, so the card offers none of them.
+#[test]
+fn a_quota_warning_offers_only_agents_that_are_turned_on() {
+    for (agents, other) in [(r#"["codex"]"#, None), (r#"["codex", "claude"]"#, Some(AgentKind::Claude)), (r#"["codex", "agy"]"#, Some(AgentKind::Agy))] {
+        let mut crew = Crew::new();
+        fs::create_dir_all(&crew.paths.config_dir).unwrap();
+        fs::write(crew.paths.config_dir.join("config.toml"), format!("[frag]\nagents = {agents}\n")).unwrap();
+        runs_low(&mut crew, AgentKind::Codex, None);
+        crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+        assert_eq!(crew.say("go"), State::NeedsYou);
+        let (request, _, Card::QuotaWarning { alternative, .. }) = crew.cards()[0].clone() else { panic!("no quota warning") };
+        assert_eq!(alternative, other, "{agents}");
+        let answers = if other.is_some() { "use-alternative|once" } else { "once" };
+        assert_eq!(crew.events(Kind::Card)[0].payload["answers"], answers);
+        if other.is_some() { continue; }
+        let told = crew.refused(Command::Decide { request, decision: Decision::UseAlternative, scope: Scope::Once });
+        assert!(told.contains("no other agent is turned on"), "{told}");
+        ends_well(&crew, "executor");
+        assert_eq!(crew.tell(Command::Decide { request, decision: Decision::Allow, scope: Scope::Once }), State::Idle);
+    }
 }
 
 #[test]

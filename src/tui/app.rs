@@ -265,6 +265,7 @@ pub struct Msg {
 }
 
 pub(super) const STILL_REACHING: &str = "still reaching a crew; try again in a moment";
+const STARTING: &str = "starting the agent…";
 
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
@@ -913,18 +914,12 @@ impl Detail {
         }
     }
 
-    /// The rule where segment `seg_id` continues the session: agent, model, effort, origin.
+    /// The rule where segment `seg_id` continues the session: agent, model, effort.
     fn continued(&self, seg_id: &str, turn: i64) -> Option<DLine> {
-        let i = self.segs.iter().position(|g| g.id == seg_id)?;
-        let g = &self.segs[i];
+        let g = self.segs.iter().find(|g| g.id == seg_id)?;
         let mut parts = vec![("Continued in ".to_string(), Tone::Accent), (g.agent.name().to_string(), Tone::Agent(g.agent))];
-        let mut rest: Vec<String> = [g.model.clone(), g.effort.clone()].into_iter().flatten().collect();
-        if g.origin == "transferred" {
-            let from = g.transferred_from.as_ref().and_then(|f| self.segs.iter().find(|s| &s.id == f));
-            let from = from.or_else(|| i.checked_sub(1).and_then(|p| self.segs.get(p)));
-            rest.push(from.map_or("transferred".into(), |f| format!("transferred from {}", f.agent.name())));
-        }
-        parts.extend(rest.into_iter().map(|r| (format!(" · {r}"), Tone::Accent)));
+        let rest = [g.model.clone(), g.effort.clone()].into_iter().flatten();
+        parts.extend(rest.map(|r| (format!(" · {r}"), Tone::Accent)));
         Some(DLine::new(LineKind::Rule, turn, parts))
     }
 
@@ -1051,6 +1046,20 @@ struct HostStart {
     result: std::sync::mpsc::Receiver<Result<Launched>>,
 }
 
+/// An agent that is being stopped, on a thread of its own: it can take a minute.
+struct Stop {
+    who: &'static str,
+    worker: JoinHandle<Result<()>>,
+}
+
+/// What follows when the last stop is done and nothing else is open.
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    /// The user has seen what goes on.
+    Close,
+    Ask,
+}
+
 struct PublishCall {
     cancelled: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<String>>>,
@@ -1108,6 +1117,8 @@ pub struct App {
     pub herdr: Option<Herdr>,
     calls: HerdrCalls,
     host_start: Option<HostStart>,
+    /// What the open dialog waits for.
+    pub(super) reading: Option<super::open_dialog::Reading>,
     /// The agents that run now.
     pub running: Vec<Running>,
     /// What the crews do, by their session.
@@ -1115,6 +1126,9 @@ pub struct App {
     pub(super) crew_calls: CrewCalls,
     /// Sessions whose agent went while nobody looked, and whether it was done then.
     pub finished: HashMap<String, bool>,
+    /// What is being stopped, by the id of what runs it.
+    stops: HashMap<String, Stop>,
+    leaving: Option<Leave>,
     /// Why an agent did not stop, by the id of what runs it.
     pub stop_failed: HashMap<String, String>,
     /// Running items the user saw end or stopped; their host may still be indexing.
@@ -1163,10 +1177,13 @@ impl App {
             herdr: None,
             calls: Default::default(),
             host_start: None,
+            reading: None,
             running: Vec::new(),
             crews: HashMap::new(),
             crew_calls: CrewCalls::default(),
             finished: HashMap::new(),
+            stops: HashMap::new(),
+            leaving: None,
             stop_failed: HashMap::new(),
             ended: HashSet::new(),
             running_checked: Instant::now(),
@@ -1237,6 +1254,12 @@ impl App {
         }
     }
 
+    /// Where a session of this machine stands in the list on the screen.
+    fn row_of(&self, id: &str) -> Option<usize> {
+        if self.workspace == "personal" { return self.sessions.iter().position(|s| s.id == id); }
+        self.list_rows.iter().position(|row| matches!(row, ListRow::Local(session) if session.id == id))
+    }
+
     /// Reloads the list for the current workspace, view and filter, keeping selection by id.
     pub fn reload(&mut self) {
         #[derive(PartialEq, Eq)]
@@ -1253,6 +1276,11 @@ impl App {
                 None => None,
             }
         };
+        // A row of a new agent turns into its session.
+        let keep = keep.map(|key| match key {
+            SelKey::Local(id) => SelKey::Local(self.running.iter().find(|r| format!("new:{}", r.id()) == id).map_or(id, Running::row_id)),
+            other => other,
+        });
 
         self.refresh_active_sessions();
         if let Screen::Detail(d) = &mut self.screen
@@ -1336,11 +1364,7 @@ impl App {
             self.counts = counts;
             self.sel = keep
                 .and_then(|k| match k {
-                    SelKey::Local(id) => {
-                        // A row of a new agent turns into its session.
-                        let id = self.running.iter().find(|r| format!("new:{}", r.id()) == id).map_or(id, Running::row_id);
-                        self.sessions.iter().position(|s| s.id == id)
-                    }
+                    SelKey::Local(id) => self.row_of(&id),
                     SelKey::Remote(_) => None,
                 })
                 .unwrap_or(self.sel);
@@ -1392,7 +1416,7 @@ impl App {
             self.counts = counts;
             self.sel = keep
                 .and_then(|k| match k {
-                    SelKey::Local(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Local(session) if session.id == id)),
+                    SelKey::Local(id) => self.row_of(&id),
                     SelKey::Remote(id) => self.list_rows.iter().position(|r| matches!(r, ListRow::Remote(s) if s.id == id)),
                 })
                 .unwrap_or(self.sel);
@@ -1491,7 +1515,7 @@ impl App {
             let cfg = self.ctx.cfg.clone();
             let (done, result) = std::sync::mpsc::channel();
             self.host_start = Some(HostStart { agent, result });
-            self.info("starting the agent…");
+            self.info(STARTING);
             std::thread::spawn(move || {
                 let launched = crate::store::Store::open(&paths.db)
                     .and_then(|store| open::finish(&paths, &store, &cfg, prepared, found, size, spawn));
@@ -1521,6 +1545,9 @@ impl App {
     }
 
     pub(super) fn agent_started(&mut self, agent: AgentKind, launched: Result<Launched>) {
+        if self.msg.as_ref().is_some_and(|m| m.text == STARTING) {
+            self.msg = None;
+        }
         match launched {
             // Keys that are meant for a dialog, a search or a crew would go to the agent.
             Ok(Launched::Host(_, None)) if self.dialog.is_some() || self.search.is_some() || matches!(self.screen, Screen::Crew(_)) => {
@@ -1532,7 +1559,7 @@ impl App {
                 // The line has to be read: nothing takes the screen.
                 self.refresh();
                 if let Some(row) = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id)
-                    && let Some(i) = self.sessions.iter().position(|s| s.id == row)
+                    && let Some(i) = self.row_of(&row)
                 {
                     self.sel = i;
                 }
@@ -1640,7 +1667,7 @@ impl App {
         self.refresh();
         self.nudge_sync();
         let row = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id).or_else(|| host.session.clone());
-        if let Some(i) = self.sessions.iter().position(|s| Some(&s.id) == row.as_ref()) {
+        if let Some(i) = row.and_then(|row| self.row_of(&row)) {
             self.sel = i;
         }
         let agent = host.agent.map_or("the program", |a| a.name());
@@ -1719,7 +1746,7 @@ impl App {
     /// What the State column says about a row.
     pub(super) fn state_word(&self, row: &str) -> &'static str {
         if let Some(r) = self.running_in(row).first() {
-            if self.stop_failed.contains_key(r.id()) { "stop failed" } else { r.word() }
+            if self.stops.contains_key(r.id()) { "stopping" } else if self.stop_failed.contains_key(r.id()) { "stop failed" } else { r.word() }
         } else if let Some(&done) = self.finished.get(row) {
             if done { "done in the background" } else { "stopped" }
         } else if let Some(word) = self.crews.get(row).map(|&state| crew::cli::word(state, false)).filter(|word| !matches!(*word, "idle" | "done")) {
@@ -1749,44 +1776,72 @@ impl App {
             let why = here.first().map_or("no agent runs here".into(), |r| format!("{} runs in a herdr tab; close it there", r.agent.name()));
             return self.info(why);
         }
+        let agents: Vec<Running> = agents.into_iter().filter(|r| !self.stops.contains_key(r.id())).collect();
+        if agents.is_empty() {
+            return self.info("it is stopping already");
+        }
         self.dialog = Some(Dialog::Stop(StopForm { name, agents }));
     }
 
-    /// Ends what the hosts run, all at once: each may take some seconds.
+    /// Ends what the hosts run, all at once and beside the window: `take_stops` says how it went.
     fn stop_agents(&mut self, agents: &[Running]) {
         let dir = self.hosts.clone().unwrap_or_default();
-        let stopped: Vec<(String, Option<String>)> = std::thread::scope(|scope| {
-            let stops: Vec<_> = agents.iter().filter_map(|r| match &r.place {
-                Place::Host(host) => Some((r.id(), r.who(), scope.spawn(|| host::stop(&dir, host)))),
-                Place::Tab(_) => None,
-            }).collect();
-            stops.into_iter().map(|(id, who, stop)| {
-                let why = match stop.join() {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(format!("{who} did not stop: {e:#}")),
-                    Err(_) => Some(format!("{who} did not stop")),
-                };
-                (id.to_string(), why)
-            }).collect()
-        });
+        for r in agents {
+            let Place::Host(host) = &r.place else { continue };
+            if self.stops.contains_key(r.id()) { continue; }
+            let (dir, host) = (dir.clone(), host.clone());
+            self.stop_failed.remove(r.id());
+            self.stops.insert(r.id().to_string(), Stop { who: r.who(), worker: std::thread::spawn(move || host::stop(&dir, &host)) });
+        }
+        self.info("stopping…");
+    }
+
+    fn take_stops(&mut self) {
+        let done: Vec<String> = self.stops.iter().filter(|(_, stop)| stop.worker.is_finished()).map(|(id, _)| id.clone()).collect();
+        if done.is_empty() {
+            return;
+        }
         let mut failed = None;
-        for (id, why) in stopped {
-            match why {
-                // It stays in the list, with its reason.
-                Some(why) => {
-                    failed.get_or_insert_with(|| why.clone());
-                    self.stop_failed.insert(id, why);
-                }
-                None => {
-                    self.stop_failed.remove(&id);
+        for id in done {
+            let Some(Stop { who, worker }) = self.stops.remove(&id) else { continue };
+            let why = match worker.join() {
+                Ok(Ok(())) => {
                     self.forget(&id);
+                    continue;
                 }
-            }
+                Ok(Err(e)) => format!("{who} did not stop: {e:#}"),
+                Err(_) => format!("{who} did not stop"),
+            };
+            // It stays in the list, with its reason.
+            failed.get_or_insert_with(|| why.clone());
+            self.stop_failed.insert(id, why);
         }
         self.refresh();
-        match failed {
-            Some(e) => self.error(e),
-            None => self.info("stopped"),
+        let left = self.stops.is_empty();
+        if let Some(e) = failed {
+            // One that does not stop stays on the screen.
+            self.leaving = None;
+            self.error(e);
+        } else if left {
+            self.info("stopped");
+        }
+        // Whoever opened something meanwhile stays.
+        if left && let Some(leave) = self.leaving.take()
+            && self.dialog.is_none() && self.search.is_none() && matches!(self.screen, Screen::List)
+        {
+            match leave {
+                Leave::Close => self.quit = true,
+                Leave::Ask => self.ask_quit(),
+            }
+        }
+    }
+
+    /// Waits for every stop under way, as the event loop would take their ends.
+    #[cfg(test)]
+    pub(super) fn settle_stops(&mut self) {
+        while !self.stops.is_empty() {
+            self.take_stops();
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -1797,6 +1852,10 @@ impl App {
         }
         if self.crew_calls.under_way > 0 {
             return self.info(STILL_REACHING);
+        }
+        if !self.stops.is_empty() {
+            self.leaving = Some(Leave::Ask);
+            return self.info("still stopping an agent; frag closes when that is done");
         }
         self.poll_running();
         let mut busy: Vec<Running> = self.running.iter().filter(|r| r.busy()).cloned().collect();
@@ -1844,7 +1903,10 @@ impl App {
     pub(super) fn on_paste(&mut self, text: &str) {
         match &mut self.dialog {
             Some(Dialog::Open(form)) => {
-                if let Some(input) = form.input() && input.paste(text) { form.error = None; }
+                match form.input() {
+                    Some(input) => if input.paste(text) { form.error = None; },
+                    None => form.error = Some(super::open_dialog::NO_TEXT_HERE.into()),
+                }
                 form.set_team(&self.ctx);
             }
             Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) if form.field == Field::Job => form.paste(text),
@@ -2684,8 +2746,7 @@ impl App {
                     KeyCode::Char('k') if busy.iter().any(pausable) => {
                         let pause: Vec<Running> = busy.iter().filter(|r| pausable(r)).cloned().collect();
                         self.stop_agents(&pause);
-                        // One that does not stop stays on the screen.
-                        self.quit = !self.msg.as_ref().is_some_and(|m| m.err);
+                        self.leaving = Some(Leave::Close);
                     }
                     KeyCode::Esc => {}
                     _ => self.dialog = Some(Dialog::Quit(busy)),
@@ -3550,6 +3611,8 @@ impl App {
         }
         self.take_herdr();
         self.take_host_start();
+        self.take_stops();
+        self.take_reading();
         // herdr is asked through a program of its own: less often.
         if self.calls.asked.elapsed() >= Duration::from_secs(2) {
             self.list_tabs();
@@ -3561,7 +3624,7 @@ impl App {
         self.tick_live(now_ms());
         self.take_sync_news();
         self.take_publish_result();
-        self.host_start.is_some() || match &self.dialog {
+        self.host_start.is_some() || self.reading.is_some() || !self.stops.is_empty() || match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
             _ => self.calls.opening.is_some() || self.publishing.is_some(),
         }

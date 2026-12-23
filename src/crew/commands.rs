@@ -144,11 +144,7 @@ pub enum Resolved {
 pub fn discover_skills(paths: &Paths, agent: AgentKind, cwd: &Path) -> Skills {
     let mut skipped_files = Vec::new();
     let mut folder_errors = Vec::new();
-    let folders = skill_folders(paths, agent, cwd, &mut folder_errors);
-    let mut found: BTreeMap<String, AgentCommand> = BTreeMap::new();
-    for dir in folders {
-        scan_folder(&dir, &mut found, &mut skipped_files, &mut folder_errors);
-    }
+    let found = scan_folders(paths, agent, cwd, &mut skipped_files, &mut folder_errors);
     if found.is_empty() && !folder_errors.is_empty() {
         return Skills::Unavailable(one_line(&folder_errors.join("; ")));
     }
@@ -161,7 +157,20 @@ pub fn discover_skills(paths: &Paths, agent: AgentKind, cwd: &Path) -> Skills {
     } else {
         Some(super::report::clip(&format!("skipped {} skills: {}", issues.len(), one_line(&issues.join(", "))), MAX_WARNING))
     };
-    Skills::from_folders(found.into_values().collect(), warning)
+    Skills::from_folders(found.into_values().map(|(skill, _)| skill).collect(), warning)
+}
+
+/// The skills in the folders of `agent` by their names, each with its `SKILL.md`.
+pub fn skill_files(paths: &Paths, agent: AgentKind, cwd: &Path) -> Found {
+    scan_folders(paths, agent, cwd, &mut Vec::new(), &mut Vec::new())
+}
+
+pub type Found = BTreeMap<String, (AgentCommand, PathBuf)>;
+
+fn scan_folders(paths: &Paths, agent: AgentKind, cwd: &Path, skipped: &mut Vec<String>, folder_errors: &mut Vec<String>) -> Found {
+    let mut found = Found::new();
+    for dir in skill_folders(paths, agent, cwd, folder_errors) { scan_folder(&dir, &mut found, skipped, folder_errors); }
+    found
 }
 
 /// Lists frag's own commands first and then matching skills for `prefix` (with or without leading `/`).
@@ -315,12 +324,8 @@ fn skill_folders(paths: &Paths, agent: AgentKind, cwd: &Path, folder_errors: &mu
     let shared = paths.home.join(".agents/skills");
     let proj_shared = cwd.join(".agents/skills");
     let mut folders = match agent {
-        AgentKind::Claude => vec![
-            cwd.join(".claude/skills"),
-            proj_shared,
-            paths.agent_root(AgentKind::Claude).join("skills"),
-            shared,
-        ],
+        // Claude Code reads no other folder: a skill it does not know would fail as a command.
+        AgentKind::Claude => vec![cwd.join(".claude/skills"), paths.agent_root(AgentKind::Claude).join("skills")],
         AgentKind::Codex => vec![
             proj_shared,
             cwd.join(".codex/skills"),
@@ -373,7 +378,7 @@ fn agy_skills_json(paths: &Paths, cwd: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-fn scan_folder(dir: &Path, found: &mut BTreeMap<String, AgentCommand>, skipped: &mut Vec<String>, folder_errors: &mut Vec<String>) {
+fn scan_folder(dir: &Path, found: &mut Found, skipped: &mut Vec<String>, folder_errors: &mut Vec<String>) {
     let meta = match fs::metadata(dir) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return,
@@ -392,7 +397,7 @@ fn scan_folder(dir: &Path, found: &mut BTreeMap<String, AgentCommand>, skipped: 
     let direct_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
     match read_skill_file(&direct) {
         Ok(Some(content)) => {
-            insert_skill(found, &content, direct_name, skipped);
+            insert_skill(found, &content, direct_name, direct.clone(), skipped);
             return;
         }
         Ok(None) => {}
@@ -433,7 +438,7 @@ fn scan_folder(dir: &Path, found: &mut BTreeMap<String, AgentCommand>, skipped: 
         }
         let skill_md = path.join("SKILL.md");
         match read_skill_file(&skill_md) {
-            Ok(Some(content)) => insert_skill(found, &content, name_str, skipped),
+            Ok(Some(content)) => insert_skill(found, &content, name_str, skill_md, skipped),
             Ok(None) => {}
             Err(error) => skipped.push(format!("{name_str} ({error})")),
         }
@@ -454,7 +459,7 @@ fn read_skill_file(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-fn insert_skill(found: &mut BTreeMap<String, AgentCommand>, content: &str, fallback_name: &str, skipped: &mut Vec<String>) {
+fn insert_skill(found: &mut Found, content: &str, fallback_name: &str, file: PathBuf, skipped: &mut Vec<String>) {
     let (name, about) = match parse_skill_md(content, fallback_name) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -464,7 +469,7 @@ fn insert_skill(found: &mut BTreeMap<String, AgentCommand>, content: &str, fallb
     };
     let name = name.trim_start_matches('/').to_owned();
     if name.is_empty() || name.chars().any(char::is_whitespace) { return; }
-    found.entry(name.clone()).or_insert(AgentCommand { name, about });
+    found.entry(name.clone()).or_insert((AgentCommand { name, about }, file));
 }
 
 fn parse_skill_md(content: &str, fallback_name: &str) -> Result<(String, String)> {
@@ -697,8 +702,7 @@ mod tests {
         assert_eq!(claude_skills, vec![
             skill("claude-only", "Claude skill"),
             skill("proj-skill", "Project skill"),
-            skill("shared-one", "Shared multiline"),
-        ]);
+        ], "Claude Code does not read .agents/skills");
 
         // Codex own skill + project .agents/skills
         let codex_own = home.join(".codex/skills/codex-only");

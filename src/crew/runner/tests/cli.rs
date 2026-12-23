@@ -82,6 +82,37 @@ fn a_crew_that_should_go_on_and_has_no_process_is_stopped() {
     assert_eq!([State::Works, State::Waits].map(|state| word(state, true)), ["works", "waits"]);
 }
 
+/// The computer went down while the crew asked: nobody can take an answer any more.
+#[test]
+fn a_crew_that_asked_for_a_permission_goes_on_without_its_process() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![])]);
+    assert_eq!(crew.say("install it"), State::NeedsYou);
+    let state = |crew: &Crew| db::state(&crew.store.conn, &crew.session).unwrap();
+    assert_eq!((word(state(&crew), true), word(state(&crew), false)), ("needs you", "stopped"));
+    assert_eq!(db::states(&crew.store.conn).unwrap()[&crew.session], state(&crew));
+    let stage = crew.stage();
+    let text = list(&crew.store, &crew.paths).unwrap();
+    assert!(text.contains("stopped") && !text.contains("needs you"), "{text}");
+    crew.agents.turn(COORDINATOR, [done("Installed.")]);
+    let host = std::cell::RefCell::new(None);
+    let crews = Crews::with_spawn(&crew.store, &crew.paths, &stage.dir, Box::new(|_| {
+        *host.borrow_mut() = Some(stage.host("h1", LONG));
+        Ok(only_host(&stage.dir))
+    }));
+    let mut out = Vec::new();
+    // What `frag crew open` does.
+    follow(&crew.store, &crews, &crew.session, None, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("withdrawn") && text.contains("Installed."), "{text}");
+    assert!(crew.cards().is_empty());
+
+    // Another question still waits for the user, with or without a process.
+    db::set_state(&crew.store.conn, &crew.session, State::NeedsYou).unwrap();
+    db::add_card(&crew.store.conn, &crew.session, COORDINATOR, 1, &Card::Rounds).unwrap();
+    assert_eq!(word(state(&crew), false), "needs you");
+}
+
 #[test]
 fn the_list_and_the_log_show_what_matters() {
     let mut crew = Crew::new();

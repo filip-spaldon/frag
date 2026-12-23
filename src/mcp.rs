@@ -15,6 +15,7 @@ use crate::store::{SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, St
 use crate::teammate;
 use crate::workspace::{self, Binding, PublishNoteInput, RemoteSessionTurn, TeamWords};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,9 @@ const TEAM_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 /// How often a history call reads the agents' files first, and how long it waits for that.
 const READ_EVERY: Duration = Duration::from_secs(10);
 const READ_WAIT: Duration = Duration::from_secs(2);
+/// How long a handoff waits for the newest turns in the agents' files.
+const HANDOFF_READ: Duration = Duration::from_secs(5);
+const NOT_READ: &str = "\nfrag could not read all native files in time: the newest turns can be missing here.\n";
 /// Generous upper bound for a single JSON-RPC stdio line (4 MiB).
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -560,7 +564,7 @@ impl Server {
             Some(prefix) => self.resolve_team_session_id(ws, prefix)?.map(|(id, _)| id),
             None => None,
         };
-        let mut failed = None;
+        let (mut failed, mut kept_back) = (None, None);
         let found = if query.is_empty() {
             workspace::list_remote_sessions_readonly(&self.paths, ws, None)
                 .map(|rows| Some(rows.iter().map(|s| shared_line(&s.id, &s.shared_by, &s.title, &s.summary, s.turn_count)).collect()))
@@ -568,6 +572,7 @@ impl Server {
             let fetch = if session.is_some() { WIDE_SEARCH } else { limit };
             Binding::load(&self.paths, ws).and_then(|binding| {
                 TeamWords::pass(store, &self.paths, &self.cfg, &binding, folder, query, crate::model::now_ms())
+                    .map_err(|why| kept_back = Some(format!("was not asked, as {why}"))).ok()
                     .map(|words| workspace::search_remote_sessions(&binding, &words, fetch)).transpose()
             }).map(|hits| hits.map(|hits| hits.iter().map(|h| shared_hit(&h.id, h.turn, &h.author, &h.title, &h.excerpt)).collect()))
         };
@@ -594,14 +599,13 @@ impl Server {
         if !out.is_empty() {
             out.insert(0, teammate::announce_quoted().trim_end().to_string());
         }
-        let why = if failed.is_some() { workspace::NO_ANSWER } else { workspace::NOT_ASKED };
         match failed {
             Some(e) if out.is_empty() => return Err(e),
             _ if out.is_empty() => out.push(if query.is_empty() { "no shared sessions" } else { "no matches" }.into()),
             _ => {}
         }
         if !asked {
-            out.push(workspace::from_last_sync(&self.paths, ws, why));
+            out.push(workspace::from_last_sync(&self.paths, ws, kept_back.as_deref().unwrap_or(workspace::NO_ANSWER)));
         }
         Ok(out.join("\n"))
     }
@@ -669,7 +673,15 @@ impl Server {
     fn session_handoff(&self, args: &Value) -> Result<String> {
         let link = text_arg(args, "link").context("link is required")?;
         let scrubber = Scrubber::new(&self.cfg.memory.redact_patterns);
-        Ok(handoff::build(self.store()?, link, &scrubber, handoff::BUDGET)?.text)
+        let store = self.store()?;
+        let session: Option<String> = store.conn.query_row("SELECT session_id FROM agent_links WHERE link=?1", [link], |row| row.get(0)).optional()?;
+        // The other agents may have worked since the user opened this one.
+        let read = session.is_none_or(|session| {
+            let read = ingest::read_session(&self.paths, &self.cfg, &session, HANDOFF_READ);
+            matches!(read.recv_timeout(HANDOFF_READ), Ok(Ok(true)))
+        });
+        let missing = if read { "" } else { NOT_READ };
+        Ok(handoff::build(store, link, &scrubber, handoff::BUDGET - missing.len())?.text + missing)
     }
 
     /// A team skill as the last sync brought it: how the team does something.
@@ -1449,7 +1461,7 @@ fn cached_sessions(store: &Store, ws: &str) -> Result<Vec<(SharedSessionCacheRow
     Ok(rows.into_iter().filter_map(with_turns).collect())
 }
 
-fn search_cached_sessions(store: &Store, ws: &str, query: &str) -> Result<Vec<String>> {
+pub(crate) fn search_cached_sessions(store: &Store, ws: &str, query: &str) -> Result<Vec<String>> {
     let query = fold_text(query);
     let mut out = Vec::new();
     for (row, turns) in cached_sessions(store, ws)? {
@@ -2697,6 +2709,28 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_has_the_turns_written_since_the_last_index_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fresh(dir.path(), dir.path(), Config::default());
+        let id = "0190b000-0000-7000-8000-0000000000c1";
+        let file = s.paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let say = |n: usize, text: &str| {
+            let at = chrono::Utc::now().to_rfc3339();
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&file).unwrap();
+            writeln!(file, "{}", json!({"type":"user","uuid":format!("u{n}"),"timestamp":at,"cwd":"/p/app","message":{"role":"user","content":text}})).unwrap();
+        };
+        let store = s.store().unwrap();
+        say(1, "find the heron");
+        ingest::run(store, &s.paths, &s.cfg, false).unwrap();
+        let sid = store.segment(&format!("claude:{id}")).unwrap().unwrap().session_id.unwrap();
+        store.conn.execute("INSERT INTO agent_links(link, session_id, agent, created_at) VALUES('9c1e44d1', ?1, 'codex', 0)", [&sid]).unwrap();
+        say(2, "count the herons");
+        let out = text(&s.call(&json!({"name":"session_handoff","arguments":{"link":"9c1e44d1"}})));
+        assert!(out.contains("find the heron") && out.contains("count the herons") && !out.contains(NOT_READ), "{out}");
+    }
+
+    #[test]
     fn cwd_argument_replaces_the_folder_of_the_server() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("Projects/app");
@@ -3003,6 +3037,18 @@ mod tests {
             let out = text(&s.call(&json!({"name":tool,"arguments":args})));
             assert!(out.contains("team 'eng' was not asked") && (tool == "memory_query" || out.contains("snap-a")), "{tool}: {out}");
         }
+        // A secret keeps the whole text here: this team does not redact.
+        let (s2_dir, token) = (tempfile::tempdir().unwrap(), format!("ghp_{}", "a1B2c3D4e5F6".repeat(3)));
+        let (s2, _, asked) = silent_team(s2_dir.path());
+        for (tool, args) in [
+            ("history_search", json!({"scope":"team","query":format!("why {token}")})),
+            ("memory_query", json!({"query":format!("why {token}")})),
+            ("memory_query", json!({"query":"why","topic":token})),
+        ] {
+            let out = text(&s2.call(&json!({"name":tool,"arguments":args})));
+            assert!(out.contains("team 'eng' was not asked, as the text holds a secret") && !out.contains(&token), "{tool}: {out}");
+        }
+        assert!(matches!(asked.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock), "the server was asked");
         // From a folder of no team only a team that is named is asked.
         let other = dir.path().display().to_string();
         let out = text(&s.call(&json!({"name":"memory_query","arguments":{"query":"pelican","workspace":"all","cwd":other}})));

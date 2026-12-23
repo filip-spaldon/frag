@@ -161,7 +161,7 @@ impl Drop for StopHosts {
 fn frag_open_starts_the_agent_in_a_host_and_attaches_again() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().canonicalize().unwrap();
-    let dir = home.join("runtime/frag");
+    let dir = home.join("data/frag/run");
     for folder in ["bin", "runtime", "data", "config"] {
         std::fs::create_dir_all(home.join(folder)).unwrap();
     }
@@ -182,7 +182,8 @@ fn frag_open_starts_the_agent_in_a_host_and_attaches_again() {
     assert!(child.0.wait().unwrap().success());
     assert!(host.alive(), "the agent went with frag");
 
-    // A second window finds the same host and attaches to it.
+    // A logout takes the runtime folder. A second window finds the same host all the same and attaches to it.
+    std::fs::remove_dir_all(home.join("runtime")).unwrap();
     assert!(frag(&home).arg("ls").output().unwrap().status.success());
     let db = rusqlite::Connection::open(home.join("data/frag/frag.db")).unwrap();
     let sid: String = db.query_row("SELECT session_id FROM segments WHERE native_id=?1", [&host.native], |r| r.get(0)).unwrap();
@@ -212,7 +213,7 @@ fn frag_open_reports_an_immediate_agent_failure() {
     let stub = home.path().join("bin/claude");
     std::fs::write(&stub, "#!/bin/sh\nprintf '\\033[31mstub refused: missing credentials\\033[0m\\n'\nexit 37\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let _stop = StopHosts(home.path().join("runtime/frag"));
+    let _stop = StopHosts(home.path().join("data/frag/run"));
     let mut open = frag(home.path());
     open.args(["open", "--agent", "claude"]);
     let (mut term, mut child) = Pty::spawn(open);
@@ -233,7 +234,7 @@ fn a_late_reply_of_the_terminal_stays_off_the_agents_keys() {
     let stub = home.join("bin/claude");
     std::fs::write(&stub, "#!/bin/sh\necho stub-runs\nread -r line\nprintf '%s' \"$line\" >\"$HOME/part\"\n/usr/bin/mv \"$HOME/part\" \"$HOME/typed\"\nexec /usr/bin/sleep 60\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let _stop = StopHosts(home.join("runtime/frag"));
+    let _stop = StopHosts(home.join("data/frag/run"));
     let mut open = frag(&home);
     open.args(["open", "--agent", "claude"]);
     let (mut term, _child) = Pty::spawn(open);
@@ -263,7 +264,7 @@ fn the_agent_learns_the_colors_of_the_users_terminal_at_once() {
     let stub = home.join("bin/claude");
     std::fs::write(&stub, "#!/bin/sh\n/usr/bin/stty raw -echo\nprintf '\\033]11;?\\007'\n/usr/bin/dd bs=1 count=25 of=\"$HOME/part\" 2>/dev/null\n/usr/bin/mv \"$HOME/part\" \"$HOME/answer\"\nprintf answered\nexec /usr/bin/sleep 60\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let _stop = StopHosts(home.join("runtime/frag"));
+    let _stop = StopHosts(home.join("data/frag/run"));
     let mut open = frag(&home);
     open.env("TERM", "xterm-256color").args(["open", "--agent", "claude"]);
     let (mut term, _child) = Pty::spawn(open);

@@ -57,9 +57,6 @@ pub struct SegmentRow {
     pub agent: AgentKind,
     pub transcript_path: String,
     pub cwd: String,
-    pub origin: String,
-    pub transferred_from: Option<String>,
-    pub import_bytes: i64,
     pub title: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -585,16 +582,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Marks an imported prefix (test fixtures only).
-    #[cfg(test)]
-    pub fn mark_imported_prefix(&self, segment_id: &str, import_bytes: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE segments SET import_bytes=?2 WHERE id=?1",
-            params![segment_id, import_bytes],
-        )?;
-        Ok(())
-    }
-
     /// Recomputes the cached size aggregates of a segment.
     pub fn refresh_segment_stats(&self, segment_id: &str) -> Result<()> {
         Self::refresh_segment_stats_on(&self.conn, segment_id)
@@ -722,8 +709,7 @@ impl Store {
     }
 
     /// Items of a session in order, with session-global turn numbers: the turns of all its
-    /// segments by the time they began (`layout`). Items inside the transferred prefix of a
-    /// segment are never stored (ingest skips `import_bytes`).
+    /// segments by the time they began (`layout`).
     /// `with_io` loads tool inputs and outputs (large); otherwise they are `None`.
     pub fn session_items(&self, session_id: &str, with_io: bool) -> Result<Vec<ItemRow>> {
         Self::session_items_from(&self.conn, session_id, with_io)
@@ -1169,13 +1155,11 @@ impl Store {
         Ok(())
     }
 
-    /// Native segments in a session that never got a title (`(segment, session)`). Imported
-    /// and legacy transferred segments already have a logical session title.
+    /// Native segments in a session that never got a title (`(segment, session)`).
     pub fn untitled_segments(&self) -> Result<Vec<(String, String)>> {
         let mut st = self.conn.prepare(
             "SELECT g.id, g.session_id FROM segments g
              WHERE g.session_id IS NOT NULL AND (g.title IS NULL OR trim(g.title) = '')
-               AND g.origin = 'native' AND g.import_bytes = 0 AND g.transferred_from IS NULL
                AND EXISTS (SELECT 1 FROM items i WHERE i.segment_id = g.id AND i.kind = 'user')",
         )?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1697,8 +1681,7 @@ fn normalize_share_mode(mode: &str) -> Result<&'static str> {
     }
 }
 
-const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, transcript_path, cwd, origin,
-    transferred_from, import_bytes, title, model, effort, git_branch, started_at, last_activity_at,
+const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, transcript_path, cwd, title, model, effort, git_branch, started_at, last_activity_at,
     turns, author FROM segments";
 
 fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
@@ -1709,17 +1692,14 @@ fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
         agent: AgentKind::parse(&r.get::<_, String>(3)?).unwrap_or(AgentKind::Claude),
         transcript_path: r.get(4)?,
         cwd: r.get(5)?,
-        origin: r.get(6)?,
-        transferred_from: r.get(7)?,
-        import_bytes: r.get(8)?,
-        title: r.get(9)?,
-        model: r.get(10)?,
-        effort: r.get(11)?,
-        git_branch: r.get(12)?,
-        started_at: r.get(13)?,
-        last_activity_at: r.get(14)?,
-        turns: r.get(15)?,
-        author: r.get(16)?,
+        title: r.get(6)?,
+        model: r.get(7)?,
+        effort: r.get(8)?,
+        git_branch: r.get(9)?,
+        started_at: r.get(10)?,
+        last_activity_at: r.get(11)?,
+        turns: r.get(12)?,
+        author: r.get(13)?,
     })
 }
 

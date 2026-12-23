@@ -38,7 +38,9 @@ pub fn ingest_file(store: &Store, adapter: &dyn Adapter, path: &Path) -> Result<
     ingest_file_with(store, adapter, path, &[])
 }
 
-/// `extra_noise`: user texts matching any of these regexes are stored as injected context.
+/// `extra_noise`: user texts matching any of these regexes are stored as injected context. Only for
+/// tests: what frag reads goes through `run`, which also binds a new session to its workspace.
+#[cfg(test)]
 pub fn ingest_file_with(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex]) -> Result<FileReport> {
     ingest_file_opts(store, adapter, path, extra_noise, None, store.index_since()?, None)
 }
@@ -95,13 +97,10 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         store.put_ingest_state(&IngestState { path: path_s, inode, size, offset: size, mtime })?;
         return Ok(FileReport { changed: true, ..Default::default() });
     }
-    let mut start = match &state {
+    let start = match &state {
         Some(s) if s.inode == inode && size >= s.offset => s.offset,
         _ => 0,
     };
-    if let Some(seg) = &seg {
-        start = start.max(seg.import_bytes);
-    }
     let mut parsed = adapter.parse(path, start as u64)?;
     if parsed.retry || parsed.paginated_unreadable {
         return Ok(FileReport::default());
@@ -191,14 +190,6 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         && store.segment_user_texts(&s.id, 1)?.is_empty()
     {
         parsed.meta.title = curation::title_source(&parsed.items).map(|t| noise::one_line(t, 80)).filter(|t| !t.is_empty());
-    }
-    // Keep the logical session title when indexing an imported or legacy transferred segment.
-    if !parsed.meta.custom_title
-        && seg.as_ref().is_some_and(|s| {
-            s.import_bytes > 0 || s.origin == "transferred" || s.transferred_from.is_some()
-        })
-    {
-        parsed.meta.title = None;
     }
     let cwd = parsed
         .meta
@@ -583,7 +574,6 @@ fn is_auto_name(name: &str, prompt: &str) -> bool {
 mod tests {
     use super::*;
     use crate::adapters::{claude::ClaudeAdapter, codex::CodexAdapter};
-    use crate::model::SegmentMeta;
     use crate::store::{SessionFilter, Visibility};
     use std::io::Write;
 
@@ -1054,43 +1044,6 @@ mod tests {
         };
         assert_eq!(store.list_sessions(&filter).unwrap()[0].id, sid);
         assert_eq!(store.count_sessions(&filter).unwrap(), 1);
-    }
-
-    #[test]
-    fn generated_transfer_title_does_not_replace_session_name() {
-        let d = tempfile::tempdir().unwrap();
-        let store = Store::open_in_memory().unwrap();
-        store.set_index_since(0).unwrap();
-        let claude = ClaudeAdapter::new(d.path().into());
-        let f = d.path().join(format!("{}.jsonl", nid("a81")));
-        std::fs::write(&f, format!("{U1}\n")).unwrap();
-        ingest_file(&store, &claude, &f).unwrap();
-        let source = store.segment_by_path(&f.to_string_lossy()).unwrap().unwrap();
-        let sid = source.session_id.unwrap();
-
-        let codex = CodexAdapter::new(d.path().into());
-        let id = nid("b81");
-        let g = d.path().join(format!("rollout-2026-11-27T10-00-00-{id}.jsonl"));
-        let meta = SegmentMeta { title: Some("hello pelican".into()), ..Default::default() };
-        let target = store.upsert_segment(&SegmentUpsert {
-            agent: AgentKind::Codex, native_id: &id, transcript_path: &g.to_string_lossy(), cwd: "/w", meta: &meta,
-        }).unwrap();
-        store.attach_segment(&target, &sid).unwrap();
-        // Old seeded segments recorded the source even before receiving history.
-        store.conn.execute("UPDATE segments SET transferred_from=?2 WHERE id=?1", [&target, &source.id]).unwrap();
-        let prompt = r#"{"type":"response_item","timestamp":"2026-11-27T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Follow-up after transfer"}]}}"#;
-        std::fs::write(&g, format!("{prompt}\n")).unwrap();
-        ingest_file(&store, &codex, &g).unwrap();
-        assert_eq!(store.session(&sid).unwrap().title, "hello pelican");
-
-        let rename = r#"{"type":"custom-title","customTitle":"Explicit rename"}"#;
-        let mut fh = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
-        writeln!(fh, "{rename}").unwrap();
-        drop(fh);
-        ingest_file(&store, &claude, &f).unwrap();
-        store.clear_ingest_state().unwrap();
-        ingest_file(&store, &codex, &g).unwrap();
-        assert_eq!(store.session(&sid).unwrap().title, "Explicit rename");
     }
 
     #[test]

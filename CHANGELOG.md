@@ -10,7 +10,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - Crew in your home folder: private folders, `~/.agents`, shell start files, autostart, systemd units and `~/.local/bin` count
   as outside the project. Changes to `.claude`, `.codex`, `.gemini`, `.agents` and `.mcp.json` in a project ask every time.
 - Agents' searches in a team's folder: your words stay on this machine while there was private or personal work today,
-  secrets are cut out, and in a folder of no team only a team that is named is asked.
+  or when they hold a secret (a team that redacts gets them without it), and in a folder of no team only a team that is
+  named is asked.
 - `history_search` in a team's folder leaves out private sessions and says how many.
 - `frag mcp` reads new turns before it searches, also when no other frag runs, and a team's server that does not answer holds
   a call for at most 5 seconds. The answer then says how old its data is.
@@ -18,6 +19,16 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - A session purged from the trash comes back only with `frag import`.
 - Session titles and your own Codex instructions no longer stand in the process list. With `developer_instructions` in
   Codex's config, a handoff to Codex needs a first message.
+- A handoff and "what changed since" contain every turn that is complete when you confirm the open dialog, and again when
+  the agent asks for it, no longer only what the last index run had seen.
+- A session made private leaves the team's list and the offline search, for you at once and for teammates with their next sync.
+- A crew whose process is gone, for example after a reboot, says `stopped` instead of `needs you` for a permission nobody waits
+  for; opening it goes on.
+- Crew: what you allowed "until the crew ends" holds across a pause and the end of the crew's process. It ends with the
+  crew, with another agent or access of the role, and with a stricter mode.
+- Crew `/` list: Antigravity's skills stay listed and work after it starts, and Claude's list shows only skills Claude reads.
+- The quota warning of a crew offers only agents that are turned on, and `wait` only when the time of the reset is known.
+- In a team workspace, the right row is selected when you come back from an agent or a new agent gets its session.
 - Team sharing checks the chosen server and account again when queuing. Holds and automatic notes stay local after a destination change.
 - Sync verifies receipt identities, retries token rejection automatically, and tracks withdrawals per server copy.
 - Share confirmations name workspace moves. Converted crews keep their original dialog when the native transcript changes.
@@ -100,7 +111,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 
 ### Added
 - Crew jobs warn before starting when live quota exceeds 95%, with options to use another agent once, go on or wait.
-- Crews with recorded file changes get one memory pass at finish or after 30 idle minutes. Personal and private notes stay local.
+- Crews with recorded file changes get one memory pass at finish or after 30 idle minutes, unless `[memory]` has
+  `auto_capture = false` or `llm_extract` other than `"auto"`. Personal and private notes stay local.
 - Crew slash commands and Coordinator skills: typing `/` in the crew window shows frag's commands
   (`/mode`, `/roles`, `/changes`, `/stop`) first and then the Coordinator agent's live skills above
   the input (`↑↓`, `tab`, `enter`, `esc`; `/ Commands` hint). Live protocol skills are published
@@ -171,9 +183,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   card answered with `1`, `2` or `3`, and what was left open stays listed until it is solved or you dismiss it. A command
   whose process ended meanwhile is named as unknown and never sent twice.
 - A crew works in a process of its own: it goes on when frag or the terminal closes, ends after 30 idle minutes, and the next
-  message starts it again. The open dialog has a row `Crew` (`tab` crew, `shift+tab` mode); `enter` on a crew shows its
+  message starts it again. The open dialog has a row `Crew` (`←→` crew, `shift+tab` mode); `enter` on a crew shows its
   window, in herdr in a tab that reports the crew's state. A desktop notification says when a crew
-  needs you, has answered or is paused, unless a window shows it. In the open dialog `tab` on an agent goes to the message.
+  needs you, has answered or is paused, unless a window shows it. In the open dialog `tab` on a row goes to the message.
 - The five crew modes mean the same in Claude, Codex and Agy: frag decides before every tool. Settings → Crew and
   `frag doctor` list the user's own allow rules of Codex and Agy that no mode can stop, with a warning for those that
   publish or delete.
@@ -238,6 +250,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ### Changed
 - `frag workspace join` asks for the token, or reads it from standard input; `--token` is gone. Update `frag-server` too: its
   admin page shows the token and the join command apart.
+- Without `[frag] agents` in `config.toml` frag offers every installed one of Claude, Codex and Antigravity (was Claude
+  and Codex). A list of your own stays as it is.
+- `[workspaces] active` is no longer used, and `frag workspace ls` marks no line with it. Detail lost the column
+  `Started as`.
 - Memory notes now live in `~/.agents/memory`, shared by all agents (was `~/.config/frag/memory`).
   Older notes show up after `frag memory merge --apply`.
 - Sharing a session never waits for the server. Only the dialog is sent.

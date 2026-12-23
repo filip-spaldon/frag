@@ -281,7 +281,7 @@ fn needs_you_notifies_once() {
     let (window, other) = (hosts::show(&stage.dir, &crew.session).unwrap(), hosts::show(&stage.dir, &crew.session).unwrap());
     drop(other);
     crew.writes_to("once more");
-    until("the second card", || crew.state() == State::NeedsYou);
+    until("the second card", || crew.state() == State::Asks);
     allow(&crew);
     until("the second answer", || crew.state() == State::Idle);
     std::thread::sleep(Duration::from_millis(300));
@@ -366,4 +366,20 @@ fn memory_pass_runs_once() {
     let notes: i64 = crew.store.conn.query_row(
         "SELECT COUNT(*) FROM memory_pages WHERE title LIKE 'Crew memory %' AND workspace='personal'", [], |row| row.get(0)).unwrap();
     assert_eq!(notes, 2, "personal and private team passes both wrote local memory");
+}
+
+#[test]
+fn no_memory_pass_when_capture_is_off() {
+    for off in ["auto_capture = false", "llm_extract = 'off'", "llm_extract = 'manual'"] {
+        let mut crew = Crew::new();
+        let calls = crew.paths.home.join("memory-calls");
+        fs::create_dir_all(&crew.paths.config_dir).unwrap();
+        fs::write(crew.paths.config_dir.join("config.toml"), format!(
+            "[memory]\n{off}\nllm_command = ['sh', '-c', \"echo call >> '{}'; echo '[]'\"]\nllm_fallback_command = []\n", calls.display())).unwrap();
+        crew.agents.turn(COORDINATOR, [crew.writes("lib.rs", "fn two() {}\n"), changed(&crew.project.join("lib.rs")), done("Changed source.")]);
+        assert_eq!(crew.say("Make a change"), State::Idle);
+        let stage = crew.stage();
+        stage.host("h1", Duration::from_millis(100)).end().unwrap();
+        assert!(!calls.exists(), "{off}: a model was called");
+    }
 }

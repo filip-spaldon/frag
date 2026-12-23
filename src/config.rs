@@ -28,6 +28,8 @@ pub struct Paths {
     agent_roots: Arc<[OnceLock<PathBuf>; 3]>,
     /// `CLAUDE_CONFIG_DIR` names the Claude home: Claude then keeps `.claude.json` inside it.
     claude_dir_set: bool,
+    /// `PATH`, where the agents' programs are looked for; unset in tests.
+    programs: Option<std::ffi::OsString>,
 }
 
 fn xdg(var: &str, home: &Path, fallback: &str) -> PathBuf {
@@ -41,14 +43,15 @@ impl Paths {
     /// Real paths: `$HOME`, the XDG_* variables, and each agent's active native home.
     pub fn from_env() -> Result<Self> {
         let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
-        Ok(Self::with_bases(
+        let paths = Self::with_bases(
             &home,
             xdg("XDG_CONFIG_HOME", &home, ".config"),
             xdg("XDG_DATA_HOME", &home, ".local/share"),
             xdg("XDG_STATE_HOME", &home, ".local/state"),
             Default::default(),
         )
-        .claude_variable(std::env::var_os("CLAUDE_CONFIG_DIR").as_deref()))
+        .claude_variable(std::env::var_os("CLAUDE_CONFIG_DIR").as_deref());
+        Ok(Paths { programs: std::env::var_os("PATH"), ..paths })
     }
 
     /// Paths relative to a home directory only, ignoring the environment and running no helper
@@ -98,6 +101,7 @@ impl Paths {
             state_dir,
             agent_roots: Arc::new(agent_roots),
             claude_dir_set: false,
+            programs: None,
         }
     }
 
@@ -211,7 +215,7 @@ pub struct AgentsCfg {
 #[serde(default)]
 pub struct FragCfg {
     pub mouse: bool,
-    /// Agents frag runs (`claude`, `codex`, `agy`).
+    /// Agents frag runs (`claude`, `codex`, `agy`); without the key those that are installed.
     pub agents: Vec<String>,
 }
 
@@ -361,20 +365,10 @@ impl Default for RemoteWorkspaceCfg {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspacesCfg {
-    pub active: String,
     pub remote: Vec<RemoteWorkspaceCfg>,
-}
-
-impl Default for WorkspacesCfg {
-    fn default() -> Self {
-        WorkspacesCfg {
-            active: "personal".into(),
-            remote: Vec::new(),
-        }
-    }
 }
 
 impl EmbeddingsCfg {
@@ -812,7 +806,9 @@ impl Config {
     pub fn load(paths: &Paths) -> Result<Self> {
         let file = paths.config_dir.join("config.toml");
         if !file.exists() {
-            return Ok(Config::default());
+            let mut cfg = Config::default();
+            cfg.find_agents(paths);
+            return Ok(cfg);
         }
         let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
         let parse_context = || format!("parsing {}", file.display());
@@ -837,7 +833,17 @@ impl Config {
         fill_agent(&mut cfg.agents.codex, &defaults.codex, &table, "codex");
         fill_agent(&mut cfg.agents.claude, &defaults.claude, &table, "claude");
         fill_agent(&mut cfg.agents.agy, &defaults.agy, &table, "agy");
+        if table.get("frag").and_then(|frag| frag.get("agents")).is_none() {
+            cfg.find_agents(paths);
+        }
         Ok(cfg)
+    }
+
+    /// Without `[frag] agents` frag offers every agent whose program is installed.
+    fn find_agents(&mut self, paths: &Paths) {
+        let Some(path) = &paths.programs else { return };
+        self.frag.agents = AgentKind::ALL.into_iter().filter(|&agent| installed(&self.agent(agent).binary, path))
+            .map(|agent| agent.as_str().to_string()).collect();
     }
 
     /// What to tell the user once about `config.toml`.
@@ -933,6 +939,12 @@ impl Config {
             })
             .collect()
     }
+}
+
+/// Whether `binary`, a path or a name in `path`, is a program that can be started.
+fn installed(binary: &str, path: &std::ffi::OsStr) -> bool {
+    let runs = |file: &Path| fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if binary.contains('/') { runs(Path::new(binary)) } else { std::env::split_paths(path).any(|dir| runs(&dir.join(binary))) }
 }
 
 /// Edits and validates config.toml, with a backup of the original text.
@@ -1203,22 +1215,16 @@ pub fn remove_remote_workspace(paths: &Paths, name: &str) -> Result<()> {
     if let Some(ws_tbl) = doc
         .get_mut("workspaces")
         .and_then(|v| v.as_table_like_mut())
-    {
-        if ws_tbl.get("active").and_then(|v| v.as_str()) == Some(name) {
-            ws_tbl.insert("active", toml_edit::value("personal"));
-            changed = true;
-        }
-        if let Some(arr) = ws_tbl
+        && let Some(arr) = ws_tbl
             .get_mut("remote")
             .and_then(|r| r.as_array_of_tables_mut())
-        {
-            let mut idx = arr.len();
-            while idx > 0 {
-                idx -= 1;
-                if arr.get(idx).and_then(|t| t.get("name")).and_then(|v| v.as_str()) == Some(name) {
-                    arr.remove(idx);
-                    changed = true;
-                }
+    {
+        let mut idx = arr.len();
+        while idx > 0 {
+            idx -= 1;
+            if arr.get(idx).and_then(|t| t.get("name")).and_then(|v| v.as_str()) == Some(name) {
+                arr.remove(idx);
+                changed = true;
             }
         }
     }
@@ -1347,6 +1353,34 @@ mod tests {
     }
 
     #[test]
+    fn without_a_list_frag_offers_the_installed_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let paths = Paths { programs: Some(std::env::join_paths([Path::new("/nonexistent"), &bin]).unwrap()), ..Paths::with_home(dir.path()) };
+        let program = |name: &str, mode: u32| {
+            fs::write(bin.join(name), "").unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let offered = || Config::load(&paths).unwrap().enabled_agents();
+        assert_eq!(offered(), []);
+        program("claude", 0o755);
+        program("agy", 0o755);
+        program("codex", 0o644);
+        assert_eq!(offered(), [AgentKind::Claude, AgentKind::Agy], "a file that is no program does not count");
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let write = |text: String| fs::write(paths.config_dir.join("config.toml"), text).unwrap();
+        // A program elsewhere, in a file with the keys of earlier versions.
+        write(format!("[frag]\nmouse = false\n[agents.codex]\nbinary = '{}'\n[workspaces]\nactive = 'eng'\n[skills.caveman]\nagents = ['codex']\n",
+            bin.join("claude").display()));
+        assert_eq!(offered(), AgentKind::ALL);
+        for (list, agents) in [("['codex']", vec![AgentKind::Codex]), ("[]", vec![])] {
+            write(format!("[frag]\nagents = {list}\n"));
+            assert_eq!(offered(), agents, "the user's own list stays");
+        }
+    }
+
+    #[test]
     fn memory_cfg_defaults_and_effective_episodes_dir() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(dir.path());
@@ -1462,7 +1496,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(dir.path());
         let def = Config::load(&paths).unwrap();
-        assert_eq!(def.workspaces.active, "personal");
         assert!(def.workspaces.remote.is_empty());
 
         assert_eq!(AccessRole::parse("RW"), Some(AccessRole::Rw));
@@ -1501,7 +1534,6 @@ mod tests {
         save_remote_workspace(&paths, &updated_global).unwrap();
 
         let cfg = Config::load(&paths).unwrap();
-        assert_eq!(cfg.workspaces.active, "personal");
         assert_eq!(cfg.workspaces.remote.len(), 2);
         assert_eq!(cfg.workspaces.remote[0], updated_global);
         assert_eq!(cfg.workspaces.remote[1], proj_ws);

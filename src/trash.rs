@@ -528,7 +528,7 @@ mod tests {
         stub.list(&[(2, &format!("frag-{}-claude", &sid[..8]), "idle", None)]);
         running::record(&store, &running::Start {
             id: "w1:p2".into(), session: Some(sid.clone()), agent: AgentKind::Claude, native: None, cwd: "/w".into(),
-            tab: Some("w1:t2".into()), before: Vec::new(), workspace: "personal".into(), started_at: 1,
+            tab: Some("w1:t2".into()), before: Vec::new(), workspace: "personal".into(), started_at: 1, process: None,
         }).unwrap();
         let running = running::collect(&store, None, Some(&crate::running::Tabs { list: stub.herdr().agents().unwrap(), asked_at: i64::MAX })).unwrap();
         let shown = native_files(&store, &sid).unwrap();

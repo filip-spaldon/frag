@@ -62,7 +62,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | Native session | The agent's own session: a Claude JSONL file, a Codex rollout file. |
 | Segment | One native session as known to frag. |
 | frag session | Logical session: an ordered chain of segments across agents, e.g. `claude:a1 → codex:b2 → claude:c3`. The unit shown in the TUI. |
-| Turn | One user message plus everything the agent did until the next user message. Turn numbers shown to users and agents (`t1..tn`) are session-global, excluding transferred prefixes: the turns of all segments by the time they began (a segment keeps the order of its own turns; items before a segment's first prompt join the turn before them). Segments get continued out of order (agents taking turns), so turns of different segments can interleave, and a turn brought in later that began earlier shifts the numbers after it. |
+| Turn | One user message plus everything the agent did until the next user message. Turn numbers shown to users and agents (`t1..tn`) are session-global: the turns of all segments by the time they began (a segment keeps the order of its own turns; items before a segment's first prompt join the turn before them). Segments get continued out of order (agents taking turns), so turns of different segments can interleave, and a turn brought in later that began earlier shifts the numbers after it. |
 | Dialog | User messages and agent text replies only: no tool I/O, no reasoning, no injected context. |
 | Marker | One-line summary of a tool call, e.g. `[t58 Bash exit=1] cargo check --workspace`. |
 | External session | A native session started outside frag gets its own frag session automatically (`origin = 'external'`, title synced from the segment). `frag attach` / TUI `m` moves its segment into another session; an emptied external session is removed. |
@@ -93,7 +93,8 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | `~/.agents/memory/` | the memory all agents share: curated notes and `MEMORY.md` (§16.3) | local repository, no remote |
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `workspaces-state.json` | never |
 | `~/.local/state/frag/` | 0700 like the data folder: `frag.log`, `setup.json` (what `frag setup --undo` takes back, 0600), `memory-backups/` and `memory-picks.json` (`frag memory merge`) | never |
-| `$XDG_RUNTIME_DIR/frag/`, without that variable `~/.local/share/frag/run/` | state file, socket and log of each background process (0700 dir / 0600 files, §16.6) | never |
+| `~/.local/share/frag/run/` | state file, lock, socket and log of each background process, request bodies for a team server (0700 dir / 0600 files, §16.6) | never |
+| `$XDG_RUNTIME_DIR/frag/` | only the socket of a background process whose path in `run/` is too long for a Unix socket | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store uses the resolved directory. Opening another connection preserves process locks.
 
@@ -268,11 +269,15 @@ breaks and tabs; over 100 KiB it is refused before the start.
   id is higher. Ingest takes off only the line and empty line frag added, and only when the link is
   stored. A link attaches its native session once, when it is in no session yet or alone in its own
   new one; a move by the user stays.
-- The host holds `active_sessions/<session>.<agent>.lock` while the agent runs, so the same agent
-  cannot start twice in a session. A start holds `<session>.<agent>.start.lock` until the host has
-  its own; native trash takes it for every agent and checks again under it.
+- The host holds `session-active/<session>.<agent>.lock` while the agent runs, so the same agent
+  cannot start twice in a session. A host started for a new session looks every 2 s whether frag knows
+  the session by now and then takes that lock; until then the native id of the running hosts refuses a
+  second start. A start holds `<session>.<agent>.start.lock` until the host has its own; native trash
+  takes it for every agent and checks again under it. Whoever holds a lock removes its file at the end,
+  still under the lock; a new holder checks that the file it locked is the one at the path.
 - Each start is a row of `starts` (session, agent, native id, folder, host or tab and pane, the
-  native sessions that were there before, workspace, time), kept while the host or pane is listed.
+  native sessions that were there before, workspace, time, pid and start time of the host), kept while
+  the host or pane is listed or that host process lives, also when its files are gone.
 - The agent's terminal is a PTY of the host: what it does to its modes ends there. `ctrl+c` belongs
   to the agent.
 
@@ -349,7 +354,8 @@ is answered from the last sync, with its age.
 - **Words that go to a team's server** (a search, a topic, the goal of a brief) pass one gate
   (`workspace::TeamWords`). When a private or personal session, or a private start, worked in this project in
   the last day, they stay here and the answer says so. In a folder of no team, where all work is personal, only a
-  private start counts. Else the workspace firewall redacts them, with its own patterns. `memory_query` with
+  private start counts. The workspace firewall then looks for secrets, with its own patterns: under a strict policy
+  a text with one is not sent at all, and the answer says so; under a redacting one the secret is cut out. `memory_query` with
   `workspace="all"` asks only the folder's own team; it searches the notes of the others in the last sync and
   names them. A team that is not the folder's own does not get the project's name.
   Session ids may be shortened when unique, for `team` too (ambiguous prefixes error). Messages of a
@@ -379,7 +385,8 @@ last three turns (the whole dialog, one line per call with its `history_tool_out
 than 12 calls in a row the newest 12; Codex `exec` patches list their files); files changed by edit
 tools; at most five failed commands that were not seen to succeed later (and, on a mid-turn stop, at
 most three commands that were not seen to end, each with its agent and turn); how to read more (omitting `history_tool_output` when there are no tool
-calls). With `since_item` set only newer items count (a compaction-only update still yields its
+calls). Before it builds the text, `session_handoff` indexes the transcripts of that session, for at most 5 seconds;
+when not all was read, the text says that newer turns can be missing. With `since_item` set only newer items count (a compaction-only update still yields its
 summary), and when there are none the answer is one line.
 - When the room is short, failed commands, files and the last turns come first (the newest turn may
   take half, and a turn keeps the user's words and its newest steps); messages from before a
@@ -427,11 +434,13 @@ summary), and when there are none the answer is one line.
   when it is still there and grows. `frag import` lists it and brings it back.
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
 - **Live**: an inotify watcher on the native roots runs whenever frag runs.
-- **Memory capture** runs from `frag memory capture` and `frag watch` idle (§16.3).
+- **Memory capture** runs from `frag memory capture` and `frag watch` idle (§16.3), and once per crew
+  that changed files.
 - **Optional `frag watch`**: a long-running watcher (e.g. a user systemd unit) that also indexes
   sessions started directly, syncs the memory index on changes, and runs zero-LLM episode
-  capture (plus background LLM extraction if configured) after 5 minutes of session idle. Not
-  required.
+  capture after 5 minutes of session idle. It indexes like every other part of frag (frag's own runs
+  are skipped, a new session gets the workspace of its folder) and reads `config.toml` again before
+  each index run. Not required.
 - **Side questions**: a side thread (§8) is read whole each time it changes (its `ingest_state`
   offset stays 0) and only upserts `side_questions`; Claude's `history.jsonl` is read from its
   offset on every index run.
@@ -562,14 +571,16 @@ shows a hidden session for good.
 **Open dialog** (`enter` on a session, in the list, the search or Detail). The title and, on the
 right, the folder and branch; one row per enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
 `· gets what changed since`, and the state of an agent that runs it); a row for a crew; an optional message. The agent used last is
-preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on an
-agent goes to the message, `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
-needed the cursor goes to it. For a new session in a folder bound to a team, a line says that the
+preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on a
+row goes to the message (other letters or a paste there say so), `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
+needed the cursor goes to it. `enter` first indexes what the session's agents have written since the last index run, off the
+drawing thread and for at most 2 seconds; the dialog says so, takes no other key meanwhile, and `esc` cancels. So the
+handoff or the news has every turn that is complete then. For a new session in a folder bound to a team, a line says that the
 team reads it; `p` on an agent or the Crew row makes it private before it starts (§16.4). The Crew row offers `p` also
 on an own shared session: the crew goes on in private and the team loses the session. An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`.
 
-The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `tab` takes the next crew
+The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `←→` chooses the crew
 of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A
 session that has a crew goes on with that one, and its row is preselected. When no crew could be made, the dialog opens
 again with what was typed and the reason, after any dialog that is open meanwhile. On a teammate's session the Crew row refuses
@@ -604,8 +615,9 @@ the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where
 When the agent ends, frag indexes its transcript and says so if it failed.
 
 - State says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
-  not show it), `stopped` (its host went without reporting an end, or a crew that should go on has no
-  process), `waits` and `paused` (crews; their state comes from the database), `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
+  not show it), `stopped` (its host went without reporting an end, or a crew that should go on or asked for a permission
+  has no process: nobody waits for that answer, so its card is not shown, and opening the crew goes on), `waits` and `paused` (crews; their state comes from the database),
+  `starting` (the host is there, the agent not yet), `stopping`, `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
   long one. Of two agents the one that asks, then the one that works, is named.
 - A running session is listed under Active even when the curation rules hide it. Trash, both ways,
   is refused while an agent runs it (also `frag rm`).
@@ -617,6 +629,9 @@ When the agent ends, frag indexes its transcript and says so if it failed.
 - `q` closes only the list. frag first names every agent that works or needs you, also one in a herdr
   tab or another window: `enter` closes, `k` stops those frag's hosts run and no window shows (marked
   when there are others), `esc` stays. An agent that did not stop stays listed with the reason.
+- Stopping runs beside the window, which stays usable. After `k` frag closes when all have stopped. `q` while
+  one stops is kept: when that is done frag closes, or names first what still works. It stays when something was
+  opened meanwhile or a stop failed.
 - The list asks the hosts every second. herdr is asked every two seconds and for each action on a
   thread of its own, so a slow herdr holds up neither keys nor the hosts.
 
@@ -686,8 +701,7 @@ Codex, `▸ tool`) and the snippet with the match highlighted. Enter opens the s
 dialog), Tab opens Detail at that prompt.
 
 **Detail**: Overview (agents, folder, status, last active, prompts, start, dialog size, tool I/O),
-Segments (agent, model, effort, prompts, started as a native session or a transfer from another
-segment) and the Conversation: a head per speaker with the prompt number and the time, tool calls
+Segments (agent, model, effort, prompts) and the Conversation: a head per speaker with the prompt number and the time, tool calls
 as `▸ Name args`, and a rule where the session continues in another segment. Side questions
 (`/btw`, `/side`, §8) sit after the turn they were asked in: a head with a `btw` label (accent,
 bold italic), the agent and the time, the question in bold, then the answer, or "answer not saved
@@ -945,13 +959,13 @@ agent hooks (N1):
   keys, credentialed URLs, env/config secrets, and custom `[memory] redact_patterns` before
   indexing, writing via `memory_write`, or capturing episodes.
 - **Hookless automatic capture & maintenance**: deterministic zero-LLM episode capture runs
-  from `frag memory capture` and after 5 minutes of session idle in `frag watch`. When
-  `memory.llm_extract = "auto"` (configurable to `"manual"` or `"off"`) and a session reaches
-  `min_llm_turns` (default 4), frag spawns a detached background `frag memory capture --session
-  <id> --llm --quiet` worker guarded by a per-session `flock` and executed via hardened
-  `llm::run_prompt`. Extraction and consolidation try `memory.llm_command` first and
-  `memory.llm_fallback_command` if it fails. An empty command is skipped. The runner uses
-  frag's agent homes, bounded output and a timeout. By default it runs Claude and Codex
+  from `frag memory capture` and after 5 minutes of session idle in `frag watch`. With
+  `auto_capture = false`, or `llm_extract` other than `"auto"` (`"manual"`, `"off"`), a crew makes no
+  memory pass (§16.5): no model is called and no note is written. Besides that pass a model is
+  used only by `frag memory capture --llm`, for sessions with at least `min_llm_turns` (default 4), and by
+  `frag memory consolidate --llm`. Extraction and consolidation try `memory.llm_command` first and
+  `memory.llm_fallback_command` if it fails. An empty command is skipped. The runner uses the agents'
+  active homes, bounded output and a timeout. By default it runs Claude and Codex
   without agent tools, user MCP servers or session persistence.
   `frag memory consolidate` deduplicates or LLM-promotes active episodes into curated notes.
   `frag memory sweep` evaluates decay/expiry in dry-run mode by default
@@ -1080,7 +1094,10 @@ the non-invasive model:
   clears the error. Explicit sync retries immediately. A file lock
   (`sync-locks/<workspace>` in frag's data directory) serializes pulls, uploads, joins and
   departures. A pull and an explicit sync wait up to 1 second for it, then say that a sync is already
-  running and go on with the next workspace; a skipped pull is tried again at the next round. Request bodies use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
+  running and go on with the next workspace; a skipped pull is tried again at the next round. A pull that got the
+  server's whole list also removes from `shared_sessions_cache` what is no longer on it; one that failed or was cut short
+  removes nothing. The user's own copy leaves the cache as soon as a session is made private, so neither the list nor the
+  offline search shows it. Request bodies use temporary files in the private `<data>/run`,
   never `/tmp`; dropping the sync worker cancels any in-flight `curl` promptly without recording a
   failure. A background thread flushes every 10 seconds in the open TUI and in every running agent
   host (including new sessions); every `auto_sync_mins` (5, `0` = off) it also indexes new
@@ -1370,16 +1387,19 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   one time in every mode, also in Bypass. The answer to a card goes through the present mode again, and a new mode withdraws the
   cards it forbids, with a line in the log. A card is answered once, for the crew,
   or with no and a reason. "For the crew" means the same command in the same folder, or edits of files in the same folder, of
-  this role with this agent; it lives in memory, never beats a refusal and is not offered for tools, network and requests
-  frag does not know. A refusal is a fact of the job and an open item until the user dismisses it or the action is allowed.
+  this role with this agent. It is kept with the crew (`crews.runtime_json`), so it outlives a pause and the end of the
+  process, and it ends with the crew, when the role gets another agent or access or is turned off, and when the crew gets a
+  stricter mode (from strict to free: plan, ask, edits, auto, bypass). An entry that cannot be read allows nothing. It never
+  beats a refusal and is not offered for tools, network and requests frag does not know. A refusal is a fact of the job and an open item until the user dismisses it or the action is allowed.
 - **Messages** wait for the running turn. Stop marks those that wait as not sent. A message to a paused crew ends the pause and
   goes first: the interrupted job waits like the others until the Coordinator lets it go on, and an interrupted turn of the
   Coordinator does not go on. A message can have up to 10 images (PNG,
   JPEG, GIF, WebP, 5 MB each); frag keeps private copies in `<data>/crew-images/<session>/`.
 - **Before a job**, the runner checks live quota for its agent. A known window over 95% opens a card with its reset
-  time, when available. Choose `1 use <agent> once · 2 go on · 3 wait`. The alternate agent uses its default model and
-  effort with the same role access and crew mode for this job only. It has a separate native session. Waiting with a
-  known reset starts the job at that time. With an unknown reset the card stays open. Unavailable quota opens no card.
+  time, when available. Choose `1 use <agent> once · 2 go on · 3 wait`. `1` is offered only with another agent that is
+  turned on in `[frag] agents`, `3` only with a known reset; without them such an answer is an error. The alternate agent uses its default model and
+  effort with the same role access and crew mode for this job only. It has a separate native session. Waiting
+  starts the job at the reset. Unavailable quota opens no card.
   The choice, the other agent's session and the wait belong to this job. They end together when the job ends, is cancelled or
   stopped, or goes back to the Coordinator, and when its role gets another agent or model or is turned off. A message that
   puts the job on hold withdraws an open question; an answer stays.
@@ -1387,7 +1407,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   Reported child usage belongs to the originating job and role, including Codex updates received after the turn.
 - **Memory pass.** When a crew finishes or sits idle for 30 minutes, its own process can make one memory extraction
   call if it has recorded file changes since the last attempt. The host waits until jobs and background tasks are
-  clear. It uses the configured memory runner and a bounded, scrubbed crew digest. Personal and private crews keep
+  clear. It uses the configured memory runner and a bounded, scrubbed crew digest,
+  and is left out when capture is switched off (§16.3). Personal and private crews keep
   their notes local.
 - **A used up quota** belongs to a role and the agent that hit it, and the card names that agent. It stops only what this
   agent would do for the role: these jobs wait until 30 seconds after the reset. If the agent names no
@@ -1420,14 +1441,17 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
   changes view, `/roles` a read-only view of the roles (agent, model, effort, own subagents `yes`/`no`), and `/stop`
   stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
-  while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads
-  (`~/.agents/skills`, the agent's own skill folder, Agy's `config/skills.json`, and project skill folders), run once
+  while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads (Claude:
+  `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
+  `.agents/skills` of the project; Agy: also its `config/skills.json`), run once
   when the list opens off the drawing thread, with no cache file or built-in list. One unreadable or broken `SKILL.md`
   is skipped with a one-line notice without hiding the rest; a full failure reports `skills unavailable: <reason>` while
   frag's own commands stay usable. Frag's own command wins any name clash, and a clashing skill stays reachable as
   `/skill:NAME`. When the list comes only from folders, an unknown `/name` is sent as `RunCommand` so the driver decides
-  and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude and Agy: `/name args`;
-  Codex: `turn/start` skill input + text) while the user's message stays in the crew log (`Kind::User`) exactly as
+  and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude: `/name args`;
+  Codex: `turn/start` skill input + text; Agy: `/name args` for a command of its protocol. Its protocol does not list the
+  skills of its folders, so frag adds them to the list and sends one with an instruction that names the `SKILL.md` to
+  read; a command wins a name clash) while the user's message stays in the crew log (`Kind::User`) exactly as
   typed. A command does not wait: it is refused, with the reason, while a role works (also in a turn it began itself), a job waits, the Coordinator's quota
   is used up, or the Coordinator has to start again and still has background tasks. frag starts the Coordinator if needed
   and asks its agent before it writes anything: a command the agent does not know is refused and leaves the process, its
@@ -1446,14 +1470,22 @@ Every running item is one host process of its own (`src/host/`), detached from t
 `setsid`, so it goes on when frag closes, and a crash or an upgrade touches one item. The TUI and
 `frag open` start agents this way (§14).
 
-- A host has the files `<id>.json` (state), `<id>.sock` and `<id>.log` in one private directory
-  (§7). The state file counts only while the process with its pid and start time lives. Listing the
+- A host has the files `<id>.json` (state), `<id>.sock` and `<id>.log` in one private directory of
+  the data folder (§7): it belongs to its database, and a logout that takes the runtime folder does
+  not touch it. A socket path too long for the system puts the socket alone into the runtime folder,
+  and the state file names it. The state file counts only while the process with its pid and start time lives. Listing the
   hosts removes the files of dead ones; a log with something in it stays, because it says why the
-  host died. A state file frag cannot read belongs to another version and is left alone.
+  host died. A state file frag cannot read belongs to another version and is left alone. The start of
+  a host and of the window also remove what crashes left: request bodies of dead processes, other files
+  without a host after a day, logs after 30 days.
+- A state file that cannot be written is logged once and tried again every second; it ends neither an
+  agent nor a crew.
 - A host holds `<id>.lock` while it runs; binding and cleaning up happen under it, so the socket of
   a dead host is taken over. A record is acted on only while the process with its pid and start time
   is the one that wrote it and answers on the socket.
-- frag starts a host and waits at most 5 s (a crew: 30 s) for its state file; a start that fails reports the log.
+- frag starts a host and waits at most 5 s (a crew: 30 s) for its state file. The host writes it as
+  `starting` before anything slow (a running upgrade, the team pull, the agent's program); then frag waits
+  up to 60 s in all for the next state. A start that fails reports the log.
 - Frames on the socket are `u8 kind, u32 little-endian length, payload` with at most 1 MiB. The
   client sends Attach, Colors, Input, Resize, Detach, Repaint, ExitSeen and Stop; the host sends Screen,
   Output, State, Exit and Replaced. A second client that attaches replaces the first. A broken or
@@ -1563,7 +1595,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
   following links and listing folders for globs.
   - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git`, `.claude`, `.codex`,
     `.gemini`, `.agents` and `.mcp.json` inside the project are `Outside`: a card for each, without a lasting grant for
-    the folder. Reading them stays free.
+    the folder or for a command that names such a file. The rule holds where a stored grant is used as well. Reading them stays free.
   - **Closed places** (`fs_safe::closed_places`) count as outside whatever the project is, for reads, edits and
     commands: the private places and `~/.agents`, and files that start programs by themselves (`.bashrc`,
     `.bash_profile`, `.profile`, `.zshrc`, `.zshenv`, `~/.config/fish`, `~/.config/autostart`, `~/.config/systemd`,
@@ -1678,11 +1710,14 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 
 Rust (edition 2024), ratatui + crossterm, vt100 (screens of hosted agents), clap, rusqlite
 (bundled, with FTS5), notify, serde / serde_json, toml, uuid (v4 for Claude ids, v7 for Codex ids),
-ulid (frag ids), rmcp (MCP over stdio), directories, anyhow / thiserror. One binary, installed with
-`cargo install --path .` first and a PKGBUILD later.
+toml_edit (keeps the comments of `config.toml`), anyhow. MCP over stdio is frag's own small server. One
+binary, installed with `cargo install --path .` first and a PKGBUILD later.
 
 ```toml
 # ~/.config/frag/config.toml
+# [frag]
+# agents = ["claude", "codex", "agy"]   # without this key: every one whose program is installed
+
 [agents.claude]
 default_model = "opus"
 default_effort = "high"
@@ -1694,15 +1729,12 @@ chars_per_token = 2.3
 default_effort = "low"
 chars_per_token = 3.5
 
-[skills.caveman]
-agents = ["codex"]
-
 [trash]
 purge_after_days = 30
 
 [memory]
 auto_capture = true
-llm_extract = "auto"          # auto | manual | off
+llm_extract = "auto"          # auto | manual | off: only auto lets the memory pass of a crew run
 llm_command = ["claude", "-p", "--model", "haiku"]
 llm_fallback_command = ["codex", "exec", "--ephemeral", "--skip-git-repo-check"]
 min_turns = 2

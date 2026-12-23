@@ -144,7 +144,7 @@ impl Herdr {
     pub fn report_crew(&self, session: &str, state: RunState, message: &str, seq: i64) -> Result<()> {
         let Some(pane) = &self.pane else { return Ok(()) };
         let state = match state {
-            RunState::Works => "working",
+            RunState::Works | RunState::Starting => "working",
             RunState::NeedsYou => "blocked",
             RunState::Idle | RunState::Done => "idle",
         };

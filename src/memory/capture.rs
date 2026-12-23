@@ -539,6 +539,8 @@ pub fn extract_session_llm(
 /// part of the Coordinator's indexed transcript. The host allows one model attempt.
 pub(crate) fn extract_crew(store: &Store, paths: &Paths, session_id: &str, digest: &str) -> Result<()> {
     let mut cfg = Config::load(paths)?;
+    // Nobody asked for this pass: both switches of automatic capture count.
+    if !cfg.memory.auto_capture || cfg.memory.llm_extract != "auto" { return Ok(()); }
     if cfg.memory.llm_command.is_empty() {
         cfg.memory.llm_command = std::mem::take(&mut cfg.memory.llm_fallback_command);
     }

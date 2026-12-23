@@ -99,6 +99,7 @@ pub fn run(crew: Option<String>) -> Result<()> {
         app.live = crate::live::Live::start(&app.ctx.paths);
         app.start_sync();
         app.hosts = crate::host::dir_of(&app.ctx.paths.data_dir).ok();
+        if let Some(dir) = &app.hosts { crate::host::sweep(dir); }
         app.herdr = crate::herdr::Herdr::current();
         app.list_tabs();
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;

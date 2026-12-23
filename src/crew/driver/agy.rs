@@ -47,6 +47,8 @@ pub(super) struct AgyDriver {
     progress: String,
     commands: Vec<AgentCommand>,
     commands_seen: bool,
+    /// For its folders with skills, which its protocol does not list.
+    paths: Paths,
     permissions: BTreeMap<RequestId, Permission>,
     seen_requests: BTreeSet<RequestId>,
     children: BTreeMap<String, String>,
@@ -58,7 +60,7 @@ pub(super) struct AgyDriver {
 }
 
 impl AgyDriver {
-    pub fn launch(mut command: Command, role: &RoleStart<'_>, servers: RoleServers) -> Result<Self> {
+    pub fn launch(mut command: Command, role: &RoleStart<'_>, servers: RoleServers, paths: &Paths) -> Result<Self> {
         ensure!(role.def.subagents, "Antigravity cannot switch its subagents off");
         let mut rpc = Rpc::spawn(&mut command, true)?;
         let init = rpc.call("initialize", json!({
@@ -106,7 +108,7 @@ impl AgyDriver {
             rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
             preamble: role.prompt.into(),
             active: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
-            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, permissions: BTreeMap::new(),
+            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, paths: paths.clone(), permissions: BTreeMap::new(),
             seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
         };
@@ -252,7 +254,7 @@ impl AgyDriver {
             Some("available_commands_update") => {
                 self.commands_seen = true;
                 self.commands = rows(&update["availableCommands"]).take(MAX_PENDING)
-                    .filter_map(|row| nonempty(&row["name"]).filter(|name| name.len() <= 256)
+                    .filter_map(|row| row["name"].as_str().map(bare).filter(|name| !name.is_empty() && name.len() <= 256)
                         .map(|name| AgentCommand { name: name.into(), about: clipped_tail(strings(&row["description"])).into() }))
                     .collect();
             }
@@ -407,6 +409,10 @@ impl AgyDriver {
         self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
     }
 
+    fn knows(&self, name: &str) -> bool { self.commands.iter().any(|command| command.name == name) }
+
+    fn skills(&self) -> crate::crew::commands::Found { crate::crew::commands::skill_files(&self.paths, AgentKind::Agy, &self.cwd) }
+
     fn drain_ready(&mut self) -> Result<()> {
         for _ in 0..MAX_PENDING {
             match self.rpc.poll() {
@@ -529,24 +535,31 @@ impl Driver for AgyDriver {
 
     fn commands(&mut self) -> Result<Vec<AgentCommand>> {
         self.drain_ready()?;
-        Ok(self.commands.clone())
+        // Until then nobody knows what else there is.
+        if !self.commands_seen { return Ok(self.commands.clone()); }
+        let mut list = self.commands.clone();
+        list.extend(self.skills().into_iter().filter(|(name, _)| !self.knows(name)).map(|(_, (skill, _))| skill));
+        Ok(list)
     }
 
     fn check_command(&mut self, name: &str) -> Result<()> {
         self.drain_ready()?;
-        let name = name.trim_start_matches('/');
         ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid Antigravity command");
         if self.commands_seen || !self.commands.is_empty() {
-            ensure!(self.commands.iter().any(|command| command.name == name), "unknown Antigravity command");
+            ensure!(self.knows(name) || self.skills().contains_key(name), "unknown Antigravity command");
         }
         Ok(())
     }
 
     fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
         self.check_command(name)?;
-        let name = name.trim_start_matches('/');
         let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
-        self.prompt(&text, &[])
+        let skill = if self.knows(name) { None } else { self.skills().remove(name) };
+        let Some((_, file)) = skill else { return self.prompt(&text, &[]) };
+        let note = format!("The user calls the skill \"{name}\". Read {} first and do what it says.", file.display());
+        self.prompt(&prefaced([&self.preamble, &note], &text), &[])?;
+        self.preamble.clear();
+        Ok(())
     }
 
     fn native_id(&self) -> Option<&str> { Some(&self.session) }
@@ -583,6 +596,9 @@ fn apply_option(rpc: &mut Rpc, session: &str, config: &mut Value, key: &str, val
 fn current_option(config: &Value, key: &str, value: &str) -> bool {
     rows(config).any(|row| row["id"] == key && row["currentValue"] == value)
 }
+
+/// A command without the slash some versions write before its name.
+fn bare(name: &str) -> &str { name.strip_prefix('/').unwrap_or(name) }
 
 fn nonempty(value: &Value) -> Option<&str> { value.as_str().filter(|value| !value.is_empty()) }
 

@@ -313,7 +313,7 @@ fn hook_decides_before_every_tool() {
         answers.push((strings(&frame["request"]["input"]["tool_name"]).to_owned(), answer));
     }
     // "ask" stands above the user's allow rules, so `Bash(git:*)` does not let the push through (spike S2).
-    let expected = [("Bash", "ask"), ("Edit", "allow"), ("WebFetch", "ask"), ("mcp__notes__write_thing", "ask"),
+    let expected = [("Bash", "ask"), ("Edit", "allow"), ("WebFetch", ""), ("mcp__notes__write_thing", "ask"),
         ("Bash", "ask"), ("ToolSearch", "allow")];
     assert_eq!(answers, expected.map(|(tool, answer)| (tool.to_owned(), answer.to_owned())));
 

@@ -385,7 +385,7 @@ fn card_shows_who_what_why() {
     for (w, h) in [(120, 30), (60, 16), (50, 30), (160, 8)] {
         let out = c.see(w, h);
         let flat = out.split(|c: char| c.is_whitespace() || c == '│').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("Coordinator (Claude) wants to run a command outside the project") && flat.contains(line), "{w}x{h}: {out}");
+        assert!(flat.contains("Coordinator (Claude) wants to run a command that touches a protected place, an account or the system") && flat.contains(line), "{w}x{h}: {out}");
         assert!(flat.contains("1 once 2 until the crew ends 3 no, say why") && out.contains("build it"), "{w}x{h}: {out}");
     }
     assert!(c.see(120, 30).contains("the user wants it installed"));
@@ -438,6 +438,28 @@ fn a_card_names_the_skill() {
     db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "load the skill frontend-design".into(), request, lasting: false }).unwrap();
     let out = c.see(100, 30);
     assert!(out.contains("Executor (Codex) wants to load a skill:") && out.contains("  frontend-design") && out.contains(" 1  once    3  no"), "{out}");
+}
+
+#[test]
+fn a_card_says_what_kind_of_place_it_is_about() {
+    let mut c = crew();
+    let home = c.f.app.ctx.paths.home.clone();
+    let (run, edit) = (|line: &str| OwnedKind::Command(line.into()), |path: &str| OwnedKind::Edit(vec![home.join(path)]));
+    for (kind, lasting, says) in [
+        (run("ls ~/Work"), true, "run a command outside the project"),
+        (run("cat ~/.ssh/id"), true, "run a command that touches a protected place, an account or the system"),
+        (run("ps aux"), true, "run a command that looks at this computer"),
+        (run("ls ~/Work"), false, "run a command outside the agent's sandbox"),
+        (run("git push"), true, "run a command that publishes, deletes or runs an agent"),
+        (edit("Work/a.md"), true, "outside the project"),
+        (edit(".bashrc"), false, "in a protected place"),
+    ] {
+        let request = OwnedRequest { kind: kind.clone(), cwd: c.folder.clone(), agent_note: None };
+        let card = db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "it".into(), request, lasting }).unwrap();
+        let out = c.see(120, 30).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(out.contains(says), "{kind:?}: {out}");
+        db::settle(&c.runner.conn, card, None).unwrap();
+    }
 }
 
 fn save(c: &Crew, recorder: Option<&Recorder>, runtime: Value) {

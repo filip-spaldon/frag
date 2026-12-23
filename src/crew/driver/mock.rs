@@ -10,8 +10,8 @@ pub enum Step {
     Event(DriverEvent),
     /// A permission request, and what the agent does once it is allowed.
     Ask(OwnedKind, Vec<Step>),
-    /// The same for a command that is to run outside the sandbox.
-    Escalate(&'static str, Vec<Step>),
+    /// The same for what is to run outside the sandbox.
+    Escalate(OwnedKind, Vec<Step>),
     /// A tool of `frag mcp --crew`, called as the role's process does it.
     Call(&'static str, Value),
     /// What the agent does on the disk.
@@ -220,7 +220,7 @@ impl Driver for MockDriver {
             match self.steps.pop_front() {
                 Some(Step::Event(event)) => return Ok(Some(self.event(event))),
                 Some(Step::Ask(kind, then)) => return Ok(Some(self.ask(kind, then, false))),
-                Some(Step::Escalate(line, then)) => return Ok(Some(self.ask(command(line), then, true))),
+                Some(Step::Escalate(kind, then)) => return Ok(Some(self.ask(kind, then, true))),
                 Some(Step::Call(name, args)) => {
                     let reply = calls::call(&Store::open(&self.agents.db)?, &self.caller, name, &args);
                     self.agents.world().replies.push(reply.map_err(|error| format!("{error:#}")));

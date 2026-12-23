@@ -95,10 +95,12 @@ fn text(def: &CrewDef, (project, closed): (&Path, &[PathBuf]), role: &str, card:
     let class = classify(&request.as_request(project, closed));
     let command = matches!(request.kind, OwnedKind::Command(_));
     let place = match class {
-        // A command that can never be allowed for longer would run without the agent's sandbox.
+        Class::Protected if command => " that touches a protected place, an account or the system",
+        Class::Protected => " in a protected place",
+        // Any other command that can never be allowed for longer would run without the agent's sandbox.
         _ if command && !lasting => " outside the agent's sandbox",
-        Class::Outside if matches!(request.kind, OwnedKind::Edit(_)) => " outside the project or in a protected place",
         Class::Outside => " outside the project",
+        Class::Look => " that looks at this computer",
         Class::Sensitive => " that publishes, deletes or runs an agent",
         Class::Unclear if command => " frag cannot judge",
         Class::EditInside | Class::CommandInside => " in the project",

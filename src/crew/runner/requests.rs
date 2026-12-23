@@ -3,7 +3,7 @@
 use super::turns::Item;
 use super::*;
 use crate::crew::db::{Card, Decision, Scope};
-use crate::crew::def::Access;
+use crate::crew::def::{Access, Mode};
 use crate::crew::driver::{self as agents, Decided};
 use crate::crew::flow::Input;
 use crate::crew::policy::{self, OwnedKind, OwnedRequest, Verdict};
@@ -121,6 +121,9 @@ impl Runner {
         let granted = !grants.is_empty() && self.runtime.grants.get(role).and_then(|agents| agents.get(&agent))
             .is_some_and(|allowed| grants.iter().all(|grant| allowed.contains(grant)));
         match verdict {
+            // No check stands behind an edit of these two. One that frag can bring back needs none.
+            Verdict::Agent if !granted && self.agent(role) != AgentKind::Claude && matches!(request.kind, OwnedKind::Edit(_)) =>
+                self.release_if_kept(role, id, request, escalated),
             // Nothing stands behind Antigravity, so there the user decides.
             Verdict::Agent if !granted && self.agent(role) != AgentKind::Agy => self.release(role, id, request, agents::Decision::Agent, None),
             Verdict::Card | Verdict::Agent if !granted => {
@@ -140,6 +143,10 @@ impl Runner {
         let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
         let known = request.as_request(self.recorder.project(), &self.closed);
         match judge(known) {
+            // The paths of an edit say all that it does, in the sandbox or not.
+            Verdict::Agent if escalated && matches!(request.kind, OwnedKind::Edit(_)) => Verdict::Agent,
+            // The sandbox hides processes and ports, so looking at them has to leave it.
+            Verdict::Allow if escalated && self.def.mode == Mode::Auto && def.access == Access::Write && policy::only_looks(&known) => Verdict::Allow,
             Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
             verdict => verdict,
         }
@@ -155,6 +162,18 @@ impl Runner {
         let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: request.clone(), lasting })?;
         if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card) }); }
         Ok(())
+    }
+
+    /// Lets an edit outside the project run if frag can bring back every file of it, else asks the user.
+    fn release_if_kept(&mut self, role: &str, id: String, request: OwnedRequest, escalated: bool) -> Result<()> {
+        let OwnedKind::Edit(files) = &request.kind else { return Ok(()) };
+        let paths: Vec<PathBuf> = files.iter().map(|path| request.cwd.join(path)).collect();
+        let (role, turn) = (role.to_owned(), self.turn_id(role));
+        self.with_record(move |recorder| recorder.keeps(turn, &paths), move |this, kept| {
+            if kept.unwrap_or(false) { return this.release(&role, id, request, agents::Decision::Allow, None); }
+            this.ask(&role, &id, request, escalated)?;
+            this.answer_agent(&role, id, agents::Decision::Ask)
+        })
     }
 
     /// Lets an action run, once what it may change is kept. Without that it does not run.

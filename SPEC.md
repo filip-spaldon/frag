@@ -626,7 +626,8 @@ job stands there beside frag's status.
   line numbers, which a copied selection leaves out. frag's own small reader knows the shell with its heredocs, scripts, Python, Rust, Lua,
   SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks after each `;` and before each `&&`, and at a pipe that does not fit.
 - The details of what still runs, `/roles`, `/context` and the State column of the list move like the conversation. In the details each part stands apart.
-- **Mouse**: what a click would act on stands out below the mouse, everywhere in frag. A key press takes that away.
+- **Mouse**: the text a click would act on takes the accent color below the mouse, everywhere in frag; its background
+  stays. A button is underlined. A key press takes that away.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
   not do) is listed at the end, at most three points a job with a row each, until it is solved or dismissed with `x`. Once the user has
   written again, one line with the number of points reminds of it; `enter` shows them all.

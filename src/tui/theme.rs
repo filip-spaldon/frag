@@ -136,9 +136,13 @@ pub fn code(code: Code) -> Style {
     }
 }
 
-/// What the mouse is on and a click would do something with.
+/// The letters the mouse is on, where a click would do something. Their background stays as it is.
 pub fn hover() -> Style {
-    if colored() { Style::new().bg(Color::DarkGray).remove_modifier(Modifier::DIM) } else { Style::new().add_modifier(Modifier::UNDERLINED) }
+    if colored() { accent().add_modifier(Modifier::BOLD).remove_modifier(Modifier::DIM) } else { Style::new().add_modifier(Modifier::UNDERLINED) }
+}
+/// The same for a key drawn as a button, where the accent would be the color of the button.
+pub fn hover_button() -> Style {
+    Style::new().add_modifier(Modifier::UNDERLINED)
 }
 
 /// Secondary text.

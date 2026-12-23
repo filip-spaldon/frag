@@ -952,12 +952,19 @@ fn what_the_mouse_is_on_stands_out() {
     let mut c = crew();
     c.f.app.ctx.cfg.frag.mouse = true;
     c.asks_for("executor", "a command", true);
-    let bright = |c: &mut Crew| render_buffer(&mut c.f.app, 120, 30).content.iter().filter(|cell| cell.bg == ratatui::style::Color::DarkGray).map(|cell| cell.symbol().to_owned()).collect::<String>();
     c.see(120, 30);
+    let still = render_buffer(&mut c.f.app, 120, 30);
+    let bright = |c: &mut Crew| {
+        let now = render_buffer(&mut c.f.app, 120, 30);
+        let changed: Vec<_> = now.content.iter().zip(&still.content).filter(|(now, still)| now.style() != still.style()).collect();
+        assert!(changed.iter().all(|(now, still)| now.bg == still.bg && now.symbol() == still.symbol()), "only the letters change");
+        assert!(changed.iter().all(|(now, _)| now.fg == ratatui::style::Color::Blue && now.modifier.contains(ratatui::style::Modifier::BOLD) || now.modifier.contains(ratatui::style::Modifier::UNDERLINED)));
+        changed.iter().map(|(now, _)| now.symbol().to_owned()).collect::<String>()
+    };
     assert_eq!(bright(&mut c), "");
     let (x, y) = locate(&mut c.f.app, "until the crew ends");
     let move_to = |c: &mut Crew, x, y| c.f.app.drag_mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Moved, column: x, row: y, modifiers: crossterm::event::KeyModifiers::NONE });
-    assert!(move_to(&mut c, x, y) && bright(&mut c).trim() == "until the crew ends");
+    assert!(move_to(&mut c, x, y) && bright(&mut c).trim_start_matches(['[', '2', ']']) == "untilthecrewends");
     assert!(!move_to(&mut c, x + 1, y), "the same thing needs no new frame");
     assert!(move_to(&mut c, 50, 5) && bright(&mut c).is_empty());
     move_to(&mut c, x, y);

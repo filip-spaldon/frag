@@ -153,8 +153,8 @@ pub(super) fn hover(buffer: &mut Buffer, mouse: &Mouse) {
         for hit in hits.iter().filter(rows) {
             for place in hit.rect.intersection(buffer.area).positions() {
                 let cell = &mut buffer[place];
-                // A key drawn as a button has its own background.
-                if !cell.modifier.contains(Modifier::REVERSED) { cell.set_style(theme::hover()); }
+                if cell.symbol().trim().is_empty() { continue; }
+                cell.set_style(if cell.modifier.contains(Modifier::REVERSED) { theme::hover_button() } else { theme::hover() });
             }
         }
     });

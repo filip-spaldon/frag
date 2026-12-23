@@ -284,9 +284,24 @@ impl<'a> Outside<'a> {
         if self.budget.walk(path.to_str()?) { resolve(base, path) } else { None }
     }
 
+    /// Whether it is a note in Codex's own memory or the shared one: agents are told to read them before they work.
+    fn memory(&self, base: &Path, text: &str) -> bool {
+        if !text.ends_with(".md") || text.split('/').any(|part| part == "..") { return false; }
+        let Some(real) = self.real(base, &self.expand_home(text)) else { return false };
+        [(".codex", "memories"), (".agents", "memory")].iter().any(|(agent, notes)| {
+            let folder = |path: PathBuf| resolve(Path::new(""), &path);
+            let (Some(agent), Some(notes)) = (folder(self.home.join(agent)), folder(self.home.join(agent).join(notes))) else { return false };
+            let Ok(rest) = real.strip_prefix(&notes) else { return false };
+            // A link does not make another place a memory.
+            notes.parent() == Some(&agent) && real.is_file() && real.extension().is_some_and(|end| end == "md")
+                && !rest.components().any(|part| part.as_os_str().as_bytes().starts_with(b".")) && !named(&rest.to_string_lossy())
+        })
+    }
+
     /// A path as a tool of an agent names it, from the real folder `base`.
     pub fn path(&self, base: &Path, path: &Path) -> Reach {
         let Some(text) = path.to_str() else { return Reach::Doubt };
+        if self.reads && self.memory(base, text) { return Reach::Ordinary; }
         if named(text) && !self.is_project_name(text) { return Reach::Protected; }
         let path = self.expand_home(text);
         if path.to_str().is_some_and(|path| path.starts_with('~')) { return Reach::Doubt; }

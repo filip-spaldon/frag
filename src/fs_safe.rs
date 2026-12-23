@@ -44,7 +44,7 @@ pub fn closed_places(paths: &Paths, project: &Path) -> Vec<PathBuf> {
     places
 }
 
-fn private_name(path: &Path) -> bool {
+pub fn private_name(path: &Path) -> bool {
     path.components().filter_map(|c| c.as_os_str().to_str()).any(|name|
         matches!(name, ".git" | ".ssh" | ".claude" | ".codex" | ".gemini" | ".aws" | ".gnupg" | ".env")
             || name.starts_with(".claude.json")

@@ -1592,7 +1592,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
   for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`: `read`, `tests`,
   `write`; `Class`, from harmless to strict: `Read`, `OwnTool`, `Delegate`, `EditInside`,
   `CommandInside`, `Unclear`, `Outside`, `Sensitive`). Callers use `decide_request`. Its only I/O is
-  following links and listing folders for globs.
+  following links and listing folders for globs and skills.
   - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git`, `.claude`, `.codex`,
     `.gemini`, `.agents` and `.mcp.json` inside the project are `Outside`: a card for each, without a lasting grant for
     the folder or for a command that names such a file. The rule holds where a stored grant is used as well. Reading them stays free.
@@ -1601,6 +1601,11 @@ Every running item is one host process of its own (`src/host/`), detached from t
     `.bash_profile`, `.profile`, `.zshrc`, `.zshenv`, `~/.config/fish`, `~/.config/autostart`, `~/.config/systemd`,
     `~/.local/bin`), these unless the project lies inside one. A folder that contains one is touched with it:
     `rm -r ~/.config`, a recursive read of `~`. Other files below `~/.config` are ordinary edits in a crew opened in home.
+  - **The user's skills** are the one exception: a file read or search (not a command, not an edit) counts as `Read`,
+    for every agent, mode and role, when its real place lies in a skill of `~/.agents/skills`: a folder right in it with a
+    `SKILL.md`, or the place such a link leads to. That place may be a folder of `skills` in `~/.claude`, `~/.codex` or
+    `~/.gemini`, but no other closed place and none that holds one, such as home. Not covered: a link that leads out of
+    the skill, private names in it (`.env`, `.git`, …), and a folder that holds such a name.
   - **Commands** are allowed only if the whole text is in a small plain grammar and every program,
     option and operand is in a table; frag does not imitate a shell. The grammar: words of plain
     characters, `'…'`, `"…"` without expansion, `*` and `?`, unquoted `#` comments at a word boundary

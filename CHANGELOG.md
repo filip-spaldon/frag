@@ -27,6 +27,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - Crew: what you allowed "until the crew ends" holds across a pause and the end of the crew's process. It ends with the
   crew, with another agent or access of the role, and with a stricter mode.
 - Crew `/` list: Antigravity's skills stay listed and work after it starts, and Claude's list shows only skills Claude reads.
+- Crew roles read the skills in `~/.agents/skills` without a question, also in plan mode and with read-only access.
 - The quota warning of a crew offers only agents that are turned on, and `wait` only when the time of the reset is known.
 - In a team workspace, the right row is selected when you come back from an agent or a new agent gets its session.
 - Team sharing checks the chosen server and account again when queuing. Holds and automatic notes stay local after a destination change.

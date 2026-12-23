@@ -3,9 +3,11 @@
 //! A command is allowed without a question only if its whole text is in a small plain grammar
 //! (`parse_plain`) and every program, option and operand is in a table (`RULES`). Everything else
 //! is `Unclear` or, after `scan`, stricter. frag does not imitate a shell: what it does not know
-//! becomes a question. The only I/O is following links and listing folders for `*` and `?`.
+//! becomes a question. The only I/O is following links and listing folders for `*` and `?`
+//! and for the skills of the user.
 
 use crate::crew::def::{Access, Mode};
+use crate::fs_safe::private_name;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::fs;
@@ -191,7 +193,7 @@ fn judge(request: &Request) -> (Class, bool) {
         Kind::Read(path) => {
             // It may be a folder that is searched with all that is in it.
             let inside = |place: Place| place.inside(path).is_ok_and(|real| !place.holds_closed(&real));
-            let inside = !starts_with_tilde(path) && place().is_some_and(inside);
+            let inside = !starts_with_tilde(path) && (place().is_some_and(inside) || in_skill(request, path));
             (if inside { Class::Read } else { Class::Outside }, false)
         }
         Kind::Edit([]) => (Class::Unclear, true),
@@ -280,6 +282,37 @@ pub(super) fn guarded(path: &Path) -> bool {
 pub(super) fn below(path: &Path, place: &Path) -> bool {
     let mut parts = path.components();
     place.components().all(|part| parts.next().is_some_and(|own| own.as_os_str().eq_ignore_ascii_case(part.as_os_str())))
+}
+
+/// Whether the real place of `path` is in a skill of the user, which every role may read: a folder with a
+/// SKILL.md right in `~/.agents/skills`, or the place such a link leads to. That place may be a skill in
+/// an agent's home, but no other closed place and nothing that holds one.
+fn in_skill(request: &Request, path: &Path) -> bool {
+    let root = Path::new("");
+    let Some(real) = resolve(root, request.cwd).and_then(|cwd| resolve(&cwd, path)) else { return false };
+    let named = |place: &Path, names: &[&str]| place.file_name().is_some_and(|name| names.iter().any(|own| name == *own));
+    request.closed.iter().filter(|place| named(place, &[".agents"])).any(|agents| {
+        let (Some(home), Some(skills)) = (resolve(root, agents), resolve(root, &agents.join("skills"))) else { return false };
+        let is_skill = |folder: &PathBuf| {
+            let own = folder.parent() == Some(&skills);
+            let theirs = folder.parent().is_some_and(|parent| named(parent, &["skills"]));
+            let open = |place: &PathBuf| !below(place, folder) && (!below(folder, place)
+                || own && (place == agents || *place == home) || theirs && named(place, &[".claude", ".codex", ".gemini"]));
+            folder.join("SKILL.md").is_file() && !below(&skills, folder) && request.closed.iter().all(open)
+        };
+        let entries = fs::read_dir(&skills).into_iter().flatten().flatten();
+        entries.filter_map(|entry| resolve(root, &entry.path())).filter(is_skill)
+            .any(|folder| real.strip_prefix(&folder).is_ok_and(|rest| !private_name(rest)) && !holds_private(&real, &mut { MAX_ENTRIES }))
+    })
+}
+
+/// Whether a folder has something with a private name in it, or too much to look at.
+fn holds_private(folder: &Path, left: &mut usize) -> bool {
+    fs::read_dir(folder).into_iter().flatten().flatten().any(|entry| {
+        *left = left.saturating_sub(1);
+        *left == 0 || private_name(Path::new(&entry.file_name()))
+            || entry.file_type().is_ok_and(|kind| kind.is_dir()) && holds_private(&entry.path(), left)
+    })
 }
 
 /// An agent may expand it; in the plain grammar a leading `~` is always quoted, so literal.
@@ -1870,6 +1903,48 @@ mod tests {
         assert_eq!(classify(&Request { kind: Kind::Edit(&edit), cwd: &fish, project: &fish, closed: &closed }), Class::EditInside);
         let app = home.join("Projects/app");
         assert_eq!(classify(&Request { kind: Kind::Command("rg x"), cwd: &app, project: &app, closed: &closed }), Class::Read);
+    }
+
+    #[test]
+    fn the_users_skills_are_read_without_a_question() {
+        let (_dir, home, _) = home();
+        let (skills, app) = (home.join(".agents/skills"), home.join("Projects/app"));
+        for file in [".agents/skills/own/SKILL.md", ".agents/skills/own/docs/a.md", ".agents/skills/own/.env", ".agents/skills/own/.git/config",
+            ".agents/skills/plain/a.md", ".agents/skills/note.md", ".agents/memory/SKILL.md", ".agents/AGENTS.md", "dotfiles/linked/SKILL.md",
+            "dotfiles/linked/b.md", "dotfiles/other.md", ".claude/skills/theirs/SKILL.md", ".claude/projects/x/SKILL.md", ".claude/SKILL.md",
+            ".ssh/SKILL.md", ".ssh/skills/x/SKILL.md", ".config/frag/skills/x/SKILL.md", "SKILL.md"] {
+            fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+            fs::write(home.join(file), "x\n").unwrap();
+        }
+        for (target, name) in [("dotfiles/linked", "linked"), (".claude/skills/theirs", "theirs"), (".agents/memory", "memory"), ("", "home"),
+            (".ssh", "ssh"), (".ssh/skills/x", "ssh-skill"), (".claude", "claude"), (".claude/projects/x", "talks"), (".config/frag/skills/x", "frag"),
+            (".agents", "agents")] {
+            symlink(home.join(target), skills.join(name)).unwrap();
+        }
+        symlink(home.join("dotfiles/other.md"), skills.join("own/out.md")).unwrap();
+        symlink(home.join(".ssh"), skills.join("linked/keys")).unwrap();
+        let closed = crate::fs_safe::closed_places(&crate::config::Paths::with_home(&home), &app);
+        let class = |kind: Kind| classify(&Request { kind, cwd: &app, project: &app, closed: &closed });
+        for path in ["own/SKILL.md", "own/docs", "own/docs/a.md", "own/docs/new.md", "linked", "linked/SKILL.md", "linked/b.md", "theirs/SKILL.md"] {
+            let path = skills.join(path);
+            let request = Request { kind: Kind::Read(&path), cwd: &app, project: &app, closed: &closed };
+            assert_eq!(classify(&request), Class::Read, "{path:?}");
+            for (mode, access) in [(Mode::Plan, Access::Write), (Mode::Ask, Access::Read), (Mode::Plan, Access::Read)] {
+                assert_eq!(decide_request(mode, access, false, &request), Verdict::Allow, "{path:?} {mode:?}");
+            }
+            assert_eq!(class(Kind::Edit(std::slice::from_ref(&path))), Class::Outside, "{path:?}");
+            assert!(class(Kind::Command(&format!("cat {}", path.display()))) >= Class::Outside, "{path:?}");
+        }
+        // A skill is read by the place it leads to as well.
+        assert_eq!(class(Kind::Read(&home.join("dotfiles/linked/b.md"))), Class::Read);
+        for path in ["", "note.md", "plain/a.md", "own/.env", "own/.git/config", "own/out.md", "own/../note.md", "linked/keys/id", "memory/SKILL.md",
+            "home/SKILL.md", "home/notes/a.md", "ssh/SKILL.md", "ssh/id", "ssh-skill/SKILL.md", "claude/SKILL.md", "talks/SKILL.md", "frag/SKILL.md",
+            "agents/AGENTS.md", "../memory/SKILL.md", "../AGENTS.md"] {
+            assert_eq!(class(Kind::Read(&skills.join(path))), Class::Outside, "{path}");
+        }
+        // The whole folder is searched, also what is private in it.
+        assert_eq!(class(Kind::Read(&skills.join("own"))), Class::Outside);
+        assert_eq!(class(Kind::Read(&home.join("dotfiles/other.md"))), Class::Outside);
     }
 
     #[test]

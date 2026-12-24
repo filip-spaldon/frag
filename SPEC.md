@@ -198,7 +198,8 @@ thread again updates the answer.
 
 - **Transcripts**: one SQLite database per conversation under the profile's conversations
   folder, named `<uuid>.db`. Ingest opens databases read-only and reads completed chat steps
-  (user and assistant text). Per-conversation title, workspace URIs and the internal flag come
+  (user and assistant text). A database without a filled `-wal` or `-journal` is read as immutable, so
+  SQLite makes no files beside it; when it changes meanwhile, the next scan reads it again. Per-conversation title, workspace URIs and the internal flag come
   from the source cache; internal conversations are skipped.
 - **Rewind**: Agy reuses step indices after a rewind, so ingest reconciles the conversation
   snapshot by replacing the diverging tail.
@@ -419,8 +420,8 @@ summary), and when there are none the answer is one line.
 ## 12. Ingest and sync
 
 - **Start date**: a new store remembers when it was created (`meta.index_since`). A transcript that
-  was last written before it is skipped without a trace; for Agy the newer time of `.db` and
-  `.db-wal` counts. When it is written again, frag indexes it whole. `frag import` brings one
+  was last written before it is skipped without a trace; for Agy the newer time of `.db` and a
+  `.db-wal` with something in it counts. When it is written again, frag indexes it whole. `frag import` brings one
   older session by its native id, and it stays; `frag import --list [--all]` shows what there is.
   A start date ahead of the clock is never changed by itself: indexing says it once per start and
   `frag doctor` shows it.

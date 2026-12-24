@@ -58,8 +58,9 @@ fn file_stamp(agent: AgentKind, path: &Path) -> Result<FileStamp> {
     let mut revision = mtime_ns(&md);
     let mut size = md.len() as i64;
     if agent == AgentKind::Agy {
-        // SQLite commits can update the WAL without changing the main database.
-        if let Ok(wal) = std::fs::metadata(path.with_extension("db-wal")) {
+        // SQLite commits can update the WAL without changing the main database. An empty one tells
+        // nothing: a mere reader makes it too.
+        if let Some(wal) = std::fs::metadata(path.with_extension("db-wal")).ok().filter(|wal| wal.len() > 0) {
             revision = revision.max(mtime_ns(&wal));
             size = size.saturating_add(wal.len() as i64);
         }
@@ -636,6 +637,29 @@ mod tests {
         let newer = UNIX_EPOCH + Duration::from_millis(since as u64 + 1);
         File::open(&wal)?.set_times(FileTimes::new().set_modified(newer))?;
         assert_eq!(ingest_file(&store, &adapter, &path)?.items_inserted, 1);
+        Ok(())
+    }
+
+    /// A reader of the database can leave an empty WAL with the time of its visit.
+    #[test]
+    fn an_empty_agy_wal_is_no_new_writing() -> Result<()> {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{}.db", nid("agy")));
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);
+            INSERT INTO steps VALUES (1, 15, 3, 0, NULL, x'a201040a026869');")?;
+        drop(db);
+        File::open(&path)?.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(10)))?;
+        let store = Store::open_in_memory()?;
+        store.set_index_since(crate::model::now_ms() - 1000)?;
+        File::create(path.with_extension("db-wal"))?;
+        let adapter = adapters::agy::AgyAdapter::new(dir.path().into());
+        assert!(!ingest_file(&store, &adapter, &path)?.changed);
+        assert!(store.ingest_state(&path.to_string_lossy())?.is_none());
         Ok(())
     }
 

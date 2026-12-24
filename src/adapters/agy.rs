@@ -81,9 +81,20 @@ fn side_conversation(db: &Connection, id: &str) -> Option<SideConversation> {
     Some(SideConversation { parent, boundary: boundary.or(copied) })
 }
 
-fn readonly(path: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("opening Antigravity conversation {}", path.display()))?;
+/// Nothing outside the file itself: no WAL or rollback journal with something in it.
+fn whole(path: &Path) -> bool {
+    ["db-wal", "db-journal"].iter().all(|side| !fs::metadata(path.with_extension(side)).is_ok_and(|m| m.len() > 0))
+}
+
+/// `alone`: SQLite takes the file as one that nobody writes. Else even a reader makes `-wal` and
+/// `-shm` beside a WAL database, in the agent's own folder and with the time of the visit.
+fn readonly(path: &Path, alone: bool) -> Result<Connection> {
+    let uri = path.to_str().filter(|_| alone).map(|p| format!("file:{}?immutable=1", crate::workspace::pct_encode(p)));
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = match uri {
+        Some(uri) => Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI),
+        None => Connection::open_with_flags(path, flags),
+    }.with_context(|| format!("opening Antigravity conversation {}", path.display()))?;
     db.busy_timeout(std::time::Duration::from_millis(250))?;
     Ok(db)
 }
@@ -136,7 +147,21 @@ impl Adapter for AgyAdapter {
     }
 
     fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
-        let db = readonly(path)?;
+        let stamp = || fs::metadata(path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
+        let (alone, before) = (whole(path), stamp());
+        let read = self.read(path, from, alone);
+        if alone && (!whole(path) || stamp() != before) {
+            // Agy wrote meanwhile, and nothing kept the two apart.
+            return Ok(ParseOutput { retry: true, ..Default::default() });
+        }
+        read
+    }
+
+}
+
+impl AgyAdapter {
+    fn read(&self, path: &Path, from: u64, alone: bool) -> Result<ParseOutput> {
+        let db = readonly(path, alone)?;
         // Classify and read steps in the same SQLite snapshot.
         let db = db.unchecked_transaction()?;
         let mut out = ParseOutput::default();
@@ -489,6 +514,32 @@ mod tests {
                 (ItemKind::Assistant, "Fixed the test")
             ]
         );
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn reading_leaves_nothing_beside_the_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("50% of a?b#c");
+        fs::create_dir(&dir).unwrap();
+        let name = "e2223761-ef31-45c1-bc66-4b018b633211.db";
+        let path = dir.join(name);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);
+            INSERT INTO steps VALUES (1, 15, 3, 0, NULL, x'a201040a026869');").unwrap();
+        let adapter = AgyAdapter::new(dir.clone());
+        // Agy still has it open: its WAL holds the step.
+        assert_eq!(adapter.parse(&path, 0).unwrap().items.len(), 1);
+        drop(db);
+        assert_eq!(names(&dir), [name]);
+        assert_eq!(adapter.parse(&path, 0).unwrap().items.len(), 1);
+        assert_eq!(names(&dir), [name]);
     }
 
     const PARENT: &str = "91413f9b-0000-4000-8000-000000000001";

@@ -468,6 +468,78 @@ fn what_frag_cannot_tell_is_left_to_claude_only() {
     }
 }
 
+/// The user waited for twelve minutes on a question about files that the crew had made a moment before.
+#[test]
+fn only_what_the_crew_made_is_taken_away_without_a_question() {
+    let start = |id: &str, text: String| Step::Event(DriverEvent::ToolStart { id: id.into(), name: "Bash".into(), summary: text });
+    let end = |id: &str| Step::Event(DriverEvent::ToolEnd { id: id.into(), ok: true, summary: String::new() });
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(60));
+    for agent in [AgentKind::Claude, AgentKind::Codex] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        let work = crew.paths.home.join("Work");
+        for folder in ["review", "mine", "mixed"] { fs::create_dir_all(work.join(folder)).unwrap(); }
+        fs::write(work.join("review/old.txt"), "x\n").unwrap();
+        fs::write(work.join("moved.txt"), "x\n").unwrap();
+        pause();
+        let make = work.clone();
+        let mixed = work.clone();
+        crew.agents.turn(COORDINATOR, [
+            start("a", "W=~/Work/review; mkdir -p $W/out; date > $W/out/a".into()),
+            Step::Do(Box::new(move || { fs::create_dir_all(make.join("review/out")).unwrap(); fs::write(make.join("review/out/a"), "x\n").unwrap(); fs::create_dir_all(make.join("mine/new")).unwrap(); fs::create_dir_all(make.join("review/mixed")).unwrap(); fs::write(make.join("review/edited.txt"), "x\n").unwrap();
+                // As a move from another disk leaves it: new, with the time of its last change.
+                fs::write(make.join("review/copied.txt"), "x\n").unwrap();
+                fs::File::options().write(true).open(make.join("review/copied.txt")).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400)).unwrap(); })),
+            Step::Do(Box::new(move || fs::rename(mixed.join("moved.txt"), mixed.join("review/mixed/moved.txt")).unwrap())),
+            end("a"), done("ok"),
+        ]);
+        crew.say("go");
+        pause();
+        for file in ["later.txt", "edited.txt"] { fs::write(work.join("review").join(file), "y\n").unwrap(); }
+        // The user's own, while a question about the same folder waited.
+        crew.agents.turn(COORDINATOR, [start("b", "rm ~/Work/review/old.txt".into()), Step::Ask(command("rm ~/Work/review/old.txt"), vec![]), end("b"), done("ok")]);
+        assert_eq!(crew.say("go"), State::NeedsYou);
+        fs::write(work.join("review/waited.txt"), "x\n").unwrap();
+        pause();
+        crew.deny("no");
+        let claude = agent == AgentKind::Claude;
+        for line in ["rm -r ~/Work/review/out; git status --short", "W=~/Work/review; rm -r $W/out"] {
+            assert_eq!(asks(&mut crew, command(line)), !claude, "{agent:?} {line}");
+            if claude { assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Agent)); } else { crew.deny("no"); }
+        }
+        // There before, made by nobody of the crew, not named by the command that ran then, or with something of the user in it.
+        for line in ["rm ~/Work/review/old.txt", "rm ~/Work/review/later.txt", "rm ~/Work/review/waited.txt", "rm ~/Work/review/edited.txt", "rm ~/Work/review/copied.txt", "rm -r ~/Work/mine/new", "rm -r ~/Work/review/mixed", "rm -r ~/Work/review", "rm -r ~/Work/review/out ~/Work/review/old.txt"] {
+            assert!(asks(&mut crew, command(line)), "{agent:?} {line}");
+            crew.deny("no");
+        }
+        crew.tell(Command::Mode(Mode::Ask));
+        assert!(asks(&mut crew, command("rm -r ~/Work/review/out")), "{agent:?}");
+        crew.deny("no");
+    }
+}
+
+/// Others can write a pull request. Its code asks once in a turn, before anything can run it.
+#[test]
+fn code_of_a_pull_request_is_one_question() {
+    let fetch = |n: &str| Step::Ask(command(&format!("git fetch -q origin pull/{n}/head; git merge -q FETCH_HEAD")), vec![]);
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("for n in 22 23; do git fetch -q origin pull/$n/head && git merge -q FETCH_HEAD; done; node tests/a.js"), vec![]), fetch("22"), fetch("24"), done("ok")]);
+    assert_eq!(crew.say("review them"), State::NeedsYou);
+    let note = |crew: &Crew| match crew.cards().pop().unwrap().2 { db::Card::Permission { request, .. } => request.agent_note.unwrap(), other => panic!("{other:?}") };
+    assert!(note(&crew).contains("(#22, #23)"), "{}", note(&crew));
+    // The next one is known, the one after it is new.
+    assert_eq!(crew.allow(Scope::Once), State::NeedsYou);
+    assert!(note(&crew).contains("(#24)"), "{}", note(&crew));
+    assert_eq!(crew.allow(Scope::Once), State::Idle);
+    // Later there may be other code in it.
+    crew.agents.turn(COORDINATOR, [fetch("22"), done("ok")]);
+    assert_eq!(crew.say("again"), State::NeedsYou);
+    crew.deny("no");
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("gh pr diff 22 | head; git fetch -q origin"), vec![]), done("ok")]);
+    assert_eq!(crew.say("only look"), State::Idle);
+}
+
 /// The folders of a build come back with the next one, but only Claude looks at what it deletes.
 #[test]
 fn deleting_a_build_folder_is_left_to_claude_only() {

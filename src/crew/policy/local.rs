@@ -212,12 +212,18 @@ pub(super) fn without_messages(text: &str) -> Option<String> {
     strip(text)
 }
 
-/// The third word of `bash -lc …`.
-/// For each byte whether it stands outside quotes and is not escaped. None if that is not certain: a comment, a
+/// How a byte of a line stands there: outside quotes, between double quotes, where a `$` still counts, or as it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark { Bare, Double, Fixed }
+
+/// For each byte whether it stands outside quotes and is not escaped. None if that is not certain (`marks`).
+pub(super) fn bare(text: &str) -> Option<Vec<bool>> { Some(marks(text)?.into_iter().map(|mark| mark == Mark::Bare).collect()) }
+
+/// How each byte of a line stands there. None if that is not certain: a comment, a
 /// here-document, a backtick, a quote without an end, or quotes inside of `"$(…)"` and `"${…}"`.
-pub(super) fn bare(text: &str) -> Option<Vec<bool>> {
+pub(super) fn marks(text: &str) -> Option<Vec<Mark>> {
     let bytes = text.as_bytes();
-    let mut out = vec![false; bytes.len()];
+    let mut out = vec![Mark::Fixed; bytes.len()];
     let mut at = 0;
     while at < bytes.len() {
         let next = bytes.get(at + 1);
@@ -238,17 +244,24 @@ pub(super) fn bare(text: &str) -> Option<Vec<bool>> {
                             // Only then the first bracket is surely the one that ends it.
                             let whole = if bytes[at + 1] == b'(' { inner.matches('{').count() == inner.matches('}').count() && !inner.contains("case") } else { !inner.contains('{') };
                             if !whole || inner.contains(['"', '\'', '\\', '(', '`', '#', '<']) { return None; }
+                            out[at..at + end + 3].fill(Mark::Double);
                             at += end + 3;
                         }
-                        _ => at += 1,
+                        _ => { out[at] = Mark::Double; at += 1; }
                     }
                 }
             }
             b'`' => return None,
             b'$' if matches!(next, Some(b'\'' | b'"')) => return None,
             b'<' if next == Some(&b'<') => return None,
-            b'#' if at == 0 || bytes[at - 1].is_ascii_whitespace() || b";|&()".contains(&bytes[at - 1]) => return None,
-            _ => out[at] = true,
+            b'#' if at == 0 || bytes[at - 1].is_ascii_whitespace() || b";|&()".contains(&bytes[at - 1]) => {
+                // In a comment of plain words nothing is special, whether the shell takes it for one or not.
+                let comment = text[at..].split('\n').next()?;
+                if !comment.chars().all(|c| c == '#' || c.is_alphanumeric() || " _-.,:/+=".contains(c)) { return None; }
+                at += comment.len();
+                continue;
+            }
+            _ => out[at] = Mark::Bare,
         }
         at += 1;
     }

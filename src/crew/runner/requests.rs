@@ -121,6 +121,35 @@ fn quiet_skill(claude: &Path, project: &Path, name: &str) -> bool {
     !found.is_empty() && found.iter().all(text_only)
 }
 
+/// Entries of a folder that are looked at for who made them.
+const MAX_MADE: usize = 5_000;
+/// Milliseconds that the time of a new file can lie behind the clock.
+const CLOCK: i64 = 20;
+/// Milliseconds after which nobody can say any more that only a command of the crew was at work.
+const LONG: i64 = 15 * 60_000;
+
+/// What a tool of the crew did, and when.
+struct Run { from: i64, to: i64, text: String, looks: std::cell::OnceCell<bool> }
+
+/// By which name a command has to know a path to have made it: that of the entry of a temporary folder, or of the second folder
+/// below home, as in `~/Work/review`.
+fn own_folder(path: &Path, home: &Path) -> Option<PathBuf> {
+    let (base, deep) = match path.strip_prefix(home) {
+        Ok(_) => (home.to_owned(), 2),
+        Err(_) => ([std::env::temp_dir(), "/tmp".into(), "/var/tmp".into()].into_iter().find(|temp| path.starts_with(temp))?, 1),
+    };
+    let rest: PathBuf = path.strip_prefix(&base).ok()?.components().take(deep).collect();
+    (rest.components().count() == deep).then(|| base.join(rest))
+}
+
+/// Whether a text names a folder, or something in it, as a shell or a tool would.
+fn names_folder(text: &str, folder: &Path, home: &Path) -> bool {
+    let mut names = vec![folder.to_string_lossy().into_owned()];
+    if let Ok(rest) = folder.strip_prefix(home) { names.extend(["~", "$HOME", "${HOME}"].map(|home| format!("{home}/{}", rest.display()))); }
+    let ends = |rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || "_-.".contains(c));
+    names.iter().any(|name| text.match_indices(name.as_str()).any(|(at, _)| ends(&text[at + name.len()..])))
+}
+
 impl Runner {
     /// `escalated`: it would run outside the agent's sandbox. That its text is harmless is then not enough.
     pub(super) fn request(&mut self, role: &str, id: String, request: OwnedRequest, escalated: bool) -> Result<()> {
@@ -141,7 +170,13 @@ impl Runner {
         let agent = self.agent(role);
         let granted = !grants.is_empty() && self.runtime.grants.get(role).and_then(|agents| agents.get(&agent))
             .is_some_and(|allowed| grants.iter().all(|grant| allowed.contains(grant)));
+        // Neither the policy nor the agent's check can tell who wrote what later commands run.
+        let foreign = matches!(verdict, Verdict::Allow | Verdict::Agent) && !granted && self.def.mode == Mode::Auto && !self.new_code(role, &request).is_empty();
         match verdict {
+            _ if foreign => {
+                self.ask(role, &id, request, escalated)?;
+                self.answer_agent(role, id, agents::Decision::Ask)
+            }
             // No check stands behind an edit of these two. One that frag can bring back needs none.
             Verdict::Agent if !granted && self.agent(role) != AgentKind::Claude && matches!(request.kind, OwnedKind::Edit(_)) =>
                 self.release_if_kept(role, id, request, escalated),
@@ -166,6 +201,7 @@ impl Runner {
         if matches!(request.kind, OwnedKind::Skill(_) | OwnedKind::Unknown) && def.access != Access::Read { return Verdict::Card; }
         let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
         let known = request.as_request(self.recorder.project(), &self.closed);
+        let runs = std::cell::OnceCell::new();
         match judge(known) {
             // The paths of an edit say all that it does, in the sandbox or not.
             Verdict::Agent if escalated && matches!(request.kind, OwnedKind::Edit(_)) => Verdict::Agent,
@@ -175,11 +211,64 @@ impl Runner {
             Verdict::Allow if escalated && self.def.mode == Mode::Auto && policy::only_builds(&known) => Verdict::Allow,
             Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
             // Claude judges in `auto` what frag cannot tell, as it does outside frag. The others have no check that could.
-            Verdict::Card if self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude && policy::unsure(&known) => Verdict::Agent,
+            Verdict::Card if self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude && (policy::unsure(&known) || policy::plain_in_other_words(&known, &|path| self.made(path, runs.get_or_init(|| self.runs())))) => Verdict::Agent,
             // Only Claude judges what is deleted.
             Verdict::Agent if self.agent(role) != AgentKind::Claude && policy::removes(&known) => Verdict::Card,
             verdict => verdict,
         }
+    }
+
+    /// The pull requests whose code a command brings here, and that the user did not let through in this turn. In the next one
+    /// there can be new code in the same.
+    fn new_code(&self, role: &str, request: &OwnedRequest) -> BTreeSet<String> {
+        let known = self.roles.get(role).and_then(|live| live.turn.as_ref()).map(|turn| &turn.foreign);
+        policy::foreign_code(request).into_iter().filter(|code| known.is_none_or(|known| !known.contains(code))).collect()
+    }
+
+    /// What the tools of the crew did, and from when to when they ran. The time a question waited for the user does not count.
+    fn runs(&self) -> Vec<Run> {
+        let events = db::events(&self.store.conn, &self.session, 0).unwrap_or_default();
+        let ends: BTreeMap<&str, i64> = events.iter().filter(|event| event.kind == Kind::ToolEnd).filter_map(|event| Some((event.payload["id"].as_str()?, event.at))).collect();
+        let settled: Vec<(i64, bool)> = events.iter().filter(|event| event.kind == Kind::Settled).map(|event| (event.at, event.text.starts_with("allowed"))).collect();
+        // Beside a subagent, a role or a build that runs for long the user works on.
+        let writes = |event: &db::Event| event.kind == Kind::Tool && matches!(event.payload["name"].as_str(), Some("Bash" | "Edit" | "Write" | "NotebookEdit" | "commandExecution" | "fileChange"));
+        events.iter().filter(|event| writes(event)).filter_map(|event| {
+            let to = *ends.get(event.payload["id"].as_str()?)?;
+            let mut from = event.at;
+            for (at, allowed) in settled.iter().filter(|(at, _)| (event.at..=to).contains(at)) {
+                if !allowed { return None; }
+                from = from.max(*at);
+            }
+            (to - from <= LONG).then(|| Run { from: from - CLOCK, to, text: event.text.clone(), looks: std::cell::OnceCell::new() })
+        }).collect()
+    }
+
+    /// Whether the crew made a file or folder, with all that is in it: it came to be, and was changed, only while commands of
+    /// the crew ran that name it or the folder it lies in. What was moved there keeps the time of its last change.
+    fn made(&self, path: &Path, runs: &[Run]) -> bool {
+        let Some(name) = own_folder(path, &self.paths.home) else { return false };
+        let ms = |time: std::io::Result<std::time::SystemTime>| Some(time.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64);
+        let times = |path: &Path| { let meta = path.symlink_metadata().ok()?; Some((ms(meta.created())?, ms(meta.modified())?)) };
+        let Some((born, _)) = times(path) else { return false };
+        // What only looks makes nothing, and the user may work beside it.
+        let looks = |line: &str| matches!(policy::classify(&policy::Request { kind: policy::Kind::Command(line), cwd: self.recorder.cwd(), project: self.recorder.project(), closed: &self.closed }),
+            policy::Class::Read | policy::Class::Look | policy::Class::ReadOutside);
+        let runs: Vec<&Run> = runs.iter().filter(|run| run.to >= born && names_folder(&run.text, &name, &self.paths.home) && !*run.looks.get_or_init(|| looks(&run.text))).collect();
+        let during = |time: i64| runs.iter().any(|run| (run.from..=run.to).contains(&time));
+        let own = |path: &Path| times(path).is_some_and(|(born, changed)| during(born) && during(changed));
+        if !own(path) { return false; }
+        let (mut folders, mut left) = (vec![path.to_owned()], MAX_MADE);
+        while let Some(folder) = folders.pop() {
+            if !folder.symlink_metadata().is_ok_and(|meta| meta.is_dir()) { continue; }
+            let Ok(entries) = std::fs::read_dir(&folder) else { return false };
+            for entry in entries {
+                let Ok(entry) = entry else { return false };
+                if left == 0 || !own(&entry.path()) { return false; }
+                left -= 1;
+                folders.push(entry.path());
+            }
+        }
+        true
     }
 
     fn turn_id(&self, role: &str) -> i64 { self.roles.get(role).and_then(|live| live.turn.as_ref()).map_or(0, |turn| turn.id) }
@@ -189,7 +278,13 @@ impl Runner {
         if self.live(role).turn.is_none() { return Ok(()); }
         let (turn, what) = (self.turn_id(role), describe(&request));
         let lasting = !escalated && !self.grants(&request).is_empty();
-        let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: request.clone(), lasting })?;
+        let mut shown = request.clone();
+        let code: Vec<String> = self.new_code(role, &request).into_iter().map(|code| if code.bytes().all(|b| b.is_ascii_digit()) { format!("#{code}") } else if code == what { "a number only the shell knows".into() } else { code }).collect();
+        if !code.is_empty() {
+            let note = format!("This brings in code from a pull request or another address ({}). Others may have written it, and later commands can run it.", code.join(", "));
+            shown.agent_note = Some(match shown.agent_note { Some(said) if !said.trim().is_empty() => format!("{said}\n{note}"), _ => note });
+        }
+        let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: shown, lasting })?;
         if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card) }); }
         Ok(())
     }
@@ -255,6 +350,7 @@ impl Runner {
                     Ok(())
                 }
                 (Ok(Decided::Answered), decision) => {
+                    if answer.is_some() && let Some(turn) = &mut this.live(&role).turn { turn.foreign.extend(policy::foreign_code(&request)); }
                     this.approved(&role, &id, &request, paths, decision == agents::Decision::Agent)?;
                     let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
                     if lasting {

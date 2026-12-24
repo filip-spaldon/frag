@@ -80,6 +80,8 @@ pub(super) struct Turn {
     pub requests: BTreeMap<String, Open>,
     /// The requests its agent decides itself, until the call runs or comes back.
     pub left: BTreeMap<String, Left>,
+    /// The pull requests whose code the user let it bring here.
+    pub foreign: BTreeSet<String>,
     /// The reasons of frag's own refusals, which the agent's process reports again.
     pub told: Vec<String>,
     pub tools: BTreeSet<String>,

@@ -320,7 +320,7 @@ impl<'a> Outside<'a> {
     /// A path as a tool of an agent names it, from the real folder `base`.
     pub fn path(&self, base: &Path, path: &Path) -> Reach {
         let Some(text) = path.to_str() else { return Reach::Doubt };
-        if self.reads && self.memory(base, text) { return Reach::Ordinary; }
+        if self.reads && (self.memory(base, text) || super::simpler::stored_output(&self.expand_home(text), &self.home, self.project)) { return Reach::Ordinary; }
         if named(text) && !self.is_project_name(text) { return Reach::Protected; }
         let path = self.expand_home(text);
         if path.to_str().is_some_and(|path| path.starts_with('~')) { return Reach::Doubt; }
@@ -524,6 +524,30 @@ impl<'a> Outside<'a> {
         }
         worst
     }
+}
+
+/// Whether a text is surely a sum, as in `$(($(date +%s)-start))`: what the shell runs in it stands in `$(…)`.
+fn sum(text: &str) -> bool {
+    let (mut rest, mut last, mut gap) = (text, ' ', false);
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if c == ' ' { gap = true; continue; }
+        if c == '$' && rest.starts_with('(') {
+            let Some(end) = closed_by(&rest[1..], '(', ')') else { return false };
+            rest = &rest[end + 2..];
+        }
+        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
+        if !part(c) && !"+-*/%".contains(c) || part(c) && part(last) && (gap || last == '$' && c == '$') { return false; }
+        (last, gap) = (c, false);
+    }
+    true
+}
+
+/// Where a program of the system lies, as `command -v` tells it. None for one that somebody else could have put there.
+fn system_program(name: &str) -> Option<String> {
+    if name.starts_with(['-', '.']) || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c)) { return None; }
+    let path = std::env::split_paths(&std::env::var_os("PATH")?).map(|folder| folder.join(name)).find(|path| path.is_file())?;
+    ["/usr/bin", "/usr/sbin", "/bin", "/sbin"].iter().any(|folder| path.parent() == Some(Path::new(folder))).then(|| path.to_str().map(str::to_owned))?
 }
 
 /// The number of the user, as `id -u` prints it.
@@ -770,7 +794,7 @@ impl Shell<'_> {
         if let Some(inner) = rest.strip_prefix("((") {
             let Some(end) = inner.find("))") else { self.doubt(); return "" };
             // It can be commands in brackets as well.
-            self.read(&inner[..end], depth + 1);
+            if sum(&inner[..end]) { self.expanded(&inner[..end], &mut Open::default(), depth + 1); } else { self.read(&inner[..end], depth + 1); }
             open.push("0");
             return &inner[end + 2..];
         }
@@ -784,6 +808,7 @@ impl Shell<'_> {
                 ["pwd"] => open.push("."),
                 ["id", "-u"] => open.push(&user()),
                 ["git", "rev-parse", "--show-toplevel"] => open.push(&self.outside.project.to_string_lossy()),
+                ["command", "-v", name] | ["type", "-P" | "-p", name] | ["which", name] => open.push(&system_program(name).unwrap_or(unknown)),
                 _ => open.push(&unknown),
             }
             return &inner[end + 1..];
@@ -799,7 +824,9 @@ impl Shell<'_> {
                 // `\${a:-~/x}`: the other value stands in it.
                 let at = body.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(body.len());
                 let mut other = Open::default();
-                self.expanded(body[at..].trim_start_matches([':', '-', '=', '+', '?']), &mut other, depth + 1);
+                // What `${f##*/}` takes away is a pattern and no path.
+                let pattern = at > 0 && body[at..].starts_with(['#', '%']) && !body.contains(['$', '`', '(']);
+                if !pattern { self.expanded(body[at..].trim_start_matches([':', '-', '=', '+', '?']), &mut other, depth + 1); }
                 self.close(&mut other);
                 self.commands.extend(other.words.into_iter().map(|word| vec![vec![":".into()], word]));
                 if body[..at].ends_with("HOME") || body.starts_with('!') { self.doubt(); }
@@ -1217,6 +1244,8 @@ fn program(words: &[Word], fed: bool) -> Reach {
         let names = names(&words);
         let shows = |at: usize| {
             let next = names[at + 1..].iter().find(|word| !word.starts_with('-'));
+            // A query of the package manager changes nothing.
+            if names[at] == "pacman" { return names.get(at + 1).is_some_and(|word| word.starts_with("-Q")) && names[at + 1..].iter().all(|word| !word.starts_with('-') || word.starts_with("-Q")); }
             SHOWS.iter().any(|(program, verbs)| *program == names[at] && next.is_some_and(|next| verbs.contains(next)))
         };
         let git = names.iter().position(|name| *name == "git");

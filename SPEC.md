@@ -1705,6 +1705,16 @@ Every running item is one host process of its own (`src/host/`), detached from t
   - **Syntax checks** (`node --check`, `bash -n`) of project files are project commands, also for a role that only runs tests.
   - **Notes of agents**: Markdown files in `~/.codex/memories` and `~/.agents/memory`, and the folders of the latter, count as an ordinary read,
     because agents are told to search them before they work; also as one command of a longer line (`cat`, `head`, `tail`, `wc`, `ls`, piped only into a filter). Writing them, links out of there and all else in those homes stay closed.
+    The long outputs Claude stores for the sessions of the project (`~/.claude/projects/<project>/<session>/tool-results/*.txt|json`) are an ordinary read too.
+  - **In other words** (`src/crew/policy/simpler.rs`), only for a role of Claude with full access in `auto`: a line that would be a card is judged again
+    with its fixed variables replaced by their values, a stored output as a plain file, and without each `rm` that only takes away what the crew
+    made. If nothing speaks against that, Claude's own check decides about the line as it is; frag never allows it by itself. The crew made a file or
+    folder outside the project if it is not there yet when the line is judged (and the line moves and links nothing), or if it and all that is in it
+    came to be and was last changed only while commands of the crew ran that name it or its folder. The time a question waits does not count, nor a
+    command that only looks, a subagent, or one of more than 15 minutes. Every other `rm` stays a card.
+  - **Code of others**: in `auto` a line that brings the code of a pull request here (`git fetch … pull/N/head`, `gh pr checkout`, `gh pr diff | git apply`), or
+    fetches from an address instead of a remote, is a card that says so, for every agent, once for each pull request in a turn. Later commands may run that code, and
+    no check can tell who wrote it. Reading a pull request (`gh pr diff`, `view`) asks nothing.
   - **Reading outside**: a search counts with all it can find (at most 20,000 entries are looked at); one that could reach a login file is
     a card. Git shows another repository without a question only if its settings, hooks and inner repositories start nothing.
   - **Local work** (`Local`, `src/crew/policy/local.rs`), allowed only in `auto`: a new branch from where the project stands, `chmod +x` of project files, a look

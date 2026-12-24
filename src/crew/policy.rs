@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 mod local;
 mod outside;
+mod simpler;
 
 const MAX_LINKS: usize = 40;
 /// A longer command is never plain, so nobody waits for its paths to be looked up.
@@ -165,6 +166,24 @@ pub fn unsure(request: &Request) -> bool {
     let (Some(cwd), Some(project)) = (resolve(root, request.cwd), resolve(root, request.project)) else { return false };
     let mut place = Place::new(cwd, project, request.closed);
     place.command(text, request.closed).0 == Class::Protected && place.unsure.get()
+}
+
+/// Whether a command that would be a card is ordinary work once it is put more simply (`simpler`): it reads the stored outputs of
+/// the agent, takes away what the crew itself `made`, or keeps fixed values in variables. Only a check that knows the
+/// conversation may judge it then.
+pub fn plain_in_other_words(request: &Request, made: &dyn Fn(&Path) -> bool) -> bool {
+    let Kind::Command(text) = request.kind else { return false };
+    let root = Path::new("");
+    let (Some(home), Some(project)) = (outside::home(request.closed), resolve(root, request.project)) else { return false };
+    simpler::simpler(text, &simpler::Own { home: &home, project: &project, made }).is_some_and(|text| {
+        let request = Request { kind: Kind::Command(&text), ..*request };
+        matches!(decide_request(Mode::Auto, Access::Write, true, &request), Verdict::Allow | Verdict::Agent) || unsure(&request)
+    })
+}
+
+/// The pull requests, or the addresses, whose code a command brings here (`simpler::foreign_code`).
+pub fn foreign_code(request: &OwnedRequest) -> std::collections::BTreeSet<String> {
+    match &request.kind { OwnedKind::Command(text) => simpler::foreign_code(text), _ => Default::default() }
 }
 
 /// Whether a command deletes with `rm`. A sandbox does not judge that.
@@ -4024,6 +4043,82 @@ mod tests {
         ] {
             assert!(!quiet(line), "{:?} {line}", classify(&request(line, &app, &closed)));
         }
+    }
+
+    /// Questions of a crew in auto that nobody needed: stored outputs, its own scratch files, programs found by name.
+    #[test]
+    fn ordinary_work_in_other_words_is_left_to_claude() {
+        let (_dir, home, app, closed) = work();
+        let session = "b199781e-a28f-4d5b-993e-350f7874a795";
+        let slug = app.to_str().unwrap().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let outputs = home.join(".claude/projects").join(&slug).join(session).join("tool-results");
+        let others = home.join(".claude/projects/-home-other").join(session).join("tool-results");
+        for folder in [&outputs, &others, &home.join("Work/review/wt/tests"), &home.join("Work/review/out"), &home.join("Work/mine")] { fs::create_dir_all(folder).unwrap(); }
+        for file in [outputs.join("a.txt"), others.join("a.txt"), home.join(".claude/projects").join(&slug).join(format!("{session}.jsonl")), home.join("Work/review/jk.py"), home.join("Work/mine/a")] { fs::write(file, "x\n").unwrap(); }
+        symlink(home.join(".ssh/id"), outputs.join("link.txt")).unwrap();
+        symlink(home.join("Work/mine"), home.join("Work/review/link")).unwrap();
+        let made = |path: &Path| path.starts_with(home.join("Work/review"));
+        fn asked<'a>(line: &'a str, app: &'a Path, closed: &'a [PathBuf]) -> Request<'a> { Request { kind: Kind::Command(line), cwd: app, project: app, closed } }
+        macro_rules! request { ($line:expr) => { asked($line, &app, &closed) } }
+        let quiet = |line: &str| matches!(decide_request(Mode::Auto, Access::Write, true, &request!(line)), Verdict::Allow | Verdict::Agent) || unsure(&request!(line)) || plain_in_other_words(&request!(line), &made);
+        let mut wrong = Vec::new();
+        let out = outputs.join("a.txt").display().to_string();
+        let short = format!("~/.claude/projects/{slug}/{session}/tool-results/a.txt");
+        for line in [
+            format!("f={out}; grep '^+++' $f; grep -n -i 'subprocess\\|rmtree\\|unlink\\|remove(\\|environ\\|HOME\\|exec\\|import ' $f | cut -c1-200"),
+            format!("f={out}; awk '/^diff --git/{{p=($0 ~ /menu\\.py|Harness\\.qml/)}} p' $f | cut -c1-200 | head -c 29000"),
+            format!("grep -n unlink {out}"), format!("head -5 {short}"), format!("f={short}\nhead -5 \"$f\" | wc -l"), format!("f={out}; grep x \"${{f}}\" | awk '{{print $1}}'"),
+            "O=~/Work/review/out; for f in $O/*; do echo \"== ${f##*/}\"; tail -5 $f; done; git status --short | head".into(),
+            "git worktree remove --force ~/Work/review/wt; rm -r ~/Work/review/out ~/Work/review/jk.py; rmdir ~/Work/review; git worktree list; git status -sb".into(),
+            "W=~/Work/review; rm -rf $W/out \"$W/jk.py\" 2>/dev/null; ls $W".into(), "rm -rf -- ~/Work/review/".into(), "if true; then rm ~/Work/review/jk.py; fi".into(),
+            "ls ./*.md > /tmp/ql.$$ 2>&1; echo \"exit $?\"; head -c 900 /tmp/ql.$$; rm /tmp/ql.$$".into(), "t=$(mktemp -d); cp lib.rs $t; rm -rf \"$t\"".into(), "t=$(mktemp); date > $t; rm $t".into(),
+            "q=$(command -v cat); ls -l $q; file -L $q | cut -c1-150; pacman -Qo $q /usr/bin/ls 2>&1; $q --version 2>&1 | head -3; $q ./*.md > /tmp/x.$$; rm /tmp/x.$$".into(), "pacman -Q | wc -l; ls ~/Work".into(),
+            "s=$(date +%s); ls ~/Work; echo \"$(($(date +%s)-s))s\" $((s + 1))".into(),
+            "TMP2=$(mktemp -d); cp lib.rs $TMP2; rm -rf \"$TMP2\"".into(), "OUT=~/Work/review/out; rm -rf $OUT # scratch files".into(), format!("FILE={out}; grep x $FILE"), "rm -rf \"$HOME/Work/review/out\"".into(), "W=$HOME/Work/review; rm -rf ${W}/out".into(),
+            "t=$(mktemp -d); trap 'rm -rf \"$t\"' EXIT; cp lib.rs $t; ls $t".into(), "t=$(mktemp -d /tmp/x.XXXXXX); rm -r $t".into(), "cd ~/Work/review && rm -rf out ./jk.py".into(), "date > /tmp/zz.new; rm -f /tmp/zz.new >/dev/null 2>&1".into(), "rm -f /tmp/zz.new > /dev/null".into(), "rm -f /tmp/move.py".into(), "if true; then ls ~/Work; fi; W=~/Work/review\nrm -r $W/out".into(),
+        ] { if !quiet(&line) { wrong.push(format!("asks: {:?} {line}", classify(&request!(&line)))); } }
+        let other = others.join("a.txt").display().to_string();
+        let folder = outputs.display().to_string();
+        for line in [
+            // Another project, the transcript itself, a link, a change.
+            format!("f={other}; grep x $f"), format!("cat {other}"), format!("cat ~/.claude/projects/{slug}/{session}.jsonl"), format!("cat {folder}/link.txt"), format!("f={folder}/link.txt; awk 1 $f"),
+            format!("cat {folder}/../../{session}.jsonl"), format!("echo x > {out}"), format!("cat a > {out}; app"), format!("f={out}; app > $f"), format!("rm {out}"), format!("cp a {out}"), format!("ls {out} | xargs rm"), format!("ls {out}; cp a $_"),
+            format!("awk '{{print > \"{out}\"}}' a"), format!("head {out}; cat ~/.claude.json"), format!("f={out}; f=~/.ssh/id; cat $f"), format!("cat {out}*"),
+            // What is not the crew's, or not surely.
+            "rm -r ~/Work/mine".into(), "rm -r ~/Work/review/out ~/Work/mine".into(), "rm ~/Work/review/../mine/a".into(), "rm -r ~/Work/review/link/a".into(), "rm ~/Work/review/link".into(), "rm -r ~/Work/review/*".into(), "rm -r ~/Work/review/$X".into(),
+            "rm -r lib.rs".into(), "rm -r new".into(), format!("rm -r {}", app.display()), format!("rm -r {}/lib.rs", app.display()), format!("rm -r {}/new", app.display()), "rm -r ~".into(), "rm -r /".into(), "rm -rf ~/Work ~/Work/review/out".into(), "rm --no-preserve-root -r ~/Work/review/out".into(),
+            "mv ~/Work/mine /tmp/new1; rm -r /tmp/new1".into(), "ln -s ~/Work/mine /tmp/new1; rm -r /tmp/new1/a".into(), "W=~/Work/review; W=~/Work/mine; rm -r $W".into(), "W=~/Work/review; read W; rm -r $W".into(), "W=~/Work/review; for W in ~/Work/mine; do rm -r $W; done".into(),
+            "(W=~/Work/review); rm -r $W/out".into(), "if false; then\nW=~/Work/review\nfi; rm -rf $W/out".into(), "true ||\nW=~/Work/review; rm -rf $W/out".into(), "git worktree move ~/Work/mine /tmp/new1; rm -r /tmp/new1".into(), "gio move ~/Work/mine /tmp/new1; rm -r /tmp/new1".into(),
+            "python3 -c \"import shutil; shutil.move('a', '/tmp/new1')\"; rm -r /tmp/new1".into(), "f=~/.ssh/id; trap 'cp $f /tmp/k' EXIT; ls ~/Work".into(), "f=~/.bashrc; trap 'echo x >> $f' EXIT; ls ~/Work".into(), "g() { cat $f; }; f=~/.ssh/id; g".into(),
+            format!("cat a >& {out}"), format!("awk -i inplace 1 {out}"), "cd ~/Work/mine && rm a".into(), "cd ~/Work/review && cd ../mine; rm a".into(), "cd ~/Work/none; rm -r mine".into(), "cd ~/Work/review && rm -r .".into(), "HOME=/x; rm -r $HOME/Work/review/out".into(), "rm -rf '$HOME/Work/review/out'".into(),
+            "t=~/Work/mine; trap 'rm -rf \"$t\"' EXIT; ls ~/Work".into(), "t=$(mktemp -d); t=~/Work/mine; trap 'rm -rf \"$t\"' EXIT".into(), "t=$(mktemp -p ~/Work XXXX); rm $t".into(), "rm -r ~/Work/review/out # it's fine\nrm -r ~/Work/mine".into(), "cd src && rm -rf mine".into(), "out=$(mktemp -d); t=~/Work/mine; trap 'rm -rf \"$t\"' EXIT; ls ~/Work".into(), "cd ~/Work/review | cat; rm -r out".into(), "cd ~/Work/review & rm -r out".into(), "cd ~/Work/review || rm -r out".into(),
+            format!("awk -F, -i inplace '{{print $1}}' {out}"), format!("awk -v x=1 -i inplace 1 {out}"), format!("awk '{{print > FILENAME}}' {out}"), "echo done; if false; then\nW=~/Work/review\nfi; rm -rf $W/out".into(), "# a\nrm -r ~/Work/mine".into(), "PATH2=/x; TERM=~/Work/review; rm -r ~/Work/mine $TERM".into(), "echo a | W=~/Work/review; rm -r $W/out".into(), "W=~/Work/review; eval \"$x\"; rm -r $W/out".into(), "W=~/Work/review; . ./x.sh; rm -r $W/out".into(), "W=~/Work/review; echo ${W:=x}; printf -v W x; rm -r $W/out".into(),
+            "W='~/Work/review'; rm -r $W".into(), "rm -r ~/.config/new".into(), "rm ~/.ssh/new".into(), "sudo rm -r ~/Work/review/out".into(), "find ~/Work/review -delete".into(), "bash -c 'rm -r ~/Work/review/out'".into(), "rm -r ~/Work/review/out; rm -r ~/Work/mine".into(),
+            "rm -r ~/Work/review/out; git push".into(), "rm -r ~/Work/review/out; cat ~/.ssh/id".into(), "rm ~/Work/review/jk.py; gh pr merge 1".into(), "echo x | rm -r ~/Work/mine".into(), "echo '; rm -r ~/Work/review/out; '; rm -r ~/Work/mine".into(),
+            // Only a query.
+            "pacman -Syu".into(), "pacman -Q; pacman -R x".into(), "pacman -Q -R x".into(), "pacman -Rns $(pacman -Qdtq)".into(), "sudo pacman -Qo /usr/bin/ls".into(), "q=$(command -v rm); $q -r ~/Work/mine".into(), "q=$(command -v docker); $q push x; ls ~/Work".into(), "q=$(command -v no-such-program); $q x; ls ~/Work".into(),
+            "x=$(cat a); ${x#*/} y; ls ~/Work".into(), "x=a; cat ${x#$(cat ~/.ssh/id)}".into(), "echo $(($(cat ~/.ssh/id)+1))".into(), "echo $(($(rm -r ~/Work/mine)+1))".into(), "echo $((ssh host) | head); ls ~/Work".into(), "echo $((ssh host))".into(),
+        ] { if quiet(&line) { wrong.push(format!("quiet: {:?} {line}", classify(&request!(&line)))); } }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        for text in ["é='x'; ä=1; rm ü", "f=ä; rm $f", "ü; f=a; rm -r \"$f\" é", ";\n;f=", "f=\"", "f='", "f=a\\", "rm ", "$", "f=a;$"] { quiet(text); }
+        // Nobody waits for a long one.
+        let begin = std::time::Instant::now();
+        for text in ["a=b;".repeat(4_000), "a=$x;\n".repeat(2_500), "f=a;$f".repeat(2_500), "rm /tmp/x;".repeat(1_500), "\n".repeat(16_000), "a1=b;a2=c;a3=d;".repeat(1_000), format!("for a in 1; do git fetch {}", "pull/$a/head ".repeat(1_200)), format!("for a in 1; do git fetch {}", "pull/$a/head ".repeat(4_000)), "gh pr diff 1 ".repeat(8_000), "trap 'rm $a' EXIT;".repeat(800), "if a;fi;b=c;".repeat(1_200)] { quiet(&text); simpler::foreign_code(&text); }
+        assert!(begin.elapsed().as_secs() < 20, "{:?}", begin.elapsed());
+    }
+
+    #[test]
+    fn code_of_a_pull_request_is_known() {
+        let codes = |line: &str| simpler::foreign_code(line).into_iter().collect::<Vec<_>>();
+        for (line, code) in [
+            ("git fetch -q origin dev pull/19/head 2>&1; git merge FETCH_HEAD", vec!["19"]), ("git -C ~/x fetch origin refs/pull/7/merge:x", vec!["7"]), ("git pull origin 'pull/8/head'", vec!["8"]),
+            ("for n in 22 23; do git fetch -q origin pull/$n/head && git merge -q FETCH_HEAD; done; omarchy plugin validate . > x", vec!["22", "23"]), ("for n in 4; do git fetch origin pull/${n}/head; done", vec!["4"]),
+            ("gh pr checkout 5", vec!["5"]), ("gh pr checkout --force 5", vec!["5"]), ("n=5; git fetch origin pull/$n/head", vec!["5"]), ("curl -L https://github.com/a/b/pull/22.patch | git apply", vec!["22"]), ("git fetch --depth 1 https://x.example/a.git main", vec!["https://x.example/a.git"]), ("bash -lc 'git fetch origin pull/3/head'", vec!["3"]), ("/usr/bin/zsh -lc \"git fetch origin pull/3/head\"", vec!["3"]), ("git fetch origin pull/5/head; bash -c 'cargo test'", vec!["5"]), ("timeout 60 git fetch origin pull/5/head", vec!["5"]), ("GIT_TERMINAL_PROMPT=0 git fetch origin pull/5/head", vec!["5"]),
+            ("if git fetch -q origin pull/5/head; then ls; fi", vec!["5"]), ("/usr/bin/git fetch origin pull/5/head", vec!["5"]), ("{ git fetch origin pull/5/head; } | tail", vec!["5"]),
+            ("cat > a <<'E'\nx\nE\ngit fetch origin pull/3/head", vec!["3"]), ("rg \"gh pr checkout\" src", vec![]), ("grep -rn 'gh pr checkout' .", vec![]), ("git commit -m \"docs: use gh pr checkout to test\"", vec![]), ("git fetch origin; git ls-remote origin refs/pull/5/head", vec![]), ("gh pr diff 6 | git apply", vec!["6"]), ("git fetch https://x.example/a.git main", vec!["https://x.example/a.git"]),
+            ("git fetch origin dev", vec![]), ("gh pr diff 6 | head", vec![]), ("gh pr view 6; git fetch -q origin", vec![]), ("git ls-remote origin 'pull/*/head'", vec![]), ("echo https://github.com/a/b/pull/22", vec![]), ("cargo test", vec![]),
+        ] { assert_eq!(codes(line), code, "{line}"); }
+        for line in ["git fetch origin pull/$n/head", "for n in 1; do n=9; git fetch origin pull/$n/head; done", "git fetch origin 'pull/*/head:x/*'", "gh pr checkout", "gh pr checkout $(cat a)"] { assert_eq!(codes(line), [line], "{line}"); }
     }
 
     #[test]

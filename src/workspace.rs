@@ -583,7 +583,7 @@ impl PrivateTempFile {
         let dir = match REQUEST_CONTROL.with(|c| c.borrow().as_ref().and_then(|r| r.data_dir.clone())) {
             Some(data) => crate::host::dir_of(&data)?,
             // A test never writes to the user's own folder.
-            None if cfg!(test) => std::env::temp_dir(),
+            None if cfg!(test) => crate::host::dir_of(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-data"))?,
             None => crate::host::dir()?,
         };
         for _ in 0..8 {

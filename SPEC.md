@@ -540,9 +540,9 @@ and Delete removes the next grapheme. Bracketed paste inserts at the cursor. Sin
 fields scroll horizontally. Screen actions take precedence over editing keys.
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
-Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title, then the agents with a linked
-session, the one used last first: `Claude, Codex`, shortened to `CL CX` or left out when the title
-needs the room; a crew's session says `Crew · default`, shortened to `Crew`), State, Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
+Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title, then what runs there, see State below; a long state gets shorter when the title
+needs the room), Agents (who has a native session of it, one letter each in a place of its own: `C` Claude, `X` Codex, `A` Agy,
+`W` a crew), Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
 markers, shown as `22k` or `<1k`), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
@@ -554,7 +554,7 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | switch to the agent that runs the session, or open its crew while that works, waits or needs the user; else the open dialog, also when a crew only rests or a resting agent has missed something (see below), or a remote snapshot |
+| `enter` | go straight to the one agent or crew whose process lives, also when it only rests; the open dialog when nothing runs, two do, or a resting agent has missed something (see below); or a remote snapshot. From the detail view it always asks |
 | `x` | stop the agents or the crew that run the session in the background (confirmation) |
 | `n` | new session: the open dialog with a folder field |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
@@ -574,7 +574,9 @@ shows a hidden session for good.
 right, the folder and branch; one row per enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
 `· gets what changed since`, and the state of an agent that runs it); a row for a crew; an optional message. The agent used last is
 preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on a
-row goes to the message (other letters or a paste there say so), `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
+row goes to the message (other letters or a paste there say so). In the folder, `tab` completes the name: as much as all that fit share,
+then one after the other (`shift+tab` back), and `/` goes into the chosen one; the names stand below the field, without hidden ones
+until a `.` is typed. `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
 needed the cursor goes to it. `enter` first indexes what the session's agents have written since the last index run, off the
 drawing thread and for at most 2 seconds; the dialog says so, takes no other key meanwhile, and `esc` cancels. So the
 handoff or the news has every turn that is complete then. For a new session in a folder bound to a team, a line says that the
@@ -631,7 +633,7 @@ job stands there beside frag's status.
 - **Code** (`src/tui/code.rs`): commands in the details, the whole question, code in answers and diffs have colors and, from two lines on,
   line numbers, which a copied selection leaves out. frag's own small reader knows the shell with its heredocs, scripts, Python, Rust, Lua,
   SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks after each `;` and before each `&&`, and at a pipe that does not fit.
-- The details of what still runs, `/roles`, `/context` and the State column of the list move like the conversation. In the details each part stands apart.
+- The details of what still runs, `/roles`, `/context` and the states in the list move like the conversation. In the details each part stands apart.
 - **Mouse**: the text a click would act on takes the accent color below the mouse, everywhere in frag; its background
   stays. A button is underlined. A key press takes that away.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
@@ -665,11 +667,11 @@ the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where
 `enter` switches back; with two agents in one session, and from Detail, the dialog asks which.
 When the agent ends, frag indexes its transcript and says so if it failed.
 
-- State says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
+- The state, behind the title, says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
   not show it), `stopped` (its host went without reporting an end, or a crew that should go on or asked for a permission
   has no process: nobody waits for that answer, so its card is not shown, and opening the crew goes on), `waits` and `paused` (crews; their state comes from the database),
-  `starting` (the host is there, the agent not yet), `stopping`, `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
-  long one. Of two agents the one that asks, then the one that works, is named.
+  `starting` (the host is there, the agent not yet), `stopping`, `stop failed` or `open in another window`, and is empty when nothing runs. With little room the long ones
+  are `done` and `open`. Of two agents the one that asks, then the one that works, is named.
 - A running session is listed and counted under Active even when the curation rules hide it. Trash, both ways,
   is refused while an agent runs it (also `frag rm`), and archiving while an agent or a crew works, waits or needs the user.
 - What the user opens or comes back from is selected; when another view or the filter leaves it out, the list goes to
@@ -763,8 +765,8 @@ the session. On short terminals the conversation keeps the space.
 
 **Small screens.** The key line drops the least important keys first (`enter` and `q` always
 stay); `? Keys` sits at the top right on every width, so the key line does not repeat it. The top
-line drops words, then the inactive tabs. The session list drops Tokens, Turns and Agent before
-Folder and keeps the sorted column. This leaves room for the title and path.
+line drops words, then the inactive tabs. The session list drops Tokens, Turns and Folder before
+Agents and keeps the sorted column. This leaves room for the title and path.
 
 **Rename session** (`e` in the list or detail view, or `frag rename`): updates the session title in
 frag's store and marks it named (`sessions.named = 1`) so transcript sync does not overwrite it,

@@ -125,7 +125,11 @@ fn list_renders_columns() {
     let out = render(&mut f.app, 120, 14);
     assert!(out.contains("Session") && out.contains("Tokens") && out.contains("Last active"), "{out}");
     assert!(out.contains("Fix the pelican bug") && out.contains("Write docs"), "{out}");
-    assert!(out.contains("State") && !out.contains("native"), "{out}");
+    assert!(out.contains("Agents") && !out.contains("State") && !out.contains("native"), "{out}");
+    // One letter for each agent, in a place of its own.
+    let row = |title: &str| out.lines().find(|line| line.contains(title)).unwrap().to_owned();
+    assert!(row("Fix the pelican bug").contains("bug  ") && row("Fix the pelican bug").contains(" C      "), "{out}");
+    assert!(row("Write docs").contains(" C X     "), "{out}");
     assert!(out.contains("<1k") && !out.contains("<1k tok") && out.contains("/work/beta"), "{out}");
     assert!(out.contains("Active 2") && out.contains("Archived 0") && out.contains("Trash 0"), "tab counts: {out}");
 }
@@ -540,10 +544,10 @@ fn s_sorts_by_columns() {
     f.app.on_key(ch('S'));
     assert_eq!(titles(&f.app), vec!["Write docs", "Fix the pelican bug"]);
     assert_eq!(selected_title(&f.app), sel);
-    // State, then Folder (A to Z), then Prompts (largest first).
+    // Agents, then Folder (A to Z), then Prompts (largest first).
     f.app.on_key(ch('s'));
-    assert_eq!(f.app.sort.col, SortCol::State);
-    assert_eq!(titles(&f.app).len(), 2);
+    assert_eq!(f.app.sort, Sort { col: SortCol::Agent, desc: false });
+    assert_eq!(titles(&f.app), vec!["Fix the pelican bug", "Write docs"]);
     f.app.on_key(ch('s'));
     assert_eq!(f.app.sort, Sort { col: SortCol::Folder, desc: false });
     assert_eq!(titles(&f.app)[0], "Fix the pelican bug");
@@ -578,7 +582,7 @@ fn footer_and_columns_fit_any_width() {
     // Narrow: the least important columns and hints go first.
     for w in [50, 60] {
         let out = render(&mut f.app, w, 30);
-        assert!(!out.contains("Tokens") && !out.contains("d Delete") && out.contains("State"), "{out}");
+        assert!(!out.contains("Tokens") && !out.contains("d Delete") && out.contains("Agents"), "{out}");
         assert!(out.contains("Write docs"), "{out}");
     }
 }
@@ -643,13 +647,13 @@ fn every_column_shows_its_name_and_sort_arrow() {
         let h = header(&mut f.app, w);
         assert!(h.contains("Last active ▼"), "width {w}: {h}");
     }
-    let want = ["Session ▲", "State ▲", "Folder ▲", "▼ Turns", "▼ Tokens", "Last active ▼"];
+    let want = ["Session ▲", "Agents ▲", "Folder ▲", "▼ Turns", "▼ Tokens", "Last active ▼"];
     for (i, w) in want.iter().enumerate() {
         f.app.on_key(ch('s'));
         let h = header(&mut f.app, 120);
         assert!(h.contains(w), "column {i}: {h}");
         // The other names stay whole.
-        for name in ["Session", "State", "Folder", "Turns", "Tokens", "Last active"] {
+        for name in ["Session", "Agents", "Folder", "Turns", "Tokens", "Last active"] {
             assert!(h.contains(name), "column {i}, {name}: {h}");
         }
     }
@@ -3889,7 +3893,7 @@ fn attaching(app: &App) -> &str {
 }
 
 #[test]
-fn state_column_says_what_runs_in_plain_words() {
+fn the_list_says_what_runs_in_plain_words() {
     let (mut f, sid, folder) = login_flow();
     select(&mut f.app, &sid);
     let row = |app: &mut App, w: u16| render(app, w, 16).lines().find(|l| l.contains("login flow")).unwrap().to_string();
@@ -3898,6 +3902,7 @@ fn state_column_says_what_runs_in_plain_words() {
                           (RunState::Done, "done in the background")] {
         hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, state);
         for w in [120, 60] {
+            let word = if w == 60 { word.split(" in the").next().unwrap() } else { word };
             assert!(row(&mut f.app, w).contains(word), "{w}: {}", row(&mut f.app, w));
         }
     }
@@ -3976,6 +3981,85 @@ fn a_resting_agent_starts_again_with_the_news_or_a_message() {
     assert!(plan.agent == AgentKind::Agy && matches!(plan.kind, crate::open::OpenKind::Continue { news: true, .. }), "{plan:?}");
 }
 
+/// The state stands behind the title, which keeps the most of the room.
+#[test]
+fn the_state_stands_beside_the_title() {
+    let (mut f, sid, folder) = login_flow();
+    f.app.finished.insert(sid.clone(), true);
+    let row = |app: &mut App, w: u16| render(app, w, 30).lines().find(|line| line.contains("login fl")).unwrap().to_owned();
+    assert!(row(&mut f.app, 120).contains("login flow  done in the background  "), "{}", row(&mut f.app, 120));
+    assert!(row(&mut f.app, 46).contains("login flow  done "), "{}", row(&mut f.app, 46));
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Works);
+    let wide = row(&mut f.app, 120);
+    assert!(wide.contains(" works  ") && !wide.contains("Claude"), "{wide}");
+    for w in [40, 50, 60, 80] { assert!(row(&mut f.app, w).contains(" works"), "{w}: {}", row(&mut f.app, w)); }
+    // Wide letters take two cells each.
+    let at = f.app.sessions.iter().position(|s| s.id == sid).unwrap();
+    f.app.sessions[at].title = "\u{6f22}".repeat(40);
+    for w in [50, 80, 120] {
+        let out = render(&mut f.app, w, 30);
+        assert!(out.lines().any(|line| line.contains('\u{6f22}') && line.contains(" works")), "{w}: {out}");
+        assert!(out.contains("Agents"), "{w}: {out}");
+    }
+}
+
+#[test]
+fn tab_completes_the_folder_of_a_new_session() {
+    let mut f = fx();
+    let home = f.app.ctx.paths.home.clone();
+    for name in ["work/frag/src", "work/frag-dev", "work/herdr", "work/.git"] { std::fs::create_dir_all(home.join(name)).unwrap(); }
+    std::fs::write(home.join("work/freezer"), "").unwrap();
+    f.app.on_key(ch('n'));
+    f.app.on_key(code(KeyCode::Up));
+    let folder = |app: &App| { let Some(Dialog::Open(form)) = &app.dialog else { panic!("no dialog") }; form.folder.text().to_owned() };
+    let type_over = |app: &mut App, text: &str| {
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_str(app, text);
+    };
+    // One name: whole, whatever the case. Then what is in it shows, without files and hidden folders.
+    type_over(&mut f.app, "~/WO");
+    f.app.on_key(code(KeyCode::Tab));
+    assert_eq!(folder(&f.app), "~/work/");
+    let out = render(&mut f.app, 100, 30);
+    assert!(out.contains("frag/  frag-dev/  herdr/") && !out.contains("freezer") && !out.contains(".git"), "{out}");
+    assert!(out.contains("tab complete"), "{out}");
+    // As much as they share, then one after the other, both ways.
+    type_str(&mut f.app, "f");
+    f.app.on_key(code(KeyCode::Tab));
+    assert_eq!(folder(&f.app), "~/work/frag");
+    for want in ["~/work/frag/", "~/work/frag-dev/", "~/work/frag/"] {
+        f.app.on_key(code(KeyCode::Tab));
+        assert_eq!(folder(&f.app), want);
+    }
+    f.app.on_key(code(KeyCode::BackTab));
+    assert_eq!(folder(&f.app), "~/work/frag-dev/");
+    f.app.on_key(code(KeyCode::BackTab));
+    // `/` goes into the chosen one.
+    f.app.on_key(ch('/'));
+    f.app.on_key(code(KeyCode::Tab));
+    assert_eq!(folder(&f.app), "~/work/frag/src/");
+    // Nothing there: the text stays, and so do the rows below.
+    f.app.on_key(code(KeyCode::Tab));
+    assert_eq!(folder(&f.app), "~/work/frag/src/");
+    type_over(&mut f.app, "~/work/nothing");
+    f.app.on_key(code(KeyCode::Tab));
+    assert_eq!(folder(&f.app), "~/work/nothing");
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
+        type_over(&mut f.app, "~/work/");
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("❯ Claude") && out.contains("Folder"), "{w}x{h}: {out}");
+    }
+    // The names go before the rows do, and no row moves when the folder is left.
+    let at = |out: &str, text: &str| out.lines().position(|line| line.contains(text)).unwrap_or_else(|| panic!("{out}"));
+    assert!((8..14).any(|h| { let out = render(&mut f.app, 100, h); out.contains("Codex") && !out.contains("herdr/") }));
+    let before = render(&mut f.app, 100, 31);
+    f.app.on_key(code(KeyCode::Down));
+    let after = render(&mut f.app, 100, 31);
+    assert!(before.contains("herdr/") && !after.contains("herdr/") && at(&before, "Codex ") == at(&after, "Codex "), "{after}");
+    // The folder is the same one without its last `/`.
+    assert_eq!(super::app::folder_path(&home, "~/work/").unwrap().to_str(), home.join("work").to_str());
+}
+
 #[test]
 fn enter_attaches_to_a_running_agent() {
     let (mut f, sid, folder) = login_flow();
@@ -4013,7 +4097,7 @@ fn an_agent_without_a_session_has_a_row_until_it_is_indexed() {
     assert_eq!(f.app.sessions.len(), before + 1);
     select(&mut f.app, "new:h9");
     let out = render(&mut f.app, 120, 30);
-    assert!(out.lines().any(|l| l.contains("stub") && l.contains("Codex") && l.contains("works")), "{out}");
+    assert!(out.lines().any(|l| l.contains("stub  ◐ works") && l.contains("   X     ")), "{out}");
     for key in ['d', 'e', 'v', 'a', 'm'] {
         f.app.on_key(ch(key));
         assert!(f.app.dialog.is_none() && matches!(f.app.screen, Screen::List), "{key}");
@@ -4277,10 +4361,10 @@ fn list_has_one_row_per_session() {
     let out = render(&mut f.app, 140, 14);
     let rows: Vec<&str> = out.lines().filter(|l| l.contains("login flow")).collect();
     assert_eq!(rows.len(), 1, "{out}");
-    assert!(rows[0].contains("login flow  Claude, Agy"), "the last one first: {out}");
-    // A narrow list keeps the title and shortens the names.
-    let out = render(&mut f.app, 40, 14);
-    assert!(out.contains("login flow  CL AG"), "{out}");
+    assert!(rows[0].contains(" C   A   ") && !rows[0].contains("Claude"), "{out}");
+    // A narrow list keeps the title and the letters.
+    let out = render(&mut f.app, 50, 14);
+    assert!(out.lines().any(|l| l.contains("login flow") && l.contains(" C   A   ")), "{out}");
 }
 
 #[test]
@@ -4810,7 +4894,7 @@ fn enter_on_a_crew_asks_unless_it_is_busy() {
     let (mut f, sid, folder) = crewed();
     let list = render(&mut f.app, 120, 30);
     let row = list.lines().find(|line| line.contains("build it")).unwrap().to_owned();
-    assert!(row.contains("Crew · default") && !row.contains("Claude"), "{list}");
+    assert!(row.contains("       W ") && !row.contains("Crew"), "{list}");
     for host in [false, true] {
         // As its process does, which lives on while the crew rests.
         let _held = host.then(|| crate::launch::ActiveSessionLock::try_acquire(&f.app.ctx.paths, &sid).unwrap());
@@ -4819,6 +4903,13 @@ fn enter_on_a_crew_asks_unless_it_is_busy() {
         for state in [db::State::Idle, db::State::Done, db::State::Paused] {
             crew_does(&mut f.app, &sid, state);
             f.app.on_key(code(KeyCode::Enter));
+            // While its process lives, enter goes straight in; with nothing left it asks.
+            if host {
+                f.app.settle();
+                assert!(f.app.dialog.is_none() && matches!(f.app.screen, Screen::Crew(_)), "{state:?}: {}", render(&mut f.app, 120, 30));
+                f.app.screen = Screen::List;
+                continue;
+            }
             let out = render(&mut f.app, 120, 30);
             assert!(out.contains("❯ Crew     continue · default") && out.contains("Claude") && out.contains("Codex"), "{host} {state:?}: {out}");
             assert!(!out.contains("working"), "{host} {state:?}: {out}");
@@ -4831,9 +4922,15 @@ fn enter_on_a_crew_asks_unless_it_is_busy() {
         assert!(f.app.dialog.is_none() && matches!(f.app.screen, Screen::Crew(_)), "{host}: {}", render(&mut f.app, 120, 30));
         f.app.screen = Screen::List;
     }
-    // The second enter opens the crew.
+    // From the details it asks also then: the way to another agent.
     crew_does(&mut f.app, &sid, db::State::Idle);
-    for _ in 0..2 { f.app.on_key(code(KeyCode::Enter)); }
+    f.app.reload();
+    select(&mut f.app, &sid);
+    f.app.on_key(ch('v'));
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.settle();
+    assert!(render(&mut f.app, 120, 30).contains("❯ Crew     continue · default"), "{}", render(&mut f.app, 120, 30));
+    f.app.on_key(code(KeyCode::Enter));
     f.app.settle();
     assert!(matches!(f.app.screen, Screen::Crew(_)), "{}", render(&mut f.app, 120, 30));
 }
@@ -4947,7 +5044,12 @@ fn a_crew_and_its_agent_make_room_for_each_other() {
     let (mut f, sid, folder) = crewed();
     crew_does(&mut f.app, &sid, db::State::Idle);
     let child = sleeper(&mut f, "h1", &sid, AgentKind::Claude, &folder);
-    // The crew asks although only an agent runs.
+    // Only the agent runs, so enter goes to it; the details ask.
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.settle();
+    assert_eq!(attaching(&f.app), "h1");
+    f.app.pending = None;
+    f.app.on_key(ch('v'));
     f.app.on_key(code(KeyCode::Enter));
     f.app.settle();
     assert!(render(&mut f.app, 120, 30).contains("❯ Crew     continue · default"));

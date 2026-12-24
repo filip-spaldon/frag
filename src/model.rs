@@ -31,12 +31,12 @@ impl AgentKind {
         }
     }
 
-    /// One-letter tag used in compact agent chains, e.g. `C→X`.
+    /// One-letter tag used in compact agent chains, e.g. `C→X`, and in the session list.
     pub fn short(self) -> char {
         match self {
             AgentKind::Claude => 'C',
             AgentKind::Codex => 'X',
-            AgentKind::Agy => 'G',
+            AgentKind::Agy => 'A',
         }
     }
 

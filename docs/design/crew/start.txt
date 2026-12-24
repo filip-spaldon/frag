@@ -1,9 +1,9 @@
 ◆ frag   Active 1   Archived 0   Hidden 0   Trash 0                   Filter: all sessions    ? Keys
 
 ╭─ Sessions ───────────────────────────────────────────────────────────────────────────────────────╮
-│   Session                       State          Folder             Turns    Tokens  Last active ▼ │
+│   Session                Agents    Folder                         Turns    Tokens  Last active ▼ │
 │ ──────────────────────────────────────────────────────────────────────────────────────────────── │
-│ ▌ todo stranka  Crew · default  ◐ works        ~/app                  0       <1k  just now      │
+│ ▌ todo stranka  ◐ works        W   ~/app                              0       <1k  just now      │
 │                                                                                                  │
 │                                                                                                  │
 │         ╭─ New session ────────────────────────────────────────────────────────────────╮         │

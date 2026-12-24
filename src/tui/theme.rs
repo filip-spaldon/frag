@@ -159,18 +159,6 @@ pub fn quota(used: f64) -> Style {
 }
 /// The agents a session lives in, each once, in chain order: `Claude, Codex`.
 pub fn agents(chain: &[AgentKind]) -> Vec<Span<'static>> {
-    agent_labels(chain, ", ", AgentKind::name)
-}
-
-pub fn agent_codes(chain: &[AgentKind]) -> Vec<Span<'static>> {
-    agent_labels(chain, " ", |a| match a {
-        AgentKind::Claude => "CL",
-        AgentKind::Codex => "CX",
-        AgentKind::Agy => "AG",
-    })
-}
-
-fn agent_labels(chain: &[AgentKind], separator: &'static str, label: impl Fn(AgentKind) -> &'static str) -> Vec<Span<'static>> {
     let mut seen: Vec<AgentKind> = Vec::new();
     for a in chain {
         if !seen.contains(a) {
@@ -180,10 +168,21 @@ fn agent_labels(chain: &[AgentKind], separator: &'static str, label: impl Fn(Age
     let mut out = Vec::new();
     for (i, a) in seen.into_iter().enumerate() {
         if i > 0 {
-            out.push(Span::raw(separator));
+            out.push(Span::raw(", "));
         }
-        out.push(Span::styled(label(a), agent(a)));
+        out.push(Span::styled(a.name(), agent(a)));
     }
+    out
+}
+
+/// One letter for each agent a session lives in, each in a place of its own, then `W` for a crew: `C X A W`.
+pub fn agent_letters(used: &[AgentKind], crew: bool) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    for a in AgentKind::ALL {
+        out.push(if used.contains(&a) { Span::styled(a.short().to_string(), agent(a)) } else { Span::raw(" ") });
+        out.push(Span::raw(" "));
+    }
+    out.push(if crew { Span::styled("W", bold()) } else { Span::raw(" ") });
     out
 }
 

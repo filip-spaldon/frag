@@ -95,6 +95,17 @@ pub(super) fn state_style(word: &str) -> Style {
     }
 }
 
+/// A state as it stands behind a title, and the same for little room. Empty when nothing runs.
+fn states(word: &str) -> [String; 2] {
+    let short = match word {
+        "done in the background" => "done",
+        "open in another window" => "open",
+        word => word,
+    };
+    let mark = if word == "works" { format!("{} ", crew_motion::mark(crew_motion::step())) } else { String::new() };
+    [word, short].map(|word| if word.is_empty() { String::new() } else { format!("  {mark}{word}") })
+}
+
 /// A rounded pane with its title on the top border.
 pub(super) fn pane(title: &str, focus: bool) -> Block<'static> {
     let st = if focus { accent() } else { line() };
@@ -448,23 +459,21 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
     // Keep room for each header's sort arrow, and drop optional columns on narrow screens.
     let min_title = 21;
     let min_folder = 8;
-    let mut cols: Vec<SortCol> = [SortCol::Hidden, SortCol::State, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive]
+    let mut cols: Vec<SortCol> = [SortCol::Hidden, SortCol::Agent, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive]
         .into_iter()
         .filter(|c| *c != SortCol::Hidden || hidden)
         .collect();
-    // Grows for a long state.
-    let state_w = app.sessions.iter().map(|s| app.state_word(&s.id).len()).max().unwrap_or(0).max(13);
     let fixed = |c: SortCol| match c {
         SortCol::Hidden => 16,
-        SortCol::State => state_w,
+        SortCol::Agent => 8,
         SortCol::Prompts => 7,
         SortCol::Size => 8,
         SortCol::LastActive => 13,
         _ => 0,
     };
     let want = app.sessions.iter()
-        .map(|s| Line::raw(s.title.as_str()).width() + 4 + width(&app.lives_in(&s.id)[0]))
-        .max().unwrap_or(0).min(44);
+        .map(|s| Line::raw(s.title.as_str()).width() + 2 + Line::raw(&states(app.state_word(&s.id))[0]).width())
+        .max().unwrap_or(0).min(52);
     let layout = |cols: &[SortCol]| {
         let rest = w.saturating_sub(cols.iter().map(|c| fixed(*c) + 2).sum());
         let folder_w = if cols.contains(&SortCol::Folder) {
@@ -472,16 +481,18 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         } else {
             0
         };
-        // Titles and their agents come before the folder.
+        // Titles and what runs come before the folder.
         let folder_w = folder_w.min(rest.saturating_sub(want).max(min_folder));
         (rest - folder_w, folder_w)
     };
-    for drop in [SortCol::Size, SortCol::Prompts, SortCol::Folder, SortCol::Hidden, SortCol::LastActive] {
+    for drop in [SortCol::Size, SortCol::Prompts, SortCol::Folder, SortCol::Hidden, SortCol::Agent, SortCol::LastActive] {
         if drop == app.sort.col && (drop != SortCol::LastActive || w >= 58) {
             continue;
         }
         let (session_w, folder_w) = layout(&cols);
-        if session_w >= min_title && (folder_w >= min_folder || !cols.contains(&SortCol::Folder)) {
+        // A few letters of a folder are worth less than a title with its state.
+        let least = if cols.contains(&SortCol::Folder) { min_title.max(want.min(26)) } else { min_title };
+        if session_w >= least && (folder_w >= min_folder || !cols.contains(&SortCol::Folder)) {
             break;
         }
         cols.retain(|c| *c != drop);
@@ -520,21 +531,21 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .map(|(i, s)| {
             let on = i == app.sel;
             let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
-            // The names, or their codes where the title would get too short; a narrow list drops them.
             let room = session_w.saturating_sub(2);
-            let agents = app.lives_in(&s.id).into_iter()
-                .find(|spans| !spans.is_empty() && room.saturating_sub(width(spans) + 2) >= 14.min(Line::raw(s.title.as_str()).width()))
-                .unwrap_or_default();
-            let taken = if agents.is_empty() { 0 } else { width(&agents) + 2 };
+            let word = app.state_word(&s.id);
+            // The whole state, or a short one where the title would get too short.
+            let state = states(word).into_iter().zip([14, 8])
+                .find(|(state, least)| room.saturating_sub(Line::raw(state.as_str()).width()) >= Line::raw(s.title.as_str()).width().min(*least))
+                .map(|(state, _)| state).unwrap_or_default();
+            let taken = Line::raw(state.as_str()).width();
             let mut title_spans = vec![
                 if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
-                Span::styled(truncate(&s.title, room - taken), if placeholder { theme::italic() } else { plain() }),
+                // In cells: a wide title would else push the state off the row.
+                Span::styled(head_fit(&truncate(&s.title, usize::MAX), room - taken), if placeholder { theme::italic() } else { plain() }),
             ];
             titles.push(2, &title_spans[1].content, false);
-            if !agents.is_empty() {
-                title_spans.push(Span::raw("  "));
-                title_spans.extend(agents);
-            }
+            // The colors of the selected row are the ones to read on it.
+            if !state.is_empty() { title_spans.push(Span::styled(state, if on { Style::new() } else { state_style(word) })); }
             let mut cells = vec![Cell::from(Line::from(title_spans))];
             for c in &cols {
                 cells.push(match c {
@@ -542,13 +553,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
                         let reason = theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_string();
                         Cell::from(Span::styled(reason, theme::warn()))
                     }
-                    SortCol::State => {
-                        let word = app.state_word(&s.id);
-                        // The colors of the selected row are the ones to read on it.
-                        let style = if on { Style::new() } else { state_style(word) };
-                        let mark = if word == "works" { format!("{} ", crew_motion::mark(crew_motion::step())) } else { String::new() };
-                        Cell::from(Line::from(vec![Span::styled(mark, style), Span::styled(word, style)]))
-                    }
+                    SortCol::Agent => Cell::from(Line::from(app.lives_in(&s.id))),
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
                     SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),
                     SortCol::Size => Cell::from(Line::from(theme::token_amount(cli::size_tokens(cfg, s))).right_aligned()),
@@ -710,8 +715,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                                 _ if s.stays_here() => Span::styled("not shared here", theme::dim()),
                                 _ => Span::styled("team", theme::ok()),
                             }),
-                            WsCol::Agent if app.crews.contains_key(&s.id) => Cell::from(Span::styled("Crew", bold())),
-                            WsCol::Agent => Cell::from(Line::from(theme::agent_codes(&s.chain))),
+                            WsCol::Agent => Cell::from(Line::from(theme::agent_letters(&s.chain, app.crews.contains_key(&s.id)))),
                             WsCol::LastActive => Cell::from(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)),
                         })
                         .collect();
@@ -1387,6 +1391,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 (k.get(KeyAction::Search).into(), "Search, live: enter opens, tab shows details"),
                 (k.get(KeyAction::Filter).into(), "Filter: all / agent / this folder"),
                 (sort_pair, "Sort by the next column / reverse the order"),
+                ("C X A W".into(), "Agents of a session: Claude, Codex, Agy, crew"),
                 (k.get(KeyAction::Usage).into(), "Usage & live quotas for every agent"),
                 (k.get(KeyAction::Workspace).into(), "Switch active workspace (process-local)"),
                 (k.get(KeyAction::Share).into(), "Make a session private or share it / recover after a secret"),
@@ -1667,7 +1672,7 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
         let select = |i| mouse::hit(area, Target::Row(i, title.to_string()));
         match dialog {
             Dialog::Open(d) => {
-                let first = usize::from(d.session.is_none());
+                let first = d.first.get();
                 // On a short screen only the chosen row shows: nothing else to click on.
                 if !d.compact.get() && *source >= first && *source <= first + d.rows.len() + 1 { select(*source - first); }
                 if let Some(col) = col && let Some(input) = d.focused() { input.mouse_line(area, *col); }

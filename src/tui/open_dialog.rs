@@ -2,6 +2,7 @@
 
 use super::crew_window::NewCrew;
 use super::app::{App, Dialog, FolderState, Pending, folder_path, folder_state};
+use super::folder_names::FolderNames;
 use super::input::Input;
 use super::theme::{self, accent, plain};
 use super::ui;
@@ -76,6 +77,8 @@ pub struct OpenForm {
     /// The session's folder and branch; who wrote a teammate's.
     pub place: String,
     pub folder: Input,
+    /// What `tab` offers there.
+    names: FolderNames,
     /// The team that reads a new session in that folder, unless it is `private`.
     pub team: Option<String>,
     /// The team that has the session already, or gets it again with another account. A crew can go on with it in private.
@@ -98,6 +101,8 @@ pub struct OpenForm {
     ends: Option<usize>,
     /// The screen is too short for every row: only the chosen one shows.
     pub compact: std::cell::Cell<bool>,
+    /// Lines above the rows.
+    pub first: std::cell::Cell<usize>,
 }
 
 impl OpenForm {
@@ -150,6 +155,18 @@ impl OpenForm {
             Focus::Message => Some(&self.message),
             Focus::Agent => None,
         }
+    }
+
+    /// Reads the names `tab` offers when they are for another text.
+    pub(super) fn read_names(&mut self, home: &Path) {
+        if self.focus == Focus::Folder && !self.names.is_for(self.folder.text()) { self.names = FolderNames::read(self.folder.text(), home); }
+    }
+
+    /// `tab` in the folder.
+    fn complete(&mut self, back: bool) {
+        let Some(text) = self.names.next(back) else { return };
+        self.folder.replace(0..self.folder.text().len(), &text);
+        self.error = None;
     }
 
     /// Looks up the team again after the folder changed.
@@ -317,6 +334,7 @@ impl App {
             name: row.as_ref().map_or(String::new(), |s| s.title.clone()),
             place,
             folder: if session.is_none() { crate::cli::home_rel(&self.ctx.paths, &self.cwd).into() } else { Input::default() },
+            names: FolderNames::default(),
             team: None,
             shared: session.map(|sid| sync::saved_share(&self.ctx.store, sid)).transpose()?.flatten(),
             private: false,
@@ -331,6 +349,7 @@ impl App {
             warned: None,
             ends: None,
             compact: Default::default(),
+            first: Default::default(),
         };
         form.set_team(&self.ctx);
         Ok(form)
@@ -361,6 +380,12 @@ impl App {
             KeyCode::Enter => return self.read_and_open(f),
             KeyCode::Up => f.step(false),
             KeyCode::Down => f.step(true),
+            KeyCode::Tab | KeyCode::BackTab if f.focus == Focus::Folder => {
+                f.complete(k.code == KeyCode::BackTab);
+                f.set_team(&self.ctx);
+            }
+            // Behind a folder `tab` went to, it goes into that one.
+            KeyCode::Char('/') if f.focus == Focus::Folder && f.folder.before_cursor().ends_with('/') => f.names = FolderNames::read(f.folder.text(), &self.ctx.paths.home),
             code => match f.input() {
                 Some(input) => {
                     if input.key_line(k) {
@@ -391,6 +416,7 @@ impl App {
                 },
             },
         }
+        f.read_names(&self.ctx.paths.home);
         self.dialog = Some(Dialog::Open(f));
     }
 
@@ -589,7 +615,10 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         let (line, column) = ui::folder_field(&f.folder, state, f.focus == Focus::Folder, iw);
         cursor = column.map(|column| (0, column));
         lines.push(line);
+        // Its place stays when the user goes on, so no row moves under the mouse.
+        lines.extend(f.names.line(iw).map(|names| if f.focus == Focus::Folder { names } else { Line::raw("") }));
     }
+    let mut above = lines.len();
     let now = now_ms();
     for (i, row) in f.rows.iter().enumerate() {
         let on = i == f.sel;
@@ -649,8 +678,10 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         lines.extend(ui::wrap_line(&Line::styled(e.clone(), theme::warn()), iw.max(1)));
     }
     let mut keys = vec![("enter", "open", 0u8), ("esc", "back", 0)];
-    if f.focus == Focus::Agent {
-        keys.push(("tab", "message", 1));
+    match f.focus {
+        Focus::Agent => keys.push(("tab", "message", 1)),
+        Focus::Folder => keys.push(("tab", "complete", 1)),
+        Focus::Message => {}
     }
     if f.focus == Focus::Agent && f.on_crew() && f.crew.state.is_none() {
         keys.push(("shift+tab", "mode", 1));
@@ -669,15 +700,21 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
     }
     lines.push(Line::from(ui::fit_hints(&keys, iw)));
     // Too short: the chosen row, the message and the error stay together.
-    let rows: usize = lines.iter().map(|line| ui::wrap_line(line, iw.max(1)).len()).sum();
-    f.compact.set(rows + 2 > usize::from(height));
+    let too_long = |lines: &[Line<'static>]| lines.iter().map(|line| ui::wrap_line(line, iw.max(1)).len()).sum::<usize>() + 2 > usize::from(height);
+    // The names below the folder give way first.
+    if above > 1 && too_long(&lines) {
+        lines.remove(1);
+        above = 1;
+        cursor = cursor.map(|(row, column)| (if row > 0 { row - 1 } else { row }, column));
+    }
+    f.first.set(above);
+    f.compact.set(too_long(&lines));
     if f.compact.get() {
-        let first = usize::from(f.session.is_none());
         let others = f.rows.len();
         lines = lines.into_iter().enumerate()
-            .filter(|&(i, _)| i < first || i == first + f.sel || i > first + f.rows.len())
+            .filter(|&(i, _)| i < above || i == above + f.sel || i > above + f.rows.len())
             .map(|(_, line)| line).collect();
-        cursor = cursor.map(|(row, column)| (if row > first + f.rows.len() { row - others } else { row }, column));
+        cursor = cursor.map(|(row, column)| (if row > above + f.rows.len() { row - others } else { row }, column));
     }
     (title, lines, cursor)
 }

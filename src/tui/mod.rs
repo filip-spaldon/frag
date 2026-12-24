@@ -15,6 +15,7 @@ mod crew_progress;
 mod crew_roles;
 mod crew_talk;
 mod crew_window;
+mod folder_names;
 mod input;
 mod markdown;
 mod mouse;

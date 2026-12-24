@@ -118,7 +118,6 @@ pub enum SortCol {
     Session,
     Hidden,
     Agent,
-    State,
     Folder,
     Prompts,
     Size,
@@ -126,15 +125,14 @@ pub enum SortCol {
 }
 
 impl SortCol {
-    const ALL: [SortCol; 8] =
-        [SortCol::Session, SortCol::Hidden, SortCol::Agent, SortCol::State, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive];
+    const ALL: [SortCol; 7] =
+        [SortCol::Session, SortCol::Hidden, SortCol::Agent, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive];
 
     pub fn title(self) -> &'static str {
         match self {
             SortCol::Session => "Session",
             SortCol::Hidden => "Hidden because",
-            SortCol::Agent => "Agent",
-            SortCol::State => "State",
+            SortCol::Agent => "Agents",
             SortCol::Folder => "Folder",
             SortCol::Prompts => "Turns",
             SortCol::Size => "Tokens",
@@ -187,7 +185,7 @@ fn remote_turn_kind(role: &str) -> ItemKind {
 }
 
 /// Sorts unified list rows; ties keep the most recently active first.
-pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx) {
+pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx, crews: &HashMap<String, String>) {
     let active = |r: &ListRow| match r {
         ListRow::Local(session) => session.last_activity_at.unwrap_or(session.updated_at),
         ListRow::Remote(snap) => snap.updated_at,
@@ -198,7 +196,7 @@ pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx) {
             (SortCol::Session, ListRow::Remote(snap)) => snap.title.to_lowercase(),
             (SortCol::Hidden, ListRow::Local(session)) => theme::hidden_label(session.hidden.as_deref().unwrap_or("")).to_lowercase(),
             (SortCol::Hidden, ListRow::Remote(_)) => String::new(),
-            (SortCol::Agent, ListRow::Local(session)) => theme::agents(&session.chain).iter().map(|x| x.content.to_lowercase()).collect(),
+            (SortCol::Agent, ListRow::Local(session)) => agents_key(session, crews),
             (SortCol::Agent, ListRow::Remote(snap)) => snap.shared_by.to_lowercase(),
             (SortCol::Folder, ListRow::Local(session)) => cli::home_rel(&ctx.paths, &session.cwd).to_lowercase(),
             (SortCol::Folder, ListRow::Remote(_)) => String::new(),
@@ -236,14 +234,20 @@ pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx) {
     });
 }
 
+/// Sessions of the same agents stand together: Claude's first, one with a crew after those without.
+fn agents_key(session: &SessionRow, crews: &HashMap<String, String>) -> String {
+    let used = AgentKind::ALL.iter().filter(|agent| session.chain.contains(agent)).map(|agent| agent.index().to_string());
+    used.chain(crews.contains_key(&session.id).then(|| "9".to_string())).collect()
+}
+
 /// Sorts the session list; ties keep the most recently active first.
-fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx) {
+fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx, crews: &HashMap<String, String>) {
     let active = |s: &SessionRow| s.last_activity_at.unwrap_or(s.updated_at);
     let text = |s: &SessionRow| -> String {
         match sort.col {
             SortCol::Session => s.title.to_lowercase(),
             SortCol::Hidden => theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_lowercase(),
-            SortCol::Agent => theme::agents(&s.chain).iter().map(|x| x.content.to_lowercase()).collect(),
+            SortCol::Agent => agents_key(s, crews),
             SortCol::Folder => cli::home_rel(&ctx.paths, &s.cwd).to_lowercase(),
             _ => String::new(),
         }
@@ -507,7 +511,8 @@ pub fn folder_path(home: &Path, raw: &str) -> Option<PathBuf> {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home.display()),
         _ => raw.to_string(),
     };
-    std::path::absolute(expanded).ok()
+    // Sessions of `~/app/` belong to `~/app`.
+    std::path::absolute(expanded).ok().map(|path| path.components().collect())
 }
 
 pub fn folder_state(home: &Path, raw: &str) -> FolderState {
@@ -1379,7 +1384,7 @@ impl App {
 
         if self.workspace == "personal" {
             let mut rows = local_rows;
-            sort_sessions(&mut rows, self.sort, &self.ctx);
+            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_names);
             self.list_rows = rows
                 .iter()
                 .cloned()
@@ -1433,9 +1438,9 @@ impl App {
             if self.view == View::Active && self.filter == Filter::All {
                 list_rows.extend(theirs.into_iter().map(ListRow::Remote));
             }
-            sort_list_rows(&mut list_rows, self.sort, &self.ctx);
+            sort_list_rows(&mut list_rows, self.sort, &self.ctx, &self.crew_names);
             let mut sorted_local = local_rows;
-            sort_sessions(&mut sorted_local, self.sort, &self.ctx);
+            sort_sessions(&mut sorted_local, self.sort, &self.ctx, &self.crew_names);
             self.sessions = sorted_local;
             self.list_rows = list_rows;
             self.counts = counts;
@@ -1802,7 +1807,7 @@ impl App {
         }
     }
 
-    /// What the State column says about a row.
+    /// What the list says beside the title of a row.
     pub(super) fn state_word(&self, row: &str) -> &'static str {
         if let Some(r) = self.running_in(row).first() {
             if self.stops.contains_key(r.id()) { "stopping" } else if self.stop_failed.contains_key(r.id()) { "stop failed" } else { r.word() }
@@ -1817,14 +1822,9 @@ impl App {
         }
     }
 
-    /// Who a session lives in, as the list says it: its crew, else the agents; the second is for little room.
-    pub(super) fn lives_in(&self, row: &str) -> [Vec<ratatui::text::Span<'static>>; 2] {
-        use ratatui::text::Span;
-        if let Some(name) = self.crew_names.get(row) {
-            return [vec![Span::styled(format!("Crew · {name}"), theme::bold())], vec![Span::styled("Crew", theme::bold())]];
-        }
-        let used = self.agents.get(row).map_or(&[][..], Vec::as_slice);
-        [theme::agents(used), theme::agent_codes(used)]
+    /// The agents that have a native session of this one, and its crew, as letters.
+    pub(super) fn lives_in(&self, row: &str) -> Vec<ratatui::text::Span<'static>> {
+        theme::agent_letters(self.agents.get(row).map_or(&[][..], Vec::as_slice), self.crew_names.contains_key(row))
     }
 
     /// What the crew of a session does, whatever else runs there.
@@ -2051,6 +2051,7 @@ impl App {
                     None => form.error = Some(super::open_dialog::NO_TEXT_HERE.into()),
                 }
                 form.set_team(&self.ctx);
+                form.read_names(&self.ctx.paths.home);
             }
             Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) if form.field == Field::Job => form.paste(text),
             Some(Dialog::Settings(SettingsForm { name: Some(form), .. })) => _ = form.input.paste(text.trim()),
@@ -2155,8 +2156,7 @@ impl App {
                 .into_iter()
                 .filter(|c| {
                     (*c != SortCol::Hidden || self.view == View::Hidden)
-                        && (if remote { !matches!(c, SortCol::State | SortCol::Folder | SortCol::Prompts | SortCol::Size) }
-                            else { *c != SortCol::Agent })
+                        && !(remote && matches!(c, SortCol::Folder | SortCol::Prompts | SortCol::Size))
                 })
                 .collect();
             let i = cols.iter().position(|c| *c == self.sort.col).map_or(0, |i| (i + 1) % cols.len());
@@ -2231,7 +2231,7 @@ impl App {
         if self.workspace == "personal" {
             let keep = self.selected().map(|s| s.id.clone());
             let mut rows = std::mem::take(&mut self.sessions);
-            sort_sessions(&mut rows, self.sort, &self.ctx);
+            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_names);
             self.sessions = rows;
             self.sel = keep.and_then(|id| self.sessions.iter().position(|s| s.id == id)).unwrap_or(0);
         } else {
@@ -2246,7 +2246,7 @@ impl App {
                 None => None,
             };
             let mut rows = std::mem::take(&mut self.list_rows);
-            sort_list_rows(&mut rows, self.sort, &self.ctx);
+            sort_list_rows(&mut rows, self.sort, &self.ctx, &self.crew_names);
             self.list_rows = rows;
             self.sel = keep
                 .and_then(|k| match k {
@@ -2289,14 +2289,10 @@ impl App {
             return self.error("session is in the trash; press r to restore it first");
         }
         self.poll_running();
-        // One agent runs it: switch to that. With two, the dialog asks which.
-        // With a crew it asks too, unless the one that runs is at something.
-        let straight = |r: &Running| match r.crew {
-            Some(_) => self.crew_is_busy(&s.id),
-            // One that rests may have missed what others did since: the dialog can tell it.
-            None => r.busy() || !self.crews.contains_key(&s.id)
-                && !open::current(&self.ctx.paths, &self.ctx.store, &s.id, r.agent).is_ok_and(|n| n.is_some_and(|n| n.news)),
-        };
+        // One agent or crew runs it, also when it only rests: switch to that. With two, the dialog asks which.
+        // An agent that rests may have missed what others did since: only the dialog can tell it.
+        let straight = |r: &Running| r.crew.is_some() || r.busy()
+            || !open::current(&self.ctx.paths, &self.ctx.store, &s.id, r.agent).is_ok_and(|n| n.is_some_and(|n| n.news));
         if let [r] = self.running_in(&s.id)[..] && straight(r) {
             let place = r.place.clone();
             self.finished.remove(&s.id);

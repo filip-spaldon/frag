@@ -317,7 +317,8 @@ impl App {
 
     /// Which of the agents run this session now.
     fn read_running(&self, session: Option<&str>, rows: &mut [AgentRow]) {
-        let locked = session.map(|sid| launch::running_agents(&self.ctx.paths, sid)).unwrap_or_default();
+        // The process of the crew holds the lock of its Coordinator's agent.
+        let locked = session.filter(|sid| self.crew_host(sid).is_none()).map(|sid| launch::running_agents(&self.ctx.paths, sid)).unwrap_or_default();
         for row in rows {
             row.running = session.and_then(|sid| running::find(&self.running, sid, row.agent)).cloned();
             row.working = row.running.as_ref().map_or(locked.contains(&row.agent), Running::busy);
@@ -388,7 +389,7 @@ impl App {
             return;
         }
         match self.open_plan(&mut f) {
-            Ok(Some(plan)) => self.pending = Some(Pending::Open(plan)),
+            Ok(Some(plan)) => self.open_after_crew(plan),
             Ok(None) => self.dialog = Some(Dialog::Open(f)),
             Err(e) => {
                 let text = format!("{e:#}");
@@ -454,6 +455,8 @@ impl App {
         // Only a lock without a host is left: another window is starting it.
         let (agent, again) = (chosen.agent, chosen.working);
         anyhow::ensure!(!again, "{} already runs this session", agent.name());
+        let crew = f.session.as_deref().filter(|sid| self.crew_host(sid).is_some());
+        anyhow::ensure!(crew.is_none_or(|sid| !self.crew_is_busy(sid)), "the crew works in this session: let it finish, or stop it first");
         let cwd = self.open_folder(f)?;
         let message = Some(f.message.text());
         let mut plan = match &f.from {
@@ -462,8 +465,14 @@ impl App {
         };
         plan.workspace = self.workspace.clone();
         plan.private = f.private && f.team.is_some();
+        let tasks = crew.map(|sid| crate::crew::db::tasks(&self.ctx.store.conn, sid)).transpose()?.into_iter().flatten()
+            .filter(|task| task.state == crate::crew::db::TaskState::Works).count();
         let mut warning = f.rows.iter().find(|r| r.working)
             .map(|other| format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name()));
+        if tasks > 0 {
+            warning = Some(format!("the crew pauses, and {} of it in the background {} · enter again to open {}",
+                ui::plural(tasks, "task", "tasks"), if tasks == 1 { "ends" } else { "end" }, agent.name()));
+        }
         // Outside herdr nobody can ask it whether its tab is still there.
         if warning.is_none() && self.herdr.is_none() && let Some(sid) = &f.session {
             warning = running::tab_warning(&self.ctx.store, sid, agent)?.map(|w| format!("{w} · enter again to open it here"));

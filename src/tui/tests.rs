@@ -4692,12 +4692,16 @@ fn enter_on_a_crew_asks_unless_it_is_busy() {
     let row = list.lines().find(|line| line.contains("build it")).unwrap().to_owned();
     assert!(row.contains("Crew · default") && !row.contains("Claude"), "{list}");
     for host in [false, true] {
+        // As its process does, which lives on while the crew rests.
+        let _held = host.then(|| crate::launch::ActiveSessionLock::try_acquire(&f.app.ctx.paths, &sid).unwrap());
+        let _agent = host.then(|| crate::launch::ActiveSessionLock::try_acquire_agent(&f.app.ctx.paths, &sid, AgentKind::Claude).unwrap());
         if host { crew_host(&mut f, &sid, &folder); }
         for state in [db::State::Idle, db::State::Done, db::State::Paused] {
             crew_does(&mut f.app, &sid, state);
             f.app.on_key(code(KeyCode::Enter));
             let out = render(&mut f.app, 120, 30);
             assert!(out.contains("❯ Crew     continue · default") && out.contains("Claude") && out.contains("Codex"), "{host} {state:?}: {out}");
+            assert!(!out.contains("working"), "{host} {state:?}: {out}");
             f.app.on_key(code(KeyCode::Esc));
             assert!(matches!(f.app.screen, Screen::List));
         }

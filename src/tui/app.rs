@@ -1130,6 +1130,8 @@ pub struct App {
     /// What is being stopped, by the id of what runs it.
     stops: HashMap<String, Stop>,
     leaving: Option<Leave>,
+    /// What opens once the crew with that id has paused.
+    after_stop: Option<(String, OpenPlan)>,
     /// Why an agent did not stop, by the id of what runs it.
     pub stop_failed: HashMap<String, String>,
     /// Running items the user saw end or stopped; their host may still be indexing.
@@ -1186,6 +1188,7 @@ impl App {
             finished: HashMap::new(),
             stops: HashMap::new(),
             leaving: None,
+            after_stop: None,
             stop_failed: HashMap::new(),
             ended: HashSet::new(),
             running_checked: Instant::now(),
@@ -1783,8 +1786,24 @@ impl App {
     }
 
     /// The crew of a row is at something the user follows or has to answer.
-    fn crew_is_busy(&self, row: &str) -> bool {
+    pub(super) fn crew_is_busy(&self, row: &str) -> bool {
         self.crews.contains_key(row) && matches!(self.state_word(row), "works" | "needs you" | "waits")
+    }
+
+    /// The process of the session's crew, while it lives.
+    pub(super) fn crew_host(&self, row: &str) -> Option<&Running> {
+        self.running.iter().find(|r| r.crew.is_some() && r.session.as_deref() == Some(row))
+    }
+
+    /// Opens an agent in a session whose crew rests: the crew pauses first, since only one of them holds the session.
+    pub(super) fn open_after_crew(&mut self, plan: OpenPlan) {
+        let Some(crew) = plan.session.as_deref().and_then(|sid| self.crew_host(sid)).cloned() else {
+            self.pending = Some(Pending::Open(plan));
+            return;
+        };
+        self.stop_agents(std::slice::from_ref(&crew));
+        self.info("pausing the crew…");
+        self.after_stop = Some((crew.id().to_string(), plan));
     }
 
     pub(super) fn switch_to(&mut self, place: &Place) {
@@ -1831,6 +1850,7 @@ impl App {
             return;
         }
         let mut failed = None;
+        let next = self.after_stop.take_if(|(crew, _)| done.contains(crew));
         for id in done {
             let Some(Stop { who, worker }) = self.stops.remove(&id) else { continue };
             let why = match worker.join() {
@@ -1846,6 +1866,11 @@ impl App {
             self.stop_failed.insert(id, why);
         }
         self.refresh();
+        if let Some((crew, plan)) = next && !self.stop_failed.contains_key(&crew) {
+            self.msg = None;
+            self.pending = Some(Pending::Open(plan));
+            return;
+        }
         let left = self.stops.is_empty();
         if let Some(e) = failed {
             // One that does not stop stays on the screen.
@@ -2189,7 +2214,8 @@ impl App {
         if self.crew_is_busy(&s.id) && self.running_in(&s.id).is_empty() {
             return self.open_crew(&s.id);
         }
-        if launch::is_session_active(&self.ctx.paths, &s.id) {
+        // The process of its own resting crew holds the session too.
+        if self.crew_host(&s.id).is_none() && launch::is_session_active(&self.ctx.paths, &s.id) {
             self.active_sessions.insert(s.id.clone());
             return self.error("session is already open in another frag window");
         }

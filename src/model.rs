@@ -214,6 +214,8 @@ pub struct ParseOutput {
     pub retry: bool,
     /// Codex marked the history as paginated but the rollout has no readable items.
     pub paginated_unreadable: bool,
+    /// Native sessions this one goes on in: Claude Code starts a new file when a session moves to the background.
+    pub continued_in: Vec<String>,
     /// A link in Codex's developer message at session start.
     pub developer_link: Option<String>,
     pub items: Vec<ParsedItem>,

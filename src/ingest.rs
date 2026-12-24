@@ -205,6 +205,10 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         cwd: &cwd,
         meta: &parsed.meta,
     })?;
+    if start == 0 {
+        let copied = store.copied_refs(agent, &native_id)?;
+        parsed.items.retain(|item| !copied.contains(&item.source_ref));
+    }
     let inserted = if agent == AgentKind::Agy {
         store.sync_chat_snapshot(&seg_id, &parsed.items)?
     } else {
@@ -252,6 +256,9 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         store.sync_title(&session_id, title)?;
     }
     store.refresh_hidden(&session_id)?;
+    for next in &parsed.continued_in {
+        store.note_continued(agent, &native_id, next)?;
+    }
     store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
     Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records })
 }
@@ -428,7 +435,11 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     if let Err(e) = sync_claude_btw(store, paths.agent_root(AgentKind::Claude)) {
         rep.errors.push(format!("claude /btw: {e:#}"));
     }
-    if rep.files_changed > 0 {
+    let joined = store.join_continued().unwrap_or_else(|e| {
+        rep.errors.push(format!("continued sessions: {e:#}"));
+        0
+    });
+    if rep.files_changed + joined > 0 {
         store.refresh_copies()?;
     }
     // A database that cannot be written holds back no pass.
@@ -1068,6 +1079,124 @@ mod tests {
         };
         assert_eq!(store.list_sessions(&filter).unwrap()[0].id, sid);
         assert_eq!(store.count_sessions(&filter).unwrap(), 1);
+    }
+
+    /// A Claude session that went to the background: its last lines stand at the start of the new file too.
+    struct Continued {
+        _home: tempfile::TempDir,
+        paths: Paths,
+        store: Store,
+    }
+
+    impl Continued {
+        const U3: &str = r#"{"type":"user","message":{"role":"user","content":"and in the background"},"uuid":"u4","timestamp":"2026-10-02T15:10:00.000Z","cwd":"/w"}"#;
+
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let paths = Paths::with_home(home.path());
+            std::fs::create_dir_all(paths.agent_root(AgentKind::Claude).join("projects/-w")).unwrap();
+            let store = Store::open_in_memory().unwrap();
+            store.set_index_since(0).unwrap();
+            let c = Continued { _home: home, paths, store };
+            c.write("old", &[U1, A1, R1, &U2.replace("STATUSLINE ping", "second")]);
+            c.write("new", &[A1, R1, &U2.replace("STATUSLINE ping", "second"), Self::U3]);
+            c.scan();
+            assert_eq!(c.sessions().len(), 2);
+            c
+        }
+
+        fn write(&self, name: &str, lines: &[&str]) {
+            let file = self.paths.agent_root(AgentKind::Claude).join(format!("projects/-w/{}.jsonl", nid(name)));
+            std::fs::write(file, lines.join("\n") + "\n").unwrap();
+        }
+
+        /// Claude's last word in the old file.
+        fn leave(&self) {
+            let file = self.paths.agent_root(AgentKind::Claude).join(format!("projects/-w/{}.jsonl", nid("old")));
+            let line = format!(r#"{{"type":"continued-in","timestamp":"2026-10-02T15:00:00.000Z","sessionId":"{}","continuedInSessionId":"{}"}}"#, nid("old"), nid("new"));
+            writeln!(std::fs::OpenOptions::new().append(true).open(file).unwrap(), "{line}").unwrap();
+            self.scan();
+        }
+
+        fn scan(&self) {
+            let report = run(&self.store, &self.paths, &Config::default(), false).unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        }
+
+        fn sessions(&self) -> Vec<String> {
+            let any = SessionFilter { visibility: Visibility::Any, ..Default::default() };
+            self.store.list_sessions(&any).unwrap().into_iter().map(|s| s.id).collect()
+        }
+
+        fn of(&self, name: &str) -> String {
+            self.store.segment(&segment_id(AgentKind::Claude, &nid(name))).unwrap().unwrap().session_id.unwrap()
+        }
+
+        fn start(&self, name: &str) {
+            self.store.conn.execute(
+                "INSERT INTO starts(id, session_id, agent, native_id, cwd, started_at, recorded_at) VALUES(?1, ?2, 'claude', ?3, '/w', 0, 0)",
+                [name, &self.of(name), &nid(name)]).unwrap();
+        }
+
+        /// One session, each line once, and the new file is the one that opens.
+        fn assert_joined(&self, id: &str) {
+            assert_eq!(self.sessions(), [id]);
+            assert_eq!(self.store.session(id).unwrap().chain, [AgentKind::Claude]);
+            let texts: Vec<_> = self.store.session_items(id, false).unwrap().into_iter()
+                .filter(|i| i.kind == ItemKind::User).map(|i| (i.turn, i.text.unwrap())).collect();
+            assert_eq!(texts, [(1, "hello pelican".into()), (2, "second".into()), (3, "and in the background".into())]);
+            let turns: Vec<_> = self.store.session_segments(id).unwrap().iter().map(|s| (s.id.clone(), s.turns)).collect();
+            assert_eq!(turns, [("old", 2), ("new", 1)].map(|(name, n)| (segment_id(AgentKind::Claude, &nid(name)), n)));
+            assert_eq!(crate::open::current(&self.paths, &self.store, id, AgentKind::Claude).unwrap().unwrap().native_id, nid("new"));
+        }
+    }
+
+    #[test]
+    fn a_session_that_went_to_the_background_stays_one() {
+        let c = Continued::new();
+        let old = c.of("old");
+        c.leave();
+        c.assert_joined(&old);
+        // Read again from the start, the copied lines stay out.
+        run(&c.store, &c.paths, &Config::default(), true).unwrap();
+        c.assert_joined(&old);
+        // Joined once: where the user moves it later, it stays.
+        let chosen = c.store.create_session("chosen", "/w", "frag").unwrap();
+        c.store.attach_segment(&segment_id(AgentKind::Claude, &nid("new")), &chosen).unwrap();
+        run(&c.store, &c.paths, &Config::default(), true).unwrap();
+        assert_eq!((c.of("old"), c.of("new")), (old, chosen));
+    }
+
+    #[test]
+    fn a_continued_session_that_runs_keeps_its_id() {
+        let c = Continued::new();
+        c.start("new");
+        let new = c.of("new");
+        c.leave();
+        c.assert_joined(&new);
+
+        let c = Continued::new();
+        c.start("old");
+        c.start("new");
+        c.leave();
+        assert_eq!(c.sessions().len(), 2);
+        // The next scan tries again, also when no file changed.
+        c.store.conn.execute("DELETE FROM starts WHERE id='new'", []).unwrap();
+        let old = c.of("old");
+        c.scan();
+        c.assert_joined(&old);
+    }
+
+    #[test]
+    fn a_continuation_is_not_joined_into_what_is_shared_or_put_away() {
+        for change in ["share_mode='live', workspace='eng'", "status='trashed'"] {
+            for name in ["old", "new"] {
+                let c = Continued::new();
+                c.store.conn.execute(&format!("UPDATE sessions SET {change} WHERE id=?1"), [c.of(name)]).unwrap();
+                c.leave();
+                assert_ne!(c.of("old"), c.of("new"), "{change} {name}");
+            }
+        }
     }
 
     #[test]

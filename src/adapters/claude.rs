@@ -140,7 +140,6 @@ const IGNORED: &[&str] = &[
     "pr-link",
     "dev-mods",
     "relocated",
-    "continued-in",
 ];
 
 /// Cheap pre-classification of a raw line: `Some(type)` when it can be read from the prefix.
@@ -199,6 +198,12 @@ impl ClaudeAdapter {
             "custom-title" => {
                 if let Some(t) = rec.get("customTitle").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
                     st.custom_title = Some(t.trim().to_string());
+                }
+                return;
+            }
+            "continued-in" => {
+                if let Some(id) = rec.get("continuedInSessionId").and_then(Value::as_str).filter(|id| super::valid_native_id(id)) {
+                    out.continued_in.push(id.to_string());
                 }
                 return;
             }
@@ -426,7 +431,7 @@ impl Adapter for ClaudeAdapter {
         let mut st = State { initial_parse: from == 0, ..Default::default() };
         for (_, line) in &lines {
             match prefix_type(line) {
-                Some("user" | "assistant" | "system" | "ai-title" | "custom-title") => {}
+                Some("user" | "assistant" | "system" | "ai-title" | "custom-title" | "continued-in") => {}
                 Some(t) if IGNORED.contains(&t) => continue,
                 Some(_) => {
                     out.unknown_records += 1;

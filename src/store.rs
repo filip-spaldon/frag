@@ -4,7 +4,7 @@ use crate::curation;
 use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, SideQa, ToolOutput, now_ms};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
 use std::path::Path;
 
@@ -21,6 +21,10 @@ const SYNC_ALL_TITLES: &str = "UPDATE sessions SET title = (SELECT g.title FROM 
      AND g.title IS NOT NULL AND trim(g.title) != ''
      AND NOT EXISTS (SELECT 1 FROM agent_links l WHERE l.session_id=sessions.id AND l.agent=g.agent AND l.native_id=g.native_id)
        AND g.title NOT LIKE 'This is a continuation of frag session%');";
+
+/// Items that the session of segment ?1 has from earlier segments of the same agent.
+const EARLIER_REFS: &str = "SELECT i.source_ref FROM segments me JOIN segments g ON g.session_id=me.session_id AND g.agent=me.agent
+    AND g.position<me.position JOIN items i ON i.segment_id=g.id WHERE me.id=?1";
 
 pub(crate) const SCHEMA_VERSION: i64 = 10;
 const SCHEMA: &str = include_str!("schema.sql");
@@ -77,7 +81,7 @@ pub struct SessionRow {
     pub status: String,
     pub created_at: i64,
     pub updated_at: i64,
-    /// Agents of the segments in position order.
+    /// Agents of the segments in position order; several in a row of one agent count once.
     pub chain: Vec<AgentKind>,
     pub last_activity_at: Option<i64>,
     pub dialog_chars: i64,
@@ -1153,6 +1157,84 @@ impl Store {
     }
 
     /// Gives an unassigned segment its own external session. Returns the session id.
+    /// Remembers that the native session `old` goes on in `new`. Joining them happens once.
+    pub fn note_continued(&self, agent: AgentKind, old: &str, new: &str) -> Result<()> {
+        if old != new {
+            self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?1, 'open')", [format!("continued:{}:{old}:{new}", agent.as_str())])?;
+        }
+        Ok(())
+    }
+
+    /// Joins the sessions of `note_continued`, the newer native session behind the older. One of the two has to be
+    /// free: only a segment, with nothing of frag or the user attached. Else both stay, until one is.
+    pub fn join_continued(&self) -> Result<usize> {
+        let pending: Vec<String> = self.conn.prepare("SELECT key FROM meta WHERE value='open' AND key LIKE 'continued:%'")?
+            .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut joined = 0;
+        for key in pending {
+            let [_, agent, old, new] = key.split(':').collect::<Vec<_>>()[..] else { continue };
+            let Some(agent) = AgentKind::parse(agent) else { continue };
+            joined += usize::from(self.join_pair(&key, &segment_id(agent, old), &segment_id(agent, new))?);
+        }
+        Ok(joined)
+    }
+
+    fn join_pair(&self, key: &str, old: &str, new: &str) -> Result<bool> {
+        let tx = self.immediate_tx()?;
+        // Nothing gets shared by this, and nothing the user put away comes back.
+        let session = |segment: &str| tx.query_row(
+            "SELECT s.id, s.origin='external' AND s.named=0 AND (SELECT COUNT(*) FROM segments o WHERE o.session_id=s.id)=1
+                AND NOT EXISTS (SELECT 1 FROM starts WHERE session_id=s.id) AND NOT EXISTS (SELECT 1 FROM crews WHERE session_id=s.id)
+                AND NOT EXISTS (SELECT 1 FROM agent_links WHERE session_id=s.id) AND NOT EXISTS (SELECT 1 FROM memory_capture WHERE session_id=s.id)
+             FROM segments g JOIN sessions s ON s.id=g.session_id
+             WHERE g.id=?1 AND g.author IS NULL AND s.status='active' AND s.workspace='personal' AND s.share_mode='private' AND s.held_by IS NULL",
+            [segment], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+        ).optional();
+        let (Some((first, first_free)), Some((second, second_free))) = (session(old)?, session(new)?) else { return Ok(false) };
+        let (keep, gone) = match (first_free, second_free) {
+            (_, true) => (&first, &second),
+            (true, false) => (&second, &first),
+            (false, false) if first == second => (&first, &second),
+            (false, false) => return Ok(false),
+        };
+        if keep != gone {
+            if keep == &first {
+                tx.execute("UPDATE segments SET session_id=?1, position=(SELECT MAX(position)+1 FROM segments WHERE session_id=?1) WHERE id=?2", [keep, new])?;
+            } else {
+                let at: i64 = tx.query_row("SELECT position FROM segments WHERE id=?1", [new], |r| r.get(0))?;
+                tx.execute("UPDATE segments SET position=position+1 WHERE session_id=?1 AND position>=?2", params![keep, at])?;
+                tx.execute("UPDATE segments SET session_id=?1, position=?2 WHERE id=?3", params![keep, at, old])?;
+            }
+            tx.execute(
+                "UPDATE sessions AS s SET created_at=MIN(s.created_at, o.created_at), updated_at=MAX(s.updated_at, o.updated_at), keep=MAX(s.keep, o.keep)
+                 FROM sessions o WHERE s.id=?1 AND o.id=?2", [keep, gone])?;
+            tx.execute("DELETE FROM sessions WHERE id=?1", [gone])?;
+        }
+        // The new file begins with a copy of the end of the old one.
+        let copied: Option<i64> = tx.query_row(&format!("SELECT MAX(turn) FROM items WHERE segment_id=?1 AND source_ref IN ({EARLIER_REFS})"), [new], |r| r.get(0))?;
+        if let Some(turn) = copied {
+            tx.execute(&format!("DELETE FROM items WHERE segment_id=?1 AND source_ref IN ({EARLIER_REFS})"), [new])?;
+            tx.execute("UPDATE items SET turn=MAX(turn-?2, 0) WHERE segment_id=?1", params![new, turn])?;
+            Self::refresh_segment_stats_on(&tx, new)?;
+        }
+        tx.execute("UPDATE meta SET value='joined' WHERE key=?1", [key])?;
+        tx.commit()?;
+        self.sync_session_title(keep)?;
+        self.refresh_hidden(keep)?;
+        Ok(true)
+    }
+
+    /// What a joined continuation has only as a copy, for reading its file from the start again.
+    pub fn copied_refs(&self, agent: AgentKind, native_id: &str) -> Result<HashSet<String>> {
+        let joined: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE value='joined' AND key LIKE 'continued:' || ?1 || ':%:' || ?2)",
+            [agent.as_str(), native_id], |r| r.get(0))?;
+        if !joined {
+            return Ok(HashSet::new());
+        }
+        Ok(self.conn.prepare(EARLIER_REFS)?.query_map([segment_id(agent, native_id)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn ensure_session_for_segment(&self, segment_id: &str) -> Result<String> {
         let seg = self.segment(segment_id)?.context("unknown segment")?;
         if let Some(s) = seg.session_id {
@@ -1488,7 +1570,8 @@ impl Store {
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(args, |r| {
-            let chain: Option<String> = r.get(7)?;
+            let mut chain: Vec<AgentKind> = r.get::<_, Option<String>>(7)?.unwrap_or_default().split(',').filter_map(AgentKind::parse).collect();
+            chain.dedup();
             Ok(SessionRow {
                 id: r.get(0)?,
                 title: r.get(1)?,
@@ -1497,11 +1580,7 @@ impl Store {
                 status: r.get(4)?,
                 created_at: r.get(5)?,
                 updated_at: r.get(6)?,
-                chain: chain
-                    .unwrap_or_default()
-                    .split(',')
-                    .filter_map(AgentKind::parse)
-                    .collect(),
+                chain,
                 last_activity_at: r.get(8)?,
                 dialog_chars: r.get(9)?,
                 marker_chars: r.get(10)?,

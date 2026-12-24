@@ -430,6 +430,14 @@ summary), and when there are none the answer is one line.
   the user text the whole handoff line (§9) is required. The row gets the native id, the session
   keeps its title and the line is not stored. An unknown link or a merely quoted `[frag:…]` makes an
   ordinary session, which is never shared by its folder.
+- **Continued sessions**: when Claude Code moves a session to the background, it goes on in a new file that starts with a
+  copy of the old one's end, and the old file ends with `continued-in` and the new id. frag remembers the pair in `meta`
+  (`continued:<agent>:<old>:<new>`) and after a scan makes one session of the two: the new segment stands behind
+  the old one, so it is the one that opens, and the copied items are dropped. The older session keeps its id. When only
+  the newer one runs, has a crew, a name, captured memory or a link of a handoff, the older one joins it instead; when neither is free,
+  both stay and the next scan tries again. A session that is shared, held, archived or in the trash is
+  never joined. A pair is joined once: where the user moves a segment later, it stays. A fork without
+  `continued-in` stays a session of its own.
 - **Paginated Codex threads**: a rollout that says its history is paginated and holds no items is
   not indexed; `frag doctor` lists it as `not readable yet`.
 - **Purged sessions** (§18): a transcript whose session was purged from the trash is not indexed again, also

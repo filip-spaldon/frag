@@ -20,6 +20,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - The list shows with one letter each who has a session: `C` Claude, `X` Codex, `A` Agy, `W` a crew.
 - `enter` goes straight to the one agent or crew that still runs, also when it only rests. When nothing
   runs it asks whether the crew, Claude, Codex or Agy opens it (the details, `v`, always ask), and the crew and the agent make room for each other.
+- A Claude session that moved to the background, where Claude Code goes on in a new file, stays one session in the list.
 - **herdr**: frag opens agents and crews in tabs of their own, `enter` on a running session shows its tab, and the list
   shows herdr's states.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be

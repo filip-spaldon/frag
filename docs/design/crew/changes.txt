@@ -15,4 +15,4 @@
 
 
 
- enter Diff   u Undo   ↑↓ Move   esc Back
+ enter Diff   ↑↓ Move   esc Back

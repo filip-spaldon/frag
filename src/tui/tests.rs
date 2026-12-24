@@ -4613,6 +4613,8 @@ fn a_quit_while_an_agent_stops_is_not_lost() {
     for opened in [false, true] {
         let (mut f, sid, folder) = login_flow();
         let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+        // Halted, it cannot end before the test has looked.
+        unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) };
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
         let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
         let dir = f.dir.path().join("hosts");
@@ -4630,6 +4632,7 @@ fn a_quit_while_an_agent_stops_is_not_lost() {
         f.app.on_key(ch('q'));
         // Whoever opens something meanwhile stays.
         if opened { f.app.on_key(ch('?')); }
+        unsafe { libc::kill(child.id() as i32, libc::SIGCONT) };
         f.app.settle_stops();
         assert_eq!(f.app.quit, !opened);
         let _ = child.wait();

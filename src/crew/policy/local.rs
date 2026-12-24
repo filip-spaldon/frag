@@ -213,6 +213,131 @@ pub(super) fn without_messages(text: &str) -> Option<String> {
 }
 
 /// The third word of `bash -lc …`.
+/// For each byte whether it stands outside quotes and is not escaped. None if that is not certain: a comment, a
+/// here-document, a backtick, a quote without an end, or quotes inside of `"$(…)"` and `"${…}"`.
+pub(super) fn bare(text: &str) -> Option<Vec<bool>> {
+    let bytes = text.as_bytes();
+    let mut out = vec![false; bytes.len()];
+    let mut at = 0;
+    while at < bytes.len() {
+        let next = bytes.get(at + 1);
+        match bytes[at] {
+            b'\\' => { at += 2; continue; }
+            b'\'' => { at += text[at + 1..].find('\'')? + 2; continue; }
+            b'"' => {
+                at += 1;
+                loop {
+                    match *bytes.get(at)? {
+                        b'"' => break,
+                        b'\\' => at += 2,
+                        b'`' => return None,
+                        b'$' if matches!(bytes.get(at + 1), Some(b'(' | b'{')) => {
+                            let inner = &text[at + 2..];
+                            let end = inner.find(if bytes[at + 1] == b'(' { ')' } else { '}' })?;
+                            let inner = &inner[..end];
+                            // Only then the first bracket is surely the one that ends it.
+                            let whole = if bytes[at + 1] == b'(' { inner.matches('{').count() == inner.matches('}').count() && !inner.contains("case") } else { !inner.contains('{') };
+                            if !whole || inner.contains(['"', '\'', '\\', '(', '`', '#', '<']) { return None; }
+                            at += end + 3;
+                        }
+                        _ => at += 1,
+                    }
+                }
+            }
+            b'`' => return None,
+            b'$' if matches!(next, Some(b'\'' | b'"')) => return None,
+            b'<' if next == Some(&b'<') => return None,
+            b'#' if at == 0 || bytes[at - 1].is_ascii_whitespace() || b";|&()".contains(&bytes[at - 1]) => return None,
+            _ => out[at] = true,
+        }
+        at += 1;
+    }
+    Some(out)
+}
+
+/// A line without the commands in it that only read from GitHub (`github_words`). What is not certain stays.
+pub(super) fn without_github_reads(text: &str) -> String {
+    let Some(bare) = bare(text) else { return text.into() };
+    let (mut out, mut done, mut at) = (String::new(), 0, 0);
+    while let Some(next) = text[at..].find("gh ") {
+        at += next;
+        let line = text[..at].rsplit(['\n', ';', '|', '&', '(']).next().unwrap_or_default().trim();
+        let begins = bare[at] && matches!(line, "" | "do" | "then" | "else" | "if" | "while" | "until" | "!");
+        match begins.then(|| github_read(&text[at..], &|name| counts(text, name))).flatten() {
+            Some(length) => {
+                out.push_str(&text[done..at]);
+                out.push_str("true ");
+                at += length;
+                done = at;
+            }
+            None => at += 3,
+        }
+    }
+    out + &text[done..]
+}
+
+/// Whether a variable of a line has no values but the numbers of a `for n in 19 20`.
+fn counts(text: &str, name: &str) -> bool {
+    let words = text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '$' | '%')).filter(|word| !word.is_empty()).collect::<Vec<_>>();
+    let start = format!("for {name} in ");
+    let numbers = |rest: &str| rest.split([';', '\n']).next().is_some_and(|list| !list.trim().is_empty() && list.chars().all(|c| c.is_ascii_digit() || c == ' '));
+    let loops = text.split(&start).skip(1).collect::<Vec<_>>();
+    !loops.is_empty() && loops.iter().all(|rest| numbers(rest)) && words.iter().filter(|word| **word == name).count() == loops.len()
+        && !text.split_whitespace().any(|word| word == ".")
+        && !text.contains("IFS")
+        && !text.split(|c: char| c.is_whitespace() || ";|&(){}'\"".contains(c))
+            .any(|word| matches!(word, "eval" | "source" | "read" | "printf" | "declare" | "typeset" | "local" | "export" | "let" | "mapfile" | "readarray" | "getopts" | "vared"))
+}
+
+/// The length of the command at the start of a text, if it is simple and only reads from GitHub.
+/// `number`: whether a variable of the line holds only numbers.
+fn github_read(text: &str, number: &dyn Fn(&str) -> bool) -> Option<usize> {
+    let ends = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t', '\n', ';', '|', '&', ')']);
+    let (mut words, mut rest) = (Vec::new(), text);
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if ends(rest) { break; }
+        if let Some(after) = ["2>&1", "2>/dev/null"].iter().find_map(|to| rest.strip_prefix(to)) {
+            if !ends(after) { return None; }
+            rest = after;
+            continue;
+        }
+        let (word, after) = match rest.chars().next()? {
+            quote @ ('\'' | '"') => rest[1..].split_once(quote)?,
+            _ => rest.split_at(rest.find(|c: char| !c.is_alphanumeric() && !"_-./:,=@%+$".contains(c)).unwrap_or(rest.len())),
+        };
+        let single = rest.starts_with('\'');
+        if !ends(after) || word.contains('\n') || !single && word.contains(['\\', '`', '(', '{']) { return None; }
+        let known = |word: &str| word.split('$').skip(1).all(|part| number(part.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default()));
+        if !single && !known(word) { return None; }
+        words.push((word, true));
+        rest = after;
+    }
+    github_words(&words).then(|| text.len() - rest.len())
+}
+
+/// Whether these words are a command that only reads from GitHub. With each word: whether the shell leaves it as it is.
+pub(super) fn github_words(words: &[(&str, bool)]) -> bool {
+    if !words.iter().all(|(_, fixed)| *fixed) { return false; }
+    const FLAGS: &[&str] = &[
+        "--json", "--jq", "-q", "--template", "-t", "--repo", "-R", "--state", "-s", "--limit", "-L", "--author", "--assignee", "--label", "-l", "--search", "-S", "--milestone",
+        "--comments", "--name-only", "--patch", "--color", "--log", "--log-failed", "--exit-status", "--required", "--job", "-j", "--branch", "--event", "--user", "--status", "--commit",
+        "--head", "--base", "--draft", "--order", "--sort", "--owner", "--language", "--match", "--merged", "--closed", "--created", "--updated", "--visibility", "--archived",
+        "--exclude-drafts", "--exclude-pre-releases", "--all", "-a",
+    ];
+    const API: &[&str] = &["--jq", "-q", "--paginate", "--slurp", "--cache", "--silent"];
+    let texts = words.iter().map(|(text, _)| *text).collect::<Vec<_>>();
+    let (flags, known) = match texts[..] {
+        ["gh", "pr" | "issue" | "run" | "repo" | "release" | "workflow" | "label", "view" | "list" | "status" | "diff" | "checks", ..]
+        | ["gh", "search", "issues" | "prs" | "repos" | "code" | "commits", ..] => (FLAGS, 3),
+        ["gh", "api", path, ..] if !path.starts_with('-') && !texts.iter().any(|word| word.contains("graphql")) => (API, 2),
+        _ => return false,
+    };
+    // A filter can show the environment.
+    let quiet = |text: &str| !["env", "import", "include"].iter().any(|part| text.to_ascii_lowercase().contains(part));
+    texts[known..].iter().all(|text| quiet(text) && (!text.starts_with('-') || flags.contains(&text.split('=').next().unwrap_or_default())))
+}
+
 fn rest<'t>(text: &'t str, space: &str) -> Option<&'t str> { text.split_once(space)?.1.split_once(space).map(|(_, rest)| rest) }
 
 /// One word from the start of a text: what it says, if that is fixed, and the text behind it. None if its end is not sure.

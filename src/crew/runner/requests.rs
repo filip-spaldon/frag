@@ -174,6 +174,8 @@ impl Runner {
             // The user decided so on 2026-12-23: a question at each run of the tests is one too many.
             Verdict::Allow if escalated && self.def.mode == Mode::Auto && policy::only_builds(&known) => Verdict::Allow,
             Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
+            // Claude judges in `auto` what frag cannot tell, as it does outside frag. The others have no check that could.
+            Verdict::Card if self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude && policy::unsure(&known) => Verdict::Agent,
             // Only Claude judges what is deleted.
             Verdict::Agent if self.agent(role) != AgentKind::Claude && policy::removes(&known) => Verdict::Card,
             verdict => verdict,

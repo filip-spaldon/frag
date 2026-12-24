@@ -325,6 +325,9 @@ pub fn run_prompt(
             continue;
         }
         let label = label_of(cmd);
+        // The defaults of the config are real agents. A test names its own program by its path.
+        #[cfg(test)]
+        assert!(!matches!(cmd[0].as_str(), "claude" | "codex" | "agy"), "a test would start {label}");
         on_live(Live::Start(label.clone()));
         match run_command(cmd, prompt_text, &dir, TIMEOUT, cancel, &mut |chars, elapsed| {
             on_live(Live::Progress { chars, elapsed })

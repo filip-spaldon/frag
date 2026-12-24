@@ -21,12 +21,13 @@ const MAX_DESCRIPTION: usize = 240;
 const MAX_WARNING: usize = 160;
 
 /// Frag's own crew commands (design §6.5).
-pub const FRAG_COMMANDS: [(&str, &str); 6] = [
+pub const FRAG_COMMANDS: [(&str, &str); 7] = [
     ("mode", "Change the crew's permission mode"),
     ("roles", "Show the crew's roles"),
     ("changes", "Show files changed by the crew"),
     ("usage", "Show the limits and the usage of every agent"),
     ("context", "Show how full the context of every role is, and make room"),
+    ("rename", "Rename the session; without a text a model names it by its content"),
     ("stop", "Stop the running turn and drop waiting messages"),
 ];
 
@@ -145,6 +146,8 @@ pub enum Resolved {
     Runner(Command),
     /// Handle locally in the crew window.
     Window(WindowCommand),
+    /// `/rename`: the new title of the session. None: made of what it is about.
+    Rename(Option<String>),
 }
 
 /// Reads the live skill folders of `agent` for `cwd` (read-only, no cache).
@@ -267,6 +270,7 @@ pub fn resolve(line: &str, skills: &Skills) -> Result<Resolved> {
             ensure!(args.is_empty(), "/context takes no arguments");
             return Ok(Resolved::Window(WindowCommand::Context));
         }
+        "rename" => return Ok(Resolved::Rename((!args.is_empty()).then(|| args.to_owned()))),
         "stop" => {
             ensure!(args.is_empty(), "/stop takes no arguments");
             return Ok(Resolved::Runner(Command::Stop));
@@ -580,6 +584,7 @@ mod tests {
             ("changes", CommandKind::Frag),
             ("usage", CommandKind::Frag),
             ("context", CommandKind::Frag),
+            ("rename", CommandKind::Frag),
             ("stop", CommandKind::Frag),
             ("review", CommandKind::Skill),
             ("migrate", CommandKind::Skill),
@@ -589,8 +594,8 @@ mod tests {
         for entry in &all.entries {
             assert!(!entry.description.contains('\n') && !entry.description.contains('\t'), "{entry:?}");
         }
-        assert_eq!(all.entries[6].description, "Review diff with details");
-        assert_eq!(all.entries[7].description, "Run DB migrations");
+        assert_eq!(all.entries[7].description, "Review diff with details");
+        assert_eq!(all.entries[8].description, "Run DB migrations");
 
         // Filtered while typing: frag command still precedes matching skill.
         let m = entries("/m", &skills);
@@ -607,7 +612,9 @@ mod tests {
         let failed = Skills::Unavailable("permission denied".into());
         let menu = entries("/", &failed);
         assert_eq!(menu.unavailable.as_deref(), Some("skills unavailable: permission denied"));
-        assert_eq!(menu.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["mode", "roles", "changes", "usage", "context", "stop"]);
+        assert_eq!(menu.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["mode", "roles", "changes", "usage", "context", "rename", "stop"]);
+        assert_eq!(resolve("/rename", &failed).unwrap(), Resolved::Rename(None));
+        assert_eq!(resolve("/rename  Omni PR 19 ", &failed).unwrap(), Resolved::Rename(Some("Omni PR 19".into())));
         assert_eq!(resolve("/stop", &failed).unwrap(), Resolved::Runner(Command::Stop));
         assert_eq!(resolve("/mode auto", &failed).unwrap(), Resolved::Runner(Command::Mode(Mode::Auto)));
         assert_eq!(resolve("/roles", &failed).unwrap(), Resolved::Window(WindowCommand::Roles));
@@ -635,6 +642,7 @@ mod tests {
             ("changes", CommandKind::Frag),
             ("usage", CommandKind::Frag),
             ("context", CommandKind::Frag),
+            ("rename", CommandKind::Frag),
             ("stop", CommandKind::Frag),
             ("skill:stop", CommandKind::Skill),
             ("skill:mode", CommandKind::Skill),

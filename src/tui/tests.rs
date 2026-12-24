@@ -69,7 +69,10 @@ fn fx_on_disk(on_disk: bool) -> Fx {
     let sa = store.ensure_session_for_segment(&a).unwrap();
     let sb = store.ensure_session_for_segment(&b).unwrap();
     store.attach_segment(&c, &sb).unwrap();
-    let ctx = Ctx { paths, cfg: Config::default(), store };
+    let mut ctx = Ctx { paths, cfg: Config::default(), store };
+    // The default ones are real agents.
+    ctx.cfg.memory.llm_command.clear();
+    ctx.cfg.memory.llm_fallback_command.clear();
     let app = App::with_cwd(ctx, "/work/alpha".into());
     Fx { app, dir, claude_sid: sa, mixed_sid: sb }
 }

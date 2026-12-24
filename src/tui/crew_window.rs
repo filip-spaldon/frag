@@ -29,6 +29,7 @@ use crate::crew::images;
 use crate::crew::mentions::{self, Listing};
 use crate::crew::policy::Class;
 use crate::crew::runner::Runner;
+use crate::crew::title;
 use crate::crew::view::View;
 use crate::git;
 use crate::host::crew::{self as hosts, Crews, Start};
@@ -118,6 +119,8 @@ pub struct CrewWindow {
     mode: Option<(Mode, Instant)>,
     /// Inline mode choice opened by `/mode`.
     mode_picker: Option<usize>,
+    /// A model makes a name for the session.
+    pub(super) naming: bool,
     /// Slash command & skill list above the input.
     slash: Option<SlashPopup>,
     /// The list for the `@` word at the cursor.
@@ -151,6 +154,8 @@ enum CrewNews {
     Named(String, u64, Skills),
     Folder(String, u64, Listing),
     Pasted(String, Result<Pasted>),
+    /// A name a model made for a session that had the title `before`.
+    Titled { session: String, before: String, made: Result<String> },
 }
 
 /// What ctrl+v brought. An image is a private copy already.
@@ -536,7 +541,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), refusing: None, literal: false, mode: None, mode_picker: None, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
                 #[cfg(test)]
                 skill_scans: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
@@ -706,6 +711,15 @@ impl App {
             CrewNews::Named(session, epoch, skills) => if let Some(names) = self.names_of(&session, epoch) { names.skills(skills) },
             CrewNews::Folder(session, epoch, listing) => if let Some(names) = self.names_of(&session, epoch) { names.listed(listing) },
             CrewNews::Pasted(session, pasted) => self.pasted(&session, pasted),
+            CrewNews::Titled { session, before, made } => {
+                if let Screen::Crew(window) = &mut self.screen && window.session == session { window.naming = false; }
+                match made {
+                    // The user was faster.
+                    Ok(_) if self.ctx.store.is_named(&session).unwrap_or(false) && self.ctx.store.session(&session).is_ok_and(|row| row.title != before) => {}
+                    Ok(title) => self.rename_crew(&session, &title),
+                    Err(e) => self.error(format!("the session keeps its name: {e:#}. /rename TEXT names it")),
+                }
+            }
             CrewNews::Told { session, open, command, sent } => {
                 let here = matches!(&self.screen, Screen::Crew(window) if window.session == session);
                 let post = self.post(&session);
@@ -977,6 +991,14 @@ impl App {
                 window.clear_line();
                 self.show_changes();
             }
+            Ok(Resolved::Rename(title)) => {
+                window.clear_line();
+                let session = window.session.clone();
+                match title {
+                    Some(title) => self.rename_crew(&session, &title),
+                    None => self.name_crew(),
+                }
+            }
             Ok(Resolved::Runner(Command::Mode(Mode::Bypass))) => {
                 window.clear_line();
                 window.mode = Some((Mode::Bypass, Instant::now()));
@@ -988,6 +1010,29 @@ impl App {
             }
             Err(error) => self.error(format!("{error:#}")),
         }
+    }
+
+    fn rename_crew(&mut self, session: &str, title: &str) {
+        match self.ctx.store.rename_session(session, title) {
+            Ok(title) => {
+                if let Screen::Crew(window) = &mut self.screen && window.session == session { window.view.title.clone_from(&title); }
+                self.refresh();
+                self.info(format!("the session is now: {}", crate::cli::plain(&title)));
+            }
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    /// Lets a model name the session by what was talked about.
+    fn name_crew(&mut self) {
+        let Screen::Crew(window) = &mut self.screen else { return };
+        if window.naming { return; }
+        let Some(digest) = title::digest(&window.view.turns) else { return self.error("nothing to name the session by yet: /rename TEXT") };
+        window.naming = true;
+        let (session, before) = (window.session.clone(), window.view.title.clone());
+        let (paths, cfg) = (self.ctx.paths.clone(), self.ctx.cfg.clone());
+        self.info("naming the session…");
+        self.crew_thread(move || CrewNews::Titled { session, before, made: title::make(&paths, &cfg, &digest) });
     }
 
     /// A click only chooses: enter runs it.

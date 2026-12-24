@@ -56,7 +56,9 @@ impl Budget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Reach {
     Ordinary,
-    /// It may be a protected place.
+    /// Frag cannot tell, and nothing points to a protected place. An agent with a check of its own may judge it.
+    Unsure,
+    /// It may be a protected place, or it is a known danger.
     Doubt,
     Protected,
     /// A script that publishes, deletes or starts an agent.
@@ -252,6 +254,20 @@ impl<'a> Outside<'a> {
         Some(Self { project, closed, home, budget, inside, temp, starts, reads: false })
     }
 
+    /// The folder of the worktree of this project that a file lies in: its code is that of the project.
+    fn worktree<'p>(&self, real: &'p Path) -> Option<&'p Path> {
+        let top = real.ancestors().skip(1).find(|folder| folder.join(".git").symlink_metadata().is_ok())?;
+        let line = |file: PathBuf| {
+            let mut text = String::new();
+            fs::File::open(file).and_then(|file| file.take(4_096).read_to_string(&mut text)).ok()?;
+            Some(text.trim_end().to_owned())
+        };
+        let git = resolve(Path::new(""), Path::new(line(top.join(".git"))?.strip_prefix("gitdir: ")?))?;
+        if git.parent()? != self.project.join(".git/worktrees") { return None; }
+        // Anybody can write the first pointer, but git knows where its worktree is.
+        (resolve(Path::new(""), Path::new(&line(git.join("gitdir"))?))? == top.join(".git")).then_some(top)
+    }
+
     /// What a real path is.
     fn place(&self, real: &Path) -> Reach {
         if !self.budget.spend(300) { return Reach::Protected; }
@@ -261,6 +277,8 @@ impl<'a> Outside<'a> {
             return if named(&rest.to_string_lossy()) { Reach::Protected } else { Reach::Ordinary };
         }
         if named(&real.to_string_lossy()) { return Reach::Protected; }
+        // What runs keeps its logs there.
+        if real.starts_with("/run/user") { return if private_runtime(&real.to_string_lossy()) || suspicious(real) { Reach::Doubt } else { Reach::Unsure }; }
         if holds(real) || suspicious(real) { return Reach::Doubt; }
         let ordinary = if below(real, &self.home) {
             let parts = real.components().skip(self.home.components().count()).map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>();
@@ -284,16 +302,17 @@ impl<'a> Outside<'a> {
         if self.budget.walk(path.to_str()?) { resolve(base, path) } else { None }
     }
 
-    /// Whether it is a note in Codex's own memory or the shared one: agents are told to read them before they work.
+    /// Whether it is a note in Codex's own memory or the shared one, or a folder of the shared one: agents are told to search them before they work.
     fn memory(&self, base: &Path, text: &str) -> bool {
-        if !text.ends_with(".md") || text.split('/').any(|part| part == "..") { return false; }
+        if text.split('/').any(|part| part == "..") { return false; }
         let Some(real) = self.real(base, &self.expand_home(text)) else { return false };
         [(".codex", "memories"), (".agents", "memory")].iter().any(|(agent, notes)| {
             let folder = |path: PathBuf| resolve(Path::new(""), &path);
+            let own = *agent == ".agents";
             let (Some(agent), Some(notes)) = (folder(self.home.join(agent)), folder(self.home.join(agent).join(notes))) else { return false };
             let Ok(rest) = real.strip_prefix(&notes) else { return false };
             // A link does not make another place a memory.
-            notes.parent() == Some(&agent) && real.is_file() && real.extension().is_some_and(|end| end == "md")
+            notes.parent() == Some(&agent) && (own && real.is_dir() || text.ends_with(".md") && real.is_file() && real.extension().is_some_and(|end| end == "md"))
                 && !rest.components().any(|part| part.as_os_str().as_bytes().starts_with(b".")) && !named(&rest.to_string_lossy())
         })
     }
@@ -404,9 +423,50 @@ impl<'a> Outside<'a> {
         self.inside && Path::new(text).strip_prefix(self.project).is_ok_and(|rest| !named(&rest.to_string_lossy()))
     }
 
+    /// A line without its commands that only show notes of the memory, here or through a filter.
+    fn without_notes(&self, text: &str) -> String {
+        let Some(bare) = super::local::bare(text) else { return text.into() };
+        let bytes = text.as_bytes();
+        // `$_` is the path of the command before. The parts of a `case` and the loops of zsh are not followed here.
+        if text.contains("$_") || text.contains("${_") || text.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word, "case" | "repeat" | "foreach" | "select")) { return text.into(); }
+        // In a group or in `$(…)` its output can go on to another command.
+        if (0..bytes.len()).any(|at| bare[at] && b"({".contains(&bytes[at])) { return text.into(); }
+        let ends = |at: usize| match bytes[at] {
+            b'\n' | b';' => bare[at],
+            // Not in `>|`, `>&` and `&>`.
+            b'|' | b'&' => bare[at] && !(at > 0 && matches!(bytes[at - 1], b'>' | b'<')) && bytes.get(at + 1) != Some(&b'>'),
+            _ => false,
+        };
+        let (mut parts, mut from) = (Vec::new(), 0);
+        for at in (0..bytes.len()).filter(|at| ends(*at)) {
+            parts.push((&text[from..at], &text[at..=at]));
+            from = at + 1;
+        }
+        parts.push((&text[from..], ""));
+        let shows = |command: &str| {
+            let command = command.replace("2>/dev/null", "");
+            let mut words = command.split_whitespace();
+            let plain = command.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '\t') || "_-./~".contains(c));
+            let files = |word: &str| word.starts_with('-') || word.bytes().all(|b| b.is_ascii_digit()) || word.starts_with(['/', '~']) && self.memory(Path::new("/"), word);
+            plain && matches!(words.next(), Some("cat" | "head" | "tail" | "wc" | "ls")) && words.clone().any(|word| word.starts_with(['/', '~'])) && words.all(files)
+        };
+        let filters = |command: &str| matches!(command.split_whitespace().next(), Some("head" | "tail" | "wc" | "cut" | "grep")) && !command.contains(['>', '<', '$', '`', '(']);
+        // In a loop too. A word of a text counts as the start of one, never as its end.
+        let mut open = 0_usize;
+        parts.iter().enumerate().map(|(at, (command, end))| {
+            open += command.split(|c: char| !c.is_alphanumeric()).filter(|word| matches!(*word, "for" | "while" | "until" | "if")).count();
+            if matches!(command.split_whitespace().next(), Some("done" | "fi")) { open = open.saturating_sub(1); }
+            let mut next = at;
+            // `||` is two parts, and the one between them is empty.
+            while parts[next].1 == "|" && parts.get(next + 1).is_some_and(|(command, _)| filters(command)) { next += 1; }
+            format!("{}{end}", if open == 0 && shows(command) && parts[next].1 != "|" { " true " } else { command })
+        }).collect()
+    }
+
     /// The worst place that a line comes near to. `scripts`: files that it runs are read too.
     /// Also tells whether the line leaves the project.
     pub fn line(&self, place: &Place, text: &str, scripts: bool) -> (Reach, bool) {
+        let text = &*self.without_notes(text);
         // The whole text without any grammar first, only for names that need no context.
         if self.text(text, &[], false) == Reach::Protected { return (Reach::Protected, false); }
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
@@ -464,6 +524,18 @@ impl<'a> Outside<'a> {
         }
         worst
     }
+}
+
+/// The number of the user, as `id -u` prints it.
+fn user() -> String { unsafe { libc::getuid() }.to_string() }
+
+/// Whether a path below `/run/user` is no log: logins, sockets and what starts services lie there too.
+fn private_runtime(path: &str) -> bool {
+    let parts = path.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    let Some((name, folders)) = parts.get(3..).and_then(|parts| parts.split_last()) else { return true };
+    parts.iter().any(|part| part.starts_with('.') || part.contains(UNKNOWN))
+        || !(name.ends_with(".log") || folders.first().unwrap_or(name) == &"quickshell" && !name.contains("sock") && !name.contains(ANY))
+        || folders.iter().chain([name]).any(|part| ["gnupg", "keyring", "systemd", "ssh", "krb5", "agenix", "secret"].iter().any(|start| part.starts_with(start)))
 }
 
 /// Parts of a text that can be a path or a name.
@@ -710,6 +782,7 @@ impl Shell<'_> {
             match words[..] {
                 ["mktemp", ref options @ ..] if options.iter().all(|option| matches!(*option, "-d" | "-q" | "-u" | "--directory")) => open.push("/tmp/new"),
                 ["pwd"] => open.push("."),
+                ["id", "-u"] => open.push(&user()),
                 ["git", "rev-parse", "--show-toplevel"] => open.push(&self.outside.project.to_string_lossy()),
                 _ => open.push(&unknown),
             }
@@ -763,7 +836,9 @@ impl Shell<'_> {
             "XDG_DATA_HOME" => own("~/.local/share"),
             "XDG_STATE_HOME" => own("~/.local/state"),
             "XDG_CACHE_HOME" => own("~/.cache"),
-            "XDG_RUNTIME_DIR" | "SSH_AUTH_SOCK" => own("/run/user"),
+            "XDG_RUNTIME_DIR" => own(&format!("/run/user/{}", user())),
+            "SSH_AUTH_SOCK" => own("/run/user/ssh"),
+            "UID" | "EUID" => own(&user()),
             "CLAUDE_CONFIG_DIR" => own("~/.claude"),
             "CODEX_HOME" => own("~/.codex"),
             "GNUPGHOME" => own("~/.gnupg"),
@@ -1005,6 +1080,7 @@ impl Shell<'_> {
             let folder = &piece[..piece[..at].rfind('/').map_or(0, |at| at + 1)];
             if joins(piece) || folder.is_empty() && piece.starts_with('~') { worst = worst.max(Reach::Doubt); }
             if !folder.is_empty() { worst = worst.max(self.literal(folder, folders, named_folders)); }
+            if folder.starts_with("/run") && piece.contains(UNKNOWN) { worst = worst.max(Reach::Doubt); }
             if piece.contains(UNKNOWN) { continue; }
             *globs += 1;
             if *globs > 50 { return worst.max(Reach::Doubt); }
@@ -1039,7 +1115,8 @@ impl Shell<'_> {
             for folder in folders {
                 let Some(real) = self.outside.real(folder, &self.outside.expand_home(word)).filter(|real| real.is_file()) else { continue };
                 if !seen.insert(real.clone()) { continue; }
-                let own = real.starts_with(self.outside.project);
+                let tree = self.outside.worktree(&real);
+                let own = real.starts_with(self.outside.project) || tree.is_some();
                 if !own && !below(&real, &self.outside.home) && !self.outside.temp.iter().any(|temp| below(&real, temp)) { continue; }
                 let mut text = Vec::new();
                 let read = fs::File::open(&real).and_then(|file| file.take(MAX_SCRIPT + 1).read_to_end(&mut text));
@@ -1050,7 +1127,8 @@ impl Shell<'_> {
                 // A built program.
                 if text.contains(&0) { continue; }
                 let text = String::from_utf8_lossy(&text);
-                if self.place.scan_text(&text) == Class::Sensitive { return Reach::Sensitive; }
+                let test = real.strip_prefix(tree.unwrap_or(self.outside.project)).is_ok_and(|file| self.place.cleans_up(file, &text));
+                if !test && self.place.scan_text(&text) == Class::Sensitive { return Reach::Sensitive; }
                 if !own { worst = worst.max(self.outside.text(&text, folders, true)); }
             }
         }
@@ -1142,11 +1220,13 @@ fn program(words: &[Word], fed: bool) -> Reach {
             SHOWS.iter().any(|(program, verbs)| *program == names[at] && next.is_some_and(|next| verbs.contains(next)))
         };
         let git = names.iter().position(|name| *name == "git");
-        if begins(&names).first().is_some_and(|name| FIRST.contains(name)) || git.is_some_and(|at| git_keeps(&names[at + 1..]))
+        let whole = words.iter().map(|word| word[0].as_str()).skip(words.len() - names.len()).collect::<Vec<_>>();
+        if begins(&names).first().is_some_and(|name| FIRST.contains(name)) || git.is_some_and(|at| git_keeps(&names[at + 1..], &whole[at + 1..]))
             || !shows_words(&words) && (0..names.len()).any(|at| PROGRAMS.contains(&names[at]) && !shows(at))
             || WITH.iter().any(|(programs, with)| names.iter().position(|name| programs.contains(name)).is_some_and(|at| names[at + 1..].iter().any(|word| with.contains(word))))
             || shows_secrets(&words.iter().map(|word| word[0].as_str()).collect::<Vec<_>>()) || strikes(&names)
         { return Reach::Protected; }
+        if git.is_some_and(|at| names[at + 1..].contains(&"worktree") && names[at + 1..].iter().any(|word| word.starts_with("--f") || !word.starts_with("--") && word.starts_with('-') && word.contains('f'))) { worst = worst.max(Reach::Unsure); }
         // `| sh`: nobody sees what it runs.
         let reads = |words: &[&str]| {
             let options = words.iter().take_while(|word| word.starts_with('-')).collect::<Vec<_>>();
@@ -1232,11 +1312,14 @@ fn strikes(names: &[&str]) -> bool {
 }
 
 /// Whether git changes its settings, another repository or something it cannot bring back.
-fn git_keeps(words: &[&str]) -> bool {
+/// `whole`: the same words with the folders of their paths.
+fn git_keeps(words: &[&str], whole: &[&str]) -> bool {
     let mut at = 0;
     while let Some(word) = words.get(at).filter(|word| word.starts_with('-')) {
-        if *word == "-c" || word.starts_with("--config-env") || word.starts_with("--exec-path") { return true; }
-        at += if matches!(*word, "-C" | "--git-dir" | "--work-tree" | "--namespace") { 2 } else { 1 };
+        let harmless = |set: &&str| set.split_once('=').is_some_and(|(name, value)| matches!(name, "commit.gpgsign" | "tag.gpgsign" | "user.name" | "user.email" | "color.ui")
+            && value.chars().all(|c| c.is_ascii_alphanumeric() || "_-.@".contains(c)));
+        if *word == "-c" && !whole.get(at + 1).is_some_and(harmless) || word.starts_with("--config-env") || word.starts_with("--exec-path") { return true; }
+        at += if matches!(*word, "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace") { 2 } else { 1 };
     }
     let Some((verb, rest)) = words.get(at..).and_then(|words| words.split_first()) else { return false };
     let has = |options: &[&str]| rest.iter().any(|word| options.contains(word));
@@ -1245,7 +1328,8 @@ fn git_keeps(words: &[&str]) -> bool {
         "config" => !has(&["--get", "--get-all", "--list", "-l"]),
         "branch" | "tag" => has(&["-d", "-D", "--delete", "-f", "--force", "-M", "-C"]),
         "switch" => has(&["-f", "--force", "--discard-changes", "-C", "--force-create"]),
-        "worktree" => has(&["remove", "prune", "-f", "--force"]),
+        // What it takes away by force is not judged here (`program`). Else git keeps all that is not committed.
+        "worktree" => false,
         "fetch" | "pull" | "clone" => rest.iter().any(|word| word.starts_with("--upload-pack") || *word == "-u" || word.contains("ext::")),
         verb => GIT.contains(&verb) || verb.contains(UNKNOWN),
     }

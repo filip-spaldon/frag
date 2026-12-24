@@ -1224,6 +1224,52 @@ fn usage_of_every_agent_opens_over_the_crew() {
 }
 
 #[test]
+fn rename_takes_a_text_or_a_name_made_of_the_content() {
+    let mut c = crew();
+    let title = |c: &Crew| c.runner.session(&c.sid).unwrap().title;
+    let waits = |c: &mut Crew, done: &dyn Fn(&Crew) -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done(c) { assert!(Instant::now() < end, "{:?}", c.f.app.msg.as_ref().map(|m| &m.text)); std::thread::sleep(Duration::from_millis(20)); c.f.app.tick_crew(); }
+    };
+    let said = |c: &Crew, text: &str| c.f.app.msg.as_ref().is_some_and(|m| m.text.contains(text));
+    let model = |c: &mut Crew, script: &str| {
+        c.f.app.ctx.cfg.memory.llm_command = ["sh", "-c", script].map(String::from).to_vec();
+        c.f.app.ctx.cfg.memory.llm_fallback_command.clear();
+    };
+    type_str(&mut c.f.app, "/rename Omni  PR 19");
+    c.key(KeyCode::Enter);
+    assert_eq!(title(&c), "Omni PR 19");
+    assert!(c.see(100, 30).contains("Omni PR 19 · default · auto") && line(&c).is_empty());
+    // The model gets the conversation, and only its first line counts.
+    model(&mut c, "grep -q 'User: add the button' && printf '\"Button page.\"\\nbecause\\n'");
+    type_str(&mut c.f.app, "/rename");
+    c.key(KeyCode::Enter);
+    waits(&mut c, &|c| title(c) == "Button page");
+    assert!(c.see(100, 30).contains("Button page · default"));
+    c.told_nothing();
+    // A name the user gave meanwhile stays.
+    model(&mut c, "cat >/dev/null; sleep 0.5; echo late");
+    type_str(&mut c.f.app, "/rename ");
+    c.key(KeyCode::Enter);
+    type_str(&mut c.f.app, "/rename mine");
+    c.key(KeyCode::Enter);
+    waits(&mut c, &|c| matches!(&c.f.app.screen, Screen::Crew(window) if !window.naming));
+    assert_eq!(title(&c), "mine");
+    model(&mut c, "cat >/dev/null; sleep 0.3; echo made");
+    c.f.app.ctx.store.conn.execute("UPDATE sessions SET named=0 WHERE id=?1", [&c.sid]).unwrap();
+    type_str(&mut c.f.app, "/rename ");
+    c.key(KeyCode::Enter);
+    c.f.app.ctx.store.conn.execute("UPDATE sessions SET title='of the agent' WHERE id=?1", [&c.sid]).unwrap();
+    waits(&mut c, &|c| title(c) == "made");
+    c.runner.rename_session(&c.sid, "mine").unwrap();
+    model(&mut c, "exit 3");
+    type_str(&mut c.f.app, "/rename");
+    c.key(KeyCode::Enter);
+    waits(&mut c, &|c| said(c, "the session keeps its name"));
+    assert_eq!(title(&c), "mine");
+}
+
+#[test]
 fn the_keys_stand_at_the_bottom_and_the_line_apart() {
     let mut c = crew();
     c.asks_for("executor", "cargo install --path .", false);
@@ -1450,7 +1496,7 @@ fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
     c.key(KeyCode::Enter);
     assert_eq!(c.told(), run("status"));
     type_str(&mut c.f.app, "/re");
-    c.key(KeyCode::Up);
+    c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
     assert_eq!(c.told(), run("revert"));
     type_str(&mut c.f.app, "/st");
@@ -1475,7 +1521,7 @@ fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
 fn a_choice_stays_on_its_entry_when_the_list_changes() {
     let mut c = with_skills(&["revert"]);
     type_str(&mut c.f.app, "/re");
-    c.key(KeyCode::Up);
+    c.key(KeyCode::Down);
     save(&c, None, json!({"coordinator_commands": [{"name": "release", "about": "new"}, {"name": "revert", "about": "a skill"}]}));
     assert!(c.see(80, 24).contains("/release"));
     c.key(KeyCode::Enter);
@@ -1830,7 +1876,7 @@ fn screens() {
     shoot(&mut c, "chat", 100, 22);
     save(&c, None, json!({"coordinator_commands": [{"name": "review", "about": "Review the diff for bugs and risks"}, {"name": "release", "about": "Prepare changelog and release notes"}]}));
     c.press('/');
-    shoot(&mut c, "commands", 100, 26);
+    shoot(&mut c, "commands", 100, 27);
     c.key(KeyCode::Esc);
     c.key(KeyCode::Backspace);
     for folder in ["src", "test"] { std::fs::create_dir_all(c.folder.join(folder)).unwrap(); }

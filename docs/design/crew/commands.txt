@@ -16,6 +16,7 @@
    /changes  Show files changed by the crew
    /usage    Show the limits and the usage of every agent
    /context  Show how full the context of every role is, and make room
+   /rename   Rename the session; without a text a model names it by its content
    /stop     Stop the running turn and drop waiting messages
    /review   Review the diff for bugs and risks
    /release  Prepare changelog and release notes

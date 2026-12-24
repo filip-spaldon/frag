@@ -1289,6 +1289,10 @@ impl Store {
     }
 
     /// Marks a session title as given by the user in frag: segments no longer change it.
+    pub fn is_named(&self, session_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT named FROM sessions WHERE id=?1", [session_id], |row| row.get(0))?)
+    }
+
     pub fn set_named(&self, session_id: &str) -> Result<()> {
         self.conn.execute("UPDATE sessions SET named=1 WHERE id=?1", [session_id])?;
         Ok(())

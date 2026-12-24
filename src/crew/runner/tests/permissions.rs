@@ -452,6 +452,22 @@ fn a_skill_is_left_to_the_check_of_claude_in_auto_only() {
     assert!(asks(&mut crew, OwnedKind::Skill("own".into())));
 }
 
+/// What frag cannot tell from a protected place is judged by Claude in auto, as outside frag. The others have no such check.
+#[test]
+fn what_frag_cannot_tell_is_left_to_claude_only() {
+    for (agent, mode, asked) in [(AgentKind::Claude, Mode::Auto, false), (AgentKind::Claude, Mode::Ask, true), (AgentKind::Codex, Mode::Auto, true), (AgentKind::Agy, Mode::Auto, true)] {
+        let mut def = crew_without_checks(mode);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        let line = "f=$(ls -t /run/user/$(id -u)/app/log.log | head -1); tail -n 300 \"$f\"";
+        assert_eq!(asks(&mut crew, command(line)), asked, "{agent:?} {mode:?}");
+        if asked { crew.deny("no"); } else { assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Agent)); }
+        // A key is no question of doubt.
+        assert!(asks(&mut crew, command("cat ~/.ssh/id_ed25519; app")), "{agent:?} {mode:?}");
+        crew.deny("no");
+    }
+}
+
 /// The folders of a build come back with the next one, but only Claude looks at what it deletes.
 #[test]
 fn deleting_a_build_folder_is_left_to_claude_only() {

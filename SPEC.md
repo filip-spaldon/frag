@@ -1333,7 +1333,9 @@ foreign servers, so Agy roles keep their native servers.
   after 3 s (Claude gives up after 4), gets `ask`, also while frag waits for another reply of Claude. A decision
   holds for one call: the same id, tool, whole input and subagent (`can_use_tool` binds its own `agent_id` with no fallback to the hook's). Anything else is a new request.
 - A command frag cannot judge in `auto` (`Verdict::Agent`): Codex runs it in its sandbox; Claude's own check
-  decides, and what it gives back is a card; in Agy it is a card.
+  decides, and what it gives back is a card; in Agy it is a card. For Claude with full access that includes a command that is `Protected` only
+  because frag cannot tell (`policy::unsure`, `Reach::Unsure`): `git worktree remove --force`, and logs below `/run/user`.
+  Every other doubt, such as a hidden path, an upload or a pipe into a shell, stays a card.
 - A Codex request with a reason is to run outside the sandbox. What frag's policy would allow by its text alone is
   then judged as something unknown: a card, outside `bypass`. Three exceptions in `auto`: commands that only look or read, with
   programs no file of the project can change; tests and builds of the project (`policy::only_builds`: cargo, npm, go, make, just,
@@ -1517,12 +1519,15 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   what that one still says belongs to its own last turn. While background tasks of the role run, the next turn waits for them,
   and one notice names them: stop them or wait.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
-  crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/stop`) and then the live skills of the
+  crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/rename`, `/stop`) and then the live skills of the
   Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
   closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
   only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
-  changes view, `/roles` the roles (next point), `/usage` the usage of every agent that is turned on, `/context` how full the context of each role is, and `/stop` stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
+  changes view, `/roles` the roles (next point), `/usage` the usage of every agent that is turned on, `/context` how full the context of each role is, `/rename TEXT` gives the session that title, and `/stop` stops. `/rename` alone
+  lets the model of the memory (`[memory] llm_command`, then the fallback) make a title of 2 to 6 key words from the first turn and the last five
+  (`src/crew/title.rs`: 500 characters of each text, without secrets, at most 60 characters of title); if it fails, or the user names the session
+  meanwhile, the title stays. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
   while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads (Claude:
   `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
   `.agents/skills` of the project; Agy: also its `config/skills.json`), run once
@@ -1693,17 +1698,17 @@ Every running item is one host process of its own (`src/host/`), detached from t
     outside the project) go to the check of the agent itself: Claude decides, Codex runs it in its sandbox, Agy has no such check, so
     there it is a card. An edit outside by Codex or Agy runs without a card only if the recorder can bring back every file of it.
     `Protected` is always a card: private places, keys and logins, what the agents and frag keep, files that start programs, accounts,
-    the system, unknown tools, and what frag cannot tell from these. `Sensitive` (publishing, deleting, starting an agent) is one too. In the other modes
+    the system, unknown tools, and what frag cannot tell from these (but `policy::unsure` with Claude). `Sensitive` (publishing, deleting, starting an agent) is one too. In the other modes
     all of these are cards as before. A role that only reads or tests gets the same freedom to look around in `auto` and `bypass`:
     a `Look` or `ReadOutside` that is a file read, or a line of only the programs in `only_looks` (`ls`, `cat`, `grep`, `ps`, …),
     which no file of a project can turn into something else.
   - **Syntax checks** (`node --check`, `bash -n`) of project files are project commands, also for a role that only runs tests.
-  - **Notes of agents**: Markdown files in `~/.codex/memories` and `~/.agents/memory` count as an ordinary read, because agents
-    are told to read them before they work. Writing them, links out of there and all else in those homes stay closed.
+  - **Notes of agents**: Markdown files in `~/.codex/memories` and `~/.agents/memory`, and the folders of the latter, count as an ordinary read,
+    because agents are told to search them before they work; also as one command of a longer line (`cat`, `head`, `tail`, `wc`, `ls`, piped only into a filter). Writing them, links out of there and all else in those homes stay closed.
   - **Reading outside**: a search counts with all it can find (at most 20,000 entries are looked at); one that could reach a login file is
     a card. Git shows another repository without a question only if its settings, hooks and inner repositories start nothing.
   - **Local work** (`Local`, `src/crew/policy/local.rs`), allowed only in `auto`: a new branch from where the project stands, `chmod +x` of project files, a look
-    beside project work. Changing the branch, `git stash`, reading with `gh`, and `rm -r` of a folder that `.gitignore` names and git
+    beside project work. Changing the branch, `git stash`, reading with `gh` (`view`, `list`, `diff`, `search`, `api` without a method or fields; with known options only, also in a loop over numbers or in `$(…)`, but not in a script), and `rm -r` of a folder that `.gitignore` names and git
     does not track go to Claude's own check; with Codex and Agy every `rm` is a card. Messages of `git commit|tag|merge`
     are no commands, if the whole line is plain git work that cannot run them.
   - **Budget**: a request has one budget of steps, bytes and folder entries. Once it is spent, or nested too deep, it is `Protected`.
@@ -1748,7 +1753,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     small grammar accepts is kept out of the word scan. A command with a rejected script is
     scanned whole and is at least `Outside`.
     A **script** is read first (up to 32 KiB, more is `Unclear`; a built program is not): publishing, deleting or
-    starting an agent in its text makes it `Sensitive`, and so do such words behind it; a path outside makes it
+    starting an agent in its text makes it `Sensitive` (but not the names of methods and fields and the delete words in a test file of the project, `without_names`; a git worktree of the project counts as the project here), and so do such words behind it; a path outside makes it
     `Outside`, also behind a link. One that an earlier command of the line may write is `Unclear`. In a crew of the home folder, where nearly every file is in the "project", a script stays `Unclear`.
     `$?` may stand in a word that `echo` prints.
   - **Everything else** is at best `Unclear`. A deliberately crude word scan, blind to quoting, can only

@@ -38,7 +38,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
     project, with diffs and undo. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
-  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/stop`) and the Coordinator's skills.
+  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/rename`, `/stop`) and the Coordinator's skills.
+    `/rename TEXT` names the session; `/rename` alone lets a model name it with a few key words.
   - `@` names a skill, a file or a folder anywhere in a message, with a list and `tab` completion. `ctrl+v` adds an image
     from the clipboard; terminals with kitty graphics show it below the message.
   - A role that works shows what it does now, with a small animation. A question shows the start of a long command and its
@@ -105,6 +106,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - Private sessions of a team folder stay out of other sessions' searches, and their search words never go to the server.
 - Note search in a team workspace no longer returns shared sessions as notes.
 - `frag watch` shares new sessions of a team folder like the window does.
+- After an agent closed or was left, `shift+tab` and capital letters work again in frag's own window in terminals such as herdr.
+- A crew in `auto` no longer asks for reading GitHub with `gh` in loops and longer lines, searching the shared notes,
+  running tests that clean up behind them, removing empty folders and, with Claude, its own git worktrees. Publishing, deleting files and logins still ask.
 - CI runs on pushes to `dev` and by hand, and a newer push cancels the older run.
 
 ## v0.10.0-beta.1 (2026-12-16)

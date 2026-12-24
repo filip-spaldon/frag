@@ -128,11 +128,11 @@ changes, `/` the commands and the Coordinator's skills.
 |---|---|
 | Ask | before edits and commands |
 | Edits | before everything but edits in the project |
-| Auto (default) | when a step is doubtful |
+| Auto (default) | before what is dangerous: deleting, publishing, logins, the system |
 | Plan | never edits; reads and proposes |
 | Bypass | never; must be confirmed |
 
-A question from any role appears in the window: once, until the crew ends, or no with a reason. Allow
+A question from any role appears in the window: once, until the crew ends (not in Auto), or no with a reason. Allow
 rules you gave Codex or Agy yourself apply before frag is asked; `frag doctor` lists them.
 
 **Changes.** In a git project the crew works on your current branch, also with uncommitted changes,

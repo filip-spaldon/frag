@@ -658,7 +658,7 @@ job stands there beside frag's status.
   `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
   or is on its way goes on in its order.
 - A question of a role is a card above the line: who wants what, then dim at most two rows of the command and of the reason, then
-  the keys as buttons, each part apart. How many rows are hidden always shows; `enter` shows the whole question, which takes the same keys. It is answered with `1` once, `2` until the crew ends, `3`
+  the keys as buttons, each part apart. How many rows are hidden always shows; `enter` shows the whole question, which takes the same keys. It is answered with `1` once, `2` until the crew ends (not in Auto), `3`
   no with a reason. A digit counts only on an empty line and from 300 ms after the card appeared; pasted text never does.
   A click on a card's key answers only the card it was pressed on. A reason belongs to its question: when that got its
   answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
@@ -1333,9 +1333,8 @@ foreign servers, so Agy roles keep their native servers.
   after 3 s (Claude gives up after 4), gets `ask`, also while frag waits for another reply of Claude. A decision
   holds for one call: the same id, tool, whole input and subagent (`can_use_tool` binds its own `agent_id` with no fallback to the hook's). Anything else is a new request.
 - A command frag cannot judge in `auto` (`Verdict::Agent`): Codex runs it in its sandbox; Claude's own check
-  decides, and what it gives back is a card; in Agy it is a card. For Claude with full access that includes a command that is `Protected` only
-  because frag cannot tell (`policy::unsure`, `Reach::Unsure`): `git worktree remove --force`, and logs below `/run/user`.
-  Every other doubt, such as a hidden path, an upload or a pipe into a shell, stays a card.
+  decides, and what it gives back is a card; in Agy it is a card. For Claude with full access that includes all that would be a card and is not
+  on the fixed list (`policy::left_to_claude`, see the permission policy).
 - A Codex request with a reason is to run outside the sandbox. What frag's policy would allow by its text alone is
   then judged as something unknown: a card, outside `bypass`. Three exceptions in `auto`: commands that only look or read, with
   programs no file of the project can change; tests and builds of the project (`policy::only_builds`: cargo, npm, go, make, just,
@@ -1471,7 +1470,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   second try of a Codex call, which uses up the yes to the first. A request frag does not know is a card for
   one time in every mode, also in Bypass. The answer to a card goes through the present mode again, and a new mode withdraws the
   cards it forbids, with a line in the log. A card is answered once, for the crew,
-  or with no and a reason. "For the crew" means the same command in the same folder, or edits of files in the same folder, of
+  or with no and a reason. In `auto` there is no answer for the crew: what is still asked there may never pass by itself. "For the crew" means the same command in the same folder, or edits of files in the same folder, of
   this role with this agent. It is kept with the crew (`crews.runtime_json`), so it outlives a pause and the end of the
   process, and it ends with the crew, when the role gets another agent or access or is turned off, and when the crew gets a
   stricter mode (from strict to free: plan, ask, edits, auto, bypass). An entry that cannot be read allows nothing. It never
@@ -1698,20 +1697,27 @@ Every running item is one host process of its own (`src/host/`), detached from t
     outside the project) go to the check of the agent itself: Claude decides, Codex runs it in its sandbox, Agy has no such check, so
     there it is a card. An edit outside by Codex or Agy runs without a card only if the recorder can bring back every file of it.
     `Protected` is always a card: private places, keys and logins, what the agents and frag keep, files that start programs, accounts,
-    the system, unknown tools, and what frag cannot tell from these (but `policy::unsure` with Claude). `Sensitive` (publishing, deleting, starting an agent) is one too. In the other modes
-    all of these are cards as before. A role that only reads or tests gets the same freedom to look around in `auto` and `bypass`:
+    the system, unknown tools, and what frag cannot tell from these. `Sensitive` (publishing, deleting, starting an agent) is one too. For a role of Claude
+    with full access only the fixed list below makes a card of the two. In the other modes all of these are cards as before. A role that only reads or tests gets the same freedom to look around in `auto` and `bypass`:
     a `Look` or `ReadOutside` that is a file read, or a line of only the programs in `only_looks` (`ls`, `cat`, `grep`, `ps`, …),
     which no file of a project can turn into something else.
   - **Syntax checks** (`node --check`, `bash -n`) of project files are project commands, also for a role that only runs tests.
   - **Notes of agents**: Markdown files in `~/.codex/memories` and `~/.agents/memory`, and the folders of the latter, count as an ordinary read,
     because agents are told to search them before they work; also as one command of a longer line (`cat`, `head`, `tail`, `wc`, `ls`, piped only into a filter). Writing them, links out of there and all else in those homes stay closed.
     The long outputs Claude stores for the sessions of the project (`~/.claude/projects/<project>/<session>/tool-results/*.txt|json`) are an ordinary read too.
-  - **In other words** (`src/crew/policy/simpler.rs`), only for a role of Claude with full access in `auto`: a line that would be a card is judged again
-    with its fixed variables replaced by their values, a stored output as a plain file, and without each `rm` that only takes away what the crew
-    made. If nothing speaks against that, Claude's own check decides about the line as it is; frag never allows it by itself. The crew made a file or
-    folder outside the project if it is not there yet when the line is judged (and the line moves and links nothing), or if it and all that is in it
-    came to be and was last changed only while commands of the crew ran that name it or its folder. The time a question waits does not count, nor a
-    command that only looks, a subagent, or one of more than 15 minutes. Every other `rm` stays a card.
+  - **The fixed list** (`src/crew/policy/danger.rs`), only for a role of Claude with full access in `auto`: a command, read or edit that would be a card
+    is one only if frag finds something of this list in it. All else goes to Claude's own check, which sees the line as it is and knows the conversation;
+    frag never allows it by itself. The list: deleting files (but one file of the project with `rm`), deleting in a database, throwing away work in
+    git (`reset --hard`, `checkout` and `restore` of files, `clean`, `stash drop`, `branch -D`), publishing or acting with an account (`git push`, writes with
+    `gh`, `publish`, data sent to an address outside), logins and what shows them, changing what the agents and frag keep or what starts programs by
+    itself, the system and other machines, starting an agent, typing into another terminal, running code from the network, and a line that cannot be
+    read to its end. frag looks at each command of the line, behind wrappers, in `sh -c`, here-documents and in the text of the scripts it runs. The project's
+    own scripts may clean up in the project and in temporary folders. Reading settings and transcripts of the agents is no question; logins among them are one.
+  - **In other words** (`src/crew/policy/simpler.rs`): before that, fixed variables get their values, a stored output counts as a plain file, and each `rm` that
+    only takes away what the crew made is left out. The crew made a file or folder outside the project if it is not there yet when the line is judged
+    (and the line moves and links nothing), or if it and all that is in it came to be and was last changed only while commands of the crew ran that name
+    it or its folder. The time a question waits does not count, nor a command that only looks, a subagent, or one of more than 15 minutes. Every other
+    `rm -r` stays a card.
   - **Code of others**: in `auto` a line that brings the code of a pull request here (`git fetch … pull/N/head`, `gh pr checkout`, `gh pr diff | git apply`), or
     fetches from an address instead of a remote, is a card that says so, for every agent, once for each pull request in a turn. Later commands may run that code, and
     no check can tell who wrote it. Reading a pull request (`gh pr diff`, `view`) asks nothing.

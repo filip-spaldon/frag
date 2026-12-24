@@ -27,14 +27,16 @@ sessions over. Update `frag-server` first, then join each workspace again.
   Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
   your language, and the roles as lines with status, time and tokens; `enter` shows the details.
   - Five modes with the same meaning in every agent: Ask, Edits, Auto, Plan, Bypass. A question of any role is a card in
-    the window: once, until the crew ends, or no with a reason. In Auto a role runs the scripts of the project without a
+    the window: once, until the crew ends (not in Auto), or no with a reason. In Auto a role runs the scripts of the project without a
     question, unless their text publishes, deletes or starts an agent. What was refused or failed stays listed until it is solved.
     It judges ordinary work outside the project itself, and looking at processes and ports or reading ordinary files needs no
     question. Publishing, deleting, starting an agent, private folders, keys, the agents' own configs, files that start programs,
     accounts, showing secrets, typing into other terminals, downloaded code and the system always ask. Codex runs the tests
     and builds of the project outside its sandbox without a question when they need it. A Coordinator or role of Claude removes scratch
     files that the crew itself made, and reads its own stored outputs, without a question. Bringing in the code of a pull request asks once,
-    before anything can run it. Roles that only read or test may look
+    before anything can run it. A Claude role in Auto asks you only about a fixed list (deleting, throwing away git work, publishing,
+    logins, agents' homes and startup files, the system, other machines, agents, other terminals, code from the network);
+    Claude's own check judges the rest. Roles that only read or test may look
     around outside the project too.
   - `c` shows what the crew changed: from git in a git project, else from frag's own record, also for files outside the
     project, with diffs and undo. The crew works on the current branch.

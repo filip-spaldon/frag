@@ -4,7 +4,7 @@ fn set(name: &str, role: Option<RoleDef>) -> Command { Command::SetRole { name: 
 
 #[test]
 fn another_agent_gets_a_new_session_with_a_seed() {
-    let mut crew = Crew::new();
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
     let line = || command("cargo install --path .");
     crew.agents.turn(COORDINATOR, [give("executor", "install it")]);
     crew.agents.turn("executor", [Step::Ask(line(), vec![report("done", "Installed 1.0."), done("")])]);

@@ -168,7 +168,8 @@ impl Runner {
         }
         let grants = if escalated { Vec::new() } else { self.grants(&request) };
         let agent = self.agent(role);
-        let granted = !grants.is_empty() && self.runtime.grants.get(role).and_then(|agents| agents.get(&agent))
+        // What was allowed for the crew in a stricter mode is asked again in `auto`, which asks only about what may never pass by itself.
+        let granted = self.def.mode != Mode::Auto && !grants.is_empty() && self.runtime.grants.get(role).and_then(|agents| agents.get(&agent))
             .is_some_and(|allowed| grants.iter().all(|grant| allowed.contains(grant)));
         // Neither the policy nor the agent's check can tell who wrote what later commands run.
         let foreign = matches!(verdict, Verdict::Allow | Verdict::Agent) && !granted && self.def.mode == Mode::Auto && !self.new_code(role, &request).is_empty();
@@ -210,8 +211,8 @@ impl Runner {
             // The user decided so on 2026-12-23: a question at each run of the tests is one too many.
             Verdict::Allow if escalated && self.def.mode == Mode::Auto && policy::only_builds(&known) => Verdict::Allow,
             Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
-            // Claude judges in `auto` what frag cannot tell, as it does outside frag. The others have no check that could.
-            Verdict::Card if self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude && (policy::unsure(&known) || policy::plain_in_other_words(&known, &|path| self.made(path, runs.get_or_init(|| self.runs())))) => Verdict::Agent,
+            // Claude judges in `auto` all that is not on the fixed list, as it does outside frag. The others have no check that could.
+            Verdict::Card if !escalated && self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude && policy::left_to_claude(&known, &|path| self.made(path, runs.get_or_init(|| self.runs()))) => Verdict::Agent,
             // Only Claude judges what is deleted.
             Verdict::Agent if self.agent(role) != AgentKind::Claude && policy::removes(&known) => Verdict::Card,
             verdict => verdict,
@@ -277,7 +278,8 @@ impl Runner {
     fn ask(&mut self, role: &str, id: &str, request: OwnedRequest, escalated: bool) -> Result<()> {
         if self.live(role).turn.is_none() { return Ok(()); }
         let (turn, what) = (self.turn_id(role), describe(&request));
-        let lasting = !escalated && !self.grants(&request).is_empty();
+        // In `auto` only what may never pass by itself is a question, so a yes counts once.
+        let lasting = !escalated && self.def.mode != Mode::Auto && !self.grants(&request).is_empty();
         let mut shown = request.clone();
         let code: Vec<String> = self.new_code(role, &request).into_iter().map(|code| if code.bytes().all(|b| b.is_ascii_digit()) { format!("#{code}") } else if code == what { "a number only the shell knows".into() } else { code }).collect();
         if !code.is_empty() {

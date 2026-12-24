@@ -82,7 +82,7 @@ fn asks(crew: &mut Crew, kind: OwnedKind) -> bool {
 #[test]
 fn an_answer_for_the_crew_holds_for_the_same_command_of_the_same_role() {
     let line = || command("cargo install --path .");
-    let mut crew = Crew::new();
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
     assert!(asks(&mut crew, line()));
     crew.allow(Scope::Once);
     assert!(asks(&mut crew, line()));
@@ -99,7 +99,7 @@ fn an_answer_for_the_crew_holds_for_the_same_command_of_the_same_role() {
     crew.tell(Command::Mode(Mode::Plan));
     assert!(!asks(&mut crew, line()));
     assert!(matches!(crew.agents.world().decisions.last(), Some(agents::Decision::Deny { .. })));
-    crew.tell(Command::Mode(Mode::Auto));
+    crew.tell(Command::Mode(Mode::Edits));
     assert!(asks(&mut crew, line()), "a stricter mode ended it");
     crew.allow(Scope::Crew);
     crew.tell(Command::Finish);
@@ -132,18 +132,18 @@ fn an_answer_for_the_crew_outlives_its_process() {
 fn a_changed_role_or_a_stricter_mode_ends_what_was_allowed() {
     let line = || command("cargo install --path .");
     let changed = |change: fn(&mut RoleDef)| {
-        let mut role = crew_without_checks(Mode::Auto).roles.remove("executor").unwrap();
+        let mut role = crew_without_checks(Mode::Edits).roles.remove("executor").unwrap();
         change(&mut role);
         Command::SetRole { name: "executor".into(), role: Some(role) }
     };
     for (what, command, ends) in [
         ("job", changed(|role| role.job.push_str(" Be brief.")), false),
-        ("less strict", Command::Mode(Mode::Bypass), false),
+        ("less strict", Command::Mode(Mode::Auto), false),
         ("agent", changed(|role| role.agent = AgentKind::Claude), true),
         ("access", changed(|role| role.access = crate::crew::def::Access::Tests), true),
-        ("stricter", Command::Mode(Mode::Edits), true),
+        ("stricter", Command::Mode(Mode::Ask), true),
     ] {
-        let mut crew = Crew::new();
+        let mut crew = Crew::with(crew_without_checks(Mode::Edits));
         crew.agents.turn(COORDINATOR, [give("executor", "install it")]);
         crew.agents.turn("executor", [Step::Ask(line(), vec![report("done", "ok"), done("")])]);
         crew.agents.turn(COORDINATOR, [done("ok")]);
@@ -160,7 +160,7 @@ fn an_allowance_that_cannot_be_read_is_none() {
     let line = || command("cargo install --path .");
     for broken in [json!(7), json!({"coordinator": {"gemini": [], "claude": [{"everything": true}, 3]}}),
         json!({"coordinator": {"claude": [{"command": {"line": "cargo install --path ."}}, {"command": {"line": "cargo install --path .", "cwd": "/", "all": 1}}]}})] {
-        let mut crew = Crew::new();
+        let mut crew = Crew::with(crew_without_checks(Mode::Edits));
         assert!(asks(&mut crew, line()));
         crew.allow(Scope::Crew);
         crew.kill();
@@ -251,6 +251,7 @@ fn what_leaves_the_sandbox_is_not_judged_by_its_text() {
     let lasting = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
     assert!(crew.refused(lasting).contains("once"));
     crew.allow(Scope::Once);
+    crew.tell(Command::Mode(Mode::Edits));
     // The answer for the crew was about the command in the sandbox.
     assert!(asks(&mut crew, command("cargo install x")));
     crew.allow(Scope::Crew);
@@ -409,7 +410,7 @@ fn edits_outside_the_project_are_quiet_in_auto_where_something_stands_behind_the
             if agent != AgentKind::Claude { crew.deny("no"); }
         }
         // What is protected asks with every agent.
-        for path in ["../.bashrc", "../.ssh/config", "../.config/hypr/keys.conf", "../.config/autostart/x.desktop", "api_token.txt"] {
+        for path in ["../.bashrc", "../.ssh/config", "../.config/autostart/x.desktop", "api_token.txt"] {
             assert!(asks(&mut crew, edit(&[path])), "{agent:?} {path}");
             crew.deny("no");
         }
@@ -565,19 +566,67 @@ fn plain_reading_outside_the_project_is_quiet_in_auto_with_every_agent() {
         def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
         let mut crew = Crew::with(def);
         let home = crew.paths.home.clone();
-        fs::create_dir_all(home.join("notes")).unwrap();
+        for folder in ["notes", ".ssh"] { fs::create_dir_all(home.join(folder)).unwrap(); }
         fs::write(home.join("notes/a.md"), "a\n").unwrap();
         for kind in [command("cat ~/notes/a.md | head -3"), command("ls ~/notes; ps aux | grep node"), OwnedKind::Read(home.join("notes/a.md")), OwnedKind::Read(home.join("notes"))] {
             assert!(!asks(&mut crew, kind.clone()), "{agent:?} {kind:?}");
             assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{agent:?} {kind:?}");
         }
-        for kind in [command("cat ~/.ssh/id"), command("grep -r x ~"), OwnedKind::Read(home.join(".ssh/id")), OwnedKind::Read(home.clone())] {
+        for kind in [command("cat ~/.ssh/id"), command("grep -r token ~"), OwnedKind::Read(home.join(".ssh/id")), OwnedKind::Read(home.clone())] {
             assert!(asks(&mut crew, kind.clone()), "{agent:?} {kind:?}");
             crew.deny("no");
         }
         crew.tell(Command::Mode(Mode::Edits));
         assert!(asks(&mut crew, OwnedKind::Read(home.join("notes/a.md"))), "{agent:?}");
         crew.deny("no");
+    }
+}
+
+/// Only what is on the fixed list is a question for a role of Claude in auto, and a yes counts once. The other agents have no
+/// check of their own for the rest.
+#[test]
+fn auto_asks_claude_only_about_a_fixed_list_and_every_time() {
+    let setup = |agent, mode| {
+        let mut def = crew_without_checks(mode);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let crew = Crew::with(def);
+        for (file, text) in [(".config/app/x.conf", "a=1\n"), ("Work/run.sh", "echo done\n")] {
+            let file = crew.paths.home.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        crew
+    };
+    let quiet = ["sed -i s/a=1/a=2/ ~/.config/app/x.conf", "W=$(ls ~/Work); echo $W | xargs -n1 echo; bash ~/Work/run.sh", "mkdir -p ~/.config/app/new && cp ~/.config/app/x.conf ~/.config/app/new/"];
+    let mut crew = setup(AgentKind::Claude, Mode::Auto);
+    for line in quiet {
+        assert!(!asks(&mut crew, command(line)), "{line}");
+        assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Agent), "{line}");
+    }
+    for path in [".config/app/x.conf", ".config/app/y.conf"] {
+        let path = crew.paths.home.join(path);
+        for kind in [OwnedKind::Read(path.clone()), OwnedKind::Edit(vec![path])] { assert!(!asks(&mut crew, kind.clone()), "{kind:?}"); }
+    }
+    for line in ["git push", "rm -r ~/Work", "cat ~/.ssh/id", "echo x >> ~/.bashrc", "claude -p x", "sudo ls"] {
+        for _ in 0..2 {
+            assert!(asks(&mut crew, command(line)), "{line}");
+            assert!(matches!(db::cards(&crew.store.conn, &crew.session).unwrap()[..], [(_, _, Card::Permission { lasting: false, .. })]), "{line}");
+            let request = crew.card().0;
+            assert!(crew.refused(Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew }).contains("once"), "{line}");
+            crew.allow(Scope::Once);
+        }
+    }
+    // Nor does a yes for the crew from another mode.
+    let mut crew = setup(AgentKind::Claude, Mode::Edits);
+    assert!(asks(&mut crew, command("git push origin main")));
+    crew.allow(Scope::Crew);
+    assert!(!asks(&mut crew, command("git push origin main")));
+    crew.tell(Command::Mode(Mode::Auto));
+    assert!(asks(&mut crew, command("git push origin main")));
+    crew.allow(Scope::Once);
+    for (agent, mode) in [(AgentKind::Codex, Mode::Auto), (AgentKind::Agy, Mode::Auto), (AgentKind::Claude, Mode::Edits), (AgentKind::Claude, Mode::Ask)] {
+        let mut crew = setup(agent, mode);
+        for line in [quiet[0], quiet[2]] { assert!(asks(&mut crew, command(line)), "{agent:?} {mode:?} {line}"); crew.deny("no"); }
     }
 }
 
@@ -757,7 +806,7 @@ fn only_a_whole_turn_goes_on_after_a_refusal() {
 #[test]
 fn review_26b_stop_withdraws_permission_before_a_queued_answer() {
     let line = || command("cargo install x");
-    let mut crew = Crew::new();
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
     assert!(asks(&mut crew, line()));
     let (request, ..) = crew.card();
     db::send(&crew.store.conn, &crew.session, &Command::Stop).unwrap();
@@ -771,7 +820,7 @@ fn review_26b_stop_withdraws_permission_before_a_queued_answer() {
 #[test]
 fn review_26b_uncommitted_permission_outcome_stays_unknown() {
     let line = || command("cargo install x");
-    let mut crew = Crew::new();
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
     assert!(asks(&mut crew, line()));
     crew.deny("wait");
     assert!(asks(&mut crew, line()));
@@ -830,7 +879,7 @@ fn still_refused(crew: &Crew) -> bool { crew.open_items().iter().any(|item| item
 fn review_26b_an_answer_to_a_request_that_is_gone_changes_nothing() {
     let line = || command("cargo install x");
     for decision in [Decision::Allow, Decision::Deny { reason: "never".into() }] {
-        let mut crew = Crew::new();
+        let mut crew = Crew::with(crew_without_checks(Mode::Edits));
         assert!(asks(&mut crew, line()));
         crew.deny("wait");
         assert!(asks(&mut crew, line()));
@@ -861,7 +910,7 @@ fn review_26b_an_agent_that_took_its_request_back_gets_no_answer() {
 #[test]
 fn review_26b_an_answer_that_the_agent_does_not_take_is_none() {
     for decision in [Decision::Allow, Decision::Deny { reason: "never".into() }] {
-        let mut crew = Crew::new();
+        let mut crew = Crew::with(crew_without_checks(Mode::Edits));
         assert!(asks(&mut crew, command("cargo install x")));
         crew.deny("wait");
         assert!(asks(&mut crew, command("cargo install x")));
@@ -880,7 +929,7 @@ fn review_26b_an_answer_that_the_agent_does_not_take_is_none() {
 
 #[test]
 fn review_26b_a_yes_the_agent_cannot_take_is_no_permission() {
-    let mut crew = Crew::new();
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
     assert!(asks(&mut crew, command("cargo install x")));
     crew.agents.world().no_yes = true;
     let (request, ..) = crew.card();

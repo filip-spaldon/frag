@@ -207,7 +207,7 @@ fn with_values(text: &str, home: &Path) -> Option<String> {
             let (name, rest) = text[at..].split_once('=')?;
             // Not in a group, where it would hold only there. zsh has names of its own.
             // One of the environment could change what other programs do.
-            if !is_name(name) || name.to_ascii_lowercase().contains("path") || name == "HOME" || text.contains("HOME=") || std::env::var_os(name).is_some() || !on_its_own(&text[..at], &marks)
+            if !is_name(name) || name.to_ascii_lowercase().contains("path") || name == "HOME" || sets_home(&text) || std::env::var_os(name).is_some() || !on_its_own(&text[..at], &marks)
                 || count(at, b'(') != count(at, b')') || count(at, b'{') != count(at, b'}') || !set_once(&text, name) { return None; }
             let (value, length) = value(rest, home)?;
             let end = at + name.len() + 1 + length;
@@ -302,6 +302,9 @@ fn without_trap(text: &str) -> String {
     if new && known && begins { format!("{before}true{}", &after[signals.len()..]) } else { text.into() }
 }
 
+/// Whether a line changes what `~` is. `XDG_DATA_HOME=` does not.
+fn sets_home(text: &str) -> bool { text.match_indices("HOME=").any(|(at, _)| !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')) }
+
 /// The line with `touch` in the place of each `rm` that only takes away what the crew made: whether such a place may be
 /// changed is still judged.
 fn without_removals(text: &str, own: &Own) -> Option<String> {
@@ -310,7 +313,7 @@ fn without_removals(text: &str, own: &Own) -> Option<String> {
     let moved = text.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word, "mv" | "ln" | "mount" | "rename" | "renames" | "renameSync" | "symlink" | "symlinkSync"))
         // Not the name of a file, as in `/tmp/move.py`.
         || text.split(|c: char| c.is_whitespace() || "'\"();".contains(c)).any(|word| !word.contains('/') && word.split('.').any(|part| matches!(part, "move" | "link")));
-    if moved || !text.contains("rm ") || text.contains("HOME=") { return Some(out); }
+    if moved || !text.contains("rm ") || sets_home(text) { return Some(out); }
     let parts = commands(text)?;
     // Where a line stands that goes to a folder first, and to no other.
     let alone = text.split(|c: char| !c.is_alphanumeric()).filter(|word| matches!(*word, "cd" | "pushd" | "popd" | "chdir")).count() == 1;

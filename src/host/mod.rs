@@ -1190,11 +1190,16 @@ mod tests {
         let runtime = tmp.path().join("runtime");
         fs::create_dir(&runtime).unwrap();
         let dir = dir_of(&tmp.path().join("d".repeat(SOCKET_PATH_MAX))).unwrap();
+        // A program that a test beside this one starts holds a copy of the lock until it runs.
+        let bind = |runtime: Option<std::ffi::OsString>| (0..200).find_map(|_| match Host::bind_in(&dir, "h1", runtime.clone()) {
+            Err(e) if format!("{e:#}").contains("already starting") => { std::thread::sleep(Duration::from_millis(10)); None }
+            bound => Some(bound),
+        }).expect("the lock is never free");
         for unusable in [None, Some("".into()), Some("run".into()), Some(tmp.path().join("missing").into())] {
-            let why = Host::bind_in(&dir, "h1", unusable.clone()).err().map(|e| format!("{e:#}"));
+            let why = bind(unusable.clone()).err().map(|e| format!("{e:#}"));
             assert!(why.as_ref().is_some_and(|why| why.contains("too long")), "{unusable:?}: {why:?}");
         }
-        let mut host = Host::bind_in(&dir, "h1", Some(runtime.clone().into())).unwrap();
+        let mut host = bind(Some(runtime.clone().into())).unwrap();
         host.publish(&info("h1", "far away")).unwrap();
         let listed = list(&dir).pop().unwrap();
         assert_eq!(listed.socket.as_deref(), Some(runtime.join("frag/h1.sock").as_path()));

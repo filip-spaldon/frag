@@ -1,7 +1,7 @@
 //! `enter` on a session and `n`: which agent opens it (design §4).
 
 use super::crew_window::NewCrew;
-use super::app::{AfterStop, App, Dialog, FolderState, Pending, folder_path, folder_state};
+use super::app::{App, Dialog, FolderState, Pending, folder_path, folder_state};
 use super::input::Input;
 use super::theme::{self, accent, plain};
 use super::ui;
@@ -162,6 +162,9 @@ impl OpenForm {
             .filter(|team| self.from.as_ref().is_none_or(|from| from.workspace == *team));
         self.team = team;
     }
+
+    /// It did not open: the dialog shows why, and asks again before it ends anything.
+    pub(super) fn comes_back(&mut self, why: String) { (self.ends, self.error) = (None, Some(why)); }
 
     /// Says once what ending a resting agent means. True when the user has read it and goes on.
     fn may_end(&mut self, why: String) -> bool {
@@ -417,10 +420,12 @@ impl App {
                 } else { ("with your message", "") };
                 !f.may_end(format!("{} starts again {why}; text it was not sent is lost · enter again{how}", r.agent.name()))
             }) => self.dialog = Some(Dialog::Open(f)),
-            Ok(Some(plan)) => match resting.or_else(|| f.session.as_deref().and_then(|sid| self.crew_host(sid)).cloned()) {
-                Some(resting) => self.open_after(&resting, AfterStop::Agent(plan)),
-                None => self.pending = Some(Pending::Open(plan)),
-            },
+            Ok(Some(plan)) => {
+                // The crew's process holds the whole session.
+                let crew = f.session.as_deref().and_then(|sid| self.crew_host(sid)).cloned();
+                let resting: Vec<Running> = resting.into_iter().chain(crew).collect();
+                if resting.is_empty() { self.pending = Some(Pending::Open(plan)); } else { self.open_after(&resting, Some(plan), f); }
+            }
             Ok(None) => self.dialog = Some(Dialog::Open(f)),
             Err(e) => {
                 let text = format!("{e:#}");
@@ -462,7 +467,7 @@ impl App {
             }
             Ok(Some(r)) => {
                 if f.may_end(format!("{} rests in this session and ends first; text it was not sent is lost · enter again", r.agent.name())) {
-                    self.open_after(&r, AfterStop::Crew(f));
+                    self.open_after(&[r], None, f);
                 } else { self.dialog = Some(Dialog::Open(f)); }
                 return;
             }

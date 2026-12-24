@@ -356,10 +356,10 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
     Ok(running)
 }
 
-/// A session the user opened from frag stays in the list, however short its answers are.
+/// A session the user opened from frag stays in the list, however little was said in it.
 fn keep_answered(store: &Store) -> Result<()> {
     store.conn.execute(
-        "UPDATE sessions SET keep=1, hidden=NULL WHERE hidden='no-reply' AND id IN (
+        "UPDATE sessions SET keep=1, hidden=NULL WHERE hidden IN ('no-task','smoke-test','no-reply') AND id IN (
              SELECT session_id FROM starts WHERE session_id IS NOT NULL
              UNION SELECT g.session_id FROM segments g JOIN starts s ON s.agent=g.agent AND s.native_id=g.native_id)", [])?;
     Ok(())
@@ -584,7 +584,7 @@ pub(crate) mod tests {
         let ids: Vec<String> = ["n1", "n2", "n3"].iter().map(|n| native(&store, AgentKind::Codex, n, tmp.path(), 20_000)).collect();
         start("h1", "n1");
         start("h2", "n2");
-        for (sid, why) in ids.iter().zip(["no-reply", "subagent", "no-reply"]) { hide(sid, why); }
+        for (sid, why) in ids.iter().zip(["no-task", "subagent", "no-reply"]) { hide(sid, why); }
         store.conn.execute("UPDATE starts SET recorded_at=0", []).unwrap();
         // Both have ended by now, which drops their records.
         collect(&store, Some(&tmp.path().join("hosts")), None).unwrap();

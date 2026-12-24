@@ -1052,10 +1052,12 @@ struct Stop {
     worker: JoinHandle<Result<()>>,
 }
 
-/// What opens in a session when the agent or crew that rested in it has ended.
-pub(super) enum AfterStop {
-    Agent(OpenPlan),
-    Crew(Box<OpenForm>),
+/// What opens in a session when all that rested in it has ended.
+struct AfterStop {
+    ids: Vec<String>,
+    /// None opens the crew.
+    plan: Option<OpenPlan>,
+    form: Box<OpenForm>,
 }
 
 /// What follows when the last stop is done and nothing else is open.
@@ -1136,8 +1138,7 @@ pub struct App {
     /// What is being stopped, by the id of what runs it.
     stops: HashMap<String, Stop>,
     leaving: Option<Leave>,
-    /// What opens once what runs under that id has ended.
-    after_stop: Option<(String, AfterStop)>,
+    after_stop: Option<AfterStop>,
     /// Why an agent did not stop, by the id of what runs it.
     pub stop_failed: HashMap<String, String>,
     /// Running items the user saw end or stopped; their host may still be indexing.
@@ -1680,6 +1681,7 @@ impl App {
     /// Selects a row; one that another view or the filter leaves out brings the list back to all active sessions.
     pub(super) fn bring_in_sight(&mut self, row: &str) {
         let before = (self.view, self.filter);
+        let chosen = self.selected().map(|s| s.id.clone());
         for (view, filter) in [before, (View::Active, before.1), (View::Active, Filter::All)] {
             if (self.view, self.filter) != (view, filter) {
                 (self.view, self.filter) = (view, filter);
@@ -1691,8 +1693,11 @@ impl App {
             }
         }
         // It is nowhere: hidden or gone.
-        (self.view, self.filter) = before;
-        self.reload();
+        if (self.view, self.filter) != before {
+            (self.view, self.filter) = before;
+            self.reload();
+        }
+        if let Some(i) = chosen.and_then(|id| self.row_of(&id)) { self.sel = i; }
     }
 
     pub(super) fn came_back(&mut self, host: &HostInfo, ended: anyhow::Result<AttachEnd>) {
@@ -1821,7 +1826,7 @@ impl App {
 
     /// The crew of a row is at something the user follows or has to answer.
     pub(super) fn crew_is_busy(&self, row: &str) -> bool {
-        self.crews.contains_key(row) && matches!(self.state_word(row), "works" | "needs you" | "waits")
+        matches!(self.crew_word(row), Some("works" | "needs you" | "waits"))
     }
 
     /// The process of the session's crew, while it lives.
@@ -1830,10 +1835,53 @@ impl App {
     }
 
     /// Opens an agent or a crew once `resting`, which holds the session, has ended.
-    pub(super) fn open_after(&mut self, resting: &Running, next: AfterStop) {
-        self.stop_agents(std::slice::from_ref(resting));
-        self.info(format!("ending {}…", if resting.crew.is_some() { "the crew's process" } else { resting.agent.name() }));
-        self.after_stop = Some((resting.id().to_string(), next));
+    /// The form comes back with its message whenever that does not work out.
+    pub(super) fn open_after(&mut self, resting: &[Running], plan: Option<OpenPlan>, mut form: Box<OpenForm>) {
+        if self.after_stop.is_some() {
+            form.error = Some("another one is still ending; try again in a moment".into());
+            self.dialog = Some(Dialog::Open(form));
+            return;
+        }
+        self.stop_agents(resting);
+        let names: Vec<&str> = resting.iter().map(|r| if r.crew.is_some() { "the crew's process" } else { r.agent.name() }).collect();
+        self.info(format!("ending {}…", names.join(" and ")));
+        self.after_stop = Some(AfterStop { ids: resting.iter().map(|r| r.id().to_string()).collect(), plan, form });
+    }
+
+    /// All that was in the way has ended, or did not.
+    fn go_on_after(&mut self, AfterStop { ids, plan, form }: AfterStop) {
+        let failed = ids.iter().find_map(|id| self.stop_failed.get(id)).cloned();
+        // Whoever opened something meanwhile, or wants to close frag, stays; what was typed is not lost.
+        let elsewhere = self.dialog.is_some() || self.search.is_some() || !matches!(self.screen, Screen::List | Screen::Detail(_));
+        let leaves = self.leaving.is_some();
+        if leaves && failed.is_none() && form.message.text().trim().is_empty() { return self.leave_now(); }
+        let why = match failed {
+            Some(why) => why,
+            None if leaves => "this was not opened yet · enter opens it · esc and q close frag".into(),
+            None if elsewhere => "what was in the way has ended · enter opens it".into(),
+            None => {
+                self.msg = None;
+                match plan {
+                    Some(plan) => self.pending = Some(Pending::Open(plan)),
+                    None => self.open_crew_after(form),
+                }
+                return;
+            }
+        };
+        self.leaving = None;
+        self.bring_back(form, why);
+    }
+
+    /// Closes frag when the user has asked for it and nothing stops any more. Whoever opened something meanwhile stays.
+    fn leave_now(&mut self) {
+        if self.stops.is_empty() && let Some(leave) = self.leaving.take()
+            && self.dialog.is_none() && self.search.is_none() && matches!(self.screen, Screen::List)
+        {
+            match leave {
+                Leave::Close => self.quit = true,
+                Leave::Ask => self.ask_quit(),
+            }
+        }
     }
 
     pub(super) fn switch_to(&mut self, place: &Place) {
@@ -1880,7 +1928,6 @@ impl App {
             return;
         }
         let mut failed = None;
-        let next = self.after_stop.take_if(|(id, _)| done.contains(id));
         for id in done {
             let Some(Stop { who, worker }) = self.stops.remove(&id) else { continue };
             let why = match worker.join() {
@@ -1896,16 +1943,9 @@ impl App {
             self.stop_failed.insert(id, why);
         }
         self.refresh();
-        if let Some((id, next)) = next && !self.stop_failed.contains_key(&id) {
-            self.msg = None;
-            // Whoever opened something meanwhile stays.
-            if self.dialog.is_some() || self.search.is_some() || !matches!(self.screen, Screen::List) {
-                return self.info("it has ended; open the session again");
-            }
-            return match next {
-                AfterStop::Agent(plan) => self.pending = Some(Pending::Open(plan)),
-                AfterStop::Crew(form) => self.open_crew_after(form),
-            };
+        if let Some(next) = self.after_stop.take_if(|next| next.ids.iter().all(|id| !self.stops.contains_key(id))) {
+            if let Some(e) = failed { self.error(e); }
+            return self.go_on_after(next);
         }
         let left = self.stops.is_empty();
         if let Some(e) = failed {
@@ -1915,15 +1955,7 @@ impl App {
         } else if left {
             self.info("stopped");
         }
-        // Whoever opened something meanwhile stays.
-        if left && let Some(leave) = self.leaving.take()
-            && self.dialog.is_none() && self.search.is_none() && matches!(self.screen, Screen::List)
-        {
-            match leave {
-                Leave::Close => self.quit = true,
-                Leave::Ask => self.ask_quit(),
-            }
-        }
+        self.leave_now();
     }
 
     /// Waits for every stop under way, as the event loop would take their ends.

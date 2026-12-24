@@ -613,14 +613,18 @@ impl App {
     /// No crew could be made. What the user wrote is in its dialog.
     fn no_crew(&mut self, form: Option<Box<OpenForm>>, why: String) {
         self.error(why.clone());
-        let Some(mut form) = form else { return };
-        form.error = Some(why);
+        if let Some(form) = form { self.bring_back(form, why); }
+    }
+
+    /// Shows the open dialog again with what was typed, once nothing else is open.
+    pub(super) fn bring_back(&mut self, mut form: Box<OpenForm>, why: String) {
+        form.comes_back(why);
         self.crew_calls.unmade.push_back(form);
         self.reopen_unmade();
     }
 
     fn reopen_unmade(&mut self) {
-        if !matches!(self.screen, Screen::List) || self.dialog.is_some() || self.search.is_some() || self.pending.is_some() { return; }
+        if !matches!(self.screen, Screen::List | Screen::Detail(_)) || self.dialog.is_some() || self.search.is_some() || self.pending.is_some() { return; }
         if let Some(form) = self.crew_calls.unmade.pop_front() { self.dialog = Some(Dialog::Open(form)); }
     }
 

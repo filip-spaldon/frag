@@ -54,7 +54,7 @@ pub enum CrewCmd {
         question: i64,
         answer: Answer,
         /// Why not
-        reason: Option<String>,
+        reason: Vec<String>,
     },
     /// List crews, the last used first
     Ls,
@@ -119,9 +119,9 @@ pub fn run(command: CrewCmd) -> Result<()> {
                 Answer::Wait => (Decision::WaitForQuota, Scope::Once),
                 Answer::Once => (Decision::Allow, Scope::Once),
                 Answer::Crew => (Decision::Allow, Scope::Crew),
-                Answer::No => (Decision::Deny { reason: reason.clone().unwrap_or_default() }, Scope::Once),
+                Answer::No => (Decision::Deny { reason: reason.join(" ") }, Scope::Once),
             };
-            ensure!(reason.is_none() || matches!(answer, Answer::No), "a reason goes only with 'no'");
+            ensure!(reason.is_empty() || matches!(answer, Answer::No), "a reason goes only with 'no'");
             (crew(&ctx.store, &session)?, Some(Command::Decide { request: question, decision, scope }))
         }
         CrewCmd::Stop { session, stop_tasks, leave_tasks } => {
@@ -136,11 +136,11 @@ pub fn run(command: CrewCmd) -> Result<()> {
             taken(&ctx.store, &crews, &session, &command)?;
             show(&format!("done; frag crew log {} shows what the crew does\n", short(&session)))
         }
-        command => follow(&ctx.store, &crews, &session, command.as_ref(), &mut crate::cli::Out),
+        command => follow(&ctx.store, &crews, &session, command.as_ref(), &mut crate::cli::Out::Ends),
     }
 }
 
-fn show(text: &str) -> Result<()> { Ok(crate::cli::Out.write_all(text.as_bytes())?) }
+fn show(text: &str) -> Result<()> { Ok(crate::cli::Out::Ends.write_all(text.as_bytes())?) }
 
 /// The id of a crew from its start.
 fn crew(store: &Store, id: &str) -> Result<String> {

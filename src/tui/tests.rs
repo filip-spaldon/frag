@@ -4836,6 +4836,89 @@ fn enter_on_a_crew_asks_unless_it_is_busy() {
 }
 
 /// Only one of them holds the session: the one that rests ends first.
+/// Agy rests with news waiting, and gets a message; the form is at its second enter.
+fn asks_agy_to_go_on(f: &mut Fx) {
+    to_agy(&mut f.app);
+    f.app.on_key(code(KeyCode::Tab));
+    type_str(&mut f.app, "go");
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Agy starts again with your message"), "{out}");
+}
+
+#[test]
+fn an_agent_starts_again_also_from_the_details() {
+    let (mut f, sid, folder) = login_flow();
+    let child = sleeper(&mut f, "h1", &sid, AgentKind::Agy, &folder);
+    f.app.on_key(ch('v'));
+    f.app.on_key(code(KeyCode::Enter));
+    asks_agy_to_go_on(&mut f);
+    f.app.on_key(code(KeyCode::Enter));
+    settle_with(&mut f, child);
+    assert_eq!(planned(&f.app).agent, AgentKind::Agy);
+}
+
+#[test]
+fn a_message_for_an_agent_that_starts_again_is_never_lost() {
+    let (mut f, sid, folder) = login_flow();
+    let child = sleeper(&mut f, "h1", &sid, AgentKind::Agy, &folder);
+    f.app.on_key(code(KeyCode::Enter));
+    asks_agy_to_go_on(&mut f);
+    f.app.on_key(code(KeyCode::Enter));
+    // The user looks at the help while it ends.
+    f.app.on_key(ch('?'));
+    settle_with(&mut f, child);
+    assert!(f.app.pending.is_none() && matches!(f.app.dialog, Some(Dialog::Help)));
+    f.app.on_key(code(KeyCode::Esc));
+    look(&mut f.app);
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("what was in the way has ended") && out.contains("Message (optional) go"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(planned(&f.app).agent, AgentKind::Agy);
+}
+
+#[test]
+fn closing_frag_waits_for_a_message_that_was_not_sent() {
+    let (mut f, sid, folder) = login_flow();
+    let child = sleeper(&mut f, "h1", &sid, AgentKind::Agy, &folder);
+    f.app.on_key(code(KeyCode::Enter));
+    asks_agy_to_go_on(&mut f);
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('q'));
+    settle_with(&mut f, child);
+    let out = render(&mut f.app, 120, 30);
+    assert!(!f.app.quit && f.app.pending.is_none() && out.contains("this was not opened yet"), "{out}");
+}
+
+#[test]
+fn a_resting_crew_and_a_resting_agent_both_make_room() {
+    let (mut f, sid, folder) = login_flow();
+    let paths = f.app.ctx.paths.clone();
+    let def = crate::crew::def::CrewDef::built_in();
+    // The crew has a connection of its own, so the database has to be a file.
+    let _ = std::fs::remove_file(&paths.db);
+    std::fs::create_dir_all(paths.db.parent().unwrap()).unwrap();
+    f.app.ctx.store.conn.execute("VACUUM INTO ?1", [paths.db.to_str().unwrap()]).unwrap();
+    f.app.ctx.store = Store::open(&paths.db).unwrap();
+    drop(crate::crew::runner::Runner::create_with_privacy(Store::open(&paths.db).unwrap(), &paths, def, "default", Some(&sid), &folder, false).unwrap());
+    let agent = sleeper(&mut f, "h1", &sid, AgentKind::Agy, &folder);
+    let crew = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", crew.id())).unwrap();
+    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let info = HostInfo { kind: crate::host::HostKind::Crew, pid: crew.id() as i32, start_ticks, ..crate::running::tests::info("c1", Some(&sid), AgentKind::Claude, &folder) };
+    crate::running::tests::put(f.app.hosts.as_ref().unwrap(), &info);
+    crew_does(&mut f.app, &sid, db::State::Idle);
+    assert!(f.app.crew_host(&sid).is_some());
+    f.app.on_key(code(KeyCode::Enter));
+    asks_agy_to_go_on(&mut f);
+    f.app.on_key(code(KeyCode::Enter));
+    let mut crew = crew;
+    let reaper = std::thread::spawn(move || crew.wait());
+    settle_with(&mut f, agent);
+    reaper.join().unwrap().unwrap();
+    assert_eq!(planned(&f.app).agent, AgentKind::Agy);
+}
+
 #[test]
 fn a_crew_and_its_agent_make_room_for_each_other() {
     let (mut f, sid, folder) = crewed();

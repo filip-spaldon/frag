@@ -484,8 +484,8 @@ OpenCode import (`~/opencode-work/session-import-pilot/revise_imports.py`) and l
 
 For other slash commands the arguments are the request. A session is never hidden when frag
 created it (`origin = frag`), or after `reopen`
-(`sessions.keep = 1`). One that an agent began because the user opened it from frag is kept in the same way when only
-`no-reply` would hide it. Ingest recomputes the per-session reasons for each changed transcript
+(`sessions.keep = 1`). One that an agent began because the user opened it from frag is kept in the same way when
+`no-task`, `smoke-test` or `no-reply` would hide it. Ingest recomputes the per-session reasons for each changed transcript
 and the copy rule once per run. Hidden sessions stay in the store: `frag ls --all`,
 `frag search --all` and the TUI `hidden` view show them; `frag show` takes
 them by id. The fallback title (no Claude `ai-title`) is the first user message with a request.
@@ -504,7 +504,7 @@ borders. Palette 0, 7 and 15 are never a text color on the default background (l
 set them to the background color); palette 8 and 15 only appear together (selection).
 `NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░. With color, fill and track use separate theme styles.
 
-**Mouse.** Click, drag and wheel reporting is on by default. SGR mode 1006 uses button-event tracking (1002) without all-motion tracking (1003). In Settings → Config, `m`
+**Mouse.** Click, drag and wheel reporting is on by default. SGR mode 1006 reports button events (1002) and all motion (1003), so what the mouse is on stands out. In Settings → Config, `m`
 changes `[frag] mouse` immediately. Help explains Shift-drag for text selection on
 terminals that support it.
 
@@ -583,7 +583,9 @@ on an own shared session: the crew goes on in private and the team loses the ses
 another agent beside one that works or asks takes a second `enter`. An agent whose process only rests can take neither
 news nor a message, so with either of them it ends and starts again in the same native session after a second `enter`;
 `x` leaves the news out and opens it as it is. A resting crew and the Coordinator's agent cannot both hold the session: the
-one that rests ends first, after a second `enter` that says so, also what of the crew's background tasks would end.
+one that rests ends first. For an agent, and for a crew whose background tasks would end, a second `enter` says yes; else a crew
+loses nothing by it. When something does not end, or the user opened something else meanwhile, the dialog comes back with the
+message and the reason.
 
 The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `←→` chooses the crew
 of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A

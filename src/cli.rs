@@ -61,16 +61,22 @@ pub fn home_rel(paths: &Paths, cwd: &str) -> String {
     }
 }
 
-/// The standard output. When its reader has left, as in `frag … | head`, frag ends quietly.
-pub struct Out;
+/// The standard output. When its reader has left, as in `frag … | head`, frag ends quietly, or does the rest of its work unread.
+pub enum Out { Ends, GoesOn }
 
 impl std::io::Write for Out {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { std::io::stdout().write(bytes).inspect_err(left) }
-    fn flush(&mut self) -> std::io::Result<()> { std::io::stdout().flush().inspect_err(left) }
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.unread(std::io::stdout().write(bytes), bytes.len()) }
+    fn flush(&mut self) -> std::io::Result<()> { self.unread(std::io::stdout().flush(), ()) }
 }
 
-fn left(e: &std::io::Error) {
-    if e.kind() == std::io::ErrorKind::BrokenPipe { std::process::exit(0); }
+impl Out {
+    fn unread<T>(&self, done: std::io::Result<T>, all: T) -> std::io::Result<T> {
+        match (done, self) {
+            (Err(e), Out::Ends) if e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+            (Err(e), Out::GoesOn) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(all),
+            (done, _) => done,
+        }
+    }
 }
 
 /// Text for the terminal: control characters other than newline and tab are shown escaped, so
@@ -1156,7 +1162,7 @@ pub fn usage(agent: Option<String>, json: bool) -> Result<()> {
 }
 
 pub fn workspace_ls() -> Result<()> {
-    workspace_ls_io(&Ctx::open()?, &mut Out)
+    workspace_ls_io(&Ctx::open()?, &mut Out::Ends)
 }
 
 fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
@@ -1270,7 +1276,7 @@ pub fn workspace_join(
 }
 
 pub fn workspace_sync(name: Option<String>) -> Result<()> {
-    workspace_sync_io(&Ctx::open()?, name, &mut Out)
+    workspace_sync_io(&Ctx::open()?, name, &mut Out::GoesOn)
 }
 
 fn workspace_sync_io(ctx: &Ctx, name: Option<String>, out: &mut impl std::io::Write) -> Result<()> {

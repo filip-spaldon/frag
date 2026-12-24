@@ -992,7 +992,9 @@ agent hooks (N1):
   one that replaces a file, the folder is copied to `~/.local/state/frag/memory-backups/` (mode
   `0700`). The text of `MEMORY.md` above the marker `<!-- frag index: rebuilt below this line -->` is
   kept; the list of notes below it is rebuilt, excluding secret-bearing notes (built-in and custom
-  `redact_patterns`). The folder is a git repository without a remote (not initialized if nothing is
+  `redact_patterns`). Claude reads the start of this file in every session, so the list stays within
+  16 KB: descriptions are cut at 100 characters, and when it is still too long, the folders with the
+  most notes (projects first) become one line with their count. The folder is a git repository without a remote (not initialized if nothing is
   written); each apply that changes something makes one commit, without secret-bearing notes. When an
   existing memory repository has staged changes or an open merge/rebase, frag writes the notes without
   committing and says so. A folder inside another repository gets no repository and no commit, and

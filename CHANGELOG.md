@@ -56,6 +56,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
   memory and shared skills. It shows every change, asks, makes backups, and `frag setup --undo` takes it back.
 - **One memory for all agents** in `~/.agents/memory`. `frag memory merge [--apply]` brings the notes of frag, OpenCode,
   Claude and Codex together, with a choice for every conflict; the sources stay as they are.
+  Its index stays within 16 KB, because Claude reads the start of it in every session: folders with many notes show a count.
 - **Teams**: sessions started in a project bound with `frag workspace join --project` are shared by themselves, dialog
   only, filtered for secrets, also after working offline. `p` makes one private and removes it from the server. A
   teammate's session opens as a session of your own that starts with a handoff. Agents get a short project brief,

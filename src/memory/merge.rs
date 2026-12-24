@@ -15,6 +15,10 @@ use std::process::Command;
 
 const INDEX_FILE: &str = "MEMORY.md";
 const INDEX_MARKER: &str = "<!-- frag index: rebuilt below this line -->";
+/// Claude reads the start of the index in every session, about 25 KB of it, so the list stays well below.
+const INDEX_BYTES: usize = 16 * 1024;
+/// Characters of a description in the index. The note has the rest.
+const INDEX_DESCRIPTION: usize = 100;
 const MAX_DEPTH: usize = 32;
 /// Lines of a difference shown per conflict.
 const SHOWN_LINES: usize = 40;
@@ -566,7 +570,7 @@ fn rebuilt_index(target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>, scrubber: &
     if !head.is_empty() && !head.ends_with(b"\n") {
         head.push(b'\n');
     }
-    let mut list = format!("{INDEX_MARKER}\n\n");
+    let mut lines: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
     for (note, bytes) in &all {
         if privacy::holds_secret(scrubber, bytes) {
             continue;
@@ -582,14 +586,45 @@ fn rebuilt_index(target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>, scrubber: &
         let clean = |text: &str| scrubber.redact(text).0.split_whitespace().collect::<Vec<_>>().join(" ");
         let stem = note.file_stem().unwrap_or_default().to_string_lossy();
         let title = clean(meta.name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&stem)).replace(['[', ']'], "");
-        list.push_str(&format!("- [{title}]({rel})"));
-        if let Some(description) = meta.description.as_deref().map(clean).filter(|d| !d.is_empty()) {
-            list.push_str(&format!(" - {description}"));
-        }
-        list.push('\n');
+        let plain = format!("- [{title}]({rel})");
+        let line = match meta.description.as_deref().map(clean).filter(|d| !d.is_empty()) {
+            Some(description) => format!("{plain} - {}", crate::cli::truncate(&description, INDEX_DESCRIPTION)),
+            None => plain.clone(),
+        };
+        // Words that are harmless in the note can look like a secret once they stand in one line.
+        let Some(line) = [line, plain].into_iter().find(|l| !privacy::holds_secret(scrubber, l.as_bytes())) else { continue };
+        lines.entry(index_folder(Path::new(&rel))).or_default().push(line);
     }
-    head.extend_from_slice(list.as_bytes());
+    head.extend_from_slice(format!("{INDEX_MARKER}\n\n{}", index_list(lines)).as_bytes());
     Ok((old.as_ref() != Some(&head)).then_some((path, head)))
+}
+
+/// The folder a note is counted in: the project, or the first folder of its path.
+fn index_folder(rel: &Path) -> PathBuf {
+    let parts: Vec<_> = rel.parent().into_iter().flat_map(Path::components).collect();
+    let depth = if parts.first().is_some_and(|p| p.as_os_str() == "projects") { 2 } else { 1 };
+    parts.into_iter().take(depth).collect()
+}
+
+/// One line per note. When that is too long, the folder with the most notes becomes a single line,
+/// then the next one: projects first, because a session is about one of them at most.
+fn index_list(mut folders: BTreeMap<PathBuf, Vec<String>>) -> String {
+    let size = |folders: &BTreeMap<PathBuf, Vec<String>>| folders.values().flatten().map(|l| l.len() + 1).sum::<usize>();
+    let mut short = BTreeSet::new();
+    while size(&folders) > INDEX_BYTES {
+        let largest = folders.iter()
+            .filter(|(dir, lines)| !dir.as_os_str().is_empty() && lines.len() > 1 && !short.contains(*dir))
+            .max_by_key(|(dir, lines)| (dir.starts_with("projects"), lines.len()))
+            .map(|(dir, _)| dir.clone());
+        let Some(dir) = largest else { break };
+        let count = folders[&dir].len();
+        folders.insert(dir.clone(), vec![format!("- `{}/` - {count} notes", dir.display())]);
+        short.insert(dir);
+    }
+    let hint = if short.is_empty() { "" } else {
+        "Folders with only a count: search their notes with `memory_query` of frag, or with `rg` in this folder.\n\n"
+    };
+    folders.values().flatten().fold(hint.to_string(), |list, line| list + line + "\n")
 }
 
 /// Copies the whole target aside when it has content and either was never copied or is about to
@@ -1096,6 +1131,42 @@ mod tests {
         fs::remove_file(env2.home.join("frag/clash.md")).unwrap();
         let versions = [(Source::Frag, env2.home.join("frag/clash.md")), (Source::OpenCode, env2.home.join("opencode/clash.md"))];
         assert!(side_by_side(&versions, &Scrubber::new(&[])).is_err());
+    }
+
+    #[test]
+    fn a_long_index_counts_the_notes_of_large_folders() {
+        let env = env();
+        let note = |i: usize| format!("---\nname: Note {i}\ndescription: {}\n---\nbody\n", "why it matters ".repeat(20));
+        for i in 0..120 {
+            put(env.home.join(format!("frag/projects/big/n{i}.md")), &note(i));
+        }
+        for i in 0..90 {
+            put(env.home.join(format!("frag/notes/n{i}.md")), &note(i));
+        }
+        put(env.home.join("frag/projects/small/one.md"), &note(1));
+        put(env.home.join("frag/desktop/one.md"), &note(1));
+        put(env.home.join("frag/root.md"), &note(1));
+        run(&env, &[]).unwrap();
+        let index = fs::read_to_string(env.target.join("MEMORY.md")).unwrap();
+        assert!(index.len() < INDEX_BYTES + 500, "{}", index.len());
+        assert!(index.contains("- `projects/big/` - 120 notes\n") && index.contains("memory_query"), "{index}");
+        // The project alone was enough, so the others keep a line for each note.
+        assert_eq!(index.matches("](notes/").count(), 90);
+        for path in ["projects/small/one.md", "desktop/one.md", "root.md"] {
+            assert!(index.contains(&format!("- [Note 1]({path}) - why it matters")), "{index}");
+        }
+        assert!(index.lines().all(|l| l.chars().count() < 160), "{index}");
+        assert!(git(&env.target, &["ls-files"]).contains("MEMORY.md"));
+    }
+
+    #[test]
+    fn an_index_line_that_looks_like_a_secret_does_not_keep_the_index_out_of_git() {
+        let env = env();
+        let scrubber = Scrubber::new(&[r"\) - ACME".to_string()]);
+        put(env.home.join("frag/a.md"), "---\nname: A\ndescription: ACME rules\n---\nbody\n");
+        run_with(&env, &[], &scrubber).unwrap();
+        assert!(fs::read_to_string(env.target.join("MEMORY.md")).unwrap().contains("- [A](a.md)\n"));
+        assert!(git(&env.target, &["ls-files"]).contains("MEMORY.md"));
     }
 
     #[test]

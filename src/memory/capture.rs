@@ -1,7 +1,6 @@
 //! Automatic memory capture (zero-LLM episode extraction), opt-in LLM semantic extraction
 //! and episode consolidation, and retention decay / forget sweeps.
 
-use crate::adapters;
 use crate::config::{Config, Paths};
 use crate::markers;
 use crate::memory::{
@@ -16,7 +15,6 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -101,12 +99,15 @@ pub fn capture_session_zero_llm(
     if session.status == "trashed" || session.hidden.is_some() {
         return Ok(None);
     }
-    if session.turns < cfg.memory.min_turns as i64 {
+    // A teammate's words are no source for the user's memory.
+    let items = store.own_items(session_id, true)?;
+    let (theirs, segments): (Vec<SegmentRow>, Vec<SegmentRow>) = store.session_segments(session_id)?.into_iter().partition(|s| s.author.is_some());
+    let turns: i64 = segments.iter().map(|s| s.turns).sum();
+    if turns < cfg.memory.min_turns as i64 {
         return Ok(None);
     }
 
     let prev = load_capture_row(store, session_id)?;
-    let items = store.session_items(session_id, true)?;
     if items.is_empty() {
         return Ok(None);
     }
@@ -132,18 +133,17 @@ pub fn capture_session_zero_llm(
 
     if let Some(ref prev_row) = prev
         && max_item_id <= prev_row.last_item_id
-        && session.turns <= prev_row.last_turns
+        && turns <= prev_row.last_turns
         && existing_ep.is_some()
     {
         return Ok(None);
     }
 
-    let segments = store.session_segments(session_id)?;
     let scrubber = privacy::Scrubber::new(&cfg.memory.redact_patterns);
     let short_id = short_session_id(&session.id);
 
     let project = if session.cwd.trim().is_empty() {
-        ProjectScope { keys: Vec::new(), slug: "global".to_string() }
+        ProjectScope { slug: "global".to_string(), ..Default::default() }
     } else {
         resolve_project(Path::new(&session.cwd), &paths.home)
     };
@@ -163,7 +163,7 @@ pub fn capture_session_zero_llm(
     }
 
     let git_branch = latest_git_branch(&segments).map(|b| scrub_text(&scrubber, b));
-    let agents = collect_agents(&session, &segments);
+    let agents = collect_agents(&segments);
 
     // Filter out injected harness context and raw reasoning blocks.
     let visible_items: Vec<&ItemRow> = items
@@ -182,7 +182,8 @@ pub fn capture_session_zero_llm(
         &scrubber,
     );
 
-    let raw_title = if !session.title.trim().is_empty() && session.title.trim() != "untitled" {
+    let named_by_other = theirs.iter().any(|s| s.title.as_deref() == Some(&session.title));
+    let raw_title = if !session.title.trim().is_empty() && session.title.trim() != "untitled" && !named_by_other {
         session.title.trim().to_string()
     } else if let Some(ref fp) = first_prompt {
         truncate_chars(fp, 80)
@@ -193,7 +194,7 @@ pub fn capture_session_zero_llm(
     let description = first_prompt
         .as_deref()
         .map(|fp| truncate_chars(fp, 160))
-        .unwrap_or_else(|| format!("Session {short_id} ({} turns)", session.turns));
+        .unwrap_or_else(|| format!("Session {short_id} ({turns} turns)"));
 
     let episode_path = match existing_ep {
         Some(path) => path,
@@ -243,7 +244,7 @@ pub fn capture_session_zero_llm(
     let body = render_episode_body(EpisodeBodyArgs {
         title: &title,
         short_id: &short_id,
-        turns: session.turns,
+        turns,
         agents: &agents,
         proj_slug: if is_global { "global" } else { &proj_slug },
         cwd: &scrubbed_cwd,
@@ -256,21 +257,20 @@ pub fn capture_session_zero_llm(
     });
     let rendered = frontmatter::render(&meta, &body);
 
-    atomic_write_private(&episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
+    let ep_root = (is_team_ws || !cfg.memory.episodes_in_config).then_some(episodes_dir.as_path());
+    atomic_write_private(&paths.memory_dir(), ep_root, &episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
 
     let ep_path_str = episode_path.to_string_lossy().into_owned();
-    let now = now_ms();
     {
         let tx = store.immediate_tx()?;
         tx.execute(
-            "INSERT INTO memory_capture (session_id, last_item_id, last_turns, captured_at, method, episode_path)
-             VALUES (?1, ?2, ?3, ?4, 'zero_llm', ?5)
+            "INSERT INTO memory_capture (session_id, last_item_id, last_turns, method, episode_path)
+             VALUES (?1, ?2, ?3, 'zero_llm', ?4)
              ON CONFLICT(session_id) DO UPDATE SET
                last_item_id = excluded.last_item_id,
                last_turns = excluded.last_turns,
-               captured_at = excluded.captured_at,
                episode_path = excluded.episode_path",
-            params![session.id, max_item_id, session.turns, now, ep_path_str],
+            params![session.id, max_item_id, turns, ep_path_str],
         )?;
         tx.commit()?;
     }
@@ -301,20 +301,20 @@ pub fn capture_all_pending(
     let pending: Vec<PendingSession> = {
         let mut st = store.conn.prepare(
             "SELECT s.id,
-                    COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) AS total_turns,
+                    COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) AS total_turns,
                     mc.method
              FROM sessions s
              LEFT JOIN memory_capture mc ON mc.session_id = s.id
              WHERE s.status != 'trashed'
                AND s.hidden IS NULL
-               AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?1
+               AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) >= ?1
                AND (
                  mc.session_id IS NULL
                  OR mc.episode_path IS NULL
-                 OR COALESCE((SELECT MAX(i.id) FROM items i JOIN segments g ON g.id = i.segment_id WHERE g.session_id = s.id), 0) > mc.last_item_id
-                 OR COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) > mc.last_turns
+                 OR COALESCE((SELECT MAX(i.id) FROM items i JOIN segments g ON g.id = i.segment_id WHERE g.session_id = s.id AND g.author IS NULL), 0) > mc.last_item_id
+                 OR COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) > mc.last_turns
                  OR (?2 = 1 AND mc.method != 'llm'
-                     AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?3)
+                     AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) >= ?3)
                )
              ORDER BY s.updated_at DESC, s.id ASC",
         )?;
@@ -469,6 +469,7 @@ pub fn extract_session_llm(
         return Ok(report);
     }
 
+    let team = team_publication(store, Some(session_id));
     let short_id = short_session_id(&session.id);
     let Some(_lock_guard) = try_acquire_session_lock(paths, &short_id)? else {
         return Ok(CaptureReport { skipped: 1, ..Default::default() });
@@ -480,7 +481,7 @@ pub fn extract_session_llm(
         index::sync(store, paths, cfg)?;
     }
 
-    let items = store.session_items(session_id, true)?;
+    let items = store.own_items(session_id, true)?;
     if items.is_empty() {
         report.skipped += 1;
         return Ok(report);
@@ -488,7 +489,7 @@ pub fn extract_session_llm(
     let max_item_id = items.iter().map(|it| it.id).max().unwrap_or(0);
 
     let project = if session.cwd.trim().is_empty() {
-        ProjectScope { keys: Vec::new(), slug: "global".to_string() }
+        ProjectScope { slug: "global".to_string(), ..Default::default() }
     } else {
         resolve_project(Path::new(&session.cwd), &paths.home)
     };
@@ -521,15 +522,45 @@ pub fn extract_session_llm(
         &default_scope,
         cwd_opt.as_deref(),
         Some(&short_id),
+        team.as_ref(),
         dry_run,
         &mut report,
     );
 
     if !dry_run {
-        record_llm_capture_watermark(store, &session.id, max_item_id, session.turns)?;
+        let turns = store.session_segments(session_id)?.iter().filter(|s| s.author.is_none()).map(|s| s.turns).sum();
+        record_llm_capture_watermark(store, &session.id, max_item_id, turns)?;
     }
 
     Ok(report)
+}
+
+/// A crew supplies its own scrubbed digest, since the role results and recorded changes are not
+/// part of the Coordinator's indexed transcript. The host allows one model attempt.
+pub(crate) fn extract_crew(store: &Store, paths: &Paths, session_id: &str, digest: &str) -> Result<()> {
+    let mut cfg = Config::load(paths)?;
+    // Nobody asked for this pass: both switches of automatic capture count.
+    if !cfg.memory.auto_capture || cfg.memory.llm_extract != "auto" { return Ok(()); }
+    if cfg.memory.llm_command.is_empty() {
+        cfg.memory.llm_command = std::mem::take(&mut cfg.memory.llm_fallback_command);
+    }
+    cfg.memory.llm_fallback_command.clear();
+    if cfg.memory.llm_command.is_empty() { return Ok(()); }
+    let session = store.session(session_id)?;
+    let cwd = Path::new(&session.cwd);
+    let project = resolve_project(cwd, &paths.home);
+    let scope = if project.slug == "global" { "global".into() } else { format!("project:{}", slugify(&project.slug)) };
+    let team = team_publication(store, Some(session_id));
+    let workspace = team.as_ref().map_or("personal", |to| to.workspace.as_str());
+    let existing = load_existing_memory_catalog(store, &project, workspace, EXISTING_CATALOG_LIMIT)?;
+    let scrubber = privacy::Scrubber::new(&cfg.memory.redact_patterns);
+    let prompt = build_session_extract_prompt(&scope, &existing, digest, &scrubber);
+    let output = llm::run_prompt(paths, &cfg, &prompt, &AtomicBool::new(false), &mut |_| {})?;
+    let candidates = parse_candidates(&output)?;
+    let mut report = CaptureReport::default();
+    apply_candidates(store, paths, &cfg, &candidates, &scope, Some(cwd), Some(session_id), team.as_ref(), false, &mut report);
+    if !report.errors.is_empty() { bail!("{}", report.errors.join("; ")); }
+    Ok(())
 }
 
 pub(crate) fn record_llm_capture_watermark(
@@ -538,19 +569,17 @@ pub(crate) fn record_llm_capture_watermark(
     max_item_id: i64,
     turns: i64,
 ) -> Result<()> {
-    let now = now_ms();
     let tx = store.immediate_tx()?;
     tx.execute(
-        "INSERT INTO memory_capture (session_id, last_item_id, last_turns, llm_last_item_id, llm_last_turns, captured_at, method, episode_path)
-         VALUES (?1, ?2, ?3, ?2, ?3, ?4, 'llm', NULL)
+        "INSERT INTO memory_capture (session_id, last_item_id, last_turns, llm_last_item_id, llm_last_turns, method, episode_path)
+         VALUES (?1, ?2, ?3, ?2, ?3, 'llm', NULL)
          ON CONFLICT(session_id) DO UPDATE SET
            last_item_id = MAX(memory_capture.last_item_id, excluded.last_item_id),
            last_turns = MAX(memory_capture.last_turns, excluded.last_turns),
            llm_last_item_id = MAX(memory_capture.llm_last_item_id, excluded.llm_last_item_id),
            llm_last_turns = MAX(memory_capture.llm_last_turns, excluded.llm_last_turns),
-           captured_at = excluded.captured_at,
            method = 'llm'",
-        params![session_id, max_item_id, turns, now],
+        params![session_id, max_item_id, turns],
     )?;
     tx.commit()?;
     Ok(())
@@ -640,6 +669,7 @@ pub fn consolidate_project(
         let proj_scope = ProjectScope {
             keys: if proj_slug == "global" { Vec::new() } else { vec![proj_slug.clone()] },
             slug: proj_slug.clone(),
+            ..Default::default()
         };
         let existing = load_existing_memory_catalog(store, &proj_scope, "personal", EXISTING_CATALOG_LIMIT)?;
 
@@ -682,6 +712,7 @@ pub fn consolidate_project(
             &default_scope,
             None,
             None,
+            None,
             dry_run,
             &mut report,
         );
@@ -705,7 +736,7 @@ pub fn consolidate_project(
 
 /// Evaluates retention decay / expiry across active non-pinned, non-rule/procedure notes and
 /// optionally hard-deletes long-archived local episode files inside `paths.memory_episodes_dir()`.
-/// Never deletes files inside git-tracked `~/.config/frag/memory/`.
+/// Never deletes files inside git-tracked `~/.agents/memory/`.
 pub fn sweep(
     store: &Store,
     paths: &Paths,
@@ -1075,42 +1106,36 @@ fn try_acquire_session_lock(paths: &Paths, short_id: &str) -> Result<Option<fs::
     }
 }
 
-/// Atomically writes `content` to `target` using `adapters::create_private` (`0o600` from
-/// creation) + rename so private episode files never exist with permissive permissions.
-fn atomic_write_private(target: &Path, content: &str, private_dir: bool) -> Result<()> {
+/// Atomically writes `content` to `target` as a `0o600` file from creation + rename so private episode files never exist with permissive permissions.
+fn atomic_write_private(
+    memory_root: &Path,
+    episodes_root: Option<&Path>,
+    target: &Path,
+    content: &str,
+    private_dir: bool,
+) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("episode path has no parent: {}", target.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    // `episodes_in_config` keeps episodes inside the shared memory.
+    if target.starts_with(memory_root) {
+        crate::fs_safe::memory_file(memory_root, target)?;
+    } else if let Some(ep_root) = episodes_root
+        && target.starts_with(ep_root)
+        && !ep_root.components().any(|c| c.as_os_str() == ".agents")
+    {
+        crate::fs_safe::safe_location(target)?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    } else {
+        anyhow::bail!("outside the shared memory: {}", target.display());
+    }
     #[cfg(unix)]
     if private_dir {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("setting 0700 on {}", parent.display()))?;
     }
-
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("episode.md");
-    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let tmp = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
-
-    let write_res = (|| -> Result<()> {
-        let mut f = adapters::create_private(&tmp)
-            .with_context(|| format!("creating private temp file {}", tmp.display()))?;
-        f.write_all(content.as_bytes())?;
-        f.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("renaming temp episode to {}", target.display()));
-    }
-    Ok(())
+    index::write_memory(memory_root, episodes_root, target, content.as_bytes(), true)
 }
 
 // ---------- Helpers: Deterministic Episode Extraction ----------
@@ -1127,10 +1152,7 @@ fn latest_git_branch(segments: &[SegmentRow]) -> Option<&str> {
         .map(|(_, b)| b)
 }
 
-fn collect_agents(session: &SessionRow, segments: &[SegmentRow]) -> Vec<AgentKind> {
-    if !session.chain.is_empty() {
-        return session.chain.clone();
-    }
+fn collect_agents(segments: &[SegmentRow]) -> Vec<AgentKind> {
     segments.iter().map(|s| s.agent).collect()
 }
 
@@ -1642,66 +1664,31 @@ Each element must have:
     )
 }
 
-fn lookup_session_workspace(store: &Store, origin_session: Option<&str>) -> String {
-    origin_session
-        .and_then(|sid| {
-            store
-                .session(sid)
-                .ok()
-                .or_else(|| store.resolve_session(sid).ok().and_then(|r| store.session(&r).ok()))
-        })
-        .map(|s| s.workspace)
-        .filter(|w| !w.trim().is_empty())
-        .unwrap_or_else(|| "personal".to_string())
+fn origin_row(store: &Store, origin_session: Option<&str>) -> Option<SessionRow> {
+    origin_session.and_then(|sid| {
+        store
+            .session(sid)
+            .ok()
+            .or_else(|| store.resolve_session(sid).ok().and_then(|r| store.session(&r).ok()))
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn auto_publish_candidate_personal(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    cand: &ExtractCandidate,
-    scope: &str,
-    cwd: Option<&Path>,
-) -> Option<(String, Vec<String>)> {
-    let mut project_keys = cwd
-        .map(|d| resolve_project(d, &paths.home).keys)
-        .unwrap_or_default();
-    if let Some(proj) = scope.strip_prefix("project:")
-        && !project_keys.iter().any(|k| k.eq_ignore_ascii_case(proj))
-    {
-        project_keys.push(proj.to_string());
-    }
+#[derive(Debug)]
+struct TeamPublication {
+    session: String,
+    workspace: String,
+    destination: crate::sync::Destination,
+}
 
-    let matched = cfg.workspaces_for_project(&project_keys);
-    for ws in matched {
-        // Personal sessions only auto-publish when a workspace explicitly binds this project;
-        // workspaces with `projects = []` receive auto-publish strictly from workspace sessions.
-        if ws.projects.is_empty() || scope == "global" {
-            continue;
-        }
-        let projects = scope
-            .strip_prefix("project:")
-            .map(|p| vec![p.to_string()])
-            .unwrap_or_default();
-        let input = crate::workspace::PublishNoteInput {
-            title: cand.title.clone(),
-            description: cand.description.clone(),
-            body: cand.body.clone(),
-            kind: cand.kind.clone(),
-            topics: ws.topics.clone(),
-            tags: cand.tags.clone(),
-            projects,
-            supersedes: Vec::new(),
-            redact: false,
-        };
-        if let crate::workspace::AutoPublishDetail::QuarantinedSecrets(findings) =
-            crate::workspace::try_auto_publish_note_detailed(store, paths, cfg, ws, input)
-        {
-            return Some((ws.name.clone(), findings));
-        }
+fn team_publication(store: &Store, origin_session: Option<&str>) -> Option<TeamPublication> {
+    let tx = store.read_tx().ok()?;
+    let session = origin_row(store, origin_session)?;
+    if session.stays_here() || session.held || session.status == "trashed" || session.workspace == "personal" {
+        return None;
     }
-    None
+    let destination = crate::sync::here(&tx, &session.workspace).ok()??;
+    tx.commit().ok()?;
+    Some(TeamPublication { session: session.id, workspace: session.workspace, destination })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1713,15 +1700,13 @@ fn apply_candidates(
     default_scope: &str,
     cwd: Option<&Path>,
     origin_session: Option<&str>,
+    team: Option<&TeamPublication>,
     dry_run: bool,
     report: &mut CaptureReport,
 ) {
-    let session_workspace = lookup_session_workspace(store, origin_session);
-    let is_team_ws = !session_workspace.eq_ignore_ascii_case("personal");
-
     for cand in candidates {
         let scope = resolve_candidate_scope(&cand.scope, default_scope);
-        if is_team_ws {
+        if let Some(team) = team {
             if !matches!(cand.action.as_str(), "create" | "supersede") {
                 continue;
             }
@@ -1736,7 +1721,7 @@ fn apply_candidates(
                 .workspaces
                 .remote
                 .iter()
-                .find(|w| w.name.eq_ignore_ascii_case(&session_workspace))
+                .find(|w| w.name.eq_ignore_ascii_case(&team.workspace))
             else {
                 report.skipped += 1;
                 continue;
@@ -1761,7 +1746,9 @@ fn apply_candidates(
                 supersedes,
                 redact: false,
             };
-            match crate::workspace::try_auto_publish_note_detailed(store, paths, cfg, ws, input) {
+            match crate::workspace::try_auto_publish_note_detailed(
+                store, paths, &ws.name, input, Some((&team.session, &team.destination)),
+            ) {
                 crate::workspace::AutoPublishDetail::Published(_) => {
                     report.notes_created += 1;
                 }
@@ -1776,6 +1763,11 @@ fn apply_candidates(
                         report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
                     }
                 }
+                crate::workspace::AutoPublishDetail::ShareChanged => {
+                    report.skipped += 1;
+                    report.errors.push(format!("automatic notes dropped: the session share for '{}' changed", ws.name));
+                    return;
+                }
                 crate::workspace::AutoPublishDetail::Skipped => {
                     report.skipped += 1;
                 }
@@ -1787,20 +1779,6 @@ fn apply_candidates(
             "create" => {
                 if dry_run {
                     report.notes_created += 1;
-                    continue;
-                }
-                if let Some((ws_name, findings)) =
-                    auto_publish_candidate_personal(store, paths, cfg, cand, &scope, cwd)
-                {
-                    if let Err(err) = crate::workspace::write_quarantine_note(
-                        paths,
-                        &ws_name,
-                        &cand.title,
-                        &cand.body,
-                        &findings,
-                    ) {
-                        report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
-                    }
                     continue;
                 }
                 let req = index::WriteNoteReq {
@@ -1832,20 +1810,6 @@ fn apply_candidates(
                         && !detail.hit.pinned
                     {
                         report.notes_superseded += 1;
-                    }
-                    continue;
-                }
-                if let Some((ws_name, findings)) =
-                    auto_publish_candidate_personal(store, paths, cfg, cand, &scope, cwd)
-                {
-                    if let Err(err) = crate::workspace::write_quarantine_note(
-                        paths,
-                        &ws_name,
-                        &cand.title,
-                        &cand.body,
-                        &findings,
-                    ) {
-                        report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
                     }
                     continue;
                 }
@@ -2622,7 +2586,7 @@ mod tests {
         )
         .unwrap();
 
-        // Curated notes in ~/.config/frag/memory/:
+        // Curated notes in ~/.agents/memory/:
         // 6. Unpinned cold rule -> spared!
         fs::write(
             mem.join("notes/unpinned-rule.md"),
@@ -2727,7 +2691,7 @@ mod tests {
         .unwrap();
         let rep_cfg = sweep(&store, &paths, &cfg_in_config, false).unwrap();
         assert!(rep_cfg.deleted.is_empty());
-        assert!(tracked_ep.exists(), "episodes inside ~/.config/frag/memory must never be deleted");
+        assert!(tracked_ep.exists(), "episodes inside ~/.agents/memory must never be deleted");
     }
 
     #[test]
@@ -2844,6 +2808,32 @@ mod tests {
     }
 
     #[test]
+    fn w5_auto_note_drops_a_changed_destination() {
+        let (_dir, paths, mut cfg, store) = test_env();
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "eng".into(), url: "http://127.0.0.1:1".into(), role: "rw".into(),
+            allow_insecure_http: true, ..Default::default()
+        });
+        crate::workspace::test_bind(&paths, &cfg, "eng", "frag_ws_test");
+        let sid = store.create_session_in("CI", "/proj", "frag", "eng", "ro").unwrap();
+        crate::sync::test_share(&store, &sid, "eng");
+        let team = team_publication(&store, Some(&sid)).unwrap();
+        assert_eq!(team.workspace, "eng");
+        crate::workspace::test_identity(&paths, "eng", "second", "ann");
+        crate::sync::refresh_here(&store, &paths, &cfg).unwrap();
+        crate::sync::share(&store, &sid, "eng").unwrap();
+        let cand = ExtractCandidate {
+            action: "create".into(), target_id: None, kind: "fact".into(), scope: "global".into(),
+            title: "CI".into(), description: "Credentials".into(), tags: Vec::new(),
+            body: "Configure CI with ghp_1234567890abcdefghijklmnopqrstuvwxyz before deploy.".into(),
+        };
+        let mut report = CaptureReport::default();
+        apply_candidates(&store, &paths, &cfg, &[cand], "global", None, Some(&sid), Some(&team), false, &mut report);
+        assert_eq!(report.skipped, 1);
+        assert!(report.errors[0].contains("session share"));
+    }
+
+    #[test]
     fn auto_publish_quarantines_secrets_without_network_io() {
         let (_dir, paths, mut cfg, store) = test_env();
         let repo = _dir.path().join("repo");
@@ -2864,7 +2854,9 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: false,
         });
-        crate::config::save_workspace_token(&paths, "team", "frag_ws_testtoken").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "team", "frag_ws_testtoken");
+        let sid = store.create_session_in("CI", &repo.to_string_lossy(), "frag", "team", "ro").unwrap();
+        crate::sync::test_share(&store, &sid, "team");
 
         let cand = ExtractCandidate {
             action: "create".into(),
@@ -2885,7 +2877,8 @@ mod tests {
             &[cand],
             "project:repo",
             Some(&repo),
-            Some("sess-1"),
+            Some(&sid),
+            team_publication(&store, Some(&sid)).as_ref(),
             false,
             &mut report,
         );
@@ -2899,7 +2892,7 @@ mod tests {
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
         ));
 
-        // Quarantined note must NOT be written into git-tracked ~/.config/frag/memory/,
+        // Quarantined note must NOT be written into git-tracked ~/.agents/memory/,
         // and MUST be quarantined at 0600 inside paths.quarantine_dir().
         let pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
         assert!(pages.is_empty(), "quarantined secret must not land in memory/: {pages:?}");
@@ -2935,6 +2928,7 @@ mod tests {
         listener.set_nonblocking(false).unwrap();
         let server = std::thread::spawn(move || {
             let _ = listener.set_nonblocking(false);
+            crate::workspace::test_answer_identity(&listener);
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 let mut buf = vec![0u8; 16384];
@@ -3002,11 +2996,12 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: true,
         });
-        crate::config::save_workspace_token(&paths, "team-a", "frag_ws_team_a").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "team-a", "frag_ws_team_a");
 
         let sid = store
-            .create_session_in("Team WAL discussion", &cwd, "frag", "team-a", "rw")
+            .create_session_in("Team WAL discussion", &cwd, "frag", "team-a", "ro")
             .unwrap();
+        crate::sync::test_share(&store, &sid, "team-a");
         let meta = SegmentMeta { title: Some("Team WAL discussion".into()), ..Default::default() };
         let seg = store
             .upsert_segment(&SegmentUpsert {
@@ -3031,7 +3026,7 @@ mod tests {
             .unwrap();
         store.refresh_segment_stats(&seg).unwrap();
 
-        // Zero-LLM episode capture must NOT write into git-tracked ~/.config/frag/memory/ even when episodes_in_config=true.
+        // Zero-LLM episode capture must NOT write into git-tracked ~/.agents/memory/ even when episodes_in_config=true.
         let ep = capture_session_zero_llm(&store, &paths, &cfg, &sid).unwrap();
         if let Some(ep_path) = ep {
             assert!(!ep_path.starts_with(paths.memory_dir()), "workspace episode leaked into git-tracked memory/: {}", ep_path.display());
@@ -3068,6 +3063,7 @@ mod tests {
             "project:unrelated-project",
             Some(&unrelated_repo),
             Some(&short_id),
+            team_publication(&store, Some(&short_id)).as_ref(),
             false,
             &mut report,
         );
@@ -3105,7 +3101,7 @@ mod tests {
     }
 
     #[test]
-    fn personal_session_never_auto_publishes_to_wildcard_workspace() {
+    fn personal_session_never_auto_publishes() {
         let (_dir, paths, mut cfg, store) = test_env();
         let repo = _dir.path().join("personal-repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
@@ -3118,14 +3114,14 @@ mod tests {
             name: "frag-team".into(),
             url: format!("http://127.0.0.1:{port}"),
             topics: vec![],
-            projects: vec![], // default from `frag workspace join`
+            projects: vec!["personal-repo".into()],
             auto_sync_mins: 5,
             role: "rw".into(),
             auto_publish: crate::config::AutoPublishMode::Live,
             ca_cert: None,
             allow_insecure_http: true,
         });
-        crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "frag-team", "frag_ws_testtoken");
 
         let sid = store
             .create_session_in("Personal note", &repo.to_string_lossy(), "frag", "personal", "private")
@@ -3151,13 +3147,14 @@ mod tests {
             "project:personal-repo",
             Some(&repo),
             Some(&sid),
+            team_publication(&store, Some(&sid)).as_ref(),
             false,
             &mut report,
         );
 
         assert_eq!(report.notes_created, 1);
         assert!(report.errors.is_empty());
-        // Must NEVER connect to the remote workspace server from a Personal session when projects=[].
+        // Must NEVER connect to the remote workspace server from a Personal session, also in a bound project.
         assert!(matches!(
             listener.accept(),
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -3165,5 +3162,53 @@ mod tests {
         let pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].workspace, "personal");
+    }
+
+    #[test]
+    fn private_team_session_publishes_no_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        hub.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "team-a".into(),
+            url: format!("http://{}", hub.local_addr().unwrap()),
+            projects: vec!["app".into()],
+            role: "rw".into(),
+            ..Default::default()
+        });
+        crate::workspace::test_bind(&paths, &cfg, "team-a", "frag_ws_team_a");
+        let sid = store.create_session_in("Mine", "/w/app", "frag", "team-a", "private").unwrap();
+        let candidate = ExtractCandidate {
+            action: "create".into(),
+            target_id: None,
+            kind: "decision".into(),
+            scope: "project:app".into(),
+            title: "Use WAL mode".into(),
+            description: "SQLite WAL invariant".into(),
+            tags: Vec::new(),
+            body: "Always enable WAL mode for concurrent access.".into(),
+        };
+        let mut report = CaptureReport::default();
+        apply_candidates(&store, &paths, &cfg, &[candidate], "project:app", Some(Path::new("/w/app")), Some(&sid), team_publication(&store, Some(&sid)).as_ref(), false, &mut report);
+        assert_eq!(report.notes_created, 1, "{:?}", report.errors);
+        assert!(hub.accept().is_err(), "a private session reached the team");
+    }
+
+    #[test]
+    fn team_publish_workspace_only_returns_shared_team_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let personal = store.create_session_in("P", "/p", "frag", "personal", "private").unwrap();
+        let private_team = store.create_session_in("PT", "/p", "frag", "eng", "private").unwrap();
+        let shared_team = store.create_session_in("ST", "/p", "frag", "eng", "ro").unwrap();
+        crate::sync::test_share(&store, &shared_team, "eng");
+
+        assert!(team_publication(&store, None).is_none());
+        assert!(team_publication(&store, Some(&personal)).is_none());
+        assert!(team_publication(&store, Some(&private_team)).is_none());
+        assert_eq!(team_publication(&store, Some(&shared_team)).map(|to| to.workspace).as_deref(), Some("eng"));
     }
 }

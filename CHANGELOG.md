@@ -4,12 +4,106 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 
 ## Unreleased
 
+This version starts with an empty database. The old one stays untouched beside it, and `frag import` brings single
+sessions over. Update `frag-server` first, then join each workspace again.
+
+### Added
+- **Sessions open in the agents' own homes and windows.** `enter` on a session asks which agent opens it: its own
+  session goes on, another agent starts with a handoff (what was asked, done and left open, at most 24 KiB, without
+  secrets) and gets what changed when it returns later. `n` starts a new session, with an optional first message; `tab`
+  completes its folder.
+  `frag open [session] --agent claude|codex|agy` does the same from the shell.
+- **Agents keep working after frag closes.** `ctrl+]` (`[keys] detach`) returns to the list, `enter` switches back, `x`
+  stops an agent, `q` closes only the list and says what goes on. The list says beside the title `works`, `needs you`, `idle`,
+  `done in the background` or `open in another window`. An agent that only rests starts again when it has to get news or a
+  message, after a second `enter`.
+- The list shows with one letter each who has a session: `C` Claude, `X` Codex, `A` Agy, `W` a crew.
+- `enter` goes straight to the one agent or crew that still runs, also when it only rests. When nothing
+  runs it asks whether the crew, Claude, Codex or Agy opens it (the details, `v`, always ask), and the crew and the agent make room for each other.
+- **herdr**: frag opens agents and crews in tabs of their own, `enter` on a running session shows its tab, and the list
+  shows herdr's states.
+- **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
+  Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
+  your language, and the roles as lines with status, time and tokens; `enter` shows the details.
+  - Five modes with the same meaning in every agent: Ask, Edits, Auto, Plan, Bypass. A question of any role is a card in
+    the window: once, until the crew ends, or no with a reason. In Auto a role runs the scripts of the project without a
+    question, unless their text publishes, deletes or starts an agent. What was refused or failed stays listed until it is solved.
+    It judges ordinary work outside the project itself, and looking at processes and ports or reading ordinary files needs no
+    question. Publishing, deleting, starting an agent, private folders, keys, the agents' own configs, files that start programs,
+    accounts, showing secrets, typing into other terminals, downloaded code and the system always ask. Codex runs the tests
+    and builds of the project outside its sandbox without a question when they need it. Roles that only read or test may look
+    around outside the project too.
+  - `c` shows what the crew changed: from git in a git project, else from frag's own record, also for files outside the
+    project, with diffs and undo. The crew works on the current branch.
+  - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
+    desktop notification says when it needs you or has answered.
+  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/stop`) and the Coordinator's skills.
+  - `@` names a skill, a file or a folder anywhere in a message, with a list and `tab` completion. `ctrl+v` adds an image
+    from the clipboard; terminals with kitty graphics show it below the message.
+  - A role that works shows what it does now, with a small animation. A question shows the start of a long command and its
+    keys as buttons; `enter` shows all of it.
+  - The plan of a working role shows as a bar with its present step, and work of more than 5 minutes ends with a short
+    "How it went". `/context` shows how full the context of each role is and lets Claude and Codex make room now.
+  - Commands, code in answers and diffs have colors and line numbers. What the mouse is on stands out, everywhere in frag.
+  - Models show with their whole name, and a default effort says which one it is.
+  - `/roles` changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
+    A role that works changes once its work has ended.
+  - Programs a role leaves running are listed with their output and can be stopped; their results go back to the role.
+  - Before a job frag warns when more than 95 % of the agent's quota is used, and offers another agent or to wait.
+  - Crews are defined in `config.toml` (`[crews.<name>]`) or in Settings → Crew. `frag crew new|open|say|answer|ls|log|stop`
+    works without the window.
+- **`frag setup`** registers frag once in the agents' own configs: MCP server, approval of its reading tools, shared
+  memory and shared skills. It shows every change, asks, makes backups, and `frag setup --undo` takes it back.
+- **One memory for all agents** in `~/.agents/memory`. `frag memory merge [--apply]` brings the notes of frag, OpenCode,
+  Claude and Codex together, with a choice for every conflict; the sources stay as they are.
+- **Teams**: sessions started in a project bound with `frag workspace join --project` are shared by themselves, dialog
+  only, filtered for secrets, also after working offline. `p` makes one private and removes it from the server. A
+  teammate's session opens as a session of your own that starts with a handoff. Agents get a short project brief,
+  search the team's sessions and read the team's skills. Crews are shared read-only.
+- `frag completions zsh --install`: `tab` completes commands, options, sessions, crews, agents and workspaces.
+- MCP tools `session_handoff`, `project_brief` and `skill_read`; `history_search` lists sessions without a query and
+  covers teammates' sessions with `scope: "team"`.
+- `frag reset` starts from zero: it sets the old database aside and deletes what earlier versions left in frag's own
+  folders, after it compared every file with your backup (`--backup DIR`) and you typed `reset`. `--plan` only shows the
+  list. What the backup does not have stays in a `reset-<epoch>` folder and is named.
+- `frag-server`: hardened Docker files, `backup.sh` and `restore.sh`, search over notes and sessions, project briefs.
+  `frag server init` writes them for a new server.
+
+### Changed
+- **New look of the crew window.** Your messages stand on a soft background of their own, answers, roles and notices have
+  room between them, and a rule separates the line you write in. The list "Open" is now "Not finished": short points
+  without repeated words, one line once you have gone on. What roles run in the background has a row; `enter` shows
+  its output, `x` stops it.
+- A role that writes a project file with `cat > file <<'EOF'` no longer causes a wrong "outside the project" question, a
+  question about a skill names the skill, and looking for programs that are not installed no longer counts as a failure.
+- frag reads the agents' own homes (the active Omarchy account, else `~/.claude`, `~/.codex`, `~/.gemini`) instead of
+  private copies. Only sessions used since the new database are listed; `frag import` lists and brings older ones.
+- Settings → Instructions edits `~/.agents/AGENTS.md`.
+- Without `[frag] agents` in `config.toml` frag offers every installed one of Claude, Codex and Antigravity (was Claude
+  and Codex). `[workspaces] active` is no longer used.
+- With `developer_instructions` of your own in Codex's config, a handoff to Codex needs a first message.
+- `frag mcp` serves every session, also one started without frag, and finds the project by its folder. It has fewer
+  tools with shorter descriptions.
+- `frag session share` lost `--mode`, `--topic` and `--include-tools`; `frag session pull` makes a private copy.
+- The token for `frag workspace join` is asked for or read from the standard input, no longer an argument.
+- Agy quotas come from `agy usage`.
+
+### Removed
+- The old crew with its console, frag branches and settings; a `[crew]` table in `config.toml` is ignored with a notice.
+- `frag claude|codex|agy`, `frag login`, `frag render`, frag's private agent homes, and the Settings tabs Skills,
+  Subagents, Plugins and MCP: each agent keeps its own.
+- Read-write sharing of a session: locks, `frag session lock|unlock|push`.
+- MCP tools `history_sessions`, `memory_feedback`, `memory_topic`, `workspace_sessions`, `workspace_session_read`, and
+  `frag mcp --session/--workspace`.
+
 ### Fixed
-- CI: git-mode test fixtures get a Git identity, macOS uses a short canonical `TMPDIR`, and the
-  process test no longer reads `/proc`.
-- CI also runs on pushes to `dev` and by hand, and a newer push cancels the older run.
-- The lock-held probe unlocks explicitly, so a child forked meanwhile cannot make a session look
-  open in another frag window.
+- Failed commands of Codex are marked as failed in the history and count as errors in memory capture.
+- Moving a session to the trash can no longer lose a native file when frag is killed meanwhile, and a session deleted
+  for good is not indexed again.
+- Private sessions of a team folder stay out of other sessions' searches, and their search words never go to the server.
+- Note search in a team workspace no longer returns shared sessions as notes.
+- `frag watch` shares new sessions of a team folder like the window does.
+- CI runs on pushes to `dev` and by hand, and a newer push cancels the older run.
 
 ## v0.10.0-beta.1 (2026-12-16)
 

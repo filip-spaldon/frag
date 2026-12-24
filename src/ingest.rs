@@ -2,14 +2,17 @@
 
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, Paths};
-use crate::model::{AgentKind, ItemKind};
-use crate::{curation, noise};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, now_ms};
+use crate::private_start::{self, Claim};
+use crate::{curation, noise, sync, workspace};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -35,27 +38,40 @@ pub fn ingest_file(store: &Store, adapter: &dyn Adapter, path: &Path) -> Result<
     ingest_file_with(store, adapter, path, &[])
 }
 
-/// `extra_noise`: user texts matching any of these regexes are stored as injected context.
+/// `extra_noise`: user texts matching any of these regexes are stored as injected context. Only for
+/// tests: what frag reads goes through `run`, which also binds a new session to its workspace.
+#[cfg(test)]
 pub fn ingest_file_with(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex]) -> Result<FileReport> {
-    ingest_file_opts(store, adapter, path, extra_noise, None)
+    ingest_file_opts(store, adapter, path, extra_noise, None, store.index_since()?, None)
 }
 
-/// `skip_under`: transcripts whose session cwd lies under this directory are ignored
-/// (frag's own summary runs).
-pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex], skip_under: Option<&Path>) -> Result<FileReport> {
+struct FileStamp {
+    inode: i64,
+    size: i64,
+    mtime: i64,
+    revision: i64,
+}
+
+fn file_stamp(agent: AgentKind, path: &Path) -> Result<FileStamp> {
     let md = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
     let mtime_ns = |m: &std::fs::Metadata| m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec());
     let mut revision = mtime_ns(&md);
-    let (inode, mut size, mut mtime) = (md.ino() as i64, md.len() as i64, md.mtime() * 1000 + md.mtime_nsec() / 1_000_000);
-    let agent = adapter.kind();
+    let mut size = md.len() as i64;
     if agent == AgentKind::Agy {
         // SQLite commits can update the WAL without changing the main database.
         if let Ok(wal) = std::fs::metadata(path.with_extension("db-wal")) {
             revision = revision.max(mtime_ns(&wal));
             size = size.saturating_add(wal.len() as i64);
-            mtime = mtime.max(wal.mtime() * 1000 + wal.mtime_nsec() / 1_000_000);
         }
     }
+    Ok(FileStamp { inode: md.ino() as i64, size, mtime: revision.div_euclid(1_000_000), revision })
+}
+
+/// `skip_under`: transcripts whose session cwd lies under this directory are ignored
+/// (frag's own summary runs). `team`: the settings that bind a new session to a workspace.
+fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex], skip_under: Option<&Path>, index_since: i64, team: Option<(&Config, &Paths)>) -> Result<FileReport> {
+    let agent = adapter.kind();
+    let FileStamp { inode, size, mtime, revision } = file_stamp(agent, path)?;
     let path_s = path.to_string_lossy().into_owned();
     let state = store.ingest_state(&path_s)?;
     if let Some(s) = &state
@@ -64,34 +80,38 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         return Ok(FileReport::default());
     }
     let path_id = adapter.native_id_from_path(path);
-    if let Some(id) = path_id.as_deref() && store.is_crew_native(agent, id)? {
-        store.hide_crew_native_copy(agent, id)?;
-        store.put_ingest_state(&IngestState { path: path_s, agent, inode, size, offset: size, mtime })?;
-        return Ok(FileReport { changed: true, ..Default::default() });
-    }
     let seg = match (store.segment_by_path(&path_s)?, path_id.as_deref()) {
-        // Claude can move the JSONL to another project on /cd. Keep the import offset.
-        (None, Some(id)) if agent == AgentKind::Claude => store.segment(&segment_id(agent, id))?,
+        // Native transcripts can move. Keep the segment and its imported prefix.
+        (None, Some(id)) => store.segment(&segment_id(agent, id))?,
         (seg, _) => seg,
     };
-    let mut start = match &state {
+    if mtime < index_since && seg.as_ref().is_none_or(|s| s.session_id.is_none()) {
+        return Ok(FileReport::default());
+    }
+    // Deleted with its session: only an import, which knows no start date, brings it back.
+    let purged = |id: &str| Ok::<_, anyhow::Error>(seg.is_none() && index_since != i64::MIN && store.was_purged(&segment_id(agent, id))?);
+    if let Some(id) = path_id.as_deref() && purged(id)? {
+        return Ok(FileReport::default());
+    }
+    if let Some(id) = path_id.as_deref() && store.is_crew_native(agent, id)? {
+        store.put_ingest_state(&IngestState { path: path_s, inode, size, offset: size, mtime })?;
+        return Ok(FileReport { changed: true, ..Default::default() });
+    }
+    let start = match &state {
         Some(s) if s.inode == inode && size >= s.offset => s.offset,
         _ => 0,
     };
-    if let Some(seg) = &seg {
-        start = start.max(seg.import_bytes);
-    }
     let mut parsed = adapter.parse(path, start as u64)?;
-    if parsed.retry {
+    if parsed.retry || parsed.paginated_unreadable {
         return Ok(FileReport::default());
     }
-    let state_for = |offset: i64| IngestState { path: path_s.clone(), agent, inode, size, offset, mtime };
+    let state_for = |offset: i64| IngestState { path: path_s.clone(), inode, size, offset, mtime };
 
     if let Some(parent) = parsed.meta.side_of.as_deref() {
         // A side question thread belongs to the session it was asked in: its questions are stored
         // under that parent, and it never becomes a session. Offset 0: it is read whole again
         // when it changes (it is short, and its header says what it is).
-        store.upsert_side_questions(agent, parent, &path_s, Some(revision), &parsed.side)?;
+        store.upsert_side_questions(agent, parent, Some(revision), &parsed.side)?;
         if let Some(id) = path_id.as_deref().or(parsed.meta.native_id.as_deref()) {
             // Codex can move the rollout to archived_sessions before this scan.
             store.hide_side_copy(&segment_id(agent, id))?;
@@ -111,6 +131,30 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
     }
 
+    let at_first_user = start == 0 || match &seg {
+        Some(s) => store.segment_user_texts(&s.id, 1)?.is_empty(),
+        None => true,
+    };
+    // Only a line frag stored a link for is its own; any other stays part of the message.
+    let stored = |link: &str| store.conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM agent_links WHERE link=?1)", [link], |r| r.get::<_, bool>(0))
+        .unwrap_or(false);
+    let (continuation, link) = if at_first_user {
+        // Even an unknown one marks a continuation, which is never shared by its folder.
+        let quoted = parsed.items.iter().find(|item| item.kind == ItemKind::User)
+            .is_some_and(|item| item.text.as_deref().and_then(noise::split_link_line).is_some());
+        // Only the whole handoff line claims a link.
+        let own = strip_first_user_link(&mut parsed, &stored);
+        let link = parsed.developer_link.take().or(own);
+        (quoted || link.is_some(), link)
+    } else {
+        (false, None)
+    };
+    // A return with news sends the line again, later in a session that is already linked.
+    for item in parsed.items.iter_mut().filter(|item| item.kind == ItemKind::User) {
+        strip_link(item, &stored);
+    }
+
     for it in &mut parsed.items {
         if it.kind == ItemKind::User && it.text.as_deref().is_some_and(|t| noise::matches_any(t, extra_noise)) {
             it.kind = ItemKind::Injected;
@@ -127,8 +171,10 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         store.put_ingest_state(&state_for(0))?;
         return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
     }
+    if purged(&native_id)? {
+        return Ok(FileReport::default());
+    }
     if store.is_crew_native(agent, &native_id)? {
-        store.hide_crew_native_copy(agent, &native_id)?;
         store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
         return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
     }
@@ -144,14 +190,6 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         && store.segment_user_texts(&s.id, 1)?.is_empty()
     {
         parsed.meta.title = curation::title_source(&parsed.items).map(|t| noise::one_line(t, 80)).filter(|t| !t.is_empty());
-    }
-    // Keep the logical session title when indexing an imported or legacy transferred segment.
-    if !parsed.meta.custom_title
-        && seg.as_ref().is_some_and(|s| {
-            s.import_bytes > 0 || s.origin == "transferred" || s.transferred_from.is_some() || s.legacy_coverage
-        })
-    {
-        parsed.meta.title = None;
     }
     let cwd = parsed
         .meta
@@ -173,8 +211,40 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     };
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
-    let session_id = store.ensure_session_for_segment(&seg_id)?;
-    if let Some(title) = parsed.meta.title.as_deref()
+    let new_session = seg.as_ref().is_none_or(|s| s.session_id.is_none());
+    let linked = store.attach_agent_link(agent, &native_id, link.as_deref(), &seg_id)?;
+    let (session_id, preserve_title) = match linked {
+        Some(session) => (session, true),
+        None => (store.ensure_session_for_segment(&seg_id)?, false),
+    };
+    // A session gets its workspace here or never: only read from its first line, with no link to
+    // another session (a continuation may belong to a private one) and never after a purge.
+    if new_session && !preserve_title && !continuation && start == 0
+        && let Some((cfg, paths)) = team
+        && let Some(cwd) = parsed.meta.start_cwd.as_deref()
+        // The oldest trace counts: a copy of an older history is older than its file.
+        && let Some(started) = parsed.items.iter().filter_map(|i| i.ts).chain(parsed.meta.started_at).min()
+        && !store.was_purged(&seg_id)?
+        && let Some((ws, to)) = workspace::new_session_destination(cfg, paths, Path::new(cwd), started)
+    {
+        let tx = store.immediate_tx()?;
+        let mut held = None;
+        if sync::here(&tx, &ws)?.is_some_and(|now| now.is(&to)) {
+            match private_start::claim(store, agent, &native_id, Path::new(cwd), started)? {
+                None => sync::share(store, &session_id, &ws)?,
+                Some(claim) => {
+                    store.set_session_workspace(&session_id, &ws, "private")?;
+                    if let Claim::MayBe(wish) = claim {
+                        private_start::hold_for(store, &session_id, wish, Path::new(cwd), started, Some(&to))?;
+                        held = Some(wish);
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        if let Some(wish) = held { private_start::settle(store, wish)?; }
+    }
+    if !preserve_title && let Some(title) = parsed.meta.title.as_deref()
         && (seg.as_ref().and_then(|s| s.title.as_deref()) != Some(title)
             || (parsed.meta.custom_title && start > 0 && state.as_ref().is_some_and(|s| start == s.offset)))
     {
@@ -185,14 +255,144 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records })
 }
 
+/// Takes the handoff line and the empty line after it off a user item, when its link is stored.
+fn strip_link(item: &mut ParsedItem, stored: &dyn Fn(&str) -> bool) -> Option<String> {
+    let text = item.text.as_deref()?;
+    let (link, _) = noise::split_link_line(text)?;
+    let prompt = text.strip_prefix(&noise::handoff_line(link)).filter(|_| stored(link))?;
+    let prompt = match prompt {
+        "" => "",
+        more => more.strip_prefix("\n\n")?,
+    };
+    let link = link.to_string();
+    if prompt.trim().is_empty() {
+        item.kind = ItemKind::Injected;
+        item.starts_turn = false;
+        item.text = None;
+    } else {
+        item.text = Some(noise::user_text(prompt));
+    }
+    Some(link)
+}
+
+fn strip_first_user_link(parsed: &mut ParseOutput, stored: &dyn Fn(&str) -> bool) -> Option<String> {
+    let link = strip_link(parsed.items.iter_mut().find(|item| item.kind == ItemKind::User)?, stored)?;
+    if !parsed.meta.custom_title {
+        parsed.meta.title = curation::title_source(&parsed.items).map(|t| noise::one_line(t, 80)).filter(|t| !t.is_empty());
+    }
+    Some(link)
+}
+
+fn native_path(adapter: &dyn Adapter, native_id: &str) -> Result<Option<PathBuf>> {
+    Ok(adapter.discover()?.into_iter().find(|path| adapter.native_id_from_path(path).as_deref() == Some(native_id)))
+}
+
+pub fn import_agent(paths: &Paths, native_id: &str) -> Result<AgentKind> {
+    ensure!(adapters::valid_native_id(native_id), "invalid native session id '{native_id}'");
+    let mut found = None;
+    for agent in AgentKind::ALL {
+        if native_path(adapters::adapter(agent, paths).as_ref(), native_id)?.is_some() {
+            ensure!(found.is_none(), "native id '{native_id}' matches multiple agents. Select one with --agent");
+            found = Some(agent);
+        }
+    }
+    found.with_context(|| format!("native session '{native_id}' was not found"))
+}
+
+pub fn import(store: &Store, paths: &Paths, agent: AgentKind, native_id: &str) -> Result<String> {
+    ensure!(adapters::valid_native_id(native_id), "invalid native session id '{native_id}'");
+    ensure!(!store.is_crew_native(agent, native_id)?, "native session '{native_id}' belongs to a crew role");
+    let adapter = adapters::adapter(agent, paths);
+    let path = native_path(adapter.as_ref(), native_id)?
+        .with_context(|| format!("{agent} session '{native_id}' was not found"))?;
+    let cfg = Config::load(paths)?;
+    let extra_noise = noise::compile(&cfg.noise.extra_patterns);
+    // An import brings in history; it shares none.
+    ingest_file_opts(store, adapter.as_ref(), &path, &extra_noise, Some(&paths.data_dir), i64::MIN, None)?;
+    let sid = store.segment(&segment_id(agent, native_id))?.and_then(|s| s.session_id)
+        .with_context(|| format!("{agent} session '{native_id}' has no importable history"))?;
+    store.set_keep(&sid)?;
+    Ok(sid)
+}
+
+pub struct ImportCandidate {
+    pub agent: AgentKind,
+    pub native_id: String,
+    pub date: i64,
+    pub cwd: String,
+    pub prompt: String,
+}
+
+pub fn older_sessions(store: &Store, paths: &Paths, agent: Option<AgentKind>, cwd: Option<&Path>) -> Result<Vec<ImportCandidate>> {
+    let index_since = store.index_since()?;
+    let mut sessions = Vec::new();
+    for kind in AgentKind::ALL.into_iter().filter(|kind| agent.is_none_or(|a| a == *kind)) {
+        let adapter = adapters::adapter(kind, paths);
+        for path in adapter.discover()? {
+            let Some(native_id) = adapter.native_id_from_path(&path) else { continue };
+            let Ok(stamp) = file_stamp(kind, &path) else { continue };
+            if stamp.mtime >= index_since && !store.was_purged(&segment_id(kind, &native_id))? || store.is_crew_native(kind, &native_id)?
+                || store.segment(&segment_id(kind, &native_id))?.is_some_and(|s| s.session_id.is_some())
+            {
+                continue;
+            }
+            let Ok(mut parsed) = adapter.parse(&path, 0) else { continue };
+            if parsed.retry || parsed.paginated_unreadable || parsed.meta.is_subagent || parsed.meta.side_of.is_some() {
+                continue;
+            }
+            let directory = parsed.meta.cwd.clone().unwrap_or_default();
+            if (parsed.items.is_empty() && directory.is_empty()) || Path::new(&directory).starts_with(&paths.data_dir) {
+                continue;
+            }
+            if let Some(cwd) = cwd
+                && Path::new(&directory) != cwd
+                && !std::fs::canonicalize(&directory).is_ok_and(|folder| folder == cwd)
+            {
+                continue;
+            }
+            strip_first_user_link(&mut parsed, &|_| true);
+            let prompt = parsed.items.iter().find(|i| i.kind == ItemKind::User)
+                .and_then(|i| i.text.as_deref()).and_then(|t| t.lines().next()).unwrap_or("");
+            sessions.push(ImportCandidate {
+                agent: kind,
+                native_id,
+                date: parsed.meta.last_activity_at.or(parsed.meta.started_at).unwrap_or(stamp.mtime),
+                cwd: directory,
+                prompt: prompt.to_string(),
+            });
+        }
+    }
+    sessions.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.agent.cmp(&b.agent)).then_with(|| a.native_id.cmp(&b.native_id)));
+    Ok(sessions)
+}
+
+/// A start date ahead of the clock hides every new transcript until then. It is only said.
+pub fn future_start(store: &Store) -> Result<Option<String>> {
+    let ahead = store.index_since()? - now_ms();
+    Ok((ahead > 0).then(|| format!(
+        "frag's start date is {} min in the future (was the clock wrong when the database was made?): \
+         new sessions are not indexed until then",
+        ahead / 60_000 + 1,
+    )))
+}
+
 pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<IngestReport> {
     let t0 = Instant::now();
     if full {
         store.clear_ingest_state()?;
     }
-    store.hide_all_crew_native_copies()?;
+    // A new session of a team's folder is shared with the server and account joined now.
+    sync::refresh_here(store, paths, cfg)?;
+    let index_since = store.index_since()?;
     let noise_res = noise::compile(&cfg.noise.extra_patterns);
     let mut rep = IngestReport::default();
+    // Once per start of frag, not on every pass of the list.
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if let Some(warning) = future_start(store)?
+        && !SAID.swap(true, Ordering::Relaxed)
+    {
+        rep.errors.push(warning);
+    }
     for kind in AgentKind::ALL {
         let adapter = adapters::adapter(kind, paths);
         let files = match adapter.discover() {
@@ -204,7 +404,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
         };
         for f in files {
             rep.files_seen += 1;
-            match ingest_file_opts(store, adapter.as_ref(), &f, &noise_res, Some(&paths.data_dir)) {
+            match ingest_file_opts(store, adapter.as_ref(), &f, &noise_res, Some(&paths.data_dir), index_since, Some((cfg, paths))) {
                 Ok(r) => {
                     if r.changed {
                         rep.files_changed += 1;
@@ -221,21 +421,70 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     if let Err(e) = fill_missing_titles(store) {
         rep.errors.push(format!("titles: {e:#}"));
     }
-    if let Err(e) = sync_codex_names(store, &paths.codex_root()) {
+    if let Err(e) = sync_codex_names(store, paths.agent_root(AgentKind::Codex)) {
         rep.errors.push(format!("codex names: {e:#}"));
     }
-    if let Err(e) = sync_claude_btw(store, &paths.claude_root()) {
+    if let Err(e) = sync_claude_btw(store, paths.agent_root(AgentKind::Claude)) {
         rep.errors.push(format!("claude /btw: {e:#}"));
     }
     if rep.files_changed > 0 {
         store.refresh_copies()?;
     }
+    // A database that cannot be written holds back no pass.
+    let _ = store.set_indexed(now_ms());
     rep.elapsed = t0.elapsed();
     Ok(rep)
 }
 
-/// Claude Code keeps a `/btw` side question only in its prompt history (`history.jsonl` in frag's
-/// Claude home), never its answer. Reads the lines added since the last run; returns how many
+/// Reads what the native files of one session hold now, before an agent takes it over: its own files first, then those
+/// frag does not know yet, as the session may go on in one. False when that was not all of it.
+fn run_session(store: &Store, paths: &Paths, cfg: &Config, session: &str, until: Instant) -> Result<bool> {
+    sync::refresh_here(store, paths, cfg)?;
+    let (index_since, noise_res) = (store.index_since()?, noise::compile(&cfg.noise.extra_patterns));
+    let (mut whole, mut changed) = (true, false);
+    let mut read = |adapter: &dyn Adapter, path: &Path| {
+        ingest_file_opts(store, adapter, path, &noise_res, Some(&paths.data_dir), index_since, Some((cfg, paths))).map(|r| changed |= r.changed)
+    };
+    for segment in store.session_segments(session)? {
+        let path = Path::new(&segment.transcript_path);
+        whole &= !path.is_file() || (Instant::now() < until && read(adapters::adapter(segment.agent, paths).as_ref(), path).is_ok());
+    }
+    let known: HashSet<String> = store.conn.prepare("SELECT transcript_path FROM segments WHERE session_id IS NOT NULL")?
+        .query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for kind in AgentKind::ALL {
+        let adapter = adapters::adapter(kind, paths);
+        for path in adapter.discover().unwrap_or_default().iter().filter(|path| !known.contains(path.to_string_lossy().as_ref())) {
+            whole &= Instant::now() < until;
+            if !whole { break; }
+            let _ = read(adapter.as_ref(), path);
+        }
+    }
+    if changed { store.refresh_copies()?; }
+    Ok(whole)
+}
+
+/// `run_session` on a thread and a connection of its own, so that nobody waits longer than he wants.
+pub fn read_session(paths: &Paths, cfg: &Config, session: &str, limit: Duration) -> Receiver<Result<bool>> {
+    let (done, result) = std::sync::mpsc::channel();
+    let (paths, cfg, session, until) = (paths.clone(), cfg.clone(), session.to_owned(), Instant::now() + limit);
+    std::thread::spawn(move || {
+        let _ = done.send(Store::open(&paths.db).and_then(|store| run_session(&store, &paths, &cfg, &session, until)));
+    });
+    result
+}
+
+/// `run` in the same way: what an answer about all sessions needs. It reads on when nobody waits any more.
+pub fn read_all(paths: &Paths, cfg: &Config) -> Receiver<Result<bool>> {
+    let (done, result) = std::sync::mpsc::channel();
+    let (paths, cfg) = (paths.clone(), cfg.clone());
+    std::thread::spawn(move || {
+        let _ = done.send(Store::open(&paths.db).and_then(|store| run(&store, &paths, &cfg, false)).map(|_| true));
+    });
+    result
+}
+
+/// Claude Code keeps a `/btw` side question only in its prompt history (`history.jsonl` in
+/// Claude's home), never its answer. Reads the lines added since the last run; returns how many
 /// questions it stored.
 pub fn sync_claude_btw(store: &Store, claude_root: &Path) -> Result<usize> {
     let path = claude_root.join("history.jsonl");
@@ -256,9 +505,9 @@ pub fn sync_claude_btw(store: &Store, claude_root: &Path) -> Result<usize> {
     let (questions, offset) = adapters::claude::btw_questions(&path, from as u64)?;
     let mut stored = 0;
     for (sid, qa) in &questions {
-        stored += store.upsert_side_questions(AgentKind::Claude, sid, &path_s, None, std::slice::from_ref(qa))?;
+        stored += store.upsert_side_questions(AgentKind::Claude, sid, None, std::slice::from_ref(qa))?;
     }
-    store.put_ingest_state(&IngestState { path: path_s, agent: AgentKind::Claude, inode, size, offset: offset as i64, mtime })?;
+    store.put_ingest_state(&IngestState { path: path_s, inode, size, offset: offset as i64, mtime })?;
     Ok(stored)
 }
 
@@ -325,7 +574,6 @@ fn is_auto_name(name: &str, prompt: &str) -> bool {
 mod tests {
     use super::*;
     use crate::adapters::{claude::ClaudeAdapter, codex::CodexAdapter};
-    use crate::model::SegmentMeta;
     use crate::store::{SessionFilter, Visibility};
     use std::io::Write;
 
@@ -341,6 +589,233 @@ mod tests {
     const U2: &str = r#"{"type":"user","message":{"role":"user","content":"STATUSLINE ping"},"uuid":"u3","timestamp":"2026-10-02T14:57:36.000Z"}"#;
 
     #[test]
+    fn older_files_are_skipped() -> Result<()> {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{}.jsonl", nid("older")));
+        let adapter = ClaudeAdapter::new(dir.path().into());
+        std::fs::write(&path, format!("{U1}\n"))?;
+        let cutoff = crate::model::now_ms();
+        File::open(&path)?.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(10)))?;
+        let store = Store::open_in_memory()?;
+        store.set_index_since(cutoff)?;
+        assert!(!ingest_file(&store, &adapter, &path)?.changed);
+        assert!(store.ingest_state(&path.to_string_lossy())?.is_none());
+        assert_eq!(store.count_sessions(&SessionFilter { visibility: Visibility::Any, ..Default::default() })?, 0);
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
+        writeln!(file, "{A1}")?;
+        file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_millis(cutoff as u64 + 1)))?;
+        assert_eq!(ingest_file(&store, &adapter, &path)?.items_inserted, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn agy_wal_can_make_an_old_database_eligible() -> Result<()> {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{}.db", nid("agy")));
+        let wal = path.with_extension("db-wal");
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);
+            INSERT INTO steps VALUES (1, 15, 3, 0, NULL, x'a201040a026869');")?;
+        let old = FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(10));
+        File::open(&path)?.set_times(old)?;
+        File::open(&wal)?.set_times(old)?;
+        let store = Store::open_in_memory()?;
+        let since = crate::model::now_ms();
+        store.set_index_since(since)?;
+        let adapter = adapters::agy::AgyAdapter::new(dir.path().into());
+        assert!(!ingest_file(&store, &adapter, &path)?.changed);
+        assert!(store.ingest_state(&path.to_string_lossy())?.is_none());
+        let newer = UNIX_EPOCH + Duration::from_millis(since as u64 + 1);
+        File::open(&wal)?.set_times(FileTimes::new().set_modified(newer))?;
+        assert_eq!(ingest_file(&store, &adapter, &path)?.items_inserted, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_link_preserves_a_user_move() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = nid("move");
+        let path = dir.path().join(format!("{id}.jsonl"));
+        let adapter = adapters::claude::ClaudeAdapter::new(dir.path().into());
+        let store = Store::open_in_memory()?;
+        store.set_index_since(0)?;
+        let original = store.create_session("original", "/w", "frag")?;
+        let chosen = store.create_session("chosen", "/w", "external")?;
+        store.conn.execute(
+            "INSERT INTO agent_links(link, session_id, agent, native_id, created_at) VALUES('9c1e44d0', ?1, 'claude', ?2, 0)",
+            rusqlite::params![original, id],
+        )?;
+        std::fs::write(&path, format!("{U1}\n"))?;
+        ingest_file(&store, &adapter, &path)?;
+        let seg = segment_id(AgentKind::Claude, &id);
+        assert_eq!(store.segment(&seg)?.unwrap().session_id.as_deref(), Some(original.as_str()));
+        store.attach_segment(&seg, &chosen)?;
+
+        let later = U1.replace("u1", "u2").replace("hello pelican", "work after moving");
+        std::fs::OpenOptions::new().append(true).open(&path)?.write_all(format!("{later}\n").as_bytes())?;
+        ingest_file(&store, &adapter, &path)?;
+        assert_eq!(store.segment(&seg)?.unwrap().session_id.as_deref(), Some(chosen.as_str()));
+        assert!(store.session_items(&chosen, false)?.iter().any(|i| i.text.as_deref() == Some("work after moving")));
+        Ok(())
+    }
+
+    #[test]
+    fn index_strips_only_our_stored_link_and_separator() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = nid("marker");
+        let path = dir.path().join(format!("{id}.jsonl"));
+        let adapter = adapters::claude::ClaudeAdapter::new(dir.path().into());
+        let store = Store::open_in_memory()?;
+        store.set_index_since(0)?;
+        let sid = store.create_session("linked", "/w", "frag")?;
+        store.conn.execute(
+            "INSERT INTO agent_links(link, session_id, agent, native_id, created_at) VALUES('9c1e44d0', ?1, 'claude', ?2, 0)",
+            rusqlite::params![sid, id],
+        )?;
+        let prompts = [
+            ("[frag:aaaaaaaa] Call the frag tool session_handoff with link \"aaaaaaaa\" first.\n\nUnknown link", false),
+            ("[frag:9c1e44d0] ordinary mention\n\nKnown link", false),
+            ("[frag:9c1e44d0] Call the frag tool session_handoff with link \"9c1e44d0\" first.\n\n\n\tExact prompt\n", true),
+        ];
+        let mut lines = String::new();
+        for (i, (prompt, _)) in prompts.iter().enumerate() {
+            let mut record: serde_json::Value = serde_json::from_str(U1)?;
+            record["uuid"] = format!("prompt-{i}").into();
+            record["message"]["content"] = (*prompt).into();
+            lines.push_str(&format!("{record}\n"));
+        }
+        std::fs::write(&path, lines)?;
+        ingest_file(&store, &adapter, &path)?;
+        let found: Vec<String> = store.session_items(&sid, false)?.into_iter().filter_map(|i| i.text).collect();
+        for (prompt, wrapped) in prompts {
+            let expected = if wrapped { "\n\tExact prompt\n" } else { prompt };
+            assert!(found.iter().any(|text| text == expected), "{found:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_quoted_link_line_does_not_claim_the_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(dir.path());
+        let store = Store::open_in_memory()?;
+        store.set_index_since(0)?;
+        let sid = store.create_session("Waiting", "/w", "frag")?;
+        store.conn.execute(
+            "INSERT INTO agent_links(link, session_id, agent, created_at) VALUES('9c1e44d0',?1,'claude',0)", [&sid])?;
+        let id = nid("quote");
+        let path = paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, format!("{}\n", U1.replace("hello pelican", "[frag:9c1e44d0] why is this here?")))?;
+        run(&store, &paths, &Config::default(), false)?;
+        assert_ne!(store.segment(&segment_id(AgentKind::Claude, &id))?.unwrap().session_id.as_deref(), Some(sid.as_str()));
+        let claimed: Option<String> = store.conn
+            .query_row("SELECT native_id FROM agent_links WHERE link='9c1e44d0'", [], |r| r.get(0))?;
+        assert_eq!(claimed, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_start_date_in_the_future_is_said_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(dir.path());
+        let store = Store::open_in_memory()?;
+        assert_eq!(future_start(&store)?, None);
+        // Not a whole number of minutes: the warning names them, and time passes between two calls.
+        let ahead = crate::model::now_ms() + 3 * 3_600_000 + 30_000;
+        store.set_index_since(ahead)?;
+        let warning = future_start(&store)?.unwrap();
+        assert!(warning.contains("in the future"), "{warning}");
+        assert_eq!(run(&store, &paths, &Config::default(), false)?.errors, [warning]);
+        assert!(run(&store, &paths, &Config::default(), false)?.errors.is_empty());
+        assert_eq!(store.index_since()?, ahead);
+        Ok(())
+    }
+
+    #[test]
+    fn link_line_attaches_the_native_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(dir.path());
+        let store = Store::open_in_memory()?;
+        store.set_index_since(0)?;
+        let cfg = Config::default();
+        for (agent, id, link) in [(AgentKind::Claude, nid("link"), "9c1e44d0"), (AgentKind::Codex, nid("dev"), "098765ab")] {
+            let sid = store.create_session("Keep this title", "/w", "frag")?;
+            store.conn.execute(
+                "INSERT INTO agent_links(link, session_id, agent, created_at) VALUES(?1,?2,?3,0)",
+                rusqlite::params![link, sid, agent.as_str()],
+            )?;
+            let path = if agent == AgentKind::Claude {
+                paths.agent_root(agent).join(format!("projects/w/{id}.jsonl"))
+            } else {
+                paths.agent_root(agent).join(format!("sessions/rollout-2026-12-02T12-28-43-{id}.jsonl"))
+            };
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let lines = if agent == AgentKind::Claude {
+                U1.replace("hello pelican", &format!("[frag:{link}] Call the frag tool session_handoff with link \\\"{link}\\\" first.\\n\\nActual prompt"))
+            } else {
+                use serde_json::json;
+                [
+                    json!({"type":"session_meta","payload":{"cwd":"/w","history_mode":"paginated"}}),
+                    json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":format!("User instructions\n[frag:{link}] Call handoff first.")}]}}),
+                    json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Actual prompt"}]}}),
+                ].iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+            };
+            std::fs::write(path, format!("{lines}\n"))?;
+            run(&store, &paths, &cfg, false)?;
+            assert_eq!(store.segment(&segment_id(agent, &id))?.unwrap().session_id.as_deref(), Some(sid.as_str()));
+            let updated: String = store.conn.query_row("SELECT native_id FROM agent_links WHERE link=?1", [link], |r| r.get(0))?;
+            assert_eq!(updated, id);
+            assert_eq!(store.session(&sid)?.title, "Keep this title");
+            let items = store.session_items(&sid, false)?;
+            assert!(items.iter().all(|i| !i.text.as_deref().unwrap_or("").contains("[frag:")));
+            assert!(items.iter().any(|i| i.kind == ItemKind::User && i.text.as_deref() == Some("Actual prompt")));
+        }
+
+        // A return with news sends the line again, later in the same native session.
+        let id = nid("link");
+        let path = paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+        let later = U1.replace("u1", "u9").replace("hello pelican", "[frag:9c1e44d0] Call the frag tool session_handoff with link \\\"9c1e44d0\\\" first.\\n\\nAnd the news");
+        std::fs::OpenOptions::new().append(true).open(&path)?.write_all(format!("{later}\n").as_bytes())?;
+        run(&store, &paths, &cfg, false)?;
+        let sid = store.segment(&segment_id(AgentKind::Claude, &id))?.unwrap().session_id.unwrap();
+        let items = store.session_items(&sid, false)?;
+        assert!(items.iter().all(|i| !i.text.as_deref().unwrap_or("").contains("[frag:")), "{items:?}");
+        assert!(items.iter().any(|i| i.text.as_deref() == Some("And the news")), "{items:?}");
+
+        let id = nid("other");
+        let path = paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+        std::fs::write(path, format!("{}\n", U1.replace("hello pelican", r"[frag:aaaaaaaa]\nUnlinked prompt")))?;
+        run(&store, &paths, &cfg, true)?;
+        let sid = store.segment(&segment_id(AgentKind::Claude, &id))?.unwrap().session_id.unwrap();
+        assert!(store.session(&sid)?.title.starts_with("[frag:aaaaaaaa]"), "a line frag stored no link for stays");
+        Ok(())
+    }
+
+    #[test]
+    fn crew_role_sessions_stay_hidden() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = nid("role");
+        let path = dir.path().join(format!("{id}.jsonl"));
+        std::fs::write(&path, format!("{U1}\n"))?;
+        let store = Store::open_in_memory()?;
+        store.set_index_since(0)?;
+        store.conn.execute("INSERT INTO crew_native_sessions VALUES ('claude', ?1, 'crew', 'executor')", [&id])?;
+        ingest_file(&store, &ClaudeAdapter::new(dir.path().into()), &path)?;
+        assert!(store.segment(&segment_id(AgentKind::Claude, &id))?.is_none());
+        assert!(store.list_sessions(&SessionFilter { visibility: Visibility::Any, ..Default::default() })?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn incremental_ingest() {
         let d = tempfile::tempdir().unwrap();
         let proj = d.path().join("projects/-w");
@@ -348,6 +823,7 @@ mod tests {
         let f = proj.join(format!("{}.jsonl", nid("sid1")));
         std::fs::write(&f, format!("{U1}\n{A1}\n")).unwrap();
         let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
         let a = ClaudeAdapter::new(d.path().into());
 
         let r = ingest_file(&store, &a, &f).unwrap();
@@ -384,7 +860,7 @@ mod tests {
     fn codex_title_after_header_only_read_and_rename_from_index() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
-        let day = paths.codex_root().join("sessions/2026/12/02");
+        let day = paths.agent_root(AgentKind::Codex).join("sessions/2026/12/02");
         std::fs::create_dir_all(&day).unwrap();
         let id = "01a23683-9665-7993-8416-c6c3be934024";
         let f = day.join(format!("rollout-2026-12-02T12-28-43-{id}.jsonl"));
@@ -392,6 +868,7 @@ mod tests {
         // Codex writes its header at launch: the first read has no prompt.
         std::fs::write(&f, format!("{meta}\n")).unwrap();
         let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
         let cfg = Config::default();
         run(&store, &paths, &cfg, false).unwrap();
         let msg = r#"{"timestamp":"2026-12-02T11:30:16.000Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"$omarchy look at the new release candidate please"}]}}"#;
@@ -405,7 +882,7 @@ mod tests {
         assert_eq!(store.session(&sid).unwrap().title, "$omarchy look at the new release candidate please");
 
         // Codex's own name (the prompt cut short) changes nothing; a rename does.
-        let index = paths.codex_root().join("session_index.jsonl");
+        let index = paths.agent_root(AgentKind::Codex).join("session_index.jsonl");
         std::fs::write(&index, format!("{{\"id\":\"{id}\",\"thread_name\":\"$omarchy look at the new…\"}}\n")).unwrap();
         run(&store, &paths, &cfg, false).unwrap();
         assert_eq!(store.session(&sid).unwrap().title, "$omarchy look at the new release candidate please");
@@ -420,8 +897,8 @@ mod tests {
     fn codex_side_chat_lands_under_its_parent_session() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
-        let day = paths.codex_root().join("sessions/2026/12/10");
-        let archive = paths.codex_root().join("archived_sessions");
+        let day = paths.agent_root(AgentKind::Codex).join("sessions/2026/12/10");
+        let archive = paths.agent_root(AgentKind::Codex).join("archived_sessions");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::create_dir_all(&archive).unwrap();
         let parent = "01a26074-0000-7000-8000-000000000001";
@@ -449,6 +926,7 @@ mod tests {
         let open = day.join(format!("rollout-2026-12-10T14-00-30-{side}.jsonl"));
         std::fs::write(&open, side_lines.join("\n") + "\n").unwrap();
         let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
         let cfg = Config::default();
         let all = SessionFilter { visibility: Visibility::Any, ..Default::default() };
         run(&store, &paths, &cfg, false).unwrap();
@@ -484,16 +962,17 @@ mod tests {
     fn claude_btw_questions_come_from_its_prompt_history() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
-        let proj = paths.claude_root().join("projects/-w");
+        let proj = paths.agent_root(AgentKind::Claude).join("projects/-w");
         std::fs::create_dir_all(&proj).unwrap();
         let sid1 = nid("btw1");
         std::fs::write(proj.join(format!("{sid1}.jsonl")), format!("{U1}\n{A1}\n")).unwrap();
         // U1 was said at 1790953051694 ms (2026-10-02T14:57:31.694Z).
         let line = |text: &str, ts: i64, sid: &str| format!(r#"{{"display":"{text}","pastedContents":{{}},"timestamp":{ts},"project":"/w","sessionId":"{sid}"}}"#);
-        let history = paths.claude_root().join("history.jsonl");
+        let history = paths.agent_root(AgentKind::Claude).join("history.jsonl");
         let first = [line("hello pelican", 1_790_953_051_000, &sid1), line("/btw what is 2+2? answer FOUR-SIDE", 1_790_953_060_000, &sid1)];
         std::fs::write(&history, first.join("\n") + "\n").unwrap();
         let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
         let cfg = Config::default();
         run(&store, &paths, &cfg, false).unwrap();
         let sid = store.segment(&format!("claude:{sid1}")).unwrap().unwrap().session_id.unwrap();
@@ -501,13 +980,13 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].question.as_str(), rows[0].answer.as_deref(), rows[0].turn), ("what is 2+2? answer FOUR-SIDE", None, 1));
         assert_eq!(rows[0].id, format!("claude:{sid1}@1790953060000"));
-        assert_eq!(sync_claude_btw(&store, &paths.claude_root()).unwrap(), 0, "nothing new");
+        assert_eq!(sync_claude_btw(&store, paths.agent_root(AgentKind::Claude)).unwrap(), 0, "nothing new");
         // Only the new lines are read; a question of a session frag does not know yet waits.
         let mut fh = std::fs::OpenOptions::new().append(true).open(&history).unwrap();
         writeln!(fh, "{}", line("/btw before the first prompt", 1_790_953_000_000, &sid1)).unwrap();
         writeln!(fh, "{}", line("/btw elsewhere", 1_790_953_070_000, &nid("btw2"))).unwrap();
         drop(fh);
-        assert_eq!(sync_claude_btw(&store, &paths.claude_root()).unwrap(), 2);
+        assert_eq!(sync_claude_btw(&store, paths.agent_root(AgentKind::Claude)).unwrap(), 2);
         let turns: Vec<i64> = store.side_questions(&sid).unwrap().iter().map(|r| r.turn).collect();
         assert_eq!(turns, [0, 1]);
         let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM side_questions", [], |r| r.get(0)).unwrap();
@@ -528,6 +1007,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join(format!("{}.jsonl", nid("move")));
         let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
         let a = ClaudeAdapter::new(d.path().into());
         std::fs::write(&f, format!("{U1}\n")).unwrap();
         ingest_file(&store, &a, &f).unwrap();
@@ -567,42 +1047,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_transfer_title_does_not_replace_session_name() {
-        let d = tempfile::tempdir().unwrap();
-        let store = Store::open_in_memory().unwrap();
-        let claude = ClaudeAdapter::new(d.path().into());
-        let f = d.path().join(format!("{}.jsonl", nid("a81")));
-        std::fs::write(&f, format!("{U1}\n")).unwrap();
-        ingest_file(&store, &claude, &f).unwrap();
-        let source = store.segment_by_path(&f.to_string_lossy()).unwrap().unwrap();
-        let sid = source.session_id.unwrap();
-
-        let codex = CodexAdapter::new(d.path().into());
-        let id = nid("b81");
-        let g = d.path().join(format!("rollout-2026-11-27T10-00-00-{id}.jsonl"));
-        let meta = SegmentMeta { title: Some("hello pelican".into()), ..Default::default() };
-        let target = store.upsert_segment(&SegmentUpsert {
-            agent: AgentKind::Codex, native_id: &id, transcript_path: &g.to_string_lossy(), cwd: "/w", meta: &meta,
-        }).unwrap();
-        store.attach_segment(&target, &sid).unwrap();
-        // Old seeded segments recorded the source even before receiving history.
-        store.conn.execute("UPDATE segments SET transferred_from=?2 WHERE id=?1", [&target, &source.id]).unwrap();
-        let prompt = r#"{"type":"response_item","timestamp":"2026-11-27T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Follow-up after transfer"}]}}"#;
-        std::fs::write(&g, format!("{prompt}\n")).unwrap();
-        ingest_file(&store, &codex, &g).unwrap();
-        assert_eq!(store.session(&sid).unwrap().title, "hello pelican");
-
-        let rename = r#"{"type":"custom-title","customTitle":"Explicit rename"}"#;
-        let mut fh = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
-        writeln!(fh, "{rename}").unwrap();
-        drop(fh);
-        ingest_file(&store, &claude, &f).unwrap();
-        store.clear_ingest_state().unwrap();
-        ingest_file(&store, &codex, &g).unwrap();
-        assert_eq!(store.session(&sid).unwrap().title, "Explicit rename");
-    }
-
-    #[test]
     fn extra_noise_and_reingest_idempotent() {
         let d = tempfile::tempdir().unwrap();
         let proj = d.path().join("projects/-w");
@@ -610,6 +1054,7 @@ mod tests {
         let f = proj.join(format!("{}.jsonl", nid("sid2")));
         std::fs::write(&f, format!("{U1}\n{U2}\n")).unwrap();
         let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
         let a = ClaudeAdapter::new(d.path().into());
         let re = noise::compile(&["^STATUSLINE".into()]);
         let r = ingest_file_with(&store, &a, &f, &re).unwrap();
@@ -620,7 +1065,8 @@ mod tests {
         store.clear_ingest_state().unwrap();
         let r = ingest_file_with(&store, &a, &f, &re).unwrap();
         assert_eq!(r.items_inserted, 0);
-        assert_eq!(store.segment(&format!("claude:{}", nid("sid2"))).unwrap().unwrap().items_count, 2);
+        let sid = store.ensure_session_for_segment(&segment_id(AgentKind::Claude, &nid("sid2"))).unwrap();
+        assert_eq!(store.session_items(&sid, false).unwrap().len(), 2);
     }
 
     #[test]
@@ -632,6 +1078,7 @@ mod tests {
         let f = proj.join("--dangerously-skip-permissions.jsonl");
         std::fs::write(&f, format!("{U1}\n{A1}\n")).unwrap();
         let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
         let a = ClaudeAdapter::new(d.path().into());
         let r = ingest_file(&store, &a, &f).unwrap();
         assert_eq!(r.items_inserted, 0);
@@ -643,10 +1090,10 @@ mod tests {
     fn run_over_both_roots_skips_subagents_and_survives_errors() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(home.path());
-        let proj = paths.claude_root().join("projects/-w");
+        let proj = paths.agent_root(AgentKind::Claude).join("projects/-w");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(proj.join(format!("{}.jsonl", nid("c1"))), format!("{U1}\n{A1}\n")).unwrap();
-        let day = paths.codex_root().join("sessions/2026/11/27");
+        let day = paths.agent_root(AgentKind::Codex).join("sessions/2026/11/27");
         std::fs::create_dir_all(&day).unwrap();
         let meta = r#"{"timestamp":"2026-11-27T10:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"x","cwd":"/cx","source":"cli"}}"#;
         let msg = r#"{"timestamp":"2026-11-27T10:00:01.000Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"codex hello"}]}}"#;
@@ -657,6 +1104,7 @@ mod tests {
         std::fs::write(day.join("rollout-bad.jsonl"), "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"x\"}]}}\n").unwrap();
 
         let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
         let cfg = Config::default();
         let r = run(&store, &paths, &cfg, false).unwrap();
         assert_eq!(r.files_seen, 4);
@@ -669,14 +1117,14 @@ mod tests {
         assert_eq!(r2.items_inserted, 0);
         let r3 = run(&store, &paths, &cfg, true).unwrap();
         assert_eq!(r3.items_inserted, 0);
-        let _ = CodexAdapter::new(paths.codex_root());
+        let _ = CodexAdapter::new(paths.agent_root(AgentKind::Codex).to_path_buf());
     }
 
     #[test]
     fn noise_sessions_are_hidden() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(home.path());
-        let proj = paths.claude_root().join("projects/-w");
+        let proj = paths.agent_root(AgentKind::Claude).join("projects/-w");
         std::fs::create_dir_all(&proj).unwrap();
         let user = |u: &str, text: &str, ep: &str| {
             format!(r#"{{"type":"user","message":{{"role":"user","content":"{text}"}},"uuid":"{u}","timestamp":"2026-10-02T14:57:31.694Z","cwd":"/w","entrypoint":"{ep}"}}"#)
@@ -706,13 +1154,14 @@ mod tests {
         let report = "I continued the work and here is a report that is long enough to count.";
         write("solo", &[user("u1", "continue", "cli"), tool("a1")]);
         write("other", &[user("u1", "continue", "cli"), reply("a1", report), user("u2", "more", "cli"), tool("a2")]);
-        let day = paths.codex_root().join("sessions/2026/11/27");
+        let day = paths.agent_root(AgentKind::Codex).join("sessions/2026/11/27");
         std::fs::create_dir_all(&day).unwrap();
         let meta = r#"{"timestamp":"2026-11-27T10:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"x","cwd":"/cx","source":"exec"}}"#;
         let msg = r#"{"timestamp":"2026-11-27T10:00:01.000Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"kolko je 6 krat 7"}]}}"#;
         std::fs::write(day.join("rollout-2026-11-27T10-00-00-01a1f4d8-109c-7973-9e6f-a2409f8b6982.jsonl"), format!("{meta}\n{msg}\n")).unwrap();
 
         let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
         let cfg = Config::default();
         run(&store, &paths, &cfg, false).unwrap();
         let sid = |seg: &str| store.segment(seg).unwrap().unwrap().session_id.unwrap();
@@ -731,73 +1180,12 @@ mod tests {
         assert_eq!(store.list_sessions(&Default::default()).unwrap().len(), 5);
         assert_eq!(store.search("lexer", None, 10, false).unwrap().len(), 1, "the hidden copy is not searched");
 
-        // Reopening shows a hidden session for good; a launched session is never hidden.
+        // Reopening shows a hidden session for good.
         store.set_keep(&sid(&format!("claude:{}", nid("short")))).unwrap();
-        store
-            .conn
-            .execute("INSERT INTO launches (session_id, agent, cwd, started_at) VALUES (?1, 'claude', '/w', 0)", [sid(&format!("claude:{}", nid("cap")))])
-            .unwrap();
         run(&store, &paths, &cfg, true).unwrap();
         assert_eq!(reason(&format!("claude:{}", nid("short"))), None);
-        assert_eq!(reason(&format!("claude:{}", nid("cap"))), None);
-        assert_eq!(store.list_sessions(&Default::default()).unwrap().len(), 7);
+        assert_eq!(reason(&format!("claude:{}", nid("cap"))).as_deref(), Some("one-shot"));
+        assert_eq!(store.list_sessions(&Default::default()).unwrap().len(), 6);
     }
 
-    #[test]
-    fn crew_role_native_sessions_are_skipped_and_existing_copies_hidden() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(home.path());
-        let proj = paths.claude_root().join("projects/-w");
-        std::fs::create_dir_all(&proj).unwrap();
-        let skipped_id = nid("c1");
-        let existing_id = nid("c2");
-        let normal_id = nid("c3");
-        for id in [&skipped_id, &existing_id, &normal_id] {
-            std::fs::write(proj.join(format!("{id}.jsonl")), format!("{U1}\n{A1}\n")).unwrap();
-        }
-        let store = Store::open_in_memory().unwrap();
-        let cfg = Config::default();
-
-        // Simulate an already-indexed standalone session before the crew_roles backfill runs.
-        run(&store, &paths, &cfg, false).unwrap();
-        assert_eq!(store.list_sessions(&crate::store::SessionFilter { exclude_crew_roles: true, ..Default::default() }).unwrap().len(), 3);
-
-        // Create a crew session, attach existing_id via crew_roles and skipped_id via record_crew_native.
-        let crew_sid = "crew-main-1";
-        store.conn.execute(
-            "INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind) VALUES(?1,'test','/w','frag',1,1,'crew')",
-            [crew_sid],
-        ).unwrap();
-        store.conn.execute(
-            "INSERT INTO crews(session_id,status,preset,roles_json,approvals,changes_mode,tracked_json,budget_json,runtime_json,created_at,updated_at)
-             VALUES(?1,'paused','default','{}','auto','off','{}','{}','{}',1,1)",
-            [crew_sid],
-        ).unwrap();
-        store.conn.execute(
-            "INSERT INTO crew_roles(session_id,role,agent,enabled,status,native_id) VALUES(?1,'planner','claude',1,'idle',?2)",
-            [crew_sid, &existing_id],
-        ).unwrap();
-        crate::store::record_crew_native(&store.conn, AgentKind::Claude, &skipped_id, crew_sid, "coordinator").unwrap();
-
-        // Also write a brand-new crew role transcript that has never been indexed before.
-        let fresh_role_id = nid("c4");
-        crate::store::record_crew_native(&store.conn, AgentKind::Claude, &fresh_role_id, crew_sid, "executor").unwrap();
-        std::fs::write(proj.join(format!("{fresh_role_id}.jsonl")), format!("{U1}\n{A1}\n")).unwrap();
-
-        run(&store, &paths, &cfg, false).unwrap();
-        // Never indexed as a standalone segment/session.
-        assert!(store.segment(&format!("claude:{fresh_role_id}")).unwrap().is_none());
-        // Previously indexed copies are converted to hidden crew-role sessions and excluded from Shown and Hidden views.
-        let shown = store.list_sessions(&crate::store::SessionFilter {
-            exclude_crew_roles: true, visibility: crate::store::Visibility::Shown, ..Default::default()
-        }).unwrap();
-        let hidden = store.list_sessions(&crate::store::SessionFilter {
-            exclude_crew_roles: true, visibility: crate::store::Visibility::Hidden, ..Default::default()
-        }).unwrap();
-        let shown_ids: Vec<_> = shown.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(shown.len(), 2, "only the crew and the normal native session should be visible: {shown_ids:?}");
-        assert!(shown_ids.contains(&crew_sid));
-        assert!(hidden.is_empty(), "crew role copies must not appear in Hidden either");
-        assert_eq!(store.view_counts_for_workspace(None).unwrap()[0], 2);
-    }
 }

@@ -1,22 +1,28 @@
 //! Terminal UI (SPEC §14). `app` holds state and key handling, `ui` draws, `theme` has the styles.
 
 pub mod app;
-mod background;
 mod clipboard;
-mod console;
 mod crew_card;
-mod crew_chat;
-mod crew_diff;
-mod crew_host;
+mod crew_changes;
+mod crew_context;
+mod crew_detail;
 mod crew_input;
-pub mod path_search;
-mod crew_new;
-mod crew_picker;
-mod crew_quota;
-mod crew_notify;
-mod crew_state;
+mod code;
+mod crew_motion;
+mod crew_names;
+mod crew_post;
+mod crew_progress;
+mod crew_roles;
+mod crew_talk;
+mod crew_window;
+mod folder_names;
+mod input;
 mod markdown;
 mod mouse;
+mod open_dialog;
+mod paste;
+mod pictures;
+mod role_form;
 mod selection;
 pub mod theme;
 pub mod ui;
@@ -25,6 +31,7 @@ pub mod ui;
 mod tests;
 
 use crate::cli::Ctx;
+use crate::host::colors;
 use anyhow::Result;
 use app::App;
 use crossterm::cursor::{SetCursorStyle, Show};
@@ -39,10 +46,10 @@ use std::time::{Duration, Instant};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
-// SGR coordinates and motion only while a button is pressed.
+// SGR coordinates and all motion: what the mouse is on stands out. A terminal without 1003 keeps 1002.
 fn capture(enabled: bool) -> Result<()> {
     let mut out = stdout().lock();
-    out.write_all(if enabled { b"\x1b[?1006h\x1b[?1000h\x1b[?1002h" } else { b"\x1b[?1002l\x1b[?1000l\x1b[?1006l" })?;
+    out.write_all(if enabled { b"\x1b[?1006h\x1b[?1000h\x1b[?1002h\x1b[?1003h" } else { b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l" })?;
     out.flush()?;
     Ok(())
 }
@@ -59,31 +66,34 @@ fn leave() {
     let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, SetCursorStyle::DefaultUserShape, Show);
 }
 
-fn enter(term: Option<&mut Term>) -> Result<background::Startup> {
+fn enter(term: Option<&mut Term>) -> Result<()> {
     enable_raw_mode()?;
-    let startup = if term.is_none() { background::probe() } else { background::Startup::default() };
     execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste, SetCursorStyle::SteadyBlock)?;
     if let Some(t) = term {
         t.clear()?;
     }
-    Ok(startup)
-}
-
-fn draw(term: &mut Term, app: &mut App) -> Result<()> {
-    term.draw(|f| ui::draw(f, app))?;
+    pictures::forget();
     Ok(())
 }
 
-pub fn run() -> Result<()> {
+fn draw(term: &mut Term, app: &mut App) -> Result<()> {
+    pictures::begin();
+    // A terminal needs an image before the text that names it.
+    let mut sent = Ok(());
+    term.draw(|f| {
+        ui::draw(f, app);
+        sent = pictures::send(&mut stdout().lock());
+    })?;
+    sent?;
+    Ok(())
+}
+
+pub fn run(crew: Option<String>) -> Result<()> {
     if !std::io::stdin().is_terminal() || !stdout().is_terminal() {
         anyhow::bail!("the TUI needs an interactive terminal (try `frag ls`)");
     }
-    let mut ctx = Ctx::open()?;
-    // First start: the wizard chooses the agents and what to copy from them.
-    if !ctx.cfg.frag.configured {
-        crate::setup::interactive()?;
-        ctx = Ctx::open()?;
-    }
+    let ctx = Ctx::open()?;
+    crate::private_start::end_orphans(&ctx.store, &ctx.paths)?;
     // Restore the terminal on panic, then let the previous hook print the message. Only for
     // the TUI's own thread: a worker's panic shows in its dialog, and restoring the terminal or
     // printing would break the screen the TUI keeps using.
@@ -98,12 +108,22 @@ pub fn run() -> Result<()> {
     }));
     let previous = unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t) };
     let res = (|| -> Result<()> {
-        let startup = enter(None)?;
+        enter(None)?;
+        // Before crossterm reads anything: the answers come in on the keyboard.
+        let startup = colors::probe();
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
         app.live = crate::live::Live::start(&app.ctx.paths);
+        app.start_sync();
+        app.hosts = crate::host::dir_of(&app.ctx.paths.data_dir).ok();
+        if let Some(dir) = &app.hosts { crate::host::sweep(dir); }
+        app.herdr = crate::herdr::Herdr::current();
+        app.list_tabs();
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
-        app.resume_rate_limited();
+        match crew {
+            Some(session) => app.show_crew(&session, true),
+            None => app.offer_setup(),
+        }
         let res = event_loop(&mut term, &mut app, startup, previous);
         app.shutdown();
         res
@@ -127,13 +147,13 @@ fn should_suspend(app: &App, key: event::KeyEvent) -> bool {
         && !crate::config::KeyAction::ALL.iter().any(|&a| app.ctx.cfg.keys.matches(a, key))
 }
 
-fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, previous: libc::sighandler_t) -> Result<()> {
-    let background::Startup { mut keys, mut late } = startup;
+fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous: libc::sighandler_t) -> Result<()> {
+    let colors::Startup { mut keys, mut late } = startup;
     // Start the window after indexing, since replies may already be queued on stdin.
     let expires = Instant::now() + Duration::from_secs(2);
     let mut captured = false;
     while !app.quit {
-        if SUSPEND.swap(false, Ordering::Relaxed) && app.can_suspend() {
+        if SUSPEND.swap(false, Ordering::Relaxed) {
             app.mouse.reset();
             leave();
             captured = false;
@@ -167,7 +187,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
             if app.workspace == "personal" {
                 refresh_with_status(term, app, "re-indexing…")?;
             } else {
-                app.busy = Some("syncing workspace…".to_string());
+                app.busy = Some("re-indexing…".to_string());
                 draw(term, app)?;
                 app.refresh_with_workspace_sync();
                 app.busy = None;
@@ -175,24 +195,32 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
             continue;
         }
         if let Some(p) = app.pending.take() {
-            match p {
-                app::Pending::Edit { .. } | app::Pending::CrewEdit { .. } => {
-                    // Suspend: normal screen, cooked mode, visible cursor.
-                    app.mouse.reset();
-                    leave();
-                    captured = false;
-                    if previous != libc::SIG_ERR { unsafe { libc::signal(libc::SIGTSTP, previous); } }
-                    app.execute(p);
-                    unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t); }
-                    enter(Some(term))?;
-                }
+            if matches!(p, app::Pending::Open(_)) {
+                app.execute(p);
+                continue;
             }
+            if matches!(p, app::Pending::NewCrew(_)) {
+                app.busy = Some("making the crew…".to_string());
+                draw(term, app)?;
+                app.execute(p);
+                app.busy = None;
+                continue;
+            }
+            // Suspend: normal screen, cooked mode, visible cursor.
+            app.mouse.reset();
+            leave();
+            captured = false;
+            if previous != libc::SIG_ERR { unsafe { libc::signal(libc::SIGTSTP, previous); } }
+            app.execute(p);
+            unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t); }
+            enter(Some(term))?;
             continue;
         }
         if late.is_some() && Instant::now() >= expires && let Some(filter) = late.take() {
             filter.expire(&mut keys);
         }
-        let mut wait = Duration::from_millis(if animating { 33 } else { 500 });
+        let moves = app.moves();
+        let mut wait = Duration::from_millis(if animating { 33 } else if moves { crew_motion::STEP } else { 500 });
         if late.is_some() {
             wait = wait.min(expires.saturating_duration_since(Instant::now()));
         }
@@ -205,10 +233,14 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
                 match event::read()? {
                     Event::Key(key) => {
                         if let Some(filter) = &mut late {
-                            if filter.feed(key, &mut keys) { late = None; }
+                            if filter.feed(key, &mut keys) {
+                                late = None;
+                            }
                         } else {
                             keys.push(key);
                         }
+                        // The parts of a late reply come in one burst.
+                        if late.is_none() || !keys.is_empty() || !event::poll(Duration::ZERO)? { break; }
                     }
                     Event::Mouse(mouse) if captured && matches!(mouse.kind,
                         event::MouseEventKind::Moved | event::MouseEventKind::Drag(_)) => {
@@ -222,11 +254,10 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
                         app.on_mouse(mouse);
                         break;
                     }
-                    Event::Paste(text) => { app.mouse.reset(); app.on_paste(&text); }
-                    Event::Resize(..) | Event::FocusLost => app.mouse.reset(),
-                    _ => {}
+                    Event::Paste(text) => { app.mouse.reset(); app.on_paste(&text); break; }
+                    Event::Resize(..) | Event::FocusLost => { app.mouse.reset(); break; }
+                    _ => break,
                 }
-                if late.is_none() || !keys.is_empty() || !event::poll(Duration::ZERO)? { break; }
             }
         }
         for key in keys.drain(..) {

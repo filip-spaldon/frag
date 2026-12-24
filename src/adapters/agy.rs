@@ -3,42 +3,13 @@
 pub(crate) mod catalog;
 
 use super::{Adapter, valid_native_id};
-use crate::config::AgentCfg;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem};
+use crate::noise;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-/// What the driver sends to `agy acp` for a crew role.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AcpSetup {
-    pub cwd: PathBuf,
-    /// `mcpServers` of `session/new`.
-    pub mcp_servers: Value,
-    /// `session/set_config_option` pairs (config id, value): `model`, `thought_level`, `mode`.
-    pub options: Vec<(&'static str, String)>,
-    /// Instructions sent before the first prompt.
-    pub preamble: String,
-}
-
-pub(crate) fn acp_supports_effort(model: &str) -> bool {
-    !model.starts_with("gemini-pro-orchestrator")
-}
-
-pub(crate) fn acp_model_options(model: &str, effort: &str) -> Vec<(&'static str, String)> {
-    // ACP exposes base model IDs and a separate thought_level selector, even when the
-    // CLI catalog lists variants such as gemini-4-hydrogen-low.
-    let model = catalog::split_variant(model).map_or(model, |(base, _)| base);
-    let mut options = Vec::new();
-    if !model.is_empty() { options.push(("model", model.to_owned())); }
-    if !effort.is_empty() && acp_supports_effort(model) {
-        options.push(("thought_level", effort.to_owned()));
-    }
-    options
-}
 
 pub struct AgyAdapter {
     root: PathBuf,
@@ -46,17 +17,6 @@ pub struct AgyAdapter {
 
 pub fn conversations(root: &Path) -> PathBuf {
     root.join("antigravity-cli/conversations")
-}
-
-/// Antigravity's interactive CLI resolves its profile relative to its process home.
-/// Keep the override on this child only, including for passthrough and login.
-pub fn command(binary: &str, home: &Path) -> Command {
-    let mut cmd = Command::new(binary);
-    cmd.env("HOME", home)
-        .env_remove("ANTIGRAVITY_GEMINI_DIR")
-        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
-        .env_remove("ANTIGRAVITY_EXECUTABLE_DATA_DIR");
-    cmd
 }
 
 /// `trajectory_meta.trajectory_type` of a `/btw` side question (a normal conversation has 4).
@@ -128,160 +88,25 @@ fn readonly(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-/// Copy a closed conversation without opening the original with SQLite (which can modify
-/// WAL sidecars even on a read-only connection).
-pub fn copy_conversation(src: &Path, dst: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let wal = src.with_extension("db-wal");
-    let state = || -> Result<_> {
-        if fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
-            bail!(
-                "close Antigravity before copying an active conversation: {}",
-                src.display()
-            );
-        }
-        let m = fs::metadata(src)?;
-        Ok((
-            m.ino(),
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        ))
-    };
-    let before = state()?;
-    let tmp = dst.with_extension(format!("{}.copy", uuid::Uuid::new_v4()));
-    let mut output = super::create_private(&tmp)?;
-    let result = (|| {
-        std::io::copy(&mut fs::File::open(src)?, &mut output)?;
-        if state()? != before {
-            bail!(
-                "Antigravity conversation changed during import: {}",
-                src.display()
-            );
-        }
-        output.sync_all()?;
-        fs::hard_link(&tmp, dst).context("publishing Antigravity conversation")
-    })();
-    let _ = fs::remove_file(tmp);
-    result
-}
-
-fn imported_metadata(root: &Path, native_id: &str) -> PathBuf {
-    root.join(format!(
-        "antigravity-cli/.frag-import-metadata/{native_id}.json"
-    ))
-}
-
 impl AgyAdapter {
-    /// `agy acp` with frag's Agy home as `HOME`, plus the `session/new` and
-    /// `session/set_config_option` content of one crew role. Always a new session.
-    pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<(Command, AcpSetup)> {
-        req.validate()?;
-        let home = self.root.parent().context("missing Antigravity profile home")?;
-        let inj = &req.injection;
-        let pairs = |m: &std::collections::BTreeMap<String, String>| -> Vec<Value> {
-            m.iter().map(|(k, v)| serde_json::json!({"name": k, "value": v})).collect()
-        };
-        let mut servers = Vec::new();
-        for (name, m) in &inj.mcp {
-            if !crate::settings::valid_name(name) || m.is_sse() {
-                continue;
-            }
-            if let Some(url) = &m.url {
-                servers.push(serde_json::json!({"type": "http", "name": name, "url": url, "headers": pairs(&m.headers)}));
-            } else if let Some(command) = &m.command {
-                servers.push(serde_json::json!({"name": name, "command": command, "args": m.args, "env": pairs(&m.env)}));
-            }
-        }
-        let (bin, args) = req.frag_mcp()?;
-        let env: std::collections::BTreeMap<String, String> =
-            req.mcp_env(AgentKind::Agy).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        servers.push(serde_json::json!({"name": "frag", "command": bin, "args": args, "env": pairs(&env)}));
-        let mut options = acp_model_options(&req.model, &req.effort);
-        let grant = req.grant();
-        options.push(("mode", match grant {
-            super::Grant::ReadOnly => "plan",
-            super::Grant::Write { ask: true } => "default",
-            super::Grant::Write { ask: false } | super::Grant::Bypass => "auto",
-        }.into()));
-        let mut c = command(&cfg.binary, home);
-        c.args(["acp", "--disable-telemetry"]);
-        if req.access == super::Access::ToolsOnly {
-            c.arg("--include-default-customizations=false");
-        }
-        // HOME isolates Agy's profile. Keep the caller's existing Rust toolchain.
-        for (key, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
-            let path = req.frag_paths.home.join(dir);
-            if std::env::var_os(key).is_none() && path.is_dir() {
-                c.env(key, path);
-            }
-        }
-        if grant == super::Grant::Bypass {
-            c.arg("--dangerously-skip-permissions");
-        }
-        req.apply_env(&mut c, AgentKind::Agy);
-        let mut preamble = req.injection.instructions_text.clone().unwrap_or_default();
-        if home != req.frag_paths.home {
-            let real_home = req.frag_paths.home.display();
-            let real_config = req.frag_paths.config_dir.parent()
-                .map_or_else(|| req.frag_paths.home.join(".config"), Path::to_path_buf);
-            if !preamble.is_empty() {
-                preamble.push_str("\n\n");
-            }
-            preamble.push_str(&format!(
-                "Environment note: your process HOME is isolated ({}) for Antigravity's own profile. \
-                 The user's real home directory is {} and config directory is {}. \
-                 When inspecting or running commands against the user's system or config files, \
-                 use absolute paths under {} or explicitly set HOME={} XDG_CONFIG_HOME={} instead of relying on ~ or $HOME.",
-                home.display(), real_home, real_config.display(), real_home, real_home, real_config.display()
-            ));
-        }
-        if !preamble.is_empty() && !req.role_prompt.is_empty() {
-            preamble.push_str("\n\n");
-        }
-        preamble.push_str(&req.role_prompt);
-        Ok((c, AcpSetup { cwd: req.cwd.clone(), mcp_servers: servers.into(), options, preamble }))
-    }
-
     pub fn new(root: PathBuf) -> Self {
         Self { root }
     }
 
     pub fn summary(&self, native_id: &str) -> Option<Value> {
-        let cached = || {
-            let data = fs::read(
-                self.root
-                    .join("antigravity-cli/cache/conversation_metadata.json"),
-            )
-            .ok()?;
-            let cache: Value = serde_json::from_slice(&data).ok()?;
-            Some(
-                cache
-                    .get("conversations")?
-                    .get(native_id)?
-                    .get("summary")?
-                    .clone(),
-            )
-        };
-        cached().or_else(|| {
-            let data = fs::read(imported_metadata(&self.root, native_id)).ok()?;
-            serde_json::from_slice(&data).ok()
-        })
-    }
-
-    pub fn save_import_metadata(root: &Path, id: &str, summary: &Value) -> Result<()> {
-        use std::io::Write;
-        let file = imported_metadata(root, id);
-        fs::create_dir_all(file.parent().unwrap())?;
-        let data = serde_json::json!({"Title": summary["Title"], "WorkspaceURIs": summary["WorkspaceURIs"]});
-        match super::create_private(&file) {
-            Ok(mut output) => output.write_all(&serde_json::to_vec(&data)?)?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
+        let data = fs::read(
+            self.root
+                .join("antigravity-cli/cache/conversation_metadata.json"),
+        )
+        .ok()?;
+        let cache: Value = serde_json::from_slice(&data).ok()?;
+        Some(
+            cache
+                .get("conversations")?
+                .get(native_id)?
+                .get("summary")?
+                .clone(),
+        )
     }
 }
 
@@ -349,6 +174,8 @@ impl Adapter for AgyAdapter {
             // Agy can copy the parent steps before the new trajectory is classified.
             return Ok(ParseOutput { retry: true, ..Default::default() });
         }
+        let summary_cwd = out.meta.cwd.clone();
+        let mut first_user_step = true;
         let mut query = db.prepare(
             "SELECT idx, step_type, metadata, step_payload FROM steps
              WHERE status = 3 AND step_format = 0 AND step_type IN (14, 15) ORDER BY idx",
@@ -359,12 +186,6 @@ impl Adapter for AgyAdapter {
             let step_type: i64 = row.get(1)?;
             let metadata = row.get_ref(2)?.as_blob_or_null()?.unwrap_or_default();
             let payload = row.get_ref(3)?.as_blob_or_null()?.unwrap_or_default();
-            // Legacy workspace pulls already indexed these synthetic steps in frag's DB.
-            if from > 0 && field(metadata, 12).is_some_and(|step| {
-                step == format!("{}-f2a6-8a67-8000-{idx:012x}", &id[..8]).as_bytes()
-            }) {
-                continue;
-            }
             let ts = timestamp(metadata);
             if let Some(ts) = ts {
                 out.meta.started_at.get_or_insert(ts);
@@ -373,13 +194,20 @@ impl Adapter for AgyAdapter {
             let user = step_type == 14;
             let text = if user {
                 let step = field(payload, 19).unwrap_or_default();
-                if out.meta.cwd.is_none() {
-                    out.meta.cwd = field(step, 12)
-                        .and_then(|p| field(p, 12))
-                        .and_then(|p| std::str::from_utf8(p).ok())
-                        .and_then(file_uri);
+                let step_cwd = || field(step, 12)
+                    .and_then(|p| field(p, 12))
+                    .and_then(|p| std::str::from_utf8(p).ok())
+                    .and_then(file_uri);
+                if first_user_step {
+                    first_user_step = false;
+                    if from == 0 {
+                        out.meta.start_cwd = step_cwd().or_else(|| summary_cwd.clone());
+                    }
                 }
-                user_text(step)
+                if out.meta.cwd.is_none() {
+                    out.meta.cwd = step_cwd();
+                }
+                user_text(step).map(|text| if noise::only_crew_notes(&text) { text } else { noise::user_text(&text) })
             } else {
                 field(payload, 20)
                     .and_then(|p| field(p, 1))
@@ -389,7 +217,7 @@ impl Adapter for AgyAdapter {
             let Some(text) = text.filter(|s| !s.trim().is_empty()) else {
                 continue;
             };
-            let kind = if user && text.starts_with("This is a continuation of frag session ") {
+            let kind = if user && (text.starts_with("This is a continuation of frag session ") || noise::only_crew_notes(&text)) {
                 ItemKind::Injected
             } else if user {
                 ItemKind::User
@@ -426,6 +254,10 @@ impl Adapter for AgyAdapter {
                 None => out.meta.is_subagent = true,
             }
             return Ok(out);
+        }
+        // A conversation without user steps yet still carries its summary workspace.
+        if from == 0 && first_user_step && out.meta.start_cwd.is_none() {
+            out.meta.start_cwd = summary_cwd;
         }
         if out.meta.title.is_none() {
             out.meta.title = crate::curation::title_source(&out.items)
@@ -562,6 +394,34 @@ fn file_uri(value: &str) -> Option<String> {
     String::from_utf8(result).ok()
 }
 
+pub(crate) fn role_command(command: &mut std::process::Command) {
+    // ACP loads native customizations even when the flag to omit them is set.
+    command.args(["acp", "--disable-telemetry"]);
+}
+
+/// `permissions.allow` of the user's settings, without the rules of `frag setup`.
+pub(super) fn own_allow_rules(root: &Path) -> Vec<String> {
+    let file = root.join("antigravity-cli/settings.json");
+    let Ok(text) = std::fs::read(&file) else { return Vec::new() };
+    let Ok(settings) = serde_json::from_slice::<Value>(&text) else { return vec![super::unreadable_rule(&file)] };
+    let own = |rule: &&str| !crate::setup::READ_TOOLS.iter().any(|tool| **rule == format!("mcp(frag/{tool})"));
+    settings["permissions"]["allow"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(own)
+        .map(str::to_owned).collect()
+}
+
+/// The settings of a role's session. In `default` Agy asks before every action, so all modes are frag's.
+pub(crate) fn acp_options<'a>(model: &'a str, effort: &'a str) -> Vec<(&'static str, &'a str)> {
+    let (model, variant) = catalog::split_variant(model).unwrap_or((model, ""));
+    let effort = if effort.is_empty() { variant } else { effort };
+    let mut options = Vec::new();
+    if !model.is_empty() { options.push(("model", model)); }
+    if !effort.is_empty() && !model.starts_with("gemini-pro-orchestrator") {
+        options.push(("thought_level", effort));
+    }
+    options.push(("mode", "default"));
+    options
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,13 +471,11 @@ mod tests {
         db.execute(query, (4, 17, 3, &meta, message(24, b"tool output")))
             .unwrap();
 
-        let copy = dir.path().join("52a7aa6e-91a6-42db-af44-693bee7a3094.db");
-        assert!(copy_conversation(&db_path, &copy).is_err());
         drop(db);
-        copy_conversation(&db_path, &copy).unwrap();
         let adapter = AgyAdapter::new(dir.path().into());
-        let output = adapter.parse(&copy, 0).unwrap();
+        let output = adapter.parse(&db_path, 0).unwrap();
         assert_eq!(output.meta.cwd.as_deref(), Some("/tmp/frag test"));
+        assert_eq!(output.meta.start_cwd.as_deref(), Some("/tmp/frag test"));
         assert_eq!(output.meta.started_at, Some(24_000));
         let chat: Vec<_> = output
             .items
@@ -631,26 +489,6 @@ mod tests {
                 (ItemKind::Assistant, "Fixed the test")
             ]
         );
-    }
-
-    #[test]
-    fn incremental_ingest_skips_legacy_imports_by_step_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = "e2223761-ef31-45c1-bc66-4b018b633211";
-        let path = dir.path().join(format!("{id}.db"));
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TABLE steps(idx INT, step_type INT, status INT,
-            step_format INT, metadata BLOB, step_payload BLOB);").unwrap();
-        let insert = "INSERT INTO steps VALUES (?1,14,3,0,?2,?3)";
-        let chat = |text| message(19, &message(3, &message(1, text)));
-        let legacy = message(12, b"e2223761-f2a6-8a67-8000-000000000001");
-        db.execute(insert, (1, &legacy, chat(b"Already indexed"))).unwrap();
-        db.execute(insert, (0, message(12, b"native-step"), chat(b"New after rewind"))).unwrap();
-        let adapter = AgyAdapter::new(dir.path().into());
-        assert_eq!(adapter.parse(&path, 0).unwrap().items.len(), 2);
-        let incremental = adapter.parse(&path, 2).unwrap();
-        assert_eq!(incremental.items.len(), 1);
-        assert_eq!(incremental.items[0].text.as_deref(), Some("New after rewind"));
     }
 
     const PARENT: &str = "91413f9b-0000-4000-8000-000000000001";
@@ -725,6 +563,36 @@ mod tests {
         db.execute("DELETE FROM steps WHERE step_type=101", []).unwrap();
         db.execute("DELETE FROM trajectory_meta", []).unwrap();
         assert!(AgyAdapter::new(dir.path().into()).parse(&path, 0).unwrap().retry);
+    }
+
+    #[test]
+    fn start_cwd_falls_back_to_workspace_uri_when_step_one_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "e2223761-ef31-45c1-bc66-4b018b633222";
+        let convs = dir.path().join("antigravity-cli/conversations");
+        let cache = dir.path().join("antigravity-cli/cache");
+        std::fs::create_dir_all(&convs).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let db_path = convs.join(format!("{id}.db"));
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);").unwrap();
+        let meta = message(1, &[8, 24, 16, 10]);
+        // Step 1: no per-step URI. Step 2: carries bound folder /app.
+        let step1 = message(19, &message(3, &message(1, b"Started in personal folder")));
+        let mut step2 = message(3, &message(1, b"Switched to bound folder"));
+        step2.extend(message(12, &message(12, b"file:///app")));
+        db.execute("INSERT INTO steps VALUES (1, 14, 3, 0, ?1, ?2)", (&meta, step1)).unwrap();
+        db.execute("INSERT INTO steps VALUES (2, 14, 3, 0, ?1, ?2)", (&meta, message(19, &step2))).unwrap();
+        drop(db);
+
+        std::fs::write(
+            cache.join("conversation_metadata.json"),
+            serde_json::json!({ "conversations": { id: { "summary": { "Title": "Mine", "WorkspaceURIs": ["file:///mine"] } } } }).to_string(),
+        ).unwrap();
+
+        let adapter = AgyAdapter::new(dir.path().into());
+        let output = adapter.parse(&db_path, 0).unwrap();
+        assert_eq!(output.meta.start_cwd.as_deref(), Some("/mine"));
     }
 
 }

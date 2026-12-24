@@ -1,5 +1,6 @@
 //! Trash: frag-session trash, native transcript moves (SPEC §18) and purge.
 
+use crate::running::{self, Running};
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
@@ -30,21 +31,19 @@ fn safe_session_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn inside_frag_homes(paths: &Paths, p: &Path) -> Result<()> {
+fn inside_agent_roots(paths: &Paths, agent: AgentKind, p: &Path) -> Result<()> {
     let md = fs::symlink_metadata(p).with_context(|| format!("inspecting {}", p.display()))?;
     if md.file_type().is_symlink() || !md.is_file() {
         bail!("refusing to move non-regular file {}", p.display());
     }
-    let canon = fs::canonicalize(p).with_context(|| format!("resolving {}", p.display()))?;
-    let roots = [paths.claude_root(), paths.codex_root()];
-    if !roots.iter().filter_map(|r| fs::canonicalize(r).ok()).any(|r| canon.starts_with(&r)) {
-        bail!("refusing to move file outside frag's agent homes: {}", p.display());
+    if !crate::homes::in_account(paths, agent, p) {
+        bail!("refusing to move file outside the agents' transcript folders: {}", p.display());
     }
     Ok(())
 }
 
 fn move_file(from: &Path, to: &Path) -> Result<()> {
-    finish_move(from, to, crate::crew::changes::rename_exclusive(from, to))
+    finish_move(from, to, crate::fs_safe::rename_exclusive(from, to))
 }
 
 fn finish_move(from: &Path, to: &Path, renamed: std::io::Result<()>) -> Result<()> {
@@ -89,26 +88,42 @@ fn copy_without_links(input: &mut impl std::io::Read, to: &Path) -> Result<()> {
     result.with_context(|| format!("copying to {}", to.display()))
 }
 
-/// Moves files into `dir` and records the originals in `dir/manifest.json`.
+/// Moves files into `dir` and records the originals in `dir/manifest.json`, each before it moves: a move
+/// that is cut short leaves an entry without a file, never a file without an entry.
 /// An existing manifest is extended.
 pub fn move_files(files: &[PathBuf], dir: &Path) -> Result<Manifest> {
     fs::create_dir_all(dir)?;
-    let mut m = read_manifest(dir).unwrap_or_default();
+    let mut m = read_manifest(dir)?.unwrap_or_default();
     for (i, f) in files.iter().enumerate() {
         if !f.exists() {
             continue;
         }
         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
         let stored = dir.join(format!("{}-{}", m.entries.len() + i, name));
-        move_file(f, &stored)?;
-        m.entries.push(Entry { original: f.clone(), stored });
-        fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&m)?)?;
+        m.entries.push(Entry { original: f.clone(), stored: stored.clone() });
+        write_manifest(dir, &m)?;
+        if let Err(e) = move_file(f, &stored) {
+            m.entries.pop();
+            write_manifest(dir, &m)?;
+            return Err(e);
+        }
     }
     Ok(m)
 }
 
-pub fn read_manifest(dir: &Path) -> Option<Manifest> {
-    serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).ok()?).ok()
+fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
+    crate::config::write_private_file(&dir.join("manifest.json"), &serde_json::to_string_pretty(m)?)
+}
+
+/// None: there is no manifest. One that cannot be read is an error: it may name files.
+pub fn read_manifest(dir: &Path) -> Result<Option<Manifest>> {
+    let file = dir.join("manifest.json");
+    let text = match fs::read_to_string(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text.with_context(|| format!("reading {}", file.display()))?,
+    };
+    serde_json::from_str(&text).map(Some)
+        .with_context(|| format!("{} is damaged; the transcripts are still beside it", file.display()))
 }
 
 /// What a restore did: files moved back, and the originals whose path was taken (their files
@@ -117,12 +132,14 @@ pub fn read_manifest(dir: &Path) -> Option<Manifest> {
 pub struct Restored {
     pub moved: usize,
     pub kept: Vec<PathBuf>,
+    /// Files in the trash that no entry names: frag does not know where they were.
+    pub unknown: Vec<PathBuf>,
 }
 
 /// Moves the files of a manifest back. A file whose original path is taken stays in the trash,
 /// and so does the directory until nothing is left in it.
 pub fn restore_dir(dir: &Path) -> Result<Restored> {
-    let Some(m) = read_manifest(dir) else { return Ok(Restored::default()) };
+    let Some(m) = read_manifest(dir)? else { return Ok(Restored::default()) };
     let mut r = Restored::default();
     let mut left = Vec::new();
     for e in m.entries {
@@ -140,27 +157,28 @@ pub fn restore_dir(dir: &Path) -> Result<Restored> {
         move_file(&e.stored, &e.original)?;
         r.moved += 1;
     }
-    if left.is_empty() {
-        fs::remove_dir_all(dir)?;
+    let named = |path: &Path| path.file_name() == Some("manifest.json".as_ref()) || left.iter().any(|e| e.stored.file_name() == path.file_name());
+    r.unknown = fs::read_dir(dir)?.map(|entry| Ok(entry?.path())).collect::<Result<Vec<_>>>()?.into_iter().filter(|path| !named(path)).collect();
+    if left.is_empty() && r.unknown.is_empty() {
+        fs::remove_file(dir.join("manifest.json"))?;
+        fs::remove_dir(dir)?;
     } else {
-        fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&Manifest { entries: left })?)?;
+        write_manifest(dir, &Manifest { entries: left })?;
     }
     Ok(r)
 }
 
 /// Native transcript files of a session, per segment.
 pub fn native_files(store: &Store, sid: &str) -> Result<Vec<(AgentKind, PathBuf)>> {
-    let mut files = Vec::new();
-    for id in std::iter::once(sid.to_string()).chain(store.session_children(sid)?) {
-        // Frag-owned crew transcripts have no native file.
-        files.extend(store.session_segments(&id)?.into_iter().filter(|s| !s.transcript_path.is_empty()).map(|s| (s.agent, PathBuf::from(s.transcript_path))));
-    }
-    Ok(files)
+    Ok(store.session_segments(sid)?.into_iter()
+        .filter(|s| !s.transcript_path.is_empty())
+        .map(|s| (s.agent, PathBuf::from(s.transcript_path)))
+        .collect())
 }
 
 /// Confirmation text for native deletion (SPEC §18): every file, restore and purge info, Codex note.
 pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKind, PathBuf)]) -> Vec<String> {
-    let mut l = vec![format!("Native transcripts of session {}:", sid.chars().take(8).collect::<String>())];
+    let mut l = vec![format!("Transcripts of session {}:", sid.chars().take(8).collect::<String>())];
     for (a, f) in files {
         l.push(format!("  [{a}] {}{}", f.display(), if f.exists() { "" } else { "  (already missing)" }));
     }
@@ -178,18 +196,28 @@ pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKin
 
 /// Moves the native files of a session to the trash and marks the session trashed.
 /// `approved` is the list the user confirmed; if the session's files changed since, nothing is
-/// moved and the user has to confirm again. Returns the files moved.
-pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)]) -> Result<usize> {
+/// moved and the user has to confirm again. Nothing moves while an agent has the session: the locks
+/// of a start are held from the check, which asks `running` again, to the end of the move.
+/// Returns the files moved.
+pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)],
+                    running: impl FnOnce() -> Result<Vec<Running>>) -> Result<usize> {
     safe_session_id(sid)?;
+    let _starts = AgentKind::ALL.into_iter()
+        .map(|agent| crate::launch::ActiveSessionLock::try_acquire_start(paths, sid, agent))
+        .collect::<Result<Vec<_>>>().context("an agent is starting in this session")?;
+    if let Some(agent) = crate::launch::running_agents(paths, sid).first() {
+        bail!("{} still runs this session; stop it first", agent.name());
+    }
+    running::refuse(&running()?, sid)?;
     if native_files(store, sid)? != approved {
-        bail!("the session's native files changed since you confirmed; nothing was moved, delete again to see the new list");
+        bail!("the session's transcript files changed since you confirmed; nothing was moved, delete again to see the new list");
     }
     if approved.iter().any(|(agent, _)| *agent == AgentKind::Agy) {
         bail!("Antigravity manages its own SQLite conversations; use frag-only trash or agy conversations clean");
     }
-    for (_, f) in approved {
+    for (agent, f) in approved {
         if fs::symlink_metadata(f).is_ok() {
-            inside_frag_homes(paths, f)?;
+            inside_agent_roots(paths, *agent, f)?;
         }
     }
     let files: Vec<PathBuf> = approved.iter().map(|(_, f)| f.clone()).collect();
@@ -214,7 +242,7 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
     let ids: Vec<String> = {
         let mut st = store
             .conn
-            .prepare("SELECT id FROM sessions WHERE status='trashed' AND trashed_at IS NOT NULL AND trashed_at < ?1 AND (parent_id IS NULL OR parent_id NOT IN (SELECT id FROM sessions WHERE status='trashed' AND trashed_at < ?1))")?;
+            .prepare("SELECT id FROM sessions WHERE status='trashed' AND trashed_at IS NOT NULL AND trashed_at < ?1")?;
         st.query_map([cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     for id in &ids {
@@ -223,19 +251,7 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
         if d.exists() {
             fs::remove_dir_all(&d)?;
         }
-        for child in store.session_children(id)? {
-            safe_session_id(&child)?;
-            let child_dir = session_dir(paths, &child);
-            if child_dir.exists() {
-                fs::remove_dir_all(child_dir)?;
-            }
-        }
-        let snapshots = paths.data_dir.join("snapshots").join(format!("{id}.git"));
-        if snapshots.exists() {
-            fs::remove_dir_all(snapshots)?;
-        }
-        let images = crate::crew::images::directory(paths, id);
-        if images.exists() { fs::remove_dir_all(images)?; }
+        crate::crew::images::remove(paths, id)?;
         store.purge_session(id)?;
     }
     Ok(ids.len())
@@ -335,7 +351,7 @@ mod tests {
         let result = restore_dir(&trash)?;
         assert_eq!(result.kept, vec![file.clone()]);
         assert_eq!(fs::read_link(file)?, Path::new("pending"));
-        assert_eq!(read_manifest(&trash), Some(manifest));
+        assert_eq!(read_manifest(&trash)?, Some(manifest));
         Ok(())
     }
 
@@ -351,8 +367,8 @@ mod tests {
         assert_eq!(m.entries.len(), 1);
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(&m.entries[0].stored).unwrap(), "data");
-        assert_eq!(read_manifest(&tdir).unwrap(), m);
-        assert_eq!(restore_dir(&tdir).unwrap(), Restored { moved: 1, kept: vec![] });
+        assert_eq!(read_manifest(&tdir).unwrap(), Some(m));
+        assert_eq!(restore_dir(&tdir).unwrap(), Restored { moved: 1, kept: vec![], unknown: vec![] });
         assert_eq!(fs::read_to_string(&a).unwrap(), "data");
         assert!(!tdir.exists());
     }
@@ -369,11 +385,11 @@ mod tests {
         // Sync brought back an older copy of a.
         fs::write(&a, "older").unwrap();
         let r = restore_dir(&tdir).unwrap();
-        assert_eq!(r, Restored { moved: 1, kept: vec![a.clone()] });
+        assert_eq!(r, Restored { moved: 1, kept: vec![a.clone()], unknown: vec![] });
         assert_eq!(fs::read_to_string(&a).unwrap(), "older");
         assert_eq!(fs::read_to_string(&b).unwrap(), "b");
         // The newer copy is still in the trash, and only it is listed.
-        let m = read_manifest(&tdir).unwrap();
+        let m = read_manifest(&tdir).unwrap().unwrap();
         assert_eq!(m.entries.len(), 1);
         assert_eq!(fs::read_to_string(&m.entries[0].stored).unwrap(), "newer");
         // Once the path is free, it comes back.
@@ -384,6 +400,55 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_named_before_it_moves() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, tdir) = (d.path().join("a.jsonl"), d.path().join("trash/s1"));
+        fs::write(&a, "data").unwrap();
+        fs::create_dir_all(&tdir).unwrap();
+        // The move fails: its place is taken. Nothing is left of its entry.
+        fs::write(tdir.join("0-a.jsonl"), "taken").unwrap();
+        assert!(move_files(std::slice::from_ref(&a), &tdir).is_err());
+        assert_eq!(read_manifest(&tdir).unwrap(), Some(Manifest::default()));
+        // Cut short between the entry and the move: a restore finds nothing to do.
+        write_manifest(&tdir, &Manifest { entries: vec![Entry { original: a.clone(), stored: tdir.join("2-a.jsonl") }] }).unwrap();
+        fs::remove_file(tdir.join("0-a.jsonl")).unwrap();
+        assert_eq!(restore_dir(&tdir).unwrap(), Restored::default());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "data");
+        assert!(!tdir.exists());
+    }
+
+    #[test]
+    fn restore_never_deletes_a_file_no_entry_names() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, tdir) = (d.path().join("a.jsonl"), d.path().join("trash/s1"));
+        fs::write(&a, "data").unwrap();
+        move_files(std::slice::from_ref(&a), &tdir).unwrap();
+        let stray = tdir.join("2-b.jsonl");
+        fs::write(&stray, "other").unwrap();
+        assert_eq!(restore_dir(&tdir).unwrap(), Restored { moved: 1, kept: vec![], unknown: vec![stray.clone()] });
+        assert_eq!(fs::read_to_string(&stray).unwrap(), "other");
+    }
+
+    #[test]
+    fn a_damaged_manifest_stops_the_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("test", "/w", "external").unwrap();
+        store.set_status(&sid, "trashed").unwrap();
+        let (a, tdir) = (d.path().join("a.jsonl"), session_dir(&paths, &sid));
+        fs::write(&a, "data").unwrap();
+        move_files(std::slice::from_ref(&a), &tdir).unwrap();
+        fs::write(tdir.join("manifest.json"), "{\"entries\": [").unwrap();
+        assert!(reopen(&store, &paths, &sid).unwrap_err().to_string().contains("manifest.json is damaged"));
+        assert_eq!(store.session(&sid).unwrap().status, "trashed");
+        assert_eq!(fs::read_to_string(tdir.join("0-a.jsonl")).unwrap(), "data");
+        fs::write(&a, "newer").unwrap();
+        assert!(move_files(std::slice::from_ref(&a), &tdir).is_err(), "the names in it are not overwritten");
+    }
+
+    #[test]
     fn trash_native_moves_only_the_approved_list() {
         use crate::model::SegmentMeta;
         use crate::store::SegmentUpsert;
@@ -391,38 +456,178 @@ mod tests {
         let paths = Paths::with_home(d.path());
         paths.ensure().unwrap();
         let store = Store::open_in_memory().unwrap();
-        fs::create_dir_all(paths.claude_root()).unwrap();
-        let f = paths.claude_root().join("a.jsonl");
+        fs::create_dir_all(paths.agent_root(AgentKind::Claude).join("projects")).unwrap();
+        let f = paths.agent_root(AgentKind::Claude).join("projects/a.jsonl");
         fs::write(&f, "x").unwrap();
         let meta = SegmentMeta::default();
         let path = f.to_string_lossy().into_owned();
         let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n1", transcript_path: &path, cwd: "/w", meta: &meta }).unwrap();
         let sid = store.ensure_session_for_segment(&seg).unwrap();
         // The user saw no file at all: nothing moves.
-        assert!(trash_native(&store, &paths, &sid, &[]).is_err());
+        assert!(trash_native(&store, &paths, &sid, &[], || Ok(Vec::new())).is_err());
         assert!(f.exists());
         let shown = native_files(&store, &sid).unwrap();
-        assert_eq!(trash_native(&store, &paths, &sid, &shown).unwrap(), 1);
+        assert_eq!(trash_native(&store, &paths, &sid, &shown, || Ok(Vec::new())).unwrap(), 1);
         assert!(!f.exists());
     }
 
     #[test]
-    fn trash_native_refuses_files_outside_frag_homes() {
+    fn running_session_cannot_be_trashed() {
+        use crate::model::SegmentMeta;
+        use crate::running::tests::{info, put};
+        use crate::store::SegmentUpsert;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        fs::create_dir_all(paths.agent_root(AgentKind::Claude).join("projects")).unwrap();
+        let f = paths.agent_root(AgentKind::Claude).join("projects/a.jsonl");
+        fs::write(&f, "x").unwrap();
+        let meta = SegmentMeta::default();
+        let path = f.to_string_lossy().into_owned();
+        let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n1", transcript_path: &path, cwd: "/w", meta: &meta }).unwrap();
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+        let hosts = d.path().join("hosts");
+        put(&hosts, &info("h1", Some(&sid), AgentKind::Claude, d.path()));
+        let running = running::collect(&store, Some(&hosts), None).unwrap();
+        let shown = native_files(&store, &sid).unwrap();
+        let err = trash_native(&store, &paths, &sid, &shown, || Ok(running)).unwrap_err();
+        assert_eq!(err.to_string(), "Claude still runs this session; stop it first");
+        assert!(f.exists() && store.session(&sid).unwrap().status == "active");
+    }
+
+    #[test]
+    fn a_session_locked_after_confirmation_cannot_be_trashed() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("test", "/w", "external").unwrap();
+        let shown = native_files(&store, &sid).unwrap();
+        let _held = crate::launch::ActiveSessionLock::try_acquire_agent(&paths, &sid, AgentKind::Claude).unwrap();
+        assert!(trash_native(&store, &paths, &sid, &shown, || Ok(Vec::new())).is_err());
+        assert_eq!(store.session(&sid).unwrap().status, "active");
+        drop(_held);
+        // A start under way, before any agent has its lock.
+        let _start = crate::launch::ActiveSessionLock::try_acquire_start(&paths, &sid, AgentKind::Codex).unwrap();
+        let err = trash_native(&store, &paths, &sid, &shown, || Ok(Vec::new())).unwrap_err();
+        assert_eq!(err.to_string(), "an agent is starting in this session");
+    }
+
+    #[test]
+    fn session_in_a_herdr_tab_cannot_be_trashed() {
         use crate::model::SegmentMeta;
         use crate::store::SegmentUpsert;
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
         paths.ensure().unwrap();
         let store = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n1", transcript_path: "n1", cwd: "/w", meta: &meta }).unwrap();
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+        let stub = crate::herdr::tests::Stub::new();
+        stub.list(&[(2, &format!("frag-{}-claude", &sid[..8]), "idle", None)]);
+        running::record(&store, &running::Start {
+            id: "w1:p2".into(), session: Some(sid.clone()), agent: AgentKind::Claude, native: None, cwd: "/w".into(),
+            tab: Some("w1:t2".into()), before: Vec::new(), workspace: "personal".into(), started_at: 1, process: None,
+        }).unwrap();
+        let running = running::collect(&store, None, Some(&crate::running::Tabs { list: stub.herdr().agents().unwrap(), asked_at: i64::MAX })).unwrap();
+        let shown = native_files(&store, &sid).unwrap();
+        let err = trash_native(&store, &paths, &sid, &shown, || Ok(running)).unwrap_err();
+        assert_eq!(err.to_string(), "Claude still runs this session; stop it first");
+        assert_eq!(store.session(&sid).unwrap().status, "active");
+    }
+
+    #[test]
+    fn linked_transcript_folders_are_allowed_and_other_links_refused() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let claude = paths.agent_root(AgentKind::Claude).to_path_buf();
+        let codex = paths.agent_root(AgentKind::Codex).to_path_buf();
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        // As Omarchy links an added account into the primary home.
+        for (root, name) in [(&claude, "projects"), (&codex, "sessions"), (&codex, "archived_sessions")] {
+            let shared = d.path().join("primary").join(name);
+            fs::create_dir_all(&shared).unwrap();
+            symlink(&shared, root.join(name)).unwrap();
+            let file = root.join(name).join("a.jsonl");
+            fs::write(&file, "x").unwrap();
+            let agent = if root == &claude { AgentKind::Claude } else { AgentKind::Codex };
+            inside_agent_roots(&paths, agent, &file).unwrap();
+        }
+        // A link to a folder which is no transcript folder of an agent, beside or inside one.
+        let other = d.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("a.jsonl"), "x").unwrap();
+        for link in [claude.join("escape"), claude.join("projects/escape"), codex.join("sessions/escape")] {
+            symlink(&other, &link).unwrap();
+            assert!(inside_agent_roots(&paths, if link.starts_with(&claude) { AgentKind::Claude } else { AgentKind::Codex }, &link.join("a.jsonl")).is_err(), "{}", link.display());
+        }
+        // A file of the agent home outside its transcript folders.
+        fs::write(codex.join("auth.json"), "x").unwrap();
+        assert!(inside_agent_roots(&paths, AgentKind::Codex, &codex.join("auth.json")).is_err());
+    }
+
+    #[test]
+    fn native_removal_stays_inside_agent_roots() {
+        use crate::model::SegmentMeta;
+        use crate::store::SegmentUpsert;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let claude_root = d.path().join(".claude/projects");
+        fs::create_dir_all(&claude_root).unwrap();
+
+        // 1. A path outside agent_root is refused.
         let outside = d.path().join("outside.jsonl");
         fs::write(&outside, "secret").unwrap();
         let meta = SegmentMeta::default();
-        let path = outside.to_string_lossy().into_owned();
-        let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n2", transcript_path: &path, cwd: "/w", meta: &meta }).unwrap();
-        let sid = store.ensure_session_for_segment(&seg).unwrap();
-        let shown = native_files(&store, &sid).unwrap();
-        assert!(trash_native(&store, &paths, &sid, &shown).is_err());
-        assert!(outside.exists(), "file outside frag homes must stay untouched");
+        let out_path = outside.to_string_lossy().into_owned();
+        let seg_out = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-out", transcript_path: &out_path, cwd: "/w", meta: &meta }).unwrap();
+        let sid_out = store.ensure_session_for_segment(&seg_out).unwrap();
+        let shown_out = native_files(&store, &sid_out).unwrap();
+        assert!(trash_native(&store, &paths, &sid_out, &shown_out, || Ok(Vec::new())).is_err());
+        assert!(outside.exists());
+
+        // 2. A symlink inside agent_root is refused (even when pointing inside agent_root),
+        // and a file reached through a symlinked directory pointing outside is also refused.
+        let target = claude_root.join("real.jsonl");
+        fs::write(&target, "real").unwrap();
+        let link = claude_root.join("link.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_path = link.to_string_lossy().into_owned();
+        let seg_link = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-link", transcript_path: &link_path, cwd: "/w", meta: &meta }).unwrap();
+        let sid_link = store.ensure_session_for_segment(&seg_link).unwrap();
+        let shown_link = native_files(&store, &sid_link).unwrap();
+        assert!(trash_native(&store, &paths, &sid_link, &shown_link, || Ok(Vec::new())).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(target.exists());
+
+        let escaped_dir = d.path().join("escaped");
+        fs::create_dir_all(&escaped_dir).unwrap();
+        let escaped_file = escaped_dir.join("escape.jsonl");
+        fs::write(&escaped_file, "secret").unwrap();
+        std::os::unix::fs::symlink(&escaped_dir, claude_root.join("escape-dir")).unwrap();
+        let via_dir = claude_root.join("escape-dir/escape.jsonl");
+        let via_dir_path = via_dir.to_string_lossy().into_owned();
+        let seg_esc = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-esc", transcript_path: &via_dir_path, cwd: "/w", meta: &meta }).unwrap();
+        let sid_esc = store.ensure_session_for_segment(&seg_esc).unwrap();
+        let shown_esc = native_files(&store, &sid_esc).unwrap();
+        assert!(trash_native(&store, &paths, &sid_esc, &shown_esc, || Ok(Vec::new())).is_err());
+        assert!(escaped_file.exists());
+
+        // 3. A regular file inside agent_root still needs interactive confirmation, then moves.
+        let target_path = target.to_string_lossy().into_owned();
+        let seg_ok = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-ok", transcript_path: &target_path, cwd: "/w", meta: &meta }).unwrap();
+        let sid_ok = store.ensure_session_for_segment(&seg_ok).unwrap();
+        assert!(trash_native(&store, &paths, &sid_ok, &[], || Ok(Vec::new())).is_err());
+        assert!(target.exists());
+        let shown_ok = native_files(&store, &sid_ok).unwrap();
+        assert_eq!(trash_native(&store, &paths, &sid_ok, &shown_ok, || Ok(Vec::new())).unwrap(), 1);
+        assert!(!target.exists());
     }
 
     #[test]

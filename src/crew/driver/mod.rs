@@ -1,410 +1,435 @@
+//! Headless role processes. The runner owns permission decisions.
+
 mod agy;
-pub mod catalog;
 mod claude;
 mod codex;
+mod limits;
+#[cfg(test)]
 pub mod mock;
-pub mod process;
-mod rpc;
+mod process;
 
-pub(super) use codex::patch_counts;
-use super::config::RoleConfig;
-use super::model::{Access, Approvals, ContextUsage, Role};
-use crate::adapters::HeadlessRequest;
+#[cfg(test)]
+mod tests;
+
+use super::{Tokens, images, def::{Mode, RoleDef}, policy::{OwnedKind, OwnedRequest, Verdict}};
 use crate::config::{Config, Paths};
 use crate::model::AgentKind;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
+use process::{Item, JsonChild};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hasher;
-use std::path::Path;
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub type RequestId = String;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PatchKind {
-    Add,
-    Delete,
-    Update,
-    Move { destination: String },
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny { reason: String },
+    /// Only the user can answer. The request stays open.
+    Ask,
+    /// frag cannot judge the command. Codex runs it in its sandbox, Claude's auto check decides, and
+    /// where nothing stands behind it the user has to answer.
+    Agent,
 }
 
-/// A structured single-file edit from a provider's permission protocol.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionKind {
-    /// Reading or searching files/directories (no writes).
-    Read,
-    /// Running a shell command.
-    Command,
+impl From<Verdict> for Decision {
+    fn from(verdict: Verdict) -> Self {
+        match verdict {
+            Verdict::Allow => Self::Allow,
+            Verdict::Refuse(reason) => Self::Deny { reason: reason.into() },
+            Verdict::Card => Self::Ask,
+            Verdict::Agent => Self::Agent,
+        }
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PermissionEdit {
-    pub tool: String,
-    pub patch: Option<String>,
-    #[serde(default)]
-    pub kind: Option<PatchKind>,
-    #[serde(default)]
-    pub text_edit: Option<TextEdit>,
+/// What a decision did with its request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decided {
+    Answered,
+    /// The agent's own check decides now. `Runs` says that the call runs; `PermissionCancelled`, or a request of
+    /// its own for the same call, that it does not.
+    Left,
+    /// It waits for the user; the next decision answers it.
+    Card,
+    /// The agent has no way to take a yes to this request, so it got a no.
+    Refused,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct TextEdit {
-    pub old: String,
-    pub new: String,
+pub struct RoleStart<'a> {
+    pub role: &'a str,
+    pub def: &'a RoleDef,
+    pub mode: Mode,
+    pub cwd: &'a Path,
+    pub resume: Option<&'a str>,
+    pub prompt: &'a str,
+    pub driver_id: &'a str,
+    pub session: &'a str,
 }
 
-#[derive(Clone, Debug)]
-pub struct TurnInput {
-    pub role: Role,
-    pub text: String,
-    pub images: Vec<std::path::PathBuf>,
-    pub output_schema: Option<Value>,
-    pub native_id: Option<String>,
+impl RoleStart<'_> {
+    pub(crate) fn environment(&self) -> [(&'static str, &str); 6] {
+        [
+            ("FRAG_CREW", self.session), ("FRAG_CREW_DRIVER", self.driver_id), ("FRAG_ROLE", self.role),
+            ("FRAG_SESSION_ID", self.session), ("FRAG_CWD", self.cwd.to_str().unwrap_or_default()),
+            ("FRAG_AGENT", self.def.agent.as_str()),
+        ]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Answer {
-    #[cfg_attr(not(test), allow(dead_code))] // Crew routes text answers through the next assignment.
-    Text(String),
-    Permission(bool),
+pub struct BackgroundTask {
+    pub id: String,
+    pub title: String,
+    pub running: bool,
+    pub ok: Option<bool>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCommand { pub name: String, pub about: String }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnInput {
+    pub text: String,
+    /// Copies made by `images::keep`.
+    pub images: Vec<PathBuf>,
+}
+
+impl<T: Into<String>> From<T> for TurnInput {
+    fn from(text: T) -> Self { Self { text: text.into(), images: Vec::new() } }
+}
+
+/// A turn's text behind what frag adds to it, marked so that the history shows only the text.
+fn prefaced(notes: [&str; 2], text: &str) -> String {
+    let mut notes = notes.into_iter().filter(|note| !note.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+    // The agents take a text that begins so for one of their commands; those go through `run_command`.
+    if notes.is_empty() && text.trim_start().starts_with('/') { notes = "The user's message begins with a slash. It is a text, no command.".into(); }
+    if notes.is_empty() { text.into() } else { format!("{}\n\n{text}", crate::noise::crew_note(&notes)) }
+}
+
+/// When a new mode is in force. frag's own policy uses it from the next request in any case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
     Now,
+    /// The running turn keeps the old limits.
     NextTurn,
+    /// The process lacks tools the mode needs, or cannot give up what it has. Start the role again with
+    /// `resume` for its next turn.
+    Restart,
 }
 
 pub trait Driver: Send {
     fn send(&mut self, turn: TurnInput) -> Result<()>;
-    #[allow(dead_code)] // Steering has no CLI entry point yet.
-    fn steer(&mut self, text: &str) -> Result<bool>;
     fn interrupt(&mut self) -> Result<()>;
-    /// Native operation associated with a pending host approval, before answer consumes it.
-    fn edit_tool_id(&self, _request: &str) -> Option<&str> { None }
-    fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()>;
-    fn set_approvals(&mut self, _: Approvals) -> Result<()> {
-        anyhow::bail!("approval changes require a fresh process")
-    }
-    fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied>;
+    fn decide(&mut self, request: &RequestId, decision: Decision) -> Result<Decided>;
+    fn set_mode(&mut self, mode: Mode) -> Result<Applied>;
+    fn background(&mut self) -> Result<Vec<BackgroundTask>>;
+    /// Stops a task within this time. One that has ended already is stopped.
+    fn stop_background(&mut self, id: &str, limit: Duration) -> Result<()>;
+    fn commands(&mut self) -> Result<Vec<AgentCommand>>;
+    /// Whether the agent takes this slash command. Nothing is sent as a turn.
+    fn check_command(&mut self, name: &str) -> Result<()>;
+    fn run_command(&mut self, name: &str, args: &str) -> Result<()>;
+    /// Lets the agent sum up its session, which frees its context, as a turn of its own.
+    fn make_room(&mut self) -> Result<()> { anyhow::bail!(NO_ROOM) }
     fn native_id(&self) -> Option<&str>;
+    /// Has to be called often: Claude refuses a tool when its hook gets no answer for four seconds.
     fn poll(&mut self) -> Result<Option<DriverEvent>>;
-    fn skip_fixture_event(&mut self) -> Result<bool> { Ok(false) }
     fn shutdown(self: Box<Self>) -> Result<()>;
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// A step of the plan an agent makes for its own work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep { pub text: String, pub state: StepState }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState { Todo, Doing, Done }
+
+impl StepState {
+    /// Claude and ACP write `in_progress`, Codex `inProgress`.
+    fn read(word: &Value) -> Self {
+        match word.as_str() { Some("completed") => Self::Done, Some("in_progress" | "inProgress") => Self::Doing, _ => Self::Todo }
+    }
+}
+
+/// The plan in a list whose rows have their text under `name`.
+fn plan(steps: &Value, name: &str) -> DriverEvent {
+    DriverEvent::Plan(rows(steps).take(MAX_PENDING).map(|step| PlanStep { text: strings(&step[name]).into(), state: StepState::read(&step["status"]) })
+        .filter(|step| !step.text.trim().is_empty()).collect())
+}
+
+/// What the agent said last of the context of the role's own session.
+#[derive(Default)]
+struct Room {
+    now: Option<(u64, Option<u64>)>,
+    /// When it began to make room.
+    before: Option<u64>,
+}
+
+impl Room {
+    /// None when it says nothing new. An empty context is that of a session it has not looked at yet.
+    fn fills(&mut self, used: Option<u64>, size: Option<u64>) -> Option<DriverEvent> {
+        let used = used.filter(|used| *used > 0)?;
+        let now = (used, size.filter(|size| *size > 0));
+        (self.now.replace(now) != Some(now)).then_some(DriverEvent::Context { used, size: now.1 })
+    }
+
+    fn begins(&mut self) { self.before = self.now.map(|(used, _)| used); }
+
+    /// It has made room. The agent may have said already what is left.
+    fn made(&mut self) -> DriverEvent {
+        let now = self.now.map(|(used, _)| used);
+        let before = self.before.take().or(now);
+        let after = now.filter(|now| before.is_some_and(|before| *now < before));
+        if after.is_none() { self.now = None; }
+        DriverEvent::Compacted { before, after }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum DriverEvent {
-    Ready { native_id: String, model: String },
+    Ready { native_id: String },
+    TurnStarted,
     TextDelta(String),
     Message(String),
     Thinking(String),
-    ToolStart { id: String, parent: Option<String>, name: String, summary: String },
+    ToolStart { id: String, name: String, summary: String },
     ToolEnd { id: String, ok: bool, summary: String },
-    ToolOutputDelta { id: String, text: String },
-    SubagentStart { id: String, parent: String, name: String, model: Option<String> },
-    SubagentEnd { id: String, tokens: u64, summary: String },
-    FileChange { #[serde(default)] tool_id: Option<String>, path: String, added: u32, removed: u32, patch: Option<String>, #[serde(default)] kind: Option<PatchKind> },
-    Question { id: RequestId, text: String, options: Vec<String> },
-    /// Tokens since the last report. `input` is new input only, without cache reads: agents send the
-    /// whole cached prompt again with every model call. `ContextUsage` includes the cache.
-    Usage { input: Option<u64>, cache_read: Option<u64>, output: Option<u64> },
-    ContextUsage(Option<ContextUsage>),
-    Cost { usd: f64 },
-    RateLimited { resets_at: Option<i64> },
-    TurnDone { text: String, structured: Option<Value> },
-    Exited { code: Option<i32>, error: Option<String> },
-    // MockDriver passes structured tool calls through the same inbox as MCP.
-    ToolCall { name: String, arguments: Value },
-    MockWrite { path: String, text: String },
-    SleepMs { ms: u64 },
-    Permission { id: RequestId, description: String, path: Option<String>, #[serde(default)] edit: Option<PermissionEdit>,
-        #[serde(default)] scope_unknown: bool, #[serde(default)] kind: Option<PermissionKind> },
+    /// `content`: all that an edit tool wrote, if the agent says so.
+    FileChange { path: String, content: Option<String> },
+    SubagentStarted { native_id: String, name: String },
+    /// `escalated`: it would run outside the sandbox of its agent, whatever it is.
+    Request { id: RequestId, request: OwnedRequest, escalated: bool },
+    /// Nobody waits for an answer, or the yes the request got let nothing run.
     PermissionCancelled { id: RequestId },
+    /// The agent's own check let the call run that was left to it.
+    Runs { id: RequestId },
+    Refused { what: String, reason: String },
+    CommandEnd { line: String, exit: i32, tail: String },
+    BackgroundChanged,
+    TaskOutput { id: String, delta: String },
+    /// The agent says that a task has ended. It names its exact command even when two tasks have the same command line.
+    /// One that is only gone from the agent's list has no such event.
+    TaskFinished { id: String, line: String, ok: Option<bool>, exit: Option<i32>, tail: String },
+    /// The turn that ends now began with the news of a task, not with a text of frag.
+    WokenByTask,
+    /// Such a turn is over, and the one for frag's text comes now. All that was said so far belongs to the first.
+    TaskTurnOver,
+    /// What the agent runs in this folder without a request, by the settings of the user or the project.
+    Unasked(Vec<String>),
+    /// The turn ended because the quota is used up, until then (seconds since 1970) if the agent says so.
+    RateLimited { resets_at: Option<i64> },
+    Usage { new: u64, cached: u64, out: u64 },
+    /// The steps of the agent's own plan, all of them each time it says something about it.
+    Plan(Vec<PlanStep>),
+    /// What fills the context of the role's own session, and all that fits, if the agent says so.
+    Context { used: u64, size: Option<u64> },
+    /// The agent has summed up its own session: what filled its context before and after that.
+    Compacted { before: Option<u64>, after: Option<u64> },
+    /// Separate counters from a native child, which may arrive after its parent turn.
+    SubagentUsage { native_id: String, tokens: Tokens },
+    /// `cut`: the turn did not end by itself but by an interrupt or an error.
+    TurnDone { text: String, refused: bool, cut: bool },
+    Exited { code: Option<i32>, error: Option<String> },
+    ProtocolError(String),
 }
 
-pub struct BuildContext<'a> {
-    pub paths: &'a Paths,
-    pub cwd: &'a Path,
-    pub crew: &'a str,
-    pub frag_session: &'a str,
-    pub driver_id: &'a str,
-    pub instructions: &'a str,
-    /// The role's native session to continue; a driver that cannot do it fails and the engine seeds a new one.
-    pub resume: Option<&'a str>,
+impl From<Tokens> for DriverEvent {
+    fn from(tokens: Tokens) -> Self {
+        Self::Usage { new: tokens.new, cached: tokens.cached, out: tokens.out }
+    }
 }
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
-const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
-const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING: usize = 128;
+/// Other frames kept while a call waits for its reply.
+const MAX_BACKLOG: usize = 8 << 20;
+const MAX_TAIL: usize = 4096;
+pub const NO_ROOM: &str = "frag cannot ask this agent to make room; it does so by itself when its context gets full";
+const SUBAGENT_CREW_TOOL: &str = "only the role itself may call the crew's tools";
 
-fn control_read(child: &mut process::JsonChild, deadline: Instant) -> Option<process::Item> {
-    loop {
-        if super::engine::INTERRUPT.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() { return None; }
-        if let Some(item) = child.poll_timeout(left.min(Duration::from_millis(25))) { return Some(item); }
-    }
+fn is_crew_tool(kind: &OwnedKind) -> bool {
+    matches!(kind, OwnedKind::Tool { server, .. } if server == "frag-crew")
 }
 
-fn child_event(item: process::Item) -> DriverEvent {
-    match item {
-        process::Item::Exited { code, signal, stderr } => DriverEvent::Exited {
-            code,
-            error: if stderr.is_empty() { signal.map(|s| format!("agent terminated by signal {s}")) } else { Some(stderr) },
-        },
-        process::Item::Bad(detail) => DriverEvent::Exited { code: None, error: Some(format!("invalid agent protocol frame ({} diagnostic bytes)", detail.len())) },
-        process::Item::Json(_) => unreachable!(),
+pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
+    let paths = Paths::from_env()?;
+    let cfg = Config::load(&paths)?;
+    let binary = &cfg.agent(role.def.agent).binary;
+    let (command, servers) = crate::adapters::role_command(binary, &role)?;
+    match role.def.agent {
+        AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, &role, servers, &paths)?)),
+        AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, &role, servers, paths.agent_root(AgentKind::Codex))?)),
+        AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, &role, servers, &paths)?)),
     }
 }
-
-/// Builds the driver of one role from its spec and the crew's launch context.
-pub trait DriverFactory: Send {
-    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>) -> Result<Box<dyn Driver>>;
-
-    /// The models the agent offers now; `None` when it did not say.
-    fn models(&self, _: &Paths, _: AgentKind) -> std::sync::mpsc::Receiver<Vec<crate::live::ModelInfo>> {
-        std::sync::mpsc::channel().1
-    }
-}
-
-/// Test factory that fails when the engine first needs to launch a role.
-#[cfg(test)]
-pub struct StubFactory;
 
 #[cfg(test)]
-impl DriverFactory for StubFactory {
-    fn build(&self, _: Role, spec: &RoleConfig, _: Approvals, _: &BuildContext<'_>) -> Result<Box<dyn Driver>> {
-        anyhow::bail!("real {} driver not built yet", spec.agent)
+pub(crate) fn start_with(command: std::process::Command, role: &RoleStart<'_>, paths: &Paths) -> Result<Box<dyn Driver>> {
+    let servers = RoleServers { program: "/stub/frag".into() };
+    match role.def.agent {
+        AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, role, servers, paths)?)),
+        AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, role, servers, paths.agent_root(AgentKind::Codex))?)),
+        AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, role, servers, paths)?)),
     }
 }
 
-/// Starts the headless driver for a role from frag's isolated launch configuration.
-pub struct RealFactory;
-
-impl DriverFactory for RealFactory {
-    fn models(&self, paths: &Paths, agent: AgentKind) -> std::sync::mpsc::Receiver<Vec<crate::live::ModelInfo>> {
-        let paths = paths.clone();
-        let (send, receive) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            if let Ok(models) = Config::load(&paths).and_then(|cfg| catalog::fetch(&paths, &cfg, agent)) {
-                let _ = send.send(models);
-            }
-        });
-        receive
-    }
-
-    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>) -> Result<Box<dyn Driver>> {
-        let cfg = Config::load(context.paths)?;
-        let req = role_request(role, spec, approvals, context, &cfg)?;
-        match spec.agent {
-            AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
-            AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
-            AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
-        }
-    }
+/// Models are discovered by the existing live catalog, independently of any role turn.
+pub fn models(agent: AgentKind) -> Result<Vec<crate::live::ModelInfo>> {
+    let paths = Paths::from_env()?;
+    crate::catalog::fetch(&paths, &Config::load(&paths)?, agent)
 }
 
-fn role_request(role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>, cfg: &Config) -> Result<HeadlessRequest> {
-    let mut injection = crate::launch::shared_injection(context.paths, cfg, spec.agent, context.cwd)?;
-    if role.access() == Access::ToolsOnly {
-        injection.mcp.clear();
-        // LIVE-CHECK: Codex read-only sandbox and Agy plan mode still expose some
-        // vendor tools. Verify a supported way to remove them from the Coordinator.
-    }
-    let subagents = role_subagents(context.paths, cfg, role, spec);
-    injection.subagents = subagents.iter().map(|(name, _, file)| (name.clone(), file.clone())).collect();
-    let allowed: Vec<String> = subagents.iter().map(|(name, _, _)| name.clone()).collect();
-    // Claude: enforced with deny rules. Codex: no agent tools when none is allowed, otherwise
-    // the role instructions say so, as for Agy.
-    injection.denied_subagents = denied_subagents(context.paths, &allowed);
-    let scope = if role.access() == Access::ToolsOnly {
-        String::new()
-    } else {
-        crate::render::subagent_scope_note(&allowed)
-    };
-    injection.instructions_text = match spec.agent {
-        AgentKind::Claude => None,
-        // Codex already loads `$CODEX_HOME/AGENTS.md` (written by env::sync before every launch)
-        // on thread/start and retains it across thread/resume; avoid duplicating shared rules in
-        // developerInstructions and pass only the role-specific subagent scope note.
-        AgentKind::Codex => (!scope.is_empty()).then(|| scope.trim_start().to_owned()),
-        AgentKind::Agy => Some(format!("{}{}{scope}", crate::render::agy_instructions(context.paths),
-            crate::render::subagents_section(&subagents, "follow it yourself, or give its instructions and the task to a separate process"))),
-    };
-    Ok(HeadlessRequest {
-        cwd: context.cwd.to_owned(), model: spec.model.clone(), effort: spec.effort.clone(),
-        crew: context.crew.to_owned(), role, frag_session: context.frag_session.to_owned(),
-        driver_id: context.driver_id.to_owned(), resume: context.resume.map(str::to_owned), frag_paths: context.paths.clone(),
-        role_prompt: context.instructions.to_owned(), access: role.access(), approvals, injection,
-    })
-}
+#[derive(Clone, Debug)]
+pub(crate) struct RoleServers { pub program: PathBuf }
 
-/// The shared subagents a role may use: those enabled for its agent and in its own list. The
-/// Coordinator only coordinates and gets none (design §11).
-pub fn role_subagents(paths: &Paths, cfg: &Config, role: Role, spec: &RoleConfig) -> Vec<(String, String, std::path::PathBuf)> {
-    if role.access() == Access::ToolsOnly {
-        return Vec::new();
-    }
-    let mut agents = crate::settings::subagents_for(paths, cfg, spec.agent);
-    agents.retain(|(name, _, _)| spec.allows_subagent(name));
-    agents
-}
-
-/// Claude's built-in subagents. A crew role gets none of them unless it is a shared subagent.
-const CLAUDE_BUILTIN_SUBAGENTS: [&str; 5] = ["Explore", "general-purpose", "Plan", "statusline-setup", "claude-code-guide"];
-
-/// Subagents a Claude crew role must not use: every shared one (frag's Claude home holds them
-/// all) and every built-in one that is not in `allowed`; `*` when nothing is allowed.
-pub fn denied_subagents(paths: &Paths, allowed: &[String]) -> Vec<String> {
-    if allowed.is_empty() {
-        return vec!["*".into()];
-    }
-    let shared = crate::settings::subagents(paths).into_iter().map(|(name, _)| name);
-    let builtin = CLAUDE_BUILTIN_SUBAGENTS.iter().map(|name| name.to_string());
-    let mut denied: Vec<String> = shared.chain(builtin).filter(|name| !allowed.contains(name)).collect();
-    denied.sort();
-    denied.dedup();
-    denied
-}
-
-/// Where a crew's drivers come from: a script (tests, hidden CLI path) or real agents.
-pub enum DriverSource {
-    Mock(mock::Script),
-    Real(Box<dyn DriverFactory>),
-}
-
-impl From<mock::Script> for DriverSource {
-    fn from(script: mock::Script) -> Self { Self::Mock(script) }
-}
-
-impl DriverSource {
-    /// Persisted identity: the script hash for a mock crew, `None` for real agents.
-    pub fn fixture_id(&self) -> Result<Option<String>> {
-        Ok(match self {
-            Self::Mock(script) => {
-                let mut hasher = DefaultHasher::new();
-                hasher.write(&serde_json::to_vec(script)?);
-                Some(format!("{:016x}", hasher.finish()))
-            }
-            Self::Real(_) => None,
+impl RoleServers {
+    pub(crate) fn stdio(&self, role: &RoleStart<'_>) -> Value {
+        // Codex starts its servers with few variables: without these frag would open another database than the crew's.
+        let places: Vec<_> = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"].into_iter()
+            .filter_map(|name| Some((name, std::env::var(name).ok().filter(|value| !value.is_empty())?))).collect();
+        let env: std::collections::BTreeMap<_, _> = places.iter().map(|(name, value)| (*name, value.as_str())).chain(role.environment()).collect();
+        json!({
+            "frag": {"command": self.program, "args": ["mcp"], "env": env},
+            "frag-crew": {"command": self.program, "args": ["mcp", "--crew"], "env": env},
         })
     }
+}
 
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Mock(_) => "Mock driver",
-            Self::Real(_) => "Driver",
-        }
+fn strings(value: &Value) -> &str { value.as_str().unwrap_or_default() }
+
+fn rows(value: &Value) -> impl Iterator<Item = &Value> { value.as_array().into_iter().flatten() }
+
+/// The name of an MCP tool, as Claude writes it.
+fn mcp_tool(server: &str, tool: &str) -> String { format!("mcp__{server}__{tool}") }
+
+/// Whether the runner has still to hear of the end of this task. Until then it counts as running.
+fn ending(events: &VecDeque<DriverEvent>, task: &str) -> bool {
+    events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { id, .. } if id == task))
+}
+
+fn clipped_tail(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(MAX_TAIL);
+    while !text.is_char_boundary(start) { start += 1; }
+    &text[start..]
+}
+
+fn request(kind: OwnedKind, cwd: &Path, note: Option<&str>, subagent: Option<&str>) -> OwnedRequest {
+    let agent_note = match (subagent, note) {
+        (Some(child), Some(note)) => Some(format!("Subagent {child}: {note}")),
+        (Some(child), None) => Some(format!("Subagent {child}")),
+        (None, note) => note.map(str::to_owned),
+    };
+    OwnedRequest { kind, cwd: cwd.to_owned(), agent_note }
+}
+
+/// Why a call can get no reply any more.
+fn broken(item: &Item) -> &str {
+    match item {
+        Item::Fault(error) | Item::Exited { error: Some(error), .. } => error,
+        _ => "the role process ended",
     }
 }
 
-#[cfg(test)]
-mod test_support {
-    use super::*;
-    use anyhow::Context;
-    use std::time::Instant;
-
-    pub fn fixture(name: &str) -> String {
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew").join(name)).unwrap()
-    }
-
-    pub fn turn(text: &str) -> TurnInput {
-        TurnInput { role: Role::Executor, text: text.into(), images: Vec::new(), output_schema: None, native_id: Some("old-native-id".into()) }
-    }
-
-    pub fn next(driver: &mut dyn Driver) -> Result<DriverEvent> {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(event) = driver.poll()? { return Ok(event); }
-            (Instant::now() < deadline).then_some(()).context("timed out waiting for fixture event")?;
-            std::thread::sleep(Duration::from_millis(5));
-        }
+fn child_event(item: Item) -> Option<DriverEvent> {
+    match item {
+        Item::Json(_) => None,
+        Item::Fault(error) => Some(DriverEvent::ProtocolError(error)),
+        Item::Exited { code, error } => Some(DriverEvent::Exited { code, error }),
     }
 }
 
-#[cfg(test)]
-#[test]
-fn role_startup_instructions() -> Result<()> {
-    use crate::{adapters::{agy, claude, codex}, crew::prompts};
-    use std::fs;
+/// Shared transport for Codex app-server and Agy ACP. Calls keep the frames that arrive before their
+/// reply. A call without a reply fails; the role goes on.
+struct Rpc {
+    child: JsonChild,
+    next_id: u64,
+    jsonrpc: bool,
+    backlog: VecDeque<(Item, usize)>,
+    backlog_bytes: usize,
+    /// Calls that were given up. Their replies mean nothing any more.
+    unanswered: BTreeSet<u64>,
+}
 
-    let dir = tempfile::tempdir()?;
-    let paths = Paths::with_home(dir.path());
-    fs::create_dir_all(paths.config_dir.join("agents"))?;
-    fs::write(paths.config_dir.join("config.toml"), r#"[frag]
-agents = ["claude", "codex", "agy"]"#)?;
-    fs::write(paths.config_dir.join("AGENTS.md"), "Shared instructions.")?;
-    fs::write(paths.config_dir.join("agents/lint.md"), "---\nname: lint\ndescription: Check style.\n---\n")?;
-    let cfg = Config::load(&paths)?;
-    for role in Role::ALL {
-        for agent in AgentKind::ALL {
-            let spec = RoleConfig { agent, model: String::new(), effort: String::new(), subagents: Vec::new() };
-            let mut instructions = prompts::load(&paths.config_dir, role)?;
-            if role == Role::Executor {
-                instructions.push_str("\n\n");
-                instructions.push_str(prompts::executor_handoff(agent));
-            }
-            let context = BuildContext { paths: &paths, cwd: dir.path(), crew: "crew", frag_session: "session",
-                driver_id: "driver", instructions: &instructions, resume: None };
-            let req = role_request(role, &spec, Approvals::Ask, &context, &cfg)?;
-            let text = match agent {
-                AgentKind::Claude => claude::headless_system_prompt(&req)?,
-                AgentKind::Codex => codex::CodexAdapter::new(paths.codex_root()).headless_command(&req, cfg.agent(agent))?.1.developer_instructions,
-                AgentKind::Agy => agy::AgyAdapter::new(paths.agy_root()).headless_command(&req, cfg.agent(agent))?.1.preamble,
+impl Rpc {
+    fn spawn(command: &mut std::process::Command, jsonrpc: bool) -> Result<Self> {
+        Ok(Self { child: JsonChild::spawn(command)?, next_id: 0, jsonrpc, backlog: VecDeque::new(), backlog_bytes: 0,
+            unanswered: BTreeSet::new() })
+    }
+
+    fn send(&mut self, mut value: Value) -> Result<()> {
+        if self.jsonrpc { value["jsonrpc"] = json!("2.0"); }
+        self.child.send(&value)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(json!({"id":id,"method":method,"params":params}))?;
+        Ok(id)
+    }
+
+    fn notify(&mut self, method: &str, params: Value) -> Result<()> {
+        let message = if params.is_null() { json!({"method":method}) } else { json!({"method":method,"params":params}) };
+        self.send(message)
+    }
+
+    fn reply(&mut self, id: &Value, result: Value) -> Result<()> {
+        self.send(json!({"id":id,"result":result}))
+    }
+
+    fn reject(&mut self, id: &Value, code: i32, message: &str) -> Result<()> {
+        self.send(json!({"id":id,"error":{"code":code,"message":message}}))
+    }
+
+    fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.call_filter(method, params, timeout, |_| true)
+    }
+
+    fn call_filter(&mut self, method: &str, params: Value, timeout: Duration, keep: impl Fn(&Value) -> bool) -> Result<Value> {
+        let id = self.request(method, params)?;
+        let deadline = Instant::now() + timeout;
+        while self.backlog_bytes < MAX_BACKLOG && let Some(item) = self.child.read_until(deadline) {
+            let bytes = match &item {
+                Item::Json(frame) if frame["id"] == id && frame.get("method").is_none() => {
+                    ensure!(frame["error"].is_null(), "{method} rejected: {}", frame["error"]["message"]);
+                    return frame.get("result").cloned().with_context(|| format!("{method} returned no result"));
+                }
+                Item::Json(frame) if frame.get("id").is_none() && !keep(frame) => continue,
+                Item::Json(frame) => frame.to_string().len(),
+                Item::Fault(_) | Item::Exited { .. } => {
+                    let error = format!("{method}: {}", broken(&item));
+                    self.backlog.push_back((item, 0));
+                    anyhow::bail!("{error}");
+                }
             };
-            println!("{role} {agent} {} bytes", text.len());
-            assert!(text.ends_with(&instructions));
-            if agent == AgentKind::Codex {
-                let home_agents = fs::read_to_string(paths.codex_root().join("AGENTS.md"))?;
-                assert!(home_agents.starts_with("Shared instructions."));
-                assert!(home_agents.contains("- lint: Check style."));
-                assert!(!text.contains("Shared instructions."));
-            } else {
-                assert!(text.starts_with("Shared instructions."));
-                let catalog = agent != AgentKind::Claude && role != Role::Coordinator;
-                assert_eq!(text.contains("- lint: Check style."), catalog);
+            self.backlog_bytes += bytes;
+            self.backlog.push_back((item, bytes));
+        }
+        self.unanswered.insert(id);
+        anyhow::bail!("{method} got no reply in time")
+    }
+
+    fn poll(&mut self) -> Option<Item> {
+        loop {
+            let item = match self.backlog.pop_front() {
+                Some((item, bytes)) => {
+                    self.backlog_bytes -= bytes;
+                    item
+                }
+                None => self.child.poll()?,
+            };
+            match &item {
+                Item::Json(frame) if frame.get("method").is_none()
+                    && frame["id"].as_u64().is_some_and(|id| self.unanswered.remove(&id)) => {}
+                _ => return Some(item),
             }
-            let scope_note = agent != AgentKind::Claude && role != Role::Coordinator;
-            assert_eq!(text.contains("## Subagent scope"), scope_note);
-            assert_eq!(req.injection.subagents.is_empty(), role == Role::Coordinator);
         }
     }
-    Ok(())
-}
-
-#[test]
-fn codex_crew_roles_deliver_shared_rules_once_via_agents_md_including_on_resume() -> Result<()> {
-    use crate::{adapters::codex, crew::prompts};
-    use std::fs;
-
-    let dir = tempfile::tempdir()?;
-    let paths = Paths::with_home(dir.path());
-    fs::create_dir_all(paths.config_dir.join("agents"))?;
-    fs::write(paths.config_dir.join("config.toml"), "[frag]\nagents = [\"codex\"]\n")?;
-    fs::write(paths.config_dir.join("AGENTS.md"), "Shared Codex rules once.")?;
-    fs::write(paths.config_dir.join("agents/lint.md"), "---\nname: lint\ndescription: Check style.\n---\n")?;
-    let cfg = Config::load(&paths)?;
-    for role in Role::ALL {
-        let spec = RoleConfig { agent: AgentKind::Codex, model: String::new(), effort: String::new(), subagents: Vec::new() };
-        let instructions = prompts::load(&paths.config_dir, role)?;
-        for resume in [None, Some("01a27469-0803-7ff1-ac65-1f2aeca3ed3b")] {
-            let context = BuildContext { paths: &paths, cwd: dir.path(), crew: "crew", frag_session: "session",
-                driver_id: "driver", instructions: &instructions, resume };
-            let req = role_request(role, &spec, Approvals::Auto, &context, &cfg)?;
-            let home_agents = fs::read_to_string(paths.codex_root().join("AGENTS.md"))?;
-            assert!(home_agents.contains("Shared Codex rules once."), "{role}: missing shared rules in CODEX_HOME/AGENTS.md");
-            let (_, start) = codex::CodexAdapter::new(paths.codex_root()).headless_command(&req, cfg.agent(AgentKind::Codex))?;
-            assert!(!start.developer_instructions.contains("Shared Codex rules once."),
-                "{role}: shared rules duplicated in developer_instructions");
-            assert!(start.developer_instructions.ends_with(&instructions));
-            assert_eq!(start.developer_instructions.contains("## Subagent scope"), role != Role::Coordinator);
-        }
-    }
-    Ok(())
 }

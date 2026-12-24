@@ -1,0 +1,359 @@
+//! What the user tells the crew, from the inbox.
+
+use super::events::{STOP_LIMIT, still_run};
+use super::turns::End;
+use super::*;
+use crate::crew::db::{Card, Command};
+use crate::crew::def::{Mode, RoleDef, role_name, valid_name};
+use crate::crew::driver::{Applied, NO_ROOM};
+use crate::crew::flow::Input;
+use crate::crew::images;
+use crate::crew::report::{clip, flat};
+use anyhow::{Context, anyhow};
+use serde_json::json;
+use std::time::Instant;
+
+/// Characters of a new session's title, until its agent gives it one.
+const TITLE: usize = 80;
+
+impl Runner {
+    /// Takes the user's commands. One that does not fit is refused and changes nothing.
+    pub(super) fn obey(&mut self) -> Result<bool> {
+        let mut moved = false;
+        while let Some((id, command)) = db::take(&self.store.conn, &self.session)? {
+            // The agent may have taken back what the user answers, ended what he stops, or begun a turn by itself. It is not
+            // read within the transaction.
+            if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish
+                | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::SetRole { .. }) {
+                read_ahead(&mut self.roles);
+            }
+            // Taken stays taken when the rest is not written: nobody does a command twice.
+            self.atomic(|this| {
+                this.store.conn.execute_batch("SAVEPOINT command")?;
+                let before = (this.def.clone(), this.flow.clone(), this.runtime.clone(), this.halted);
+                this.command = Some(id);
+                let outcome = this.apply(command);
+                let ended = this.command.take().is_some();
+                if let Err(error) = &outcome {
+                    if is_lost(error) { return outcome; }
+                    this.store.conn.execute_batch("ROLLBACK TO command")?;
+                    (this.def, this.flow, this.runtime, this.halted) = before;
+                    this.effects.clear();
+                }
+                this.store.conn.execute_batch("RELEASE command")?;
+                // An answer to an agent ends when the agent has it.
+                if outcome.is_ok() && !ended { return Ok(()); }
+                db::finish(&this.store.conn, id, &outcome)
+            })?;
+            moved = true;
+        }
+        Ok(moved)
+    }
+
+    fn apply(&mut self, command: Command) -> Result<()> {
+        match command {
+            Command::Message(text) => {
+                ensure!(!text.trim().is_empty(), "the message is empty");
+                self.message(&text, json!({"images": []}))
+            }
+            Command::Images { text, images: files, numbers } => {
+                ensure!(!files.is_empty(), "no images");
+                ensure!(files.len() <= images::MAX_IMAGES, "a message has at most {} images", images::MAX_IMAGES);
+                let copies = files.iter().map(|file| images::keep(&self.paths, &self.session, file)).collect::<Result<Vec<_>>>()?;
+                self.message(&text, json!({"images": copies, "numbers": numbers}))
+            }
+            Command::Stop => {
+                self.stop()?;
+                self.after_commit(Self::interrupt)
+            }
+            Command::StopWithTasks { stop_tasks } => {
+                let tasks = self.running_tasks();
+                if !tasks.is_empty() && stop_tasks.is_none() {
+                    anyhow::bail!("running tasks: {}. Choose --stop-tasks or --leave-tasks", Self::task_names(&tasks));
+                }
+                let (of_agy, others): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|(role, ..)| self.agent(role) == AgentKind::Agy);
+                ensure!(stop_tasks != Some(false) || of_agy.is_empty(),
+                    "Antigravity cannot leave its running commands: {}. Choose --stop-tasks", Self::task_names(&of_agy));
+                self.stop()?;
+                if stop_tasks != Some(true) || others.is_empty() { return self.after_commit(Self::interrupt); }
+                // Interrupting the Agy turn stops its commands. The others are known to be stopped when their agents say so.
+                let command = self.command.take();
+                self.after_commit(move |this| {
+                    let left = this.stop_tasks(&others, Instant::now() + STOP_LIMIT);
+                    this.interrupt()?;
+                    this.end_command(command, if left.is_empty() { Ok(()) } else {
+                        Err(anyhow!("the crew stopped, but not these background tasks: {}", still_run(&left)))
+                    })
+                })
+            }
+            Command::Pause(true) => {
+                ensure!(self.halted.is_none(), "the crew does not run");
+                self.pause()
+            }
+            Command::Pause(false) => {
+                ensure!(self.halted == Some(State::Paused), "the crew is not paused");
+                self.halted = None;
+                Ok(())
+            }
+            Command::Mode(mode) => self.set_mode(mode),
+            Command::Decide { request, decision, scope } => self.answer(request, decision, scope),
+            // The Coordinator's own items.
+            Command::Dismiss(0) => {
+                self.runtime.coordinator = db::Seen::default();
+                if let Some(turn) = &mut self.live(COORDINATOR).turn { turn.seen = db::Seen::default(); }
+                Ok(())
+            }
+            Command::Dismiss(job) => {
+                let seen = db::dismiss(&self.store.conn, &self.session, job)?;
+                for turn in self.roles.values_mut().filter_map(|live| live.turn.as_mut()).filter(|turn| turn.todo.job == Some(job)) {
+                    turn.seen = seen.clone();
+                }
+                Ok(())
+            }
+            Command::Undo { turn, path } => {
+                self.recorder_dirty = true;
+                let path = self.recorder.undo(turn, &path)?;
+                let text = format!("The user brought back {} as it was before.", path.display());
+                let shown = format!("The user brought back {} as it was before.", crate::cli::home_rel(&self.paths, &path.to_string_lossy()));
+                self.event(Entry::new(Kind::Undo, &shown).parent(turn).with(json!({"path": path})))?;
+                self.flow.apply(Input::Notice(text)).map(drop)
+            }
+            Command::RunCommand { name, args, typed } => {
+                let name = name.trim_start_matches('/');
+                ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid skill or command name");
+                self.can_run_command()?;
+                let typed = typed.filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") });
+                let (name, command) = (name.to_owned(), self.command.take());
+                self.after_commit(move |this| this.run_command(command, &name, &args, &typed))
+            }
+            Command::MakeRoom { role } => self.make_room(&role),
+            Command::StopTask { role, task } => self.stop_task(&role, &task),
+            Command::SetRole { name, role } => self.set_role(&name, role),
+            Command::Finish => {
+                let tasks = self.running_tasks();
+                ensure!(tasks.is_empty(), "running tasks: {}. Stop them before ending the crew", Self::task_names(&tasks));
+                self.stop()?;
+                self.halted = Some(State::Done);
+                // What the user allowed ends with it.
+                self.runtime.grants.clear();
+                self.after_commit(|this| {
+                    this.close_all(|| End::Broken("the crew has ended".into()))?;
+                    this.roles.clear();
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    /// A slash command is a turn of its own. Unlike a message it does not wait.
+    fn can_run_command(&self) -> Result<()> {
+        const RESTS: &str = "a command needs a crew that rests";
+        if let Some((role, _)) = self.roles.iter().find(|(_, live)| live.turn.is_some()) { bail!("{role} works; {RESTS}"); }
+        self.nobody_begins()?;
+        ensure!(!self.is_limited(COORDINATOR, self.agent_for(COORDINATOR, None)), "the quota of the Coordinator is used up; a command would have to wait for it");
+        let now = if self.halted == Some(State::Paused) { "was paused in its work" } else { "works" };
+        ensure!(self.flow.running().is_none() && self.runtime.todo.is_none() && !self.flow.goes_on(), "the crew {now}; {RESTS}");
+        ensure!(self.flow.waits().is_empty(), "a job waits for a background task or a quota; {RESTS}");
+        let tasks: Vec<_> = self.running_tasks().into_iter().filter(|(role, ..)| role == COORDINATOR).collect();
+        ensure!(tasks.is_empty() || !self.roles.get(COORDINATOR).is_some_and(|live| live.restart),
+            "the Coordinator has to start again, and that would end its background tasks: {}. Stop them first", Self::task_names(&tasks));
+        Ok(())
+    }
+
+    /// Lets the agent of a role sum up the session it has. The others may work meanwhile.
+    fn make_room(&mut self, role: &str) -> Result<()> {
+        ensure!(self.def.roles.contains_key(role), "no role '{role}'");
+        let (agent, name) = (self.def.roles[role].agent, role_name(role));
+        ensure!(agent != AgentKind::Agy, "{name} ({}): {NO_ROOM}", agent.name());
+        ensure!(self.halted != Some(State::Paused), "the crew is paused; let it go on first");
+        ensure!(self.halted.is_none(), "the crew has ended");
+        let live = self.live(role);
+        ensure!(live.turn.is_none() && !live.speaks_first(), "{name} works; it can make room once it rests");
+        // Its process cannot stay: it has to start again, or it is that of another agent for one job.
+        let ends = live.restart || live.process.as_ref().is_some_and(|process| process.alternate_job.is_some());
+        ensure!(!ends || live.tasks.is_empty(), "{name} has to start again, and that would end its background tasks. Stop them or wait");
+        ensure!(!self.is_limited(role, agent), "the quota of {name} is used up");
+        ensure!(db::native(&self.store.conn, &self.session, role)?.is_some(), "{name} has not worked yet, so its context is empty");
+        // A start can take half a minute, in which nobody would answer the requests of those who work.
+        if ends || self.live(role).process.is_none() {
+            let other = self.roles.iter().find(|(_, live)| live.turn.is_some() || live.speaks_first()).map(|(other, _)| role_name(other));
+            if let Some(other) = other { bail!("{other} works, and the agent of {name} has to start first; it can make room once the crew rests"); }
+        }
+        self.begin(role, Todo::room())
+    }
+
+    /// An agent can begin a turn by itself at any time, and frag has not looked at it yet.
+    fn nobody_begins(&self) -> Result<()> {
+        let Some((role, _)) = self.roles.iter().find(|(_, live)| live.begins()) else { return Ok(()) };
+        bail!("{} is working; a command needs a crew that rests", if role == COORDINATOR { "the Coordinator" } else { role })
+    }
+
+    /// Only the agent knows its commands. Nothing is written before it has taken this one, and a refusal ends nothing.
+    fn run_command(&mut self, command: Option<i64>, name: &str, args: &str, typed: &str) -> Result<()> {
+        let taken = self.start_process(COORDINATOR, i64::MAX).and_then(|()| {
+            self.live(COORDINATOR).process.as_mut().context("the agent does not run")?.driver.check_command(name)?;
+            self.live(COORDINATOR).read_all();
+            self.nobody_begins()
+        });
+        if taken.as_ref().is_err_and(is_lost) { return taken; }
+        self.atomic(|this| {
+            if taken.is_ok() {
+                this.flow.apply(Input::Woke(None))?;
+                let user_id = this.event(Entry::new(Kind::User, typed).with(json!({"images": []})))?;
+                this.goes_on_with(typed)?;
+                this.begin(COORDINATOR, Todo::command(name, args, typed, user_id))?;
+            }
+            command.map_or(Ok(()), |command| db::finish(&this.store.conn, command, &taken))
+        })
+    }
+
+    fn message(&mut self, text: &str, images: serde_json::Value) -> Result<()> {
+        self.event(Entry::new(Kind::User, text).with(images))?;
+        if self.halted == Some(State::Paused) || self.runtime.todo.as_ref().is_some_and(|todo| todo.job.is_some()) {
+            self.set_aside()?;
+        }
+        self.flow.apply(Input::User(text.into()))?;
+        self.goes_on_with(text)
+    }
+
+    /// What the user writes opens a paused or finished crew again.
+    fn goes_on_with(&mut self, text: &str) -> Result<()> {
+        self.halted = None;
+        for (id, _, card) in db::cards(&self.store.conn, &self.session)? {
+            if matches!(card, Card::Rounds) { self.settle(id, None, "withdrawn")?; }
+        }
+        if self.store.session(&self.session)?.title == PLACEHOLDER_TITLE { self.store.sync_title(&self.session, &clip(&flat(text), TITLE))?; }
+        self.store.touch_session(&self.session)
+    }
+
+    fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        // What the user allowed was meant for a mode that lets through more.
+        if mode.freedom() < self.def.mode.freedom() { self.runtime.grants.clear(); }
+        self.def.mode = mode;
+        self.withdraw_forbidden_permissions()?;
+        self.after_commit(move |this| this.apply_mode(mode))
+    }
+
+    fn apply_mode(&mut self, mode: Mode) -> Result<()> {
+        let mut later = Vec::new();
+        for (role, live) in &mut self.roles {
+            let Some(process) = &mut live.process else { continue };
+            // A process that does not take the mode has to start with it.
+            let applied = process.driver.set_mode(mode).unwrap_or(Applied::Restart);
+            live.restart |= applied == Applied::Restart;
+            if applied != Applied::Now && live.turn.is_some() { later.push(role.clone()); }
+        }
+        if !later.is_empty() {
+            let text = format!("{} keeps the old limits of its process until its next turn. frag asks by the new mode already.", later.join(", "));
+            self.event(Entry::new(Kind::Notice, &text))?;
+        }
+        Ok(())
+    }
+
+    /// Changes a role, or turns it off without a definition. One that works changes once it has ended its work.
+    fn set_role(&mut self, name: &str, role: Option<RoleDef>) -> Result<()> {
+        ensure!(valid_name(name), "'{name}' is no name for a role");
+        ensure!(role.is_some() || self.def.roles.contains_key(name), "no role '{name}'");
+        // The crew has to be whole also after what still waits.
+        let mut def = self.def.clone();
+        let wanted = (name.to_owned(), role.clone());
+        for (name, role) in self.runtime.next_roles.clone().into_iter().chain([wanted]) {
+            match role { Some(role) => def.roles.insert(name, role), None => def.roles.remove(&name) };
+        }
+        def.validate()?;
+        if self.def.roles.get(name) == role.as_ref() {
+            self.runtime.next_roles.remove(name);
+            self.runtime.off_roles.remove(name);
+            return Ok(());
+        }
+        // Turned on again it is what the user wanted last, also when it never was that.
+        match (&role, self.runtime.next_roles.get(name)) {
+            (None, Some(Some(wanted))) => _ = self.runtime.off_roles.insert(name.into(), wanted.clone()),
+            (Some(_), _) => _ = self.runtime.off_roles.remove(name),
+            _ => {}
+        }
+        if !self.is_busy(name, role.is_none()) { return self.change_role(name, role); }
+        self.runtime.next_roles.insert(name.into(), role);
+        let tasks: Vec<_> = self.running_tasks().into_iter().filter(|task| task.0 == name).collect();
+        if !tasks.is_empty() {
+            let text = format!("{name} changes once its background tasks have ended: {}. Stop them or wait.", Self::task_names(&tasks));
+            self.event(Entry::new(Kind::Notice, &text).role(name))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a change would end what the role does. One to be turned off also gets its turn for the task its job waited for.
+    fn is_busy(&self, name: &str, off: bool) -> bool {
+        self.roles.get(name).is_some_and(|live| live.turn.is_some() || !live.tasks.is_empty() || live.speaks_first())
+            || self.flow.ready().is_some_and(|id| self.flow.job(id).is_some_and(|job| job.role == name)
+                && (self.begins_itself(id) || off && !self.is_limited(name, self.agent_for(name, Some(id)))))
+    }
+
+    /// Changes a role that has ended its work since the user asked for it.
+    pub(super) fn change_roles(&mut self) -> Result<bool> {
+        let Some((name, role)) = self.runtime.next_roles.iter().find(|(name, role)| !self.is_busy(name, role.is_none()))
+            .map(|(name, role)| (name.clone(), role.clone())) else { return Ok(false) };
+        if let Err(error) = self.change_role(&name, role) {
+            if is_lost(&error) { return Err(error); }
+            self.runtime.next_roles.remove(&name);
+            self.event(Entry::new(Kind::Error, &format!("{name} stays as it is: {error:#}")).role(&name))?;
+        }
+        Ok(true)
+    }
+
+    fn change_role(&mut self, name: &str, role: Option<RoleDef>) -> Result<()> {
+        let mut def = self.def.clone();
+        let old = match &role {
+            Some(role) => def.roles.insert(name.into(), role.clone()),
+            None => Some(def.roles.remove(name).with_context(|| format!("no role '{name}'"))?),
+        };
+        def.validate()?;
+        let other_agent = old.as_ref().zip(role.as_ref()).is_some_and(|(old, new)| old.agent != new.agent);
+        let other_access = old.as_ref().zip(role.as_ref()).is_some_and(|(old, new)| old.access != new.access);
+        let other_model = old.as_ref().zip(role.as_ref()).is_some_and(|(old, new)| old.model != new.model);
+        if other_agent && name == COORDINATOR { self.locks[1] = ActiveSessionLock::try_acquire_agent(&self.paths, &self.session, def.roles[name].agent)?; }
+        self.close(name)?;
+        if role.is_none() { self.hand_back(name)?; }
+        self.runtime.next_roles.remove(name);
+        match (&role, &old) {
+            (None, Some(old)) => _ = self.runtime.off_roles.entry(name.into()).or_insert_with(|| old.clone()),
+            _ => _ = self.runtime.off_roles.remove(name),
+        }
+        self.def = def;
+        self.flow.set_after_changes(after_changes(&self.def));
+        // The Coordinator's first text lists the roles.
+        self.live(COORDINATOR).restart = true;
+        // Another agent has not seen what the user allowed, nor the session.
+        if other_agent || role.is_none() {
+            db::set_native(&self.store.conn, &self.session, name, None)?;
+            self.runtime.contexts.remove(name);
+        }
+        // Another model has another size, and only its agent knows it.
+        if other_model && let Some(context) = self.runtime.contexts.get_mut(name) { context.size = None; }
+        if other_agent || role.is_none() || other_access { self.runtime.grants.remove(name); }
+        if other_agent || other_model {
+            let jobs: Vec<JobId> = self.flow.open().filter(|(_, job)| job.role == name).map(|(id, _)| id).collect();
+            for job in jobs { self.end_choice(job)?; }
+            self.live(name).hits.clear();
+            self.lift_all(name)?;
+        }
+        Ok(())
+    }
+
+    /// The jobs of a role that is turned off go back to the Coordinator.
+    fn hand_back(&mut self, name: &str) -> Result<()> {
+        let jobs: Vec<(JobId, String)> = self.flow.open().filter(|(_, job)| job.role == name).map(|(id, job)| (id, job.instruction.clone())).collect();
+        for (id, instruction) in jobs {
+            self.flow.apply(Input::Cancel(id))?;
+            if self.runtime.todo.as_ref().is_some_and(|todo| todo.job == Some(id)) {
+                self.runtime.todo = None;
+                self.flow.apply(Input::JobDone { job: id, changed: false, finished: false, waits_for: Vec::new() })?;
+            }
+            self.runtime.given_up.remove(&id);
+            self.drop_job(id)?;
+            self.notice(&format!("The user turned off the role {name}. Its job was not done: {}", clip(&flat(&instruction), 1_000)))?;
+        }
+        self.lift_all(name)
+    }
+}

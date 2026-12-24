@@ -1,250 +1,272 @@
-//! A JSON-lines child process over stdio, shared by the real drivers.
+//! Bounded JSON lines over nonblocking pipes. One role owns one process group.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// One stdout line at most; a longer one becomes an error item.
-pub const MAX_LINE: usize = 4 << 20;
-/// Stderr kept for error messages (the tail).
-const MAX_STDERR: usize = 64 << 10;
-/// Parsed lines queued between the reader and the driver.
-const QUEUE: usize = 1024;
-/// How long a child that closed stdout may keep running before its group is killed.
-const FINISH_GRACE: Duration = Duration::from_millis(500);
+const MAX_LINE: usize = 4 << 20;
+/// A message to the agent, with ten images of 5 MB in base64.
+const MAX_SENT: usize = 72 << 20;
+const MAX_STDERR: usize = 16 << 10;
+/// Output read at once. A program that never stops writing must not hold up its role.
+const MAX_DRAIN: usize = 1 << 20;
+const READ: usize = 8192;
+/// Output read while a frame is being sent.
+const MAX_AHEAD: usize = 2 * MAX_LINE;
+const PIPE_SLICE: Duration = Duration::from_millis(20);
+/// How long the agent may take no input while a frame waits for it.
+const WRITE_LIMIT: Duration = Duration::from_secs(2);
+const CLOSE_GRACE: Duration = Duration::from_millis(250);
+const PARTIAL_LIMIT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug)]
-pub enum Item {
+pub(super) enum Item {
     Json(Value),
-    /// A line that could not be used: oversized or not JSON. The text is cut short.
-    Bad(String),
-    /// The child exited and stdout is closed. Sent once, last.
-    Exited { code: Option<i32>, signal: Option<i32>, stderr: String },
+    Fault(String),
+    Exited { code: Option<i32>, error: Option<String> },
 }
 
-pub struct JsonChild {
-    child: Child,
-    group: libc::pid_t,
+pub(super) struct JsonChild {
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
-    rx: Receiver<Item>,
-    stderr: Arc<Mutex<VecDeque<u8>>>,
-    reader: Option<JoinHandle<()>>,
-    reaped: bool,
-}
-
-fn kill_group(group: libc::pid_t) {
-    // SAFETY: kill(2) only sends a signal; a negative pid names the group the child leads.
-    unsafe {
-        libc::kill(-group, libc::SIGKILL);
-    }
-}
-
-fn clip(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
-    text.into_owned()
-}
-
-/// Sends the parsed lines of `out`. A line over `MAX_LINE` is skipped to its end in bounded memory.
-fn read_json(out: impl Read, tx: &SyncSender<Item>) {
-    let mut r = BufReader::new(out);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match (&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let item = if buf.last() != Some(&b'\n') && buf.len() > MAX_LINE {
-            let head = clip(&buf);
-            let mut skip = Vec::new();
-            loop {
-                skip.clear();
-                match (&mut r).take(MAX_LINE as u64).read_until(b'\n', &mut skip) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) if skip.last() == Some(&b'\n') => break,
-                    Ok(_) => {}
-                }
-            }
-            Item::Bad(format!("line over {MAX_LINE} bytes: {head}"))
-        } else {
-            while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-                buf.pop();
-            }
-            if buf.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            match serde_json::from_slice(&buf) {
-                Ok(value) => Item::Json(value),
-                Err(error) => Item::Bad(format!("not JSON ({error}): {}", clip(&buf))),
-            }
-        };
-        if tx.send(item).is_err() {
-            break;
-        }
-    }
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    line: Vec<u8>,
+    checked: usize,
+    partial_since: Option<Instant>,
+    errors: Vec<u8>,
+    deadline: Option<Instant>,
+    deadline_drained: bool,
+    closing: Option<Instant>,
+    fault: Option<String>,
 }
 
 impl JsonChild {
     pub fn spawn(command: &mut Command) -> Result<Self> {
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-        let mut child = command.spawn().with_context(|| format!("starting {:?}", command.get_program()))?;
-        let group = child.id() as libc::pid_t;
-        let stdin = child.stdin.take();
-        let out = child.stdout.take().context("child stdout missing")?;
-        let mut err = child.stderr.take().context("child stderr missing")?;
-        let stderr = Arc::new(Mutex::new(VecDeque::new()));
-        let ring = Arc::clone(&stderr);
-        // Not joined: a process that left the group could hold the pipe open.
-        thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = err.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let mut ring = ring.lock().unwrap_or_else(|e| e.into_inner());
-                ring.extend(&chunk[..n]);
-                let extra = ring.len().saturating_sub(MAX_STDERR);
-                ring.drain(..extra);
+        crate::launch::role_env(command);
+        let mut child = command.process_group(0)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            .with_context(|| format!("starting {:?}", command.get_program()))?;
+        let process = Self {
+            stdin: child.stdin.take(), stdout: child.stdout.take(), stderr: child.stderr.take(),
+            child: Some(child), line: Vec::new(), checked: 0, partial_since: None, errors: Vec::new(),
+            deadline: None, deadline_drained: false, closing: None, fault: None,
+        };
+        for fd in [pipe_fd(&process.stdin), pipe_fd(&process.stdout), pipe_fd(&process.stderr)] {
+            // SAFETY: fd is an owned local pipe endpoint.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+                return Err(io::Error::last_os_error().into());
             }
-        });
-        let (tx, rx) = mpsc::sync_channel(QUEUE);
-        let reader = thread::spawn(move || read_json(out, &tx));
-        Ok(Self { child, group, stdin, rx, stderr, reader: Some(reader), reaped: false })
+        }
+        Ok(process)
     }
 
-    #[cfg(test)]
-    pub fn pid(&self) -> u32 { self.child.id() }
+    pub fn set_deadline(&mut self, end: Option<Instant>) {
+        self.deadline = end;
+        self.deadline_drained = false;
+    }
 
-    pub fn ensure_running(&mut self) -> Result<()> {
-        anyhow::ensure!(self.child.try_wait()?.is_none(), "agent process ended before the reply");
+    pub fn fail(&mut self, error: String) {
+        self.fault.get_or_insert(error);
+        self.signal(libc::SIGKILL);
+        self.stdout = None;
+        self.line.clear();
+        self.checked = 0;
+        self.partial_since = None;
+        self.stdin = None;
+        self.deadline = None;
+        self.deadline_drained = false;
+        self.closing = Some(Instant::now());
+    }
+
+    pub fn signal(&self, signal: libc::c_int) {
+        if let Some(child) = &self.child {
+            // SAFETY: the PID is reserved until wait. A negative PID targets its process group.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), signal); }
+        }
+    }
+
+    pub fn send(&mut self, value: &Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(value)?;
+        ensure!(bytes.len() < MAX_SENT, "outgoing role frame exceeds {MAX_SENT} bytes");
+        bytes.push(b'\n');
+        let result = self.write(&bytes);
+        if let Err(error) = &result { self.fail(format!("{error:#}")); }
+        result
+    }
+
+    /// Reads the agent's output meanwhile: it may not take input before it got rid of its own.
+    fn write(&mut self, mut pending: &[u8]) -> Result<()> {
+        let mut end = Instant::now() + WRITE_LIMIT;
+        while !pending.is_empty() {
+            ensure!(Instant::now() < end, "role input timed out");
+            match self.stdin.as_mut().context("role input is closed")?.write(pending) {
+                Ok(0) => anyhow::bail!("role input closed during write"),
+                Ok(n) => {
+                    pending = &pending[n..];
+                    end = Instant::now() + WRITE_LIMIT;
+                }
+                Err(error) if retry(&error) => {
+                    let stdout = if self.line.len() < MAX_AHEAD { pipe_fd(&self.stdout) } else { -1 };
+                    let mut pipes = [
+                        libc::pollfd { fd: pipe_fd(&self.stdin), events: libc::POLLOUT, revents: 0 },
+                        libc::pollfd { fd: stdout, events: libc::POLLIN, revents: 0 },
+                        libc::pollfd { fd: pipe_fd(&self.stderr), events: libc::POLLIN, revents: 0 },
+                    ];
+                    wait_pipe(&mut pipes, end);
+                    if pipes[1].revents != 0 { self.read_stdout()?; }
+                    if pipes[2].revents != 0 { self.drain_stderr(); }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         Ok(())
     }
 
-    /// Writes one JSON value and a newline to the child.
-    pub fn send(&mut self, value: &Value) -> Result<()> {
-        let stdin = self.stdin.as_mut().context("child stdin is closed")?;
-        let mut line = serde_json::to_vec(value)?;
-        line.push(b'\n');
-        stdin.write_all(&line).and_then(|()| stdin.flush()).with_context(|| format!("writing to child: {}", self.stderr_tail()))
+    /// One read into `line`. False when there is nothing to read now.
+    fn read_stdout(&mut self) -> io::Result<bool> {
+        let mut bytes = [0; READ];
+        let Some(stdout) = self.stdout.as_mut() else { return Ok(false) };
+        match stdout.read(&mut bytes) {
+            Ok(0) => { self.stdout = None; Ok(false) }
+            Ok(n) => { self.line.extend_from_slice(&bytes[..n]); Ok(true) }
+            Err(error) if retry(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
-    pub fn close_stdin(&mut self) { self.stdin = None; }
-
-    /// The last stderr bytes, lossy, trimmed.
-    pub fn stderr_tail(&self) -> String {
-        let ring = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes: Vec<u8> = ring.iter().copied().collect();
-        String::from_utf8_lossy(&bytes).trim().to_owned()
-    }
-
-    /// Reaps the child and reports its exit. A child that closed stdout but runs on gets a short
-    /// grace, then its group is killed.
-    fn finish(&mut self) -> Item {
-        let end = Instant::now() + FINISH_GRACE;
-        let status = loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(10)),
-                Ok(None) | Err(_) => {
-                    kill_group(self.group);
-                    break self.child.wait().ok();
+    fn drain_stderr(&mut self) {
+        let mut bytes = [0; READ];
+        let mut left = MAX_DRAIN;
+        while left > 0 {
+            match self.stderr.as_mut().map(|pipe| pipe.read(&mut bytes)) {
+                Some(Ok(n)) if n != 0 => {
+                    left = left.saturating_sub(n);
+                    let excess = (self.errors.len() + n).saturating_sub(MAX_STDERR);
+                    self.errors.drain(..excess);
+                    self.errors.extend_from_slice(&bytes[..n]);
                 }
-            }
-        };
-        self.reaped = true;
-        // Whatever the child started must not outlive it.
-        kill_group(self.group);
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        use std::os::unix::process::ExitStatusExt;
-        Item::Exited {
-            code: status.and_then(|s| s.code()),
-            signal: status.and_then(|s| s.signal()),
-            stderr: self.stderr_tail(),
-        }
-    }
-
-    fn done(&mut self, item: Result<Item, ()>) -> Option<Item> {
-        match item {
-            Ok(item) => Some(item),
-            // Stdout closed: report the exit status once, then nothing.
-            Err(()) if self.reaped => None,
-            Err(()) => Some(self.finish()),
-        }
-    }
-
-    /// No item is ready: if the child exited while a grandchild keeps stdout open, kill the
-    /// group so the reader sees EOF, then report the exit (once).
-    fn check_exited(&mut self) -> Option<Item> {
-        if self.reaped || !matches!(self.child.try_wait(), Ok(Some(_))) {
-            return None;
-        }
-        kill_group(self.group);
-        // The reader drains what is left and ends; never join it here, it may block on a full queue.
-        let item = match self.rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(item) => Ok(item),
-            Err(RecvTimeoutError::Timeout) => return None,
-            Err(RecvTimeoutError::Disconnected) => Err(()),
-        };
-        self.done(item)
-    }
-
-    /// Next item if one is ready. `None` once the exit has been reported.
-    pub fn try_poll(&mut self) -> Option<Item> {
-        let item = match self.rx.try_recv() {
-            Ok(item) => Ok(item),
-            Err(TryRecvError::Empty) => return self.check_exited(),
-            Err(TryRecvError::Disconnected) => Err(()),
-        };
-        self.done(item)
-    }
-
-    /// Like `try_poll`, waiting up to `timeout` for an item.
-    pub fn poll_timeout(&mut self, timeout: Duration) -> Option<Item> {
-        let end = Instant::now() + timeout;
-        loop {
-            // Short slices: a child that exited behind a held-open stdout is noticed between them.
-            let slice = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(50));
-            let item = match self.rx.recv_timeout(slice) {
-                Ok(item) => Ok(item),
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(item) = self.check_exited() {
-                        return Some(item);
-                    }
-                    if Instant::now() >= end {
-                        return None;
-                    }
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => Err(()),
-            };
-            return self.done(item);
-        }
-    }
-
-    /// Closes stdin, gives the child `grace` to exit, then kills its whole group.
-    pub fn shutdown(&mut self, grace: Duration) -> Result<()> {
-        self.close_stdin();
-        let end = Instant::now() + grace;
-        while !self.reaped {
-            match self.child.try_wait()? {
-                Some(_) => break,
-                None if Instant::now() >= end => break,
-                None => thread::sleep(Duration::from_millis(10)),
+                Some(Err(error)) if retry(&error) => break,
+                _ => { self.stderr = None; break; }
             }
         }
-        kill_group(self.group);
-        if !self.reaped {
-            self.child.wait()?;
-            self.reaped = true;
+    }
+
+    fn frame(&mut self) -> Option<Item> {
+        let blank = self.line.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        self.line.drain(..blank);
+        self.checked = self.checked.saturating_sub(blank);
+        if let Some(at) = self.line[self.checked..].iter().position(|&b| b == b'\n').map(|at| self.checked + at)
+            && at < MAX_LINE
+        {
+            let frame = serde_json::from_slice::<Value>(&self.line[..at]);
+            self.line.drain(..=at);
+            self.checked = 0;
+            self.partial_since = None;
+            return Some(match frame {
+                Ok(value) if value.is_object() => Item::Json(value),
+                _ => Item::Fault("invalid role protocol frame".into()),
+            });
+        }
+        if self.line.len() >= MAX_LINE {
+            self.fail(format!("role frame exceeds {MAX_LINE} bytes"));
+        }
+        if self.line.is_empty() { self.partial_since = None; } else { self.partial_since.get_or_insert_with(Instant::now); }
+        self.checked = self.line.len();
+        self.fault.take().map(Item::Fault)
+    }
+
+    pub fn poll(&mut self) -> Option<Item> {
+        if let Some(error) = self.fault.take() { return Some(Item::Fault(error)); }
+        let pid = self.child.as_ref()?.id() as libc::pid_t;
+        self.drain_stderr();
+        if let Some(item) = self.frame() { return Some(item); }
+        let exited = crate::query_child::exited(pid).unwrap_or(false);
+        if exited && self.closing.is_none() {
+            self.signal(libc::SIGKILL);
+            self.closing = Some(Instant::now() + CLOSE_GRACE);
+        }
+        let expired = self.deadline.is_some_and(|end| Instant::now() >= end);
+        let closing_due = self.closing.is_some_and(|end| Instant::now() >= end);
+        if !self.deadline_drained && !closing_due {
+            if expired { self.deadline_drained = true; }
+            // Blank lines are no items, so their end may never come. The limits below hold also then.
+            for _ in 0..MAX_DRAIN / READ {
+                match self.read_stdout() {
+                    Ok(true) => if let Some(item) = self.frame() { return Some(item); },
+                    Ok(false) => break,
+                    Err(error) => {
+                        self.fail(format!("reading role output: {error}"));
+                        return self.fault.take().map(Item::Fault);
+                    }
+                }
+            }
+        }
+        // Checked after reading: what came in time counts, however late frag looks.
+        let late = if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            Some("role operation timed out")
+        } else if self.stdout.is_some() && self.partial_since.is_some_and(|start| start.elapsed() >= PARTIAL_LIMIT) {
+            Some("incomplete role protocol frame timed out")
+        } else { None };
+        if let Some(late) = late {
+            self.fail(late.into());
+            return self.fault.take().map(Item::Fault);
+        }
+        if self.stdout.is_none() {
+            self.closing.get_or_insert_with(|| Instant::now() + CLOSE_GRACE);
+            if !self.line.is_empty() {
+                self.line.clear();
+                self.checked = 0;
+                return Some(Item::Fault("partial role protocol frame".into()));
+            }
+        }
+        if (exited && self.stdout.is_none()) || self.closing.is_some_and(|end| Instant::now() >= end) {
+            let status = self.reap();
+            self.drain_stderr();
+            let stderr = String::from_utf8_lossy(&self.errors);
+            return Some(Item::Exited {
+                code: status.as_ref().ok().and_then(|status| status.code()),
+                error: if stderr.trim().is_empty() {
+                    match status {
+                        Ok(status) => status.signal().map(|signal| format!("role terminated by signal {signal}")),
+                        Err(error) => Some(error.to_string()),
+                    }
+                } else { Some(stderr.trim().into()) },
+            });
+        }
+        None
+    }
+
+    pub fn read_until(&mut self, end: Instant) -> Option<Item> {
+        while Instant::now() < end {
+            if let Some(item) = self.poll() { return Some(item); }
+            if self.child.is_none() { break; }
+            let mut pipes = [
+                libc::pollfd { fd: pipe_fd(&self.stdout), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: pipe_fd(&self.stderr), events: libc::POLLIN, revents: 0 },
+            ];
+            wait_pipe(&mut pipes, end);
+        }
+        None
+    }
+
+    fn reap(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.signal(libc::SIGKILL);
+        self.child.take().ok_or(ErrorKind::NotFound)?.wait()
+    }
+
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.stdin = None;
+        let end = Instant::now() + CLOSE_GRACE;
+        while let Some(child) = &self.child {
+            if crate::query_child::exited(child.id() as libc::pid_t)? || Instant::now() >= end {
+                self.reap()?;
+                break;
+            }
+            std::thread::sleep(PIPE_SLICE);
         }
         Ok(())
     }
@@ -252,135 +274,16 @@ impl JsonChild {
 
 impl Drop for JsonChild {
     fn drop(&mut self) {
-        if !self.reaped {
-            kill_group(self.group);
-            let _ = self.child.wait();
-        }
+        if self.child.is_some() { let _ = self.reap(); }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn sh(script: &str) -> JsonChild {
-        JsonChild::spawn(Command::new("sh").args(["-c", script])).unwrap()
-    }
-
-    fn next(child: &mut JsonChild) -> Item {
-        child.poll_timeout(Duration::from_secs(5)).expect("no item within 5 s")
-    }
-
-    // `ps` instead of /proc: macOS has no /proc. A zombie counts as dead.
-    fn alive(pid: &str) -> bool {
-        let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
-        let stat = String::from_utf8_lossy(&out.stdout);
-        !(stat.trim().is_empty() || stat.trim_start().starts_with('Z'))
-    }
-
-    #[test]
-    fn echo_round_trip() {
-        let mut child = sh("while read l; do echo \"$l\"; done");
-        child.send(&json!({"a":1})).unwrap();
-        child.send(&json!([1, "x"])).unwrap();
-        assert!(matches!(next(&mut child), Item::Json(v) if v == json!({"a":1})));
-        assert!(matches!(next(&mut child), Item::Json(v) if v == json!([1, "x"])));
-        assert!(child.try_poll().is_none());
-        child.close_stdin();
-        assert!(matches!(next(&mut child), Item::Exited { code: Some(0), .. }));
-        assert!(child.try_poll().is_none());
-        assert!(child.poll_timeout(Duration::from_millis(50)).is_none());
-    }
-
-    #[test]
-    fn oversized_line_is_an_error_item_and_reading_continues() {
-        let mut child = sh(&format!("head -c {} /dev/zero | tr '\\0' 'x'; echo; echo '{{\"ok\":true}}'", MAX_LINE * 2 + 5));
-        match next(&mut child) {
-            Item::Bad(text) => assert!(text.contains("over") && text.len() < 400, "{}", text.len()),
-            other => panic!("{other:?}"),
-        }
-        assert!(matches!(next(&mut child), Item::Json(v) if v == json!({"ok":true})));
-        assert!(matches!(next(&mut child), Item::Exited { code: Some(0), .. }));
-    }
-
-    #[test]
-    fn non_json_line_is_an_error_item() {
-        let mut child = sh("echo hello; echo '{\"a\":2}'");
-        assert!(matches!(next(&mut child), Item::Bad(text) if text.contains("hello")));
-        assert!(matches!(next(&mut child), Item::Json(_)));
-    }
-
-    #[test]
-    fn stderr_is_kept_bounded_and_reported_with_exit() {
-        let mut child = sh("echo boom >&2; head -c 200000 /dev/zero | tr '\\0' 'e' >&2; echo tail-marker >&2; exit 3");
-        let Item::Exited { code, stderr, .. } = next(&mut child) else { panic!("expected exit") };
-        assert_eq!(code, Some(3));
-        // The stderr thread may still be flushing; wait for the tail.
-        let end = Instant::now() + Duration::from_secs(5);
-        while !child.stderr_tail().ends_with("tail-marker") && Instant::now() < end {
-            thread::sleep(Duration::from_millis(20));
-        }
-        let tail = child.stderr_tail();
-        assert!(tail.ends_with("tail-marker") && tail.len() <= MAX_STDERR, "{}", tail.len());
-        assert!(!tail.contains("boom"));
-        assert!(stderr.len() <= MAX_STDERR);
-    }
-
-    #[test]
-    fn exit_status_is_reported_once() {
-        let mut child = sh("exit 7");
-        assert!(matches!(next(&mut child), Item::Exited { code: Some(7), signal: None, .. }));
-        assert!(child.try_poll().is_none());
-        assert!(child.poll_timeout(Duration::from_millis(50)).is_none());
-    }
-
-    #[test]
-    fn shutdown_kills_child_and_grandchild_that_ignore_stdin_close() {
-        let mut child = sh("sleep 300 & echo $!; trap '' HUP TERM; while :; do sleep 1; done");
-        let Item::Json(grandchild) = next(&mut child) else { panic!("expected pid") };
-        let grandchild = grandchild.to_string();
-        let pid = child.pid().to_string();
-        assert!(alive(&pid) && alive(&grandchild));
-        let started = Instant::now();
-        child.shutdown(Duration::from_millis(200)).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
-        let end = Instant::now() + Duration::from_secs(5);
-        while (alive(&pid) || alive(&grandchild)) && Instant::now() < end {
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!alive(&pid), "child survived");
-        assert!(!alive(&grandchild), "grandchild survived");
-    }
-
-    #[test]
-    fn drop_kills_the_group() {
-        let mut child = sh("sleep 300 & echo $!; wait");
-        let Item::Json(grandchild) = next(&mut child) else { panic!("expected pid") };
-        let grandchild = grandchild.to_string();
-        drop(child);
-        let end = Instant::now() + Duration::from_secs(5);
-        while alive(&grandchild) && Instant::now() < end {
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!alive(&grandchild));
-    }
-
-    #[test]
-    fn child_closing_stdout_but_running_is_killed_and_reported() {
-        let mut child = sh("exec >&-; sleep 30");
-        let started = Instant::now();
-        assert!(matches!(next(&mut child), Item::Exited { signal: Some(_), .. }));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(child.try_poll().is_none());
-    }
-
-    #[test]
-    fn grandchild_holding_stdout_does_not_hide_the_exit() {
-        let mut child = sh("sleep 30 & exit 0");
-        let started = Instant::now();
-        assert!(matches!(next(&mut child), Item::Exited { code: Some(0), .. }));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(child.try_poll().is_none());
-    }
+fn wait_pipe(pipes: &mut [libc::pollfd], end: Instant) {
+    let timeout = end.saturating_duration_since(Instant::now()).min(PIPE_SLICE);
+    // SAFETY: descriptors belong to the child pipes, or are -1. poll only writes revents.
+    unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as libc::nfds_t, timeout.as_millis() as i32); }
 }
+
+fn pipe_fd(pipe: &Option<impl AsRawFd>) -> libc::c_int { pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd) }
+
+fn retry(error: &io::Error) -> bool { matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) }

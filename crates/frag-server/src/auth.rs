@@ -65,7 +65,7 @@ pub fn sha256_hex(input: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Constant-time equality comparison for secrets, hashes, and lock tokens.
+/// Constant-time equality comparison for secrets and hashes.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -95,11 +95,6 @@ pub fn generate_session_token() -> (String, String) {
     let raw = random_hex(32);
     let hash = sha256_hex(&raw);
     (raw, hash)
-}
-
-/// Generates an opaque single-editor session lock token.
-pub fn generate_lock_token() -> String {
-    random_hex(24)
 }
 
 /// Formats an `HttpOnly; SameSite=Strict` session cookie header value.

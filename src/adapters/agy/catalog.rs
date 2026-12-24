@@ -1,19 +1,24 @@
 //! Models come from `agy models`, which lists one `id<TAB>label` row per model and effort. It
 //! needs no login and starts no conversation. Nothing is kept in a file.
 
-use super::command;
 use crate::live::ModelInfo;
 use crate::query_child::QueryChild;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
+use std::process::Command;
 use std::time::Instant;
 
 const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
-/// Runs `agy models` in frag's Agy home until `end` at most.
-pub fn fetch(binary: &str, home: &Path, cwd: &Path, end: Instant) -> Result<Vec<ModelInfo>> {
-    let output = QueryChild::output(command(binary, home).arg("models").env("NO_COLOR", "1")
-        .env_remove("FRAG_WORKSPACE").current_dir(cwd), &[], end).map_err(|error| {
+pub(crate) fn models_command(binary: &str) -> Command {
+    let mut command = Command::new(binary);
+    command.arg("models").env("NO_COLOR", "1").env_remove("FRAG_WORKSPACE");
+    command
+}
+
+/// Runs `agy models` until `end` at most.
+pub fn fetch(binary: &str, cwd: &Path, end: Instant) -> Result<Vec<ModelInfo>> {
+    let output = QueryChild::output(models_command(binary).current_dir(cwd), &[], end).map_err(|error| {
             let reason = if error.kind() == std::io::ErrorKind::TimedOut { "agy models timed out" } else { "agy models failed" };
             anyhow::Error::new(error).context(reason)
         })?;
@@ -62,10 +67,10 @@ mod tests {
     use std::time::Duration;
     use super::*;
 
-    const LIVE: &str = include_str!("../../../tests/fixtures/crew/agy-models-live.tsv");
+    const LIVE: &str = include_str!("../../../tests/fixtures/agy-models-live.tsv");
 
     #[test]
-    fn groups_variants_into_models_the_driver_accepts() {
+    fn groups_variants_into_models() {
         let models = parse(LIVE);
         let rows: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.efforts.join(" "))).collect();
         assert_eq!(rows, [
@@ -78,14 +83,6 @@ mod tests {
             ("claude-opus-5-5", "Claude Opus 5.5", "low medium high".into()),
             ("claude-sonnet-5-5", "Claude Sonnet 5.5", "low medium high".into()),
         ]);
-        for model in &models {
-            let effort = model.efforts.last().map_or("", String::as_str);
-            let options = super::super::acp_model_options(&model.id, effort);
-            assert_eq!(options[0], ("model", model.id.clone()));
-            assert_eq!(options.get(1).map(|(_, level)| level.as_str()), model.efforts.last().map(String::as_str));
-        }
-        // The built-in preset's Antigravity role is offered.
-        assert!(models.iter().any(|m| m.id == "gemini-4-hydrogen" && m.efforts.iter().any(|e| e == "high")));
         assert_eq!(parse("x-max\tX (Max)\nx-none\tX (None)\nx\tX\nFetching…\n")[0].efforts, ["none", "max"]);
     }
 
@@ -106,7 +103,7 @@ mod tests {
         // `sh models` runs the file named like the subcommand.
         let run = |body: &str, limit| {
             std::fs::write(dir.path().join("models"), body).unwrap();
-            fetch("sh", dir.path(), dir.path(), Instant::now() + Duration::from_millis(limit))
+            fetch("sh", dir.path(), Instant::now() + Duration::from_millis(limit))
         };
         assert_eq!(run("printf 'm-low\\tM (Low)\\n'", 5000).unwrap()[0].id, "m");
         assert!(run("exit 3", 5000).is_err());

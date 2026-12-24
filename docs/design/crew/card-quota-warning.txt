@@ -1,0 +1,20 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
+   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+   ◐ Executor  Codex  edits public/app.js                                              8 min    41k
+     ━━━━━━────  3 of 5  Filter and save the tasks on the page
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ! Executor (Codex) · Weekly is 93.0% used. Resets at 2026-12-23 23:07.
+
+    1  use Claude once    2  go on    3  wait
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+
+ enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List
+

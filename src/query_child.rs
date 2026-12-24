@@ -1,4 +1,4 @@
-//! Deadline-bound subprocess I/O for short probes. Crew sessions have their own transport.
+//! Deadline-bound subprocess I/O for short probes.
 
 use serde_json::Value;
 use std::io::{self, ErrorKind, Read, Write};
@@ -48,7 +48,7 @@ impl QueryChild {
         Self::output_with_limit(command, input, end, cancelled, Some(MAX_STDOUT))
     }
 
-    pub(crate) fn output_with_limit(command: &mut Command, mut input: &[u8], end: Instant,
+    pub fn output_with_limit(command: &mut Command, mut input: &[u8], end: Instant,
                                    cancelled: Option<&AtomicBool>, stdout_limit: Option<usize>) -> io::Result<Output> {
         check_cancelled(cancelled)?;
         let mut query = Self::spawn(command, end)?;
@@ -199,7 +199,7 @@ fn drain(pipe: &mut Option<impl Read>, consume: impl FnOnce(&[u8]) -> io::Result
 
 /// True once the child has exited. It is not reaped (`WNOWAIT`), so its pid, and with it the id
 /// of the group it leads, cannot go to another process before `wait`.
-pub(crate) fn exited(pid: libc::pid_t) -> std::io::Result<bool> {
+pub fn exited(pid: libc::pid_t) -> std::io::Result<bool> {
     // SAFETY: an all-zero siginfo_t is valid; waitid only writes into it.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: plain syscall on our own child; WNOHANG returns at once.
@@ -215,16 +215,7 @@ pub(crate) fn exited(pid: libc::pid_t) -> std::io::Result<bool> {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn assert_process_stopped(pid: &str) {
-        let end = Instant::now() + Duration::from_secs(2);
-        loop {
-            let output = Command::new("ps").args(["-p", pid, "-o", "stat="]).output().unwrap();
-            let state = String::from_utf8_lossy(&output.stdout);
-            if state.trim().is_empty() || state.trim_start().starts_with('Z') { return; }
-            assert!(Instant::now() < end, "query helper {pid} is still running");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+    include!("test_process.rs");
 
     #[test]
     fn oversized_stdout_frames_fail_and_stderr_keeps_only_the_tail() {

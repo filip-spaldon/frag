@@ -1,1033 +1,774 @@
-//! `frag setup` (SPEC §16.2): which agents frag runs and what it copies from the user's own agents
-//! into the shared layer and frag's agent homes. It only copies: the user's `~/.claude` and
-//! `~/.codex` stay as they are, and frag-launched agents never read them afterwards.
+//! `frag setup` (SPEC §16.2): registers frag once in the agents' own configs and takes it back.
+//! This module holds the only code that writes there: `plan` reads, `show` prints what would change,
+//! `apply` writes exactly that plan after the user's yes. `write` is private, only `plan` can build a
+//! `SetupPlan`, and `apply` refuses every path that is not one of the few files setup is for. The guard
+//! of all other code (`fs_safe`) knows no exception.
 
-use crate::cli::Ctx;
-use crate::config::{Config, Paths};
+mod edit;
+#[cfg(test)]
+mod tests;
+
+use crate::cli::{home_rel, plain};
+use crate::config::{Config, Paths, backup_text};
 use crate::model::AgentKind;
-use crate::settings::{self, AGENTS};
-use crate::{adapters, env};
-use anyhow::{Context, Result, bail};
-use serde_json::Value;
-use std::collections::BTreeSet;
+use anyhow::{Context, Result, bail, ensure};
+use edit::{Format, Holder};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, IsTerminal, Write};
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::io::{IsTerminal, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Item {
-    Instructions,
-    Skills,
-    Subagents,
-    Memory,
-    Mcp,
-    Settings,
-    Plugins,
-    Sessions,
+/// The tools of frag's MCP server that only read. Setup approves exactly these.
+pub const READ_TOOLS: [&str; 8] = [
+    "session_handoff",
+    "project_brief",
+    "skill_read",
+    "history_search",
+    "history_show",
+    "history_tool_output",
+    "memory_query",
+    "memory_read",
+];
+
+const MEMORY: &str = ".agents/memory";
+const SKILLS: &str = ".agents/skills";
+const RULES: &str = ".agents/AGENTS.md";
+
+#[derive(Debug)]
+pub struct Change {
+    pub path: PathBuf,
+    pub before: Option<String>,
+    pub after: String,
+    pub why: &'static str,
+    /// Undo of a file that only frag's keys were in: it goes away.
+    remove: bool,
+    /// Structured lines built from the edits themselves, never from neighbour lines in the file.
+    edits: Vec<(Mark, String)>,
 }
 
-impl Item {
-    pub const ALL: [Item; 8] = [Item::Instructions, Item::Skills, Item::Subagents, Item::Memory, Item::Mcp, Item::Settings, Item::Plugins, Item::Sessions];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    Create,
+    /// Leads to the shared skill already. In an undo plan: made by frag, will be removed.
+    AlreadyOurs,
+    /// A real folder or another target; stays as it is.
+    Foreign,
+}
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Item::Instructions => "instructions",
-            Item::Skills => "skills",
-            Item::Subagents => "subagents",
-            Item::Memory => "memory",
-            Item::Mcp => "mcp",
-            Item::Settings => "settings",
-            Item::Plugins => "plugins",
-            Item::Sessions => "sessions",
-        }
+#[derive(Debug)]
+pub struct SetupPlan {
+    pub changes: Vec<Change>,
+    /// Link, shared skill, state.
+    pub links: Vec<(PathBuf, PathBuf, LinkState)>,
+    undo: bool,
+    /// Folders setup makes, or undo removes when they are empty.
+    dirs: Vec<PathBuf>,
+    /// What undo leaves because the user changed it.
+    stays: Vec<String>,
+}
+
+impl SetupPlan {
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.links_to_do().next().is_none()
     }
 
-    fn about(self) -> &'static str {
-        match self {
-            Item::Instructions => "instructions (CLAUDE.md / AGENTS.md)",
-            Item::Skills => "skills (your own, plugins', claude.ai's)",
-            Item::Subagents => "subagents",
-            Item::Memory => "memory",
-            Item::Mcp => "MCP servers",
-            Item::Settings => "settings (permissions, status line, hooks, model, features)",
-            Item::Plugins => "plugins (Claude's marketplace plugins, Codex's plugins)",
-            Item::Sessions => "sessions (copies; continue as crews)",
-        }
-    }
-
-    pub fn parse(s: &str) -> Result<Item> {
-        Item::ALL.into_iter().find(|i| i.name() == s).with_context(|| format!("unknown item '{s}' (use {})", Item::ALL.map(Item::name).join(", ")))
+    fn links_to_do(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        let state = if self.undo { LinkState::AlreadyOurs } else { LinkState::Create };
+        self.links.iter().filter(move |(.., s)| *s == state).map(|(link, target, _)| (link.as_path(), target.as_path()))
     }
 }
 
-pub struct Plan {
-    pub agents: Vec<AgentKind>,
-    pub items: Vec<Item>,
+// ---------- what setup adds ----------
+
+/// One key or list element frag needs in a config.
+struct Want {
+    at: Vec<String>,
+    /// An element of the list `at`.
+    item: bool,
+    value: Value,
+    /// Whether a value that is there already does.
+    enough: Box<dyn Fn(&Value) -> bool>,
 }
 
-/// `frag setup` with flags (`--agents`, `--copy`), or asking in the terminal.
-pub fn cmd(agents: Option<String>, copy: Option<String>, yes: bool) -> Result<()> {
-    let ctx = Ctx::open()?;
-    let interactive = std::io::stdin().is_terminal() && !yes;
-    let ask_memory = interactive && copy.is_none();
-    let agents = match agents {
-        Some(a) => a.split(',').map(|x| AgentKind::parse(x.trim()).with_context(|| format!("unknown agent '{x}'"))).collect::<Result<Vec<_>>>()?,
-        None if interactive => ask_agents()?,
-        None if ctx.cfg.frag.configured => AGENTS.into_iter().filter(|&a| ctx.cfg.agent_enabled(a)).collect(),
-        None => AGENTS.into_iter().filter(|&a| a != AgentKind::Agy || agy_available(&ctx.cfg)).collect(),
-    };
-    let items = match copy.as_deref() {
-        Some("all") => Item::ALL.to_vec(),
-        Some("none") => Vec::new(),
-        Some(list) => list.split(',').map(|x| Item::parse(x.trim())).collect::<Result<Vec<_>>>()?,
-        None if interactive => ask_items()?,
-        None => Item::ALL.to_vec(),
-    };
-    run(&ctx, &Plan { agents, items }, &mut |l| println!("{l}"))?;
-    if ask_memory {
-        setup_memory_interactive(&ctx)?;
-    }
-    println!("Log in once per agent with frag login");
-    Ok(())
+struct Target {
+    path: PathBuf,
+    format: Format,
+    why: &'static str,
+    wants: Vec<Want>,
 }
 
-/// The wizard on first start of the TUI.
-pub fn interactive() -> Result<()> {
-    println!("frag setup");
-    println!("frag runs your agents in homes of its own (~/.local/share/frag/env): your own setup is never read or changed there.");
-    cmd(None, None, false)
+fn keys(at: &[&str]) -> Vec<String> {
+    at.iter().map(|k| k.to_string()).collect()
 }
 
-fn ask(q: &str, default: bool) -> Result<bool> {
-    print!("{q} [{}] ", if default { "Y/n" } else { "y/N" });
-    std::io::stdout().flush()?;
-    let mut s = String::new();
-    std::io::stdin().lock().read_line(&mut s)?;
-    Ok(match s.trim().to_lowercase().as_str() {
-        "" => default,
-        x => x.starts_with('y') || x.starts_with('a'),
-    })
+fn key(at: &[&str], value: Value, enough: impl Fn(&Value) -> bool + 'static) -> Want {
+    Want { at: keys(at), item: false, value, enough: Box::new(enough) }
 }
 
-fn agy_available(cfg: &crate::config::Config) -> bool {
-    crate::query_child::QueryChild::output(Command::new(&cfg.agent(AgentKind::Agy).binary).arg("--version"),
-        &[], Instant::now() + Duration::from_secs(10)).is_ok_and(|o| o.status.success())
+fn element(at: &[&str], value: Value, enough: impl Fn(&Value) -> bool + 'static) -> Want {
+    Want { at: keys(at), item: true, value, enough: Box::new(enough) }
 }
 
-fn ask_agents() -> Result<Vec<AgentKind>> {
-    println!("Which agents should frag run?");
-    let cfg = crate::config::Config::load(&Paths::from_env()?)?;
-    let mut out = Vec::new();
-    for a in AGENTS {
-        if ask(&format!("  {}", a.name()), a != AgentKind::Agy || cfg.agent_enabled(a) || agy_available(&cfg))? {
-            out.push(a);
-        }
-    }
-    if out.is_empty() {
-        bail!("no agent chosen; nothing was changed");
-    }
-    Ok(out)
+fn exact(value: Value) -> impl Fn(&Value) -> bool {
+    move |v| *v == value
 }
 
-fn ask_items() -> Result<Vec<Item>> {
-    println!("What should frag copy from them? (copies; your agents stay as they are; nothing copied = start empty)");
-    let mut out = Vec::new();
-    for i in Item::ALL {
-        if ask(&format!("  {}", i.about()), true)? {
-            out.push(i);
-        }
-    }
-    Ok(out)
-}
-
-/// Whether frag's home of an agent is logged in (`None` when the agent cannot tell).
-pub fn login_status(paths: &Paths, agent: AgentKind) -> Option<bool> {
-    let (bin, args, var, home): (&str, &[&str], &str, PathBuf) = match agent {
-        AgentKind::Claude => ("claude", &["auth", "status"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
-        AgentKind::Codex => ("codex", &["login", "status"], "CODEX_HOME", paths.codex_root()),
-        AgentKind::Agy => return None,
-    };
-    let o = crate::query_child::QueryChild::output(Command::new(bin).args(args).env(var, home),
-        &[], Instant::now() + Duration::from_secs(10)).ok()?;
-    let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+/// The config that names an agent's MCP servers, and the key of frag's entry.
+fn server_entry(paths: &Paths, agent: AgentKind) -> (PathBuf, Format, [&'static str; 2]) {
+    let root = paths.agent_root(agent);
     match agent {
-        AgentKind::Claude => serde_json::from_str::<Value>(&text).ok()?.get("loggedIn").and_then(Value::as_bool),
-        AgentKind::Codex => Some(o.status.success() && !text.to_lowercase().contains("not logged in")),
-        AgentKind::Agy => None,
+        AgentKind::Claude => (paths.claude_json(), Format::Json, ["mcpServers", "frag"]),
+        AgentKind::Codex => (root.join("config.toml"), Format::Toml, ["mcp_servers", "frag"]),
+        AgentKind::Agy => (root.join("config/mcp_config.json"), Format::Json, ["mcpServers", "frag"]),
     }
 }
 
-/// `frag login` without an agent: the agents frag runs, their login state, and a choice.
-pub fn login_menu() -> Result<()> {
-    let paths = Paths::from_env()?;
-    let cfg = Config::load(&paths).context("choose an agent directly with `frag login <agent>`")?;
-    let agents: Vec<AgentKind> = AGENTS.into_iter().filter(|a| cfg.agent_enabled(*a)).collect();
-    if agents.is_empty() {
-        bail!("frag runs no agent yet: frag setup");
-    }
-    println!("Log in to frag's agents (their own logins; yours stay as they are):");
-    for (i, a) in agents.iter().enumerate() {
-        let state = match login_status(&paths, *a) {
-            Some(true) => "logged in",
-            Some(false) => "not logged in",
-            None => "unknown",
-        };
-        println!("  {}) {:<12} {state}", i + 1, a.name());
-    }
-    if !std::io::stdin().is_terminal() {
-        bail!("choose in a terminal, or: frag login <agent>");
-    }
-    print!("Which one? [1-{}, a = all, q = quit] ", agents.len());
-    std::io::stdout().flush()?;
-    let mut s = String::new();
-    std::io::stdin().lock().read_line(&mut s)?;
-    let pick: Vec<AgentKind> = match s.trim().to_lowercase().as_str() {
-        "a" | "all" => agents.clone(),
-        "" | "q" => return Ok(()),
-        x => match x.parse::<usize>().ok().and_then(|n| agents.get(n.wrapping_sub(1))) {
-            Some(a) => vec![*a],
-            None => bail!("no such choice: {x}"),
-        },
+/// The files of the table in design §3 and what frag puts into each.
+fn targets(paths: &Paths, agent: AgentKind) -> Result<Vec<Target>> {
+    let exe = crate::launch::frag_exe()?;
+    let exe = exe.to_str().context("the path of frag is not UTF-8")?.to_string();
+    let root = paths.agent_root(agent);
+    let (file, format, at) = server_entry(paths, agent);
+    let entry = match agent {
+        AgentKind::Claude => json!({"type": "stdio", "command": exe, "args": ["mcp"], "env": {}}),
+        AgentKind::Codex | AgentKind::Agy => json!({"command": exe, "args": ["mcp"]}),
     };
-    for a in pick {
-        println!("— {} —", a.name());
-        login(&paths, a)?;
-    }
-    Ok(())
-}
-
-/// Logs in to frag's home of an agent (its own login: the user's stays as it is).
-pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
-    let args: &[&str] = match agent {
-        AgentKind::Claude => &["auth", "login"],
-        AgentKind::Codex => &["login"],
-        AgentKind::Agy => &["acp", "--login"],
+    let server = key(&at, entry, move |v| serves(v) && (v["command"] == "frag" || v["command"] == exe.as_str()));
+    let allow = |rule: fn(&str) -> String| {
+        READ_TOOLS.map(|tool| json!(rule(tool))).into_iter().map(|rule| element(&["permissions", "allow"], rule.clone(), exact(rule)))
     };
-    let (mut cmd, _mcp) = crate::launch::direct_command(paths, agent, true)?;
-    let status = cmd.args(args).status().with_context(|| crate::launch::agent_start_context(agent, &cmd))?;
-    if !status.success() {
-        bail!("{} login failed ({status})", agent.name());
-    }
-    Ok(())
-}
-
-pub fn run(ctx: &Ctx, plan: &Plan, say: &mut dyn FnMut(String)) -> Result<()> {
-    run_inner(ctx, plan, say)?;
-    Ok(())
-}
-
-fn run_inner(ctx: &Ctx, plan: &Plan, say: &mut dyn FnMut(String)) -> Result<()> {
-    let paths = &ctx.paths;
-    paths.ensure()?;
-    fs::create_dir_all(&paths.config_dir)?;
-    write_agents(paths, &plan.agents)?;
-    let has = |a: AgentKind| plan.agents.contains(&a);
-    for item in &plan.items {
-        let n = match item {
-            Item::Instructions => copy_instructions(paths, &has)?,
-            Item::Skills => copy_skills(paths, &has)?,
-            Item::Subagents => copy_subagents(paths, &has)?,
-            Item::Memory => copy_memory(paths, &has)?,
-            Item::Mcp => copy_mcp(paths, &plan.agents)?,
-            Item::Settings => copy_settings(paths, &has)?,
-            Item::Plugins => copy_plugins(paths, &has)?,
-            Item::Sessions => copy_sessions(ctx, &plan.agents)?,
-        };
-        say(format!("{}: {n}", item.name()));
-    }
-    ensure_memory_index_file(paths)?;
-    let cfg = crate::config::Config::load(paths)?;
-    crate::render::render(paths, &cfg)?;
-    if plan.items.contains(&Item::Sessions) {
-        crate::ingest::run(&ctx.store, paths, &cfg, false)?;
-    }
-    if let Err(e) = crate::memory::index::sync(&ctx.store, paths, &cfg) {
-        eprintln!("frag: memory index sync warning: {e:#}");
-    }
-    Ok(())
-}
-
-fn ensure_memory_index_file(paths: &Paths) -> Result<()> {
-    let mem_dir = paths.memory_dir();
-    fs::create_dir_all(&mem_dir)?;
-    let index_path = mem_dir.join("MEMORY.md");
-    if !index_path.exists() {
-        fs::write(
-            &index_path,
-            "# Shared memory index\n\nManaged by frag. Use memory_query / memory_write or edit notes here.\n",
-        )?;
-    }
-    Ok(())
-}
-
-fn setup_memory_interactive(ctx: &Ctx) -> Result<()> {
-    let auto_capture = ask("Enable automatic memory capture & LLM extraction from sessions?", true)?;
-    let llm_extract = if auto_capture { "auto" } else { "off" };
-    let servers = crate::memory::embed::probe_local_servers();
-    let candidate = servers.iter().find(|s| s.suggested_model.is_some()).or_else(|| servers.first());
-    let mut embeddings: Option<(&str, &str)> = None;
-    match candidate {
-        Some(srv) => {
-            if let Some(model) = srv.suggested_model.as_deref() {
-                if ask(&format!("Detected {} at {} — enable semantic memory embeddings?", srv.kind, srv.endpoint), true)? {
-                    embeddings = Some((&srv.endpoint, model));
-                }
-            } else {
-                println!(
-                    "Detected {} at {} (no embedding model found; set [memory.embeddings] in config.toml if needed)",
-                    srv.kind, srv.endpoint
-                );
-            }
+    // `~/` and the whole path mean the same folder.
+    let folder = |rel: &str| {
+        let (short, whole) = (format!("~/{rel}"), paths.home.join(rel));
+        (short.clone(), move |v: &Value| v.as_str().is_some_and(|v| v == short || Path::new(v) == whole))
+    };
+    Ok(match agent {
+        AgentKind::Claude => {
+            let (memory, same) = folder(MEMORY);
+            let mut wants: Vec<Want> = allow(|tool| format!("mcp__frag__{tool}")).collect();
+            wants.push(key(&["autoMemoryDirectory"], json!(memory), same));
+            vec![
+                Target { path: file, format, why: "frag's MCP server in every project", wants: vec![server] },
+                Target {
+                    path: root.join("settings.json"),
+                    format: Format::Json,
+                    why: "frag's read tools run without asking; notes go to the shared memory",
+                    wants,
+                },
+            ]
         }
-        None => {
-            println!("Semantic embeddings: optional (run Ollama or LM Studio later and set [memory.embeddings] in config.toml)");
+        AgentKind::Codex => vec![Target {
+            path: file,
+            format,
+            why: "frag's MCP server; the shared memory instead of Codex's own",
+            wants: vec![server, key(&["features", "memories"], json!(false), exact(json!(false)))],
+        }],
+        AgentKind::Agy => {
+            let (skills, same) = folder(SKILLS);
+            vec![
+                Target { path: file, format, why: "frag's MCP server", wants: vec![server] },
+                Target {
+                    path: root.join("antigravity-cli/settings.json"),
+                    format: Format::Json,
+                    why: "frag's read tools run without asking",
+                    wants: allow(|tool| format!("mcp(frag/{tool})")).collect(),
+                },
+                Target {
+                    path: root.join("config/skills.json"),
+                    format: Format::Json,
+                    why: "the shared skills",
+                    wants: vec![element(&["entries"], json!({"path": skills}), move |v| same(&v["path"]))],
+                },
+            ]
         }
-    }
-    write_memory_config(&ctx.paths, auto_capture, llm_extract, embeddings)?;
-    if embeddings.is_some() {
-        let cfg = crate::config::Config::load(&ctx.paths)?;
-        if let Err(e) = crate::memory::index::sync(&ctx.store, &ctx.paths, &cfg) {
-            eprintln!("frag: memory index sync warning: {e:#}");
-        }
-    }
-    Ok(())
-}
-
-fn edit_config_toml(paths: &Paths, update: impl FnOnce(&mut toml_edit::DocumentMut, &Path) -> Result<()>) -> Result<()> {
-    fs::create_dir_all(&paths.config_dir)?;
-    let f = paths.config_dir.join("config.toml");
-    let mut doc: toml_edit::DocumentMut = fs::read_to_string(&f)
-        .unwrap_or_default()
-        .parse()
-        .with_context(|| format!("parsing {}", f.display()))?;
-    update(&mut doc, &f)?;
-    let text = doc.to_string();
-    if fs::read_to_string(&f).is_ok_and(|current| current == text) {
-        return Ok(());
-    }
-    if f.exists() {
-        let backup = f.with_extension(format!("toml.bak.{}", chrono::Utc::now().timestamp()));
-        if !backup.exists() {
-            fs::copy(&f, backup)?;
-        }
-    }
-    fs::write(&f, text)?;
-    Ok(())
-}
-
-fn write_agents(paths: &Paths, agents: &[AgentKind]) -> Result<()> {
-    edit_config_toml(paths, |doc, f| {
-        let list: toml_edit::Array = agents.iter().map(|a| a.as_str()).collect();
-        let t = doc.entry("frag").or_insert(toml_edit::table());
-        let t = t.as_table_like_mut().with_context(|| format!("{}: `frag` is not a table", f.display()))?;
-        t.insert("agents", toml_edit::value(list));
-        Ok(())
     })
 }
 
-fn write_memory_config(
-    paths: &Paths,
-    auto_capture: bool,
-    llm_extract: &str,
-    embeddings: Option<(&str, &str)>,
-) -> Result<()> {
-    edit_config_toml(paths, |doc, f| {
-        let mem = doc.entry("memory").or_insert(toml_edit::table());
-        let mem = mem.as_table_like_mut().with_context(|| format!("{}: `memory` is not a table", f.display()))?;
-        mem.insert("auto_capture", toml_edit::value(auto_capture));
-        mem.insert("llm_extract", toml_edit::value(llm_extract));
-        if let Some((endpoint, model)) = embeddings {
-            let emb = mem.entry("embeddings").or_insert(toml_edit::table());
-            let emb = emb
-                .as_table_like_mut()
-                .with_context(|| format!("{}: `memory.embeddings` is not a table", f.display()))?;
-            emb.insert("endpoint", toml_edit::value(endpoint));
-            emb.insert("model", toml_edit::value(model));
-        }
-        Ok(())
-    })
+/// Starts `frag mcp` for no particular session and is not switched off.
+fn serves(entry: &Value) -> bool {
+    entry["args"] == json!(["mcp"]) && entry["enabled"] != false && entry["disabled"] != true
 }
 
-fn copy_instructions(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
-    let dst = paths.config_dir.join("AGENTS.md");
-    if dst.exists() {
-        return Ok("kept the shared AGENTS.md".into());
-    }
-    let from = [(AgentKind::Claude, paths.original_claude_root().join("CLAUDE.md")), (AgentKind::Codex, paths.original_codex_root().join("AGENTS.md")),
-        (AgentKind::Agy, paths.original_agy_root().join("AGENTS.md")),
-        (AgentKind::Agy, paths.original_agy_root().join("GEMINI.md")),
-        (AgentKind::Agy, paths.original_agy_root().join("config/AGENTS.md")),
-        (AgentKind::Agy, paths.original_agy_root().join("config/GEMINI.md"))]
-        .into_iter()
-        .find(|(a, p)| has(*a) && p.is_file());
-    match from {
-        Some((_, p)) => {
-            fs::copy(&p, &dst)?;
-            Ok(format!("AGENTS.md from {}", p.display()))
-        }
-        None => Ok("none found".into()),
-    }
+/// The registered `frag` command if it is a runnable `frag` program (by name or existing file).
+fn registered_program(paths: &Paths, agent: AgentKind) -> Option<String> {
+    let (file, format, at) = server_entry(paths, agent);
+    let all = fs::read_to_string(file).ok().and_then(|text| edit::values(format, &text).ok())?;
+    let command = edit::lookup(&all, &keys(&at)).filter(|entry| serves(entry)).and_then(|entry| entry["command"].as_str())?;
+    let program = Path::new(command);
+    let ok = command == "frag" || program.is_absolute() && program.is_file() && {
+        program.ends_with("frag") || crate::launch::frag_exe().is_ok_and(|exe| exe == program)
+    };
+    ok.then(|| command.to_string())
 }
 
-/// Enabled Claude plugins: their install folders.
-fn claude_plugins(paths: &Paths) -> Vec<PathBuf> {
-    let root = paths.original_claude_root();
-    let json = |p: PathBuf| fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
-    let settings = json(root.join("settings.json"));
-    let on: BTreeSet<String> = settings
-        .get("enabledPlugins")
-        .and_then(Value::as_object)
-        .map(|o| o.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect())
-        .unwrap_or_default();
-    let installed = json(root.join("plugins/installed_plugins.json"));
-    let mut out = Vec::new();
-    for (name, entries) in installed.get("plugins").and_then(Value::as_object).into_iter().flatten() {
-        if !on.contains(name) {
+/// Whether the agent, started by itself, gets frag's MCP server.
+pub fn registered(paths: &Paths, agent: AgentKind) -> bool {
+    registered_program(paths, agent).is_some()
+}
+
+/// The shared skills Claude needs links for; Codex and Agy read the folder themselves.
+fn skill_links(paths: &Paths) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let shared = paths.home.join(SKILLS);
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&shared).into_iter().flatten() {
+        let name = entry?.file_name();
+        let target = shared.join(&name);
+        if !name.as_encoded_bytes().starts_with(b".") && target.join("SKILL.md").is_file() {
+            found.push((claude_skills(paths).join(&name), target));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn claude_skills(paths: &Paths) -> PathBuf {
+    paths.agent_root(AgentKind::Claude).join("skills")
+}
+
+// ---------- what setup added ----------
+
+/// `setup.json`: what undo takes back. Kept for every home frag was set up in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Record {
+    files: BTreeMap<PathBuf, Added>,
+    links: BTreeMap<PathBuf, PathBuf>,
+    dirs: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Added {
+    /// The file was not there before.
+    created: bool,
+    values: Vec<AddedValue>,
+    holders: Vec<Holder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct AddedValue {
+    at: Vec<String>,
+    item: bool,
+    value: Value,
+    /// The text of the value it replaced.
+    was: Option<String>,
+}
+
+fn record_file(paths: &Paths) -> PathBuf {
+    paths.state_dir.join("setup.json")
+}
+
+// ---------- plan ----------
+
+/// What setup would change, or undo. Reads only.
+pub fn plan(paths: &Paths, agents: &[AgentKind], undo: bool) -> Result<SetupPlan> {
+    let mut plan = SetupPlan { changes: Vec::new(), links: Vec::new(), undo, dirs: Vec::new(), stays: Vec::new() };
+    let file = record_file(paths);
+    let kept = read(&file)?;
+    let mut record: Record = match &kept {
+        Some(text) => serde_json::from_str(text).with_context(|| format!("reading {}", file.display()))?,
+        None => Record::default(),
+    };
+    for &agent in agents {
+        let root = paths.agent_root(agent);
+        if !root.is_dir() && !undo {
             continue;
         }
-        let list = entries.as_array().cloned().unwrap_or_else(|| vec![entries.clone()]);
-        if let Some(p) = list.iter().filter_map(|e| e.get("installPath").and_then(Value::as_str)).next_back() {
-            out.push(PathBuf::from(p));
+        for target in targets(paths, agent)? {
+            let shown = home_rel(paths, &target.path.to_string_lossy());
+            let change = if undo {
+                plan_undo(&target, &mut record, &mut plan.stays, &shown)
+            } else {
+                plan_add(&target, &mut record)
+            };
+            let change = change.with_context(|| format!("frag cannot edit {shown}"))?;
+            if !undo && change.as_ref().is_some_and(|c| c.before.is_none()) {
+                plan.dirs.extend(missing_dirs(&target.path));
+            }
+            plan.changes.extend(change);
         }
+        if agent == AgentKind::Claude {
+            plan_links(paths, &mut record, &mut plan)?;
+        }
+        if undo {
+            let (here, elsewhere): (BTreeSet<_>, _) = std::mem::take(&mut record.dirs).into_iter().partition(|dir| dir.starts_with(root));
+            record.dirs = elsewhere;
+            plan.dirs.extend(here);
+        }
+    }
+    if undo {
+        let others = record.files.keys().chain(record.links.keys())
+            .map(|file| home_rel(paths, &file.to_string_lossy()));
+        plan.stays.extend(others.map(|file| format!("{file} belongs to an agent home that is not active and stays")));
+    } else {
+        record.dirs.extend(plan.dirs.iter().cloned());
+    }
+    // A folder comes after the folders in it.
+    plan.dirs.sort_by(|a, b| b.cmp(a));
+    plan.dirs.dedup();
+    let empty = record == Record::default();
+    let after = if empty { String::new() } else { serde_json::to_string_pretty(&record)? + "\n" };
+    if kept.as_deref().unwrap_or_default() != after {
+        plan.changes.push(Change {
+            path: file, before: kept, after, why: "what frag setup --undo takes back", remove: empty, edits: Vec::new(),
+        });
+    }
+    Ok(plan)
+}
+
+fn is_own_key(at: &[String]) -> bool {
+    matches!(at.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["mcpServers", "frag"] | ["mcp_servers", "frag"])
+}
+
+fn render_edit_lines(format: Format, at: &[String], item: bool, value: &Value) -> Vec<String> {
+    if item {
+        return vec![format!("{}: {}", at.join("."), serde_json::to_string(value).unwrap_or_default())];
+    }
+    let nested = at.iter().rev().fold(value.clone(), |inner, key| {
+        let mut map = serde_json::Map::new();
+        map.insert(key.clone(), inner);
+        Value::Object(map)
+    });
+    let rendered = match format {
+        Format::Json => serde_json::to_string_pretty(&nested).ok().map(|s| {
+            let lines: Vec<&str> = s.lines().collect();
+            let inner = if lines.len() >= 2 && lines.first() == Some(&"{") && lines.last() == Some(&"}") {
+                &lines[1..lines.len() - 1]
+            } else {
+                &lines[..]
+            };
+            inner.iter().map(|l| (*l).to_string()).collect::<Vec<_>>()
+        }),
+        Format::Toml => toml::to_string(&nested).ok().map(|s| s.lines().map(str::to_string).collect()),
+    };
+    rendered.unwrap_or_else(|| vec![format!("{} = {}", at.join("."), serde_json::to_string(value).unwrap_or_default())])
+}
+
+fn push_edit_lines(edits: &mut Vec<(Mark, String)>, mark: Mark, format: Format, at: &[String], item: bool, value: &Value) {
+    edits.extend(render_edit_lines(format, at, item, value).into_iter().map(|line| (mark, line)));
+}
+
+fn parse_restored(format: Format, at: &[String], raw: &str) -> Option<Value> {
+    match format {
+        Format::Json => serde_json::from_str::<Value>(raw).ok(),
+        Format::Toml => at.last().and_then(|k| edit::values(Format::Toml, raw).ok()?.get(k).cloned()),
+    }
+}
+
+fn ensure_writable(path: &Path) -> Result<()> {
+    let real = if path.is_symlink() {
+        match path.canonicalize() {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    match fs::metadata(&real) {
+        Ok(meta) => {
+            let c_path = std::ffi::CString::new(real.as_os_str().as_encoded_bytes())?;
+            let writable = !meta.permissions().readonly() && unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } == 0;
+            ensure!(writable, "{} is read-only", path.display());
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn missing_dirs(path: &Path) -> impl Iterator<Item = PathBuf> {
+    path.ancestors().skip(1).take_while(|dir| !dir.exists()).map(Path::to_path_buf)
+}
+
+fn plan_add(target: &Target, record: &mut Record) -> Result<Option<Change>> {
+    let before = read(&target.path)?;
+    let mut added = match &before {
+        Some(_) => record.files.get(&target.path).cloned().unwrap_or_default(),
+        None => Added { created: true, ..Added::default() },
+    };
+    // A new JSON file ends with a newline; toml_edit writes one itself.
+    let fresh = if target.format == Format::Json { "\n" } else { "" };
+    let mut text = before.clone().unwrap_or_else(|| fresh.into());
+    let mut edits = Vec::new();
+    for Want { at, item, value, enough } in &target.wants {
+        let all = edit::values(target.format, &text)?;
+        let now = edit::lookup(&all, at);
+        let there = if *item { now.and_then(Value::as_array).is_some_and(|list| list.iter().any(enough)) } else { now.is_some_and(enough) };
+        if there {
+            continue;
+        }
+        let put = edit::put(target.format, &text, at, *item, value)?;
+        text = put.text;
+        let mut was = put.was;
+        let mut replaced_ours = false;
+        if let Some(i) = added.values.iter().position(|a| a.at == *at && a.item == *item && (!item || a.value == *value)) {
+            let old = added.values.remove(i);
+            // frag's own older value makes way; undo still goes back to what was there before it.
+            if now == Some(&old.value) {
+                was = old.was;
+                replaced_ours = true;
+            }
+        }
+        if *item {
+            push_edit_lines(&mut edits, Mark::Add, target.format, at, true, value);
+        } else {
+            if let Some(old) = now {
+                if is_own_key(at) || replaced_ours {
+                    push_edit_lines(&mut edits, Mark::Remove, target.format, at, false, old);
+                } else {
+                    edits.push((Mark::Remove, format!("{} (previous value)", at.join("."))));
+                }
+            }
+            push_edit_lines(&mut edits, Mark::Add, target.format, at, false, value);
+        }
+        added.values.push(AddedValue { at: at.clone(), item: *item, value: value.clone(), was });
+        added.holders.retain(|old| put.holders.iter().all(|new| new.at != old.at));
+        added.holders.extend(put.holders);
+    }
+    if before.as_ref() == Some(&text) {
+        return Ok(None);
+    }
+    ensure_writable(&target.path)?;
+    record.files.insert(target.path.clone(), added);
+    Ok(Some(Change { path: target.path.clone(), before, after: text, why: target.why, remove: false, edits }))
+}
+
+fn plan_undo(target: &Target, record: &mut Record, stays: &mut Vec<String>, shown: &str) -> Result<Option<Change>> {
+    let Some(mut added) = record.files.remove(&target.path) else { return Ok(None) };
+    let Some(before) = read(&target.path)? else { return Ok(None) };
+    let mut text = before.clone();
+    let mut edits = Vec::new();
+    for AddedValue { at, item, value, was } in added.values.iter().rev() {
+        let all = edit::values(target.format, &text)?;
+        let now = edit::lookup(&all, at);
+        if *item && now.and_then(Value::as_array).is_some_and(|list| list.contains(value)) || !item && now == Some(value) {
+            text = edit::take(target.format, &text, at, *item, value, was.as_deref())?;
+            if *item {
+                push_edit_lines(&mut edits, Mark::Remove, target.format, at, true, value);
+            } else {
+                push_edit_lines(&mut edits, Mark::Remove, target.format, at, false, value);
+                if let Some(prev) = was {
+                    if is_own_key(at)
+                        && let Some(old_val) = parse_restored(target.format, at, prev)
+                    {
+                        push_edit_lines(&mut edits, Mark::Add, target.format, at, false, &old_val);
+                    } else {
+                        edits.push((Mark::Add, format!("{} (previous value)", at.join("."))));
+                    }
+                }
+            }
+        } else if !item && now.is_some() {
+            stays.push(format!("{shown}: {} was changed after setup and stays", at.join(".")));
+        }
+    }
+    added.holders.sort_by_key(|holder| std::cmp::Reverse(holder.at.len()));
+    for holder in &added.holders {
+        text = edit::tidy(target.format, &text, holder)?;
+    }
+    let remove = added.created && text.trim().is_empty() && !target.path.is_symlink();
+    if text == before && !remove {
+        return Ok(None);
+    }
+    ensure_writable(&target.path)?;
+    let after = if remove { String::new() } else { text };
+    Ok(Some(Change { path: target.path.clone(), before: Some(before), after, why: target.why, remove, edits }))
+}
+
+fn plan_links(paths: &Paths, record: &mut Record, plan: &mut SetupPlan) -> Result<()> {
+    let skills = claude_skills(paths);
+    if plan.undo {
+        let (here, elsewhere): (BTreeMap<_, _>, _) =
+            std::mem::take(&mut record.links).into_iter().partition(|(link, _)| link.parent() == Some(&skills));
+        record.links = elsewhere;
+        for (link, target) in here {
+            match fs::symlink_metadata(&link) {
+                Ok(_) => {
+                    let ours = fs::read_link(&link).is_ok_and(|to| to == target);
+                    plan.links.push((link, target, if ours { LinkState::AlreadyOurs } else { LinkState::Foreign }));
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                Err(e) => return Err(e).with_context(|| format!("checking {}", home_rel(paths, &link.to_string_lossy()))),
+            }
+        }
+        return Ok(());
+    }
+    if fs::symlink_metadata(&skills).is_ok() {
+        ensure!(skills.is_dir(), "{} is not a directory", home_rel(paths, &skills.to_string_lossy()));
+    }
+    for (link, target) in skill_links(paths)? {
+        let state = match fs::symlink_metadata(&link) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                plan.dirs.extend(missing_dirs(&link));
+                record.links.insert(link.clone(), target.clone());
+                LinkState::Create
+            }
+            Err(e) => return Err(e).with_context(|| format!("checking {}", home_rel(paths, &link.to_string_lossy()))),
+            Ok(_) if link.canonicalize().is_ok_and(|real| target.canonicalize().is_ok_and(|shared| shared == real)) => {
+                LinkState::AlreadyOurs
+            }
+            Ok(_) => LinkState::Foreign,
+        };
+        plan.links.push((link, target, state));
+    }
+    Ok(())
+}
+
+/// The text of a config, `None` if there is none.
+fn read(path: &Path) -> Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes).map(Some).with_context(|| format!("{} is not UTF-8", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(!path.is_symlink(), "{} is a link to a missing file", path.display());
+            Ok(None)
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+// ---------- apply ----------
+
+/// Writes a plan the user said yes to. Nothing is written if a file of it changed since.
+pub fn apply(paths: &Paths, plan: &SetupPlan) -> Result<()> {
+    let record = record_file(paths);
+    let mut door = vec![record.clone()];
+    for agent in AgentKind::ALL {
+        door.extend(targets(paths, agent)?.into_iter().map(|target| target.path));
+    }
+    let refuse = |path: &Path| format!("{} is not a file of frag setup", path.display());
+    for change in &plan.changes {
+        ensure!(door.contains(&change.path), refuse(&change.path));
+    }
+    for (link, target, _) in &plan.links {
+        let name = link.file_name().context("a link without a name")?;
+        ensure!(link.parent() == Some(&claude_skills(paths)) && *target == paths.home.join(SKILLS).join(name), refuse(link));
+    }
+    for change in &plan.changes {
+        unchanged(change)?;
+        ensure_writable(&change.path)?;
+    }
+
+    // The record is written first and removed last, so after an error in between undo knows all of it.
+    let (own, configs): (Vec<&Change>, Vec<&Change>) = plan.changes.iter().partition(|change| change.path == record);
+    if !plan.undo {
+        own.iter().try_for_each(|change| write(change))?;
+    }
+    for (done, change) in configs.iter().enumerate() {
+        write(change).with_context(|| format!("{done} of {} configs were written", configs.len()))?;
+    }
+    for (link, target) in plan.links_to_do() {
+        if !plan.undo {
+            fs::create_dir_all(link.parent().context("a link without a folder")?)?;
+            symlink(target, link).with_context(|| format!("linking {}", link.display()))?;
+        } else if fs::read_link(link).is_ok_and(|to| to == target) {
+            fs::remove_file(link).with_context(|| format!("removing {}", link.display()))?;
+        }
+    }
+    if plan.undo {
+        for dir in &plan.dirs {
+            // One that is in use by now stays.
+            let _ = fs::remove_dir(dir);
+        }
+        own.iter().try_for_each(|change| write(change))?;
+    }
+    Ok(())
+}
+
+fn unchanged(change: &Change) -> Result<()> {
+    ensure!(read(&change.path)? == change.before, "{} changed meanwhile", change.path.display());
+    Ok(())
+}
+
+/// The door into the agents' configs: a backup, a new file beside the old one, a last look, a rename.
+fn write(change: &Change) -> Result<()> {
+    let path = &change.path;
+    // A linked config (dotfiles) is written where it really is, and the link stays.
+    let real = if path.is_symlink() { path.canonicalize()? } else { path.clone() };
+    let dir = real.parent().context("a file without a folder")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let new = dir.join(format!(".frag-setup-{}", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        if !change.remove {
+            let mut file = crate::adapters::create_private(&new)?;
+            file.write_all(change.after.as_bytes())?;
+            if let Some(old) = change.before.as_ref().map(|_| fs::metadata(&real)).transpose()? {
+                let mine = file.metadata()?;
+                if (old.uid(), old.gid()) != (mine.uid(), mine.gid()) {
+                    fchown(&file, Some(old.uid()), Some(old.gid())).context("keeping the owner")?;
+                }
+                file.set_permissions(fs::Permissions::from_mode(old.mode() & 0o7777))?;
+            }
+            file.sync_all()?;
+        }
+        unchanged(change)?;
+        ensure_writable(path)?;
+        let Some(before) = &change.before else {
+            return Ok(crate::fs_safe::rename_exclusive(&new, &real)?);
+        };
+        backup_text(path, before)?;
+        unchanged(change)?;
+        ensure_writable(path)?;
+        if change.remove { fs::remove_file(&real)? } else { fs::rename(&new, &real)? }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    result.with_context(|| format!("writing {}", path.display()))
+}
+
+// ---------- show ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    File,
+    Add,
+    Remove,
+    Note,
+}
+
+/// The whole plan as lines, the same for the terminal and the dialog. Built from the edits
+/// themselves, so neighbour lines and their secrets are never read into the output.
+pub fn show(paths: &Paths, plan: &SetupPlan) -> Vec<(Mark, String)> {
+    let rel = |path: &Path| home_rel(paths, &path.to_string_lossy());
+    let mut out = Vec::new();
+    for change in &plan.changes {
+        let state = if change.remove { " (removed)" } else if change.before.is_none() { " (new)" } else { "" };
+        out.push((Mark::File, rel(&change.path) + state));
+        out.push((Mark::Note, change.why.into()));
+        if change.path != record_file(paths) {
+            out.extend(change.edits.iter().cloned());
+        }
+    }
+    if plan.links_to_do().next().is_some() {
+        out.push((Mark::File, rel(&claude_skills(paths))));
+        out.push((Mark::Note, "links to the shared skills".into()));
+        let mark = if plan.undo { Mark::Remove } else { Mark::Add };
+        out.extend(plan.links_to_do().map(|(link, target)| (mark, format!("{} -> {}", rel(link), rel(target)))));
+    }
+    out.extend(left_alone(paths, plan).into_iter().map(|line| (Mark::Note, line)));
+    out.into_iter().map(|(mark, line)| (mark, plain(&line).into_owned())).collect()
+}
+
+/// What the plan does not touch although it is where frag's own would be.
+fn left_alone(paths: &Paths, plan: &SetupPlan) -> Vec<String> {
+    let why = if plan.undo { "was changed after setup and stays" } else { "is your own; the shared skill of that name is not linked" };
+    let links = plan.links.iter().filter(|(.., state)| *state == LinkState::Foreign);
+    links.map(|(link, ..)| format!("{} {why}", home_rel(paths, &link.to_string_lossy()))).chain(plan.stays.iter().cloned()).collect()
+}
+
+/// What the user can do and setup does not: an agent that was never started, another frag binary,
+/// or rules that are not shared.
+pub fn notes(paths: &Paths, agents: &[AgentKind]) -> Vec<String> {
+    let rel = |path: &Path| home_rel(paths, &path.to_string_lossy());
+    let rules = paths.home.join(RULES);
+    let shared = rules.canonicalize();
+    let mut out = Vec::new();
+    if shared.is_err() {
+        out.push(format!("{} does not exist, so the agents share no rules", rel(&rules)));
+    }
+    for &agent in agents {
+        let (name, root) = (agent.name(), paths.agent_root(agent));
+        if !root.is_dir() {
+            out.push(format!("{name}: {} does not exist; start {name} once, then run frag setup again", rel(root)));
+            continue;
+        }
+        if let Some(cmd) = registered_program(paths, agent)
+            && cmd != "frag"
+            && let Ok(exe) = crate::launch::frag_exe()
+            && Path::new(&cmd) != exe
+            && fs::canonicalize(&cmd).ok() != fs::canonicalize(&exe).ok()
+        {
+            out.push(format!("{name}: registered frag is another binary ({}), current is {}", rel(Path::new(&cmd)), rel(&exe)));
+        }
+        let files: Vec<PathBuf> = match agent {
+            AgentKind::Claude => &["CLAUDE.md"][..],
+            AgentKind::Codex => &["AGENTS.md"],
+            AgentKind::Agy => &["AGENTS.md", "GEMINI.md"],
+        }.iter().map(|file| root.join(file)).collect();
+        let Ok(shared) = &shared else { continue };
+        if files.iter().any(|file| file.canonicalize().is_ok_and(|real| real == *shared)) {
+            continue;
+        }
+        let file = rel(&files[0]);
+        let link = format!("ln -s {} {file}", rel(&rules));
+        out.push(if fs::symlink_metadata(&files[0]).is_ok() {
+            format!("{name} reads its own {file}, not the shared rules. To share them: mv {file} {file}.old && {link}")
+        } else {
+            format!("{name} does not read the shared rules. To share them: {link}")
+        });
     }
     out
 }
 
-/// Skill folders (holding SKILL.md) directly under `dir`.
-fn skill_dirs(dir: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = fs::read_dir(dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) && p.join("SKILL.md").is_file()).collect())
-        .unwrap_or_default();
-    v.sort();
-    v
+/// `in Claude, Codex · not in Agy`
+pub fn status(paths: &Paths, agents: &[AgentKind]) -> String {
+    let (yes, no): (Vec<AgentKind>, Vec<AgentKind>) = agents.iter().partition(|&&agent| registered(paths, agent));
+    let names = |agents: Vec<AgentKind>| agents.into_iter().map(AgentKind::name).collect::<Vec<_>>().join(", ");
+    [("in", names(yes)), ("not in", names(no))].iter().filter(|(_, names)| !names.is_empty())
+        .map(|(word, names)| format!("{word} {names}")).collect::<Vec<_>>().join(" · ")
 }
 
-/// Copies a folder, following links (`cp -RL`).
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    let st = Command::new("cp").arg("-RL").arg(src).arg(dst).status().context("running cp")?;
-    if !st.success() {
-        bail!("copying {} failed", src.display());
+/// Lines for `frag doctor`.
+pub fn report(paths: &Paths, agents: &[AgentKind]) -> Vec<String> {
+    let mut out = vec![format!("setup: {}", status(paths, agents))];
+    match plan(paths, agents, false) {
+        Ok(plan) => {
+            if !plan.is_empty() {
+                out.push("  run frag setup to see what is missing in the agents' configs".into());
+            }
+            out.extend(left_alone(paths, &plan).into_iter().map(|line| format!("  {line}")));
+        }
+        Err(e) => out.push(format!("  {e:#}")),
     }
+    out.extend(notes(paths, agents).into_iter().map(|line| format!("  {line}")));
+    out.into_iter().map(|line| plain(&line).into_owned()).collect()
+}
+
+// ---------- the command ----------
+
+/// `frag setup [--undo]`: shows every change, asks once for all of them, writes.
+pub fn cmd(undo: bool) -> Result<()> {
+    let paths = Paths::from_env()?;
+    let agents = if undo { AgentKind::ALL.to_vec() } else { Config::load(&paths)?.enabled_agents() };
+    let plan = plan(&paths, &agents, undo)?;
+    for (mark, line) in show(&paths, &plan) {
+        match mark {
+            Mark::File => println!("\n{line}"),
+            Mark::Add => println!("  + {line}"),
+            Mark::Remove => println!("  - {line}"),
+            Mark::Note => println!("  {line}"),
+        }
+    }
+    if !undo {
+        for note in notes(&paths, &agents) {
+            println!("\n{}", plain(&note));
+        }
+    }
+    println!();
+    if plan.is_empty() {
+        println!("nothing to {}", if undo { "undo" } else { "set up" });
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("nothing was written; frag setup asks first, so run it in a terminal");
+    }
+    print!("Write these changes? Each file gets a backup <file>.bak.<time> beside it. [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        println!("nothing was written");
+        return Ok(());
+    }
+    if let Err(e) = apply(&paths, &plan) {
+        bail!("{e:#}; run the same command again");
+    }
+    println!("{}", done(undo));
     Ok(())
 }
 
-fn copy_skills(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
-    let mut sources: Vec<PathBuf> = Vec::new();
-    if has(AgentKind::Claude) {
-        let root = paths.original_claude_root().join("skills");
-        sources.extend(skill_dirs(&root));
-        // Skills synced from claude.ai live one level down.
-        for bucket in fs::read_dir(root.join("synced")).into_iter().flatten().flatten() {
-            sources.extend(skill_dirs(&bucket.path()));
-        }
-        for p in claude_plugins(paths) {
-            sources.extend(skill_dirs(&p.join("skills")));
-        }
-    }
-    if has(AgentKind::Codex) {
-        sources.extend(skill_dirs(&paths.original_codex_root().join("skills")));
-        sources.extend(skill_dirs(&paths.home.join(".agents/skills")));
-    }
-    if has(AgentKind::Agy) {
-        for dir in ["antigravity-cli/skills", "skills", "config/skills"] {
-            sources.extend(skill_dirs(&paths.original_agy_root().join(dir)));
-        }
-    }
-    let dst_root = paths.skills_dir();
-    fs::create_dir_all(&dst_root)?;
-    let (mut copied, mut kept) = (0, 0);
-    for src in sources {
-        let Some(name) = src.file_name() else { continue };
-        let dst = dst_root.join(name);
-        if fs::symlink_metadata(&dst).is_ok() {
-            kept += 1;
-            continue;
-        }
-        // A link to a system skill stays a link, so updates of the system reach it.
-        match fs::read_link(&src) {
-            Ok(t) if t.is_absolute() && !t.starts_with(paths.original_claude_root()) && !t.starts_with(paths.original_codex_root()) && !t.starts_with(paths.original_agy_root()) => symlink(&t, &dst)?,
-            _ => copy_tree(&src, &dst)?,
-        }
-        copied += 1;
-    }
-    Ok(format!("{copied} copied, {kept} already shared"))
-}
-
-fn copy_subagents(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    let md = |d: PathBuf| -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md") && p.is_file()).collect()).unwrap_or_default();
-        v.sort();
-        v
-    };
-    if has(AgentKind::Claude) {
-        files.extend(md(paths.original_claude_root().join("agents")));
-        for p in claude_plugins(paths) {
-            files.extend(md(p.join("agents")));
-        }
-    }
-    if has(AgentKind::Agy) {
-        files.extend(md(paths.original_agy_root().join("config/agents")));
-    }
-    let have: BTreeSet<String> = settings::subagents(paths).into_iter().map(|(n, _)| n).collect();
-    let dst = paths.config_dir.join("agents");
-    fs::create_dir_all(&dst)?;
-    let (mut copied, mut kept) = (0, 0);
-    for f in files {
-        let stem = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        if have.contains(&stem) || dst.join(format!("{stem}.md")).exists() {
-            kept += 1;
-            continue;
-        }
-        fs::copy(&f, dst.join(format!("{stem}.md")))?;
-        copied += 1;
-    }
-    Ok(format!("{copied} copied, {kept} already shared"))
-}
-
-fn copy_memory(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
-    let mem = paths.memory_dir();
-    if mem.join("MEMORY.md").exists() {
-        return Ok("kept the shared memory".into());
-    }
-    fs::create_dir_all(&mem)?;
-    let mut index = String::from("# Memory\n\n");
-    let mut n = 0;
-    if has(AgentKind::Claude) {
-        for p in fs::read_dir(paths.original_claude_root().join("projects")).into_iter().flatten().flatten() {
-            let src = p.path().join("memory");
-            if src.is_dir() {
-                let name = p.file_name().to_string_lossy().trim_start_matches('-').to_string();
-                let dst = mem.join("projects").join(&name);
-                fs::create_dir_all(dst.parent().unwrap())?;
-                copy_tree(&src, &dst)?;
-                index.push_str(&format!("- [{name}](projects/{name}/MEMORY.md) — Claude memory of {name}\n"));
-                n += 1;
-            }
-        }
-    }
-    let codex = paths.original_codex_root().join("memories");
-    if has(AgentKind::Codex) && codex.is_dir() {
-        copy_tree(&codex, &mem.join("codex"))?;
-        index.push_str("- [codex](codex/) — Codex memories\n");
-        n += 1;
-    }
-    fs::write(mem.join("MEMORY.md"), index)?;
-    Ok(format!("{n} folder(s) copied"))
-}
-
-fn copy_mcp(paths: &Paths, agents: &[AgentKind]) -> Result<String> {
-    let home = paths.home.clone();
-    let mut shared = settings::shared_mcp(paths)?;
-    let (mut copied, mut kept) = (0, 0);
-    for &a in agents {
-        for name in settings::native_mcp(paths, a, &home).into_keys() {
-            if shared.contains_key(&name) || !settings::valid_name(&name) {
-                kept += 1;
-                continue;
-            }
-            settings::copy_native(paths, a, &name, &home)?;
-            // Only the agents that had it get it.
-            let scope = AGENTS.map(|x| agents.contains(&x) && settings::native_mcp(paths, x, &home).contains_key(&name));
-            settings::write_scope(&settings::mcp_file(paths), "servers", &name, scope)?;
-            shared = settings::shared_mcp(paths)?;
-            copied += 1;
-        }
-    }
-    Ok(format!("{copied} copied, {kept} already shared or skipped"))
-}
-
-fn copy_settings(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
-    let mut done = Vec::new();
-    let cs = env::claude_settings(paths);
-    let src = paths.original_claude_root().join("settings.json");
-    if has(AgentKind::Claude) && !cs.exists() && src.is_file() {
-        let mut v: Value = serde_json::from_str(&fs::read_to_string(&src)?)?;
-        // Plugins are not copied (their skills and subagents are); frag's Claude installs its own.
-        if let Some(o) = v.as_object_mut() {
-            o.remove("enabledPlugins");
-            o.remove("extraKnownMarketplaces");
-        }
-        // Scripts the settings run from ~/.claude (status line, hooks) are copied too, so frag's
-        // Claude does not depend on the original home.
-        relocate_scripts(paths, &mut v)?;
-        fs::create_dir_all(cs.parent().unwrap())?;
-        fs::write(&cs, serde_json::to_string_pretty(&v)? + "\n")?;
-        done.push("claude/settings.json");
-    }
-    // Claude's custom themes (e.g. Omarchy's, rewritten on every theme change): linked, so the
-    // theme follows the system.
-    let themes = paths.original_claude_root().join("themes");
-    let shared_themes = paths.config_dir.join("claude/themes");
-    if has(AgentKind::Claude) && themes.is_dir() && !shared_themes.exists() {
-        fs::create_dir_all(&shared_themes)?;
-        for e in fs::read_dir(&themes)?.flatten() {
-            symlink(e.path(), shared_themes.join(e.file_name()))?;
-        }
-        done.push("claude/themes");
-    }
-    // A few onboarding and model-list values, so frag's Claude does not start from zero.
-    let cj = paths.claude_root().join(".claude.json");
-    if has(AgentKind::Claude)
-        && !cj.exists()
-        && let Some(o) = fs::read_to_string(paths.home.join(".claude.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    {
-        let mut seed = serde_json::Map::new();
-        for k in ["hasCompletedOnboarding", "additionalModelOptionsCache", "theme"] {
-            if let Some(v) = o.get(k) {
-                seed.insert(k.into(), v.clone());
-            }
-        }
-        fs::write(&cj, serde_json::to_string_pretty(&Value::Object(seed))?)?;
-    }
-    // Codex's hooks, with the scripts they run from ~/.codex.
-    let hooks = paths.original_codex_root().join("hooks.json");
-    let hx = env::codex_hooks(paths);
-    if has(AgentKind::Codex) && !hx.exists() && hooks.is_file() {
-        let mut v: Value = serde_json::from_str(&fs::read_to_string(&hooks)?)?;
-        relocate_scripts_from(paths, &mut v, &paths.original_codex_root(), &paths.config_dir.join("codex/scripts"))?;
-        fs::create_dir_all(hx.parent().unwrap())?;
-        fs::write(&hx, serde_json::to_string_pretty(&v)? + "\n")?;
-        done.push("codex/hooks.json");
-    }
-    let cx = env::codex_config(paths);
-    let src = paths.original_codex_root().join("config.toml");
-    if has(AgentKind::Codex) && !cx.exists() && src.is_file() {
-        let mut doc: toml_edit::DocumentMut = fs::read_to_string(&src)?.parse()?;
-        // MCP servers are frag's (mcp.toml).
-        doc.remove("mcp_servers");
-        fs::create_dir_all(cx.parent().unwrap())?;
-        fs::write(&cx, doc.to_string())?;
-        done.push("codex/config.toml");
-    }
-    let mc = paths.codex_root().join("models_cache.json");
-    let src = paths.original_codex_root().join("models_cache.json");
-    if has(AgentKind::Codex) && !mc.exists() && src.is_file() {
-        fs::copy(&src, &mc)?;
-    }
-    let agy = env::agy_settings(paths);
-    let src = paths.original_agy_root().join("antigravity-cli/settings.json");
-    if has(AgentKind::Agy) && !agy.exists() && src.is_file() {
-        let mut settings: serde_json::Map<String, Value> = serde_json::from_slice(&fs::read(src)?)?;
-        // Portable preferences only. Workspace trust, credentials and provider state stay local.
-        settings.retain(|key, _| env::AGY_PORTABLE_KEYS.contains(&key.as_str()));
-        fs::create_dir_all(agy.parent().unwrap())?;
-        fs::write(&agy, serde_json::to_string_pretty(&settings)? + "\n")?;
-        done.push("agy/settings.json");
-    }
-    Ok(if done.is_empty() { "kept the shared settings".into() } else { done.join(", ") })
-}
-
-/// Copies the scripts that the status line and hooks run from `~/.claude` into
-/// `claude/scripts/` of the shared layer and points the commands there.
-fn relocate_scripts(paths: &Paths, v: &mut Value) -> Result<()> {
-    relocate_scripts_from(paths, v, &paths.original_claude_root(), &paths.config_dir.join("claude/scripts"))
-}
-
-/// Copies scripts under `orig` that the commands of `v` run into `dst_dir` and points them there.
-fn relocate_scripts_from(paths: &Paths, v: &mut Value, orig: &Path, dst_dir: &Path) -> Result<()> {
-    let home = paths.home.to_string_lossy().into_owned();
-    let fix = |cmd: &mut String| -> Result<()> {
-        let mut out = String::new();
-        for (i, word) in cmd.split(' ').enumerate() {
-            if i > 0 {
-                out.push(' ');
-            }
-            let bare = word.trim_matches(|c| c == '\'' || c == '"');
-            let full = bare.strip_prefix("~/").map(|r| format!("{home}/{r}")).unwrap_or_else(|| bare.to_string());
-            let p = PathBuf::from(&full);
-            if p.starts_with(orig) && p.is_file() {
-                fs::create_dir_all(dst_dir)?;
-                let dst = dst_dir.join(p.file_name().unwrap_or_default());
-                fs::copy(&p, &dst)?;
-                out.push_str(&word.replace(bare, &dst.to_string_lossy()));
-            } else {
-                out.push_str(word);
-            }
-        }
-        *cmd = out;
-        Ok(())
-    };
-    let mut cmds: Vec<&mut Value> = Vec::new();
-    if let Some(c) = v.pointer_mut("/statusLine/command") {
-        cmds.push(c);
-    }
-    for c in cmds {
-        if let Some(s) = c.as_str() {
-            let mut s = s.to_string();
-            fix(&mut s)?;
-            *c = s.into();
-        }
-    }
-    if let Some(hooks) = v.get_mut("hooks").and_then(Value::as_object_mut) {
-        for list in hooks.values_mut().filter_map(Value::as_array_mut) {
-            for m in list {
-                for h in m.get_mut("hooks").and_then(Value::as_array_mut).into_iter().flatten() {
-                    if let Some(s) = h.get("command").and_then(Value::as_str) {
-                        let mut s = s.to_string();
-                        fix(&mut s)?;
-                        h["command"] = s.into();
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Installs the user's Claude plugins in frag's Claude home (the plugin store copied, its paths
-/// pointed at the copy, the plugins enabled in frag's Claude settings) and copies Codex's plugins.
-fn copy_plugins(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
-    let mut done = Vec::new();
-    let (src, dst) = (paths.original_claude_root().join("plugins"), paths.claude_root().join("plugins"));
-    if has(AgentKind::Claude) && src.is_dir() && fs::symlink_metadata(&dst).is_err() {
-        // frag's Claude home must not be the user's own one (e.g. symlinked to it).
-        if let (Ok(a), Ok(b)) = (paths.claude_root().canonicalize(), paths.original_claude_root().canonicalize())
-            && (a.starts_with(&b) || b.starts_with(&a))
-        {
-            bail!("{} overlaps {}", paths.claude_root().display(), paths.original_claude_root().display());
-        }
-        // Copy real directory contents into a fresh directory so a symlinked `~/.claude/plugins`
-        // never makes `dst` a symlink back into the user's own directory.
-        copy_dir_contents(&src, &dst)?;
-        if !fs::symlink_metadata(&dst)?.file_type().is_dir() {
-            bail!("{} is not a real directory", dst.display());
-        }
-        let root_canon = paths.claude_root().canonicalize()?;
-        let dst_canon = dst.canonicalize()?;
-        if !dst_canon.starts_with(&root_canon) {
-            bail!("{} escapes {}", dst.display(), paths.claude_root().display());
-        }
-        let (from, to) = (src.to_string_lossy().into_owned(), dst.to_string_lossy().into_owned());
-        for e in fs::read_dir(&dst)?.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x == "json") {
-                let t = fs::read_to_string(&p)?;
-                if t.contains(&from) {
-                    // Never write through a symlink back into the user's own ~/.claude/plugins.
-                    if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-                        fs::remove_file(&p)?;
-                    }
-                    fs::write(&p, t.replace(&from, &to))?;
-                }
-            }
-        }
-        // Enabled as in the user's Claude.
-        let orig = fs::read_to_string(paths.original_claude_root().join("settings.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
-        let cs = env::claude_settings(paths);
-        let mut shared: Value = fs::read_to_string(&cs).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| Value::Object(Default::default()));
-        if let Some(o) = shared.as_object_mut() {
-            for k in ["enabledPlugins", "extraKnownMarketplaces"] {
-                if let (false, Some(v)) = (o.contains_key(k), orig.get(k)) {
-                    o.insert(k.into(), v.clone());
-                }
-            }
-        }
-        fs::create_dir_all(cs.parent().unwrap())?;
-        fs::write(&cs, serde_json::to_string_pretty(&shared)? + "\n")?;
-        done.push("Claude plugins");
-    }
-    let (src, dst) = (paths.original_codex_root().join("plugins"), paths.codex_root().join("plugins"));
-    if has(AgentKind::Codex) && src.is_dir() && fs::symlink_metadata(&dst).is_err() {
-        copy_dir_contents(&src, &dst)?;
-        done.push("Codex plugins");
-    }
-    Ok(if done.is_empty() { "none (or already there)".into() } else { done.join(", ") })
-}
-
-/// Copies the transcripts of the user's agents into frag's homes (copy-on-write where the file
-/// system can) and points the index at the copies.
-fn copy_sessions(ctx: &Ctx, agents: &[AgentKind]) -> Result<String> {
-    let paths = &ctx.paths;
-    let (mut copied, mut moved) = (0, 0);
-    for &a in agents {
-        let (from, to) = match a {
-            AgentKind::Claude => (paths.original_claude_root(), paths.claude_root()),
-            AgentKind::Codex => (paths.original_codex_root(), paths.codex_root()),
-            AgentKind::Agy => (paths.original_agy_root(), paths.agy_root()),
-        };
-        let ad: Box<dyn adapters::Adapter> = match a {
-            AgentKind::Claude => Box::new(adapters::claude::ClaudeAdapter::new(from.clone())),
-            AgentKind::Codex => Box::new(adapters::codex::CodexAdapter::new(from.clone())),
-            AgentKind::Agy => Box::new(adapters::agy::AgyAdapter::new(from.clone())),
-        };
-        let found = match ad.discover() {
-            Ok(found) => found,
-            Err(e) => {
-                eprintln!("frag: skipped {} sessions: {e:#}", a.as_str());
-                continue;
-            }
-        };
-        for src in found {
-            let Ok(rel) = src.strip_prefix(&from) else { continue };
-            let dst = to.join(rel);
-            // A copy the original has grown past (still used in the user's own agent, and not
-            // continued in frag) is brought up to date atomically so a failed copy never leaves
-            // the previous copy missing; a copy frag continued stays as it is.
-            let refresh_copy = a != AgentKind::Agy && dst.exists() && grew_from(&dst, &src);
-            if refresh_copy || !dst.exists() {
-                fs::create_dir_all(dst.parent().unwrap())?;
-                if a == AgentKind::Agy {
-                    let source = adapters::agy::AgyAdapter::new(from.clone());
-                    let id = src.file_stem().and_then(|v| v.to_str()).context("invalid Antigravity conversation filename")?;
-                    let summary = source.summary(id);
-                    if summary.as_ref().is_some_and(|s| s["Internal"].as_bool() == Some(true)) {
-                        continue;
-                    }
-                    // The user's own Agy may hold this conversation open (a non-empty WAL):
-                    // skip it and copy the rest; a later run picks it up.
-                    if let Err(e) = adapters::agy::copy_conversation(&src, &dst) {
-                        eprintln!("frag: skipped Antigravity conversation {id}: {e:#}");
-                        continue;
-                    }
-                    if let Some(summary) = &summary {
-                        adapters::agy::AgyAdapter::save_import_metadata(&to, id, summary)?;
-                    }
-                } else {
-                    let tmp = dst.with_extension(format!("frag-tmp-{}", uuid::Uuid::new_v4()));
-                    if let Err(e) = cp_reflink(&src, &tmp) {
-                        let _ = fs::remove_file(&tmp);
-                        return Err(e);
-                    }
-                    if let Err(e) = fs::rename(&tmp, &dst) {
-                        let _ = fs::remove_file(&tmp);
-                        return Err(e).with_context(|| format!("replacing {}", dst.display()));
-                    }
-                }
-                // Claude keeps a session's side files (subagents, tool results) next to it.
-                let side = src.with_extension("");
-                if a == AgentKind::Claude && side.is_dir() && !dst.with_extension("").exists() {
-                    cp_reflink(&side, &dst.with_extension(""))?;
-                }
-                copied += 1;
-            }
-            let md = fs::metadata(&dst)?;
-            let mtime = md.mtime() * 1000 + md.mtime_nsec() / 1_000_000;
-            moved += ctx.store.relocate_transcript(&src.to_string_lossy(), &dst.to_string_lossy(), md.ino() as i64, mtime)?;
-        }
-    }
-    Ok(format!("{copied} copied, {moved} indexed sessions now point to frag's copies"))
-}
-
-/// True when `src` is longer than `copy` and starts with all of it (only appended to).
-fn grew_from(copy: &Path, src: &Path) -> bool {
-    use std::io::Read;
-    let (Ok(a), Ok(b)) = (fs::metadata(copy), fs::metadata(src)) else { return false };
-    if b.len() <= a.len() {
-        return false;
-    }
-    let (Ok(mut fa), Ok(fb)) = (fs::File::open(copy), fs::File::open(src)) else { return false };
-    let (mut x, mut y) = (Vec::new(), Vec::new());
-    fa.read_to_end(&mut x).is_ok() && fb.take(a.len()).read_to_end(&mut y).is_ok() && x == y
-}
-
-fn cp_reflink(src: &Path, dst: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    let st = Command::new("cp").args(["-a", "--reflink=auto"]).arg(src).arg(dst).status().context("running cp")?;
-    #[cfg(target_os = "macos")]
-    let st = {
-        // APFS copy-on-write clone (`-c`); fall back to plain `cp -a` across filesystems.
-        let clone = Command::new("cp")
-            .args(["-ac"])
-            .arg(src)
-            .arg(dst)
-            .stderr(std::process::Stdio::null())
-            .status()
-            .context("running cp")?;
-        if clone.success() {
-            clone
-        } else {
-            Command::new("cp").arg("-a").arg(src).arg(dst).status().context("running cp")?
-        }
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let st = Command::new("cp").arg("-a").arg(src).arg(dst).status().context("running cp")?;
-    if !st.success() {
-        bail!("copying {} failed", src.display());
-    }
-    Ok(())
-}
-
-/// Copies the contents of `src` (following `src` itself if it is a symlink to a directory)
-/// into a freshly created real directory `dst`.
-fn copy_dir_contents(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    cp_reflink(&src.join("."), dst)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::Config;
-    use crate::store::Store;
-
-    #[test]
-    fn copies_from_the_users_agents_into_frag() {
-        let d = tempfile::tempdir().unwrap();
-        let h = d.path();
-        let paths = Paths::with_home(h);
-        let ctx = Ctx { paths: paths.clone(), cfg: Config::default(), store: Store::open_in_memory().unwrap() };
-        // The user's own Claude Code and Codex.
-        fs::create_dir_all(h.join(".claude/skills/mine")).unwrap();
-        fs::write(h.join(".claude/skills/mine/SKILL.md"), "---\nname: mine\ndescription: Mine.\n---\n").unwrap();
-        fs::create_dir_all(h.join(".claude/agents")).unwrap();
-        fs::write(h.join(".claude/agents/rev.md"), "---\nname: rev\ndescription: Reviews.\n---\n").unwrap();
-        fs::write(h.join(".claude/CLAUDE.md"), "MY RULES").unwrap();
-        fs::write(h.join(".claude/settings.json"), r#"{"theme":"dark","enabledPlugins":{"x@y":true},"statusLine":{"command":"bash ~/.claude/status.sh"}}"#).unwrap();
-        fs::write(h.join(".claude/status.sh"), "echo hi").unwrap();
-        fs::write(h.join(".claude.json"), r#"{"hasCompletedOnboarding":true,"oauthAccount":{"secret":1},"mcpServers":{"web":{"type":"http","url":"http://x"}}}"#).unwrap();
-        let sid = "00000000-0000-4000-8000-000000000001";
-        fs::create_dir_all(h.join(".claude/projects/-w")).unwrap();
-        fs::write(h.join(format!(".claude/projects/-w/{sid}.jsonl")), "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"},\"uuid\":\"u1\",\"timestamp\":\"2026-10-02T14:57:31.694Z\",\"cwd\":\"/w\"}\n").unwrap();
-        fs::create_dir_all(h.join(".codex/skills/cx")).unwrap();
-        fs::write(h.join(".codex/skills/cx/SKILL.md"), "---\nname: cx\ndescription: C.\n---\n").unwrap();
-        fs::write(h.join(".codex/config.toml"), "model = \"m\"\n[mcp_servers.tool]\ncommand = \"t\"\n").unwrap();
-        fs::create_dir_all(h.join(".claude/plugins/cache/m/p")).unwrap();
-        fs::write(h.join(".claude/plugins/installed_plugins.json"), format!(r#"{{"plugins":{{"p@m":[{{"installPath":"{}"}}]}}}}"#, h.join(".claude/plugins/cache/m/p").display())).unwrap();
-        fs::write(h.join(".codex/hooks.json"), format!(r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"command":"bash '{}' x"}}]}}]}}}}"#, h.join(".codex/hook.sh").display())).unwrap();
-        fs::write(h.join(".codex/hook.sh"), "true").unwrap();
-        // The index knows the original file.
-        crate::ingest::ingest_file(&ctx.store, &adapters::claude::ClaudeAdapter::new(h.join(".claude")), &h.join(format!(".claude/projects/-w/{sid}.jsonl"))).unwrap();
-        let before = fs::read_to_string(h.join(".claude/settings.json")).unwrap();
-        run(&ctx, &Plan { agents: AGENTS.to_vec(), items: Item::ALL.to_vec() }, &mut |_| {}).unwrap();
-        let c = &paths.config_dir;
-        assert_eq!(fs::read_to_string(c.join("AGENTS.md")).unwrap(), "MY RULES");
-        assert!(c.join("skills/mine/SKILL.md").is_file() && c.join("skills/cx/SKILL.md").is_file());
-        assert!(c.join("agents/rev.md").is_file());
-        let s: Value = serde_json::from_str(&fs::read_to_string(env::claude_settings(&paths)).unwrap()).unwrap();
-        assert_eq!(s["theme"], "dark");
-        let script = c.join("claude/scripts/status.sh");
-        assert_eq!(s["statusLine"]["command"], format!("bash {}", script.display()));
-        assert!(script.is_file());
-        let cx = fs::read_to_string(env::codex_config(&paths)).unwrap();
-        assert!(cx.contains("model = \"m\"") && !cx.contains("mcp_servers"));
-        let shared = settings::shared_mcp(&paths).unwrap();
-        assert!(shared["web"].enabled_for(AgentKind::Claude) && !shared["web"].enabled_for(AgentKind::Codex));
-        assert!(shared["tool"].enabled_for(AgentKind::Codex) && !shared["tool"].enabled_for(AgentKind::Claude));
-        let seed = fs::read_to_string(paths.claude_root().join(".claude.json")).unwrap();
-        assert!(seed.contains("hasCompletedOnboarding") && !seed.contains("oauthAccount"));
-        // Plugins point at frag's copy and are enabled as in the user's Claude.
-        let ip = fs::read_to_string(paths.claude_root().join("plugins/installed_plugins.json")).unwrap();
-        assert!(ip.contains(&paths.claude_root().join("plugins/cache/m/p").to_string_lossy().into_owned()), "{ip}");
-        let s: Value = serde_json::from_str(&fs::read_to_string(env::claude_settings(&paths)).unwrap()).unwrap();
-        assert_eq!(s["enabledPlugins"]["x@y"], true);
-        let hooks = fs::read_to_string(env::codex_hooks(&paths)).unwrap();
-        assert!(hooks.contains(&c.join("codex/scripts/hook.sh").to_string_lossy().into_owned()), "{hooks}");
-        assert!(paths.codex_root().join("hooks.json").is_file());
-        // The session is copied, and the index points at the copy.
-        let copy = paths.claude_root().join(format!("projects/-w/{sid}.jsonl"));
-        assert!(copy.is_file());
-        let seg = ctx.store.segment(&format!("claude:{sid}")).unwrap().unwrap();
-        assert_eq!(seg.transcript_path, copy.to_string_lossy());
-        // frag's homes are set up; the user's own files did not change.
-        assert!(paths.claude_root().join("skills/mine").exists() && paths.codex_root().join("skills/cx").exists());
-        assert_eq!(fs::read_to_string(h.join(".claude/settings.json")).unwrap(), before);
-        assert!(Config::load(&paths).unwrap().frag.configured);
-    }
-
-    #[test]
-    fn copy_plugins_is_safe_when_source_plugins_dir_is_a_symlink() {
-        use std::os::unix::fs::symlink;
-        let d = tempfile::tempdir().unwrap();
-        let h = d.path();
-        let paths = Paths::with_home(h);
-        paths.ensure().unwrap();
-        let real_plugins = h.join("external-plugins");
-        fs::create_dir_all(real_plugins.join("cache/m/p")).unwrap();
-        fs::create_dir_all(h.join(".claude")).unwrap();
-        let claude_plugins = h.join(".claude/plugins");
-        symlink(&real_plugins, &claude_plugins).unwrap();
-        let orig_json = format!(
-            r#"{{"plugins":{{"p@m":[{{"installPath":"{}"}}]}}}}"#,
-            claude_plugins.join("cache/m/p").display()
-        );
-        fs::write(real_plugins.join("installed_plugins.json"), &orig_json).unwrap();
-
-        copy_plugins(&paths, &|a| a == AgentKind::Claude).unwrap();
-
-        let dst = paths.claude_root().join("plugins");
-        assert!(fs::symlink_metadata(&dst).unwrap().file_type().is_dir());
-        assert!(!fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
-        assert!(dst.canonicalize().unwrap().starts_with(paths.claude_root().canonicalize().unwrap()));
-        let copied = fs::read_to_string(dst.join("installed_plugins.json")).unwrap();
-        assert!(copied.contains(&dst.join("cache/m/p").to_string_lossy().into_owned()), "{copied}");
-        // Original user directory must remain untouched.
-        assert_eq!(fs::read_to_string(real_plugins.join("installed_plugins.json")).unwrap(), orig_json);
-    }
-
-    #[test]
-    fn write_memory_config_preserves_comments_and_existing_keys() {
-        let d = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(d.path());
-        fs::create_dir_all(&paths.config_dir).unwrap();
-        let cfg_path = paths.config_dir.join("config.toml");
-        fs::write(
-            &cfg_path,
-            "# Top comment\n[frag]\nagents = [\"claude\"]\n\n# Memory section comment\n[memory]\nmin_turns = 5\n",
-        )
-        .unwrap();
-
-        write_memory_config(
-            &paths,
-            true,
-            "auto",
-            Some(("http://127.0.0.1:11434/v1/embeddings", "bge-m3")),
-        )
-        .unwrap();
-
-        let written = fs::read_to_string(&cfg_path).unwrap();
-        assert!(written.contains("# Top comment"), "{written}");
-        assert!(written.contains("# Memory section comment"), "{written}");
-        assert!(written.contains("min_turns = 5"), "{written}");
-        assert!(written.contains("auto_capture = true"), "{written}");
-        assert!(written.contains("llm_extract = \"auto\""), "{written}");
-        assert!(written.contains("endpoint = \"http://127.0.0.1:11434/v1/embeddings\""), "{written}");
-        assert!(written.contains("model = \"bge-m3\""), "{written}");
-
-        let loaded = Config::load(&paths).unwrap();
-        assert!(loaded.memory.auto_capture);
-        assert_eq!(loaded.memory.llm_extract, "auto");
-        assert_eq!(loaded.memory.min_turns, 5);
-        assert_eq!(loaded.memory.embeddings.endpoint, "http://127.0.0.1:11434/v1/embeddings");
-        assert_eq!(loaded.memory.embeddings.model, "bge-m3");
-    }
-
-    #[test]
-    fn setup_run_creates_minimal_memory_index_when_copy_none() {
-        let d = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(d.path());
-        let ctx = Ctx { paths: paths.clone(), cfg: Config::default(), store: Store::open_in_memory().unwrap() };
-
-        run(&ctx, &Plan { agents: vec![AgentKind::Claude], items: Vec::new() }, &mut |_| {}).unwrap();
-
-        let mem_idx = paths.memory_dir().join("MEMORY.md");
-        assert!(mem_idx.is_file());
-        let text = fs::read_to_string(&mem_idx).unwrap();
-        assert!(text.contains("# Shared memory index"), "{text}");
-    }
-
-    #[test]
-    fn login_uses_configured_binaries_and_frag_homes() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(d.path());
-        paths.ensure()?;
-        fs::create_dir_all(&paths.config_dir)?;
-        let config = format!("[agents.claude]\nbinary = {:?}\n[agents.codex]\nbinary = {:?}\n",
-            d.path().join("mock-claude"), d.path().join("mock-codex"));
-        fs::write(paths.config_dir.join("config.toml"), config)?;
-        for (agent, binary, args, home_var, home) in [
-            (AgentKind::Claude, "mock-claude", "auth login", "CLAUDE_CONFIG_DIR", paths.claude_root()),
-            (AgentKind::Codex, "mock-codex", "login", "CODEX_HOME", paths.codex_root()),
-        ] {
-            let script = d.path().join(binary);
-            fs::write(&script, format!("#!/bin/sh\n[ \"$*\" = '{args}' ] && [ \"${home_var}\" = '{}' ]\n", home.display()))?;
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
-            login(&paths, agent)?;
-        }
-        Ok(())
-    }
+pub fn done(undo: bool) -> &'static str {
+    if undo { "frag is no longer in the agents' configs" } else { "frag is set up; running agents see it after a restart" }
 }

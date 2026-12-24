@@ -1,0 +1,113 @@
+//! `/roles` of the crew window: who plays which role in this crew, and what the user changes about it.
+
+use super::{crew_motion, crew_talk};
+use super::role_form::RoleForm;
+use super::theme::{self, accent, bold, dim, warn};
+use crate::crew::db::{Command, JobState, State};
+use crate::crew::def::{COORDINATOR, CrewDef, RoleDef, RunRule};
+use crate::crew::view::View;
+use crate::model::AgentKind;
+use anyhow::Result;
+use ratatui::text::{Line, Span};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(super) struct Roles {
+    /// The chosen row.
+    pub sel: usize,
+    /// The first line shown.
+    pub top: usize,
+    pub form: Option<Box<RoleForm>>,
+}
+
+/// A role as it is now, and what the user has made of it since.
+pub(super) struct Row {
+    pub name: String,
+    pub def: RoleDef,
+    pub on: bool,
+    /// None: it stays. Without a definition it is turned off.
+    next: Option<Option<RoleDef>>,
+    again: Option<RoleDef>,
+    /// It works at this moment.
+    works: bool,
+}
+
+impl Row {
+    /// What it is once every change is done.
+    pub fn wanted(&self) -> (&RoleDef, bool) {
+        match &self.next {
+            Some(Some(def)) => (def, true),
+            Some(None) => (self.again.as_ref().unwrap_or(&self.def), false),
+            None => (&self.def, self.on),
+        }
+    }
+}
+
+impl Row {
+    pub fn agents(&self) -> Vec<AgentKind> { [self.def.agent, self.wanted().0.agent].into() }
+}
+
+/// The Coordinator first, then the others with those that are turned off. `sent`: the commands the crew has not done yet.
+pub(super) fn rows<'a>(view: &View, sent: impl Iterator<Item = &'a Command>) -> Vec<Row> {
+    let mut next = view.next_roles.clone();
+    next.extend(sent.filter_map(|command| if let Command::SetRole { name, role } = command { Some((name.clone(), role.clone())) } else { None }));
+    // Turned on again a role that is still to be turned off is what the user wanted last.
+    let again = |name: &String| view.off_roles.get(name).cloned();
+    let all: BTreeMap<&String, (&RoleDef, bool)> = view.off_roles.iter().map(|(name, def)| (name, (def, false)))
+        .chain(view.def.roles.iter().map(|(name, def)| (name, (def, true)))).collect();
+    let runs = |name: &str| view.jobs.values().any(|job| job.job.state == JobState::Runs && job.job.role == name);
+    let any = view.jobs.values().any(|job| job.job.state == JobState::Runs);
+    let works = |name: &str| view.state == State::Works && if name == COORDINATOR { !any } else { runs(name) };
+    let mut rows: Vec<Row> = all.into_iter().map(|(name, (def, on))| Row { name: name.clone(), def: def.clone(), on, next: next.remove(name), again: again(name), works: works(name) }).collect();
+    rows.sort_by_key(|row| row.name != COORDINATOR);
+    rows
+}
+
+/// Whether the crew is still whole with this change. The crew itself checks it again.
+pub(super) fn check(view: &View, rows: &[Row], name: &str, role: Option<&RoleDef>) -> Result<()> {
+    let mut roles: BTreeMap<String, RoleDef> = rows.iter().map(|row| (row, row.wanted())).filter(|(_, (_, on))| *on)
+        .map(|(row, (def, _))| (row.name.clone(), def.clone())).collect();
+    match role { Some(role) => _ = roles.insert(name.into(), role.clone()), None => _ = roles.remove(name) }
+    CrewDef { mode: view.def.mode, roles }.validate()
+}
+
+/// The lines with the row each belongs to. `shown` names the model and the effort of a role.
+pub(super) fn lines(rows: &[Row], sel: usize, width: usize, shown: &dyn Fn(&RoleDef) -> (String, String)) -> Vec<(Line<'static>, Option<usize>)> {
+    let head = "Changes here are for this crew only. New crews take their roles from the settings.";
+    let mut lines: Vec<_> = crew_talk::marked("", head, dim(), width, usize::MAX).into_iter().map(|line| (line, None)).collect();
+    lines.push((Line::default(), None));
+    let widest = |text: fn(&Row) -> usize| rows.iter().map(text).max().unwrap_or(0) + 2;
+    let (names, agents) = (widest(|row| row.name.chars().count()) + 2, widest(|row| row.def.agent.name().len()));
+    for (at, row) in rows.iter().enumerate() {
+        let (name, def) = (&row.name, &row.def);
+        let mark = if at == sel { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
+        let mut title = vec![mark, Span::styled(crew_talk::role_name(name), if row.on { bold() } else { dim() }),
+            Span::styled(format!("{:<1$}", if row.works { format!(" {}", crew_motion::mark(crew_motion::step())) } else { String::new() }, names - name.chars().count()), accent()),
+            Span::styled(format!("{:<agents$}", def.agent.name()), if row.on { theme::agent(def.agent) } else { dim() })];
+        title.push(if row.on {
+            let (model, effort) = shown(def);
+            let spec = format!("model: {model} · effort: {effort}");
+            Span::raw(super::ui::head_fit(&spec, width.saturating_sub(2 + names + agents)))
+        } else { Span::styled("off", warn()) });
+        let mut text = vec![Line::from(title)];
+        match &row.next {
+            Some(Some(next)) => {
+                let (model, effort) = shown(next);
+                let next = format!("{} · model: {model} · effort: {effort}, once its work has ended", next.agent.name());
+                text.extend(crew_talk::marked("    → ", &next, accent(), width, usize::MAX));
+            }
+            Some(None) => text.extend(crew_talk::marked("    → ", "off, once its work has ended", accent(), width, usize::MAX)),
+            None => {}
+        }
+        // The rest only of the chosen one, so that all roles are in sight.
+        if row.on && at == sel {
+            let subagents = if def.subagents { "yes" } else { "no" };
+            let run = match def.run { RunRule::OnRequest => "on request", RunRule::AfterChanges => "after changes" };
+            let work = if name == COORDINATOR { String::new() } else { format!("access: {} · run: {run} · ", def.access.as_str()) };
+            text.extend(crew_talk::marked("    ", &format!("{work}own subagents: {subagents}"), dim(), width, usize::MAX));
+            if !def.job.is_empty() { text.extend(crew_talk::marked("    ", &def.job, dim(), width, usize::MAX)); }
+        }
+        lines.extend(text.into_iter().map(|line| (line, Some(at))));
+    }
+    lines
+}

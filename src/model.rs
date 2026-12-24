@@ -31,12 +31,12 @@ impl AgentKind {
         }
     }
 
-    /// One-letter tag used in compact agent chains, e.g. `C→X`.
+    /// One-letter tag used in compact agent chains, e.g. `C→X`, and in the session list.
     pub fn short(self) -> char {
         match self {
             AgentKind::Claude => 'C',
             AgentKind::Codex => 'X',
-            AgentKind::Agy => 'G',
+            AgentKind::Agy => 'A',
         }
     }
 
@@ -143,6 +143,8 @@ pub struct ToolOutput {
 pub struct SegmentMeta {
     pub native_id: Option<String>,
     pub cwd: Option<String>,
+    /// The folder the session started in; a later `cd` does not change it.
+    pub start_cwd: Option<String>,
     pub title: Option<String>,
     /// The transcript recorded a user rename, as opposed to an automatic title.
     pub custom_title: bool,
@@ -210,6 +212,10 @@ pub struct ParseOutput {
     pub meta: SegmentMeta,
     /// The native store is still writing metadata needed to classify this snapshot.
     pub retry: bool,
+    /// Codex marked the history as paginated but the rollout has no readable items.
+    pub paginated_unreadable: bool,
+    /// A link in Codex's developer message at session start.
+    pub developer_link: Option<String>,
     pub items: Vec<ParsedItem>,
     pub outputs: Vec<ToolOutput>,
     /// Byte offset just after the last complete line that was consumed.
@@ -222,6 +228,12 @@ pub struct ParseOutput {
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// Local date and time, `2026-11-28 11:51`.
+pub fn local_time(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map_or_else(|| "-".into(), |t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
 }
 
 /// Parses an RFC 3339 timestamp (e.g. `2026-11-27T21:21:37.961Z`) to unix milliseconds.

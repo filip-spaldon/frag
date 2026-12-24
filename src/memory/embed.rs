@@ -9,24 +9,11 @@ use std::time::{Duration, Instant};
 
 const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 30_000;
-const PROBE_TIMEOUT_MS: u64 = 300;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
 const MAX_TRAILER_LINES: usize = 64;
-
-const OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
-const OLLAMA_EMBED_URL: &str = "http://127.0.0.1:11434/v1/embeddings";
-const LMSTUDIO_MODELS_URL: &str = "http://127.0.0.1:1234/v1/models";
-const LMSTUDIO_EMBED_URL: &str = "http://127.0.0.1:1234/v1/embeddings";
-
-const PREFERRED_EMBED_MODELS: [&str; 4] = [
-    "bge-m3",
-    "nomic-embed-text",
-    "mxbai-embed-large",
-    "multilingual-e5",
-];
 
 /// Configuration for calling an OpenAI-compatible embeddings endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,15 +28,6 @@ impl EmbedConfig {
     pub fn enabled(&self) -> bool {
         !self.endpoint.trim().is_empty() && !self.model.trim().is_empty()
     }
-}
-
-/// Detected local embedding server discovered by [`probe_local_servers`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalServer {
-    pub kind: &'static str,
-    pub endpoint: String,
-    pub models: Vec<String>,
-    pub suggested_model: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -74,28 +52,6 @@ struct EmbedItem {
     embedding: Vec<f32>,
     #[serde(default)]
     index: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct OllamaTagsResponse {
-    #[serde(default)]
-    models: Vec<OllamaModel>,
-}
-
-#[derive(Deserialize)]
-struct OllamaModel {
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct LmStudioModelsResponse {
-    #[serde(default)]
-    data: Vec<LmStudioModel>,
-}
-
-#[derive(Deserialize)]
-struct LmStudioModel {
-    id: String,
 }
 
 /// Embeds a single input string via `POST <endpoint>` (`data[0].embedding`).
@@ -211,73 +167,6 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
         return 0.0;
     }
     (dot / denom).clamp(-1.0, 1.0) as f32
-}
-
-/// Probes standard local Ollama and LM Studio ports for available embedding models.
-pub fn probe_local_servers() -> Vec<LocalServer> {
-    let timeout = Duration::from_millis(PROBE_TIMEOUT_MS);
-    let mut servers = Vec::new();
-    if let Some(ollama) = probe_ollama(OLLAMA_TAGS_URL, OLLAMA_EMBED_URL, timeout) {
-        servers.push(ollama);
-    }
-    if let Some(lmstudio) = probe_lmstudio(LMSTUDIO_MODELS_URL, LMSTUDIO_EMBED_URL, timeout) {
-        servers.push(lmstudio);
-    }
-    servers
-}
-
-fn probe_ollama(tags_url: &str, embed_endpoint: &str, timeout: Duration) -> Option<LocalServer> {
-    let body = http_request("GET", tags_url, None, timeout, false).ok()?;
-    let parsed: OllamaTagsResponse = serde_json::from_slice(&body).ok()?;
-    let models: Vec<String> = parsed.models.into_iter().map(|m| m.name).collect();
-    let suggested_model = pick_suggested_model(&models);
-    Some(LocalServer {
-        kind: "ollama",
-        endpoint: embed_endpoint.to_string(),
-        models,
-        suggested_model,
-    })
-}
-
-fn probe_lmstudio(
-    models_url: &str,
-    embed_endpoint: &str,
-    timeout: Duration,
-) -> Option<LocalServer> {
-    let body = http_request("GET", models_url, None, timeout, false).ok()?;
-    let parsed: LmStudioModelsResponse = serde_json::from_slice(&body).ok()?;
-    let models: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
-    let suggested_model = pick_suggested_model(&models);
-    Some(LocalServer {
-        kind: "lmstudio",
-        endpoint: embed_endpoint.to_string(),
-        models,
-        suggested_model,
-    })
-}
-
-fn pick_suggested_model(models: &[String]) -> Option<String> {
-    for pref in PREFERRED_EMBED_MODELS {
-        if let Some(found) = models.iter().find(|m| {
-            let lower = m.to_ascii_lowercase();
-            lower == pref || lower.starts_with(&format!("{pref}:"))
-        }) {
-            return Some(found.clone());
-        }
-        if let Some(found) = models
-            .iter()
-            .find(|m| m.to_ascii_lowercase().contains(pref))
-        {
-            return Some(found.clone());
-        }
-    }
-    models
-        .iter()
-        .find(|m| {
-            let lower = m.to_ascii_lowercase();
-            lower.contains("embed") || lower.contains("bge")
-        })
-        .cloned()
 }
 
 fn validate_embedding(emb: &[f32]) -> Result<()> {
@@ -975,38 +864,6 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(!msg.is_empty());
         let _ = slow_handle.join();
-    }
-
-    #[test]
-    fn probe_helpers_extract_and_suggest_models() {
-        let ollama_body = br#"{"models":[{"name":"llama3:8b"},{"name":"nomic-embed-text:latest"},{"name":"bge-m3:latest"}]}"#;
-        let (ollama_url, h1) = spawn_one_shot_server(format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
-            ollama_body.len(),
-            String::from_utf8_lossy(ollama_body)
-        ).into_bytes());
-        let ollama = probe_ollama(&ollama_url, OLLAMA_EMBED_URL, Duration::from_millis(500))
-            .expect("ollama detected");
-        assert_eq!(ollama.kind, "ollama");
-        assert_eq!(ollama.endpoint, OLLAMA_EMBED_URL);
-        assert_eq!(ollama.suggested_model.as_deref(), Some("bge-m3:latest"));
-        let _ = h1.join();
-
-        let lms_body = br#"{"data":[{"id":"qwen2.5-coder"},{"id":"text-embedding-nomic-embed-text-v1.5"}]}"#;
-        let (lms_url, h2) = spawn_one_shot_server(format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
-            lms_body.len(),
-            String::from_utf8_lossy(lms_body)
-        ).into_bytes());
-        let lms = probe_lmstudio(&lms_url, LMSTUDIO_EMBED_URL, Duration::from_millis(500))
-            .expect("lmstudio detected");
-        assert_eq!(lms.kind, "lmstudio");
-        assert_eq!(lms.endpoint, LMSTUDIO_EMBED_URL);
-        assert_eq!(
-            lms.suggested_model.as_deref(),
-            Some("text-embedding-nomic-embed-text-v1.5")
-        );
-        let _ = h2.join();
     }
 
     #[test]

@@ -1,0 +1,20 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
+   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+   Server a stranka su hotove, testy este nie.
+
+   ✗ The Claude process ended: exit 1
+
+   ◐ Executor  Codex  edits public/app.js                                              8 min    41k
+     ━━━━━━────  3 of 5  Filter and save the tasks on the page
+
+ ❯ pridaj aj tmavy rezim
+   the crew reads this next
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+
+ enter Details   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List
+

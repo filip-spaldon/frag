@@ -1,0 +1,30 @@
+◆ frag   Active 1   Archived 0   Hidden 0   Trash 0                   Filter: all sessions    ? Keys
+╭─ Settings ───────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+│   Instructions   Memory   Workspaces   Crew   Keys   Config                                      │
+│                                                                                                  │
+│  ▌ default                       mode auto · 5 roles                                             │
+│      coordinator                 Claude · default model · write                                  │
+│      executor                    Codex · default model · write                                   │
+│      planner                     Claude · default model · read                                   │
+│      reviewer                    Agy · default model · read · after changes                      │
+│      tester                      Claude · default model · tests · after changes                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│  ──────────────────────────────────────────────────────────────────────────────────────────────  │
+│  mode auto · 5 roles                                                                             │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│  ←→ Tab   ↑↓ Move   m Mode   n Role   c Copy   esc Close                                         │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+enter Open  n New  x Stop  / Search  v Details  s Sort  f Filter  tab View  u Usage  q Quit

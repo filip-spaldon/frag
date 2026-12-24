@@ -1,0 +1,24 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ Tester · Claude
+ ! partial · 2 min
+   11k new input · 900k cached input · 1k output
+
+ ! Not finished
+   - Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie
+   - Kontrast textu na tlacidlach
+
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 21:44
+   → Tester: Run the tests and try the API.
+
+ Tester · Claude ──────────────────────────────────────────────────────────────────────────── 21:44
+   $ node --test
+
+   Reports partial:
+   API je overene.
+
+   not done: Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie
+   not done: Kontrast textu na tlacidlach
+
+ ↑↓ Scroll   c Changes   esc Back
+

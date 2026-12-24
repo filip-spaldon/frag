@@ -5,6 +5,7 @@ use crate::config::{Config, Paths};
 use crate::memory::{MemoryKind, MemoryStatus, MemoryTier, ProjectScope, embed, frontmatter, privacy, resolve_project, slugify};
 use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
+use crate::workspace::{self, Binding, TeamWords};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -48,6 +49,11 @@ pub struct QueryOpts {
     pub include_stale: bool,
     pub include_archive: bool,
     pub log_access: bool,
+    /// When true, personal notes marked for another project are excluded (project-matching and
+    /// global personal notes stay).
+    pub exclude_other_projects: bool,
+    /// Whether `query` may call a configured HTTP embedding endpoint.
+    pub use_embeddings: bool,
 }
 
 impl Default for QueryOpts {
@@ -65,6 +71,8 @@ impl Default for QueryOpts {
             include_stale: false,
             include_archive: false,
             log_access: true,
+            exclude_other_projects: false,
+            use_embeddings: true,
         }
     }
 }
@@ -101,7 +109,6 @@ pub struct NoteDetail {
     pub outgoing: Vec<String>,
     pub backlinks: Vec<String>,
     pub origin_session: Option<String>,
-    pub abs_path: PathBuf,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -122,6 +129,7 @@ pub struct WriteNoteReq {
 
 #[derive(Clone, Debug)]
 pub struct WriteNoteResult {
+    #[cfg(test)]
     pub path: PathBuf,
     pub rel_path: String,
     pub id: String,
@@ -759,7 +767,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn fnv1a_128_hex(bytes: &[u8]) -> String {
+pub(crate) fn fnv1a_128_hex(bytes: &[u8]) -> String {
     const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
     let mut h = OFFSET;
@@ -771,8 +779,7 @@ fn fnv1a_128_hex(bytes: &[u8]) -> String {
 }
 
 fn upsert_page(conn: &Connection, p: &ParsedPage) -> Result<()> {
-    // Use ON CONFLICT DO UPDATE (never INSERT OR REPLACE) so salience, access_count,
-    // last_accessed_at, and memory_access_log rows survive edits intact.
+    // Update in place to preserve salience, access_count and the access log.
     conn.execute(
         "INSERT INTO memory_pages (
            path, id, tier, title, description, kind, scope, agent, status, pinned, is_index,
@@ -1034,13 +1041,18 @@ pub fn retention_score(
 /// Searches indexed memory pages using safe FTS5 BM25, optional embedding blending,
 /// project-scope weighting, retention decay, 1-hop link expansion, and remote workspace RRF merge.
 pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Result<Vec<QueryHit>> {
+    Ok(query_noted(store, paths, cfg, opts)?.0)
+}
+
+/// `query`, and a line for each team whose server was not asked or did not answer.
+pub fn query_noted(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Result<(Vec<QueryHit>, Vec<String>)> {
     let limit = if opts.limit == 0 { 10 } else { opts.limit };
     let now = now_ms();
     let proj_scope = opts.cwd.as_deref().map(|c| resolve_project(c, &paths.home));
 
     let tokens = query_tokens(&opts.query);
     if tokens.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let active_ws = effective_active_workspace(opts);
@@ -1111,7 +1123,8 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
     // Optional hybrid semantic embedding blend.
     let mut use_hybrid = false;
     let embed_cfg = cfg.memory.embeddings.to_embed_config();
-    if embed_cfg.enabled()
+    if opts.use_embeddings
+        && embed_cfg.enabled()
         && let Ok(qvec) = embed::embed_one(&embed_cfg, &opts.query)
     {
         let model = embed_cfg.model.trim();
@@ -1258,8 +1271,8 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
     }
 
     // Live remote workspace search (best-effort, silently falls back to cached SQLite rows).
-    let remote_lists = fetch_remote_query_lists(paths, cfg, proj_scope.as_ref(), opts, limit);
-    let mut hits = if remote_lists.is_empty() {
+    let (remote_lists, notes) = fetch_remote_query_lists(store, paths, cfg, proj_scope.as_ref(), opts, limit);
+    let hits = if remote_lists.is_empty() {
         local_hits.truncate(limit);
         local_hits
     } else {
@@ -1273,32 +1286,27 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
     };
 
     if opts.log_access && !hits.is_empty() {
-        let tx = store.immediate_tx()?;
-        for hit in hits.iter_mut().take(ACCESS_LOG_HIT_LIMIT) {
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM memory_pages WHERE path = ?1)",
-                    [&hit.path],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if !exists {
-                continue;
-            }
-            let sig = if hit.linked_from.is_some() { "link_hop" } else { "query_hit" };
-            tx.execute(
-                "INSERT INTO memory_access_log (page_path, ts, signal) VALUES (?1, ?2, ?3)",
-                params![hit.path, now, sig],
-            )?;
-            tx.execute(
-                "UPDATE memory_pages SET access_count = access_count + 1, last_accessed_at = ?2 WHERE path = ?1",
-                params![hit.path, now],
-            )?;
-        }
-        tx.commit()?;
+        let signal = |hit: &QueryHit| if hit.linked_from.is_some() { "link_hop" } else { "query_hit" };
+        log_use(store, hits.iter().take(ACCESS_LOG_HIT_LIMIT).map(|hit| (hit.path.as_str(), signal(hit))), now);
     }
 
-    Ok(hits)
+    Ok((hits, notes))
+}
+
+/// Counts the use of notes, which slows their aging. A busy or read-only database must not fail a read.
+fn log_use<'a>(store: &Store, used: impl Iterator<Item = (&'a str, &'a str)>, now: i64) {
+    let _ = (|| -> Result<()> {
+        let tx = store.immediate_tx()?;
+        for (path, signal) in used {
+            if tx.execute("UPDATE memory_pages SET access_count = access_count + 1 WHERE path = ?1", [path])? > 0 {
+                tx.execute(
+                    "INSERT INTO memory_access_log (page_path, ts, signal) VALUES (?1, ?2, ?3)",
+                    params![path, now, signal],
+                )?;
+            }
+        }
+        Ok(tx.commit()?)
+    })();
 }
 
 fn env_active_workspace() -> Option<String> {
@@ -1355,20 +1363,24 @@ fn select_auto_remote_targets<'a>(
 }
 
 fn fetch_remote_query_lists(
+    store: &Store,
     paths: &Paths,
     cfg: &Config,
     proj_scope: Option<&ProjectScope>,
     opts: &QueryOpts,
     limit: usize,
-) -> Vec<Vec<QueryHit>> {
+) -> (Vec<Vec<QueryHit>>, Vec<String>) {
     let ws_req = opts.workspace.trim();
     if ws_req.eq_ignore_ascii_case("personal") || cfg.workspaces.remote.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
+    let own = cfg.workspaces_for_project(proj_scope.map_or(&[], |p| p.keys.as_slice()));
+    let is_own = |ws: &crate::config::RemoteWorkspaceCfg| own.iter().any(|own| own.name == ws.name);
 
     let active_ws = effective_active_workspace(opts);
     let targets: Vec<&crate::config::RemoteWorkspaceCfg> = match ws_req.to_ascii_lowercase().as_str() {
-        "all" => cfg.workspaces.remote.iter().collect(),
+        // The words go to another team only when it is named.
+        "all" => own.clone(),
         "auto" | "" => select_auto_remote_targets(cfg, proj_scope, active_ws.as_deref()),
         specific => cfg
             .workspaces
@@ -1378,26 +1390,31 @@ fn fetch_remote_query_lists(
             .collect(),
     };
 
-    if targets.is_empty() {
-        return Vec::new();
+    let mut notes = Vec::new();
+    if ws_req.eq_ignore_ascii_case("all") {
+        let others: Vec<&str> = cfg.workspaces.remote.iter().filter(|ws| !is_own(ws)).map(|ws| ws.name.as_str()).collect();
+        if !others.is_empty() {
+            notes.push(format!("(not asked, only their last sync: {}; a team that is not this folder's is asked when `workspace` names it)", others.join(", ")));
+        }
     }
-
-    let tokens = crate::config::load_workspace_tokens(paths);
-    let project_hint = proj_scope.map(|p| p.slug.as_str()).filter(|s| *s != "global");
     let mut lists = Vec::new();
 
     for ws in targets {
-        let Some(token) = tokens.get(&ws.name).filter(|t| !t.trim().is_empty()) else {
+        let Ok(Some(binding)) = Binding::find(paths, &ws.name) else {
             continue;
         };
-        let Ok(raw_hits) = crate::workspace::search_workspace(
-            ws,
-            token,
-            &opts.query,
-            opts.topic.as_deref(),
-            project_hint,
-            limit,
-        ) else {
+        let pass = |words: &str| TeamWords::pass(store, paths, cfg, &binding, opts.cwd.as_deref().ok_or("its folder is not known")?, words, now_ms());
+        let (words, topic) = match pass(&opts.query).and_then(|words| Ok((words, opts.topic.as_deref().map(pass).transpose()?))) {
+            Ok(passed) => passed,
+            Err(why) => {
+                notes.push(workspace::from_last_sync(paths, &ws.name, &format!("was not asked, as {why}")));
+                continue;
+            }
+        };
+        // The name of a folder says something too.
+        let project = proj_scope.map(|p| p.slug.as_str()).filter(|s| *s != "global" && is_own(ws));
+        let Ok(raw_hits) = workspace::search_workspace(&binding, &words, topic.as_ref(), project, limit) else {
+            notes.push(workspace::from_last_sync(paths, &ws.name, workspace::NO_ANSWER));
             continue;
         };
 
@@ -1439,7 +1456,7 @@ fn fetch_remote_query_lists(
         }
     }
 
-    lists
+    (lists, notes)
 }
 
 fn rrf_merge_hits(
@@ -1691,7 +1708,7 @@ fn evaluate_page_eligibility(
     // Scope filter & multiplier
     let page_projects = load_page_projects(conn, &page.path)?;
     let scope_mult = if page.workspace == "personal" {
-        let Some(mult) = compute_scope_mult(&opts.scope, page, &page_projects, proj_scope) else {
+        let Some(mult) = compute_scope_mult(&opts.scope, page, &page_projects, proj_scope, opts.exclude_other_projects) else {
             return Ok(None);
         };
         mult
@@ -1752,9 +1769,13 @@ fn compute_scope_mult(
     page: &PageRow,
     page_projects: &[String],
     proj_scope: Option<&ProjectScope>,
+    exclude_other_projects: bool,
 ) -> Option<f64> {
     let is_global = page.scope == "global" && page_projects.is_empty();
-    let matches_project = proj_scope.is_some_and(|ps| page_matches_project(page, page_projects, ps));
+    let matches_project = proj_scope.is_some_and(|ps| {
+        page_matches_project(page, page_projects, ps)
+            || ps.under_work && !exclude_other_projects && page.scope.eq_ignore_ascii_case("project:work")
+    });
 
     match req_scope.trim().to_ascii_lowercase().as_str() {
         "global" => is_global.then_some(1.0),
@@ -1780,6 +1801,8 @@ fn compute_scope_mult(
                 Some(1.6)
             } else if is_global {
                 Some(1.0)
+            } else if exclude_other_projects {
+                None
             } else {
                 Some(0.35)
             }
@@ -2047,16 +2070,7 @@ pub fn read_note(
     let page = resolve_page_row(store, paths, cfg, id_or_path)?;
     let now = now_ms();
     if log_access {
-        let tx = store.immediate_tx()?;
-        tx.execute(
-            "INSERT INTO memory_access_log (page_path, ts, signal) VALUES (?1, ?2, 'read')",
-            params![page.path, now],
-        )?;
-        tx.execute(
-            "UPDATE memory_pages SET access_count = access_count + 1, last_accessed_at = ?2 WHERE path = ?1",
-            params![page.path, now],
-        )?;
-        tx.commit()?;
+        log_use(store, std::iter::once((page.path.as_str(), "read")), now);
     }
 
     let retention = compute_page_retention(&store.conn, &page, cfg, now)?;
@@ -2065,7 +2079,6 @@ pub fn read_note(
     let projects = load_page_projects(&store.conn, &page.path)?;
     let outgoing = load_outgoing_links(&store.conn, &page.path)?;
     let backlinks = load_backlinks(&store.conn, &page.path)?;
-    let abs_path = resolve_abs_path(paths, cfg, page.tier, &page.path);
     let body = page.body.clone();
     let origin_session = page.origin_session.clone();
     let snippet = default_snippet(&page);
@@ -2080,7 +2093,6 @@ pub fn read_note(
         outgoing,
         backlinks,
         origin_session,
-        abs_path,
     })
 }
 
@@ -2091,16 +2103,6 @@ pub fn write_note(
     paths: &Paths,
     cfg: &Config,
     req: &WriteNoteReq,
-) -> Result<WriteNoteResult> {
-    write_note_checked(store, paths, cfg, req, &|| Ok(()))
-}
-
-pub(crate) fn write_note_checked(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    req: &WriteNoteReq,
-    check_commit: &dyn Fn() -> Result<()>,
 ) -> Result<WriteNoteResult> {
     if req.title.trim().is_empty() {
         bail!("memory note title cannot be empty");
@@ -2129,20 +2131,17 @@ pub(crate) fn write_note_checked(
     let (scope, projects, target_dir) = resolve_write_target(paths, &req.scope, req.cwd.as_deref())?;
     let base_slug = slugify(&title);
     let memory_root = paths.memory_dir();
-    fs::create_dir_all(memory_root.join(&target_dir))
-        .with_context(|| format!("creating {}", memory_root.join(&target_dir).display()))?;
-
     let (rel_path, abs_path) = pick_unique_note_path(&memory_root, &target_dir, &base_slug)?;
     let id = format!("mem_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let mut clean_tags = Vec::new();
     for t in &req.tags {
-        push_ci_unique(&mut clean_tags, t.trim());
+        push_ci_unique(&mut clean_tags, &scrubber.redact(t.trim()).0);
     }
     let mut clean_topics = Vec::new();
     for t in &req.topics {
-        push_ci_unique(&mut clean_topics, t.trim());
+        push_ci_unique(&mut clean_topics, &scrubber.redact(t.trim()).0);
     }
     let agent = req
         .agent
@@ -2177,7 +2176,7 @@ pub(crate) fn write_note_checked(
         format!("{body_scrubbed}\n")
     };
     let rendered = frontmatter::render(&meta, &body_final);
-    atomic_write(&abs_path, &rendered, false, check_commit)?;
+    write_memory(&memory_root, None, &abs_path, rendered.as_bytes(), false)?;
 
     let mut force_paths = HashSet::new();
     force_paths.insert(rel_path.clone());
@@ -2200,7 +2199,8 @@ pub(crate) fn write_note_checked(
             &[("status", Some("superseded")), ("modified", Some(&now_iso))],
         );
         let is_private = old_page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-        atomic_write(&old_abs, &updated, is_private, check_commit)?;
+        let ep_root = (!cfg.memory.episodes_in_config).then(|| paths.effective_episodes_dir(cfg));
+        write_memory(&memory_root, ep_root.as_deref(), &old_abs, updated.as_bytes(), is_private)?;
         force_paths.insert(old_page.path.clone());
         superseded.push(old_page.path);
     }
@@ -2218,6 +2218,7 @@ pub(crate) fn write_note_checked(
     )?;
 
     Ok(WriteNoteResult {
+        #[cfg(test)]
         path: abs_path,
         rel_path,
         id,
@@ -2308,17 +2309,6 @@ pub fn apply_feedback(
     id_or_path: &str,
     signal: &str,
 ) -> Result<String> {
-    apply_feedback_checked(store, paths, cfg, id_or_path, signal, &|| Ok(()))
-}
-
-pub(crate) fn apply_feedback_checked(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    id_or_path: &str,
-    signal: &str,
-    check_commit: &dyn Fn() -> Result<()>,
-) -> Result<String> {
     let page = resolve_page_row(store, paths, cfg, id_or_path)?;
     let sig = signal.trim().to_ascii_lowercase();
     let now = now_ms();
@@ -2336,7 +2326,7 @@ pub(crate) fn apply_feedback_checked(
                 "INSERT INTO memory_access_log (page_path, ts, signal) VALUES (?1, ?2, ?3)",
                 params![page.path, now, sig],
             )?;
-            check_commit()?;
+
             tx.commit()?;
             Ok(format!("{}: {} (salience {:.2})", page.path, sig, next))
         }
@@ -2345,7 +2335,7 @@ pub(crate) fn apply_feedback_checked(
                 bail!("cannot modify remote workspace note '{}' locally", page.id);
             }
             let val = if sig == "pin" { "true" } else { "false" };
-            update_note_frontmatter(store, paths, cfg, &page, &[("pinned", Some(val))], check_commit)?;
+            update_note_frontmatter(store, paths, cfg, &page, &[("pinned", Some(val))])?;
             Ok(format!("{}: pinned={val}", page.path))
         }
         "archive" | "restore" => {
@@ -2360,7 +2350,7 @@ pub(crate) fn apply_feedback_checked(
                 cfg,
                 &page,
                 &[("status", Some(val)), ("modified", Some(&now_iso))],
-                check_commit,
+
             )?;
             Ok(format!("{}: status={val}", page.path))
         }
@@ -2376,14 +2366,15 @@ fn update_note_frontmatter(
     cfg: &Config,
     page: &PageRow,
     updates: &[(&str, Option<&str>)],
-    check_commit: &dyn Fn() -> Result<()>,
+
 ) -> Result<()> {
     let abs = resolve_abs_path(paths, cfg, page.tier, &page.path);
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("reading {}", abs.display()))?;
     let updated = frontmatter::update_fields(&raw, updates);
     let is_private = page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-    atomic_write(&abs, &updated, is_private, check_commit)?;
+    let ep_root = (!cfg.memory.episodes_in_config).then(|| paths.effective_episodes_dir(cfg));
+    write_memory(&paths.memory_dir(), ep_root.as_deref(), &abs, updated.as_bytes(), is_private)?;
     let mut force = HashSet::new();
     force.insert(page.path.clone());
     sync_inner(
@@ -2448,7 +2439,6 @@ pub fn promote_episode(
         cfg,
         &ep_page,
         &[("status", Some("archived")), ("modified", Some(&now_iso))],
-        &|| Ok(()),
     )?;
 
     Ok(created)
@@ -2515,6 +2505,32 @@ pub fn list_pages(
     tier_filter: Option<MemoryTier>,
     include_stale: bool,
 ) -> Result<Vec<QueryHit>> {
+    let filter = scope_filter.map(str::trim).filter(|s| !s.is_empty());
+    list_pages_where(store, cfg, tier_filter, include_stale, |page, projects| {
+        filter.is_none_or(|sf| matches_scope_filter(sf, page, projects))
+    })
+}
+
+/// Lists personal memory pages matching any key of `project` (for worktrees and git remotes).
+pub fn list_pages_for_project(
+    store: &Store,
+    cfg: &Config,
+    project: &ProjectScope,
+    tier_filter: Option<MemoryTier>,
+    include_stale: bool,
+) -> Result<Vec<QueryHit>> {
+    list_pages_where(store, cfg, tier_filter, include_stale, |page, projects| {
+        page_matches_project(page, projects, project)
+    })
+}
+
+fn list_pages_where(
+    store: &Store,
+    cfg: &Config,
+    tier_filter: Option<MemoryTier>,
+    include_stale: bool,
+    mut keep: impl FnMut(&PageRow, &[String]) -> bool,
+) -> Result<Vec<QueryHit>> {
     let now = now_ms();
     let mut st = store.conn.prepare(
         "SELECT path, id, tier, title, description, kind, scope, agent,
@@ -2535,11 +2551,9 @@ pub fn list_pages(
         {
             continue;
         }
-        if let Some(sf) = scope_filter.map(str::trim).filter(|s| !s.is_empty()) {
-            let projects = load_page_projects(&store.conn, &page.path)?;
-            if !matches_scope_filter(sf, &page, &projects) {
-                continue;
-            }
+        let projects = load_page_projects(&store.conn, &page.path)?;
+        if !keep(&page, &projects) {
+            continue;
         }
         let retention = compute_page_retention(&store.conn, &page, cfg, now)?;
         if !include_stale {
@@ -2577,6 +2591,10 @@ fn matches_scope_filter(filter: &str, page: &PageRow, projects: &[String]) -> bo
 /// episodes are stored under `data_dir`.
 pub fn ensure_episodes_dir(paths: &Paths, cfg: &Config) -> Result<PathBuf> {
     let dir = paths.effective_episodes_dir(cfg);
+    let memory = paths.memory_dir();
+    if dir.starts_with(&memory) {
+        crate::fs_safe::memory_file_allowed(&memory, &dir.join("episode.md"))?;
+    }
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     #[cfg(unix)]
     if !cfg.memory.episodes_in_config {
@@ -2590,17 +2608,31 @@ pub fn ensure_episodes_dir(paths: &Paths, cfg: &Config) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn atomic_write(target: &Path, content: &str, private: bool, check_commit: &dyn Fn() -> Result<()>) -> Result<()> {
+/// Replaces a note or an episode. Inside `memory_root` it goes through the shared memory guard;
+/// outside it, only an explicit `episodes_root` outside `.agents` is allowed (via `safe_location`).
+pub(crate) fn write_memory(
+    memory_root: &Path,
+    episodes_root: Option<&Path>,
+    target: &Path,
+    content: &[u8],
+    private: bool,
+) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("path has no parent: {}", target.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("note.md");
-    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let tmp = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
+    if target.starts_with(memory_root) {
+        crate::fs_safe::memory_file(memory_root, target)?;
+    } else if let Some(ep_root) = episodes_root
+        && target.starts_with(ep_root)
+        && !ep_root.components().any(|c| c.as_os_str() == ".agents")
+    {
+        crate::fs_safe::safe_location(target)?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    } else {
+        bail!("outside the shared memory: {}", target.display());
+    }
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let tmp = parent.join(format!(".frag-mem-{nonce}.tmp"));
 
     let write_res = (|| -> Result<()> {
         let mut f = if private {
@@ -2613,12 +2645,12 @@ fn atomic_write(target: &Path, content: &str, private: bool, check_commit: &dyn 
                 .open(&tmp)
                 .with_context(|| format!("creating temp file {}", tmp.display()))?
         };
-        f.write_all(content.as_bytes())?;
+        f.write_all(content)?;
         f.flush()?;
         Ok(())
     })();
 
-    let publish = write_res.and_then(|()| check_commit()).and_then(|()| {
+    let publish = write_res.and_then(|()| {
         fs::rename(&tmp, target).with_context(|| format!("renaming temp file to {}", target.display()))
     });
     if let Err(err) = publish {
@@ -2645,6 +2677,40 @@ mod tests {
         let cfg = Config::default();
         let store = Store::open(&paths.db).unwrap();
         (dir, paths, cfg, store)
+    }
+
+    #[test]
+    fn notes_of_work_reach_the_folders_below_it_but_no_team_brief() {
+        let text = String::new;
+        let page = PageRow {
+            scope: "project:work".into(), tier: MemoryTier::Curated, path: text(), id: text(), title: text(), description: text(),
+            kind: text(), agent: text(), status: text(), pinned: false, is_index: false, salience: 0.0, modified_at: 0,
+            expires_at: None, origin_session: None, body: text(), workspace: text(), author: text(), confirmations: 0, verified_at: None,
+        };
+        let scope = |dir: &str| crate::memory::resolve_project(Path::new(dir), Path::new("/home/u"));
+        let (task, other) = (scope("/home/u/Work/flea"), scope("/home/u/Projects/flea"));
+        assert_eq!(compute_scope_mult("auto", &page, &[], Some(&task), false), Some(1.6));
+        assert_eq!(compute_scope_mult("auto", &page, &[], Some(&other), false), Some(0.35));
+        assert_eq!(compute_scope_mult("auto", &page, &[], Some(&task), true), None);
+    }
+
+    #[test]
+    fn writes_stay_inside_the_shared_memory() {
+        let (_dir, paths, cfg, store) = test_env();
+        assert_eq!(paths.memory_dir(), paths.home.join(".agents/memory"));
+        let req = |title: &str, scope: &str| WriteNoteReq {
+            title: title.into(), body: "body".into(), scope: scope.into(), kind: "fact".into(),
+            tags: vec!["ghp_1234567890abcdefghij1234".into()], ..Default::default()
+        };
+        let note = write_note(&store, &paths, &cfg, &req("ok", "global")).unwrap();
+        assert!(note.path.starts_with(paths.memory_dir()));
+        assert!(!fs::read_to_string(&note.path).unwrap().contains("ghp_"), "tags are scrubbed too");
+
+        let outside = paths.home.join(".agents/skills");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, paths.memory_dir().join("projects")).unwrap();
+        assert!(write_note(&store, &paths, &cfg, &req("no", "project:x")).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[test]
@@ -3371,14 +3437,25 @@ mod tests {
         );
 
         // Private atomic_write creates 0600 file.
-        let priv_path = paths.data_dir.join("memory/priv-test.md");
-        atomic_write(&priv_path, "secret\n", true, &|| Ok(())).unwrap();
+        let data_mem = paths.data_dir.join("memory");
+        let priv_path = data_mem.join("priv-test.md");
+        write_memory(&paths.memory_dir(), Some(&data_mem), &priv_path, b"secret\n", true).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        // Finding 2: sibling path outside memory_root under ~/.agents must be refused.
+        let evil = paths.home.join(".agents/skills/evil.md");
+        assert!(write_memory(&paths.memory_dir(), None, &evil, b"bad\n", false).is_err());
+        assert!(write_memory(&paths.memory_dir(), Some(&paths.home.join(".agents")), &evil, b"bad\n", false).is_err());
+        assert!(!evil.exists());
+        // Finding 6: 245-byte filename must not fail with ENAMETOOLONG on temp file.
+        let long_name = format!("{}.md", "a".repeat(242));
+        let long_path = paths.memory_dir().join(&long_name);
+        write_memory(&paths.memory_dir(), None, &long_path, b"ok\n", false).unwrap();
+        assert_eq!(fs::read(&long_path).unwrap(), b"ok\n");
     }
 
     #[test]
@@ -3627,11 +3704,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_workspace_uses_frag_workspace_env_not_config_active() {
+    fn auto_workspace_uses_only_the_frag_workspace_variable() {
         let mut cfg = Config::default();
-        cfg.workspaces.active = "config-active-ws".into();
         cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
-            name: "config-active-ws".into(),
+            name: "other-ws".into(),
             url: "https://a.example.test".into(),
             projects: vec!["other-repo".into()],
             ..Default::default()
@@ -3646,9 +3722,9 @@ mod tests {
         let proj = ProjectScope {
             slug: "this-repo".into(),
             keys: vec!["this-repo".into()],
+            ..Default::default()
         };
 
-        // Mutable cfg.workspaces.active must NOT bleed into auto resolution.
         assert!(resolve_auto_remote_names_with(&cfg, Some(&proj), None).is_empty());
         assert!(select_auto_remote_targets(&cfg, Some(&proj), None).is_empty());
 

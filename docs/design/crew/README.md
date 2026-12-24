@@ -1,28 +1,89 @@
-# Crew TUI design reference
+# Crew window: reference screens
 
-These screens are the agreed look of the crew list, dialogs and console. Build and review crew UI
-against them, not against a text description. They are frozen frames of the Claude design
-"frag TUI" (rows "frag Crew"), about 160x40 cells; `narrow` is 64 columns wide.
+The agreed look of the crew window (SPEC, "Crew window"). Compare every change of it with captures of the real
+TUI beside these screens. `<screen>.txt` is the content, 100 columns wide unless named; `<screen>.png` is the same
+screen with its colors (the terminal's 16 and the soft background of the user's messages, here of a warm dark theme).
+The interface is English; the messages are the user's.
 
-- `<screen>.png`: the look (colors, borders, spacing, emphasis).
-- `<screen>.txt`: the same content as text. `~` alone marks a fill: what follows is right-aligned,
-  or the line is a rule. `HDR`, `BODY`, `CARD`, `FOOT` name the region.
+The screens are what frag draws. After a change of the look write them again:
+
+```
+mkdir -p /tmp/screens
+COLORTERM=truecolor FRAG_SCREENS=/tmp/screens cargo test --offline --lib -- --ignored --exact tui::tests::crew::screens
+```
+
+Each file there holds the rows of one screen as runs of `[text, foreground, background, modifiers]`.
+
+## Conversation
 
 | Screen | Shows |
 |---|---|
-| `list` | session list, State column, a crew that needs you, the toast |
-| `new`, `preset`, `continue` | New session, saving a preset, continuing a native session |
-| `route`, `clarify`, `console`, `done` | Chat: routing, an answered question, a failed test, the report |
-| `question`, `approve`, `rate`, `approvals` | cards: question, approval, rate limit, `/approvals` picker |
-| `model`, `roles` | Roles tab with the model and the agent picker |
-| `plan`, `diff`, `git` | Plan tab, Diff tab with snapshots and in git mode |
-| `narrow` | the console in a narrow terminal |
+| `new` | New crew |
+| `works` | A role works |
+| `works-without-a-plan` | A role works without a plan |
+| `chat` | Answer |
+| `summary` | After long work |
+| `not-finished` | Something was not finished |
+| `later` | Not finished, after more messages |
+| `selected` | Chosen with ↑ |
+| `background` | Runs in the background |
+| `image` | Image and loaded skills |
+| `waiting` | Next message waits, an error |
+| `paused` | Paused |
 
-## Decisions that override the drawings
+## Questions
 
-- Crews have no token or time limit. Tokens (without cache reads) and time are plain figures.
-- Every figure, model and effort is live from the agent (see SPEC.md). The names drawn here are
-  samples.
-- Nothing resumes a native session; "Continue as crew" seeds the crew from frag's history.
-- Colors come from the 16 terminal colors in `src/tui/theme.rs`; the PNGs use Tokyo Night.
-- A notification toast is the desktop's `notify-send`, not a widget in the TUI.
+| Screen | Shows |
+|---|---|
+| `card-command` | Command |
+| `card-edit` | Files |
+| `card-skill` | Skill |
+| `card-network` | Network |
+| `card-refuse` | No, say why |
+| `cards` | More questions wait |
+| `card-long` | Long command |
+| `card-whole` | Long command after enter |
+| `card-quota` | Quota used up |
+| `card-quota-warning` | Quota nearly used up |
+| `card-rounds` | Three rounds |
+
+## Commands and mode
+
+| Screen | Shows |
+|---|---|
+| `commands` | / commands and skills |
+| `names` | @ skills and files |
+| `mode` | /mode |
+| `bypass` | Bypass asks first |
+| `usage` | /usage |
+| `context` | /context |
+
+## Details and changes
+
+| Screen | Shows |
+|---|---|
+| `detail-turn` | All of one message |
+| `detail-works` | A job at work |
+| `detail-job` | All of one job |
+| `detail-background` | Background output |
+| `changes` | Changes |
+| `diff` | Diff |
+| `undo` | Undo asks first |
+
+## Roles
+
+| Screen | Shows |
+|---|---|
+| `roles` | /roles |
+| `roles-change` | A change waits for the role |
+| `role-form` | Change a role |
+| `settings` | Settings, Crew |
+
+## Around the window
+
+| Screen | Shows |
+|---|---|
+| `list` | Session list |
+| `start` | New session with a crew |
+| `quit` | Closing frag |
+| `narrow` | Narrow, 50 columns |

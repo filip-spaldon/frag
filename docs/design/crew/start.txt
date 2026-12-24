@@ -1,0 +1,26 @@
+◆ frag   Active 1   Archived 0   Hidden 0   Trash 0                   Filter: all sessions    ? Keys
+
+╭─ Sessions ───────────────────────────────────────────────────────────────────────────────────────╮
+│   Session                Agents    Folder                         Turns    Tokens  Last active ▼ │
+│ ──────────────────────────────────────────────────────────────────────────────────────────────── │
+│ ▌ todo stranka  ◐ works        W   ~/app                              0       <1k  just now      │
+│                                                                                                  │
+│                                                                                                  │
+│         ╭─ New session ────────────────────────────────────────────────────────────────╮         │
+│         │                                                                              │         │
+│         │    Folder     /work/alpha ✗ does not exist                                   │         │
+│         │  ❯ Claude   new                                                              │         │
+│         │    Codex    new                                                              │         │
+│         │    Agy      new                                                              │         │
+│         │    Crew     new · default · auto                                             │         │
+│         │  Message (optional)                                                          │         │
+│         │  enter open   esc back   tab message   ctrl+] in the agent returns           │         │
+│         ╰──────────────────────────────────────────────────────────────────────────────╯         │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰─────────────────────────────────────────────────────────────────────────────────────── 1–1 of 1 ─╯
+enter Open  n New  x Stop  / Search  v Details  s Sort  f Filter  tab View  u Usage  q Quit

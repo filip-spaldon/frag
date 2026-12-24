@@ -1,598 +1,704 @@
-use super::{Answer, Applied, Driver, DriverEvent, RequestId, TurnInput, CONTROL_TIMEOUT, SHUTDOWN_GRACE, START_TIMEOUT, child_event};
-use super::process::Item;
-use super::rpc::Rpc;
-use super::super::model::Role;
-use crate::adapters::{HeadlessRequest, agy::{AcpSetup, AgyAdapter, acp_model_options}};
-use crate::config::{AgentCfg, Paths};
-use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+//! Antigravity Agent Client Protocol. Agy keeps background commands inside their turn.
+
+use super::*;
+use crate::adapters::agy::acp_options;
+use anyhow::bail;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
-use std::time::Duration;
+
+/// Bytes of an answer that are kept, from its end: there stands what came out of the work.
+const MAX_TEXT: usize = 64 * 1024;
+const MAX_TOOL_BYTES: usize = 128 * 1024;
+
+struct Permission {
+    raw_id: Value,
+    allow: Option<String>,
+    deny: Option<String>,
+    what: String,
+    native_permission: bool,
+    /// Asked by a subagent. Its refusal does not end the turn of the role.
+    subagent: bool,
+}
 
 #[derive(Default)]
 struct Tool {
-    edits: bool,
-    paths: BTreeSet<String>,
-    crew_name: Option<String>,
+    line: Option<String>,
+    files: BTreeSet<PathBuf>,
+    running: bool,
+    /// It ran, and then Agy asked whether it may.
+    waits: bool,
+    ended: bool,
+    exit_reported: bool,
 }
 
 pub(super) struct AgyDriver {
     rpc: Rpc,
     session: String,
-    effort: String,
-    config: Value,
-    context_window: Option<u64>,
-    context_used: Option<u64>,
-    preamble: Option<String>,
-    active: Option<(u64, Role)>,
-    interrupted: bool,
-    structured: bool,
+    cwd: PathBuf,
+    images: bool,
+    preamble: String,
+    active: Option<u64>,
+    /// The user stopped the turn, and Agy has not ended it yet.
+    cancelling: bool,
+    latest_usage: Option<Tokens>,
+    refused: bool,
+    refusal_reason: Option<String>,
     text: String,
+    /// The bytes that `text` has lost at its start.
+    lost: usize,
     progress: String,
-    image_prompts: bool,
-    events: VecDeque<DriverEvent>,
-    permissions: BTreeMap<String, (Value, Value, Value)>,
+    commands: Vec<AgentCommand>,
+    commands_seen: bool,
+    room: Room,
+    /// For its folders with skills, which its protocol does not list.
+    paths: Paths,
+    permissions: BTreeMap<RequestId, Permission>,
+    seen_requests: BTreeSet<RequestId>,
+    children: BTreeMap<String, String>,
+    invocation: Option<(String, String)>,
+    overlapping_children: bool,
+    named_child: bool,
     tools: BTreeMap<String, Tool>,
+    events: VecDeque<DriverEvent>,
 }
 
 impl AgyDriver {
-    pub fn launch(req: HeadlessRequest, cfg: &AgentCfg, paths: &Paths) -> Result<Self> {
-        let (mut command, setup) = AgyAdapter::new(paths.agy_root()).headless_command(&req, cfg)?;
-        Self::open(&mut command, setup, req.effort, req.resume.as_deref())
-    }
-
-    #[cfg(test)]
-    fn spawn(command: &mut Command, setup: AcpSetup, effort: String) -> Result<Self> { Self::open(command, setup, effort, None) }
-
-    fn open(command: &mut Command, setup: AcpSetup, effort: String, resume: Option<&str>) -> Result<Self> {
-        let mut rpc = Rpc::spawn(command, true)?;
+    pub fn launch(mut command: Command, role: &RoleStart<'_>, servers: RoleServers, paths: &Paths) -> Result<Self> {
+        ensure!(role.def.subagents, "Antigravity cannot switch its subagents off");
+        let mut rpc = Rpc::spawn(&mut command, true)?;
         let init = rpc.call("initialize", json!({
-            "protocolVersion":1,"clientCapabilities":{},
+            "protocolVersion":1, "clientCapabilities":{},
             "clientInfo":{"name":"frag","version":env!("CARGO_PKG_VERSION")},
-        }))?;
+        }), START_TIMEOUT)?;
         ensure!(init["protocolVersion"] == 1, "unsupported Antigravity ACP version");
-        // LIVE-CHECK: a disposable ACP session worked without MCP. Verify the stdio frag
-        // server and its env in an authenticated session before choosing a fallback.
-        let mut params = json!({"cwd":setup.cwd,"mcpServers":setup.mcp_servers});
-        let (result, session) = if let Some(id) = resume {
+
+        // Agy keeps the user's configured servers. Add the role server in this ACP session.
+        let crew = &servers.stdio(role)["frag-crew"];
+        let env: Vec<_> = crew["env"].as_object().into_iter().flatten()
+            .map(|(name, value)| json!({"name":name, "value":value})).collect();
+        let mut params = json!({
+            "cwd":role.cwd, "mcpServers":[{
+                "name":"frag-crew", "command":crew["command"], "args":crew["args"], "env":env,
+            }],
+        });
+        let (opened, session) = if let Some(id) = role.resume {
             ensure!(init["agentCapabilities"]["loadSession"] == true, "Antigravity cannot load a session");
             params["sessionId"] = json!(id);
-            rpc.replaying = true;
-            let result = rpc.call("session/load", params)?;
-            rpc.replaying = false;
-            (result, id.to_owned())
+            let opened = rpc.call_filter("session/load", params, START_TIMEOUT, |frame| {
+                frame.get("id").is_some() || frame["method"] != "session/update"
+                    || frame["params"]["sessionId"] != id
+                    || matches!(frame["params"]["update"]["sessionUpdate"].as_str(), Some("available_commands_update" | "usage_update"))
+            })?;
+            ensure!(opened.get("sessionId").is_none_or(|session| session == id),
+                "Antigravity loaded a different session");
+            (opened, id.to_owned())
         } else {
-            let result = rpc.call("session/new", params)?;
-            let session = result["sessionId"].as_str().context("Antigravity omitted the session id")?.to_owned();
-            (result, session)
+            let opened = rpc.call("session/new", params, START_TIMEOUT)?;
+            let id = nonempty(&opened["sessionId"]).context("Antigravity omitted the session id")?.to_owned();
+            (opened, id)
         };
+        ensure!(crate::adapters::valid_native_id(&session), "invalid Antigravity session id");
+        let mut config = opened["configOptions"].clone();
+        let options = acp_options(&role.def.model, &role.def.effort);
+        for &(key, value) in &options {
+            apply_option(&mut rpc, &session, &mut config, key, value)?;
+        }
+        for &(key, value) in &options {
+            ensure!(current_option(&config, key, value), "Antigravity reset {key} during configuration");
+        }
+        let events = VecDeque::from([DriverEvent::Ready { native_id: session.clone() }]);
         let mut driver = Self {
-            rpc, session, effort, config: result["configOptions"].clone(), context_window: None, context_used: None,
-            // A loaded session already has its instructions.
-            preamble: resume.is_none().then_some(setup.preamble), active: None, interrupted: false, structured: false,
-            image_prompts: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
-            text: String::new(), progress: String::new(), events: VecDeque::new(), permissions: BTreeMap::new(), tools: BTreeMap::new(),
+            rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
+            preamble: role.prompt.into(),
+            active: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
+            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), paths: paths.clone(), permissions: BTreeMap::new(),
+            seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
+            overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
         };
-        let mut options = setup.options;
-        // A default model without a thought-level selector cannot accept an effort.
-        if !options.iter().any(|(id, _)| *id == "model") && current(&driver.config, "thought_level").is_none() {
-            options.retain(|(id, _)| *id != "thought_level");
-        }
-        driver.set_options(&options, START_TIMEOUT)?;
-        driver.events.push_back(DriverEvent::Ready {
-            native_id: driver.session.clone(), model: current(&driver.config, "model").unwrap_or_default().into(),
-        });
+        driver.drain_ready()?;
         Ok(driver)
-    }
-
-    fn set_options(&mut self, options: &[(&str, String)], timeout: Duration) -> Result<()> {
-        for (id, value) in options {
-            if current(&self.config, id) == Some(value) { continue; }
-            let result = self.rpc.call_timeout("session/set_config_option", json!({
-                "sessionId":self.session,"configId":id,"value":value,
-            }), timeout)?;
-            self.config = result["configOptions"].clone();
-            ensure!(current(&self.config, id) == Some(value), "Antigravity did not apply {id}={value}");
-        }
-        for (id, value) in options {
-            ensure!(current(&self.config, id) == Some(value), "Antigravity reset {id} during configuration");
-        }
-        Ok(())
     }
 
     fn frame(&mut self, frame: Value) -> Result<()> {
         let params = &frame["params"];
-        if params["sessionId"].as_str().is_some_and(|id| id != self.session) {
-            if !frame["id"].is_null() { self.rpc.reject(&frame["id"], -32602, "Unexpected ACP session")?; }
+        match frame.get("method") {
+            Some(method) if frame.get("id").is_some() || method == "session/request_permission" => {
+                self.incoming_request(method, &frame["id"], params)
+            }
+            Some(method) if method == "session/update" && params["sessionId"] == self.session => {
+                self.update(&params["update"]);
+                Ok(())
+            }
+            None if self.active.is_some_and(|id| frame["id"] == id) => {
+                self.finish(&frame);
+                Ok(())
+            }
+            None if frame.get("id").is_some() => {
+                self.events.push_back(DriverEvent::ProtocolError("unexpected or repeated ACP reply".into()));
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn incoming_request(&mut self, method: &Value, raw_id: &Value, params: &Value) -> Result<()> {
+        let valid_id = raw_id.is_i64() || raw_id.is_u64() || nonempty(raw_id).is_some_and(|id| id.len() <= 256);
+        let id = if valid_id { raw_id.to_string() } else { "<missing ACP request id>".into() };
+        if self.seen_requests.contains(&id) || self.permissions.len() >= MAX_PENDING
+            || self.seen_requests.len() >= MAX_PENDING * 8
+        {
+            self.rpc.child.fail("duplicate or excessive ACP requests".into());
             return Ok(());
         }
-        match frame["method"].as_str() {
-            Some("session/update") if params["update"]["sessionUpdate"] == "usage_update" => {
-                self.context_window = params["update"]["size"].as_u64();
-                if self.active.is_some() {
-                    self.context_used = params["update"]["used"].as_u64();
-                }
-            }
-            Some("session/update") if self.active.is_some() => self.update(&params["update"]),
-            Some("session/request_permission") if !frame["id"].is_null() => {
-                if self.interrupted {
-                    return self.rpc.reply(&frame["id"], json!({"outcome":{"outcome":"cancelled"}}));
-                }
-                let call = &params["toolCall"];
-                let name = if call["rawInput"].is_object() {
-                    crew_mcp_name(call)
-                } else {
-                    call["toolCallId"].as_str().and_then(|id| self.tools.get(id))
-                        .and_then(|tool| tool.crew_name.as_deref())
-                };
-                if let Some((_, role)) = self.active
-                    && name.is_some_and(|name| crate::mcp::crew_allows_tool(role, name, false)
-                        || (role == Role::Coordinator && crate::mcp::crew_allows_tool(role, name, true)))
-                    && let Some(option) = permission_option(&params["options"], "allow_once")
-                {
-                    // This role's frag MCP endpoint still checks the driver, memory_pass and validates each call.
-                    return self.rpc.reply(&frame["id"], json!({"outcome":{"outcome":"selected","optionId":option}}));
-                }
-                let id = string(&frame["id"]);
-                self.permissions.insert(id.clone(), (frame["id"].clone(), params["options"].clone(), call["toolCallId"].clone()));
-                let bypass_sandbox = call["rawInput"]["BypassSandbox"].as_bool() == Some(true);
-                let (edit, edit_scope_unknown) = permission_edit(call);
-                let kind = if edit.is_some() {
-                    None
-                } else {
-                    match call["kind"].as_str() {
-                        Some("read" | "search") => Some(super::PermissionKind::Read),
-                        Some("execute") if !bypass_sandbox => Some(super::PermissionKind::Command),
-                        _ => None,
-                    }
-                };
-                let path = call["locations"][0]["path"].as_str()
-                    .or_else(|| (edit.is_some() || kind == Some(super::PermissionKind::Read)).then(|| {
-                        call["rawInput"]["Path"].as_str()
-                            .or_else(|| call["rawInput"]["path"].as_str())
-                            .or_else(|| call["rawInput"]["FilePath"].as_str())
-                            .or_else(|| call["rawInput"]["TargetFile"].as_str())
-                            .or_else(|| call["rawInput"]["SearchDirectory"].as_str())
-                    }).flatten())
-                    .map(str::to_owned);
-                let scope_unknown = edit_scope_unknown || (edit.is_some() && path.is_none());
-                let mut description = if let Some(edit) = edit.as_ref().filter(|e| e.patch.is_some() || e.text_edit.is_some()) {
-                    edit.tool.clone()
-                } else {
-                    let mut description = call["title"].as_str().unwrap_or("Antigravity tool approval").to_owned();
-                    if let Some(input) = call.get("rawInput").filter(|input| !input.is_null()) {
-                        describe_input(&mut description, &call["kind"], input);
-                    }
-                    description
-                };
-                if let Some(super::PermissionEdit { kind: Some(super::PatchKind::Move { destination }), .. }) = &edit
-                    && !description.contains(destination)
-                {
-                    description.push_str(&format!("\n→ {destination}"));
-                }
-                self.events.push_back(DriverEvent::Permission {
-                    id, description, path, edit, scope_unknown, kind,
-                });
-            }
-            Some(_) if !frame["id"].is_null() => {
-                self.rpc.reject(&frame["id"], -32601, "Unsupported ACP client operation")?;
-            }
-            None if self.active.is_some_and(|(id, _)| frame["id"] == id) => {
-                self.active = None;
-                self.permissions.clear();
-                let context_used = self.context_used.take();
-                let result = &frame["result"];
-                let usage = &result["usage"];
-                let new_input = input_tokens(usage);
-                if usage.is_object() {
-                    self.events.push_back(DriverEvent::Usage {
-                        input: new_input,
-                        cache_read: usage["cachedReadTokens"].as_u64(),
-                        output: usage["outputTokens"].as_u64(),
-                    });
-                }
-                let error = frame["error"]["message"].as_str();
-                let (mut text, progress) = (std::mem::take(&mut self.text), std::mem::take(&mut self.progress));
-                if text.trim().is_empty() { text = progress; }
-                if limited(&text) || error.is_some_and(limited) {
-                    let now = chrono::Utc::now().timestamp();
-                    let resets_at = error.and_then(|error| quota_reset(error, now))
-                        .or_else(|| quota_reset(&text, now));
-                    self.events.push_back(DriverEvent::RateLimited { resets_at });
-                } else if let Some(error) = error {
-                    self.events.push_back(DriverEvent::Exited { code: None, error: Some(error.into()) });
-                    return Ok(());
-                } else {
-                    // `session/prompt` usage sums `inputTokens` across every model call in a
-                    // multi-tool turn, so current context occupancy comes only from the latest
-                    // `usage_update.used`; when absent, leave context unknown (no fresh_session).
-                    self.events.push_back(DriverEvent::ContextUsage(super::ContextUsage::from_counts(
-                        context_used, self.context_window,
-                    )));
-                }
-                let structured = if self.structured { serde_json::from_str(&text).ok() } else { None };
-                self.events.push_back(DriverEvent::TurnDone { text: error.map(str::to_owned).unwrap_or(text), structured });
-            }
-            _ => {}
+        self.seen_requests.insert(id.clone());
+        if !params["sessionId"].is_null() && params["sessionId"] != self.session {
+            let reason = "Unexpected Antigravity session";
+            if valid_id { self.rpc.reject(raw_id, -32602, reason)?; }
+            self.events.push_back(DriverEvent::Refused { what: strings(method).into(), reason: reason.into() });
+            return Ok(());
         }
+        let tool = &params["toolCall"];
+        let same_session = params["sessionId"] == self.session;
+        let native_permission = method == "session/request_permission" && same_session;
+        let answer_to = if valid_id { raw_id } else { &Value::Null };
+        if self.active.is_none() || self.cancelling { return self.withdraw(answer_to, native_permission); }
+        let child = same_session.then(|| self.child_name(strings(&tool["toolCallId"]))).flatten();
+        let input = raw_input(tool);
+        let mut kind = if native_permission && valid_id { tool_kind(tool) } else { OwnedKind::Unknown };
+        let crew_tool = is_crew_tool(&kind)
+            || (native_permission && tool["name"] == "call_mcp_tool" && nonempty(&input["ServerName"]) == Some("frag-crew"));
+        let cwd = field_string(input, &["Cwd", "cwd"]).map_or_else(
+            || self.cwd.clone(), |cwd| self.cwd.join(cwd),
+        );
+        let bypass = input["BypassSandbox"] == true;
+        let note = if bypass {
+            // Escalations must reach the policy as unknown, with original command preserved.
+            kind = OwnedKind::Unknown;
+            command_line(tool).map(|line| format!("Agy requests bypassing its sandbox: {line}"))
+        } else if native_permission {
+            nonempty(&tool["title"]).map(str::to_owned)
+        } else {
+            Some(method.as_str().unwrap_or("Malformed ACP request method").to_owned())
+        };
+        let what = match &kind {
+            OwnedKind::Command(line) => line.as_str(),
+            _ => note.as_deref().unwrap_or("Antigravity tool"),
+        };
+        if child.is_some() && crew_tool {
+            if !answer_to.is_null() {
+                let deny = option(&params["options"], "reject_once");
+                let outcome = deny.map_or_else(cancelled, |id| json!({"outcome":{"outcome":"selected","optionId":id}}));
+                self.rpc.reply(answer_to, outcome)?;
+            }
+            self.events.push_back(DriverEvent::Refused { what: clipped_tail(what).to_owned(), reason: SUBAGENT_CREW_TOOL.into() });
+            return Ok(());
+        }
+        let permission = Permission {
+            raw_id: answer_to.clone(),
+            allow: option(&params["options"], "allow_once"), deny: option(&params["options"], "reject_once"),
+            what: clipped_tail(what).to_owned(), native_permission, subagent: child.is_some(),
+        };
+        self.permissions.insert(id.clone(), permission);
+        let request = request(kind, &cwd, note.as_deref(), child.as_deref());
+        self.events.push_back(DriverEvent::Request { id, request, escalated: false });
         Ok(())
+    }
+
+    /// Answers a request that nobody will decide.
+    fn withdraw(&mut self, raw_id: &Value, native_permission: bool) -> Result<()> {
+        if raw_id.is_null() { return Ok(()); }
+        if native_permission { return self.rpc.reply(raw_id, cancelled()); }
+        self.rpc.reject(raw_id, -32601, "ACP request cancelled")
+    }
+
+    /// The text since the last tool, or its end with a word about the rest.
+    fn take_text(&mut self) -> String {
+        let text = std::mem::take(&mut self.text);
+        match std::mem::take(&mut self.lost) {
+            0 => text,
+            lost => format!("[frag left out the first {lost} bytes of this answer]\n{text}"),
+        }
+    }
+
+    fn child_name(&mut self, tool_id: &str) -> Option<String> {
+        let (id, _) = tool_id.split_once(":call_")?;
+        if !crate::adapters::valid_native_id(id) || id == self.session { return None; }
+        if let Some(name) = self.children.get(id) { return Some(name.clone()); }
+        let name = match &self.invocation {
+            Some((_, name)) if !self.overlapping_children && !self.named_child => {
+                self.named_child = true;
+                name.clone()
+            }
+            _ => id.to_owned(),
+        };
+        if self.children.len() < MAX_PENDING {
+            self.children.insert(id.into(), name.clone());
+        }
+        self.events.push_back(DriverEvent::SubagentStarted { native_id: id.into(), name: name.clone() });
+        Some(name)
     }
 
     fn update(&mut self, update: &Value) {
         match update["sessionUpdate"].as_str() {
-            Some("agent_message_chunk") => {
+            Some("agent_message_chunk") if self.active.is_some() => {
                 if let Some(text) = update["content"]["text"].as_str() {
                     self.text.push_str(text);
+                    let excess = self.text.ceil_char_boundary(self.text.len().saturating_sub(MAX_TEXT));
+                    self.text.drain(..excess);
+                    self.lost += excess;
                     self.events.push_back(DriverEvent::TextDelta(text.into()));
-                } else if let Some(block) = update.get("content") {
-                    self.events.push_back(DriverEvent::Message(block.to_string()));
                 }
             }
-            Some("agent_thought_chunk") => {
+            Some("agent_thought_chunk") if self.active.is_some() => {
                 if let Some(text) = update["content"]["text"].as_str() {
                     self.events.push_back(DriverEvent::Thinking(text.into()));
                 }
             }
+            Some("available_commands_update") => {
+                self.commands_seen = true;
+                self.commands = rows(&update["availableCommands"]).take(MAX_PENDING)
+                    .filter_map(|row| row["name"].as_str().map(bare).filter(|name| !name.is_empty() && name.len() <= 256)
+                        .map(|name| AgentCommand { name: name.into(), about: clipped_tail(strings(&row["description"])).into() }))
+                    .collect();
+            }
+            Some("usage_update") => {
+                self.events.extend(self.room.fills(update["used"].as_u64(), update["size"].as_u64()));
+                if self.active.is_some() && let Some(sample) = usage(&update["_meta"]["antigravity"]["turnUsage"]) {
+                    self.latest_usage = Some(sample);
+                }
+            }
+            Some("plan") if self.active.is_some() => self.events.push_back(plan(&update["entries"], "content")),
+            Some("compaction_update") => match update["status"].as_str() {
+                Some("in_progress") => self.room.begins(),
+                Some("completed") => self.events.push_back(self.room.made()),
+                _ => {}
+            },
             Some("tool_call" | "tool_call_update") => self.tool(update),
             _ => {}
         }
     }
 
     fn tool(&mut self, update: &Value) {
-        let Some(id) = update["toolCallId"].as_str() else { return };
-        let tool = self.tools.entry(id.into()).or_insert_with(|| {
-            // Previous message chunks were delivered before this call. They are the reply only
-            // when the turn ends without more text.
-            let text = std::mem::take(&mut self.text);
-            if !text.trim().is_empty() { self.progress = text; }
-            let name = update["title"].as_str().or_else(|| update["kind"].as_str()).unwrap_or("ACP tool");
-            self.events.push_back(DriverEvent::ToolStart {
-                id: id.into(), name: name.into(), parent: None,
-                summary: update.get("rawInput").map_or_else(|| update.to_string(), string),
-            });
-            Tool::default()
-        });
-        if let Some(name) = crew_mcp_name(update) { tool.crew_name = Some(name.into()); }
-        // LIVE-CHECK: Phase 0 hit quota before an ACP edit. Treat vendor paths as
-        // observations with no preimage until authenticated diff events are verified.
-        tool.edits |= matches!(update["kind"].as_str(), Some("edit" | "delete" | "move"));
-        if tool.edits {
-            tool.paths.extend(update["locations"].as_array().into_iter().flatten()
-                .filter_map(|location| location["path"].as_str().map(str::to_owned)));
-        }
-        for block in update["content"].as_array().into_iter().flatten() {
-            if block["type"] == "diff" && let Some(path) = block["path"].as_str() {
-                tool.paths.insert(path.into());
+        let Some(id) = nonempty(&update["toolCallId"]).filter(|id| id.len() <= 256) else {
+            self.events.push_back(DriverEvent::ProtocolError("ACP tool update omitted a valid id".into()));
+            return;
+        };
+        self.child_name(id);
+        let name = nonempty(&update["name"]).or_else(|| nonempty(&update["title"])).unwrap_or("ACP tool");
+        if name == "invoke_subagent" && update["status"] == "in_progress" && self.active.is_some() {
+            let other = self.invocation.as_ref().is_some_and(|(active, _)| active != id);
+            if other && !self.named_child {
+                self.overlapping_children = true;
+            } else if other || self.invocation.is_none() {
+                let name = nonempty(&raw_input(update)["Role"]).unwrap_or("Antigravity subagent");
+                self.invocation = Some((id.into(), clipped_tail(name).into()));
+                self.named_child = false;
             }
         }
-        for value in ["content", "rawOutput"].iter().filter_map(|key| update.get(key)) {
-            let text = string(value);
-            self.events.push_back(DriverEvent::ToolOutputDelta { id: id.into(), text: format!("{text}\n") });
+        let completed = matches!(update["status"].as_str(), Some("completed" | "failed"));
+        if !self.tools.contains_key(id) && self.tools.len() >= MAX_PENDING {
+            let finished = self.tools.iter().find(|(_, tool)| tool.ended && !tool.running).map(|(id, _)| id.clone());
+            if let Some(finished) = finished { self.tools.remove(&finished); }
+            else {
+                self.rpc.child.fail("too many pending ACP tools".into());
+                return;
+            }
         }
-        if matches!(update["status"].as_str(), Some("completed" | "failed")) {
-            let tool = self.tools.remove(id).expect("ACP tool just inserted");
-            let ok = update["status"] == "completed";
-            self.events.push_back(DriverEvent::ToolEnd {
-                id: id.into(), ok, summary: update.to_string(),
+        if !self.tools.contains_key(id) {
+            if self.active.is_some() && !self.text.trim().is_empty() { self.progress = self.take_text(); }
+            let name = match tool_kind(update) {
+                OwnedKind::Tool { server, name } => mcp_tool(&server, &name),
+                _ => name.to_owned(),
+            };
+            self.events.push_back(DriverEvent::ToolStart {
+                id: id.into(), name: clipped_tail(&name).into(), summary: clipped_tail(strings(&update["title"])).into(),
             });
+        }
+        let tool = self.tools.entry(id.into()).or_default();
+        if let Some(line) = command_line(update) {
+            if line.len() > MAX_TOOL_BYTES {
+                self.rpc.child.fail("ACP command exceeds retained tool limit".into());
+                return;
+            }
+            tool.line = Some(line.into());
+        }
+        tool.files.extend(edit_paths(update));
+        if tool.files.iter().map(|path| path.as_os_str().len()).sum::<usize>() > MAX_TOOL_BYTES
+            || tool.files.len() > MAX_PENDING
+        {
+            self.rpc.child.fail("ACP tool file list exceeds retained limit".into());
+            return;
+        }
+        if !completed {
+            // Pending: the command waits for permission. Agy may have said before that it runs: it is the same task then.
+            let running = match update["status"].as_str() {
+                Some("in_progress") => tool.line.is_some() && !tool.ended,
+                _ => tool.running,
+            };
+            match update["status"].as_str() {
+                Some("in_progress") => tool.waits = false,
+                Some("pending") => tool.waits = tool.running,
+                _ => {}
+            }
+            if std::mem::replace(&mut tool.running, running) != running {
+                self.events.push_back(DriverEvent::BackgroundChanged);
+            }
+            return;
+        }
+
+        let ok = update["status"] == "completed";
+        let output = &update["rawOutput"];
+        let tail = nonempty(&output["output"]).unwrap_or_else(|| strings(output));
+        if !tool.ended {
+            tool.ended = true;
+            self.events.push_back(DriverEvent::ToolEnd { id: id.into(), ok, summary: clipped_tail(tail).into() });
             if ok {
-                self.events.extend(tool.paths.into_iter().map(|path| DriverEvent::FileChange { tool_id: Some(id.into()),
-                    path, added: 0, removed: 0, patch: None, kind: None,
+                self.events.extend(std::mem::take(&mut tool.files).into_iter().map(|path| DriverEvent::FileChange {
+                    path: path.to_string_lossy().into_owned(), content: None,
                 }));
             }
         }
-    }
-}
-
-/// Adds what the title leaves out: summary and folder first for multi-line commands,
-/// omitting internal harness timing fields; raw JSON only for other tools.
-fn describe_input(description: &mut String, kind: &Value, input: &Value) {
-    let field = |names: &[&'static str]| names.iter().find_map(|&name|
-        input[name].as_str().filter(|text| !text.is_empty()).map(|text| (name, text)));
-    let command = (kind == "execute").then(|| field(&["CommandLine", "commandLine", "command"])).flatten();
-    let Some((command_key, command)) = command else {
-        description.push_str(&format!("\n{input}"));
-        return;
-    };
-    let folder = field(&["Cwd", "cwd"]);
-    let summary = field(&["toolSummary", "toolAction"]);
-    let mut extras = Vec::new();
-    for (name, value) in input.as_object().into_iter().flatten() {
-        if name == command_key
-            || folder.is_some_and(|(key, _)| name == key)
-            || summary.is_some_and(|(key, _)| name == key)
-            || value.is_null()
-            || matches!(name.as_str(), "WaitMsBeforeAsync" | "NotificationTimeoutSeconds")
-            || matches!(name.as_str(), "BypassSandbox" | "IsDaemon") && value.as_bool() == Some(false)
-        { continue; }
-        let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-        extras.push(format!("{name}: {value}"));
-    }
-    if command.contains('\n') {
-        let mut head = Vec::new();
-        let trimmed = description.trim().trim_end_matches("...").trim_end_matches('…').trim();
-        let title_is_command = description.trim() == command.trim()
-            || (!trimmed.is_empty() && command.starts_with(trimmed))
-            || description == "Antigravity tool approval";
-        if let Some((_, summary)) = summary {
-            head.push(summary.to_owned());
-            if !title_is_command && !summary.contains(description.as_str()) {
-                head.push(description.clone());
-            }
-        } else if !title_is_command {
-            head.push(description.clone());
+        // It never ran.
+        if std::mem::take(&mut tool.waits) && !ok {
+            tool.running = false;
+            self.events.push_back(DriverEvent::BackgroundChanged);
         }
-        if let Some((_, folder)) = folder {
-            head.push(format!("in {folder}"));
+        // A failed update can precede the output. Keep its task until the output or the prompt reply.
+        if tool.running && (ok || !output.is_null()) && let Some(line) = &tool.line {
+            tool.running = false;
+            let exit = output["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok());
+            let ok = (!self.cancelling).then_some(ok);
+            tool.exit_reported = exit.is_some() || self.cancelling;
+            self.events.push_back(DriverEvent::TaskFinished { id: id.into(), line: line.clone(), ok,
+                exit: exit.filter(|_| !self.cancelling), tail: crate::crew::db::task_tail(tail).into() });
+            self.events.push_back(DriverEvent::BackgroundChanged);
         }
-        head.extend(extras);
-        if head.is_empty() {
-            *description = command.to_owned();
-        } else {
-            *description = format!("{}\n\n{command}", head.join("\n"));
-        }
-        return;
-    }
-    if let Some((_, summary)) = summary
-        && !description.contains(summary)
-    {
-        if description.trim() == command.trim() || description == "Antigravity tool approval" {
-            *description = format!("{summary}\n{command}");
-        } else {
-            description.push_str(&format!("\n{summary}"));
-        }
-    }
-    if !description.contains(command) { description.push_str(&format!("\n{command}")); }
-    if let Some((_, folder)) = folder { description.push_str(&format!("\nin {folder}")); }
-    for extra in extras {
-        description.push_str(&format!("\n{extra}"));
-    }
-}
-
-fn permission_edit(call: &Value) -> (Option<super::PermissionEdit>, bool) {
-    let Some(call_kind) = call["kind"].as_str().filter(|k| matches!(*k, "edit" | "delete" | "move")) else {
-        return (None, false);
-    };
-    let input = &call["rawInput"];
-    let tool = call["name"].as_str().unwrap_or(match call_kind {
-        "delete" => "Delete",
-        "move" => "Move",
-        _ => "Edit",
-    }).to_owned();
-    let (patch_kind, scope_unknown) = match call_kind {
-        "delete" => (Some(super::PatchKind::Delete), false),
-        "move" => {
-            let dest = ["Destination", "destination", "NewPath", "newPath", "To", "to"]
-                .iter().find_map(|key| input[key].as_str().filter(|s| !s.is_empty()));
-            match dest {
-                Some(destination) => (Some(super::PatchKind::Move { destination: destination.to_owned() }), false),
-                None => (None, true),
-            }
-        }
-        _ => {
-            let is_add = tool == "write_file" && input["Overwrite"] != true && input["Append"] != true;
-            (Some(if is_add { super::PatchKind::Add } else { super::PatchKind::Update }), false)
-        }
-    };
-    let mut text_edit = None;
-    let mut patch = None;
-    if call_kind == "edit" {
-        if let (Some(old), Some(new)) = (input["Target"].as_str(), input["Replacement"].as_str()) {
-            text_edit = Some(super::TextEdit { old: old.to_owned(), new: new.to_owned() });
-        } else if let Some(edits) = input["Edits"].as_array().filter(|list| !list.is_empty()) {
-            if edits.len() == 1
-                && let (Some(old), Some(new)) = (edits[0]["Target"].as_str(), edits[0]["Replacement"].as_str())
-            {
-                text_edit = Some(super::TextEdit { old: old.to_owned(), new: new.to_owned() });
-            } else {
-                let mut hunks = Vec::new();
-                for item in edits {
-                    if let (Some(old), Some(new)) = (item["Target"].as_str(), item["Replacement"].as_str()) {
-                        if !hunks.is_empty() { hunks.push("@@".to_owned()); }
-                        hunks.extend(old.split_terminator('\n').map(|line| format!("-{line}")));
-                        hunks.extend(new.split_terminator('\n').map(|line| format!("+{line}")));
-                    }
-                }
-                if !hunks.is_empty() { patch = Some(hunks.join("\n")); }
-            }
-        } else if let Some(content) = input["Content"].as_str() {
-            let lines = content.split_terminator('\n').map(|line| format!("+{line}")).collect::<Vec<_>>();
-            if !lines.is_empty() { patch = Some(lines.join("\n")); }
-        } else if let Some(blocks) = call["content"].as_array() {
-            for block in blocks {
-                if block["type"] == "diff" {
-                    if let Some(diff) = block["diff"].as_str().filter(|s| !s.is_empty()) {
-                        patch = Some(diff.to_owned());
-                        break;
-                    }
-                    if let (Some(old), Some(new)) = (block["oldText"].as_str(), block["newText"].as_str()) {
-                        text_edit = Some(super::TextEdit { old: old.to_owned(), new: new.to_owned() });
-                        break;
-                    }
-                    if let Some(new) = block["newText"].as_str().filter(|s| !s.is_empty()) {
-                        patch = Some(new.split_terminator('\n').map(|line| format!("+{line}")).collect::<Vec<_>>().join("\n"));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    (Some(super::PermissionEdit { tool, patch, kind: patch_kind, text_edit }), scope_unknown)
-}
-
-fn crew_mcp_name(call: &Value) -> Option<&str> {
-    let input = &call["rawInput"];
-    let name = input["ToolName"].as_str()?;
-    let is_mcp = call["name"] == "call_mcp_tool"
-        || call["title"].as_str().and_then(|title| title.strip_prefix("MCP Tool ")) == Some(name);
-    (is_mcp && input["ServerName"] == "frag").then_some(name)
-}
-
-fn permission_option<'a>(options: &'a Value, kind: &str) -> Option<&'a str> {
-    options.as_array()?.iter().find(|row| row["kind"] == kind)?["optionId"].as_str()
-}
-
-fn current<'a>(config: &'a Value, id: &str) -> Option<&'a str> {
-    config.as_array()?.iter().find(|row| row["id"] == id)?["currentValue"].as_str()
-}
-
-fn limited(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    ["individual quota reached", "quota exhausted", "exhausted your quota", "usage limit reached", "rate limit exceeded"]
-        .iter().any(|needle| lower.contains(needle))
-}
-
-fn quota_reset(text: &str, now: i64) -> Option<i64> {
-    use std::sync::LazyLock;
-    static PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
-        r"(?i)\b(?:will reset|resets?) in\s+"
-    ).expect("valid quota reset regex"));
-    let mut rest = &text[PREFIX.find(text)?.end()..];
-    let mut reset = now;
-    let mut matched = false;
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-        if let Some(after_and) = rest.get(..3).filter(|p| p.eq_ignore_ascii_case("and"))
-            .and_then(|_| rest.get(3..))
-            .filter(|tail| tail.starts_with(char::is_whitespace))
+        // A cancelled tool may first report failure and send its actual exit code in the next update.
+        if !tool.exit_reported
+            && let Some(line) = &tool.line
+            && let Some(exit) = output["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok())
         {
-            rest = after_and.trim_start();
+            tool.exit_reported = true;
+            self.events.push_back(DriverEvent::CommandEnd { line: line.clone(), exit, tail: clipped_tail(tail).into() });
         }
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 { break; }
-        let number = rest[..digits].parse::<i64>().ok()?;
-        let after_num = rest[digits..].trim_start();
-        let letters = after_num.bytes().take_while(u8::is_ascii_alphabetic).count();
-        if letters == 0 { break; }
-        let seconds = match after_num[..letters].to_ascii_lowercase().as_str() {
-            "d" | "day" | "days" => 86400,
-            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
-            "m" | "min" | "mins" | "minute" | "minutes" => 60,
-            "s" | "sec" | "secs" | "second" | "seconds" => 1,
-            _ if matched => break,
-            _ => return None,
-        };
-        reset = reset.checked_add(number.checked_mul(seconds)?)?;
-        matched = true;
-        rest = &after_num[letters..];
     }
-    matched.then_some(reset)
-}
 
-fn string(value: &Value) -> String { value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()) }
+    fn finish(&mut self, frame: &Value) {
+        self.active = None;
+        self.rpc.child.set_deadline(None);
+        self.events.extend(std::mem::take(&mut self.permissions).into_keys()
+            .map(|id| DriverEvent::PermissionCancelled { id }));
+        let result = &frame["result"];
+        let sample = self.latest_usage.take();
+        if let Some(tokens) = usage(&result["usage"]).or(sample) {
+            self.events.push_back(tokens.into());
+        }
+        let error = (!frame["error"].is_null()).then(|| {
+            frame["error"]["message"].as_str().filter(|msg| !msg.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| {
+                match frame["error"]["code"].as_i64() {
+                    Some(code) => format!("Antigravity ACP error {code}"),
+                    None => "Antigravity ACP turn failed".into(),
+                }
+            })
+        });
+        if let Some(error) = error.as_deref().filter(|error| limits::limited(error)) {
+            let resets_at = limits::reset_in(error, chrono::Utc::now().timestamp());
+            self.events.push_back(DriverEvent::RateLimited { resets_at });
+        } else if let Some(error) = error.as_deref() {
+            self.events.push_back(DriverEvent::ProtocolError(clipped_tail(error).into()));
+        }
+        let text = self.take_text();
+        let progress = std::mem::take(&mut self.progress);
+        let text = if let Some(error) = error.as_deref() { clipped_tail(error).into() }
+            else if text.trim().is_empty() { progress }
+            else { text };
+        let refused = std::mem::take(&mut self.refused) || result["stopReason"] == "refusal";
+        // Agy runs no command after its turn, also when it does not say how one ended.
+        let cut = std::mem::take(&mut self.cancelling) || error.is_some() || result["stopReason"] == "cancelled";
+        for (id, tool) in self.tools.iter_mut().filter(|(_, tool)| tool.running) {
+            tool.running = false;
+            // Without a word about its end nobody knows what came of it.
+            if !tool.ended {
+                self.events.push_back(DriverEvent::BackgroundChanged);
+            } else if let Some(line) = &tool.line {
+                self.events.push_back(DriverEvent::TaskFinished { id: id.clone(), line: line.clone(),
+                    ok: (!cut).then_some(false), exit: None, tail: String::new() });
+            }
+        }
+        self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
+    }
 
-/// New input tokens (excluding cache reads) reported in an ACP `session/prompt` `usage`.
-///
-/// When `totalTokens` equals `inputTokens + outputTokens`, cache reads are already inside
-/// `inputTokens` and are subtracted for consumption reporting; otherwise `inputTokens` is taken as is.
-fn input_tokens(usage: &Value) -> Option<u64> {
-    let input = usage["inputTokens"].as_u64()?;
-    let cached = usage["cachedReadTokens"].as_u64().unwrap_or_default();
-    let total = usage["totalTokens"].as_u64();
-    let sum = input.saturating_add(usage["outputTokens"].as_u64().unwrap_or_default());
-    if total == Some(sum) {
-        Some(input.saturating_sub(cached))
-    } else {
-        Some(input)
+    fn knows(&self, name: &str) -> bool { self.commands.iter().any(|command| command.name == name) }
+
+    fn skills(&self) -> crate::crew::commands::Found { crate::crew::commands::skill_files(&self.paths, AgentKind::Agy, &self.cwd) }
+
+    fn drain_ready(&mut self) -> Result<()> {
+        for _ in 0..MAX_PENDING {
+            match self.rpc.poll() {
+                Some(Item::Json(frame)) => self.frame(frame)?,
+                Some(other) => {
+                    self.events.extend(child_event(other));
+                    break;
+                }
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn prompt(&mut self, text: &str, images: &[PathBuf]) -> Result<()> {
+        ensure!(self.active.is_none(), "Antigravity turn is already active");
+        ensure!(self.permissions.is_empty(), "Antigravity has pending permission requests");
+        ensure!(images.is_empty() || self.images, "Antigravity takes no images");
+        let mut prompt = vec![json!({"type":"text","text":text})];
+        for image in images {
+            let (mime, data) = images::data(image)?;
+            prompt.push(json!({"type":"image","mimeType":mime,"data":data}));
+        }
+        self.active = Some(self.rpc.request("session/prompt", json!({"sessionId":self.session, "prompt":prompt}))?);
+        self.seen_requests.clear();
+        self.invocation = None;
+        self.overlapping_children = false;
+        self.named_child = false;
+        self.refused = false;
+        self.events.push_back(DriverEvent::TurnStarted);
+        Ok(())
     }
 }
 
 impl Driver for AgyDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
-        ensure!(self.active.is_none(), "Antigravity turn is already active");
-        ensure!(turn.images.is_empty() || self.image_prompts, "Antigravity did not advertise image prompts");
-        // LIVE-CHECK: Phase 0 used prompt text. Agy advertised a vendor-specific
-        // _meta systemPrompt extension but its request shape and behavior are unverified.
-        let text = match self.preamble.as_deref() {
-            Some(preamble) if !preamble.is_empty() => format!("{preamble}\n\n{}", turn.text),
-            _ => turn.text,
-        };
-        let mut prompt = vec![json!({"type":"text","text":text})];
-        for path in &turn.images {
-            let (mime, data) = crate::crew::images::data(path)?;
-            prompt.push(json!({"type":"image","mimeType":mime,"data":data}));
-        }
-        let id = self.rpc.request("session/prompt", json!({
-            "sessionId":self.session,"prompt":prompt,
-        }))?;
-        self.preamble = None;
-        self.active = Some((id, turn.role));
-        self.context_used = None;
-        self.interrupted = false;
-        self.structured = turn.output_schema.is_some();
-        self.tools.clear();
+        let refusal = self.refusal_reason.as_ref().map(|reason| format!("Previous permission refused: {reason}"));
+        let text = prefaced([&self.preamble, refusal.as_deref().unwrap_or_default()], &turn.text);
+        self.prompt(&text, &turn.images)?;
+        self.preamble.clear();
+        self.refusal_reason = None;
         Ok(())
     }
-
-    fn steer(&mut self, _: &str) -> Result<bool> { Ok(false) }
 
     fn interrupt(&mut self) -> Result<()> {
-        if self.active.is_some() && !self.interrupted {
-            for (id, _, _) in self.permissions.values() {
-                self.rpc.reply(id, json!({"outcome":{"outcome":"cancelled"}}))?;
-            }
-            self.permissions.clear();
-            // LIVE-CHECK: verify cancel leads to a prompt response during inference.
+        for (id, permission) in std::mem::take(&mut self.permissions) {
+            self.withdraw(&permission.raw_id, permission.native_permission)?;
+            self.events.push_back(DriverEvent::PermissionCancelled { id });
+        }
+        if self.active.is_some() && !self.cancelling {
+            // The user ends this turn, so its refusals are no news for the next one.
+            self.refused = false;
+            self.refusal_reason = None;
+            self.cancelling = true;
             self.rpc.notify("session/cancel", json!({"sessionId":self.session}))?;
-            self.interrupted = true;
+            self.rpc.child.set_deadline(Some(Instant::now() + CONTROL_TIMEOUT));
         }
         Ok(())
     }
 
-    fn edit_tool_id(&self, request: &str) -> Option<&str> {
-        self.permissions.get(request)?.2.as_str()
-    }
-
-    fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> {
-        let (raw_id, options, _) = self.permissions.get(&id).context("unknown ACP permission request")?;
-        let Answer::Permission(granted) = answer else { bail!("Antigravity needs a permission decision"); };
-        let kind = if granted { "allow_once" } else { "reject_once" };
-        let outcome = match permission_option(options, kind) {
-            Some(id) => json!({"outcome":"selected","optionId":id}),
-            None if granted => bail!("Antigravity did not offer a one-time approval"),
-            None => json!({"outcome":"cancelled"}),
+    fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
+        let Some(permission) = self.permissions.get(id) else {
+            let error = "unknown or answered ACP permission request";
+            self.events.push_back(DriverEvent::ProtocolError(error.into()));
+            bail!("{error}");
         };
-        self.rpc.child.ensure_running()?;
-        self.rpc.reply(raw_id, json!({"outcome":outcome}))?;
-        self.permissions.remove(&id);
+        let denial = match decision {
+            Decision::Allow => None,
+            Decision::Deny { reason } => Some(reason),
+            // Antigravity has neither a sandbox nor a check of its own.
+            Decision::Ask | Decision::Agent => return Ok(Decided::Card),
+        };
+        let impossible = denial.is_none() && (permission.raw_id.is_null() || !permission.native_permission || permission.allow.is_none());
+        let reply = if permission.raw_id.is_null() {
+            self.events.push_back(DriverEvent::ProtocolError("cannot reply to ACP request without a valid id".into()));
+            Ok(())
+        } else if !permission.native_permission {
+            if denial.is_none() {
+                self.events.push_back(DriverEvent::ProtocolError("cannot approve unsupported ACP request".into()));
+            }
+            self.rpc.reject(&permission.raw_id, -32601, denial.as_deref().unwrap_or("unsupported ACP request method"))
+        } else {
+            let option = if denial.is_some() { permission.deny.as_deref() } else { permission.allow.as_deref() };
+            if denial.is_none() && option.is_none() {
+                self.events.push_back(DriverEvent::ProtocolError("Antigravity did not offer a one-time approval".into()));
+            }
+            let outcome = option.map_or_else(cancelled, |id| json!({"outcome":{"outcome":"selected","optionId":id}}));
+            self.rpc.reply(&permission.raw_id, outcome)
+        };
+        reply?;
+        let what = permission.what.clone();
+        let ends_turn = permission.native_permission && !permission.subagent;
+        self.permissions.remove(id);
+        if let Some(reason) = denial {
+            if ends_turn {
+                self.refused = true;
+                let previous = self.refusal_reason.get_or_insert_with(String::new);
+                if !previous.is_empty() { previous.push('\n'); }
+                previous.push_str(&reason);
+                *previous = clipped_tail(previous).into();
+            }
+            self.events.push_back(DriverEvent::Refused { what, reason });
+        }
+        Ok(if impossible { Decided::Refused } else { Decided::Answered })
+    }
+
+    fn set_mode(&mut self, _: Mode) -> Result<Applied> { Ok(Applied::Now) }
+
+    fn background(&mut self) -> Result<Vec<BackgroundTask>> {
+        Ok(self.tools.iter().filter(|(id, tool)| tool.running || ending(&self.events, id)).filter_map(|(id, tool)| {
+            Some(BackgroundTask { id: id.clone(), title: tool.line.clone()?, running: true, ok: None })
+        }).collect())
+    }
+
+    fn stop_background(&mut self, id: &str, _: Duration) -> Result<()> {
+        // Nothing of a turn is left when it has ended, and only commands that have ended are forgotten.
+        if self.active.is_none() || self.tools.get(id).is_none_or(|tool| !tool.running) { return Ok(()); }
+        self.interrupt()
+    }
+
+    fn commands(&mut self) -> Result<Vec<AgentCommand>> {
+        self.drain_ready()?;
+        // Until then nobody knows what else there is.
+        if !self.commands_seen { return Ok(self.commands.clone()); }
+        let mut list = self.commands.clone();
+        list.extend(self.skills().into_iter().filter(|(name, _)| !self.knows(name)).map(|(_, (skill, _))| skill));
+        Ok(list)
+    }
+
+    fn check_command(&mut self, name: &str) -> Result<()> {
+        self.drain_ready()?;
+        ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid Antigravity command");
+        if self.commands_seen || !self.commands.is_empty() {
+            ensure!(self.knows(name) || self.skills().contains_key(name), "unknown Antigravity command");
+        }
         Ok(())
     }
 
-    fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied> {
-        ensure!(self.active.is_none(), "Antigravity configuration requires an idle session");
-        crate::adapters::validate_model_effort(Some(model), effort)?;
-        let effort = effort.unwrap_or(&self.effort).to_owned();
-        let options = acp_model_options(model, &effort);
-        if options.iter().any(|(id, model)| *id == "model" && current(&self.config, id) != Some(model)) {
-            self.context_window = None;
-            self.context_used = None;
-        }
-        self.set_options(&options, CONTROL_TIMEOUT)?;
-        self.effort = effort;
-        Ok(Applied::Now)
+    fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
+        self.check_command(name)?;
+        let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
+        let skill = if self.knows(name) { None } else { self.skills().remove(name) };
+        let Some((_, file)) = skill else { return self.prompt(&text, &[]) };
+        let note = format!("The user calls the skill \"{name}\". Read {} first and do what it says.", file.display());
+        self.prompt(&prefaced([&self.preamble, &note], &text), &[])?;
+        self.preamble.clear();
+        Ok(())
     }
 
     fn native_id(&self) -> Option<&str> { Some(&self.session) }
 
     fn poll(&mut self) -> Result<Option<DriverEvent>> {
-        while self.events.is_empty() {
+        for _ in 0..MAX_PENDING {
+            if let Some(event) = self.events.pop_front() { return Ok(Some(event)); }
             match self.rpc.poll() {
                 Some(Item::Json(frame)) => self.frame(frame)?,
-                Some(other) => return Ok(Some(child_event(other))),
+                Some(other) => return Ok(child_event(other)),
                 None => break,
             }
         }
         Ok(self.events.pop_front())
     }
 
-    fn shutdown(mut self: Box<Self>) -> Result<()> { self.rpc.child.shutdown(SHUTDOWN_GRACE) }
+    fn shutdown(mut self: Box<Self>) -> Result<()> {
+        self.rpc.child.shutdown()
+    }
+}
+
+
+fn apply_option(rpc: &mut Rpc, session: &str, config: &mut Value, key: &str, value: &str) -> Result<()> {
+    if !current_option(config, key, value) {
+        let reply = rpc.call("session/set_config_option", json!({
+            "sessionId":session, "configId":key, "value":value,
+        }), CONTROL_TIMEOUT)?;
+        *config = reply["configOptions"].clone();
+        ensure!(current_option(config, key, value), "Antigravity did not apply {key}={value}");
+    }
+    Ok(())
+}
+
+fn current_option(config: &Value, key: &str, value: &str) -> bool {
+    rows(config).any(|row| row["id"] == key && row["currentValue"] == value)
+}
+
+/// A command without the slash some versions write before its name.
+fn bare(name: &str) -> &str { name.strip_prefix('/').unwrap_or(name) }
+
+fn nonempty(value: &Value) -> Option<&str> { value.as_str().filter(|value| !value.is_empty()) }
+
+fn field_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| nonempty(&value[*key]))
+}
+
+fn raw_input(tool: &Value) -> &Value {
+    if tool["rawInput"].is_object() { &tool["rawInput"] } else { &tool["args"] }
+}
+
+fn path_fields(tool: &Value) -> BTreeSet<PathBuf> {
+    let input = raw_input(tool);
+    rows(&tool["locations"]).filter_map(|row| nonempty(&row["path"]))
+        .chain(["Path", "path", "FilePath", "TargetFile", "SearchDirectory"].into_iter()
+            .filter_map(|key| nonempty(&input[key])))
+        .map(PathBuf::from).collect()
+}
+
+fn edit_paths(tool: &Value) -> BTreeSet<PathBuf> {
+    let mut paths: BTreeSet<_> = rows(&tool["content"]).filter(|block| block["type"] == "diff")
+        .filter_map(|block| nonempty(&block["path"])).map(PathBuf::from).collect();
+    if matches!(tool["kind"].as_str(), Some("edit" | "move" | "delete")) {
+        paths.extend(path_fields(tool));
+        if let Some(destination) = field_string(raw_input(tool), &["Destination", "destination", "NewPath", "newPath", "To", "to"]) {
+            paths.insert(destination.into());
+        }
+    }
+    paths
+}
+
+fn command_line(tool: &Value) -> Option<&str> {
+    if tool["kind"] != "execute" && tool["name"] != "run_command" { return None; }
+    field_string(raw_input(tool), &["CommandLine", "commandLine", "command"])
+}
+
+fn tool_kind(tool: &Value) -> OwnedKind {
+    let input = raw_input(tool);
+    match tool["kind"].as_str() {
+        Some("execute") if tool["name"] == "call_mcp_tool" => {
+            if let (Some(server), Some(name)) = (nonempty(&input["ServerName"]), nonempty(&input["ToolName"])) {
+                return OwnedKind::Tool { server: server.into(), name: name.into() };
+            }
+        }
+        Some("execute") => {
+            if let Some(line) = command_line(tool) { return OwnedKind::Command(line.into()); }
+        }
+        Some("read" | "search") => {
+            let mut paths = path_fields(tool);
+            if paths.len() == 1 && let Some(path) = paths.pop_first() { return OwnedKind::Read(path); }
+        }
+        Some("edit" | "delete" | "move") => {
+            let paths = edit_paths(tool);
+            let move_has_destination = tool["kind"] != "move" || paths.len() >= 2;
+            if !paths.is_empty() && move_has_destination { return OwnedKind::Edit(paths.into_iter().collect()); }
+        }
+        _ if tool["name"] == "invoke_subagent" => return OwnedKind::Delegate,
+        _ => {}
+    }
+    OwnedKind::Unknown
+}
+
+fn option(options: &Value, kind: &str) -> Option<String> {
+    rows(options).find(|row| row["kind"] == kind).and_then(|row| nonempty(&row["optionId"]))
+        .filter(|id| id.len() <= 256).map(str::to_owned)
+}
+
+fn cancelled() -> Value { json!({"outcome":{"outcome":"cancelled"}}) }
+
+/// ACP sends cumulative turn usage while working, then repeats the final counters on completion.
+/// Older prompt responses included cache reads in inputTokens. Agy 1.6 lists them separately.
+fn usage(value: &Value) -> Option<Tokens> {
+    let input = value["inputTokens"].as_u64()?;
+    let cached = value["cachedReadTokens"].as_u64().unwrap_or_default();
+    let out = value["outputTokens"].as_u64().unwrap_or_default();
+    let new = if value["totalTokens"].as_u64() == Some(input.saturating_add(out)) {
+        input.saturating_sub(cached)
+    } else { input };
+    Some(Tokens { new, cached, out })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    include!("tests/agy.rs");
-}
+#[path = "agy/tests.rs"]
+mod tests;

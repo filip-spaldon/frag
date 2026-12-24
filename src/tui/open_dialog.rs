@@ -1,14 +1,14 @@
 //! `enter` on a session and `n`: which agent opens it (design §4).
 
 use super::crew_window::NewCrew;
-use super::app::{App, Dialog, FolderState, Pending, folder_path, folder_state};
+use super::app::{AfterStop, App, Dialog, FolderState, Pending, folder_path, folder_state};
 use super::input::Input;
 use super::theme::{self, accent, plain};
 use super::ui;
 use crate::crew::db::Command as CrewCommand;
-use crate::crew::def::{CrewDef, Mode};
+use crate::crew::def::{COORDINATOR, CrewDef, Mode};
 use crate::model::{AgentKind, now_ms};
-use crate::running::{self, Running};
+use crate::running::{self, Place, Running};
 use crate::cli::Ctx;
 use crate::config::KeyAction;
 use crate::store::SharedSessionCacheRow;
@@ -41,6 +41,17 @@ pub struct AgentRow {
     pub running: Option<Running>,
     /// It works or asks, or another window is about to run it.
     pub working: bool,
+}
+
+/// It waits in the background for the user, and frag can end it.
+fn rests(r: &Running) -> bool { matches!(r.place, Place::Host(_)) && !r.busy() && !r.attached }
+
+impl AgentRow {
+    /// It rests, and only a new start can tell it what the user chose in the dialog.
+    fn starts_again(&self, f: &OpenForm) -> bool {
+        self.running.as_ref().is_some_and(rests)
+            && (!f.message.text().trim().is_empty() || f.news && self.native.as_ref().is_some_and(|n| n.news && !n.foreign))
+    }
 }
 
 /// The row below the agents: a crew for the session.
@@ -83,6 +94,8 @@ pub struct OpenForm {
     pub error: Option<String>,
     /// The agent the user was warned about and may now open with another enter.
     warned: Option<AgentKind>,
+    /// The row whose `enter` ends a resting agent first, once the user was told.
+    ends: Option<usize>,
     /// The screen is too short for every row: only the chosen one shows.
     pub compact: std::cell::Cell<bool>,
 }
@@ -148,6 +161,13 @@ impl OpenForm {
             // What a teammate wrote for one team is not for another.
             .filter(|team| self.from.as_ref().is_none_or(|from| from.workspace == *team));
         self.team = team;
+    }
+
+    /// Says once what ending a resting agent means. True when the user has read it and goes on.
+    fn may_end(&mut self, why: String) -> bool {
+        if self.ends == Some(self.sel) { return true; }
+        (self.ends, self.error) = (Some(self.sel), Some(why));
+        false
     }
 
     fn has_news(&self) -> bool {
@@ -234,7 +254,7 @@ impl App {
         self.poll_running();
         self.read_running(Some(&session), &mut f.rows);
         // The window of an agent that runs is only shown.
-        if f.rows.get(f.sel).is_some_and(|row| row.running.is_some()) { return self.open_chosen(f); }
+        if f.rows.get(f.sel).is_some_and(|row| row.running.is_some() && !row.starts_again(&f)) { return self.open_chosen(f); }
         self.read_session(&session, Some(f.sel));
         self.dialog = Some(Dialog::Open(f));
         let soon = Instant::now() + AT_ONCE;
@@ -281,7 +301,7 @@ impl App {
         };
         let crew = CrewRow {
             names: session.and_then(|sid| self.crew_names.get(sid)).map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: self.crew_mode("default"),
-            state: session.filter(|sid| self.crews.contains_key(*sid)).map(|sid| self.state_word(sid)), warned: false,
+            state: session.and_then(|sid| self.crew_word(sid)), warned: false,
         };
         let sel = if crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
         let place = row.as_ref().map_or(String::new(), |s| {
@@ -306,6 +326,7 @@ impl App {
             news: true,
             error: None,
             warned: None,
+            ends: None,
             compact: Default::default(),
         };
         form.set_team(&self.ctx);
@@ -376,7 +397,8 @@ impl App {
         self.read_running(f.session.as_deref(), &mut f.rows);
         if f.on_crew() { return self.open_crew_row(f); }
         let chosen = &f.rows[f.sel];
-        if let Some(r) = &chosen.running {
+        let resting = chosen.running.clone().filter(|_| chosen.starts_again(&f));
+        if let Some(r) = &chosen.running && resting.is_none() {
             if f.message.text().trim().is_empty() {
                 let place = r.place.clone();
                 if let Some(sid) = &f.session {
@@ -389,7 +411,16 @@ impl App {
             return;
         }
         match self.open_plan(&mut f) {
-            Ok(Some(plan)) => self.open_after_crew(plan),
+            Ok(Some(_)) if resting.as_ref().is_some_and(|r| {
+                let (why, how) = if f.message.text().trim().is_empty() {
+                    ("to get what changed since", " · x opens it as it is")
+                } else { ("with your message", "") };
+                !f.may_end(format!("{} starts again {why}; text it was not sent is lost · enter again{how}", r.agent.name()))
+            }) => self.dialog = Some(Dialog::Open(f)),
+            Ok(Some(plan)) => match resting.or_else(|| f.session.as_deref().and_then(|sid| self.crew_host(sid)).cloned()) {
+                Some(resting) => self.open_after(&resting, AfterStop::Agent(plan)),
+                None => self.pending = Some(Pending::Open(plan)),
+            },
             Ok(None) => self.dialog = Some(Dialog::Open(f)),
             Err(e) => {
                 let text = format!("{e:#}");
@@ -402,7 +433,45 @@ impl App {
         }
     }
 
+    /// The agent of the session that the crew's Coordinator would go on in.
+    fn in_the_way(&self, f: &OpenForm) -> anyhow::Result<Option<Running>> {
+        let Some(sid) = f.session.as_deref().filter(|sid| self.crew_host(sid).is_none()) else { return Ok(None) };
+        let def = match f.crew.state {
+            Some(_) => crate::crew::db::load(&self.ctx.store.conn, sid)?.def,
+            None => CrewDef::load(&self.ctx.cfg, &f.crew.names[f.crew.at])?,
+        };
+        let agent = def.roles[COORDINATOR].agent;
+        Ok(f.rows.iter().find(|row| row.agent == agent).and_then(|row| row.running.clone()))
+    }
+
+    /// The agent that was in the way has ended; one that came meanwhile is asked about again.
+    pub(super) fn open_crew_after(&mut self, mut f: Box<OpenForm>) {
+        f.ends = None;
+        self.poll_running();
+        self.read_running(f.session.as_deref(), &mut f.rows);
+        self.open_crew_row(f);
+    }
+
     fn open_crew_row(&mut self, mut f: Box<OpenForm>) {
+        match self.in_the_way(&f) {
+            Ok(None) => {}
+            Ok(Some(r)) if !rests(&r) => {
+                f.error = Some(format!("{} runs in this session, and the crew's Coordinator needs it: end it there first", r.agent.name()));
+                self.dialog = Some(Dialog::Open(f));
+                return;
+            }
+            Ok(Some(r)) => {
+                if f.may_end(format!("{} rests in this session and ends first; text it was not sent is lost · enter again", r.agent.name())) {
+                    self.open_after(&r, AfterStop::Crew(f));
+                } else { self.dialog = Some(Dialog::Open(f)); }
+                return;
+            }
+            Err(e) => {
+                f.error = Some(format!("{e:#}"));
+                self.dialog = Some(Dialog::Open(f));
+                return;
+            }
+        }
         let command = (!f.message.text().trim().is_empty()).then(|| CrewCommand::Message(f.message.text().to_owned()));
         if let (Some(session), Some(_)) = (&f.session, f.crew.state) {
             match command {
@@ -523,7 +592,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
             None => "new".to_string(),
         };
         if f.news && row.native.as_ref().is_some_and(|n| n.news && !n.foreign) {
-            text.push_str(" · gets what changed since");
+            text.push_str(if row.running.is_none() || row.starts_again(f) { " · gets what changed since" } else { " · does not know what changed since" });
         }
         match &row.running {
             Some(r) => text.extend([" · ", r.word()]),

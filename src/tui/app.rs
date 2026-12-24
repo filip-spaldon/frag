@@ -1052,6 +1052,12 @@ struct Stop {
     worker: JoinHandle<Result<()>>,
 }
 
+/// What opens in a session when the agent or crew that rested in it has ended.
+pub(super) enum AfterStop {
+    Agent(OpenPlan),
+    Crew(Box<OpenForm>),
+}
+
 /// What follows when the last stop is done and nothing else is open.
 #[derive(Clone, Copy, PartialEq)]
 enum Leave {
@@ -1130,8 +1136,8 @@ pub struct App {
     /// What is being stopped, by the id of what runs it.
     stops: HashMap<String, Stop>,
     leaving: Option<Leave>,
-    /// What opens once the crew with that id has paused.
-    after_stop: Option<(String, OpenPlan)>,
+    /// What opens once what runs under that id has ended.
+    after_stop: Option<(String, AfterStop)>,
     /// Why an agent did not stop, by the id of what runs it.
     pub stop_failed: HashMap<String, String>,
     /// Running items the user saw end or stopped; their host may still be indexing.
@@ -1785,6 +1791,12 @@ impl App {
         [theme::agents(used), theme::agent_codes(used)]
     }
 
+    /// What the crew of a session does, whatever else runs there.
+    pub(super) fn crew_word(&self, row: &str) -> Option<&'static str> {
+        let state = *self.crews.get(row)?;
+        Some(self.crew_host(row).map_or_else(|| crew::cli::word(state, false), Running::word)).map(|word| if word == "done" { "" } else { word })
+    }
+
     /// The crew of a row is at something the user follows or has to answer.
     pub(super) fn crew_is_busy(&self, row: &str) -> bool {
         self.crews.contains_key(row) && matches!(self.state_word(row), "works" | "needs you" | "waits")
@@ -1795,15 +1807,11 @@ impl App {
         self.running.iter().find(|r| r.crew.is_some() && r.session.as_deref() == Some(row))
     }
 
-    /// Opens an agent in a session whose crew rests: the crew pauses first, since only one of them holds the session.
-    pub(super) fn open_after_crew(&mut self, plan: OpenPlan) {
-        let Some(crew) = plan.session.as_deref().and_then(|sid| self.crew_host(sid)).cloned() else {
-            self.pending = Some(Pending::Open(plan));
-            return;
-        };
-        self.stop_agents(std::slice::from_ref(&crew));
-        self.info("pausing the crew…");
-        self.after_stop = Some((crew.id().to_string(), plan));
+    /// Opens an agent or a crew once `resting`, which holds the session, has ended.
+    pub(super) fn open_after(&mut self, resting: &Running, next: AfterStop) {
+        self.stop_agents(std::slice::from_ref(resting));
+        self.info(format!("ending {}…", if resting.crew.is_some() { "the crew's process" } else { resting.agent.name() }));
+        self.after_stop = Some((resting.id().to_string(), next));
     }
 
     pub(super) fn switch_to(&mut self, place: &Place) {
@@ -1850,7 +1858,7 @@ impl App {
             return;
         }
         let mut failed = None;
-        let next = self.after_stop.take_if(|(crew, _)| done.contains(crew));
+        let next = self.after_stop.take_if(|(id, _)| done.contains(id));
         for id in done {
             let Some(Stop { who, worker }) = self.stops.remove(&id) else { continue };
             let why = match worker.join() {
@@ -1866,10 +1874,16 @@ impl App {
             self.stop_failed.insert(id, why);
         }
         self.refresh();
-        if let Some((crew, plan)) = next && !self.stop_failed.contains_key(&crew) {
+        if let Some((id, next)) = next && !self.stop_failed.contains_key(&id) {
             self.msg = None;
-            self.pending = Some(Pending::Open(plan));
-            return;
+            // Whoever opened something meanwhile stays.
+            if self.dialog.is_some() || self.search.is_some() || !matches!(self.screen, Screen::List) {
+                return self.info("it has ended; open the session again");
+            }
+            return match next {
+                AfterStop::Agent(plan) => self.pending = Some(Pending::Open(plan)),
+                AfterStop::Crew(form) => self.open_crew_after(form),
+            };
         }
         let left = self.stops.is_empty();
         if let Some(e) = failed {
@@ -2201,7 +2215,14 @@ impl App {
         }
         self.poll_running();
         // One agent runs it: switch to that. With two, the dialog asks which.
-        if let [r] = self.running_in(&s.id)[..] && (r.crew.is_none() || self.crew_is_busy(&s.id)) {
+        // With a crew it asks too, unless the one that runs is at something.
+        let straight = |r: &Running| match r.crew {
+            Some(_) => self.crew_is_busy(&s.id),
+            // One that rests may have missed what others did since: the dialog can tell it.
+            None => r.busy() || !self.crews.contains_key(&s.id)
+                && !open::current(&self.ctx.paths, &self.ctx.store, &s.id, r.agent).is_ok_and(|n| n.is_some_and(|n| n.news)),
+        };
+        if let [r] = self.running_in(&s.id)[..] && straight(r) {
             let place = r.place.clone();
             self.finished.remove(&s.id);
             return self.switch_to(&place);

@@ -3859,6 +3859,68 @@ fn state_column_says_what_runs_in_plain_words() {
     drop(lock);
 }
 
+/// A host frag can end: a process of its own that only sleeps.
+fn sleeper(f: &mut Fx, id: &str, sid: &str, agent: AgentKind, folder: &std::path::Path) -> std::process::Child {
+    let child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let dir = f.dir.path().join("hosts");
+    let info = HostInfo { state: RunState::Idle, pid: child.id() as i32, start_ticks, ..crate::running::tests::info(id, Some(sid), agent, folder) };
+    crate::running::tests::put(&dir, &info);
+    crate::running::tests::recorded(&f.app.ctx.store, &info);
+    f.app.hosts = Some(dir);
+    f.app.poll_running();
+    f.app.reload();
+    select(&mut f.app, sid);
+    child
+}
+
+/// Its process has no socket to be asked over, so it is reaped here once it was told to end.
+fn settle_with(f: &mut Fx, mut child: std::process::Child) {
+    let reaper = std::thread::spawn(move || child.wait());
+    f.app.settle_stops();
+    reaper.join().unwrap().unwrap();
+}
+
+fn to_agy(app: &mut App) {
+    for _ in 0..3 { app.on_key(code(KeyCode::Up)); }
+    for _ in 0..3 {
+        if render(app, 120, 30).contains("❯ Agy") { return; }
+        app.on_key(code(KeyCode::Down));
+    }
+    panic!("no row of Agy: {}", render(app, 120, 30));
+}
+
+/// Found by hand on 2026-12-24: it was only switched to, and never learned what the others did.
+#[test]
+fn a_resting_agent_starts_again_with_the_news_or_a_message() {
+    let (mut f, sid, folder) = login_flow();
+    let child = sleeper(&mut f, "h1", &sid, AgentKind::Agy, &folder);
+    // Claude worked after Agy: enter does not go straight to the one that does not know.
+    f.app.on_key(code(KeyCode::Enter));
+    to_agy(&mut f.app);
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("gets what changed since · idle"), "{out}");
+    // As it is.
+    f.app.on_key(ch('x'));
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(attaching(&f.app), "h1");
+    // With a message it is told once what that means.
+    f.app.pending = None;
+    f.app.on_key(code(KeyCode::Enter));
+    to_agy(&mut f.app);
+    f.app.on_key(code(KeyCode::Tab));
+    type_str(&mut f.app, "go");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none() && f.app.dialog.is_some());
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Agy starts again with your message"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    settle_with(&mut f, child);
+    let plan = planned(&f.app);
+    assert!(plan.agent == AgentKind::Agy && matches!(plan.kind, crate::open::OpenKind::Continue { news: true, .. }), "{plan:?}");
+}
+
 #[test]
 fn enter_attaches_to_a_running_agent() {
     let (mut f, sid, folder) = login_flow();
@@ -4715,6 +4777,26 @@ fn enter_on_a_crew_asks_unless_it_is_busy() {
     crew_does(&mut f.app, &sid, db::State::Idle);
     for _ in 0..2 { f.app.on_key(code(KeyCode::Enter)); }
     f.app.settle();
+    assert!(matches!(f.app.screen, Screen::Crew(_)), "{}", render(&mut f.app, 120, 30));
+}
+
+/// Only one of them holds the session: the one that rests ends first.
+#[test]
+fn a_crew_and_its_agent_make_room_for_each_other() {
+    let (mut f, sid, folder) = crewed();
+    crew_does(&mut f.app, &sid, db::State::Idle);
+    let child = sleeper(&mut f, "h1", &sid, AgentKind::Claude, &folder);
+    // The crew asks although only an agent runs.
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.settle();
+    assert!(render(&mut f.app, 120, 30).contains("❯ Crew     continue · default"));
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.settle();
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Claude rests in this session and ends first"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.settle();
+    settle_with(&mut f, child);
     assert!(matches!(f.app.screen, Screen::Crew(_)), "{}", render(&mut f.app, 120, 30));
 }
 

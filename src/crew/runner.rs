@@ -197,7 +197,11 @@ fn read_ahead(roles: &mut BTreeMap<String, Live>) {
 }
 
 fn lock(paths: &Paths, session: &str, def: &CrewDef) -> Result<[ActiveSessionLock; 2]> {
-    Ok([ActiveSessionLock::try_acquire(paths, session)?, ActiveSessionLock::try_acquire_agent(paths, session, def.roles[COORDINATOR].agent)?])
+    let agent = def.roles[COORDINATOR].agent;
+    let own = ActiveSessionLock::try_acquire(paths, session)?;
+    let of_agent = ActiveSessionLock::try_acquire_agent(paths, session, agent)
+        .map_err(|_| anyhow::anyhow!("{} runs in this session, and the Coordinator needs it: end it there first", agent.name()))?;
+    Ok([own, of_agent])
 }
 
 /// The database failed, so the runner no longer knows what is written. Nobody may go on from there.

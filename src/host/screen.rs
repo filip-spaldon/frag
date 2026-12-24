@@ -10,7 +10,7 @@ const MAX_SIDE: NonZeroU16 = NonZeroU16::new(1000).unwrap();
 const MAX_SEQ_BUF: usize = 32 * 1024;
 const CLEAR_ALT_HOME: &[u8] = b"\x1b[2J\x1b[H";
 
-/// Terminal state `vt100` does not keep: the kitty keyboard flags and focus reporting, plus
+/// Terminal state `vt100` does not keep: the kitty keyboard flags, modifyOtherKeys and focus reporting, plus
 /// whether the agent rang the bell and the answers to its terminal queries.
 #[derive(Default)]
 struct Tracker {
@@ -18,6 +18,8 @@ struct Tracker {
     kitty_base: u16,
     /// `CSI > n u` pushes, the last one is active.
     kitty_stack: Vec<u16>,
+    /// xterm's modifyOtherKeys, `CSI > 4 ; n m`.
+    other_keys: u16,
     focus: bool,
     bell: bool,
     /// What the user's terminal said; white on black where it said nothing.
@@ -39,6 +41,9 @@ impl Tracker {
         }
         for f in &self.kitty_stack {
             v.extend_from_slice(format!("\x1b[>{f}u").as_bytes());
+        }
+        if self.other_keys != 0 {
+            v.extend_from_slice(format!("\x1b[>4;{}m", self.other_keys).as_bytes());
         }
         if self.focus {
             v.extend_from_slice(b"\x1b[?1004h");
@@ -106,6 +111,9 @@ impl vt100::Callbacks for Tracker {
                     _ => *cur = flags,
                 }
             }
+            // Without a value back to the default, without any parameter all of these settings.
+            (Some(b'>'), 'm') if matches!(param(0).unwrap_or(0), 0 | 4) => self.other_keys = param(1).unwrap_or(0),
+            (Some(b'>'), 'n') if param(0) == Some(4) => self.other_keys = 0,
             (Some(b'?'), 'h' | 'l') if params.iter().any(|p| *p == [1004]) => self.focus = c == 'h',
             _ => {}
         }
@@ -344,6 +352,20 @@ mod tests {
         assert!(!screen.reports_focus());
         let paint = screen.paint();
         assert!(String::from_utf8_lossy(&paint).ends_with("\x1b[=3;1u"), "{:?}", String::from_utf8_lossy(&paint));
+    }
+
+    #[test]
+    fn tracks_modify_other_keys_for_reattach() {
+        let mut screen = Screen::new(24, 80);
+        let mut ends = |input: &[u8], with: &str| {
+            screen.feed(input);
+            let paint = String::from_utf8_lossy(&screen.paint()).into_owned();
+            assert!(paint.ends_with(with) && paint.contains("\x1b[>4") == with.contains("\x1b[>4"), "{paint:?}");
+        };
+        ends(b"\x1b[>5u\x1b[>4;2m", "\x1b[>5u\x1b[>4;2m");
+        ends(b"\x1b[>1;2m\x1b[4m\x1b[0m", "\x1b[>5u\x1b[>4;2m");
+        ends(b"\x1b[>4m", "\x1b[>5u");
+        ends(b"\x1b[>4;1m\x1b[>4n", "\x1b[>5u");
     }
 
     #[test]

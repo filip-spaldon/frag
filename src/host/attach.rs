@@ -18,11 +18,11 @@ const DETACH_WAIT: Duration = Duration::from_millis(500);
 const TERMINAL_QUEUE: usize = 2 * super::proto::MAX_PAYLOAD;
 /// Keys queued for a host that does not read; beyond it the terminal is not read either.
 pub(super) const MAX_PENDING_INPUT: usize = 64 * 1024;
-/// Takes back every terminal mode a program can have set (all kitty keyboard flags, cursor keys
+/// Takes back every terminal mode a program can have set (all kitty keyboard flags, xterm's modifyOtherKeys, cursor keys
 /// and shape, mouse, focus, paste, synchronized output, scroll region, colors) and clears. The
 /// alternate screen stays: it is frag's.
 const RESET: &[u8] = concat!(
-    "\x18\x1b[<99u\x1b[=0;1u\x1b[?1l\x1b>\x1b[0 q",
+    "\x18\x1b[<99u\x1b[=0;1u\x1b[>4m\x1b[?1l\x1b>\x1b[0 q",
     "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l\x1b[?2026l",
     "\x1b[r\x1b[0m\x1b[?25h\x1b[2J\x1b[H",
 ).as_bytes();
@@ -581,6 +581,15 @@ mod tests {
             assert!(DetachKey::parse(bad).is_err(), "{bad}");
         }
         assert_eq!(DetachKey::default().label(), "ctrl+]");
+    }
+
+    /// frag's own window reads neither encoding: shift+tab and capitals would be lost in it.
+    #[test]
+    fn leaving_takes_back_both_key_modes() {
+        let reset = String::from_utf8_lossy(RESET);
+        for off in ["\x1b[<99u", "\x1b[=0;1u", "\x1b[>4m"] {
+            assert!(reset.contains(off), "{off:?}");
+        }
     }
 
     #[test]

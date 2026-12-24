@@ -68,7 +68,8 @@ fn leave() {
 
 fn enter(term: Option<&mut Term>) -> Result<()> {
     enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste, SetCursorStyle::SteadyBlock)?;
+    // modifyOtherKeys left on by an earlier program would hide shift+tab and capitals: crossterm drops those keys.
+    execute!(stdout(), EnterAlternateScreen, crossterm::style::Print("\x1b[>4m"), EnableBracketedPaste, SetCursorStyle::SteadyBlock)?;
     if let Some(t) = term {
         t.clear()?;
     }

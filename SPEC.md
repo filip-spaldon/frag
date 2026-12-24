@@ -1598,7 +1598,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
 `frag host … agent -- <command>` (hidden; `host::spawn` starts it) is the host of an agent:
 
 - It runs the command in a PTY and mirrors its screen in a virtual terminal (`vt100`), together with
-  the kitty keyboard flags and focus reporting. Screen and output advance by whole characters and
+  the kitty keyboard flags, modifyOtherKeys and focus reporting. Screen and output advance by whole characters and
   escape sequences only; a sequence longer than 32 KiB is left out.
 - The window and `frag open` ask their terminal once for the foreground, background and cursor color
   (OSC 10, 11, 12, ended by the device query, at most 100 ms). The host gets them with its start, so
@@ -1617,7 +1617,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
   screen painted again (raw mode and the alternate screen for that time), then its output without switches of the alternate screen, which is frag's.
   It ends with the detach key (default `ctrl+]`, recognized as control byte, in the kitty protocol
   and as modifyOtherKeys, never inside a paste), with the end of the program or when another window
-  attaches; then the terminal modes of the program are taken back.
+  attaches; then the terminal modes of the program are taken back, modifyOtherKeys too (Claude sets it; frag's
+  own window cannot read such keys and switches it off at its start as well).
 - State from the output alone: `works`, `idle` after 5 quiet seconds, `needs you` after a terminal
   bell while nobody is attached, until somebody attaches. Output in the first 1.5 s after a detach is
   a repaint, not work; the time of the work before it is kept.

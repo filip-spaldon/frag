@@ -136,11 +136,11 @@ pub fn run(command: CrewCmd) -> Result<()> {
             taken(&ctx.store, &crews, &session, &command)?;
             show(&format!("done; frag crew log {} shows what the crew does\n", short(&session)))
         }
-        command => follow(&ctx.store, &crews, &session, command.as_ref(), &mut std::io::stdout()),
+        command => follow(&ctx.store, &crews, &session, command.as_ref(), &mut crate::cli::Out),
     }
 }
 
-fn show(text: &str) -> Result<()> { Ok(std::io::stdout().write_all(text.as_bytes())?) }
+fn show(text: &str) -> Result<()> { Ok(crate::cli::Out.write_all(text.as_bytes())?) }
 
 /// The id of a crew from its start.
 fn crew(store: &Store, id: &str) -> Result<String> {
@@ -233,8 +233,9 @@ pub fn log(store: &Store, session: &str) -> Result<String> {
 pub fn open_items(store: &Store, session: &str) -> Result<String> {
     let mut text = String::new();
     for (job, items) in db::open_items(&store.conn, session)? {
-        let owner = if job == 0 { "coordinator".to_owned() } else { format!("job {job}") };
-        for item in items { let _ = writeln!(text, "open: {owner}: {}", plain(&item)); }
+        // Each item begins with its role.
+        let owner = if job == 0 { String::new() } else { format!("job {job}: ") };
+        for item in items { let _ = writeln!(text, "open: {owner}{}", plain(&item)); }
     }
     Ok(text)
 }
@@ -253,7 +254,7 @@ pub fn line(session: &str, event: &Event) -> Option<String> {
         Kind::Question => {
             let options: Vec<&str> = event.payload["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let options = if options.is_empty() { String::new() } else { format!(" ({})", plain(&options.join(" / "))) };
-            format!("? {text}{options}\n")
+            format!("? {text}{options}\n  frag crew say {} \"…\" answers\n", short(session))
         }
         Kind::Job if event.text.is_empty() => format!("job for {role}: check the changes\n"),
         Kind::Job => format!("job for {role}: {text}\n"),

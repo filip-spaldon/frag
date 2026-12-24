@@ -21,6 +21,8 @@ use unicode_width::UnicodeWidthStr;
 const MESSAGE: usize = 6;
 /// Unfinished points of one job, a row each, likewise.
 const OPEN: usize = 3;
+/// Reminders of what earlier messages left open.
+const OLD: usize = 3;
 
 /// What can be chosen in the conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +174,8 @@ impl Rows<'_> {
             for option in strings(event, "options") { self.text(item, "  · ", option, plain(), usize::MAX); }
         } else if turn.taken && !turn.messages.iter().any(|message| message.dropped)
             && (at + 1 < self.view.turns.len() && !(at == self.view.now && self.view.state == State::Works) || matches!(self.view.state, State::Idle | State::Done)) && !turn.messages.is_empty() {
-            self.add(item, [Line::styled("  no answer · enter shows what was done", dim())]);
+            let what = if turn.stopped() { "you stopped it" } else { "no answer" };
+            self.add(item, [Line::styled(format!("  {what} · enter shows what was done"), dim())]);
         } else if !turn.taken && self.view.state == State::Works {
             self.add(item, [Line::styled("  the crew reads this next", dim())]);
         }
@@ -237,18 +240,34 @@ impl Rows<'_> {
         }
     }
 
+    /// Whether what a job left open is of an earlier message than the last.
+    fn old(&self, job: JobId) -> bool {
+        // The Coordinator's own points are of the last message for which something of it failed.
+        let of = |turn: &Turn| turn.jobs.contains(&job) || job == 0 && turn.events.iter().any(|event| event.job.is_none()
+            && (event.kind == Kind::Refused || event.kind == Kind::Command && event.payload["exit"].as_i64().unwrap_or(0) != 0));
+        self.view.turns.iter().rposition(of).is_some_and(|at| at + 1 < self.view.turns.len())
+    }
+
     /// What was not finished. Its points only stand below the message they belong to; once the user has gone on, a
     /// line reminds of them.
     fn open(&mut self) {
+        // Those of earlier messages stand together, only the newest of them.
+        let mut before = false;
+        let olds: std::collections::HashSet<JobId> = self.view.open.iter().map(|(job, _)| *job).filter(|job| self.old(*job)).collect();
+        let mut left_out = olds.len().saturating_sub(OLD);
+        if left_out > 0 {
+            self.gap();
+            self.add(None, [Line::styled(head_fit(&format!("  {} more from before these; dismiss one to see the next", left_out), self.width), dim())]);
+            before = true;
+        }
         for (job, items) in &self.view.open {
+            let old = olds.contains(job);
+            if old && left_out > 0 { left_out -= 1; continue; }
             let item = Some(Item::Open(*job));
             let role = self.view.jobs.get(job).map_or(crate::crew::def::COORDINATOR, |job| job.job.role.as_str());
             let points = points(items, role);
-            // The Coordinator's own points are of the last message for which something of it failed.
-            let of = |turn: &Turn| turn.jobs.contains(job) || *job == 0 && turn.events.iter().any(|event| event.job.is_none()
-                && (event.kind == Kind::Refused || event.kind == Kind::Command && event.payload["exit"].as_i64().unwrap_or(0) != 0));
-            let old = self.view.turns.iter().rposition(of).is_some_and(|at| at + 1 < self.view.turns.len());
-            self.gap();
+            if !(old && before) { self.gap(); }
+            before = old;
             let count = if old { format!(": {}", super::ui::plural(points.len(), "point", "points")) } else { String::new() };
             let head = format!("Not finished{count}");
             let about = head_fit(&format!(" · {} · ↑ to read or dismiss", role_name(role)), self.width.saturating_sub(2 + head.width()));
@@ -322,6 +341,9 @@ pub(super) fn points<'a>(items: &'a [String], role: &str) -> Vec<&'a str> {
     // The word alone tells nothing beside what was not done.
     let word = |text: &str| matches!(text, "partial" | "blocked");
     if points.iter().any(|text| !word(text)) { points.retain(|text| !word(text)); }
+    for text in &mut points {
+        if word(text) { *text = if *text == "partial" { "it did not say whether all of it is done" } else { "blocked; it did not say why" }; }
+    }
     points
 }
 

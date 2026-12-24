@@ -571,6 +571,29 @@ pub(crate) mod tests {
         assert!(!runs_native(&store, &[], AgentKind::Agy, "n1").unwrap());
     }
 
+    #[test]
+    fn a_short_answer_of_an_agent_frag_started_is_not_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let start = |id: &str, native: &str| record(&store, &Start {
+            id: id.into(), session: None, agent: AgentKind::Codex, native: Some(native.into()), cwd: tmp.path().into(), tab: None,
+            before: Vec::new(), workspace: "personal".into(), started_at: 10_000, process: None,
+        }).unwrap();
+        let hide = |sid: &str, why: &str| store.conn.execute("UPDATE sessions SET hidden=?2 WHERE id=?1", params![sid, why]).unwrap();
+        let hidden = |sid: &str| store.session(sid).unwrap().hidden;
+        let ids: Vec<String> = ["n1", "n2", "n3"].iter().map(|n| native(&store, AgentKind::Codex, n, tmp.path(), 20_000)).collect();
+        start("h1", "n1");
+        start("h2", "n2");
+        for (sid, why) in ids.iter().zip(["no-reply", "subagent", "no-reply"]) { hide(sid, why); }
+        store.conn.execute("UPDATE starts SET recorded_at=0", []).unwrap();
+        // Both have ended by now, which drops their records.
+        collect(&store, Some(&tmp.path().join("hosts")), None).unwrap();
+        assert!(starts(&store).unwrap().is_empty());
+        assert_eq!([hidden(&ids[0]), hidden(&ids[1]), hidden(&ids[2])], [None, Some("subagent".into()), Some("no-reply".into())]);
+        store.refresh_hidden(&ids[0]).unwrap();
+        assert_eq!(hidden(&ids[0]), None);
+    }
+
     /// A herdr tab frag opened for a new session, without a native session yet.
     fn new_tab(store: &Store, id: &str, cwd: &Path) {
         record(store, &Start {

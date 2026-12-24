@@ -14,7 +14,10 @@ sessions over. Update `frag-server` first, then join each workspace again.
   `frag open [session] --agent claude|codex|agy` does the same from the shell.
 - **Agents keep working after frag closes.** `ctrl+]` (`[keys] detach`) returns to the list, `enter` switches back, `x`
   stops an agent, `q` closes only the list and says what goes on. The State column says `works`, `needs you`, `idle`,
-  `done in the background` or `open in another window`.
+  `done in the background` or `open in another window`. An agent that only rests starts again when it has to get news or a
+  message, after a second `enter`.
+- A crew's session says `Crew · default` in the list. `enter` opens the crew at once while it works, waits or needs you;
+  else it asks whether the crew, Claude, Codex or Agy opens it, and the crew and the agent make room for each other.
 - **herdr**: frag opens agents and crews in tabs of their own, `enter` on a running session shows its tab, and the list
   shows herdr's states.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
@@ -26,7 +29,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
     It judges ordinary work outside the project itself, and looking at processes and ports or reading ordinary files needs no
     question. Publishing, deleting, starting an agent, private folders, keys, the agents' own configs, files that start programs,
     accounts, showing secrets, typing into other terminals, downloaded code and the system always ask. Codex runs the tests
-    and builds of the project outside its sandbox without a question when they need it.
+    and builds of the project outside its sandbox without a question when they need it. Roles that only read or test may look
+    around outside the project too.
   - `c` shows what the crew changed: from git in a git project, else from frag's own record, also for files outside the
     project, with diffs and undo. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a

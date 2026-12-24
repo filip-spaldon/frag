@@ -459,7 +459,11 @@ impl CrewWindow {
             Page::Changes(changes, _) => match &changes.diff {
                 Some(diff) if diff.undo.is_some() => vec![hint("y", "Bring it back", 0), hint("↑↓", "Scroll", 1), hint("esc", "Leave it", 0)],
                 Some(_) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
-                None => vec![hint("enter", "Diff", 0), hint("u", "Undo", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
+                None => {
+                    let mut keys = vec![hint("enter", "Diff", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)];
+                    if changes.can_undo() { keys.insert(1, hint("u", "Undo", 0)); }
+                    keys
+                }
             },
             Page::Talk if self.mode_picker.is_some() =>
                 vec![hint("enter", "Choose", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)],
@@ -1205,7 +1209,10 @@ impl App {
             KeyCode::Enter => self.crew_enter(),
             KeyCode::Char('c') if plain && window.selected.is_some() => self.show_changes(),
             KeyCode::Char('x') if plain && let Some(Item::Open(job)) = window.selected => {
-                window.selected = None;
+                // The next one, so that several go one after the other.
+                let open: Vec<Item> = window.items.iter().map(|(item, _)| *item).filter(|item| matches!(item, Item::Open(_))).collect();
+                let at = open.iter().position(|item| *item == Item::Open(job)).unwrap_or(0);
+                window.selected = open.get(at + 1).or_else(|| open.get(at.checked_sub(1)?)).copied();
                 self.send_crew(Some(Command::Dismiss(job)));
             }
             KeyCode::Char('x') if plain && let Some(Item::Task(at)) = window.selected => {

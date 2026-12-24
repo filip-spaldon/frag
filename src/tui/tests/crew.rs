@@ -199,6 +199,47 @@ fn open_items_stay_visible() {
 }
 
 #[test]
+fn reminders_stand_together_and_go_one_after_the_other() {
+    let mut c = crew();
+    for n in 1..=5 {
+        let turn = c.asks("more");
+        c.job(n, "tester", JobState::Partial, Some(report(Outcome::Done, "", &[&format!("part {n}")])));
+        c.answers(turn, "Nearly.");
+    }
+    let turn = c.asks("and now?");
+    c.answers(turn, "Nothing new.");
+    let out = c.see(100, 40);
+    let rows: Vec<usize> = out.lines().enumerate().filter(|(_, line)| line.contains("! Not finished: 1 point")).map(|(at, _)| at).collect();
+    assert!(rows.len() == 3 && rows[2] == rows[0] + 2 && out.contains("2 more from before these"), "{out}");
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Up);
+    c.press('x');
+    assert_eq!(c.told(), Command::Dismiss(4));
+    db::dismiss(&c.runner.conn, &c.sid, 4).unwrap();
+    let out = c.see(100, 40);
+    assert!(out.contains("1 more from before these") && out.contains("Dismiss"), "{out}");
+    c.press('x');
+    assert_eq!(c.told(), Command::Dismiss(5));
+    db::dismiss(&c.runner.conn, &c.sid, 5).unwrap();
+    c.see(100, 40);
+    c.press('x');
+    assert_eq!(c.told(), Command::Dismiss(3));
+}
+
+#[test]
+fn what_the_user_stopped_and_what_a_role_left_unsaid_have_words() {
+    let mut c = crew();
+    let turn = c.asks("count to a million");
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn).with(json!({"stopped": true})));
+    let turn = c.asks("something else");
+    c.job(1, "tester", JobState::Partial, Some(Report::from_last_message("I looked at it.")));
+    c.answers(turn, "Sure.");
+    let out = c.see(100, 30);
+    assert!(out.contains("you stopped it · enter shows what was done") && !out.contains("no answer"), "{out}");
+    assert!(out.contains("- it did not say whether all of it is done"), "{out}");
+}
+
+#[test]
 fn replacing_a_pressed_card_cancels_the_click() {
     let mut c = crew();
     c.f.app.ctx.cfg.frag.mouse = true;
@@ -530,16 +571,18 @@ fn changes_view() {
     assert!(["Project", "quota.rs", "Outside the project", "notes.txt", "1 file also changed", "refs/heads/dev", "1f2e3d4 → 5a6b7c8"]
         .iter().all(|text| out.contains(text)), "{out}");
     assert!(!out.contains("meanwhile.txt"), "folded: {out}");
-    // Git undoes what is in the project.
+    // Git undoes what is in the project: no key is offered, and pressing it says so.
+    assert!(!out.contains("Undo"), "{out}");
     c.press('u');
     let out = c.see(100, 30);
-    assert!(out.contains("use git"), "{out}");
+    assert!(out.contains("bring it back with git"), "{out}");
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!(out.contains("+fn quota() {}"), "{out}");
     c.key(KeyCode::Esc);
     // Outside it frag does, after a look at what goes.
     c.key(KeyCode::Down);
+    assert!(c.see(100, 30).contains("Undo"));
     c.press('u');
     let out = c.see(100, 30);
     assert!(out.contains("-old") && out.contains("+new") && out.contains("Bring it back"), "{out}");

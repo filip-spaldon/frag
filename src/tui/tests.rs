@@ -2779,6 +2779,61 @@ fn detail_enter_opens_the_dialog_and_preserves_scroll() {
     assert_eq!(d.scroll, 3);
 }
 
+#[test]
+fn an_open_detail_shows_what_was_written_since() {
+    let mut f = fx();
+    f.app.on_key(ch('v'));
+    let _ = render(&mut f.app, 100, 30);
+    let Screen::Detail(d) = &f.app.screen else { panic!("expected Detail") };
+    let (sid, before) = (d.session.id.clone(), d.items.len());
+    let conn = &f.app.ctx.store.conn;
+    conn.execute("INSERT INTO items(segment_id, ord, source_ref, kind, text, chars, turn) SELECT segment_id, MAX(ord)+1, 'later', 'assistant', 'written meanwhile', 17, MAX(turn)
+        FROM items WHERE segment_id=(SELECT id FROM segments WHERE session_id=?1 ORDER BY position DESC LIMIT 1)", [&sid]).unwrap();
+    f.app.ctx.store.touch_session(&sid).unwrap();
+    f.app.reload();
+    let Screen::Detail(d) = &f.app.screen else { panic!("expected Detail") };
+    assert_eq!(d.items.len(), before + 1);
+}
+
+#[test]
+fn what_works_is_not_archived() {
+    let (mut f, sid, folder) = crewed();
+    crew_host(&mut f, &sid, &folder);
+    f.app.reload();
+    select(&mut f.app, &sid);
+    let status = |f: &Fx| f.app.ctx.store.session(&sid).unwrap().status;
+    for state in [db::State::Works, db::State::NeedsYou] {
+        crew_does(&mut f.app, &sid, state);
+        f.app.on_key(ch('a'));
+        assert_eq!(status(&f), "active", "{state:?}");
+        assert!(render(&mut f.app, 120, 30).contains("stop it first"));
+    }
+    crew_does(&mut f.app, &sid, db::State::Idle);
+    f.app.on_key(ch('a'));
+    assert_eq!(status(&f), "archived");
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("“build it” is archived"), "{out}");
+}
+
+#[test]
+fn a_started_session_is_brought_in_sight() {
+    let mut f = fx();
+    let id = f.app.sessions[0].id.clone();
+    let agent = f.app.sessions[0].chain[0];
+    f.app.filter = Filter::Agent(AgentKind::ALL.into_iter().find(|a| *a != agent && !f.app.sessions[0].chain.contains(a)).unwrap());
+    f.app.view = View::Archived;
+    f.app.reload();
+    assert!(f.app.sessions.iter().all(|s| s.id != id));
+    f.app.bring_in_sight(&id);
+    assert!(f.app.view == View::Active && f.app.filter == Filter::All);
+    assert_eq!(f.app.selected().unwrap().id, id);
+    // What is nowhere changes nothing.
+    f.app.view = View::Hidden;
+    f.app.reload();
+    f.app.bring_in_sight("nobody");
+    assert!(f.app.view == View::Hidden);
+}
+
 // ---------- setup ----------
 
 /// Homes of Claude and Codex with little in them, one shared skill.

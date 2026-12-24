@@ -201,6 +201,12 @@ impl Changes {
         Ok(lines)
     }
 
+    /// Whether the chosen file has a change that frag can bring back.
+    pub fn can_undo(&self) -> bool {
+        let Some(Row::File(at)) = self.chosen() else { return false };
+        self.files[at].by.iter().rev().find(|by| !by.4).is_some_and(|by| !matches!(by.3.undo, Undo::No(_)))
+    }
+
     /// Shows what an undo of the last change takes back. It is done after a yes.
     pub fn undo(&mut self, shown: impl Fn(&Path) -> String) -> Result<()> {
         let Some(Row::File(at)) = self.chosen() else { return Ok(()) };

@@ -551,6 +551,7 @@ impl Runner {
         db::add_tokens(&self.store.conn, &self.session, role, turn.tokens)?;
         let mut info = json!({"tokens": turn.tokens});
         if unsent { info["unsent"] = json!(true); }
+        if self.flow.stopped() { info["stopped"] = json!(true); }
         self.event(Entry::new(Kind::TurnEnd, "").role(role).job(turn.todo.job).parent(turn.id).with(info))?;
         if unsent {
             if turn.todo.is_room() {

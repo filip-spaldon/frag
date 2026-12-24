@@ -469,7 +469,7 @@ impl KeyAction {
             KeyAction::Archive => "Archive",
             KeyAction::Reopen => "Reopen / restore",
             KeyAction::Delete => "Delete",
-            KeyAction::Pick => "Pick folder",
+            KeyAction::Pick => "Attach a segment",
             KeyAction::Refresh => "Refresh index",
             KeyAction::Settings => "Settings",
             KeyAction::Help => "Help",

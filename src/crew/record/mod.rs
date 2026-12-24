@@ -30,6 +30,8 @@ const MAX_PLACE_FILE: u64 = 1024 * 1024;
 /// A named folder with more files is only listed.
 const MAX_NAMED: usize = 1_000;
 
+const IN_GIT: &str = "the project is under git, so bring it back with git";
+
 /// Whether frag can bring back a file's old content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Undo {
@@ -379,7 +381,7 @@ impl Recorder {
     /// Brings one file back to what it was before the job, if it still is what the crew left.
     pub fn undo(&mut self, job: JobId, path: &Path) -> Result<PathBuf> {
         let path = self.changed_path(path);
-        if self.in_project(&path) { bail!("use git"); }
+        if self.in_project(&path) { bail!(IN_GIT); }
         let change = self.jobs.get(&job).filter(|job| !job.running).with_context(|| format!("job {job} has not ended"))?
             .changes.get(&path).with_context(|| format!("job {job} did not change {}", path.display()))?;
         if let Undo::No(why) = &change.undo { bail!("{}: {why}", path.display()); }
@@ -408,7 +410,7 @@ impl Recorder {
     }
 
     fn undo_of(&self, path: &Path, change: &Change, job: &Job, shared: &BTreeSet<PathBuf>) -> Undo {
-        if self.in_project(path) { return Undo::No("use git".into()); }
+        if self.in_project(path) { return Undo::No(IN_GIT.into()); }
         // Only the new content is missing: the old one can still come back.
         let replaced = store_allowed(path, path, b"", &self.private) && change.after.as_ref().is_some_and(|after| matches!(after.hidden, Some(Hidden::Secret | Hidden::Large)))
             && change.before.as_ref().is_none_or(|before| before.oid.is_some() && before.hidden.is_none());

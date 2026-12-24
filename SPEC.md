@@ -484,7 +484,8 @@ OpenCode import (`~/opencode-work/session-import-pilot/revise_imports.py`) and l
 
 For other slash commands the arguments are the request. A session is never hidden when frag
 created it (`origin = frag`), or after `reopen`
-(`sessions.keep = 1`). Ingest recomputes the per-session reasons for each changed transcript
+(`sessions.keep = 1`). One that an agent began because the user opened it from frag is kept in the same way when only
+`no-reply` would hide it. Ingest recomputes the per-session reasons for each changed transcript
 and the copy rule once per run. Hidden sessions stay in the store: `frag ls --all`,
 `frag search --all` and the TUI `hidden` view show them; `frag show` takes
 them by id. The fallback title (no Claude `ai-title`) is the first user message with a request.
@@ -553,7 +554,7 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | switch to the agent that runs the session, or open its crew while that works, waits or needs the user; else the open dialog (see below), or a remote snapshot |
+| `enter` | switch to the agent that runs the session, or open its crew while that works, waits or needs the user; else the open dialog, also when a crew only rests or a resting agent has missed something (see below), or a remote snapshot |
 | `x` | stop the agents or the crew that run the session in the background (confirmation) |
 | `n` | new session: the open dialog with a folder field |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
@@ -579,7 +580,10 @@ drawing thread and for at most 2 seconds; the dialog says so, takes no other key
 handoff or the news has every turn that is complete then. For a new session in a folder bound to a team, a line says that the
 team reads it; `p` on an agent or the Crew row makes it private before it starts (§16.4). The Crew row offers `p` also
 on an own shared session: the crew goes on in private and the team loses the session. An agent that runs the session is switched to (without a message);
-another agent beside one that works or asks takes a second `enter`.
+another agent beside one that works or asks takes a second `enter`. An agent whose process only rests can take neither
+news nor a message, so with either of them it ends and starts again in the same native session after a second `enter`;
+`x` leaves the news out and opens it as it is. A resting crew and the Coordinator's agent cannot both hold the session: the
+one that rests ends first, after a second `enter` that says so, also what of the crew's background tasks would end.
 
 The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `←→` chooses the crew
 of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A
@@ -630,7 +634,8 @@ job stands there beside frag's status.
   stays. A button is underlined. A key press takes that away.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
   not do) is listed at the end, at most three points a job with a row each, until it is solved or dismissed with `x`. Once the user has
-  written again, one line with the number of points reminds of it; `enter` shows them all.
+  written again, one line with the number of points reminds of it; `enter` shows them all. The newest three such lines stand
+  together, with the number of the older ones. After `x` the next one is chosen. A turn without an answer says whether the user stopped it.
 - **In the background**: each task that still runs has a line `↻ command` with its role and time, whichever message it
   was started for. `enter` shows its command and last output, `x` stops it. One that frag could not stop reads
   "may still run" until the user writes again.
@@ -646,7 +651,7 @@ job stands there beside frag's status.
   answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
   That message is text whatever it begins with: `/stop` in it is no command of frag, nor of the agent.
 - `c` on a chosen item or in its details shows the changes: files of the project, files outside it, "also changed" folded,
-  and moved refs. `enter` shows a diff, `u` brings a file outside the project back after `y`; in the project that is git's.
+  and moved refs. `enter` shows a diff, `u` brings a file outside the project back after `y`; in the project that is git's. The key is only offered where frag can do it.
   A file reads "brought back" once the log says so.
 - Commands reach the crew's process on threads. A text that was refused or not sent is kept for its
   crew while frag runs, also when its window closes, and stands in the line again once that is empty and no card asks. One
@@ -663,8 +668,10 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   has no process: nobody waits for that answer, so its card is not shown, and opening the crew goes on), `waits` and `paused` (crews; their state comes from the database),
   `starting` (the host is there, the agent not yet), `stopping`, `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
   long one. Of two agents the one that asks, then the one that works, is named.
-- A running session is listed under Active even when the curation rules hide it. Trash, both ways,
-  is refused while an agent runs it (also `frag rm`).
+- A running session is listed and counted under Active even when the curation rules hide it. Trash, both ways,
+  is refused while an agent runs it (also `frag rm`), and archiving while an agent or a crew works, waits or needs the user.
+- What the user opens or comes back from is selected; when another view or the filter leaves it out, the list goes to
+  Active, and to all agents and folders if need be. An open Detail shows what was written meanwhile.
 - A new Claude session is told by its id. A Codex or Agy one is the first native session of that
   agent and folder that was not there before the start; the match is stored and stays. Two new ones
   at once, or two starts for one, give none; a native session of another running agent or of an
@@ -818,7 +825,8 @@ frag setup [--undo]                    # register frag in the agents' own config
 frag reset --plan | --backup DIR       # start from zero: what would go, or do it after the word `reset` (§18)
 frag watch                             # keep the index live, capture memory after idle
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
-                                       # --all: also archived and hidden sessions
+                                       # --all: also archived and hidden sessions; a crew is marked with its name
+                                       # a listing that finds nothing says so on stderr
 frag search <query> [--session S] [--all] [--json] # dialog only; --all: also hidden sessions
 frag show <session> [--turns 1-20] [--tools]
 frag archive <session> | frag reopen <session>
@@ -1670,7 +1678,9 @@ Every running item is one host process of its own (`src/host/`), detached from t
     there it is a card. An edit outside by Codex or Agy runs without a card only if the recorder can bring back every file of it.
     `Protected` is always a card: private places, keys and logins, what the agents and frag keep, files that start programs, accounts,
     the system, unknown tools, and what frag cannot tell from these. `Sensitive` (publishing, deleting, starting an agent) is one too. In the other modes
-    all of these are cards as before.
+    all of these are cards as before. A role that only reads or tests gets the same freedom to look around in `auto` and `bypass`:
+    a `Look` or `ReadOutside` that is a file read, or a line of only the programs in `only_looks` (`ls`, `cat`, `grep`, `ps`, …),
+    which no file of a project can turn into something else.
   - **Syntax checks** (`node --check`, `bash -n`) of project files are project commands, also for a role that only runs tests.
   - **Notes of agents**: Markdown files in `~/.codex/memories` and `~/.agents/memory` count as an ordinary read, because agents
     are told to read them before they work. Writing them, links out of there and all else in those homes stay closed.

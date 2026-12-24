@@ -61,6 +61,18 @@ pub fn home_rel(paths: &Paths, cwd: &str) -> String {
     }
 }
 
+/// The standard output. When its reader has left, as in `frag … | head`, frag ends quietly.
+pub struct Out;
+
+impl std::io::Write for Out {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { std::io::stdout().write(bytes).inspect_err(left) }
+    fn flush(&mut self) -> std::io::Result<()> { std::io::stdout().flush().inspect_err(left) }
+}
+
+fn left(e: &std::io::Error) {
+    if e.kind() == std::io::ErrorKind::BrokenPipe { std::process::exit(0); }
+}
+
 /// Text for the terminal: control characters other than newline and tab are shown escaped, so
 /// a transcript cannot move the cursor, retitle the window or set the clipboard.
 pub fn plain(s: &str) -> std::borrow::Cow<'_, str> {
@@ -140,7 +152,9 @@ pub fn import(agent: Option<&str>, all: bool, id: Option<&str>) -> Result<()> {
         println!("{}", ingest::import(&ctx.store, &ctx.paths, agent, id)?);
     } else {
         let cwd = if all { None } else { Some(std::env::current_dir()?.canonicalize()?) };
-        for s in ingest::older_sessions(&ctx.store, &ctx.paths, agent, cwd.as_deref())? {
+        let found = ingest::older_sessions(&ctx.store, &ctx.paths, agent, cwd.as_deref())?;
+        if found.is_empty() { eprintln!("frag: no older sessions{}", if all { "" } else { " in this folder; --all lists those of every folder" }); }
+        for s in found {
             println!("{}\t{}\t{}\t{}\t{}", s.agent, s.native_id, crate::model::local_time(s.date), s.cwd.escape_debug(), plain(&s.prompt));
         }
     }
@@ -188,11 +202,13 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, workspace: Option<String>,
     };
     let rows = ctx.store.list_sessions(&SessionFilter { agent, cwd_prefix, statuses, visibility, workspace, ..Default::default() })?;
     let now = now_ms();
+    let crews = crate::crew::db::names(&ctx.store.conn)?;
     if json {
         let v: Vec<_> = rows
             .iter()
             .map(|s| {
                 json!({
+                    "crew": crews.get(&s.id),
                     "id": s.id, "title": s.title, "cwd": s.cwd, "status": s.status, "origin": s.origin,
                     "workspace": s.workspace, "share_mode": s.share_mode,
                     "chain": s.chain.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
@@ -204,8 +220,12 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, workspace: Option<String>,
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
+    if rows.is_empty() { eprintln!("frag: no sessions"); }
     for s in &rows {
         let mut marks = String::new();
+        if let Some(name) = crews.get(&s.id) {
+            marks.push_str(&format!("  [crew: {}]", plain(name)));
+        }
         if s.status != "active" {
             marks.push_str(&format!("  [{}]", s.status));
         }
@@ -240,6 +260,7 @@ pub fn search(query: Vec<String>, session: Option<String>, all: bool, json: bool
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
+    if hits.is_empty() { eprintln!("frag: nothing found"); }
     for h in &hits {
         println!("{:<8}  t{:<4} {:<9} {}", short(&h.session_id), h.turn, h.label(), truncate(&h.snippet, 160));
     }
@@ -698,6 +719,7 @@ pub fn memory_search(
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
+    if hits.is_empty() { eprintln!("frag: nothing found"); }
     for h in &hits {
         let mut mark = String::new();
         if h.kind.eq_ignore_ascii_case("rule") {
@@ -757,6 +779,7 @@ pub fn memory_ls(scope: Option<String>, tier: Option<String>, stale: bool, json:
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
+    if rows.is_empty() { eprintln!("frag: no notes"); }
     for h in &rows {
         let mut marks = String::new();
         if h.pinned {
@@ -1133,7 +1156,7 @@ pub fn usage(agent: Option<String>, json: bool) -> Result<()> {
 }
 
 pub fn workspace_ls() -> Result<()> {
-    workspace_ls_io(&Ctx::open()?, &mut std::io::stdout().lock())
+    workspace_ls_io(&Ctx::open()?, &mut Out)
 }
 
 fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
@@ -1247,7 +1270,7 @@ pub fn workspace_join(
 }
 
 pub fn workspace_sync(name: Option<String>) -> Result<()> {
-    workspace_sync_io(&Ctx::open()?, name, &mut std::io::stdout().lock())
+    workspace_sync_io(&Ctx::open()?, name, &mut Out)
 }
 
 fn workspace_sync_io(ctx: &Ctx, name: Option<String>, out: &mut impl std::io::Write) -> Result<()> {

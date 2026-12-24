@@ -31,6 +31,9 @@ impl Turn {
     /// Whether the turn of an agent that began with `start` is over.
     fn ended(&self, start: &Event) -> bool { self.events.iter().any(|event| event.kind == Kind::TurnEnd && event.parent == Some(start.id)) }
 
+    /// The user stopped the crew in it.
+    pub fn stopped(&self) -> bool { self.events.iter().any(|event| event.kind == Kind::TurnEnd && event.payload["stopped"] == true) }
+
     /// The one message of the crew that the conversation shows: its answer, or what it asks the user.
     pub fn answer(&self) -> Option<&Event> {
         self.events.iter().rev().find(|event| matches!(event.kind, Kind::Answer | Kind::Question))

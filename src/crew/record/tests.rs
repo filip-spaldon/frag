@@ -119,11 +119,11 @@ fn works_with_a_dirty_tree_on_the_current_branch() {
     });
     assert_eq!(names(&repo, &files), ["M a.txt", "D b.txt", "M src/lib.rs", "A src/new.rs"], "ignored and older changes are left out");
     assert_eq!(files.iter().map(|file| (file.added, file.removed)).collect::<Vec<_>>(), [(1, 0), (0, 1), (0, 0), (2, 0)]);
-    assert!(files.iter().all(|file| file.named && file.undo == Undo::No("use git".into())));
+    assert!(files.iter().all(|file| file.named && file.undo == Undo::No(IN_GIT.into())));
     assert!(moves.is_empty());
     let text = diff(&recorder, 1, &repo.join("a.txt"));
     assert!(text.contains("--- a/a.txt") && text.contains("\n user\n+crew\n"), "{text}");
-    assert_eq!(recorder.undo(1, &repo.join("a.txt")).unwrap_err().to_string(), "use git");
+    assert_eq!(recorder.undo(1, &repo.join("a.txt")).unwrap_err().to_string(), IN_GIT);
     assert!(before == content(&repo.join(".git")), "nothing in .git changed, also not the index");
     assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
     fs::remove_file(repo.join("src/new.rs")).unwrap();
@@ -1034,7 +1034,7 @@ fn odd_folders_and_an_interrupted_start() {
         put(&repo.join("a.txt"), "crew\n");
         put(&outside, "crew\n");
     });
-    assert_eq!(files.iter().map(|file| file.undo == Undo::No("use git".into())).collect::<Vec<_>>(), [true, false]);
+    assert_eq!(files.iter().map(|file| file.undo == Undo::No(IN_GIT.into())).collect::<Vec<_>>(), [true, false]);
     assert!(diff(&recorder, 1, &repo.join("a.txt")).contains("-a\n+crew\n"));
 }
 

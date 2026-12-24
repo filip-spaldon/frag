@@ -306,10 +306,14 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_hidden_note(f: &mut Frame, area: Rect) {
-    let mut l = vec![Span::raw(
-        "  Hidden automatically: subagents, one-shot runs (claude -p, codex exec), no task, no reply, test prompts, shorter copies.   ",
-    )];
-    l.extend(hints(&[("r", "Show again")]));
+    let keys = hints(&[("r", "Show again")]);
+    let room = usize::from(area.width).saturating_sub(5 + keys.iter().map(Span::width).sum::<usize>());
+    // Where the whole list has no room, a shorter one; it is never cut in a word's middle.
+    let text = ["Hidden automatically: subagents, one-shot runs (claude -p, codex exec), no task, no reply, test prompts, shorter copies.",
+        "Hidden automatically: subagents, one-shot runs, no task or reply, tests, copies.", "Hidden automatically."]
+        .into_iter().find(|text| text.len() <= room).unwrap_or("");
+    let mut l = vec![Span::raw(format!("  {text}{}", if text.is_empty() { "" } else { "   " }))];
+    l.extend(keys);
     f.render_widget(Paragraph::new(Line::from(l)), area);
 }
 
@@ -2394,8 +2398,9 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                     head.push(Span::styled(format!(" · {cr} cr"), theme::ok()));
                 }
                 if !narrow {
+                    // Without limits the line below says why.
                     let badge = if a.live.limits.is_empty() {
-                        a.live.status.clone().unwrap_or_else(|| "no limits".into())
+                        String::new()
                     } else if let Some(error) = &a.live.status {
                         error.clone()
                     } else {
@@ -2413,7 +2418,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
 
                 if a.live.limits.is_empty() {
                     let msg = a.live.status.as_deref().unwrap_or("no live limits");
-                    body.push(Line::styled(format!("  {msg}"), theme::dim()));
+                    body.push(Line::styled(format!("  {msg}"), if a.live.status.is_some() { theme::warn() } else { theme::dim() }));
                 } else if narrow {
                     // The two general windows share a line when both fit with reset time and age.
                     let pair = if w >= 54 { 2 } else { 1 };
@@ -2451,13 +2456,13 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                 if !narrow {
                     let spark = crate::usage::sparkline(&a.local.recent_days);
                     let stats = format!(
-                        "Today: {} tok · {} sess   7d: {} tok · {} sess   All: {} sess · {} prompts   7d: ",
+                        "Today: {} tok · {} sess   7d: {} tok · {} sess   All: {} sess · {}   7d: ",
                         crate::usage::fmt_tokens(a.local.today_tokens),
                         a.local.today_sessions,
                         crate::usage::fmt_tokens(a.local.week_tokens),
                         a.local.week_sessions,
                         a.local.total_sessions,
-                        a.local.total_prompts,
+                        plural(a.local.total_prompts, "prompt", "prompts"),
                     );
                     body.push(Line::from(vec![
                         Span::styled(truncate(&stats, w.saturating_sub(8)), theme::dim()),

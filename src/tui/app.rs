@@ -1298,6 +1298,15 @@ impl App {
             && d.remote_snap.is_none()
             && let Ok(session) = self.ctx.store.session(&d.session.id)
         {
+            // An agent or a crew has written since.
+            let seen = |s: &SessionRow| (s.updated_at, s.last_activity_at, s.turns);
+            if seen(&d.session) != seen(&session)
+                && let (Ok(segs), Ok(items), Ok(sides)) = (self.ctx.store.session_segments(&session.id),
+                    self.ctx.store.session_items(&session.id, d.show_tools), self.ctx.store.side_questions(&session.id))
+            {
+                (d.segs, d.items, d.sides) = (segs, items, sides);
+                d.lines.clear();
+            }
             d.session = session;
         }
         match self.ctx.store.agents_by_use() {
@@ -2396,15 +2405,22 @@ impl App {
         self.dialog = Some(Dialog::Pick(PickForm { stage, segs, seg_sel: 0, targets, sel: 0 }));
     }
 
+    /// A session in a message.
+    fn named(s: &SessionRow) -> String { format!("“{}”", super::ui::head_fit(s.title.trim(), 40)) }
+
     fn set_status(&mut self, status: &str) {
         let Some(s) = self.selected() else { return };
         if s.status == status {
             return;
         }
-        let id = s.id.clone();
+        let (id, name) = (s.id.clone(), Self::named(s));
+        let word = self.state_word(&id);
+        if status == "archived" && matches!(word, "works" | "needs you" | "waits") {
+            return self.error(format!("{name} {word}; stop it first"));
+        }
         match self.ctx.store.set_status(&id, status) {
             Ok(()) => {
-                self.info(format!("{} -> {status}", cli::short(&id)));
+                self.info(format!("{name} is {status}"));
                 self.reload();
             }
             Err(e) => self.error(format!("{e:#}")),
@@ -2416,20 +2432,19 @@ impl App {
         if s.status == "active" && s.hidden.is_none() {
             return;
         }
-        let id = s.id.clone();
+        let (id, name) = (s.id.clone(), Self::named(s));
         match trash::reopen(&self.ctx.store, &self.ctx.paths, &id) {
             Ok(r) if !r.kept.is_empty() => self.error(format!(
-                "{} -> active, {} restored; {} kept in the trash, path taken: {}",
-                cli::short(&id),
+                "{name} is active, {} restored; {} kept in the trash, path taken: {}",
                 r.moved,
                 r.kept.len(),
                 r.kept[0].display()
             )),
             Ok(r) if !r.unknown.is_empty() => self.error(format!(
-                "{} -> active, {} restored; frag does not know where this was: {}", cli::short(&id), r.moved, r.unknown[0].display()
+                "{name} is active, {} restored; frag does not know where this was: {}", r.moved, r.unknown[0].display()
             )),
-            Ok(r) if r.moved > 0 => self.info(format!("{} -> active, {} transcript file(s) restored", cli::short(&id), r.moved)),
-            Ok(_) => self.info(format!("{} -> active", cli::short(&id))),
+            Ok(r) if r.moved > 0 => self.info(format!("{name} is active, {} restored", super::ui::plural(r.moved, "transcript file", "transcript files"))),
+            Ok(_) => self.info(format!("{name} is active")),
             Err(e) => self.error(format!("{e:#}")),
         }
         self.reload();

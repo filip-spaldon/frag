@@ -4878,6 +4878,26 @@ fn a_message_for_an_agent_that_starts_again_is_never_lost() {
 }
 
 #[test]
+fn a_message_comes_back_when_the_agent_does_not_start() {
+    let (mut f, sid, folder) = login_flow();
+    let child = sleeper(&mut f, "h1", &sid, AgentKind::Agy, &folder);
+    f.app.on_key(code(KeyCode::Enter));
+    asks_agy_to_go_on(&mut f);
+    f.app.on_key(code(KeyCode::Enter));
+    // Something else is about to open while it ends: one after the other.
+    f.app.pending = Some(Pending::Attach(Box::new(crate::running::tests::info("other", None, AgentKind::Codex, &folder))));
+    settle_with(&mut f, child);
+    assert_eq!(attaching(&f.app), "other");
+    f.app.pending = None;
+    f.app.tick();
+    assert_eq!(planned(&f.app).agent, AgentKind::Agy);
+    f.app.pending = None;
+    f.app.agent_started(AgentKind::Agy, Err(anyhow::anyhow!("agy is not there")));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("agy is not there") && out.contains("Message (optional) go"), "{out}");
+}
+
+#[test]
 fn closing_frag_waits_for_a_message_that_was_not_sent() {
     let (mut f, sid, folder) = login_flow();
     let child = sleeper(&mut f, "h1", &sid, AgentKind::Agy, &folder);

@@ -1139,6 +1139,8 @@ pub struct App {
     stops: HashMap<String, Stop>,
     leaving: Option<Leave>,
     after_stop: Option<AfterStop>,
+    /// The dialog behind the agent that starts now. It comes back when the start fails.
+    pub(super) opened_from: Option<Box<OpenForm>>,
     /// Why an agent did not stop, by the id of what runs it.
     pub stop_failed: HashMap<String, String>,
     /// Running items the user saw end or stopped; their host may still be indexing.
@@ -1196,6 +1198,7 @@ impl App {
             stops: HashMap::new(),
             leaving: None,
             after_stop: None,
+            opened_from: None,
             stop_failed: HashMap::new(),
             ended: HashSet::new(),
             running_checked: Instant::now(),
@@ -1491,7 +1494,7 @@ impl App {
     /// Starts the agent in a herdr tab, or in a host that is then attached.
     fn start_agent(&mut self, plan: &OpenPlan) {
         if self.hosts.is_none() && self.herdr.is_none() {
-            return self.error("there is no folder for background agents");
+            return self.not_started("there is no folder for background agents".into());
         }
         let hosts = self.hosts.clone();
         self.start_agent_with(plan, move |args, cwd| {
@@ -1516,8 +1519,13 @@ impl App {
                 }
                 None => self.finish_start_with(prepared, None, spawn),
             },
-            Err(e) => self.error(format!("{e:#}")),
+            Err(e) => self.not_started(format!("{e:#}")),
         }
+    }
+
+    fn not_started(&mut self, why: String) {
+        self.error(why.clone());
+        if let Some(form) = self.opened_from.take() { self.bring_back(form, why); }
     }
 
     fn finish_start(&mut self, prepared: open::Prepared, found: Option<anyhow::Result<open::Found>>) {
@@ -1590,8 +1598,9 @@ impl App {
                 if self.dialog.is_none() && self.search.is_none() && !matches!(self.screen, Screen::Crew(_)) { self.focus_tab(tab.tab); }
                 self.list_tabs();
             }
-            Err(e) => self.error(format!("{e:#}")),
+            Err(e) => return self.not_started(format!("{e:#}")),
         }
+        self.opened_from = None;
     }
 
     // ---------- herdr ----------
@@ -1848,6 +1857,17 @@ impl App {
         self.after_stop = Some(AfterStop { ids: resting.iter().map(|r| r.id().to_string()).collect(), plan, form });
     }
 
+    /// Something else is about to open or start: only one can at a time.
+    pub(super) fn is_starting(&self) -> bool {
+        self.pending.is_some() || self.calls.opening.is_some() || self.host_start.is_some()
+    }
+
+    /// What waits for the stops goes on once they are done and nothing else starts.
+    fn take_after_stop(&mut self) -> Option<AfterStop> {
+        if self.is_starting() { return None; }
+        self.after_stop.take_if(|next| next.ids.iter().all(|id| !self.stops.contains_key(id)))
+    }
+
     /// All that was in the way has ended, or did not.
     fn go_on_after(&mut self, AfterStop { ids, plan, form }: AfterStop) {
         let failed = ids.iter().find_map(|id| self.stop_failed.get(id)).cloned();
@@ -1862,7 +1882,7 @@ impl App {
             None => {
                 self.msg = None;
                 match plan {
-                    Some(plan) => self.pending = Some(Pending::Open(plan)),
+                    Some(plan) => (self.pending, self.opened_from) = (Some(Pending::Open(plan)), Some(form)),
                     None => self.open_crew_after(form),
                 }
                 return;
@@ -1874,7 +1894,7 @@ impl App {
 
     /// Closes frag when the user has asked for it and nothing stops any more. Whoever opened something meanwhile stays.
     fn leave_now(&mut self) {
-        if self.stops.is_empty() && let Some(leave) = self.leaving.take()
+        if self.stops.is_empty() && self.after_stop.is_none() && let Some(leave) = self.leaving.take()
             && self.dialog.is_none() && self.search.is_none() && matches!(self.screen, Screen::List)
         {
             match leave {
@@ -1925,6 +1945,7 @@ impl App {
     fn take_stops(&mut self) {
         let done: Vec<String> = self.stops.iter().filter(|(_, stop)| stop.worker.is_finished()).map(|(id, _)| id.clone()).collect();
         if done.is_empty() {
+            if let Some(next) = self.take_after_stop() { self.go_on_after(next); }
             return;
         }
         let mut failed = None;
@@ -1943,7 +1964,7 @@ impl App {
             self.stop_failed.insert(id, why);
         }
         self.refresh();
-        if let Some(next) = self.after_stop.take_if(|next| next.ids.iter().all(|id| !self.stops.contains_key(id))) {
+        if let Some(next) = self.take_after_stop() {
             if let Some(e) = failed { self.error(e); }
             return self.go_on_after(next);
         }

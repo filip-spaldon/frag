@@ -424,7 +424,14 @@ impl App {
                 // The crew's process holds the whole session.
                 let crew = f.session.as_deref().and_then(|sid| self.crew_host(sid)).cloned();
                 let resting: Vec<Running> = resting.into_iter().chain(crew).collect();
-                if resting.is_empty() { self.pending = Some(Pending::Open(plan)); } else { self.open_after(&resting, Some(plan), f); }
+                if self.is_starting() {
+                    f.error = Some("another agent is still starting; try again in a moment".into());
+                    self.dialog = Some(Dialog::Open(f));
+                } else if resting.is_empty() {
+                    (self.pending, self.opened_from) = (Some(Pending::Open(plan)), Some(f));
+                } else {
+                    self.open_after(&resting, Some(plan), f);
+                }
             }
             Ok(None) => self.dialog = Some(Dialog::Open(f)),
             Err(e) => {

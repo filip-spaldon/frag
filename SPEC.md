@@ -584,8 +584,8 @@ another agent beside one that works or asks takes a second `enter`. An agent who
 news nor a message, so with either of them it ends and starts again in the same native session after a second `enter`;
 `x` leaves the news out and opens it as it is. A resting crew and the Coordinator's agent cannot both hold the session: the
 one that rests ends first. For an agent, and for a crew whose background tasks would end, a second `enter` says yes; else a crew
-loses nothing by it. When something does not end, or the user opened something else meanwhile, the dialog comes back with the
-message and the reason.
+loses nothing by it. When something does not end, the agent does not start, or the user opened something else meanwhile, the
+dialog comes back with the message and the reason.
 
 The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `←→` chooses the crew
 of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A

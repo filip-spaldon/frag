@@ -535,12 +535,11 @@ impl Plan {
             writeln!(out, "teams to join again (frag workspace join): {}", crate::cli::plain(&self.teams.join(", ")))?;
         }
         for agent in AgentKind::ALL {
-            let sessions: Vec<_> = self.sessions.iter().filter(|(a, _)| *a == agent).collect();
-            if !sessions.is_empty() {
-                writeln!(out, "{} {agent} sessions are only in env/, their backup:", sessions.len())?;
-            }
-            for (_, copy) in sessions {
-                writeln!(out, "  {}", shown(&backup.join(copy)))?;
+            let copies: Vec<&Path> = self.sessions.iter().filter(|(a, _)| *a == agent).map(|(_, copy)| copy.as_path()).collect();
+            // The deepest folder that holds them all: there can be hundreds.
+            let folder = copies.first().and_then(|first| first.ancestors().skip(1).find(|dir| copies.iter().all(|copy| copy.starts_with(dir))));
+            if let Some(folder) = folder {
+                writeln!(out, "{} {agent} sessions are only in env/, their backup: {}", copies.len(), shown(&backup.join(folder)))?;
             }
         }
         Ok(())

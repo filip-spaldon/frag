@@ -950,8 +950,8 @@ Setup registers frag once in the active home of each enabled agent. It adds only
   stays and is named, and so are the files and links of an agent home that is not active now. Entries
   belonging to an active agent whose home was deleted are pruned from `setup.json`.
 - **Left alone**: a skill folder or link of the user's own, and rules files. Setup names each agent
-  whose rules file does not lead to `~/.agents/AGENTS.md` and shows the command that links it. An
-  agent whose home does not exist is skipped.
+  whose rules file does not lead to `~/.agents/AGENTS.md` and shows the command that links it (for Agy
+  in its global folder, `~/.gemini/config/AGENTS.md`). An agent whose home does not exist is skipped.
 - **TUI**: the dialog opens on the first start if there is something to set up, once per store
   (`meta.setup_offered`), and from Settings → Config. `y` writes, `esc` closes. `frag doctor` shows
   which agents are set up.
@@ -1806,8 +1806,8 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
     names), `workspaces-state.json` and `workspaces/<ws>` for each team it names. All teams go, because the state counts what
     the database already has; each has to be joined again. Everything else is shown as `left alone`, `config.toml` too, with
     the names of its obsolete tables.
-  - `--plan` prints the paths with their sizes, what is left alone, the sessions that only the old agent homes have with their
-    place in the backup, and what is in the way now. It changes nothing and needs no backup.
+  - `--plan` prints the paths with their sizes, what is left alone, how many sessions of each agent only the
+    old agent homes have, with their folder in the backup, and what is in the way now. It changes nothing and needs no backup.
   - `--backup DIR` is required for the reset: `DIR/config` and `DIR/data` are copies of the two folders. Each file on the list
     must be there byte for byte, each link with the same target and each folder as a folder, never through a link and never as
     the original itself (device and inode). Sockets and pipes hold nothing: they are named and need no copy.

@@ -160,7 +160,7 @@ fn reset_deletes_only_listed_paths() {
     let before = tree(&f.root());
     let out = f.reset(&backup, || "reset".into()).unwrap();
     assert!(out.contains("1 claude sessions are only in env/") && out.contains("1 codex sessions are only in env/"), "{out}");
-    assert!(out.contains(&format!("  {}/data/env/claude/projects/p/{ONLY_IN_ENV}.jsonl", backup.display())) && !out.contains(IN_BOTH), "{out}");
+    assert!(out.contains(&format!("their backup: {}/data/env/claude/projects/p\n", backup.display())) && !out.contains(ONLY_IN_ENV) && !out.contains(IN_BOTH), "{out}");
     let mut after = tree(&f.root());
     let mut expected = before;
     expected.retain(|path, _| !gone.iter().any(|g| path.starts_with(g)));

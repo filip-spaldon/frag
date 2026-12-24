@@ -685,7 +685,8 @@ pub fn notes(paths: &Paths, agents: &[AgentKind]) -> Vec<String> {
         let files: Vec<PathBuf> = match agent {
             AgentKind::Claude => &["CLAUDE.md"][..],
             AgentKind::Codex => &["AGENTS.md"],
-            AgentKind::Agy => &["AGENTS.md", "GEMINI.md"],
+            // Its global folder is `config`; earlier versions read the two names beside it.
+            AgentKind::Agy => &["config/AGENTS.md", "config/GEMINI.md", "AGENTS.md", "GEMINI.md"],
         }.iter().map(|file| root.join(file)).collect();
         let Ok(shared) = &shared else { continue };
         if files.iter().any(|file| file.canonicalize().is_ok_and(|real| real == *shared)) {

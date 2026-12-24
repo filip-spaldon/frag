@@ -496,14 +496,17 @@ fn instructions_that_do_not_resolve_to_agents_md_are_reported() {
     let notes = notes(&home.paths, &AgentKind::ALL);
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes[0].starts_with("Codex") && notes[0].contains("~/.codex/AGENTS.md"), "{notes:?}");
-    assert!(notes[1].starts_with("Agy") && notes[1].contains("ln -s ~/.agents/AGENTS.md ~/.gemini/AGENTS.md"), "{notes:?}");
+    assert!(notes[1].starts_with("Agy") && notes[1].contains("ln -s ~/.agents/AGENTS.md ~/.gemini/config/AGENTS.md"), "{notes:?}");
     home.setup();
     assert_eq!(home.text(".codex/AGENTS.md"), "# only mine\n");
-    assert!(!home.at(".gemini/AGENTS.md").exists());
+    assert!(!home.at(".gemini/config/AGENTS.md").exists());
 
-    // Agy reads two names; one is enough.
-    std::os::unix::fs::symlink(home.at(".agents/AGENTS.md"), home.at(".gemini/GEMINI.md")).unwrap();
-    assert_eq!(super::notes(&home.paths, &[AgentKind::Agy]), [""; 0]);
+    // Agy reads several places; one is enough.
+    for file in [".gemini/config/AGENTS.md", ".gemini/config/GEMINI.md", ".gemini/GEMINI.md"] {
+        std::os::unix::fs::symlink(home.at(".agents/AGENTS.md"), home.at(file)).unwrap();
+        assert_eq!(super::notes(&home.paths, &[AgentKind::Agy]), [""; 0], "{file}");
+        fs::remove_file(home.at(file)).unwrap();
+    }
 }
 
 #[test]

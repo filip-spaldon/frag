@@ -1324,15 +1324,16 @@ impl App {
 
         let local_rows = match self.ctx.store.list_sessions(&filter(self.view)) {
             Ok(mut rows) => {
-                // What runs stays in reach, also when the curation rules would hide it.
-                if self.view == View::Active {
-                    let shown: HashSet<&str> = rows.iter().map(|s| s.id.as_str()).collect();
-                    let hidden = SessionFilter { visibility: Visibility::Any, ..filter(View::Active) };
-                    let running: Vec<SessionRow> = self.ctx.store.list_sessions(&hidden).unwrap_or_default().into_iter()
-                        .filter(|s| !shown.contains(s.id.as_str()) && self.running.iter().any(|r| r.session.as_ref() == Some(&s.id)))
-                        .collect();
-                    counts[0] += running.len();
-                    rows.extend(running);
+                // What runs stays in reach, also when the curation rules would hide it: it counts as active.
+                let hidden = SessionFilter { visibility: Visibility::Hidden, ..filter(View::Active) };
+                let running: Vec<SessionRow> = self.ctx.store.list_sessions(&hidden).unwrap_or_default().into_iter()
+                    .filter(|s| self.running.iter().any(|r| r.session.as_ref() == Some(&s.id))).collect();
+                counts[0] += running.len();
+                counts[2] = counts[2].saturating_sub(running.len());
+                match self.view {
+                    View::Active => rows.extend(running),
+                    View::Hidden => rows.retain(|s| running.iter().all(|r| r.id != s.id)),
+                    _ => {}
                 }
                 rows
             }
@@ -1344,7 +1345,7 @@ impl App {
 
         let mut local_rows = local_rows;
         // An agent frag has no session for yet gets a row of its own, so that it can be reached.
-        if self.view == View::Active {
+        {
             let new: Vec<SessionRow> = self.running.iter()
                 .filter(|r| r.session.is_none() && r.workspace.as_deref().unwrap_or("personal") == self.workspace)
                 .filter(|r| match self.filter {
@@ -1360,7 +1361,7 @@ impl App {
                 }
             }
             counts[0] += new.len();
-            local_rows.extend(new);
+            if self.view == View::Active { local_rows.extend(new); }
         }
 
         if self.workspace == "personal" {
@@ -1569,11 +1570,7 @@ impl App {
             Ok(Launched::Host(host, Some(why))) => {
                 // The line has to be read: nothing takes the screen.
                 self.refresh();
-                if let Some(row) = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id)
-                    && let Some(i) = self.row_of(&row)
-                {
-                    self.sel = i;
-                }
+                if let Some(row) = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id) { self.bring_in_sight(&row); }
                 self.info(why);
             }
             Ok(Launched::Tab(tab)) => {
@@ -1671,6 +1668,24 @@ impl App {
         self.came_back(host, ended);
     }
 
+    /// Selects a row; one that another view or the filter leaves out brings the list back to all active sessions.
+    pub(super) fn bring_in_sight(&mut self, row: &str) {
+        let before = (self.view, self.filter);
+        for (view, filter) in [before, (View::Active, before.1), (View::Active, Filter::All)] {
+            if (self.view, self.filter) != (view, filter) {
+                (self.view, self.filter) = (view, filter);
+                self.reload();
+            }
+            if let Some(i) = self.row_of(row) {
+                self.sel = i;
+                return;
+            }
+        }
+        // It is nowhere: hidden or gone.
+        (self.view, self.filter) = before;
+        self.reload();
+    }
+
     pub(super) fn came_back(&mut self, host: &HostInfo, ended: anyhow::Result<AttachEnd>) {
         if matches!(ended, Ok(AttachEnd::Exited(..))) {
             self.forget(&host.id);
@@ -1678,9 +1693,7 @@ impl App {
         self.refresh();
         self.nudge_sync();
         let row = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id).or_else(|| host.session.clone());
-        if let Some(i) = row.and_then(|row| self.row_of(&row)) {
-            self.sel = i;
-        }
+        if let Some(row) = row { self.bring_in_sight(&row); }
         let agent = host.agent.map_or("the program", |a| a.name());
         match ended {
             Ok(AttachEnd::Detached | AttachEnd::Exited(Some(0), _)) => {}

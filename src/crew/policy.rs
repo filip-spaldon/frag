@@ -148,6 +148,9 @@ pub fn decide_request(mode: Mode, access: Access, subagents: bool, request: &Req
         return Verdict::Refuse("subagents are disabled for this role");
     }
     match decide(mode, access, class) {
+        // Nothing changes, and no file of the project has a say in it: every role may look around.
+        Verdict::Refuse(_) | Verdict::Card if access != Access::Write && matches!(mode, Mode::Auto | Mode::Bypass)
+            && (only_looks(request) || class == Class::ReadOutside && matches!(request.kind, Kind::Read(_))) => Verdict::Allow,
         Verdict::Allow if access == Access::Tests && edits_other_files => Verdict::Card,
         // No sandbox and no check of the agent stands behind a request frag does not know.
         Verdict::Agent if request.kind == Kind::Unknown => Verdict::Card,
@@ -2181,6 +2184,30 @@ mod tests {
         classify(&command(text, project()))
     }
 
+    /// What a role that only reads (`Refuse`) or tests (`Card`) gets in `auto`.
+    fn looking(request: &Request, otherwise: Verdict) -> Verdict { if only_looks(request) { Verdict::Allow } else { otherwise } }
+
+    #[test]
+    fn every_role_may_look_around_in_auto() {
+        let (_dir, home, app, closed) = work();
+        fs::create_dir_all(home.join("Work/repo")).unwrap();
+        let ask = |mode, access, kind: Kind<'_>| decide_request(mode, access, true, &Request { kind, cwd: &app, project: &app, closed: &closed });
+        let (note, key) = (home.join("Work/app-dev/PROGRESS.md"), home.join(".ssh/id_ed25519"));
+        for access in [Access::Read, Access::Tests] {
+            for text in ["cat /etc/hostname", "ls ~/Work", "wc -l ~/Work/app-dev/PROGRESS.md | head", "ps aux | grep node"] {
+                assert_eq!(ask(Mode::Auto, access, Kind::Command(text)), Verdict::Allow, "{access:?} {text}");
+                assert_ne!(ask(Mode::Ask, access, Kind::Command(text)), Verdict::Allow, "{access:?} {text}");
+            }
+            assert_eq!(ask(Mode::Auto, access, Kind::Read(&note)), Verdict::Allow, "{access:?}");
+            // What writes, is private, or runs what a file names stays closed.
+            for text in ["cat ~/.ssh/id_ed25519", "echo x > ~/Work/a", "cat /etc/hostname > a", "sort -o a b", "find ~/Work -delete", "git -C ~/Work/repo status", "ls ~/Work; git stash", "cat ~/Work/x/.env", "env"] {
+                assert_ne!(ask(Mode::Auto, access, Kind::Command(text)), Verdict::Allow, "{access:?} {text}");
+            }
+            assert_ne!(ask(Mode::Auto, access, Kind::Read(&key)), Verdict::Allow, "{access:?}");
+        }
+        drop(home);
+    }
+
     /// Asserts the exact class and the exact verdicts that follow from it.
     fn assert_in(project: &Path, class: Class, texts: &[&str]) {
         // Auto/Write, Auto/Tests, Ask/Write; a read role in every mode.
@@ -2202,6 +2229,8 @@ mod tests {
                 Verdict::Card => "card",
                 Verdict::Agent => "agent",
             };
+            let looks = only_looks(&request) && class != Class::Read;
+            let expected = if looks { [expected[0], "allow", expected[2]] } else { expected };
             let got = [
                 verdict(Mode::Auto, Access::Write),
                 verdict(Mode::Auto, Access::Tests),
@@ -2209,6 +2238,7 @@ mod tests {
             ];
             assert_eq!(got, expected, "verdicts of {text:?}");
             for mode in MODES {
+                let reader = if looks && matches!(mode, Mode::Auto | Mode::Bypass) { "allow" } else { reader };
                 assert_eq!(verdict(mode, Access::Read), reader, "read role in {mode:?}: {text:?}");
             }
         }
@@ -3842,11 +3872,14 @@ mod tests {
             let expected = match class { Class::ReadOutside => Verdict::Allow, Class::Outside => Verdict::Agent, _ => Verdict::Card };
             assert_eq!(decide_request(Mode::Auto, Access::Write, true, &request), expected, "{what}");
             // Nothing else has changed.
-            for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write), (Mode::Auto, Access::Tests)] {
+            for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write)] {
                 assert_eq!(decide_request(mode, access, true, &request), Verdict::Card, "{what} {mode:?} {access:?}");
             }
-            for (mode, access) in [(Mode::Plan, Access::Write), (Mode::Auto, Access::Read), (Mode::Bypass, Access::Read)] {
-                assert!(matches!(decide_request(mode, access, true, &request), Verdict::Refuse(_)), "{what} {mode:?} {access:?}");
+            assert_eq!(decide_request(Mode::Auto, Access::Tests, true, &request), looking(&request, Verdict::Card), "{what}");
+            assert!(matches!(decide_request(Mode::Plan, Access::Write, true, &request), Verdict::Refuse(_)), "{what}");
+            for mode in [Mode::Auto, Mode::Bypass] {
+                let verdict = decide_request(mode, Access::Read, true, &request);
+                assert!(if only_looks(&request) { verdict == Verdict::Allow } else { matches!(verdict, Verdict::Refuse(_)) }, "{what} {mode:?}");
             }
             assert_eq!(decide_request(Mode::Bypass, Access::Write, true, &request), Verdict::Allow, "{what}");
         }
@@ -3998,12 +4031,11 @@ mod tests {
             let kind = Kind::Command(text);
             if classify(&request(kind)) != Class::ReadOutside { strict.push(format!("{:?} {text}", classify(&request(kind)))); continue; }
             assert_eq!(decide_request(Mode::Auto, Access::Write, true, &request(kind)), Verdict::Allow, "{text}");
-            for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write), (Mode::Auto, Access::Tests)] {
+            for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write)] {
                 assert_eq!(decide_request(mode, access, true, &request(kind)), Verdict::Card, "{text}");
             }
-            for (mode, access) in [(Mode::Plan, Access::Write), (Mode::Auto, Access::Read)] {
-                assert!(matches!(decide_request(mode, access, true, &request(kind)), Verdict::Refuse(_)), "{text}");
-            }
+            assert_eq!(decide_request(Mode::Auto, Access::Tests, true, &request(kind)), looking(&request(kind), Verdict::Card), "{text}");
+            assert!(matches!(decide_request(Mode::Plan, Access::Write, true, &request(kind)), Verdict::Refuse(_)), "{text}");
         }
         assert!(strict.is_empty(), "{strict:#?}");
         let read = |path: &str| classify(&Request { kind: Kind::Read(&home.join(path)), cwd: &app, project: &app, closed: &closed });
@@ -4109,7 +4141,8 @@ mod tests {
             if got != verdict { wrong.push(format!("{:?} instead of {verdict:?}: {text}", classify(&request))); }
             // All of it stays a question elsewhere.
             for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write), (Mode::Auto, Access::Tests)] {
-                if classify(&request) > Class::Read && decide_request(mode, access, true, &request) != Verdict::Card { wrong.push(format!("allowed in {mode:?} for {access:?}: {text}")); }
+                let expected = if access == Access::Tests { looking(&request, Verdict::Card) } else { Verdict::Card };
+                if classify(&request) > Class::Read && decide_request(mode, access, true, &request) != expected { wrong.push(format!("allowed in {mode:?} for {access:?}: {text}")); }
             }
         };
         // Git's settings and its index.
@@ -4253,9 +4286,10 @@ mod tests {
                 let got = classify(&request);
                 // Sensitive or protected: both are a card.
                 if got != class && !(class == Class::Sensitive && got == Class::Protected) { wrong.push(format!("{got:?}: {text}")); }
-                for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write), (Mode::Auto, Access::Tests)] {
+                for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write)] {
                     assert_eq!(decide_request(mode, access, true, &request), Verdict::Card, "{text}");
                 }
+                assert_eq!(decide_request(Mode::Auto, Access::Tests, true, &request), looking(&request, Verdict::Card), "{text}");
             }
             assert!(wrong.is_empty(), "{class:?} expected: {wrong:#?}");
         }

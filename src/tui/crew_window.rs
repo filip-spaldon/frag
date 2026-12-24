@@ -676,7 +676,7 @@ impl App {
             CrewNews::Made(Ok(session), NewCrew { command, .. }) => {
                 self.msg = None;
                 self.refresh();
-                self.select_session(&session);
+                self.bring_in_sight(&session);
                 match command {
                     None => self.open_crew(&session),
                     Some(command) => self.tell_crew(session, command),

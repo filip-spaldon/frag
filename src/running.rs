@@ -313,6 +313,8 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
         }
         there
     });
+    // Before the records of what ended are dropped.
+    keep_answered(store)?;
     for id in gone {
         private_start::ended(store, &id, now_ms())?;
         forget(store, &id)?;
@@ -348,9 +350,19 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
         "UPDATE starts SET session_id=(SELECT g.session_id FROM segments g
              WHERE g.agent=starts.agent AND g.native_id=starts.native_id)
          WHERE session_id IS NULL", [])?;
+    keep_answered(store)?;
     // A tab of an unknown session counts only when frag opened it.
     running.retain(|r| r.session.is_some() || r.started_at.is_some() || matches!(r.place, Place::Host(_)));
     Ok(running)
+}
+
+/// A session the user opened from frag stays in the list, however short its answers are.
+fn keep_answered(store: &Store) -> Result<()> {
+    store.conn.execute(
+        "UPDATE sessions SET keep=1, hidden=NULL WHERE hidden='no-reply' AND id IN (
+             SELECT session_id FROM starts WHERE session_id IS NOT NULL
+             UNION SELECT g.session_id FROM segments g JOIN starts s ON s.agent=g.agent AND s.native_id=g.native_id)", [])?;
+    Ok(())
 }
 
 /// The name of an agent's tab, for show only: `frag-<8 characters of the session>-<agent>`.

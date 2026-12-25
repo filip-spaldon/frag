@@ -46,9 +46,10 @@ fn crew_without_checks(mode: Mode) -> CrewDef {
 
 /// Gives a runner the scripted agents and the clock of the test.
 fn scripted(runner: &mut Runner, agents: &Agents, clock: &Arc<AtomicI64>) {
-    let (agents, clock) = (agents.clone(), clock.clone());
+    let (agents, judge, clock) = (agents.clone(), agents.clone(), clock.clone());
     runner.start = Box::new(move |role| agents.start(role));
     runner.clock = Box::new(move || clock.load(Ordering::Relaxed));
+    runner.judge = Arc::new(move |prompt, _| judge.judge(prompt));
 }
 
 impl Crew {

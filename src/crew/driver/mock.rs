@@ -70,6 +70,9 @@ pub struct World {
     /// The slash commands of every agent. Without one it takes any.
     pub commands: Vec<String>,
     sessions: usize,
+    /// What the judge of `auto` answers next, and what it was asked. Without an answer its check fails.
+    pub rulings: VecDeque<String>,
+    pub judged: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -82,6 +85,18 @@ impl Agents {
     pub fn new(db: &Path) -> Self { Self { world: Arc::default(), db: db.to_owned() } }
 
     pub fn world(&self) -> MutexGuard<'_, World> { self.world.lock().unwrap() }
+
+    pub fn judge(&self, prompt: &str) -> Result<String> {
+        let mut world = self.world();
+        world.judged.push(prompt.into());
+        world.rulings.pop_front().context("no judge")
+    }
+
+    /// The next answers of the judge: a yes with the words of the user, or a no with its reason.
+    pub fn rules(&self, yes: bool, words: &str) {
+        let ruling = if yes { json!({"decision":"allow","why":"asked","quote":words}) } else { json!({"decision":"deny","why":words}) };
+        self.world().rulings.push_back(ruling.to_string());
+    }
 
     /// What a role does in its next turn that has no script yet.
     pub fn turn(&self, role: &str, steps: impl IntoIterator<Item = Step>) {

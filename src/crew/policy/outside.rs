@@ -388,7 +388,7 @@ impl<'a> Outside<'a> {
     }
 
     /// Whether git may show something of the repository around a folder: its settings and hooks can start programs.
-    fn repository(&self, folder: &Path) -> bool {
+    pub fn repository(&self, folder: &Path) -> bool {
         for folder in folder.ancestors() {
             let git = folder.join(".git");
             let Ok(meta) = git.symlink_metadata() else {
@@ -774,6 +774,8 @@ impl Shell<'_> {
                     open.from = !open.into && !rest.starts_with("<<");
                     if !open.into { self.given.insert(self.commands.len()); }
                     rest = rest.trim_start_matches(['<', '>', '&', '|']);
+                    // `>(sudo ls)` begins a command, no file.
+                    if rest.starts_with('(') { (open.into, open.from) = (false, false); }
                 }
                 '\\' => if let Some(next) = rest.chars().next() {
                     rest = &rest[next.len_utf8()..];
@@ -1397,6 +1399,11 @@ pub(super) fn shows_secrets(words: &[&str]) -> bool {
         Some("printenv") => { let mut names = words.filter(|word| !word.starts_with('-')).peekable(); names.peek().is_none() || !names.all(plain) }
         Some("export" | "declare" | "typeset") => words.all(|word| word.starts_with('-')),
         Some("set") => words.next().is_none(),
+        // `env` and `$ENV` of a filter, but not the field `.env`.
+        Some("jq") => words.any(|word| word.match_indices("env").chain(word.match_indices("$ENV")).any(|(at, found)| {
+            let end = word[at + found.len()..].chars().next();
+            !word[..at].ends_with(|c: char| c.is_alphanumeric() || "._-/\"$".contains(c)) && end.is_none_or(|c| !c.is_alphanumeric() && !"_-:/\"".contains(c))
+        })),
         _ => false,
     }
 }

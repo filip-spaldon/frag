@@ -1335,16 +1335,18 @@ foreign servers, so Agy roles keep their native servers.
 - Codex sends its requests to frag (`approvalsReviewer: "user"`) and has no network outside `bypass`. A `tests`
   role stays `untrusted` in `bypass`, because it may still write only tests. Under `never` Codex would refuse MCP
   tools in silence, so frag approves them in the thread's settings.
+- Codex has a reviewer of its own (`approvalsReviewer: "auto_review"`), which frag does not use: what it lets through never reaches frag, so
+  `sudo`, logins and a force push would be no card, a tester could edit all, and a stricter mode would wait for the end of the turn. The sandbox
+  stays its own check; what has to leave it is judged by the list and the judge of frag.
 - Claude asks through an SDK hook inside the connection before every tool, also of a subagent, and above the user's
   allow rules. The answer is `allow`, `deny` with the reason, or `ask`: then Claude sends a permission request
   that can wait for the user, and both are one request to the runner. A hook frag cannot read, or without a decision
   after 3 s (Claude gives up after 4), gets `ask`, also while frag waits for another reply of Claude. A decision
   holds for one call: the same id, tool, whole input and subagent (`can_use_tool` binds its own `agent_id` with no fallback to the hook's). Anything else is a new request.
 - A command frag cannot judge in `auto` (`Verdict::Agent`): Codex runs it in its sandbox; Claude's own check
-  decides, and what it gives back is a card; in Agy it is a card. For Claude with full access that includes all that would be a card and is not
-  on the fixed list (`policy::left_to_claude`, see the permission policy).
+  decides, and what it gives back is a card, because a rule of the user can ask for that; for Agy the judge of frag decides (see the permission policy).
 - A Codex request with a reason is to run outside the sandbox. What frag's policy would allow by its text alone is
-  then judged as something unknown: a card, outside `bypass`. Three exceptions in `auto`: commands that only look or read, with
+  then judged as something unknown: a card, outside `bypass`; in `auto` the list and the judge of frag decide. Three exceptions in `auto`: commands that only look or read, with
   programs no file of the project can change; tests and builds of the project (`policy::only_builds`: cargo, npm, go, make, just,
   pytest; behind `--` of cargo only a short list of options), which then can reach the network and files elsewhere, as those of Claude can; and edits, whose paths say all that they do. An answer for the whole crew neither covers it nor
   can be given for it.
@@ -1476,7 +1478,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   check (`Decided::Left`) is not allowed yet: the files are kept, but the command, the paths it names and the refusal it solves
   count only when the call runs, or when it comes back as a card and the user says yes, and then once. The same holds for a
   second try of a Codex call, which uses up the yes to the first. A request frag does not know is a card for
-  one time in every mode, also in Bypass. The answer to a card goes through the present mode again, and a new mode withdraws the
+  one time in every mode, also in Bypass; in `auto` it is refused with a reason. The answer to a card goes through the present mode again, and a new mode withdraws the
   cards it forbids, with a line in the log. A card is answered once, for the crew,
   or with no and a reason. In `auto` there is no answer for the crew: what is still asked there may never pass by itself. "For the crew" means the same command in the same folder, or edits of files in the same folder, of
   this role with this agent. It is kept with the crew (`crews.runtime_json`), so it outlives a pause and the end of the
@@ -1702,40 +1704,60 @@ Every running item is one host process of its own (`src/host/`), detached from t
   `write`; `Class`, from harmless to strict: `Read`, `OwnTool`, `Delegate`, `EditInside`,
   `CommandInside`, `Look`, `ReadOutside`, `Local`, `Unclear`, `Outside`, `Protected`, `Sensitive`). Callers use `decide_request`. Its only I/O is
   following links, listing folders and reading scripts and the settings of git.
-  - **`auto` is judged by the role** (`src/crew/policy/outside.rs`). `Look` (processes, ports, windows, versions) and `ReadOutside`
-    (only reads ordinary files, some outside the project) run without a question. `Unclear` and `Outside` (ordinary files and programs
-    outside the project) go to the check of the agent itself: Claude decides, Codex runs it in its sandbox, Agy has no such check, so
-    there it is a card. An edit outside by Codex or Agy runs without a card only if the recorder can bring back every file of it.
-    `Protected` is always a card: private places, keys and logins, what the agents and frag keep, files that start programs, accounts,
-    the system, unknown tools, and what frag cannot tell from these. `Sensitive` (publishing, deleting, starting an agent) is one too. For a role of Claude
-    with full access only the fixed list below makes a card of the two. In the other modes all of these are cards as before. A role that only reads or tests gets the same freedom to look around in `auto` and `bypass`:
+  - **`auto` asks as little as it can** (`policy::in_auto`, `runner/requests.rs`). The same rules hold for every agent and for the roles that write and
+    that test. What the table allows runs. Each other request gets one of these:
+    - *Free*: it only reads or shows (`only_shows`: a list of programs and options that change nothing, files that are no login, wherever they
+      lie). It runs, for a role that only reads too. The skills and notes of the user are among it, with every spelling of their paths.
+    - *Ordinary*: nothing of the list below is in it. Claude's own check decides, or the sandbox of Codex. For Agy, and for a Codex command that
+      has to leave the sandbox, the judge does. An edit outside the project runs without a question if the recorder can bring back every file of
+      it, else the judge decides (Claude: its own check).
+    - *On the list*: `Care` says who can let it through:
+
+      | Care | What | Who decides |
+      |---|---|---|
+      | `Always` | logins and what shows them; the homes of agents and of frag, what starts by itself, deleting the home, the project or `.git`; `sudo`, the system and other machines; force push and deleting what is published | only a card |
+      | `Ask` | deleting, deleting in a database, throwing away work in git, publishing or acting with an account, code of others, tools of another server, a skill that runs commands | the user's words, else a card |
+      | `Word` | starting an agent, typing into another terminal, keys and windows of the desktop, code from the network | the user's words, else refused |
+      | `Judge` | deleting only files in the folders for temporary files; a test of the project that names an agent or what publishes; what nobody knows | Claude's own check, for others the judge, else refused |
+      | `Split` | a line that cannot be read to its end, an unknown request | Claude's own check or the sandbox of Codex, for others refused: use a plain command |
+
+    The gravest thing in a line counts, not the first (`danger::strictly`, `danger::past_tests`): a yes to `git push` does not cover the `sudo` behind it.
+  - **The judge** (`src/crew/judge.rs`) is a small model without tools: `[memory] llm_command` if that is Claude, else `claude -p --model haiku`, 60 s, no
+    other agent. It sees the last six messages of the user, the question that the last of them answers, the action, its folder and the reason, all
+    without secrets (`Scrubber`), and no other text of agents, files or tools, as those give no consent. For `Ask` and `Word` it must
+    quote the words of the user that ask for the action, and frag looks the quote up in their messages; without it the yes does not count. A short "yes" or "ano"
+    counts by the question before it. What was let through stands in the log with the quote or the reason. The answer counts only if the
+    request and the reason are still the same; stop and the end of the turn drop it, after a new message of the user the judge decides again, and in another mode the card comes at once. A quote of
+    one word has to stand in the last message. Without an answer it is a no.
+  - **Refused, not asked**: the role gets the reason and is told to find a safer way or to go on without it. The same action is not judged twice in a turn.
+    After 3 refusals in a row, or 20 in a turn, the user gets the card; their answer starts the count again and forgets what was refused.
+    Known limit: a script of the project that reads a login or writes to a protected place counts as code of the project. A role that only reads never makes a card.
+  - **In the other modes** `Unclear`, `Outside`, `Protected` and `Sensitive` are cards. A role that only reads may look around in `bypass` as in `auto`:
     a `Look` or `ReadOutside` that is a file read, or a line of only the programs in `only_looks` (`ls`, `cat`, `grep`, `ps`, …),
     which no file of a project can turn into something else.
   - **Syntax checks** (`node --check`, `bash -n`) of project files are project commands, also for a role that only runs tests.
   - **Notes of agents**: Markdown files in `~/.codex/memories` and `~/.agents/memory`, and the folders of the latter, count as an ordinary read,
     because agents are told to search them before they work; also as one command of a longer line (`cat`, `head`, `tail`, `wc`, `ls`, piped only into a filter). Writing them, links out of there and all else in those homes stay closed.
     The long outputs Claude stores for the sessions of the project (`~/.claude/projects/<project>/<session>/tool-results/*.txt|json`) are an ordinary read too.
-  - **The fixed list** (`src/crew/policy/danger.rs`), only for a role of Claude with full access in `auto`: a command, read or edit that would be a card
-    is one only if frag finds something of this list in it. All else goes to Claude's own check, which sees the line as it is and knows the conversation;
-    frag never allows it by itself. The list: deleting files (but one file of the project with `rm`), deleting in a database, throwing away work in
+  - **The list** (`src/crew/policy/danger.rs`): deleting files (but one file of the project with `rm`), deleting in a database, throwing away work in
     git (`reset --hard`, `checkout` and `restore` of files, `clean`, `stash drop`, `branch -D`), publishing or acting with an account (`git push`, writes with
-    `gh`, `publish`, data sent to an address outside), logins and what shows them, changing what the agents and frag keep or what starts programs by
-    itself, the system and other machines, starting an agent, typing into another terminal, running code from the network, and a line that cannot be
+    `gh`, `publish`, data sent to an address outside), rewriting what is published (`push --force`, `--delete`, `+ref`, `gh repo delete`), logins and what shows them, changing what the agents and frag keep or what starts programs by
+    itself, the system and other machines, starting an agent, typing into another terminal, keys and windows of the desktop (`wtype`, `hyprctl dispatch` of a few known kinds; another one is the system), running code from the network, and a line that cannot be
     read to its end. frag looks at each command of the line, behind wrappers, in `sh -c`, here-documents and in the text of the scripts it runs. The project's
-    own scripts may clean up in the project and in temporary folders. Reading settings and transcripts of the agents is no question; logins among them are one.
+    own scripts may clean up in the project and in temporary folders, and in its own code only what is a command there counts as publishing, not a word that names it. Reading settings and transcripts of the agents is no question; logins among them are one.
   - **In other words** (`src/crew/policy/simpler.rs`): before that, fixed variables get their values, a stored output counts as a plain file, and each `rm` that
     only takes away what the crew made is left out. The crew made a file or folder outside the project if it is not there yet when the line is judged
     (and the line moves and links nothing), or if it and all that is in it came to be and was last changed only while commands of the crew ran that name
     it or its folder. The time a question waits does not count, nor a command that only looks, a subagent, or one of more than 15 minutes. Every other
-    `rm -r` stays a card.
+    `rm -r` is on the list.
   - **Code of others**: in `auto` a line that brings the code of a pull request here (`git fetch … pull/N/head`, `gh pr checkout`, `gh pr diff | git apply`), or
-    fetches from an address instead of a remote, is a card that says so, for every agent, once for each pull request in a turn. Later commands may run that code, and
+    fetches from an address instead of a remote, needs the user's words or a card that says so, for every agent, once for each pull request in a turn. Later commands may run that code, and
     no check can tell who wrote it. Reading a pull request (`gh pr diff`, `view`) asks nothing.
   - **Reading outside**: a search counts with all it can find (at most 20,000 entries are looked at); one that could reach a login file is
     a card. Git shows another repository without a question only if its settings, hooks and inner repositories start nothing.
   - **Local work** (`Local`, `src/crew/policy/local.rs`), allowed only in `auto`: a new branch from where the project stands, `chmod +x` of project files, a look
     beside project work. Changing the branch, `git stash`, reading with `gh` (`view`, `list`, `diff`, `search`, `api` without a method or fields; with known options only, also in a loop over numbers or in `$(…)`, but not in a script), and `rm -r` of a folder that `.gitignore` names and git
-    does not track go to Claude's own check; with Codex and Agy every `rm` is a card. Messages of `git commit|tag|merge`
+    does not track go to Claude's own check, with Agy to the judge. Messages of `git commit|tag|merge`
     are no commands, if the whole line is plain git work that cannot run them.
   - **Budget**: a request has one budget of steps, bytes and folder entries. Once it is spent, or nested too deep, it is `Protected`.
   - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git`, `.claude`, `.codex`,
@@ -1796,13 +1818,13 @@ Every running item is one host process of its own (`src/host/`), detached from t
     whose name says that it only reads (`get_…`, `search_…`) is `Outside`.
     Claude's `Agent` is `Delegate` only with the fields `description`, `prompt`, `subagent_type`, `model`, `effort` and
     `run_in_background`; another one, such as `isolation`, makes it an unknown request. `Glob` reads where its pattern begins.
-  - Unknown requests are never allowed outside `bypass`; in `auto` they are a card. Loading a skill is one of
-    them, but its card names the skill, and in `auto` Claude's own check decides about it for a role with full access, if the skill
+  - Unknown requests are never allowed by themselves; in `auto` they are refused. Loading a skill is a card that names the
+    skill, and in `auto` Claude's own check decides about it, if the skill
     is the user's own or of a plugin, the project has none of that name, and it runs no command while it loads.
     `Access::Read` refuses everything except `Read`, `OwnTool` and `Delegate` in every mode, `bypass`
     included. `Access::Tests` limits edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,
     `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*_tests.rs`); other edits, and every edit made by a
-    command, become a card. Project commands stay allowed for it, because tests run the project's code
+    command, become a card. In `auto` a direct edit of another file of the project is refused with that reason, and commands may write, which shows in the changes. Project commands stay allowed for it, because tests run the project's code
     anyway; the change recorder reports what a role changed.
 
 ## 17. Initial content (seed)

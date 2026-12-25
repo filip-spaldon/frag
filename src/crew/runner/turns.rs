@@ -82,6 +82,12 @@ pub(super) struct Turn {
     pub left: BTreeMap<String, Left>,
     /// The pull requests whose code the user let it bring here.
     pub foreign: BTreeSet<String>,
+    /// How often the judge refused something, one after another and since the user looked at a card, and what with which reason.
+    pub denied: u32,
+    pub denied_in_a_row: u32,
+    pub denied_actions: BTreeMap<String, (String, Vec<String>)>,
+    /// What the judge let through, with the words for the log, until the agent has its answer.
+    pub let_through: BTreeMap<String, String>,
     /// The reasons of frag's own refusals, which the agent's process reports again.
     pub told: Vec<String>,
     pub tools: BTreeSet<String>,

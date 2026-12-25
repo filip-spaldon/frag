@@ -25,6 +25,7 @@ use crate::store::Store;
 use crate::{open, sync, workspace};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+pub use requests::describe;
 use requests::Grants;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -117,6 +118,7 @@ pub struct Runner {
     last_call: i64,
     scrubber: Scrubber,
     start: Start,
+    judge: super::judge::Ask,
     clock: Box<dyn Fn() -> i64 + Send>,
     /// Of the session, and of the Coordinator's agent in it.
     locks: [ActiveSessionLock; 2],
@@ -283,7 +285,7 @@ impl Runner {
             test_quota: BTreeMap::new(),
             quota_check: None,
             limits: BTreeMap::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, unasked: BTreeSet::new(), looked: 0, last_call: 0,
-            scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start), clock: Box::new(now_ms), locks })
+            scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start), judge: super::judge::asks_claude(paths), clock: Box::new(now_ms), locks })
     }
 
     pub fn session(&self) -> &str { &self.session }
@@ -291,6 +293,7 @@ impl Runner {
     /// Takes the user's commands, reads the agents, looks at the clock and starts what comes next.
     pub fn step(&mut self) -> Result<Progress> {
         let mut moved = self.obey()?;
+        moved |= self.atomic(Self::take_rulings)?;
         moved |= self.listen()?;
         moved |= self.atomic(Self::watch)?;
         // All of them before the next turn starts.

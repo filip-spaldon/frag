@@ -6,13 +6,22 @@ use crate::crew::db::{Card, Decision, Scope};
 use crate::crew::def::{Access, Mode};
 use crate::crew::driver::{self as agents, Decided};
 use crate::crew::flow::Input;
-use crate::crew::policy::{self, OwnedKind, OwnedRequest, Verdict};
+use crate::crew::judge::{self, Ruling, Weighing};
+use crate::crew::policy::{self, Auto, Care, OwnedKind, OwnedRequest, Verdict};
 use crate::crew::record::paths::{paths_in_command, resolved};
 use crate::crew::report::RefusedBy;
 use anyhow::{Context, anyhow};
 use serde_json::json;
 
 const STOPPED: &str = "the user stopped the crew";
+const FOREIGN: &str = "brings in code of a pull request or another address, which others may have written";
+const NO_CHECK: &str = "no rule of frag and no check of its agent knows it";
+const FOREIGN_TOOL: &str = "uses a tool of another server, of which frag knows only the name";
+/// What a role is told behind the reason of a refusal in `auto`.
+const SAFER: &str = "Do it in a safer way that needs no permission, or go on without it and say so at the end. Do not try to get around this.";
+/// So many refusals of the judge one after another, or in one turn, and the user is asked.
+const IN_A_ROW: u32 = 3;
+const IN_ALL: u32 = 20;
 
 /// What the user allowed a role until the crew ends. It is kept with the crew, as its process can end long before.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
@@ -69,6 +78,8 @@ pub(super) struct Open {
     request: OwnedRequest,
     escalated: bool,
     card: Option<i64>,
+    /// The judge has it. Without that and a card the agent gets its answer just now.
+    weighing: Option<Weighing>,
 }
 
 /// A request that the agent's own check decides, with the paths it names. Nothing of it counts before it runs.
@@ -87,7 +98,7 @@ struct Answer {
 }
 
 /// An action as the card shows it.
-fn describe(request: &OwnedRequest) -> String {
+pub fn describe(request: &OwnedRequest) -> String {
     match &request.kind {
         OwnedKind::Command(line) => line.clone(),
         OwnedKind::Read(path) => format!("read {}", path.display()),
@@ -162,7 +173,7 @@ impl Runner {
         if turn.item != Some(Item::Own) && self.flow.stopped() {
             return self.refuse(role, &id, &request, STOPPED, RefusedBy::User("stopped".into()));
         }
-        let verdict = self.permission(role, &request, escalated);
+        let verdict = self.verdict(role, &request, escalated);
         if let Verdict::Refuse(reason) = verdict {
             return self.refuse(role, &id, &request, reason, policy_refusal(reason));
         }
@@ -171,13 +182,8 @@ impl Runner {
         // What was allowed for the crew in a stricter mode is asked again in `auto`, which asks only about what may never pass by itself.
         let granted = self.def.mode != Mode::Auto && !grants.is_empty() && self.runtime.grants.get(role).and_then(|agents| agents.get(&agent))
             .is_some_and(|allowed| grants.iter().all(|grant| allowed.contains(grant)));
-        // Neither the policy nor the agent's check can tell who wrote what later commands run.
-        let foreign = matches!(verdict, Verdict::Allow | Verdict::Agent) && !granted && self.def.mode == Mode::Auto && !self.new_code(role, &request).is_empty();
         match verdict {
-            _ if foreign => {
-                self.ask(role, &id, request, escalated)?;
-                self.answer_agent(role, id, agents::Decision::Ask)
-            }
+            Verdict::Weigh(why, care) => self.weigh(role, id, request, escalated, (why, care), true),
             // No check stands behind an edit of these two. One that frag can bring back needs none.
             Verdict::Agent if !granted && self.agent(role) != AgentKind::Claude && matches!(request.kind, OwnedKind::Edit(_)) =>
                 self.release_if_kept(role, id, request, escalated),
@@ -193,28 +199,64 @@ impl Runner {
 
     fn grants(&self, request: &OwnedRequest) -> Vec<Grant> { Grant::of(request, self.recorder.project(), &self.closed, &self.paths.home) }
 
+    /// What the present mode says, and in `auto` who wrote the code a command brings here. Neither the policy nor the agent's
+    /// check can tell that, and later commands run it.
+    fn verdict(&self, role: &str, request: &OwnedRequest, escalated: bool) -> Verdict {
+        match self.permission(role, request, escalated) {
+            Verdict::Allow | Verdict::Agent | Verdict::Weigh(_, Care::Word | Care::Judge) if self.def.mode == Mode::Auto && !self.new_code(role, request).is_empty() => Verdict::Weigh(FOREIGN, Care::Ask),
+            verdict => verdict,
+        }
+    }
+
+    /// What `auto` does with a request that the table neither allows nor refuses.
+    fn in_auto(&self, role: &str, request: &OwnedRequest, known: &policy::Request, escalated: bool, verdict: Verdict) -> Verdict {
+        let agent = self.agent(role);
+        let sandboxed = agent == AgentKind::Codex && !escalated && matches!(request.kind, OwnedKind::Command(_)) && !policy::removes(known);
+        let runs = std::cell::OnceCell::new();
+        match policy::in_auto(known, &|path| self.made(path, runs.get_or_init(|| self.runs()))) {
+            Auto::Free => Verdict::Allow,
+            // Claude's own check, or the sandbox of Codex, stands behind what is only unclear or outside the project.
+            Auto::Listed(_, Care::Split) if verdict == Verdict::Agent && (agent == AgentKind::Claude && !escalated || sandboxed) => Verdict::Agent,
+            // The paths of an edit say all that it does, so one that frag can bring back needs no check. Behind a command stands
+            // Claude's own check or the sandbox of Codex.
+            Auto::Ordinary if sandboxed || agent == AgentKind::Claude && !escalated || matches!(request.kind, OwnedKind::Edit(_)) => Verdict::Agent,
+            Auto::Ordinary => Verdict::Weigh(NO_CHECK, Care::Judge),
+            Auto::Listed(_, Care::Always) => Verdict::Card,
+            Auto::Listed(..) if matches!(request.kind, OwnedKind::Tool { .. }) => Verdict::Weigh(FOREIGN_TOOL, if verdict == Verdict::Agent { Care::Judge } else { Care::Ask }),
+            // Its own check sees what the crew did before.
+            Auto::Listed(_, Care::Judge) if agent == AgentKind::Claude && !escalated => Verdict::Agent,
+            // The table has found nothing worse than what Claude's own check would get, as a build folder that is taken away.
+            Auto::Listed(why, Care::Ask) if verdict == Verdict::Agent && policy::removes(known) => if agent == AgentKind::Claude && !escalated { Verdict::Agent } else { Verdict::Weigh(why, Care::Judge) },
+            Auto::Listed(why, care) => Verdict::Weigh(why, care),
+        }
+    }
+
     /// What the present mode says. No mode lets through by itself what frag does not know.
     fn permission(&self, role: &str, request: &OwnedRequest, escalated: bool) -> Verdict {
         let def = &self.def.roles[role];
+        let auto = self.def.mode == Mode::Auto && def.access != Access::Read;
         // The commands of a skill are judged one by one later. Loading one of the user's is left to Claude's own check in `auto`.
-        if let OwnedKind::Skill(name) = &request.kind && self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude
-            && quiet_skill(self.paths.agent_root(AgentKind::Claude), self.recorder.project(), name) { return Verdict::Agent; }
+        if let OwnedKind::Skill(name) = &request.kind && auto {
+            let quiet = self.agent(role) == AgentKind::Claude && quiet_skill(self.paths.agent_root(AgentKind::Claude), self.recorder.project(), name);
+            return if quiet { Verdict::Agent } else { Verdict::Weigh("loads a skill that can run commands at once", Care::Ask) };
+        }
+        // The role can say with a plain command or a file tool what it wants.
+        if request.kind == OwnedKind::Unknown && auto { return Verdict::Weigh(policy::UNKNOWN, Care::Split); }
         if matches!(request.kind, OwnedKind::Skill(_) | OwnedKind::Unknown) && def.access != Access::Read { return Verdict::Card; }
         let judge = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
         let known = request.as_request(self.recorder.project(), &self.closed);
-        let runs = std::cell::OnceCell::new();
         match judge(known) {
+            // A role that only reads may read what is nobody's secret, wherever it lies.
+            Verdict::Refuse(_) if self.def.mode == Mode::Auto && def.access == Access::Read && policy::in_auto(&known, &|_| false) == Auto::Free => Verdict::Allow,
             // The paths of an edit say all that it does, in the sandbox or not.
             Verdict::Agent if escalated && matches!(request.kind, OwnedKind::Edit(_)) => Verdict::Agent,
             // The sandbox hides processes and ports, so looking at them has to leave it.
-            Verdict::Allow if escalated && self.def.mode == Mode::Auto && def.access == Access::Write && policy::only_looks(&known) => Verdict::Allow,
+            Verdict::Allow if escalated && auto && policy::only_looks(&known) => Verdict::Allow,
             // The user decided so on 2026-12-23: a question at each run of the tests is one too many.
             Verdict::Allow if escalated && self.def.mode == Mode::Auto && policy::only_builds(&known) => Verdict::Allow,
+            verdict @ (Verdict::Allow | Verdict::Agent) if escalated && auto => self.in_auto(role, request, &known, escalated, verdict),
             Verdict::Allow | Verdict::Agent if escalated => judge(policy::Request { kind: policy::Kind::Unknown, ..known }),
-            // Claude judges in `auto` all that is not on the fixed list, as it does outside frag. The others have no check that could.
-            Verdict::Card if !escalated && self.def.mode == Mode::Auto && def.access == Access::Write && self.agent(role) == AgentKind::Claude && policy::left_to_claude(&known, &|path| self.made(path, runs.get_or_init(|| self.runs()))) => Verdict::Agent,
-            // Only Claude judges what is deleted.
-            Verdict::Agent if self.agent(role) != AgentKind::Claude && policy::removes(&known) => Verdict::Card,
+            verdict @ (Verdict::Card | Verdict::Agent) if auto => self.in_auto(role, request, &known, escalated, verdict),
             verdict => verdict,
         }
     }
@@ -287,8 +329,96 @@ impl Runner {
             shown.agent_note = Some(match shown.agent_note { Some(said) if !said.trim().is_empty() => format!("{said}\n{note}"), _ => note });
         }
         let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: shown, lasting })?;
-        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card) }); }
+        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card), weighing: None }); }
         Ok(())
+    }
+
+    /// Lets the judge decide, or the user if it has refused too often. `waits`: the agent does not know yet that it has to wait.
+    fn weigh(&mut self, role: &str, id: String, request: OwnedRequest, escalated: bool, (why, care): (&'static str, Care), waits: bool) -> Result<()> {
+        let action = describe(&request);
+        let place = format!("{}\n{action}", request.cwd.display());
+        let words = judge::words(&db::events(&self.store.conn, &self.session, 0)?, &self.scrubber);
+        let Some(turn) = &self.live(role).turn else { return Ok(()) };
+        let card = |this: &mut Self, id: String, request| {
+            this.ask(role, &id, request, escalated)?;
+            if waits { this.answer_agent(role, id, agents::Decision::Ask) } else { Ok(()) }
+        };
+        if turn.denied_in_a_row >= IN_A_ROW || turn.denied >= IN_ALL { return card(self, id, request); }
+        // Until the user says something new the same action gets the same answer.
+        if let Some((reason, said)) = turn.denied_actions.get(&place).cloned() && said == words.messages { return self.deny(role, &id, &request, &reason, said); }
+        if care == Care::Split { return self.deny(role, &id, &request, &format!("{why}; use a plain command or a file tool, one step at a time"), words.messages); }
+        let Some(prompt) = judge::prompt(&words, &self.scrubber.redact(&action).0, &request.cwd, why, care) else {
+            if care == Care::Ask { return card(self, id, request); }
+            return self.deny(role, &id, &request, &format!("{why}, and it is too long to be checked; use smaller steps"), words.messages);
+        };
+        let (weighing, think) = judge::weigh(&self.judge, prompt, words, why, care);
+        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.clone(), Open { request, escalated, card: None, weighing: Some(weighing) }); }
+        self.after_commit(move |_| {
+            #[cfg(test)]
+            think();
+            #[cfg(not(test))]
+            std::thread::Builder::new().name("crew judge".into()).spawn(think).map(drop).unwrap_or_default();
+            Ok(())
+        })?;
+        if waits { self.answer_agent(role, id, agents::Decision::Ask) } else { Ok(()) }
+    }
+
+    /// Takes what the judge has decided meanwhile.
+    pub(super) fn take_rulings(&mut self) -> Result<bool> {
+        let mut found = Vec::new();
+        for (role, live) in &mut self.roles {
+            for (id, open) in live.turn.iter_mut().flat_map(|turn| &mut turn.requests) {
+                // In another mode nobody waits for the judge.
+                let left = (self.def.mode != Mode::Auto && open.weighing.is_some()).then(|| Err(anyhow!("the mode has changed")));
+                if let Some(ruling) = left.or_else(|| open.weighing.as_ref().and_then(Weighing::ruling)) && let Some(weighing) = open.weighing.take() {
+                    found.push((role.clone(), id.clone(), open.request.clone(), open.escalated, weighing, ruling));
+                }
+            }
+        }
+        let moved = !found.is_empty();
+        for (role, id, request, escalated, weighing, ruling) in found { self.ruled(&role, id, request, escalated, &weighing, ruling)?; }
+        Ok(moved)
+    }
+
+    fn ruled(&mut self, role: &str, id: String, request: OwnedRequest, escalated: bool, weighing: &Weighing, ruling: Result<Ruling>) -> Result<()> {
+        // The mode, the role or what the files are may have changed since. Only what is still the same question has this answer.
+        match self.verdict(role, &request, escalated) {
+            Verdict::Weigh(why, care) if (why, care) == (weighing.why, weighing.care) => {}
+            // Nothing on the list: it had to be weighed because its agent has no check, or frag no copy.
+            Verdict::Allow | Verdict::Agent if self.def.mode == Mode::Auto => {}
+            Verdict::Refuse(reason) => {
+                self.take_request(role, &id);
+                return self.refuse(role, &id, &request, reason, policy_refusal(reason));
+            }
+            Verdict::Allow => return self.release(role, id, request, agents::Decision::Allow, None),
+            _ => return self.ask(role, &id, request, escalated),
+        }
+        // The user has written meanwhile, and that can take back what they said before.
+        if judge::words(&db::events(&self.store.conn, &self.session, 0)?, &self.scrubber).messages != weighing.words.messages {
+            return self.weigh(role, id, request, escalated, (weighing.why, weighing.care), false);
+        }
+        match ruling {
+            Ok(Ruling::Allow { why, quote }) => {
+                let text = if quote.is_empty() { format!("allowed by frag's check: {why}") } else { format!("allowed: you asked for it (\"{quote}\")") };
+                if let Some(turn) = &mut self.live(role).turn { turn.let_through.insert(id.clone(), text); }
+                self.release(role, id, request, agents::Decision::Allow, None)
+            }
+            // The user can still want it.
+            _ if weighing.care == Care::Ask => self.ask(role, &id, request, escalated),
+            Ok(Ruling::Deny(said)) => self.deny(role, &id, &request, &format!("{}: {said}", weighing.why), weighing.words.messages.clone()),
+            Err(error) => self.deny(role, &id, &request, &format!("{}, and the check of it failed: {error:#}", weighing.why), weighing.words.messages.clone()),
+        }
+    }
+
+    /// Refuses with a reason, so that the role finds another way. `said`: what the user had written then.
+    fn deny(&mut self, role: &str, id: &str, request: &OwnedRequest, reason: &str, said: Vec<String>) -> Result<()> {
+        self.take_request(role, id);
+        if let Some(turn) = &mut self.live(role).turn {
+            turn.denied += 1;
+            turn.denied_in_a_row += 1;
+            turn.denied_actions.insert(format!("{}\n{}", request.cwd.display(), describe(request)), (reason.into(), said));
+        }
+        self.refuse(role, id, request, &format!("{reason}. {SAFER}"), RefusedBy::Frag(reason.into()))
     }
 
     /// Lets an edit outside the project run if frag can bring back every file of it, else asks the user.
@@ -298,6 +428,7 @@ impl Runner {
         let (role, turn) = (role.to_owned(), self.turn_id(role));
         self.with_record(move |recorder| recorder.keeps(turn, &paths), move |this, kept| {
             if kept.unwrap_or(false) { return this.release(&role, id, request, agents::Decision::Allow, None); }
+            if this.def.mode == Mode::Auto { return this.weigh(&role, id, request, escalated, ("frag could not bring the file back", Care::Judge), true); }
             this.ask(&role, &id, request, escalated)?;
             this.answer_agent(&role, id, agents::Decision::Ask)
         })
@@ -305,11 +436,7 @@ impl Runner {
 
     /// Lets an action run, once what it may change is kept. Without that it does not run.
     fn release(&mut self, role: &str, id: String, request: OwnedRequest, decision: agents::Decision, answer: Option<Answer>) -> Result<()> {
-        let paths: Vec<PathBuf> = match &request.kind {
-            OwnedKind::Edit(paths) => paths.iter().map(|path| request.cwd.join(path)).collect(),
-            OwnedKind::Command(line) => paths_in_command(line, &request.cwd, &self.paths.home),
-            _ => Vec::new(),
-        };
+        let paths = self.named_files(&request);
         let (role, turn, named) = (role.to_owned(), self.turn_id(role), paths.clone());
         let sure = decision == agents::Decision::Allow;
         self.with_record(move |recorder| match paths.is_empty() {
@@ -328,6 +455,15 @@ impl Runner {
         })
     }
 
+    /// The files that an action names.
+    fn named_files(&self, request: &OwnedRequest) -> Vec<PathBuf> {
+        match &request.kind {
+            OwnedKind::Edit(paths) => paths.iter().map(|path| request.cwd.join(path)).collect(),
+            OwnedKind::Command(line) => paths_in_command(line, &request.cwd, &self.paths.home),
+            _ => Vec::new(),
+        }
+    }
+
     /// Gives the agent the answer to a request. What comes of it is written only when the agent has it: before that
     /// nothing is allowed or refused. `paths`: what the action names.
     fn tell(&mut self, role: &str, id: String, request: OwnedRequest, paths: Vec<PathBuf>, decision: agents::Decision, answer: Option<Answer>) -> Result<()> {
@@ -336,7 +472,9 @@ impl Runner {
             let told = this.decide(&role, &id, decision.clone());
             this.atomic(|this| match (told, decision) {
                 (Err(error), _) => this.not_told(&role, &id, answer.as_ref(), &error),
-                // The agent's own sandbox or check would decide, but there is none: so the user does after all.
+                // The agent's own sandbox or check would decide, but there is none. What Claude's check gives back is for the user,
+                // whose own rules can ask for that.
+                (Ok(Decided::Card), _) if answer.is_none() && this.def.mode == Mode::Auto && this.agent(&role) != AgentKind::Claude => this.weigh(&role, id, request, false, (NO_CHECK, Care::Judge), false),
                 (Ok(Decided::Card), _) if answer.is_none() => this.ask(&role, &id, request, false),
                 (Ok(Decided::Card | Decided::Refused), _) => {
                     let why = "the agent cannot take a yes to this";
@@ -352,6 +490,12 @@ impl Runner {
                     Ok(())
                 }
                 (Ok(Decided::Answered), decision) => {
+                    if let Some(turn) = &mut this.live(&role).turn && let Some(text) = turn.let_through.remove(&id) {
+                        turn.denied_in_a_row = 0;
+                        turn.foreign.extend(policy::foreign_code(&request));
+                        let turn = this.turn_id(&role);
+                        this.event(Entry::new(Kind::Settled, &text).role(&role).parent(turn))?;
+                    }
                     if answer.is_some() && let Some(turn) = &mut this.live(&role).turn { turn.foreign.extend(policy::foreign_code(&request)); }
                     this.approved(&role, &id, &request, paths, decision == agents::Decision::Agent)?;
                     let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
@@ -381,6 +525,11 @@ impl Runner {
     fn end_request(&mut self, role: &str, id: &str, answer: Option<&Answer>, text: &str, outcome: &Result<()>) -> Result<()> {
         let open = self.take_request(role, id);
         let Some(answer) = answer else { return open.map_or(Ok(()), |open| self.withdraw(&open)) };
+        // The user has looked, so the judge may refuse again.
+        if let Some(turn) = &mut self.live(role).turn {
+            (turn.denied, turn.denied_in_a_row) = (0, 0);
+            turn.denied_actions.clear();
+        }
         self.settle(answer.card, outcome.is_ok().then_some(&answer.decision), text)?;
         answer.command.map_or(Ok(()), |command| db::finish(&self.store.conn, command, outcome))
     }

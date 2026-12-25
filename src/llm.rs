@@ -308,6 +308,16 @@ impl std::error::Error for AllCommandsFailed {
     }
 }
 
+/// Gives a prompt to one command, locked down as in `run_prompt`, without another one in its place.
+pub fn run_once(paths: &Paths, command: &[String], prompt: &str, timeout: Duration, cancel: &AtomicBool) -> Result<String> {
+    // A test names its own program by its path.
+    #[cfg(test)]
+    assert!(!command.first().is_some_and(|program| matches!(program.as_str(), "claude" | "codex" | "agy")), "a test would start an agent");
+    let dir = paths.data_dir.join("summaries");
+    std::fs::create_dir_all(&dir)?;
+    run_command(command, prompt, &dir, timeout, cancel, &mut |_, _| {})
+}
+
 /// Runs an arbitrary locked-down prompt through the configured LLM command (with fallback),
 /// using the agent's native environment and tool lockdown (no tools, no MCP, no session persistence).
 pub fn run_prompt(

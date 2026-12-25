@@ -40,7 +40,7 @@ impl From<Verdict> for Decision {
         match verdict {
             Verdict::Allow => Self::Allow,
             Verdict::Refuse(reason) => Self::Deny { reason: reason.into() },
-            Verdict::Card => Self::Ask,
+            Verdict::Card | Verdict::Weigh(..) => Self::Ask,
             Verdict::Agent => Self::Agent,
         }
     }

@@ -164,7 +164,7 @@ impl AgyDriver {
         if self.active.is_none() || self.cancelling { return self.withdraw(answer_to, native_permission); }
         let child = same_session.then(|| self.child_name(strings(&tool["toolCallId"]))).flatten();
         let input = raw_input(tool);
-        let mut kind = if native_permission && valid_id { tool_kind(tool) } else { OwnedKind::Unknown };
+        let mut kind = if native_permission && valid_id { tool_kind(tool, &self.cwd) } else { OwnedKind::Unknown };
         let crew_tool = is_crew_tool(&kind)
             || (native_permission && tool["name"] == "call_mcp_tool" && nonempty(&input["ServerName"]) == Some("frag-crew"));
         let cwd = field_string(input, &["Cwd", "cwd"]).map_or_else(
@@ -306,7 +306,7 @@ impl AgyDriver {
         }
         if !self.tools.contains_key(id) {
             if self.active.is_some() && !self.text.trim().is_empty() { self.progress = self.take_text(); }
-            let name = match tool_kind(update) {
+            let name = match tool_kind(update, &self.cwd) {
                 OwnedKind::Tool { server, name } => mcp_tool(&server, &name),
                 _ => name.to_owned(),
             };
@@ -654,7 +654,16 @@ fn command_line(tool: &Value) -> Option<&str> {
     field_string(raw_input(tool), &["CommandLine", "commandLine", "command"])
 }
 
-fn tool_kind(tool: &Value) -> OwnedKind {
+/// Reads often name a file twice: as it was asked for, and where that really lies, as behind a link.
+fn one_file(paths: BTreeSet<PathBuf>, cwd: &Path) -> Option<PathBuf> {
+    let real = |path: &PathBuf| cwd.join(path).canonicalize().ok();
+    let mut all = paths.iter();
+    let first = all.next()?;
+    let same = paths.len() == 1 || real(first).is_some_and(|own| all.all(|path| real(path).as_ref() == Some(&own)));
+    same.then(|| first.clone())
+}
+
+fn tool_kind(tool: &Value, cwd: &Path) -> OwnedKind {
     let input = raw_input(tool);
     match tool["kind"].as_str() {
         Some("execute") if tool["name"] == "call_mcp_tool" => {
@@ -666,8 +675,7 @@ fn tool_kind(tool: &Value) -> OwnedKind {
             if let Some(line) = command_line(tool) { return OwnedKind::Command(line.into()); }
         }
         Some("read" | "search") => {
-            let mut paths = path_fields(tool);
-            if paths.len() == 1 && let Some(path) = paths.pop_first() { return OwnedKind::Read(path); }
+            if let Some(path) = one_file(path_fields(tool), cwd) { return OwnedKind::Read(path); }
         }
         Some("edit" | "delete" | "move") => {
             let paths = edit_paths(tool);

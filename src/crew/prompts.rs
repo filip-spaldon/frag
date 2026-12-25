@@ -16,6 +16,8 @@ const LEAD: usize = 1_600;
 /// Characters of the user's message in a job.
 const MESSAGE: usize = 2_000;
 
+const ACTS: &str = "Finish all that follows from the request without asking. What the user has confirmed is decided: do not ask again. \
+    At most one question, at the end, only if you cannot go on without the answer.";
 const ONCE: &str = "Write to the user once, at the end, in the language of the user's message. No progress messages.";
 const SUBAGENTS: &str = "You may use your own subagents when it helps: independent searches, separate parts of a larger job, \
     a second look. Choose their model by difficulty. Not for small jobs. You answer for their result.";
@@ -34,7 +36,7 @@ pub fn prompt(crew: &CrewDef, name: &str, role: &RoleDef) -> String {
 
 fn coordinator(crew: &CrewDef, role: &RoleDef) -> String {
     let text = |job: usize| {
-        let mut text = format!("You are the Coordinator of a crew of agents: the user writes to you.\n{ONCE}\n\n\
+        let mut text = format!("You are the Coordinator of a crew of agents: the user writes to you.\n{ONCE}\n{ACTS}\n\n\
             Do small things yourself: a lookup, a command, an edit of a few lines. \
             Give larger work to a role with crew_run, then end your turn.\n");
         let others = || crew.roles.iter().filter(|(name, _)| *name != COORDINATOR);

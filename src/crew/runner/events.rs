@@ -355,9 +355,10 @@ impl Runner {
         // Antigravity ends at a refusal; the reason goes with its next message.
         if refused && whole && turn.item != Some(Item::Own) && turn.refusals < REFUSALS && !stopped {
             turn.refusals += 1;
+            let text = noise::crew_note(if turn.denied_in_a_row > 0 { "Go on: do what was refused in a safer way that needs no permission, or go on without it. If that is not possible, end and say what you could not do." }
+                else { "Go on without what was refused. If that is not possible, end and say what you could not do." });
             let (id, role) = (turn.id, role.to_owned());
             return self.after_commit(move |this| {
-                let text = noise::crew_note("Go on without what was refused. If that is not possible, end and say what you could not do.");
                 let Err(error) = this.send_more(&role, id, text) else { return Ok(()) };
                 if is_lost(&error) { return Err(error); }
                 this.close(&role)?;

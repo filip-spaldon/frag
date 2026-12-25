@@ -27,17 +27,14 @@ sessions over. Update `frag-server` first, then join each workspace again.
   Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
   your language, and the roles as lines with status, time and tokens; `enter` shows the details.
   - Five modes with the same meaning in every agent: Ask, Edits, Auto, Plan, Bypass. A question of any role is a card in
-    the window: once, until the crew ends (not in Auto), or no with a reason. In Auto a role runs the scripts of the project without a
-    question, unless their text publishes, deletes or starts an agent. What was refused or failed stays listed until it is solved.
-    It judges ordinary work outside the project itself, and looking at processes and ports or reading ordinary files needs no
-    question. Publishing, deleting, starting an agent, private folders, keys, the agents' own configs, files that start programs,
-    accounts, showing secrets, typing into other terminals, downloaded code and the system always ask. Codex runs the tests
-    and builds of the project outside its sandbox without a question when they need it. A Coordinator or role of Claude removes scratch
-    files that the crew itself made, and reads its own stored outputs, without a question. Bringing in the code of a pull request asks once,
-    before anything can run it. A Claude role in Auto asks you only about a fixed list (deleting, throwing away git work, publishing,
-    logins, agents' homes and startup files, the system, other machines, agents, other terminals, code from the network);
-    Claude's own check judges the rest. Roles that only read or test may look
-    around outside the project too.
+    the window: once, until the crew ends (not in Auto), or no with a reason. What was refused or failed stays listed until it is solved.
+  - **Auto asks as little as it can**, the same for every role and agent. Reading, looking around, skills, notes, tests, builds and ordinary work
+    in and outside the project need no question. What is unclear goes to Claude's own check, to the sandbox of Codex, or to a small Claude model
+    as a judge (for Agy, and for what leaves the sandbox of Codex), which sees only your messages and the command. Your word counts: after "merge it" or a yes to a question that named it,
+    pushing, merging, tagging or deleting needs no card, and the log says which words allowed it. What is not clear is refused with a reason, so that the role
+    finds a safer way; after three refusals in a row you are asked. Always a card: logins, agents' homes and startup files,
+    `sudo` and the system, force push and deleting what is published. Bringing in the code of a pull request that you did not ask for asks once.
+    A tester that may change only tests can run everything else. The Coordinator finishes what follows from your request and asks at most once, at the end.
   - `c` shows what the crew changed: from git in a git project, else from frag's own record, also for files outside the
     project, with diffs and undo. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a

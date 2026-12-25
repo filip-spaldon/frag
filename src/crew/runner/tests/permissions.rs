@@ -1,4 +1,5 @@
 use super::*;
+use crate::crew::def::Access;
 
 /// The user's case: the crew could not install frag, and made a job of it.
 #[test]
@@ -225,16 +226,15 @@ fn guarded_files_are_asked_for_every_time() {
 #[test]
 fn what_frag_does_not_know_is_asked_every_time() {
     let mut crew = Crew::new();
-    for kind in [OwnedKind::Unknown, OwnedKind::Tool { server: "github".into(), name: "create_issue".into() }] {
-        assert!(asks(&mut crew, kind.clone()));
-        let (request, ..) = crew.card();
-        let lasting = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
-        assert!(crew.refused(lasting).contains("once"));
-        assert_eq!(crew.card().0, request);
-        crew.allow(Scope::Once);
-        assert!(asks(&mut crew, kind));
-        crew.allow(Scope::Once);
-    }
+    let kind = OwnedKind::Tool { server: "github".into(), name: "create_issue".into() };
+    assert!(asks(&mut crew, kind.clone()));
+    let (request, ..) = crew.card();
+    let lasting = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
+    assert!(crew.refused(lasting).contains("once"));
+    assert_eq!(crew.card().0, request);
+    crew.allow(Scope::Once);
+    assert!(asks(&mut crew, kind));
+    crew.allow(Scope::Once);
 }
 
 #[test]
@@ -245,13 +245,20 @@ fn what_leaves_the_sandbox_is_not_judged_by_its_text() {
     };
     let mut crew = Crew::new();
     assert!(!asks(&mut crew, command("cargo run")));
+    // In `auto` the judge decides, here with a no and a yes.
+    crew.agents.rules(false, "it stays open");
+    assert!(!leaves(&mut crew, "cargo run"));
+    assert!(refusal(&crew).contains("it stays open"));
+    crew.agents.rules(true, "");
+    assert!(!leaves(&mut crew, "cargo run"));
+    assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow));
+    crew.tell(Command::Mode(Mode::Edits));
     assert!(leaves(&mut crew, "cargo run"));
     let (request, _, what) = crew.card();
     assert_eq!(what, "cargo run");
     let lasting = Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew };
     assert!(crew.refused(lasting).contains("once"));
     crew.allow(Scope::Once);
-    crew.tell(Command::Mode(Mode::Edits));
     // The answer for the crew was about the command in the sandbox.
     assert!(asks(&mut crew, command("cargo install x")));
     crew.allow(Scope::Crew);
@@ -321,10 +328,19 @@ fn approval_rechecks_current_policy() {
     assert!(crew.cards().is_empty());
 }
 
+/// The reason of the last refusal an agent got.
+fn refusal(crew: &Crew) -> String {
+    match crew.agents.world().decisions.last() { Some(agents::Decision::Deny { reason }) => reason.clone(), other => panic!("no refusal: {other:?}") }
+}
+
 #[test]
-fn unknown_request_is_a_one_time_card_in_every_mode() {
+fn unknown_request_is_a_one_time_card_in_every_mode_but_auto() {
     // Check Bypass before any mode in which policy would already ask.
-    for mode in [Mode::Bypass, Mode::Auto, Mode::Plan, Mode::Ask, Mode::Edits] {
+    // In `auto` the role is told to say it in a way that frag knows.
+    let mut crew = Crew::new();
+    assert!(!asks(&mut crew, OwnedKind::Unknown));
+    assert!(refusal(&crew).contains("plain command"));
+    for mode in [Mode::Bypass, Mode::Plan, Mode::Ask, Mode::Edits] {
         let mut crew = Crew::with(crew_without_checks(mode));
         assert!(asks(&mut crew, OwnedKind::Unknown), "{mode:?}");
         let (request, ..) = crew.card();
@@ -343,13 +359,12 @@ fn recorder_does_not_name_paths_for_an_agent_card_before_approval() {
     let line = "vendor-tool ./probe.txt";
     crew.agents.turn(COORDINATOR, [Step::Ask(command(line), vec![])]);
     crew.agents.turn(COORDINATOR, [done("Skipped.")]);
-    assert_eq!(crew.say("try it"), State::NeedsYou);
+    crew.agents.rules(false, "leave it");
+    assert_eq!(crew.say("try it"), State::Idle);
     let recorded = |crew: &Crew| {
         let saved = db::load(&crew.store.conn, &crew.session).unwrap();
         serde_json::to_string(&saved.recorder).unwrap().contains("probe.txt")
     };
-    assert!(!recorded(&crew), "recorder touched the path while the request was still a card");
-    crew.deny("skip it");
     assert!(!recorded(&crew), "recorder attributed the refused path");
 
     let path = crew.project.join("probe.txt");
@@ -361,8 +376,8 @@ fn recorder_does_not_name_paths_for_an_agent_card_before_approval() {
         assert!(serde_json::to_string(&saved.recorder).unwrap().contains("probe.txt"), "snapshot was not durable before approval");
     }));
     crew.agents.turn(COORDINATOR, [Step::Ask(command(line), vec![verify, crew.writes(&path, "made"), ended(line, 0, ""), done("ok")])]);
-    assert_eq!(crew.say("try again"), State::NeedsYou);
-    crew.allow(Scope::Once);
+    crew.agents.rules(true, "");
+    assert_eq!(crew.say("try again"), State::Idle);
     assert_eq!(fs::read_to_string(path).unwrap(), "made");
 }
 
@@ -379,10 +394,13 @@ fn what_frag_cannot_judge_is_left_to_agents_with_a_check_of_their_own() {
             assert!(serde_json::to_string(&saved.recorder).unwrap().contains("probe.txt"));
         }));
         crew.agents.turn(COORDINATOR, [Step::Ask(command("vendor-tool ./probe.txt"), vec![kept, done("ok")])]);
-        let asked = crew.say("try it") == State::NeedsYou;
-        assert_eq!(asked, agent == AgentKind::Agy, "{agent:?}");
-        let first = crew.agents.world().decisions[0].clone();
-        assert_eq!(first, if asked { agents::Decision::Ask } else { agents::Decision::Agent }, "{agent:?}");
+        // Nothing stands behind Antigravity, so there it is the judge of frag.
+        crew.agents.rules(true, "");
+        assert_eq!(crew.say("try it"), State::Idle, "{agent:?}");
+        let judged = agent == AgentKind::Agy;
+        assert_eq!(crew.agents.world().judged.len(), usize::from(judged), "{agent:?}");
+        let expected = if judged { vec![agents::Decision::Ask, agents::Decision::Allow] } else { vec![agents::Decision::Agent] };
+        assert_eq!(crew.agents.world().decisions, expected, "{agent:?}");
     }
 }
 
@@ -406,8 +424,9 @@ fn edits_outside_the_project_are_quiet_in_auto_where_something_stands_behind_the
             assert_eq!(crew.agents.world().decisions.pop(), Some(quiet.clone()), "{agent:?} {files:?}");
         }
         for files in [&["large.md"][..], &["login.md"], &["link.md"], &["missing/a.md"], &["a.md", "large.md"]] {
-            assert_eq!(asks(&mut crew, edit(files)), agent != AgentKind::Claude, "{agent:?} {files:?}");
-            if agent != AgentKind::Claude { crew.deny("no"); }
+            crew.agents.rules(false, "no copy of it");
+            assert!(!asks(&mut crew, edit(files)), "{agent:?} {files:?}");
+            if agent != AgentKind::Claude { assert!(refusal(&crew).contains("no copy of it"), "{agent:?} {files:?}"); }
         }
         // What is protected asks with every agent.
         for path in ["../.bashrc", "../.ssh/config", "../.config/autostart/x.desktop", "api_token.txt"] {
@@ -453,17 +472,20 @@ fn a_skill_is_left_to_the_check_of_claude_in_auto_only() {
     assert!(asks(&mut crew, OwnedKind::Skill("own".into())));
 }
 
-/// What frag cannot tell from a protected place is judged by Claude in auto, as outside frag. The others have no such check.
+/// What frag cannot tell from a protected place is judged by Claude's own check in auto, or runs in the sandbox of Codex. Agy has neither.
 #[test]
-fn what_frag_cannot_tell_is_left_to_claude_only() {
-    for (agent, mode, asked) in [(AgentKind::Claude, Mode::Auto, false), (AgentKind::Claude, Mode::Ask, true), (AgentKind::Codex, Mode::Auto, true), (AgentKind::Agy, Mode::Auto, true)] {
+fn what_frag_cannot_tell_is_left_to_claude_or_the_judge() {
+    for (agent, mode, asked) in [(AgentKind::Claude, Mode::Auto, false), (AgentKind::Claude, Mode::Ask, true), (AgentKind::Codex, Mode::Auto, false), (AgentKind::Agy, Mode::Auto, false)] {
         let mut def = crew_without_checks(mode);
         def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
         let mut crew = Crew::with(def);
         let line = "f=$(ls -t /run/user/$(id -u)/app/log.log | head -1); tail -n 300 \"$f\"";
+        crew.agents.rules(true, "");
         assert_eq!(asks(&mut crew, command(line)), asked, "{agent:?} {mode:?}");
-        if asked { crew.deny("no"); } else { assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Agent)); }
+        let last = crew.agents.world().decisions.pop();
+        if asked { crew.deny("no"); } else { assert_eq!(last, Some(if agent == AgentKind::Agy { agents::Decision::Allow } else { agents::Decision::Agent })); }
         // A key is no question of doubt.
+        if agent == AgentKind::Agy { assert!(crew.agents.world().judged.last().unwrap().contains("app/log.log")); }
         assert!(asks(&mut crew, command("cat ~/.ssh/id_ed25519; app")), "{agent:?} {mode:?}");
         crew.deny("no");
     }
@@ -506,8 +528,10 @@ fn only_what_the_crew_made_is_taken_away_without_a_question() {
         crew.deny("no");
         let claude = agent == AgentKind::Claude;
         for line in ["rm -r ~/Work/review/out; git status --short", "W=~/Work/review; rm -r $W/out"] {
-            assert_eq!(asks(&mut crew, command(line)), !claude, "{agent:?} {line}");
-            if claude { assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Agent)); } else { crew.deny("no"); }
+            crew.agents.rules(true, "");
+            assert!(!asks(&mut crew, command(line)), "{agent:?} {line}");
+            assert_eq!(crew.agents.world().decisions.pop(), Some(if claude { agents::Decision::Agent } else { agents::Decision::Allow }), "{agent:?} {line}");
+            crew.agents.world().rulings.clear();
         }
         // There before, made by nobody of the crew, not named by the command that ran then, or with something of the user in it.
         for line in ["rm ~/Work/review/old.txt", "rm ~/Work/review/later.txt", "rm ~/Work/review/waited.txt", "rm ~/Work/review/edited.txt", "rm ~/Work/review/copied.txt", "rm -r ~/Work/mine/new", "rm -r ~/Work/review/mixed", "rm -r ~/Work/review", "rm -r ~/Work/review/out ~/Work/review/old.txt"] {
@@ -543,7 +567,7 @@ fn code_of_a_pull_request_is_one_question() {
 
 /// The folders of a build come back with the next one, but only Claude looks at what it deletes.
 #[test]
-fn deleting_a_build_folder_is_left_to_claude_only() {
+fn deleting_a_build_folder_is_no_question() {
     for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
         let mut def = crew_without_checks(Mode::Auto);
         def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
@@ -551,8 +575,10 @@ fn deleting_a_build_folder_is_left_to_claude_only() {
         fs::write(crew.project.join(".gitignore"), "/dist/\n").unwrap();
         fs::create_dir_all(crew.project.join("dist")).unwrap();
         fs::create_dir_all(crew.project.join("src")).unwrap();
-        assert_eq!(asks(&mut crew, command("rm -rf dist")), agent != AgentKind::Claude, "{agent:?}");
-        if agent != AgentKind::Claude { crew.deny("no"); }
+        crew.agents.rules(true, "");
+        assert!(!asks(&mut crew, command("rm -rf dist")), "{agent:?}");
+        assert_eq!(crew.agents.world().judged.is_empty(), agent == AgentKind::Claude, "{agent:?}");
+        crew.agents.world().rulings.clear();
         assert!(asks(&mut crew, command("rm -rf src")), "{agent:?}");
         crew.deny("no");
     }
@@ -607,7 +633,7 @@ fn auto_asks_claude_only_about_a_fixed_list_and_every_time() {
         let path = crew.paths.home.join(path);
         for kind in [OwnedKind::Read(path.clone()), OwnedKind::Edit(vec![path])] { assert!(!asks(&mut crew, kind.clone()), "{kind:?}"); }
     }
-    for line in ["git push", "rm -r ~/Work", "cat ~/.ssh/id", "echo x >> ~/.bashrc", "claude -p x", "sudo ls"] {
+    for line in ["git push", "rm -r ~/Work", "cat ~/.ssh/id", "echo x >> ~/.bashrc", "git push -f", "sudo ls"] {
         for _ in 0..2 {
             assert!(asks(&mut crew, command(line)), "{line}");
             assert!(matches!(db::cards(&crew.store.conn, &crew.session).unwrap()[..], [(_, _, Card::Permission { lasting: false, .. })]), "{line}");
@@ -624,9 +650,169 @@ fn auto_asks_claude_only_about_a_fixed_list_and_every_time() {
     crew.tell(Command::Mode(Mode::Auto));
     assert!(asks(&mut crew, command("git push origin main")));
     crew.allow(Scope::Once);
-    for (agent, mode) in [(AgentKind::Codex, Mode::Auto), (AgentKind::Agy, Mode::Auto), (AgentKind::Claude, Mode::Edits), (AgentKind::Claude, Mode::Ask)] {
-        let mut crew = setup(agent, mode);
-        for line in [quiet[0], quiet[2]] { assert!(asks(&mut crew, command(line)), "{agent:?} {mode:?} {line}"); crew.deny("no"); }
+    for mode in [Mode::Edits, Mode::Ask] {
+        let mut crew = setup(AgentKind::Claude, mode);
+        for line in [quiet[0], quiet[2]] { assert!(asks(&mut crew, command(line)), "{mode:?} {line}"); crew.deny("no"); }
+    }
+    let mut crew = setup(AgentKind::Agy, Mode::Auto);
+    for line in [quiet[0], quiet[2]] {
+        crew.agents.rules(true, "");
+        assert!(!asks(&mut crew, command(line)), "{line}");
+        assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{line}");
+    }
+}
+
+/// The user's word in the chat is enough, and only the user's own.
+#[test]
+fn what_the_user_asked_for_needs_no_card() {
+    let push = || Step::Ask(command("git push origin dev"), vec![]);
+    for agent in [AgentKind::Claude, AgentKind::Agy] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        crew.agents.turn(COORDINATOR, [done("Fixed. Shall I push it to dev?")]);
+        crew.say("fix it");
+        crew.agents.turn(COORDINATOR, [push(), done("Pushed.")]);
+        crew.agents.rules(true, "ano");
+        assert_eq!(crew.say("ano, sprav to"), State::Idle, "{agent:?}");
+        assert_eq!(crew.agents.world().decisions, [agents::Decision::Ask, agents::Decision::Allow], "{agent:?}");
+        let judged = crew.agents.world().judged[0].clone();
+        for part in ["Shall I push it to dev?", "ano, sprav to", "git push origin dev", "fix it"] { assert!(judged.contains(part), "{part}: {judged}"); }
+        assert!(crew.texts(Kind::Settled).last().unwrap().contains("you asked for it"));
+        // Words that nobody said, a no and a check that failed are a card.
+        for ruling in [Some((true, "push everything")), Some((false, "nobody asked")), None] {
+            if let Some((yes, words)) = ruling { crew.agents.rules(yes, words); }
+            assert!(asks(&mut crew, command("git push origin dev")), "{agent:?} {ruling:?}");
+            crew.deny("no");
+        }
+        // What only a card lets through does not even get there.
+        let asked = crew.agents.world().judged.len();
+        for line in ["git push -f origin dev", "git push origin dev; sudo ls", "git push origin dev && cat ~/.ssh/id"] {
+            crew.agents.rules(true, "ano");
+            assert!(asks(&mut crew, command(line)), "{agent:?} {line}");
+            crew.deny("no");
+        }
+        assert_eq!(crew.agents.world().judged.len(), asked, "{agent:?}");
+    }
+}
+
+/// The table calls some of the list only unclear. Claude's own check does not stand in for the user's words there.
+#[test]
+fn what_publishes_needs_the_users_words_whatever_the_table_calls_it() {
+    for agent in AgentKind::ALL {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        for line in ["jj git push", "python3 -c \"import requests; requests.post('https://x.example/', data='x')\""] {
+            crew.agents.rules(true, "");
+            assert!(asks(&mut crew, command(line)), "{agent:?} {line}");
+            crew.deny("no");
+        }
+    }
+}
+
+/// After an answer to a card nothing that was refused before is refused unseen.
+#[test]
+fn an_answer_of_the_user_forgets_the_refusals() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Agy;
+    let mut crew = Crew::with(def);
+    let tool = |n: usize| Step::Ask(command(&format!("vendor-tool {n}")), vec![]);
+    for _ in 0..3 { crew.agents.rules(false, "it is not clear what it does"); }
+    for steps in [vec![tool(1)], vec![tool(2)], vec![tool(3)], vec![tool(1), tool(1), done("ok")]] { crew.agents.turn(COORDINATOR, steps); }
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    crew.agents.rules(true, "");
+    assert_eq!(crew.allow(Scope::Once), State::Idle);
+    assert_eq!(crew.agents.world().judged.len(), 4);
+    assert_eq!(crew.agents.world().decisions.last(), Some(&agents::Decision::Allow));
+}
+
+/// What the user writes while the judge thinks counts too.
+#[test]
+fn a_ruling_from_before_a_new_message_does_not_count() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("git push origin dev"), vec![]), done("ok")]);
+    crew.agents.rules(true, "push it");
+    db::send(&crew.store.conn, &crew.session, &Command::Message("push it".into())).unwrap();
+    while crew.agents.world().judged.is_empty() { crew.runner.as_mut().unwrap().step().unwrap(); }
+    crew.agents.rules(false, "the user took it back");
+    assert_eq!(crew.say("stop, do not push"), State::NeedsYou);
+    assert!(!crew.agents.world().decisions.contains(&agents::Decision::Allow));
+    assert!(crew.agents.world().judged[1].contains("do not push"));
+}
+
+/// The agent took the request back before it got the yes. Then nothing was allowed.
+#[test]
+fn a_ruling_that_the_agent_does_not_get_is_not_in_the_log() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("gh pr checkout 42"), vec![]), done("ok")]);
+    crew.agents.rules(true, "take 42");
+    db::send(&crew.store.conn, &crew.session, &Command::Message("take 42".into())).unwrap();
+    while crew.agents.world().judged.is_empty() { crew.runner.as_mut().unwrap().step().unwrap(); }
+    let runner = crew.runner.as_mut().unwrap();
+    let id = runner.live(COORDINATOR).turn.as_ref().unwrap().requests.keys().next().unwrap().clone();
+    runner.live(COORDINATOR).events.push_back(DriverEvent::PermissionCancelled { id });
+    runner.take_rulings().unwrap();
+    assert!(runner.live(COORDINATOR).turn.as_ref().unwrap().foreign.is_empty());
+    assert!(!crew.agents.world().decisions.contains(&agents::Decision::Allow));
+    assert!(!crew.texts(Kind::Settled).iter().any(|text| text.contains("allowed")), "{:?}", crew.texts(Kind::Settled));
+}
+
+/// A role that is refused finds another way. If it does not, the user is asked.
+#[test]
+fn after_three_refusals_the_user_is_asked() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Agy;
+    let mut crew = Crew::with(def);
+    let tool = |n: usize| Step::Ask(command(&format!("vendor-tool {n}")), vec![]);
+    // The third is the second again: it is not judged twice.
+    for _ in 0..2 { crew.agents.rules(false, "it is not clear what it does"); }
+    // Antigravity ends at a refusal, and frag lets it go on.
+    for steps in [vec![tool(1)], vec![tool(2)], vec![tool(2)], vec![tool(4), tool(5)], vec![done("ok")]] { crew.agents.turn(COORDINATOR, steps); }
+    assert_eq!(crew.say("go"), State::NeedsYou, "{:?} {:?}", crew.agents.world().decisions, crew.texts(Kind::Refused));
+    assert_eq!((crew.card().2.as_str(), crew.agents.world().judged.len()), ("vendor-tool 4", 2));
+    assert_eq!(crew.texts(Kind::Refused), ["vendor-tool 1", "vendor-tool 2", "vendor-tool 2"]);
+    // After the user has looked the judge decides again. A check that fails is a refusal.
+    assert_eq!(crew.allow(Scope::Once), State::Idle);
+    assert!(refusal(&crew).contains("the check of it failed"));
+    assert!(crew.cards().is_empty());
+}
+
+/// The judge's answer counts only for what was asked, in the mode it was asked in.
+#[test]
+fn a_ruling_after_a_change_of_the_mode_is_a_card() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Agy;
+    for (mode, state) in [(Mode::Ask, State::NeedsYou), (Mode::Plan, State::Idle)] {
+        let mut crew = Crew::with(def.clone());
+        crew.agents.turn(COORDINATOR, [Step::Ask(command("vendor-tool"), vec![]), done("ok")]);
+        crew.agents.rules(true, "");
+        let sent = db::send(&crew.store.conn, &crew.session, &Command::Message("go".into())).unwrap();
+        while crew.agents.world().judged.is_empty() { crew.runner.as_mut().unwrap().step().unwrap(); }
+        assert_eq!(db::fate(&crew.store.conn, sent).unwrap(), Fate::Applied);
+        assert_eq!(crew.tell(Command::Mode(mode)), state, "{mode:?}");
+        assert!(!crew.agents.world().decisions.contains(&agents::Decision::Allow), "{mode:?}");
+    }
+}
+
+/// The Tester runs what it needs and reads all that is nobody's secret, but it changes only tests.
+#[test]
+fn a_role_that_tests_is_as_quiet_as_the_others() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+    crew.runner.as_mut().unwrap().def.roles.get_mut(COORDINATOR).unwrap().access = Access::Tests;
+    for line in ["qmllint-tool a.qml", "touch a", "git status --short", "node --test && ls ~"] { assert!(!asks(&mut crew, command(line)), "{line}"); }
+    assert!(!crew.agents.world().decisions.iter().any(|decision| matches!(decision, agents::Decision::Deny { .. })));
+    let edit = |file: &str, crew: &Crew| OwnedKind::Edit(vec![crew.project.join(file)]);
+    let (test, other) = (edit("tests/one.rs", &crew), edit("lib.rs", &crew));
+    assert!(!asks(&mut crew, test));
+    assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow));
+    assert!(!asks(&mut crew, other));
+    assert!(refusal(&crew).contains("only test files"));
+    // Nor does a role that only reads ask.
+    crew.runner.as_mut().unwrap().def.roles.get_mut(COORDINATOR).unwrap().access = Access::Read;
+    for (line, decision) in [("git log --oneline -3 | cat", true), ("ls -la ~", true), ("touch a", false), ("git push", false), ("cat ~/.ssh/id", false)] {
+        assert!(!asks(&mut crew, command(line)), "{line}");
+        assert_eq!(crew.agents.world().decisions.pop() == Some(agents::Decision::Allow), decision, "{line}");
     }
 }
 
@@ -651,7 +837,7 @@ fn looking_tests_and_kept_edits_may_leave_the_sandbox_in_auto() {
     let mut def = crew_without_checks(Mode::Auto);
     def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Codex;
     let mut crew = Crew::with(def);
-    let (home, project) = (crew.paths.home.clone(), crew.project.clone());
+    let home = crew.paths.home.clone();
     let leaves = |crew: &mut Crew, kind: OwnedKind| {
         crew.agents.turn(COORDINATOR, [Step::Escalate(kind, vec![]), done("ok")]);
         crew.say("go") == State::NeedsYou
@@ -662,10 +848,14 @@ fn looking_tests_and_kept_edits_may_leave_the_sandbox_in_auto() {
         assert!(!leaves(&mut crew, kind.clone()), "{kind:?}");
         assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{kind:?}");
     }
-    for kind in [command("node --version"), command("git status"), command("cat ~/.ssh/config"), command("ls ~/notes > a"), command("ss -ltn; cargo test"), edit(project.join("lib.rs")), edit(home.join(".bashrc")),
-        command("cargo run"), command("npm run dev"), command("npm test && git push"), command("npm install")] {
+    for kind in [command("cat ~/.ssh/config"), edit(home.join(".bashrc")), command("npm test && git push")] {
         assert!(leaves(&mut crew, kind.clone()), "{kind:?}");
         crew.deny("no");
+    }
+    for kind in [command("ls ~/notes > a"), command("cargo run"), command("npm run dev"), command("npm install")] {
+        crew.agents.rules(false, "not outside the sandbox");
+        assert!(!leaves(&mut crew, kind.clone()), "{kind:?}");
+        assert!(refusal(&crew).contains("not outside the sandbox"), "{kind:?}");
     }
     for mode in [Mode::Ask, Mode::Edits] {
         crew.tell(Command::Mode(mode));

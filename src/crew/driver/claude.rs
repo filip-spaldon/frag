@@ -117,7 +117,10 @@ pub(super) struct ClaudeDriver {
     /// A turn Claude had begun itself came first. Until then the one for frag's text has to begin.
     begins: Option<Instant>,
     interrupting: bool,
-    usage: Tokens,
+    /// Claude's totals at the end of the last turn. None: the session was resumed, and they go on from before.
+    usage: Option<Tokens>,
+    /// What each message of a subagent used until then, by its id.
+    helpers: BTreeMap<String, Tokens>,
     /// The quota Claude refused last, with its reset.
     limit: Option<Option<i64>>,
     events: VecDeque<DriverEvent>,
@@ -169,7 +172,7 @@ impl ClaudeDriver {
             child, _files: Vec::new(), cwd: role.cwd.to_owned(), native_id,
             access: role.def.access, native_mode: role_mode(role.mode, role.def.access), planned: role.mode == Mode::Plan,
             resume_prompt: role.resume.filter(|_| !role.prompt.is_empty()).map(|_| role.prompt.to_owned()),
-            active: false, asked: false, begins: None, interrupting: false, usage: Tokens::default(), limit: None, events: VecDeque::new(),
+            active: false, asked: false, begins: None, interrupting: false, usage: role.resume.is_none().then(Tokens::default), helpers: BTreeMap::new(), limit: None, events: VecDeque::new(),
             pending: BTreeMap::new(), seen_requests: VecDeque::new(), seen_responses: VecDeque::new(),
             unanswered: VecDeque::new(),
             hooks: BTreeMap::new(), tools: BTreeMap::new(), passed: BTreeMap::new(), refused: VecDeque::new(),
@@ -570,6 +573,9 @@ impl ClaudeDriver {
         }
         let own = is_own(frame);
         if own && frame["type"] == "assistant" { self.fills(&frame["message"]); }
+        if !own && self.usage.is_none() && self.helpers.len() < MAX_PENDING && let Some(id) = frame["message"]["id"].as_str() {
+            self.helpers.insert(id.into(), used(&frame["message"]["usage"]));
+        }
         for block in rows(blocks) {
             match block["type"].as_str() {
                 Some("text") if frame["type"] == "assistant" => {
@@ -711,14 +717,19 @@ impl ClaudeDriver {
             let used = self.room.now.map(|(used, _)| used);
             self.events.extend(self.room.fills(used, self.window));
         }
+        let before = self.usage.unwrap_or_else(|| {
+            let mut turn = used(&frame["usage"]);
+            for helper in std::mem::take(&mut self.helpers).into_values() { turn += helper; }
+            Tokens { new: totals.new.saturating_sub(turn.new), cached: totals.cached.saturating_sub(turn.cached), out: totals.out.saturating_sub(turn.out) }
+        });
         let delta = Tokens {
-            new: totals.new.saturating_sub(self.usage.new), cached: totals.cached.saturating_sub(self.usage.cached),
-            out: totals.out.saturating_sub(self.usage.out),
+            new: totals.new.saturating_sub(before.new), cached: totals.cached.saturating_sub(before.cached),
+            out: totals.out.saturating_sub(before.out),
         };
-        if delta != Tokens::default() {
-            self.events.push_back(delta.into());
-            self.usage = Tokens { new: self.usage.new.max(totals.new), cached: self.usage.cached.max(totals.cached),
-                out: self.usage.out.max(totals.out) };
+        if delta != Tokens::default() { self.events.push_back(delta.into()); }
+        // A turn without totals says nothing about those before.
+        if totals != Tokens::default() {
+            self.usage = Some(Tokens { new: before.new.max(totals.new), cached: before.cached.max(totals.cached), out: before.out.max(totals.out) });
         }
         self.child.set_deadline(None);
         while let Some(id) = self.pending.keys().next().cloned() { self.withdraw(&id); }
@@ -771,6 +782,12 @@ fn remember(ids: &mut VecDeque<String>, id: &str) -> bool {
 }
 
 /// Whether a frame is about the role's own session, not one of a subagent.
+/// The tokens of one message, or of the role's own part of one turn.
+fn used(usage: &Value) -> Tokens {
+    let number = |name: &str| usage[name].as_u64().unwrap_or(0);
+    Tokens { new: number("input_tokens").saturating_add(number("cache_creation_input_tokens")), cached: number("cache_read_input_tokens"), out: number("output_tokens") }
+}
+
 fn is_own(frame: &Value) -> bool { frame["parent_tool_use_id"].is_null() && frame["agent_id"].is_null() }
 
 /// An id that is a number or a text.

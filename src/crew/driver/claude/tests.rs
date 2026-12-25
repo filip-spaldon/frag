@@ -170,6 +170,28 @@ fn subagent_requests_and_tokens_belong_to_the_role() {
     assert_eq!(usage, vec![(new, total["cacheReadInputTokens"].as_u64().unwrap(), total["outputTokens"].as_u64().unwrap())]);
 }
 
+/// Claude goes on with its totals when a session is resumed. What came before is not used again.
+#[test]
+fn a_resumed_session_counts_only_what_is_new() {
+    let result = |total: u64, usage: Value| json!({"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":NATIVE,"usage":usage,
+        "modelUsage":{"claude-opus-5-6":{"inputTokens":0,"cacheCreationInputTokens":total,"cacheReadInputTokens":10 * total,"outputTokens":total}}});
+    let turn = |new: u64| json!({"input_tokens":1,"cache_creation_input_tokens":new - 1,"cache_read_input_tokens":10 * new,"output_tokens":new});
+    let helper = |output: u64| json!({"type":"assistant","parent_tool_use_id":"call","message":{"id":"m1","content":[],
+        "usage":{"input_tokens":7,"cache_read_input_tokens":70,"output_tokens":output}}});
+    for (resume, first) in [(None, (1_000, 10_000, 1_000)), (Some(NATIVE), (207, 2_070, 205))] {
+        let mut driver = ClaudeDriver::new(JsonChild::spawn(Command::new("sh").args(["-c", "cat >/dev/null"])).unwrap(), &role(&def(), resume), NATIVE.into());
+        // One message comes as a frame for each of its parts.
+        for frame in [helper(1), helper(5), result(1_000, turn(200)), result(1_300, turn(300))] {
+            driver.active = true;
+            driver.frame(&frame).unwrap();
+        }
+        let usage: Vec<_> = driver.events.iter().filter_map(|e| match e {
+            DriverEvent::Usage { new, cached, out } => Some((*new, *cached, *out)), _ => None,
+        }).collect();
+        assert_eq!(usage, [first, (300, 3_000, 300)], "{resume:?}");
+    }
+}
+
 #[test]
 fn a_result_ends_a_turn_once() {
     let mut driver = parser();

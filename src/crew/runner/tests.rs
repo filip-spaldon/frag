@@ -260,7 +260,8 @@ fn a_failed_turn_is_an_error_and_no_answer() {
     crew.agents.turn(COORDINATOR, []);
     crew.say("go");
     assert_eq!(crew.open_items(), ["coordinator: partial: API error 500", "executor: partial: overloaded"]);
-    assert_eq!(crew.texts(Kind::Notice), ["The Coordinator ended without an answer."]);
+    let notices = crew.texts(Kind::Notice);
+    assert!(notices.len() == 2 && notices[0].contains("goes along with your next message") && notices[1] == "The Coordinator ended without an answer.", "{notices:?}");
 }
 
 #[test]

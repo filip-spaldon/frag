@@ -31,6 +31,7 @@ pub(super) struct Todo {
     pub images: Vec<PathBuf>,
     /// `takes`: the last message of the user it answers. `message`: the text of those messages. `results`: the jobs
     /// it is about. `command`: a slash command instead of a text. `room`: only the session is to be summed up.
+    /// `bare`: the length of the text without the open items at its end.
     pub info: Value,
     /// Why it goes on.
     pub why: Option<String>,
@@ -54,6 +55,19 @@ impl Todo {
     pub fn room() -> Self { Self { info: json!({"room": true, "own": true}), ..Self::default() } }
 
     pub(super) fn is_room(&self) -> bool { self.info["room"] == true }
+
+    /// The same turn, which gives first what an earlier one was to give.
+    fn after(mut self, mut earlier: Self) -> Self {
+        if let Some(bare) = earlier.info["bare"].as_u64() { earlier.text.truncate(bare as usize); }
+        self.text = format!("{}\n\n{}", earlier.text, self.text);
+        earlier.images.append(&mut self.images);
+        self.images = earlier.images;
+        let message = |todo: &Value| todo["message"].as_str().unwrap_or_default().to_owned();
+        let (before, now) = (message(&earlier.info), message(&self.info));
+        // A turn for results names the last message again.
+        if !before.trim().is_empty() && before != now { self.info["message"] = json!(format!("{before}\n\n{now}")); }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,8 +271,10 @@ impl Runner {
                 Todo { text: noise::crew_note(&text), info: json!({"results": jobs, "message": message}), ..Todo::default() }
             }
         };
+        if let Some(earlier) = self.runtime.unheard.take() { todo = todo.after(earlier); }
         let open = self.runtime.coordinator.coordinator_items();
         if !open.is_empty() {
+            todo.info["bare"] = json!(todo.text.len());
             let note = format!("Your own open items:\n- {}", open.join("\n- "));
             let _ = write!(todo.text, "\n\n{}", noise::crew_note(&note));
         }
@@ -654,13 +670,17 @@ impl Runner {
             self.runtime.todo = Some(turn.todo);
             return Ok(());
         }
+        // An agent that has to sign in first, for example, may not even have got its text.
+        let unheard = !stopped && !failure.is_empty() && !turn.todo.text.is_empty() && turn.todo.info.get("command").is_none()
+            && (turn.last_words().trim().is_empty() || turn.last_words() == *failure) && !db::worked(&self.store.conn, &self.session, turn.id)?;
+        let failure = report::clip(failure, WAITING);
         // What Claude says about the end of a task is no answer to the user, and neither are the words of a turn that failed.
         let failed = turn.cut && !turn.failure.is_empty();
         let mut kind = if stopped || failed || turn.todo.info["task_wakeup"] == true { Kind::Said } else { Kind::Answer };
         if let End::Broken(reason) = &end {
             kind = Kind::Said;
             self.event(Entry::new(Kind::Error, &format!("The Coordinator broke off: {reason}")).role(COORDINATOR).parent(turn.id))?;
-            self.flow.apply(Input::Notice(format!("Your last turn broke off: {}", report::clip(reason, WAITING))))?;
+            if !unheard { self.flow.apply(Input::Notice(format!("Your last turn broke off: {failure}")))?; }
         } else if !stopped {
             for (_, call) in calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())? {
                 match call {
@@ -688,6 +708,11 @@ impl Runner {
                 // The answer comes with the results, or after the user's.
                 kind = Kind::Said;
             }
+        }
+        if unheard {
+            self.event(Entry::new(Kind::Notice, "The Coordinator did nothing in this turn. What it was given goes along with your next message.").parent(turn.id))?;
+            self.flow.apply(Input::Notice(format!("Your last turn failed before you did anything: {failure}. What it was about comes first here, as you may not have got it. Do it now, unless a later message says otherwise.")))?;
+            self.runtime.unheard = Some(turn.todo.clone());
         }
         self.live(COORDINATOR).hits.clear();
         // An answer makes up for a turn that failed before.

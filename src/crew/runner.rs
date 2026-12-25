@@ -59,6 +59,9 @@ struct Runtime {
     memory_through: i64,
     /// The flow's running item while it has no turn.
     todo: Option<Todo>,
+    /// What the Coordinator was given in a turn that failed before it did anything. The next one begins with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unheard: Option<Todo>,
     /// Jobs whose quota the user does not want to wait for.
     given_up: BTreeSet<JobId>,
     /// What a role's native session has to know with its next text.

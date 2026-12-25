@@ -244,6 +244,7 @@ impl Runner {
         let open: Vec<(JobId, String)> = self.flow.open()
             .map(|(id, job)| (id, format!("{id} {}: {}", job.role, report::clip(&report::flat(&job.instruction), 300)))).collect();
         self.flow.apply(Input::Stop)?;
+        self.runtime.unheard = None;
         for (id, _) in &open { self.drop_job(*id)?; }
         self.end_waits()?;
         if let Some(todo) = self.runtime.todo.take() {

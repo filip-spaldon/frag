@@ -392,6 +392,12 @@ pub(crate) fn last_job(conn: &Connection, session: &str, role: &str) -> Result<O
         AND {SENT} ORDER BY id DESC LIMIT 1"), [session, role], |row| row.get(0)).optional()?)
 }
 
+/// Whether an agent did or said anything in a turn. Its errors do not count.
+pub fn worked(conn: &Connection, session: &str, turn: i64) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND parent_id=?2
+        AND kind NOT IN ('turn_end','error','notice','changes'))", params![session, turn], |row| row.get(0))?)
+}
+
 /// The turns that have no end: frag was killed in them.
 pub fn open_turns(conn: &Connection, session: &str) -> Result<Vec<Event>> {
     let mut query = conn.prepare(&format!("{EVENT} e WHERE session_id=?1 AND kind='turn'

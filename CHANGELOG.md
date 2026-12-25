@@ -115,6 +115,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - An agent that ends no longer flashes its "Resume this session with …" on the screen before the list returns.
 - A crew in `auto` no longer asks for reading GitHub with `gh` in loops and longer lines, searching the shared notes,
   running tests that clean up behind them, removing empty folders and, with Claude, its own git worktrees. Publishing, deleting files and logins still ask.
+- A message the Coordinator never got, for example because its agent had to be signed in first, comes with your next one, and so do results of jobs. Before,
+  a "go on" after signing in reached it alone.
+- The tokens of a Claude role no longer count its earlier work again after its session was resumed.
 - CI runs on pushes to `dev` and by hand, and a newer push cancels the older run.
 
 ## v0.10.0-beta.1 (2026-12-16)

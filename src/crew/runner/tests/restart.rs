@@ -123,6 +123,54 @@ fn a_crash_of_the_coordinator_is_shown_and_the_next_message_goes_on() {
     assert!(crew.agents.world().started[1].resume.is_some());
 }
 
+/// The message of a turn whose agent had to sign in first comes with the next one, also to the roles.
+#[test]
+fn a_message_the_coordinator_never_got_comes_with_the_next_one() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [done("Three are open.")]);
+    crew.say("look at the pull requests");
+    crew.agents.world().signed_out.insert(COORDINATOR.into());
+    crew.restore();
+    for text in ["merge only 22", "are you there?"] { assert_eq!(crew.say(text), State::Idle); }
+    assert_eq!(crew.agents.sent(COORDINATOR).len(), 1);
+    assert_eq!(crew.texts(Kind::Notice).iter().filter(|text| text.contains("goes along with your next message")).count(), 2, "{:?}", crew.texts(Kind::Notice));
+
+    crew.agents.world().signed_out.clear();
+    crew.agents.turn(COORDINATOR, [give("executor", "merge it")]);
+    crew.agents.turn("executor", [report("done", "Merged."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Merged 22.")]);
+    crew.agents.turn(COORDINATOR, [done("You are welcome.")]);
+    crew.say("go on");
+    let sent = crew.agents.sent(COORDINATOR);
+    let at = |text: &str| sent[1].find(text).unwrap_or_else(|| panic!("{text}: {}", sent[1]));
+    assert!(at("merge only 22") < at("are you there?") && at("are you there?") < at("go on") && sent[1].contains("Authentication required"), "{}", sent[1]);
+    assert_eq!(sent[1].matches("Your own open items").count(), 1, "{}", sent[1]);
+    for text in [&crew.agents.sent("executor")[0], &sent[2]] { assert!(text.contains("merge only 22\n\nare you there?\n\ngo on"), "{text}"); }
+    // Then it has it, and it does not come again.
+    crew.say("thanks");
+    assert_eq!(own_words(&crew.agents.sent(COORDINATOR)[3]), "thanks");
+}
+
+/// The same for the results of jobs, and for an agent that runs but cannot answer. What the user stops is over.
+#[test]
+fn what_the_coordinator_could_not_take_up_is_not_lost() {
+    let fails = || [Step::Event(DriverEvent::ProtocolError("Authentication required".into())), done("Authentication required")];
+    for (stops, works) in [(false, false), (true, false), (false, true)] {
+        let mut crew = Crew::new();
+        crew.agents.turn(COORDINATOR, [give("executor", "build it")]);
+        crew.agents.turn("executor", [report("done", "It is built."), done("")]);
+        let work = works.then(|| Step::Event(DriverEvent::ToolStart { id: "1".into(), name: "Read".into(), summary: String::new() }));
+        crew.agents.turn(COORDINATOR, work.into_iter().chain(fails()));
+        crew.say("build");
+        if stops { crew.tell(Command::Stop); }
+        crew.agents.turn(COORDINATOR, [done("Built.")]);
+        crew.say("go on");
+        let text = &crew.agents.sent(COORDINATOR)[2];
+        assert_eq!(text.contains("It is built."), !stops && !works, "{stops} {works}: {text}");
+        assert!(text.contains("go on"), "{text}");
+    }
+}
+
 #[test]
 fn an_interrupted_turn_of_the_coordinator_goes_on() {
     let mut crew = Crew::new();

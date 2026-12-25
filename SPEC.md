@@ -1471,6 +1471,11 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   after it, in the same process. Stop marks its message as not sent. A turn Claude began for a task is never the Coordinator's answer to the user, also
   when the user's own turn then fails: its words are progress text, and the failure is shown. A turn an agent began itself that
   breaks off has no answer either. One that begins in a paused crew is interrupted.
+- **Nothing the Coordinator was given is lost.** A turn of the user's that fails before its agent did or said anything, for example because the agent
+  has to be signed in first, may never have reached it. What it was given (messages, images, the results of jobs) begins the next turn, with the reason, and a
+  notice tells the user so. The roles and later turns then get those messages too, not only the last one. Stop drops it. A slash command is not repeated.
+- **Tokens of Claude** are the difference of the totals it gives at the end of each turn. In a resumed session these totals go on from before the
+  resume, so its first turn counts what Claude names for that turn, with the messages of its subagents.
 - **A background task** is known by its role and native id and belongs to the turn and job that started it, until it ends.
   Its result and the files its command names go to that job, also when the job has ended or another one runs. When the same
   command line runs in the background and in the turn and one of them fails, nobody can say which: the failure is an open

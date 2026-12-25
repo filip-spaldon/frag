@@ -63,6 +63,8 @@ pub struct World {
     pub alive: Vec<String>,
     /// Native sessions that cannot be resumed.
     pub gone: BTreeSet<String>,
+    /// The roles whose agent has to sign in first, so it opens no session.
+    pub signed_out: BTreeSet<String>,
     pub tasks: BTreeMap<String, Vec<BackgroundTask>>,
     /// The tasks an agent was told to stop, and those that go on all the same.
     pub stopped: Vec<(String, Duration)>,
@@ -112,6 +114,7 @@ impl Agents {
         let mut world = self.world();
         world.started.push(Started { role: role.role.into(), def: role.def.clone(), mode: role.mode,
             resume: role.resume.map(str::to_owned), prompt: role.prompt.into() });
+        ensure!(!world.signed_out.contains(role.role), "session/new rejected: \"Authentication required\"");
         ensure!(!role.resume.is_some_and(|id| world.gone.contains(id)), "no such session");
         world.alive.push(role.role.into());
         world.sessions += 1;

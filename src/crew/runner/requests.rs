@@ -344,8 +344,7 @@ impl Runner {
 
     /// Has the command of a card put into plain words. The card does not wait for it.
     fn explain(&mut self, card: i64, line: &str, cwd: &Path) -> Result<()> {
-        let words = judge::words(&db::events(&self.store.conn, &self.session, 0)?, &self.scrubber);
-        let Some((explaining, think)) = judge::explain(&self.explain, card, &words, &self.scrubber.redact(line).0, cwd) else { return Ok(()) };
+        let Some((explaining, think)) = judge::explain(&self.explain, card, &self.scrubber.redact(line).0, cwd) else { return Ok(()) };
         self.explaining.push(explaining);
         self.after_commit(move |_| { aside(think); Ok(()) })
     }

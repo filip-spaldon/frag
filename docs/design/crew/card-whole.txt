@@ -2,8 +2,7 @@
 
   ! Executor (Codex) wants to run a command that publishes, deletes or runs an agent:
 
-    Vytvori v ~/Work/todo-verify skript, ktory spusti server, otvori stranku a skusi pridat jednu
-    ulohu. Projekt nemeni.
+    Writes a script to ~/Work/todo-verify and runs it against a local server.
 
     1 │ V=~/Work/todo-verify; mkdir -p $V && cat > $V/check.js <<'EOF'
     2 │ 'use strict';
@@ -24,6 +23,7 @@
    17 │ cd $V && node check.js 2>&1 | tail -5; rm -f "$V/check.js"
 
      1  once    2  until the crew ends    3  no, say why
+
 
 
  ↑↓ Scroll   esc Back

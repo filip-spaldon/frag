@@ -2230,7 +2230,7 @@ fn screens() {
         ("card-skill", OwnedKind::Skill("frontend-design:frontend-design".into())), ("card-network", OwnedKind::Network("https://example.com/api".into()))];
     for (name, kind) in kinds {
         let card = ask(&c, kind);
-        if name == "card-command" { db::explain_card(&c.runner.conn, card, "Prelozi frag z tohto priecinka a nainstaluje ho do ~/.cargo/bin namiesto terajsej verzie. Nic nestahuje.").unwrap(); }
+        if name == "card-command" { db::explain_card(&c.runner.conn, card, "Builds frag from this folder and replaces the installed version.").unwrap(); }
         does(&mut c, db::State::NeedsYou);
         shoot(&mut c, name, 100, 20);
         if name == "card-command" {
@@ -2265,7 +2265,7 @@ fn screens() {
     shoot(&mut c, "cards", 100, 20);
     c.runner.conn.execute("UPDATE crew_inbox SET status='done' WHERE kind='card'", []).unwrap();
     let card = ask(&c, OwnedKind::Command(long));
-    db::explain_card(&c.runner.conn, card, "Vytvori v ~/Work/todo-verify skript, ktory spusti server, otvori stranku a skusi pridat jednu ulohu. Projekt nemeni.").unwrap();
+    db::explain_card(&c.runner.conn, card, "Writes a script to ~/Work/todo-verify and runs it against a local server.").unwrap();
     shoot(&mut c, "card-long", 100, 20);
     c.key(KeyCode::Enter);
     shoot(&mut c, "card-whole", 100, 30);

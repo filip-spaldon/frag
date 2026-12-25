@@ -1,12 +1,12 @@
  todo stranka · default · auto                                                       ~/app · master
 
+     ━━━━━━────  3 of 5  Filter and save the tasks on the page
 
  ❯ pridaj aj tmavy rezim
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ! Executor (Codex) wants to run a command that publishes, deletes or runs an agent:
 
-   Vytvori v ~/Work/todo-verify skript, ktory spusti server, otvori stranku a skusi pridat jednu
-   ulohu. Projekt nemeni.
+   Writes a script to ~/Work/todo-verify and runs it against a local server.
 
    V=~/Work/todo-verify; mkdir -p $V && cat > $V/check.js <<'EOF'
    'use strict';

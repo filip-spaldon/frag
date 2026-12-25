@@ -45,7 +45,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
     `/rename TEXT` names the session; `/rename` alone lets a model name it with a few key words.
   - `@` names a skill, a file or a folder anywhere in a message, with a list and `tab` completion. `ctrl+v` adds an image
     from the clipboard; terminals with kitty graphics show it below the message.
-  - A role that works shows what it does now, with a small animation. A question says in plain words what the command does and
+  - A role that works shows what it does now, with a small animation. A question says in one short sentence what the command does and
     shows its start and its keys as buttons; `enter` shows all of it.
   - The plan of a working role shows as a bar with its present step. Below an answer one line says how the work behind it
     went: time, jobs, tokens, tests and what was not finished. `enter` or a click unfolds it: each job leads to its details, what it did not finish unfolds on its own, the

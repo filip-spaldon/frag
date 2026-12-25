@@ -101,7 +101,7 @@ fn text(def: &CrewDef, class: Class, role: &str, card: &Card) -> (String, Vec<St
             let until = until.map_or_else(|| "frag does not know until when.".into(), |until| format!("frag goes on at {}.", crate::model::local_time(until)));
             return (format!("The quota of {who} is used up. {until}"), Vec::new(), None);
         }
-        Card::Permission { what, request, lasting } => (what, request, *lasting),
+        Card::Permission { what, request, lasting, .. } => (what, request, *lasting),
     };
     let command = matches!(request.kind, OwnedKind::Command(_));
     let place = match class {
@@ -133,7 +133,7 @@ fn text(def: &CrewDef, class: Class, role: &str, card: &Card) -> (String, Vec<St
 /// Rows of the command or of the reason in the conversation.
 const SHORT: usize = 2;
 
-/// The card in at most `height` rows: who wants what, the start of the command, and the keys, which always show. A cut
+/// The card in at most `height` rows: who wants what, what that does in plain words, the start of the command, and the keys, which always show. A cut
 /// text says so. Without a limit it is whole.
 pub(super) fn lines(def: &CrewDef, class: Class, role: &str, card: &Card, width: usize, height: usize) -> Vec<Line<'static>> {
     let (head, what, note) = text(def, class, role, card);
@@ -155,6 +155,11 @@ pub(super) fn lines(def: &CrewDef, class: Class, role: &str, card: &Card, width:
         _ => what.iter().flat_map(|text| text.lines()).flat_map(|text| row("   ", text, quiet)).collect(),
     };
     let mut reason: Vec<Line> = note.iter().flat_map(|note| note.lines()).flat_map(|text| row("   ", text, dim())).collect();
+    let mut summary: Vec<Line> = match card {
+        // An empty row always parts it from the command.
+        Card::Permission { summary: Some(text), .. } => row("   ", text, plain()).into_iter().chain([Line::default()]).collect(),
+        _ => Vec::new(),
+    };
     let mut gone = 0;
     if !whole {
         for part in [&mut body, &mut reason] {
@@ -183,11 +188,11 @@ pub(super) fn lines(def: &CrewDef, class: Class, role: &str, card: &Card, width:
         }).collect();
         choice = vec![row(&short)];
     }
-    // The air goes first when there is little room, then the reason, then the command.
+    // The air goes first when there is little room, then the summary, then the reason, in which frag can warn, then the command.
     let mut head = lines.len();
     let more = |gone: usize| (gone > 0).then(|| Line::styled(format!("   … {gone} more rows · enter shows all"), warn()));
-    while head + body.len() + reason.len() + usize::from(gone > 0) + choice.len() > height && !(body.is_empty() && reason.is_empty()) {
-        if reason.pop().is_none() { body.pop(); }
+    while head + summary.len() + body.len() + reason.len() + usize::from(gone > 0) + choice.len() > height && !(body.is_empty() && reason.is_empty() && summary.is_empty()) {
+        if summary.len() > 2 { summary.remove(summary.len() - 2); } else if !summary.is_empty() { summary.clear(); } else if reason.pop().is_none() { body.pop(); }
         gone += 1;
     }
     if head + usize::from(gone > 0) + choice.len() > height {
@@ -196,11 +201,12 @@ pub(super) fn lines(def: &CrewDef, class: Class, role: &str, card: &Card, width:
         lines.truncate(room);
         head = lines.len();
     }
-    let mut spare = height.saturating_sub(head + body.len() + reason.len() + usize::from(gone > 0) + choice.len());
+    let mut spare = height.saturating_sub(head + summary.len() + body.len() + reason.len() + usize::from(gone > 0) + choice.len());
     let mut air = |lines: &mut Vec<Line>| if spare > 0 { spare -= 1; lines.push(Line::default()); };
     let mut end = Vec::new();
     air(&mut end);
-    if !body.is_empty() || !reason.is_empty() { air(&mut lines); }
+    if !body.is_empty() || !reason.is_empty() || !summary.is_empty() { air(&mut lines); }
+    lines.extend(summary);
     lines.extend(body);
     lines.extend(more(gone));
     if whole && !reason.is_empty() { lines.push(Line::default()); }

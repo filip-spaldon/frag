@@ -17,6 +17,8 @@ use std::time::Instant;
 
 /// Bytes of a message that comes in parts.
 const PARTS: usize = 100_000;
+/// Bytes of what a role thinks before one step.
+const THOUGHT: usize = 16 << 10;
 /// Characters of a step of a plan.
 const STEP: usize = 200;
 /// How often an agent whose turn ended because of a refusal is told to go on.
@@ -84,8 +86,18 @@ impl Runner {
             let new = Entry::new(kind, text).role(role).job(turn.and_then(|turn| turn.todo.job)).with(payload);
             this.event(match turn { Some(turn) => new.parent(turn.id), None => new }).map(drop)
         };
+        match &event {
+            DriverEvent::Thinking(_) | DriverEvent::BackgroundChanged | DriverEvent::TaskFinished { .. } | DriverEvent::Usage { .. } | DriverEvent::Context { .. } => {}
+            // The last message is the answer, whatever it thought after that.
+            other => self.thought(role, !matches!(other, DriverEvent::TurnDone { .. } | DriverEvent::Exited { .. }))?,
+        }
         match event {
             DriverEvent::BackgroundChanged => return Ok(()),
+            // Claude and Codex give whole parts, Antigravity pieces of words.
+            DriverEvent::Thinking(text) => if let whole = self.agent(role) != AgentKind::Agy && let Some(turn) = &mut self.live(role).turn {
+                if whole && !turn.thought.is_empty() && !text.trim().is_empty() { turn.thought.push_str("\n\n"); }
+                if turn.thought.len() < THOUGHT { turn.thought.push_str(&text); }
+            },
             DriverEvent::WokenByTask => {
                 if let Some(turn) = &mut self.live(role).turn { turn.todo.info["task_wakeup"] = json!(true); }
             }
@@ -102,12 +114,7 @@ impl Runner {
                 if let Some(turn) = &mut self.live(role).turn { turn.failure = error; }
             }
             DriverEvent::ToolStart { id, name, summary } => {
-                // Work goes on after this message, so whoever watches reads it now.
-                let said = self.live(role).turn.as_ref().filter(|turn| !turn.text.trim().is_empty() && turn.said.is_none()).map(|turn| (turn.text.clone(), turn.id, turn.todo.job));
-                if let Some((text, id, job)) = said {
-                    let said = self.event(Entry::new(Kind::Said, &text).role(role).job(job).parent(id))?;
-                    if let Some(turn) = &mut self.live(role).turn { turn.said = Some(said); }
-                }
+                self.said_so_far(role)?;
                 log(self, Kind::Tool, &summary, json!({"id": id, "name": name}))?;
                 if let Some(turn) = &mut self.live(role).turn {
                     if name.starts_with("mcp__frag-crew__") { turn.crew_calls.insert(id.clone()); }
@@ -218,10 +225,28 @@ impl Runner {
                     self.event(Entry::new(Kind::Notice, &text))?;
                 }
             }
-            DriverEvent::Ready { .. } | DriverEvent::TurnStarted | DriverEvent::Thinking(_) => {}
+            DriverEvent::Ready { .. } | DriverEvent::TurnStarted => {}
         }
         if let Some(turn) = &mut self.live(role).turn { turn.silent = 0; }
         Ok(())
+    }
+
+    /// Work goes on after the last message, so whoever watches reads it now.
+    fn said_so_far(&mut self, role: &str) -> Result<()> {
+        let said = self.live(role).turn.as_ref().filter(|turn| !turn.text.trim().is_empty() && turn.said.is_none()).map(|turn| (turn.text.clone(), turn.id, turn.todo.job));
+        let Some((text, id, job)) = said else { return Ok(()) };
+        let said = self.event(Entry::new(Kind::Said, &text).role(role).job(job).parent(id))?;
+        if let Some(turn) = &mut self.live(role).turn { turn.said = Some(said); }
+        Ok(())
+    }
+
+    /// Writes down what a role has thought, once something else follows. `goes_on`: what it said before that is not its last word.
+    pub(super) fn thought(&mut self, role: &str, goes_on: bool) -> Result<()> {
+        let Some(turn) = self.live(role).turn.as_mut().filter(|turn| !turn.thought.is_empty()) else { return Ok(()) };
+        let (text, id, job) = (report::clip(std::mem::take(&mut turn.thought).trim(), THOUGHT), turn.id, turn.todo.job);
+        if text.is_empty() { return Ok(()); }
+        if goes_on { self.said_so_far(role)?; }
+        self.event(Entry::new(Kind::Thinking, &text).role(role).job(job).parent(id)).map(drop)
     }
 
     /// Whether its process has the session of the role, not that of one job with another agent.

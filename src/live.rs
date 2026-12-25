@@ -58,14 +58,18 @@ pub fn short_model(id: &str) -> String {
     name + more
 }
 
-/// The model and the effort of a role as they are shown: the model behind a short name or the default, and in
-/// brackets the effort the agent takes when none is set.
+/// The model and the effort of a role as they are shown: the model behind a short name or the default, always by
+/// its own name, and in brackets the effort the agent takes when none is set.
 pub fn shown_spec(catalog: &State<Vec<ModelInfo>>, model: &str, effort: &str) -> (String, String) {
     let models: &[ModelInfo] = if let State::Ready(models, _) = catalog { models } else { &[] };
     let found = models.iter().find(|known| if model.is_empty() { known.default } else { known.id == model });
     let name = match found {
         Some(known) => short_model(if known.resolved.is_empty() { &known.id } else { &known.resolved }),
-        None if model.is_empty() => "default".into(),
+        None if model.is_empty() => match catalog {
+            State::Loading => "…",
+            State::Ready(..) => "unknown",
+            State::Unavailable(_) => "unavailable",
+        }.into(),
         None => short_model(model),
     };
     let default = found.and_then(|known| known.default_effort.as_ref().filter(|effort| known.efforts.contains(effort)));

@@ -1,4 +1,5 @@
-//! Everything of a turn or a job, behind `enter`: progress texts, reports, commands.
+//! Everything of a turn or a job, behind `enter`: progress texts, thinking, reports, commands. What is done now stands
+//! at the top, and below it the steps, the newest first.
 
 use super::code::{self, Lang};
 use super::{crew_motion, crew_progress, crew_talk};
@@ -12,6 +13,11 @@ use crate::crew::db::{Event, JobState, Kind, State, TaskState};
 use crate::crew::def::{COORDINATOR, RoleDef};
 use crate::crew::view::View;
 use ratatui::text::{Line, Span};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Rows of a thought that is shown whole. A longer one folds to its first rows.
+const THOUGHT: usize = 4;
+const FOLDED: usize = 2;
 
 /// Names the model and the effort of a role.
 type Shown<'a> = &'a dyn Fn(&RoleDef) -> (String, String);
@@ -25,40 +31,46 @@ struct Page<'a> {
     speaker: Option<String>,
     /// What the last lines are: something else stands apart from them.
     last: Option<Kind>,
+    /// The long thoughts the user has unfolded, and the lines that fold one or unfold it, by its event.
+    unfolded: &'a BTreeSet<i64>,
+    folds: BTreeMap<usize, i64>,
 }
 
-pub(super) fn lines(view: &View, item: Item, width: usize, shown: Shown) -> Vec<Line<'static>> {
-    let mut page = Page { view, shown, width, lines: Vec::new(), speaker: None, last: None };
+/// The lines of the page, and those of them that fold a long thought or unfold it.
+pub(super) fn lines(view: &View, item: Item, width: usize, unfolded: &BTreeSet<i64>, shown: Shown) -> (Vec<Line<'static>>, BTreeMap<usize, i64>) {
+    let mut page = Page { view, shown, width, lines: Vec::new(), speaker: None, last: None, unfolded, folds: BTreeMap::new() };
     match item {
         Item::Turn(at) => {
-            let Some(turn) = view.turns.get(at) else { return Vec::new() };
-            for message in &turn.messages {
-                page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX));
-                page.lines.extend(images(&message.images, width).into_iter().map(|(line, _)| line));
-            }
-            for event in &turn.events { page.event(event); }
+            let Some(turn) = view.turns.get(at) else { return Default::default() };
             if at == view.now {
                 let jobs: Vec<JobId> = turn.jobs.iter().copied().filter(|id| view.jobs.get(id).is_some_and(|job| job.job.state == JobState::Runs)).collect();
                 if jobs.is_empty() { page.now(None); }
                 for id in jobs { page.now(Some(id)); }
             }
+            page.backwards(turn.events.iter());
+            for message in &turn.messages {
+                page.gap();
+                page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX));
+                page.lines.extend(images(&message.images, width).into_iter().map(|(line, _)| line));
+            }
         }
         // It has no page of its own.
         Item::Went(_) => {}
         Item::Message(id) => {
-            let Some(message) = view.turns.iter().flat_map(|turn| &turn.messages).find(|message| message.id == id) else { return Vec::new() };
+            let Some(message) = view.turns.iter().flat_map(|turn| &turn.messages).find(|message| message.id == id) else { return Default::default() };
             page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX));
             page.lines.extend(images(&message.images, width).into_iter().map(|(line, _)| line));
         }
         Item::Own(at) => {
             page.head(COORDINATOR, None);
-            for event in view.turns.get(at).iter().flat_map(|turn| &turn.events).filter(|event| own(event)) { page.event(event); }
+            page.backwards(view.turns.get(at).iter().flat_map(|turn| &turn.events).filter(|event| own(event)));
         }
-        Item::Open(0) => page.coordinator(),
-        Item::Job(id) | Item::Open(id) => page.job(id),
+        // It unfolds in the conversation.
+        Item::Open(_) => {}
+        Item::Job(id) => page.job(id),
         Item::Task(at) => page.task(at),
     }
-    page.lines
+    (page.lines, page.folds)
 }
 
 impl Page<'_> {
@@ -71,7 +83,7 @@ impl Page<'_> {
 
     fn command(&mut self, text: &str) { self.lines.extend(code::rows(&crate::cli::exact(text), Lang::Shell, "  $ ", self.width)); }
 
-    /// What is done at this moment, below all that was.
+    /// What is done at this moment, above all that was.
     fn now(&mut self, job: Option<JobId>) {
         if self.view.state != State::Works { return; }
         let words = crew_talk::now(&self.view.doing(job, crate::model::now_ms()));
@@ -92,7 +104,7 @@ impl Page<'_> {
         }
         if let Some(role) = role.filter(|role| actual.is_none_or(|agent| agent == role.agent)) {
             let (model, effort) = (self.shown)(role);
-            let set = [model, effort].into_iter().filter(|text| text != "default");
+            let set = [model, effort].into_iter().filter(|text| !["default", "…", "unknown", "unavailable"].contains(&text.as_str()));
             head.extend(set.map(|text| Span::styled(format!(" · {text}"), dim())));
         }
         self.lines.push(Line::from(head));
@@ -103,14 +115,6 @@ impl Page<'_> {
         let role = self.view.jobs.get(&id).map_or(COORDINATOR, |job| job.job.role.as_str());
         self.lines.extend([Line::default(), Line::styled("! Not finished", warn().patch(bold()))]);
         for text in points(items, role) { self.text("  - ", text, plain()); }
-    }
-
-    /// What the Coordinator left open, with the commands it ran and what was refused.
-    fn coordinator(&mut self) {
-        self.head(COORDINATOR, None);
-        self.open(0);
-        let failed = |event: &&Event| own(event) && matches!(event.kind, Kind::Command | Kind::Refused);
-        for event in self.view.turns.iter().flat_map(|turn| &turn.events).filter(failed) { self.event(event); }
     }
 
     fn job(&mut self, id: JobId) {
@@ -132,8 +136,8 @@ impl Page<'_> {
         let steps = crew_progress::steps(&self.view.plan(id, crate::model::now_ms()), job.job.state == JobState::Runs, self.width);
         if !steps.is_empty() { self.gap(); }
         self.lines.extend(steps);
-        for event in self.view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.job == Some(id)) { self.event(event); }
         if job.job.state == JobState::Runs { self.now(Some(id)); }
+        self.backwards(self.view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.job == Some(id)));
     }
 
     fn task(&mut self, at: usize) {
@@ -159,21 +163,49 @@ impl Page<'_> {
         let mut head = vec![Span::styled(if role == "frag" { role.to_owned() } else { role_name(role) }, bold())];
         head.extend(agent.map(|agent| Span::styled(format!(" · {}", agent.name()), theme::agent(agent))));
         let at = theme::head_time(event.at, &mut Some(chrono::Local::now().date_naive()), crate::model::now_ms());
-        self.lines.extend([Line::default(), ruled(head, &at, self.width)]);
+        self.gap();
+        self.lines.push(ruled(head, &at, self.width));
         self.last = None;
     }
 
+    /// The events, the newest first. The answer to a question of frag stays below it.
+    fn backwards<'e>(&mut self, events: impl Iterator<Item = &'e Event>) {
+        let mut steps: Vec<Vec<&Event>> = Vec::new();
+        for event in events {
+            if matches!(event.kind, Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent) { continue; }
+            let asked = |step: &&mut Vec<&Event>| step[0].kind == Kind::Card && step[0].payload["card"] == event.payload["card"];
+            match steps.iter_mut().rev().find(asked).filter(|_| event.kind == Kind::Settled) {
+                Some(step) => step.push(event),
+                None => steps.push(vec![event]),
+            }
+        }
+        for event in steps.into_iter().rev().flatten() { self.event(event); }
+    }
+
+    /// What a role thought, quieter than what it said. A long one folds.
+    fn thinking(&mut self, event: &Event) {
+        let text = markdown::render(&printable(&event.text), "    ", self.width, dim());
+        let (long, open) = (text.len() > THOUGHT, self.unfolded.contains(&event.id));
+        let mark = if !long { "  " } else if open { "  ▾ " } else { "  ▸ " };
+        let rows = if long && !open { format!(" · {}", plural(text.len(), "line", "lines")) } else { String::new() };
+        let start = self.lines.len();
+        self.lines.push(Line::from(vec![Span::styled(mark, accent()), Span::styled(format!("Thinking{rows}"), dim())]));
+        self.lines.extend(text.into_iter().take(if long && !open { FOLDED } else { usize::MAX }));
+        // Unfolded only its head folds it, so that its text can be marked.
+        if long { self.folds.extend((start..if open { start + 1 } else { self.lines.len() }).map(|at| (at, event.id))); }
+    }
+
     fn event(&mut self, event: &Event) {
-        if matches!(event.kind, Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent) { return; }
         // A job is given by the Coordinator; its event names who gets it.
         let role = event.role.as_deref().unwrap_or("frag");
         self.speaks(event, if event.kind == Kind::Job { COORDINATOR } else { role });
         // Short commands stand together; all else, and code of several lines, stands apart.
         let short = |kind| kind == Kind::Command && !event.text.trim_end().contains('\n');
-        if self.last.is_some_and(|last| last != event.kind || !short(last)) && event.kind != Kind::Settled { self.gap(); }
+        if self.last.is_some_and(|last| last != event.kind || !short(last)) && !(event.kind == Kind::Settled && self.last == Some(Kind::Card)) { self.gap(); }
         self.last = Some(if event.kind == Kind::Command && !short(event.kind) { Kind::Said } else { event.kind });
         match event.kind {
             Kind::Said | Kind::Answer => self.markdown(&event.text),
+            Kind::Thinking => self.thinking(event),
             Kind::Question => {
                 self.text("  ? ", &event.text, bold());
                 for option in strings(event, "options") { self.text("  · ", option, plain()); }

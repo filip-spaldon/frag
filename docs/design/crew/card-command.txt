@@ -1,14 +1,14 @@
  todo stranka · default · auto                                                       ~/app · master
 
- ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
    REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
    ◐ Executor  Codex  edits public/app.js                                              8 min    41k
      ━━━━━━────  3 of 5  Filter and save the tasks on the page
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ! Executor (Codex) wants to run a command that touches a protected place, an account or the system:
+
+   Prelozi frag z tohto priecinka a nainstaluje ho do ~/.cargo/bin namiesto terajsej verzie. Nic
+   nestahuje.
 
    cargo install --offline --locked --path .
 
@@ -17,4 +17,3 @@
  ❯
 
  enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List
-

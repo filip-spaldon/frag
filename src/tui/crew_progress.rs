@@ -22,11 +22,11 @@ pub(super) fn bar(part: u64, whole: u64, cells: usize) -> [Span<'static>; 2] {
     [Span::styled("━".repeat(full), accent()), Span::styled("─".repeat(cells - full), theme::line())]
 }
 
-/// The step a role is at: `━━━━━━────  3 of 5  the page`. `said` stands there once all steps are done.
-pub(super) fn step(plan: &Plan, said: Option<&str>, width: usize) -> Line<'static> {
+/// The step a role is at: `━━━━━━────  3 of 5  the page`.
+pub(super) fn step(plan: &Plan, width: usize) -> Line<'static> {
     let (done, all) = (plan.done(), plan.0.len());
     let count = format!("  {done} of {all}  ");
-    let text = plan.present().map(|step| step.text.as_str()).or(said).unwrap_or_default();
+    let text = plan.present().map(|step| step.text.as_str()).unwrap_or_default();
     let mut spans = vec![Span::raw("    ")];
     spans.extend(bar(done as u64, all as u64, 10));
     let text = head_fit(&printable(text), width.saturating_sub(14 + count.width()));

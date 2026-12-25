@@ -12,7 +12,7 @@ use super::theme::{self, accent, bold, key, line, plain};
 use crate::cli::{self, home_rel, truncate};
 use crate::config::{AccessRole, KeyAction, Paths};
 use crate::launch::PLACEHOLDER_TITLE;
-use crate::live::{Live, ModelInfo, State};
+use crate::live::{Live, ModelInfo, State, shown_spec};
 use crate::model::{AgentKind, ItemKind, now_ms};
 use crate::store::{SearchHit, SegmentRow, SessionRow, SharedSessionCacheRow};
 use crate::settings;
@@ -1785,6 +1785,16 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
 
 /// `,`: tabs over the shared layer, the rows of the current one with who gets each, and a
 /// look at the chosen file.
+/// What stands beside a row. Of a role also its agent, model and effort, as `/roles` names them.
+fn told(app: &App, entry: &settings::Entry) -> String {
+    let settings::Kind::CrewRole { agent, model, effort, .. } = &entry.kind else { return entry.detail.clone() };
+    // Nobody asks an agent that is turned off for its models.
+    let off = model.is_empty() && !app.ctx.cfg.enabled_agents().contains(agent);
+    let none = State::Unavailable(String::new());
+    let (model, effort) = shown_spec(if off { &none } else { app.live.models(*agent) }, model, effort);
+    format!("{} · {model} · {effort} · {}", agent.name(), entry.detail)
+}
+
 fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     let h = if area.height <= 10 { area.height } else { area.height.saturating_sub(2) };
     let r = centered(area, 110, h);
@@ -1897,7 +1907,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 )];
                 let detail = match &e.note {
                     Some(n) => format!("{} · {n}", e.detail),
-                    None => e.detail.clone(),
+                    None => told(app, e),
                 };
                 spans.push(Span::styled(truncate(&detail, detail_w), if e.note.is_some() { theme::warn() } else { theme::dim() }));
                 v.push(row_line(spans, i == st.sel, w));
@@ -1990,7 +2000,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 }
             }
             Some(e) if e.path.is_some() => vec!["(no file yet: enter creates it)".into()],
-            Some(e) => vec![e.detail.clone()],
+            Some(e) => vec![told(app, e)],
             None => Vec::new(),
         };
         let preview = v.len();

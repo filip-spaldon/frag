@@ -8,11 +8,11 @@
    Spustenie: node server.js, potom http://127.0.0.1:3210.
 
    ▾ How it went · 11 min · 2 jobs · tests passed · ! 2 points not finished
-     14:03  ✓ Executor  Codex   node --test: passed                                    8 min    41k
-     14:11  ! Tester    Claude  partial · node --test: passed                          2 min    12k
-▌    ! 2 points not finished · Tester
-▌      - Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie
-▌      - Kontrast textu na tlacidlach
+     16:02  ✓ Executor  Codex   node --test: passed                                    8 min    41k
+     16:10  ! Tester    Claude  partial · node --test: passed                          2 min    12k
+▌    ▾ ! 2 points not finished · Tester
+▌        - Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie
+▌        - Kontrast textu na tlacidlach
      Whole conversation of the crew
 
 
@@ -22,4 +22,4 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
 
- x Dismiss   enter Details   c Changes   ↑↓ Select   esc Back
+ x Dismiss   enter Fold   c Changes   ↑↓ Select   esc Back

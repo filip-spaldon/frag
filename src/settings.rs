@@ -5,6 +5,7 @@
 use crate::config::{Config, KeyAction, Paths};
 use crate::crew::def::{COORDINATOR, CrewDef, RunRule};
 use crate::memory::{self, MemoryTier};
+use crate::model::AgentKind;
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -79,7 +80,8 @@ pub enum Kind {
     /// A crew of `config.toml` or the built-in one, with its mode.
     Crew { crew: String },
     /// One role of a crew; `enter` opens its form.
-    CrewRole { crew: String, role: String },
+    /// Which model an agent takes by itself is known only live, so the window names it.
+    CrewRole { crew: String, role: String, agent: AgentKind, model: String, effort: String },
     /// An indexed shared memory page (curated note or episode).
     Memory {
         id: String,
@@ -490,12 +492,7 @@ fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
         let mut roles: Vec<_> = crew.roles.iter().collect();
         roles.sort_by_key(|(role, _)| *role != COORDINATOR);
         for (role, def) in roles {
-            let model = if def.model.is_empty() { "default model" } else { &def.model };
-            let mut parts = vec![def.agent.name(), model];
-            if !def.effort.is_empty() {
-                parts.push(&def.effort);
-            }
-            parts.push(def.access.as_str());
+            let mut parts = vec![def.access.as_str()];
             if def.run == RunRule::AfterChanges {
                 parts.push("after changes");
             }
@@ -506,7 +503,7 @@ fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
                 name: format!("  {role}"),
                 detail: parts.join(" · "),
                 path: None,
-                kind: Kind::CrewRole { crew: name.clone(), role: role.clone() },
+                kind: Kind::CrewRole { crew: name.clone(), role: role.clone(), agent: def.agent, model: def.model.clone(), effort: def.effort.clone() },
                 note: None,
             });
         }

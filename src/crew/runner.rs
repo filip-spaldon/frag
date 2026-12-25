@@ -119,6 +119,9 @@ pub struct Runner {
     scrubber: Scrubber,
     start: Start,
     judge: super::judge::Ask,
+    explain: super::judge::Ask,
+    /// What the commands of open cards do, while the model writes it.
+    explaining: Vec<super::judge::Explaining>,
     clock: Box<dyn Fn() -> i64 + Send>,
     /// Of the session, and of the Coordinator's agent in it.
     locks: [ActiveSessionLock; 2],
@@ -285,7 +288,8 @@ impl Runner {
             test_quota: BTreeMap::new(),
             quota_check: None,
             limits: BTreeMap::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, unasked: BTreeSet::new(), looked: 0, last_call: 0,
-            scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start), judge: super::judge::asks_claude(paths), clock: Box::new(now_ms), locks })
+            scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start), judge: super::judge::asks_claude(paths),
+            explain: super::judge::explains(paths), explaining: Vec::new(), clock: Box::new(now_ms), locks })
     }
 
     pub fn session(&self) -> &str { &self.session }

@@ -606,8 +606,8 @@ with `"continue a teammate's session with an agent first, then start a crew in i
 
 **Crew window** (`src/tui/crew_window.rs`, screens in `docs/design/crew/`). A conversation: the user's messages, one answer
 of the crew to each, and below it one line for the work behind it ("How it went"). The roles have lines of their own only while the
-crew works on a message, with frag's own status, time and tokens. Progress texts, reports and commands are in the details of a turn,
-a job or an open point, behind `enter` or a click; a role's own word on its job stands there beside frag's status.
+crew works on a message, with frag's own status, time and tokens. Progress texts, thinking, reports and commands are in the details of a turn
+or a job, behind `enter` or a click; a role's own word on its job stands there beside frag's status.
 
 - **Look.** The user's messages stand on a soft background from edge to edge: the terminal's own (OSC 11), 11 % lighter or
   darker (`theme::chat_user`). Where the terminal does not say its background, shows no exact colors or `NO_COLOR` is
@@ -628,7 +628,7 @@ a job or an open point, behind `enter` or a click; a role's own word on its job 
 - **Keys** stand in the last rows, with an empty row below them from 20 rows of height on. Commands, the `@` list and
   questions have a rule between them and the input line from 12 rows on.
 - **What happens now** (`src/crew/doing.rs`, `src/tui/crew_motion.rs`). A role that works, and the Coordinator when no role does, says in
-  a few words what it does (`edits public/app.js`, `runs node --test · 40 s`, `thinks`), with the last thing it said below. The words
+  a few words what it does (`edits public/app.js`, `runs node --test · 40 s`, `thinks`), with the last thing it said below, whole. The words
   come from the agent's tool events; no model is asked. The mark turns and a light runs over the words, a step every 100 ms, only while the
   crew works. Time and tokens stand at the right. A job that waits names the role it waits for.
 - **Plan** (`src/crew/progress.rs`, `src/tui/crew_progress.rs`). Where an agent sends its list of steps (Claude's todo and task tools,
@@ -641,6 +641,12 @@ a job or an open point, behind `enter` or a click; a role's own word on its job 
   what the Coordinator did itself, with its start, mark, agent, changed files (or what it was told), how the commands that ran tests
   ended, time and tokens; then the open points; then "Whole conversation of the crew". Each row leads to its details. With nothing to unfold the line leads
   to the whole turn at once. What is unfolded stays so while the window is open. frag puts it together from its log; no model is asked.
+- **Details** begin with what is new: what is done now stands at the top (in a job below its head, its open points and its steps), then the steps
+  of the crew from the newest to the oldest, and in a turn the user's message last. The answer to a question of frag stays below the question. Who reads
+  further down keeps their place when something new comes above. The output of a background task runs downward as it was written.
+- **Thinking** (event `thinking`) stands in the details between the steps, dim, as far as the agent tells it: Claude and Codex sum it up themselves, Antigravity
+  sends its text. More than four rows fold to the first two; a click folds or unfolds one, `t` all of them. At most 16 KB before one step are kept. It is only for the
+  window: no role, handoff, note, judge or team gets it.
 - **Work in progress** opens too: the line of a role leads to the details of its job, the Coordinator's own line (also "waits for your answer" while its question stands below) and `enter` on an empty
   line to those of the whole turn. They grow while the work goes on.
 - **Context** (`/context`, `src/tui/crew_context.rs`): how much of its context the own session of each role uses, as its agent reports it;
@@ -653,10 +659,10 @@ a job or an open point, behind `enter` or a click; a role's own word on its job 
 - **Mouse**: the text a click would act on takes the accent color below the mouse, everywhere in frag; its background
   stays. A button is filled with the color of the text. A key press takes that away. In the conversation only what leads
   somewhere is such a text: no message and no answer, but the `…` below a long message, which shows all of it. One click opens it;
-  what `x` can end (an open point, a background task) is chosen by the first click and opened by the second.
+  a background task, which `x` can stop, is chosen by the first click and opened by the second.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
-  not do) counts in the line "How it went" of its turn until it is solved or dismissed. Unfolded, the points of each job have a row
-  each; `x` dismisses those of the chosen job, and the next one is chosen. A turn without an answer says whether the user stopped it.
+  not do) counts in the line "How it went" of its turn until it is solved or dismissed. Unfolded, each job
+  has a line `▸ ! 2 points not finished · Tester`, which `enter` or a click unfolds to its points and folds again; `x` dismisses those of the chosen job, and the next one is chosen. A turn without an answer says whether the user stopped it.
 - **In the background**: each task that still runs has a line `↻ command` with its role and time, whichever message it
   was started for. `enter` shows its command and last output, `x` stops it. One that frag could not stop reads
   "may still run" until the user writes again.
@@ -665,8 +671,10 @@ a job or an open point, behind `enter` or a click; a role's own word on its job 
   the crew works on, or unfolds how the last one went (without such a line: shows all of it). `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
   `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
   or is on its way goes on in its order.
-- A question of a role is a card above the line: who wants what, then dim at most two rows of the command and of the reason, then
-  the keys as buttons, each part apart. How many rows are hidden always shows; `enter` shows the whole question, which takes the same keys. It is answered with `1` once, `2` until the crew ends (not in Auto), `3`
+- A question of a role is a card above the line: who wants what, then in plain words what the command does, then dim at most two rows of the command and of the reason, then
+  the keys as buttons, each part apart. The plain words come from the model of the judge (`judge::explain`), in every mode and in the language of the user, a few seconds after the card, which does not wait for them.
+  The model gets the command, the folder and the user's last message, without secrets, and decides nothing. Without an answer, or with Claude turned off, the card stands
+  without them. In a small window they give way before the reason and the command. How many rows are hidden always shows; `enter` shows the whole question, which takes the same keys. It is answered with `1` once, `2` until the crew ends (not in Auto), `3`
   no with a reason. A digit counts only on an empty line and from 300 ms after the card appeared; pasted text never does.
   A click on a card's key answers only the card it was pressed on. A reason belongs to its question: when that got its
   answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
@@ -915,7 +923,8 @@ outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an a
 `memory_access_log`. Remote notes (`team` filter) show `[ws:<workspace>]` (plus `[RULE]` and
 `★` badges) and are read-only locally (`path: None`).
 
-On the **Crew** tab each crew has a row with its mode, followed by its roles, the Coordinator first.
+On the **Crew** tab each crew has a row with its mode, followed by its roles, the Coordinator first, with agent, model, effort
+and access. A model is always named itself, also the one an agent takes when none is set (`…` until its catalog is there); only an effort reads `default (high)`.
 On a crew row `n` adds a role (a name, then its form, with agent Codex, access `read`, run on request;
 nothing is written before the form is saved) and `c` copies the crew under a new name. Names are
 checked while typed against the rule of role names, also for crews, and must be new. `x` removes a
@@ -1345,6 +1354,8 @@ foreign servers, so Agy roles keep their native servers.
   holds for one call: the same id, tool, whole input and subagent (`can_use_tool` binds its own `agent_id` with no fallback to the hook's). Anything else is a new request.
 - A command frag cannot judge in `auto` (`Verdict::Agent`): Codex runs it in its sandbox; Claude's own check
   decides, and what it gives back is a card, because a rule of the user can ask for that; for Agy the judge of frag decides (see the permission policy).
+- For the details in the window Claude runs with `--thinking-display summarized` (else its thinking comes empty) and Codex with
+  `model_reasoning_summary = "auto"`, unless the user's own configuration sets that. Only a role's own thinking counts, not that of its subagents.
 - A Codex request with a reason is to run outside the sandbox. What frag's policy would allow by its text alone is
   then judged as something unknown: a card, outside `bypass`; in `auto` the list and the judge of frag decide. Three exceptions in `auto`: commands that only look or read, with
   programs no file of the project can change; tests and builds of the project (`policy::only_builds`: cargo, npm, go, make, just,

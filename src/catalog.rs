@@ -234,7 +234,9 @@ mod tests {
         set_default(&mut models, Some("claude-opus-4-8[1m]".into()));
         assert_eq!(shown(&models, "", ""), pair("opus-4.8[1m]", "default"));
         assert_eq!(shown(&models, "claude-haiku-4-5-20251001", ""), pair("haiku-4.5", "default"));
-        assert_eq!(shown(&[], "", ""), pair("default", "default"));
+        assert_eq!(shown(&[], "", ""), pair("unknown", "default"));
+        let without = |state| crate::live::shown_spec(&state, "", "").0;
+        assert_eq!([without(crate::live::State::Loading), without(crate::live::State::Unavailable("no".into()))], ["…", "unavailable"]);
         for (id, name) in [("claude-sonnet-5", "sonnet-5"), ("gpt-6.2-sol", "gpt-6.2-sol"), ("claude-3-5-haiku-20241022", "3-5-haiku"), ("claude-", "")] {
             assert_eq!(crate::live::short_model(id), name);
         }

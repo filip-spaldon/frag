@@ -423,7 +423,7 @@ impl SettingsForm {
     }
 
     fn select_role(&mut self, form: &RoleForm) {
-        self.select(|kind| matches!(kind, settings::Kind::CrewRole { crew, role } if *crew == form.crew && *role == form.role));
+        self.select(|kind| matches!(kind, settings::Kind::CrewRole { crew, role, .. } if *crew == form.crew && *role == form.role));
     }
 
     pub(super) fn reload(&mut self, ctx: &Ctx) {
@@ -3530,7 +3530,7 @@ impl App {
     fn ask_removal(&mut self, f: &mut SettingsForm) {
         match f.entries.get(f.sel).map(|e| e.kind.clone()) {
             Some(settings::Kind::CrewRole { role, .. }) if role == COORDINATOR => self.error("the coordinator cannot be removed"),
-            Some(settings::Kind::CrewRole { crew, role }) => f.ask = Some(Ask::RemoveRole { crew, role }),
+            Some(settings::Kind::CrewRole { crew, role, .. }) => f.ask = Some(Ask::RemoveRole { crew, role }),
             Some(settings::Kind::Crew { crew }) if self.ctx.cfg.crews.contains_key(&crew) => f.ask = Some(Ask::RemoveCrew(crew)),
             Some(settings::Kind::Crew { .. }) => self.info("default is the built-in crew; there is nothing to remove"),
             _ => {}
@@ -3588,7 +3588,7 @@ impl App {
     }
 
     fn open_role(&mut self, f: &mut SettingsForm) {
-        let Some(settings::Kind::CrewRole { crew, role }) = self.fresh_row(f) else { return };
+        let Some(settings::Kind::CrewRole { crew, role, .. }) = self.fresh_row(f) else { return };
         match CrewDef::load(&self.ctx.cfg, &crew) {
             Ok(mut def) => match def.roles.remove(&role) {
                 Some(def) => {
@@ -3816,6 +3816,10 @@ impl App {
         }
         if let Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) = &self.dialog {
             need.models.push(form.agent());
+        } else if let Some(Dialog::Settings(form)) = &self.dialog {
+            for entry in &form.entries {
+                if let settings::Kind::CrewRole { agent, .. } = entry.kind && enabled.contains(&agent) && !need.models.contains(&agent) { need.models.push(agent); }
+            }
         }
         if let Screen::Crew(window) = &self.screen { need.models.extend(window.model_agents().into_iter().filter(|agent| enabled.contains(agent) || window.form_agent() == Some(*agent))); }
         need.quota.retain(|agent| enabled.contains(agent));

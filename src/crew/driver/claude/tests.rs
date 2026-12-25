@@ -213,7 +213,7 @@ fn lean_role_starts_without_foreign_servers_and_plugins() {
         let files = role_files(&mut command, &role, &servers, &paths).unwrap();
         let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
         let mut expected = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--permission-prompts", "host", "--permission-prompt-tool", "stdio", "--permission-mode", "manual"];
+            "--permission-prompts", "host", "--permission-prompt-tool", "stdio", "--thinking-display", "summarized", "--permission-mode", "manual"];
         expected.extend(resume.iter().flat_map(|id| ["--resume", id]));
         expected.extend(["--strict-mcp-config", "--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Task,Agent"]);
         // Other users can read arguments: what is private stands in files only.
@@ -702,6 +702,17 @@ fn an_edit_tells_what_it_wrote() {
         let content = driver.events.iter().find_map(|event| if let DriverEvent::FileChange { path, content } = event { Some((path.as_str(), content.as_deref())) } else { None });
         assert_eq!(content, Some(("/project/a", wrote)), "{result}");
     }
+}
+
+/// What a subagent thinks is not the role's.
+#[test]
+fn only_the_roles_own_thinking_is_told() {
+    let mut driver = parser();
+    let thinks = |text: &str, parent: Value| json!({"type":"assistant","parent_tool_use_id":parent,"message":{"content":[{"type":"thinking","thinking":text,"signature":"s"}]}});
+    driver.frame(&thinks("Mine.", Value::Null)).unwrap();
+    driver.frame(&thinks("Its.", json!("toolu_1"))).unwrap();
+    let thoughts: Vec<&str> = driver.events.iter().filter_map(|event| if let DriverEvent::Thinking(text) = event { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(thoughts, ["Mine."]);
 }
 
 /// Claude ended a turn of its own while frag's text waited, and then says nothing more.

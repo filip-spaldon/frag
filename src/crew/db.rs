@@ -44,6 +44,8 @@ pub enum Kind {
     Plan,
     /// What a role wrote besides the answer.
     Said,
+    /// What it thought before the next step. Only the window shows it.
+    Thinking,
     /// The one answer of the Coordinator's turn.
     Answer,
     Question,
@@ -617,7 +619,8 @@ pub fn open_items(conn: &Connection, session: &str) -> Result<Vec<(JobId, Vec<St
 #[serde(tag = "card", rename_all = "snake_case")]
 pub enum Card {
     /// A role wants to do `what`. `lasting`: the answer can hold until the crew ends.
-    Permission { what: String, request: OwnedRequest, lasting: bool },
+    /// `summary`: what the command does, in plain words. It comes later, and not always.
+    Permission { what: String, request: OwnedRequest, lasting: bool, #[serde(default, skip_serializing_if = "Option::is_none")] summary: Option<String> },
     /// Three rounds of jobs are over: go on?
     Rounds,
     /// The quota of a role is used up: try again now? `agent`: the one that hit it; older cards do not name it.
@@ -636,6 +639,12 @@ pub fn add_card(conn: &Connection, session: &str, role: &str, turn: i64, card: &
 pub fn cards(conn: &Connection, session: &str) -> Result<Vec<(i64, String, Card)>> {
     let mut query = conn.prepare_cached("SELECT id,role,payload_json FROM crew_inbox WHERE session_id=?1 AND kind='card' AND status='open' ORDER BY id")?;
     Ok(query.query_map([session], |row| Ok((row.get(0)?, row.get(1)?, from_json(row.get(2)?)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Adds to an open card what its command does.
+pub fn explain_card(conn: &Connection, card: i64, summary: &str) -> Result<()> {
+    conn.execute("UPDATE crew_inbox SET payload_json=json_set(payload_json,'$.summary',?2) WHERE id=?1 AND kind='card' AND status='open'", params![card, summary])?;
+    Ok(())
 }
 
 /// The agent is told the answer to a card now. Until it confirms that, nobody knows what came of it.

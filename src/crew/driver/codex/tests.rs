@@ -219,6 +219,26 @@ fn a_turn_may_end_before_its_start_is_confirmed() -> Result<()> {
     Ok(())
 }
 
+/// Codex sums up what it thought, if the model does that. A subagent's is not the role's.
+#[test]
+fn a_summary_of_the_reasoning_is_thinking() -> Result<()> {
+    let mut driver = working()?;
+    driver.children.insert("child-thread".into(), "helper".into());
+    for (thread, id, summary) in [("role-thread", "r1", json!(["**Look**\n\nFirst.", "Then."])), ("role-thread", "r2", json!([])), ("child-thread", "r3", json!(["Its."]))] {
+        driver.frame(json!({"method":"item/completed","params":{"threadId":thread,"item":{"type":"reasoning","id":id,"summary":summary,"content":[]}}}))?;
+    }
+    let thoughts: Vec<&str> = driver.events.iter().filter_map(|event| if let DriverEvent::Thinking(text) = event { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(thoughts, ["**Look**\n\nFirst.\n\nThen."]);
+    // The user's own choice counts.
+    let def = role_def(Access::Write);
+    let role = RoleStart { role: "tester", def: &def, mode: Mode::Auto, cwd: Path::new("/role"), resume: None, prompt: "", driver_id: "driver", session: "session" };
+    let servers = RoleServers { program: "/bin/true".into() };
+    for (own, set) in [(json!({}), json!("auto")), (json!({"model_reasoning_summary": "none"}), Value::Null)] {
+        assert_eq!(thread_start(&role, Path::new("/role"), &servers, &own)?.1["config"]["model_reasoning_summary"], set);
+    }
+    Ok(())
+}
+
 #[test]
 fn completed_items_do_not_evict_completed_turns() -> Result<()> {
     let mut driver = working()?;

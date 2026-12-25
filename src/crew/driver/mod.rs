@@ -197,6 +197,7 @@ pub enum DriverEvent {
     TurnStarted,
     TextDelta(String),
     Message(String),
+    /// A part of what the agent thinks, as far as it tells.
     Thinking(String),
     ToolStart { id: String, name: String, summary: String },
     ToolEnd { id: String, ok: bool, summary: String },

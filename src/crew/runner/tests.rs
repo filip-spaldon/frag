@@ -50,6 +50,7 @@ fn scripted(runner: &mut Runner, agents: &Agents, clock: &Arc<AtomicI64>) {
     runner.start = Box::new(move |role| agents.start(role));
     runner.clock = Box::new(move || clock.load(Ordering::Relaxed));
     runner.judge = Arc::new(move |prompt, _| judge.judge(prompt));
+    runner.explain = Arc::new(|_, _| anyhow::bail!("nobody explains"));
 }
 
 impl Crew {
@@ -555,6 +556,34 @@ fn review26b_a_failed_refusal_followup_closes_the_driver_and_keeps_the_report() 
 }
 
 fn tool() -> Step { Step::Event(DriverEvent::ToolStart { id: "t".into(), name: "Read".into(), summary: "lib.rs".into() }) }
+
+/// What a role thinks stands in the log between its steps, and is no answer.
+#[test]
+fn thinking_is_logged_before_the_next_step() {
+    for (agent, whole) in [(AgentKind::Claude, "Look at it.\n\nThen change it."), (AgentKind::Agy, "Look at it.Then change it.")] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        let think = |text: &str| Step::Event(DriverEvent::Thinking(text.into()));
+        crew.agents.turn(COORDINATOR, [think("Look at it."), think("Then change it."), say("I look."), think("  "), think("Now the file."), tool(), think("All is well."), done("Ready.")]);
+        assert_eq!(crew.say("go"), State::Idle);
+        let log: Vec<(Kind, String)> = db::events(&crew.store.conn, &crew.session, 0).unwrap().into_iter()
+            .filter(|event| matches!(event.kind, Kind::Said | Kind::Thinking | Kind::Tool | Kind::Answer)).map(|event| (event.kind, event.text)).collect();
+        let log: Vec<(Kind, &str)> = log.iter().map(|(kind, text)| (*kind, text.as_str())).collect();
+        assert_eq!(log, [(Kind::Thinking, whole), (Kind::Said, "I look."), (Kind::Thinking, "Now the file."), (Kind::Tool, "lib.rs"), (Kind::Thinking, "All is well."), (Kind::Answer, "Ready.")], "{agent:?}");
+    }
+}
+
+/// What a role thought last is there also when the user stops it.
+#[test]
+fn a_stopped_role_leaves_its_last_thought() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [Step::Event(DriverEvent::Thinking("Half a thought".into())), Step::Wait]);
+    crew.say("go");
+    assert!(crew.texts(Kind::Thinking).is_empty());
+    crew.tell(Command::Stop);
+    assert_eq!(crew.texts(Kind::Thinking), ["Half a thought"]);
+}
 
 /// The words of the crew's log, from its start.
 fn words(crew: &Crew) -> Vec<(Kind, String)> {

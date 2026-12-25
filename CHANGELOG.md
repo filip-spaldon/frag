@@ -25,7 +25,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   shows herdr's states.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
   Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
-  your language, and the roles as lines with status, time and tokens; `enter` shows the details.
+  your language, and the roles as lines with status, time and tokens; `enter` shows the details, the newest step first,
+    with what the agents think; a long thought folds (`t` or a click).
   - Five modes with the same meaning in every agent: Ask, Edits, Auto, Plan, Bypass. A question of any role is a card in
     the window: once, until the crew ends (not in Auto), or no with a reason. What was refused or failed stays listed until it is solved.
   - **Auto asks as little as it can**, the same for every role and agent. Reading, looking around, skills, notes, tests, builds and ordinary work
@@ -43,13 +44,13 @@ sessions over. Update `frag-server` first, then join each workspace again.
     `/rename TEXT` names the session; `/rename` alone lets a model name it with a few key words.
   - `@` names a skill, a file or a folder anywhere in a message, with a list and `tab` completion. `ctrl+v` adds an image
     from the clipboard; terminals with kitty graphics show it below the message.
-  - A role that works shows what it does now, with a small animation. A question shows the start of a long command and its
-    keys as buttons; `enter` shows all of it.
+  - A role that works shows what it does now, with a small animation. A question says in plain words what the command does and
+    shows its start and its keys as buttons; `enter` shows all of it.
   - The plan of a working role shows as a bar with its present step. Below an answer one line says how the work behind it
-    went: time, jobs, tests and what was not finished. `enter` or a click unfolds it: each job leads to its details, the
+    went: time, jobs, tests and what was not finished. `enter` or a click unfolds it: each job leads to its details, what it did not finish unfolds on its own, the
     last row to the whole conversation of the crew. Work that still runs opens the same way. `/context` shows how full the context of each role is and lets Claude and Codex make room now.
   - Commands, code in answers and diffs have colors and line numbers. What the mouse is on stands out, everywhere in frag.
-  - Models show with their whole name, and a default effort says which one it is.
+  - Models show with their whole name, also in Settings → Crew, and a default effort says which one it is.
   - `/roles` shows what each role does and may do, changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
     A role that works changes once its work has ended.
   - Programs a role leaves running are listed with their output and can be stopped; their results go back to the role.

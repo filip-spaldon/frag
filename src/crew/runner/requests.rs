@@ -23,6 +23,14 @@ const SAFER: &str = "Do it in a safer way that needs no permission, or go on wit
 const IN_A_ROW: u32 = 3;
 const IN_ALL: u32 = 20;
 
+/// Lets a model think in a thread of its own. The agents are read on meanwhile.
+fn aside(think: impl FnOnce() + Send + 'static) {
+    #[cfg(test)]
+    think();
+    #[cfg(not(test))]
+    std::thread::Builder::new().name("crew judge".into()).spawn(think).map(drop).unwrap_or_default();
+}
+
 /// What the user allowed a role until the crew ends. It is kept with the crew, as its process can end long before.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -328,9 +336,33 @@ impl Runner {
             let note = format!("This brings in code from a pull request or another address ({}). Others may have written it, and later commands can run it.", code.join(", "));
             shown.agent_note = Some(match shown.agent_note { Some(said) if !said.trim().is_empty() => format!("{said}\n{note}"), _ => note });
         }
-        let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: shown, lasting })?;
+        let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: shown, lasting, summary: None })?;
+        if let OwnedKind::Command(line) = &request.kind { self.explain(card, line, &request.cwd)?; }
         if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card), weighing: None }); }
         Ok(())
+    }
+
+    /// Has the command of a card put into plain words. The card does not wait for it.
+    fn explain(&mut self, card: i64, line: &str, cwd: &Path) -> Result<()> {
+        let words = judge::words(&db::events(&self.store.conn, &self.session, 0)?, &self.scrubber);
+        let Some((explaining, think)) = judge::explain(&self.explain, card, &words, &self.scrubber.redact(line).0, cwd) else { return Ok(()) };
+        self.explaining.push(explaining);
+        self.after_commit(move |_| { aside(think); Ok(()) })
+    }
+
+    /// Writes what the model has explained meanwhile to the cards that are still open.
+    fn take_summaries(&mut self) -> Result<bool> {
+        if self.explaining.is_empty() { return Ok(false); }
+        let open: BTreeSet<i64> = db::cards(&self.store.conn, &self.session)?.into_iter().map(|(id, ..)| id).collect();
+        let mut found = Vec::new();
+        self.explaining.retain(|explaining| match explaining.summary() {
+            _ if !open.contains(&explaining.card) => false,
+            None => true,
+            // Without an explanation the command alone has to do.
+            Some(summary) => { found.extend(summary.ok().map(|text| (explaining.card, text))); false }
+        });
+        for (card, text) in &found { db::explain_card(&self.store.conn, *card, text)?; }
+        Ok(!found.is_empty())
     }
 
     /// Lets the judge decide, or the user if it has refused too often. `waits`: the agent does not know yet that it has to wait.
@@ -353,13 +385,7 @@ impl Runner {
         };
         let (weighing, think) = judge::weigh(&self.judge, prompt, words, why, care);
         if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.clone(), Open { request, escalated, card: None, weighing: Some(weighing) }); }
-        self.after_commit(move |_| {
-            #[cfg(test)]
-            think();
-            #[cfg(not(test))]
-            std::thread::Builder::new().name("crew judge".into()).spawn(think).map(drop).unwrap_or_default();
-            Ok(())
-        })?;
+        self.after_commit(move |_| { aside(think); Ok(()) })?;
         if waits { self.answer_agent(role, id, agents::Decision::Ask) } else { Ok(()) }
     }
 
@@ -375,7 +401,7 @@ impl Runner {
                 }
             }
         }
-        let moved = !found.is_empty();
+        let moved = self.take_summaries()? || !found.is_empty();
         for (role, id, request, escalated, weighing, ruling) in found { self.ruled(&role, id, request, escalated, &weighing, ruling)?; }
         Ok(moved)
     }

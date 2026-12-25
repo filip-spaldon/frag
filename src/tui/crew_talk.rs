@@ -33,7 +33,7 @@ pub(super) enum Item {
     /// A long message, by its event.
     Message(i64),
     Job(JobId),
-    /// What a job left open, or the Coordinator: 0.
+    /// What a job left open, or the Coordinator: 0. It unfolds in place.
     Open(JobId),
     /// Something in the background, by its place among the crew's tasks.
     Task(usize),
@@ -137,6 +137,8 @@ struct Rows<'a> {
     step: usize,
     /// The turns whose line "How it went" is unfolded, by their id.
     unfolded: &'a BTreeSet<i64>,
+    /// The jobs whose points that were left open are unfolded.
+    points: &'a BTreeSet<JobId>,
     /// What was left open, with the turn it is of.
     open: &'a [(usize, JobId, Vec<&'a str>)],
     rows: Vec<Row>,
@@ -163,7 +165,7 @@ impl Rows<'_> {
         (self.width, at + 1 < self.view.turns.len(), at == self.view.now, self.view.state as u8, turn.events.len(), turn.events.last().map(|event| event.id)).hash(&mut key);
         for message in &turn.messages { (message.text.len(), message.dropped).hash(&mut key); }
         (turn.id(), self.shows(turn)).hash(&mut key);
-        for (_, job, points) in self.open.iter().filter(|(of, ..)| *of == at) { (job, points).hash(&mut key); }
+        for (_, job, points) in self.open.iter().filter(|(of, ..)| *of == at) { (job, points, self.points.contains(job)).hash(&mut key); }
         for job in turn.jobs.iter().filter_map(|id| self.view.jobs.get(id)) {
             let tokens = job.job.seen.tokens;
             (job.job.state as u8, job.started, job.ended, tokens.new, tokens.out, job.job.seen.facts.changed.len()).hash(&mut key);
@@ -233,7 +235,7 @@ impl Rows<'_> {
         }
     }
 
-    /// One line for the work behind an answer. Unfolded, a row for each job, what was left open and the way to all of it.
+    /// One line for the work behind an answer. Unfolded, a row for each job, a line for what each left open and the way to all of it.
     fn went(&mut self, at: usize, story: &Story) {
         let left = self.open;
         let left = || left.iter().filter(|(of, ..)| *of == at);
@@ -269,13 +271,12 @@ impl Rows<'_> {
         for (_, job, points) in left() {
             let role = view.jobs.get(job).map_or(crate::crew::def::COORDINATOR, |job| job.job.role.as_str());
             let head = format!("{} not finished", super::ui::plural(points.len(), "point", "points"));
-            let about = head_fit(&format!(" · {}", role_name(role)), self.width.saturating_sub(6 + head.width()));
+            let about = head_fit(&format!(" · {}", role_name(role)), self.width.saturating_sub(8 + head.width()));
+            let open = self.points.contains(job);
             let item = Some(Item::Open(*job));
-            rows.push((item, Line::from(vec![Span::styled("    ! ", warn().patch(bold())), Span::styled(head, warn()), Span::styled(about, dim())])));
-            for text in points {
-                let text = printable(text).replace(['\n', '\t'], " ");
-                rows.push((item, Line::from(vec![Span::styled("      - ", dim()), Span::raw(head_fit(&text, self.width.saturating_sub(8)))])));
-            }
+            rows.push((item, Line::from(vec![Span::raw(if open { "    ▾ " } else { "    ▸ " }), Span::styled("! ", warn().patch(bold())), Span::styled(head, warn()), Span::styled(about, dim())])));
+            if !open { continue; }
+            for text in points { rows.extend(marked("        - ", &text.replace(['\n', '\t'], " "), plain(), self.width, usize::MAX).into_iter().map(|line| (item, line))); }
         }
         rows.push((Some(Item::Turn(at)), Line::raw(head_fit("    Whole conversation of the crew", self.width))));
         for (item, line) in rows { self.add(item, [line]); }
@@ -332,11 +333,19 @@ impl Rows<'_> {
             let item = Some(Item::Job(job.job.id));
             self.rows.push(Row { line, item, live: runs });
             if !plan.0.is_empty() {
-                self.rows.push(Row { line: crew_progress::step(&plan, said.as_deref(), wide), item, live: true });
-            } else if let Some(said) = said {
-                let said = head_fit(&printable(&said), wide.saturating_sub(4));
-                self.rows.push(Row { line: Line::styled(format!("    {said}"), dim()), item, live: true });
+                self.rows.push(Row { line: crew_progress::step(&plan, wide), item, live: true });
             }
+            // The step says it while there is one.
+            if plan.present().is_none() && let Some(said) = said { self.said(&said, item); }
+        }
+    }
+
+    /// What a role said last on its way, whole.
+    fn said(&mut self, text: &str, item: Option<Item>) {
+        let line = Line::styled(printable(text).into_owned(), dim());
+        for line in wrap_line(&line, self.width.min(COLUMNS).saturating_sub(4).max(1)) {
+            let spans = std::iter::once(Span::raw("    ")).chain(line.spans.into_iter().map(|span| span.style(dim())));
+            self.rows.push(Row { line: Line::from_iter(spans), item, live: true });
         }
     }
 
@@ -375,10 +384,7 @@ impl Rows<'_> {
                 spans.extend(crew_motion::lit(&words, self.step));
                 let item = item.filter(|_| room.is_none());
                 self.rows.push(Row { line: Line::from(spans), item, live: true });
-                if let Some(said) = doing.said.filter(|_| room.is_none()) {
-                    let said = head_fit(&printable(&said), self.width.min(COLUMNS).saturating_sub(4));
-                    self.rows.push(Row { line: Line::styled(format!("    {said}"), dim()), item, live: true });
-                }
+                if let Some(said) = doing.said.filter(|_| room.is_none()) { self.said(&said, item); }
                 return;
             }
             // The question stands below; this leads to what was done before it.
@@ -458,9 +464,10 @@ pub(super) fn marked(mark: &str, text: &str, style: Style, width: usize, most: u
 }
 
 /// The conversation in rows of `width`. `word`: the crew's state. `alive`: it has a process. `waiting`: messages on their way to the crew. `unfolded`: turns that show how they went.
-pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = (&'a str, Vec<(usize, PathBuf)>)>, width: usize, unfolded: &BTreeSet<i64>, cache: &mut Cache) -> Vec<Row> {
+/// `points`: jobs that show what they left open.
+pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = (&'a str, Vec<(usize, PathBuf)>)>, width: usize, (unfolded, points): (&BTreeSet<i64>, &BTreeSet<JobId>), cache: &mut Cache) -> Vec<Row> {
     let open = left(view);
-    let new = || Rows { view, width, step: crew_motion::step(), unfolded, open: &open, rows: Vec::new() };
+    let new = || Rows { view, width, step: crew_motion::step(), unfolded, points, open: &open, rows: Vec::new() };
     let mut rows = new();
     for (at, turn) in view.turns.iter().enumerate() {
         let key = rows.key(at, turn);

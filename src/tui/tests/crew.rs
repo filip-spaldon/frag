@@ -57,7 +57,7 @@ impl Crew {
 
     fn asks_for(&self, role: &str, line: &str, lasting: bool) -> i64 {
         let request = OwnedRequest { kind: OwnedKind::Command(line.into()), cwd: self.folder.clone(), agent_note: Some("the user wants it installed".into()) };
-        db::add_card(&self.runner.conn, &self.sid, role, 1, &Card::Permission { what: line.into(), request, lasting }).unwrap()
+        db::add_card(&self.runner.conn, &self.sid, role, 1, &Card::Permission { what: line.into(), request, lasting, summary: None }).unwrap()
     }
 
     /// What the window shows once it has looked at the database.
@@ -184,14 +184,23 @@ fn what_was_not_finished_stands_in_the_line_of_its_answer() {
     c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
-    assert!(out.contains("▾ How it went") && out.contains("! 1 point not finished · Tester") && out.contains("- the README"), "{out}");
-    // Past the two jobs. All of it is behind its rows.
+    assert!(out.contains("▾ How it went") && out.contains("▸ ! 1 point not finished · Tester") && !out.contains("- the README"), "{out}");
+    // Past the two jobs. It unfolds in place, by a key and by a click.
     for _ in 0..3 { c.key(KeyCode::Down); }
-    assert!(c.see(100, 30).contains("x Dismiss"));
+    let out = c.see(100, 30);
+    assert!(out.contains("x Dismiss") && out.contains("enter Open"), "{out}");
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
-    assert!(out.contains("Tester · ") && out.contains("- the README") && !out.contains("How it went"), "{out}");
-    c.key(KeyCode::Esc);
+    assert!(out.contains("▾ ! 1 point not finished") && out.contains("- the README") && out.contains("How it went") && out.contains("enter Fold"), "{out}");
+    let place = locate(&mut c.f.app, "point not finished · Tester");
+    click(&mut c.f.app, place);
+    assert!(!c.see(120, 30).contains("- the README"));
+    c.key(KeyCode::Enter);
+    assert!(c.see(120, 30).contains("- the README"));
+    // A click on the text itself leaves it as it is.
+    let text = locate(&mut c.f.app, "- the README");
+    click(&mut c.f.app, text);
+    assert!(c.see(100, 30).contains("- the README"));
     c.press('x');
     assert_eq!(c.told(), Command::Dismiss(1));
     db::dismiss(&c.runner.conn, &c.sid, 1).unwrap();
@@ -209,12 +218,12 @@ fn unfinished_points_go_one_after_the_other() {
     c.key(KeyCode::Enter);
     c.see(100, 40);
     for _ in 0..5 { c.key(KeyCode::Down); }
-    for (n, left) in [(2, "part 3"), (3, "part 1"), (1, "Whole conversation")] {
+    for (n, left) in [(2, 2), (3, 1), (1, 0)] {
         c.press('x');
         assert_eq!(c.told(), Command::Dismiss(n));
         db::dismiss(&c.runner.conn, &c.sid, n).unwrap();
         let out = c.see(100, 40);
-        assert!(out.contains(left) && !out.contains(&format!("part {n}")), "{out}");
+        assert!(out.matches("▸ ! 1 point not finished · Tester").count() == left && out.contains("Whole conversation"), "{out}");
     }
 }
 
@@ -236,6 +245,9 @@ fn what_the_user_stopped_and_what_a_role_left_unsaid_have_words() {
     c.answers(turn, "Sure.");
     c.key(KeyCode::Esc);
     c.see(100, 30);
+    c.key(KeyCode::Enter);
+    c.see(100, 30);
+    for _ in 0..2 { c.key(KeyCode::Down); }
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!(out.contains("- it did not say whether all of it is done") && out.contains("! Tester") && out.contains("partial"), "{out}");
@@ -493,7 +505,7 @@ fn a_card_keeps_its_keys_in_a_small_window_and_hides_no_letter() {
 fn a_card_names_the_skill() {
     let mut c = crew();
     let request = OwnedRequest { kind: OwnedKind::Skill("frontend-design".into()), cwd: c.folder.clone(), agent_note: None };
-    db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "load the skill frontend-design".into(), request, lasting: false }).unwrap();
+    db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "load the skill frontend-design".into(), request, lasting: false, summary: None }).unwrap();
     let out = c.see(100, 30);
     assert!(out.contains("Executor (Codex) wants to load a skill:") && out.contains("  frontend-design") && out.contains(" 1  once    3  no"), "{out}");
 }
@@ -503,7 +515,7 @@ fn a_card_names_the_skill() {
 fn an_open_card_is_judged_once() {
     use crate::crew::policy::Class;
     let c = crew();
-    let card = |line: &str| Card::Permission { what: line.into(), request: OwnedRequest { kind: OwnedKind::Command(line.into()), cwd: c.folder.clone(), agent_note: None }, lasting: true };
+    let card = |line: &str| Card::Permission { what: line.into(), request: OwnedRequest { kind: OwnedKind::Command(line.into()), cwd: c.folder.clone(), agent_note: None }, lasting: true, summary: None };
     let seen = crate::tui::crew_card::Seen::default();
     let class = |id, line: &str| seen.class(id, &card(line), (&c.folder, &[]));
     assert_eq!(class(1, "ps aux"), Class::Look);
@@ -526,7 +538,7 @@ fn a_card_says_what_kind_of_place_it_is_about() {
         (edit(".bashrc"), false, "in a protected place"),
     ] {
         let request = OwnedRequest { kind: kind.clone(), cwd: c.folder.clone(), agent_note: None };
-        let card = db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "it".into(), request, lasting }).unwrap();
+        let card = db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "it".into(), request, lasting, summary: None }).unwrap();
         let out = c.see(120, 30).split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(out.contains(says), "{kind:?}: {out}");
         db::settle(&c.runner.conn, card, None).unwrap();
@@ -826,12 +838,10 @@ fn what_the_coordinator_left_open_is_listed_once_and_can_go() {
     c.see(100, 30);
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
-    assert!(out.matches("cargo install failed").count() == 1 && out.contains("How it went · 1 command · ! 1 point not finished") && out.contains("not finished · Coordinator"), "{out}");
+    assert!(!out.contains("cargo install failed") && out.contains("How it went · 1 command · ! 1 point not finished") && out.contains("▸ ! 1 point not finished · Coordinator"), "{out}");
     c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
-    let out = c.see(100, 30);
-    assert!(["Coordinator · Claude", "cargo install failed", "exit 101"].iter().all(|text| out.contains(text)), "{out}");
-    c.key(KeyCode::Esc);
+    assert_eq!(c.see(100, 30).matches("cargo install failed").count(), 1);
     let next = c.asks("and now?");
     c.answers(next, "Nothing new.");
     assert!(c.see(100, 30).contains("! 1 point not finished · Coordinator"));
@@ -1058,6 +1068,89 @@ fn a_plan_shows_how_far_a_role_is() {
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!(out.contains("Steps ─") && out.contains(" 3/5") && out.contains("✓ Tests of the API") && out.contains("◐ Filter and save") && out.contains("· The look on a phone"), "{out}");
+}
+
+/// What a role says on its way is not cut, and the card of a command says in plain words what it does.
+#[test]
+fn the_words_of_a_role_and_of_a_card_are_whole() {
+    let mut c = crew();
+    c.asks("build it");
+    c.job(1, "executor", JobState::Runs, None);
+    db::set_state(&c.runner.conn, &c.sid, db::State::Works).unwrap();
+    let turn = c.turn("executor", Some(1), json!({"agent": "codex"}));
+    let said = "The mouse was in use, so the guard stopped the run. I try again once the pointer has been still for a while, and then I look at the log of the shell to see the last word.";
+    c.write(Entry::new(Kind::Said, said).role("executor").job(Some(1)).parent(turn));
+    for (w, h) in [(160, 20), (60, 30), (50, 30)] {
+        let out = c.see(w, h);
+        assert!(out.split_whitespace().collect::<Vec<_>>().join(" ").contains("still for a while") && out.contains("last word.") || w < 60 && out.contains("word."), "{w}: {out}");
+    }
+    let line = "cd ~/x && for f in a b c; do cp -p $f.bak $f; done\necho 1\necho 2\necho 3\necho 4";
+    let card = c.asks_for("executor", line, true);
+    let out = c.see(100, 30);
+    assert!(out.contains("wants to run") && !out.contains("Puts the three files back"), "{out}");
+    db::explain_card(&c.runner.conn, card, "Puts the three files back from their copies in ~/x.").unwrap();
+    for (w, h) in [(120, 30), (100, 20)] {
+        let out = c.see(w, h);
+        let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
+        assert!(at("wants to run") < at("Puts the three files back") && at("Puts the three files back") < at("cp -p") && at("cp -p") < at(" 1  once"), "{out}");
+    }
+    // With little room the command stays rather than what is said about it.
+    let out = c.see(100, 9);
+    assert!(out.contains("cd ~/x") && !out.contains("Puts the three"), "{out}");
+    // Whoever has answered needs no words any more.
+    db::settle(&c.runner.conn, card, None).unwrap();
+    db::explain_card(&c.runner.conn, card, "late").unwrap();
+    let left: String = c.runner.conn.query_row("SELECT payload_json FROM crew_inbox WHERE id=?1", [card], |row| row.get(0)).unwrap();
+    assert!(!left.contains("late"));
+}
+
+/// What is done now stands at the top of the details, below it the steps from the newest on. A long thought folds.
+#[test]
+fn the_details_begin_with_what_is_new() {
+    let mut c = crew();
+    c.asks("build it");
+    c.job(1, "executor", JobState::Runs, None);
+    db::set_state(&c.runner.conn, &c.sid, db::State::Works).unwrap();
+    let turn = c.turn("executor", Some(1), json!({"agent": "codex"}));
+    let step = |kind, text: &str| c.write(Entry::new(kind, text).role("executor").job(Some(1)).parent(turn).with(json!({"exit": 0})));
+    step(Kind::Thinking, "A short thought.");
+    step(Kind::Said, "First words.");
+    let long: Vec<String> = (1..=9).map(|n| format!("- thought {n}")).collect();
+    step(Kind::Thinking, &long.join("\n"));
+    step(Kind::Command, "node --test");
+    c.see(120, 30);
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 30);
+    let at = |out: &str, text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
+    let rows = ["works", "Executor  ", "$ node --test", "▸ Thinking · 9 lines", "thought 2", "First words.", "A short thought."].map(|text| at(&out, text));
+    assert!(rows.is_sorted() && !out.contains("thought 3") && out.contains("t Unfold thinking"), "{out}");
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
+        let out = c.see(w, h);
+        assert!(out.contains("Executor · Codex") && (h == 8 || out.contains("$ node --test")), "{w}x{h}: {out}");
+    }
+    // A click unfolds that one, `t` all of them.
+    let place = locate(&mut c.f.app, "Thinking · 9 lines");
+    click(&mut c.f.app, place);
+    let out = c.see(120, 30);
+    assert!(out.contains("▾ Thinking") && out.contains("thought 9") && out.contains("t Fold thinking"), "{out}");
+    c.key(KeyCode::Char('t'));
+    assert!(!c.see(120, 30).contains("thought 3"));
+    c.key(KeyCode::Char('t'));
+    assert!(c.see(120, 30).contains("thought 9"));
+    // Who reads further down stays there, who is at the top sees what is new.
+    c.see(120, 16);
+    for _ in 0..8 { c.key(KeyCode::Down); }
+    let first = |out: &str| out.lines().nth(2).unwrap_or_default().trim().to_owned();
+    let before = first(&c.see(120, 16));
+    c.write(Entry::new(Kind::Said, "Newest words.").role("executor").job(Some(1)).parent(turn));
+    c.f.app.poll_running();
+    let out = c.see(120, 16);
+    assert!(first(&out) == before && !out.contains("Newest words."), "{before}\n{out}");
+    c.key(KeyCode::PageUp);
+    c.key(KeyCode::PageUp);
+    let out = c.see(120, 30);
+    assert!(at(&out, "Newest words.") < at(&out, "$ node --test"), "{out}");
 }
 
 /// A turn that took 24 minutes, as its events tell it.
@@ -1805,7 +1898,7 @@ fn roles_change_agent_model_and_effort() {
     let out = c.see(100, 40);
     assert!(out.contains("▌ Coordinator") && out.contains("for this crew only") && out.contains("enter Change") && !out.contains("Turn off"), "{out}");
     c.key(KeyCode::Down);
-    assert!(c.see(100, 40).contains("▌ Executor       Codex   model: default · effort: default"));
+    assert!(c.see(100, 40).contains("▌ Executor       Codex   model: … · effort: default"));
     c.key(KeyCode::Enter);
     let out = c.see(100, 40);
     assert!(out.contains("executor · crew default (only this one)") && out.contains("Save"), "{out}");
@@ -1988,7 +2081,7 @@ fn screens() {
     const LEFT: [&str; 2] = ["Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie", "Kontrast textu na tlacidlach"];
     let ask = |c: &Crew, kind| {
         let request = OwnedRequest { kind, cwd: c.folder.clone(), agent_note: None };
-        db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "x".into(), lasting: !matches!(request.kind, OwnedKind::Skill(_)), request }).unwrap()
+        db::add_card(&c.runner.conn, &c.sid, "executor", 1, &Card::Permission { what: "x".into(), lasting: !matches!(request.kind, OwnedKind::Skill(_)), request, summary: None }).unwrap()
     };
 
     let mut c = empty();
@@ -2006,6 +2099,7 @@ fn screens() {
     for (line, exit) in [("ls -la && node --version", 0), ("node --test 2>&1 | tail -20", 1), (script, 0)] {
         c.write(Entry::new(Kind::Command, line).role("executor").job(Some(1)).parent(work).with(json!({"exit": exit})));
     }
+    c.write(Entry::new(Kind::Thinking, "The tests need a free port. The one of the server can be taken, so port 0 is safer: the system picks one.\n\nThe store writes its file at each change. Two requests at once could mix, so the writes should wait for each other.\n\nThe page reads the list again after each change, that is enough for one user.").role("executor").job(Some(1)).parent(work));
     acts(&c, 1, "executor");
     c.see(100, 20);
     c.key(KeyCode::Up);
@@ -2017,6 +2111,7 @@ fn screens() {
         ("card-skill", OwnedKind::Skill("frontend-design:frontend-design".into())), ("card-network", OwnedKind::Network("https://example.com/api".into()))];
     for (name, kind) in kinds {
         let card = ask(&c, kind);
+        if name == "card-command" { db::explain_card(&c.runner.conn, card, "Prelozi frag z tohto priecinka a nainstaluje ho do ~/.cargo/bin namiesto terajsej verzie. Nic nestahuje.").unwrap(); }
         does(&mut c, db::State::NeedsYou);
         shoot(&mut c, name, 100, 20);
         if name == "card-command" {
@@ -2050,7 +2145,8 @@ fn screens() {
     does(&mut c, db::State::NeedsYou);
     shoot(&mut c, "cards", 100, 20);
     c.runner.conn.execute("UPDATE crew_inbox SET status='done' WHERE kind='card'", []).unwrap();
-    ask(&c, OwnedKind::Command(long));
+    let card = ask(&c, OwnedKind::Command(long));
+    db::explain_card(&c.runner.conn, card, "Vytvori v ~/Work/todo-verify skript, ktory spusti server, otvori stranku a skusi pridat jednu ulohu. Projekt nemeni.").unwrap();
     shoot(&mut c, "card-long", 100, 20);
     c.key(KeyCode::Enter);
     shoot(&mut c, "card-whole", 100, 30);
@@ -2126,6 +2222,7 @@ fn screens() {
     c.key(KeyCode::Enter);
     c.see(100, 26);
     for _ in 0..3 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Enter);
     shoot(&mut c, "not-finished-open", 100, 26);
     for _ in 0..3 { c.key(KeyCode::Up); }
     c.key(KeyCode::Enter);
@@ -2167,15 +2264,18 @@ fn screens() {
     c.press('u');
     shoot(&mut c, "undo", 100, 18);
 
+    let models = |c: &mut Crew| {
+        let fake = crate::live::tests::Fake::default();
+        let model = |id: &str, resolved: &str, default, effort: &str| crate::live::ModelInfo { id: id.into(), resolved: resolved.into(), default,
+            efforts: ["low", "medium", "high"].map(String::from).into(), default_effort: Some(effort.into()), ..Default::default() };
+        let known = [(AgentKind::Claude, vec![model("opus", "claude-opus-5-6", true, "high"), model("sonnet", "claude-sonnet-5-6", false, "high")]),
+            (AgentKind::Codex, vec![model("gpt-6.2-sol", "", true, "low")]), (AgentKind::Agy, vec![model("gemini-3.8-pro", "", true, "high")])];
+        fake.catalogs.lock().unwrap().extend(known);
+        c.f.app.live = crate::live::Live::with(std::sync::Arc::new(fake));
+        for agent in AgentKind::ALL { catalog(&mut c.f.app, agent); }
+    };
     let mut c = with_roles();
-    let fake = crate::live::tests::Fake::default();
-    let model = |id: &str, resolved: &str, default, effort: &str| crate::live::ModelInfo { id: id.into(), resolved: resolved.into(), default,
-        efforts: ["low", "medium", "high"].map(String::from).into(), default_effort: Some(effort.into()), ..Default::default() };
-    let known = [(AgentKind::Claude, vec![model("opus", "claude-opus-5-6", true, "high"), model("sonnet", "claude-sonnet-5-6", false, "high")]),
-        (AgentKind::Codex, vec![model("gpt-6.2-sol", "", true, "low")]), (AgentKind::Agy, vec![model("gemini-3.8-pro", "", true, "high")])];
-    fake.catalogs.lock().unwrap().extend(known);
-    c.f.app.live = crate::live::Live::with(std::sync::Arc::new(fake));
-    for agent in AgentKind::ALL { catalog(&mut c.f.app, agent); }
+    models(&mut c);
     c.runner.rename_session(&c.sid, "todo stranka").unwrap();
     shoot(&mut c, "roles", 100, 28);
     c.key(KeyCode::Down);
@@ -2208,5 +2308,6 @@ fn screens() {
     c.press(',');
     let at = locate(&mut c.f.app, " Crew");
     click(&mut c.f.app, at);
+    models(&mut c);
     shoot(&mut c, "settings", 100, 30);
 }

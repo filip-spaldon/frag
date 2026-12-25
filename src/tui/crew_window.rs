@@ -114,8 +114,15 @@ pub struct CrewWindow {
     rows_made: crew_talk::Cache,
     /// The turns whose line "How it went" is unfolded, by their id.
     unfolded: BTreeSet<i64>,
+    /// The jobs whose points that were left open are unfolded.
+    points: BTreeSet<i64>,
+    /// The long thoughts that are unfolded in the details, by their events, and all long ones of the page that is shown.
+    thoughts: BTreeSet<i64>,
+    long: Vec<i64>,
+    /// The item whose details were drawn last, with the width and the rows: what is new comes at the top.
+    drawn: Option<(Item, usize, usize)>,
     /// The one folded or unfolded since the last drawing, and the first row shown then.
-    folded: Option<(usize, usize)>,
+    folded: Option<(Item, usize)>,
     /// The question the line says no to. It can be gone while the user still writes.
     refusing: Option<i64>,
     /// The line is a message whatever it begins with, until it is empty.
@@ -384,15 +391,28 @@ impl CrewWindow {
         path.strip_prefix(project).map_or_else(|_| home_rel(paths, &path.to_string_lossy()), |path| path.to_string_lossy().into_owned())
     }
 
-    /// What enter does with an item: the line "How it went" unfolds or folds in place, everything else has a page.
+    /// What enter does with an item: the line "How it went" and what was left open unfold or fold in place, everything else has a page.
     fn open_item(&mut self, item: Item) {
-        let Item::Went(at) = item else { self.page = Page::Detail(Some(item), 0); return };
-        let Some(turn) = self.view.turns.get(at).and_then(Turn::id) else { return };
-        self.folded = Some((at, self.top.unwrap_or(self.end())));
-        if !self.unfolded.remove(&turn) { self.unfolded.insert(turn); }
+        let (known, id) = match item {
+            Item::Went(at) => {
+                let Some(turn) = self.view.turns.get(at).and_then(Turn::id) else { return };
+                (&mut self.unfolded, turn)
+            }
+            Item::Open(job) => (&mut self.points, job),
+            _ => { self.page = Page::Detail(Some(item), 0); return }
+        };
+        if !known.remove(&id) { known.insert(id); }
+        self.folded = Some((item, self.top.unwrap_or(self.end())));
     }
 
-    fn unfolds(&self, at: usize) -> bool { self.view.turns.get(at).and_then(Turn::id).is_some_and(|turn| self.unfolded.contains(&turn)) }
+    /// Whether an item that folds is unfolded. None for all others.
+    fn unfolds(&self, item: Item) -> Option<bool> {
+        match item {
+            Item::Went(at) => Some(self.view.turns.get(at).and_then(Turn::id).is_some_and(|turn| self.unfolded.contains(&turn))),
+            Item::Open(job) => Some(self.points.contains(&job)),
+            _ => None,
+        }
+    }
 
     /// What enter opens without a choice: all of the turn the crew is at, else how the last one went, or all of that one.
     fn main_item(&self) -> Option<Item> {
@@ -405,10 +425,11 @@ impl CrewWindow {
 
     /// Keeps the line that was unfolded where it stood, or moves it up as far as its rows need.
     fn unfold(&mut self) {
-        let Some((at, first)) = self.folded.take() else { return };
+        let Some((item, first)) = self.folded.take() else { return };
         let rows = |of| self.items.iter().find(|(item, _)| *item == of).map(|(_, rows)| rows.clone());
-        let Some(line) = rows(Item::Went(at)) else { return };
-        let last = rows(Item::Turn(at)).map_or(line.end, |rows| rows.end);
+        let Some(line) = rows(item) else { return };
+        let end = if let Item::Went(at) = item { rows(Item::Turn(at)) } else { None };
+        let last = end.map_or(line.end, |rows| rows.end);
         let top = if last > first + self.height { last - self.height } else { first };
         self.top = Some(top.min(line.start)).filter(|top| *top < self.end());
     }
@@ -431,6 +452,15 @@ impl CrewWindow {
     }
 
     fn end(&self) -> usize { self.rows.saturating_sub(self.height) }
+
+    fn all_thoughts(&self) -> bool { self.long.iter().all(|id| self.thoughts.contains(id)) }
+
+    /// Unfolds all long thoughts of the page, or folds them when they are.
+    fn turn_thoughts(&mut self) {
+        let open = !self.all_thoughts();
+        for id in &self.long { if open { self.thoughts.insert(*id); } else { self.thoughts.remove(id); } }
+        self.drawn = None;
+    }
 
     fn scroll(&mut self, down: bool, by: usize) {
         let end = self.end();
@@ -494,7 +524,11 @@ impl CrewWindow {
             }
             Page::Context(_) => vec![hint("enter", "Make room now", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
             Page::Detail(None, _) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
-            Page::Detail(..) => vec![hint("↑↓", "Scroll", 1), hint("c", "Changes", 0), hint("esc", "Back", 0)],
+            Page::Detail(..) => {
+                let mut keys = vec![hint("↑↓", "Scroll", 1), hint("c", "Changes", 0), hint("esc", "Back", 0)];
+                if !self.long.is_empty() { keys.insert(1, hint("t", if self.all_thoughts() { "Fold thinking" } else { "Unfold thinking" }, 1)); }
+                keys
+            }
             Page::Changes(changes, _) => match &changes.diff {
                 Some(diff) if diff.undo.is_some() => vec![hint("y", "Bring it back", 0), hint("↑↓", "Scroll", 1), hint("esc", "Leave it", 0)],
                 Some(_) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
@@ -517,9 +551,10 @@ impl CrewWindow {
             Page::Talk if self.refusal_gone() => vec![hint("tab", "Make it a message", 0), hint("esc", "Drop it", 0)],
             Page::Talk if self.refusing.is_some() => vec![hint("enter", "Refuse", 0), hint("esc", "Back", 0)],
             Page::Talk if self.selected.is_some() => {
-                let enter = match self.selected {
-                    Some(Item::Went(at)) => if self.unfolds(at) { "Fold" } else { "Open" },
-                    _ => "Details",
+                let enter = match self.selected.and_then(|item| self.unfolds(item)) {
+                    Some(true) => "Fold",
+                    Some(false) => "Open",
+                    None => "Details",
                 };
                 let mut keys = vec![hint("enter", enter, 0), hint("c", "Changes", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)];
                 match self.selected {
@@ -579,7 +614,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), drawn: None, folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
                 #[cfg(test)]
                 skill_scans: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
@@ -1106,6 +1141,7 @@ impl App {
                 KeyCode::Esc => window.page = Page::Talk,
                 KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
                 KeyCode::Char('c') if k.modifiers.is_empty() => self.show_changes(),
+                KeyCode::Char('t') if k.modifiers.is_empty() => window.turn_thoughts(),
                 _ => {}
             },
             Page::Roles(_) => self.roles_key(k),
@@ -1339,9 +1375,9 @@ impl App {
         } else {
             let Some(item) = window.main_item() else { return };
             // Its rows are next with the arrows. One that is unfolded already is only chosen.
-            if let Item::Went(at) = item {
+            if let Some(open) = window.unfolds(item) {
                 window.selected = Some(item);
-                if window.unfolds(at) { return; }
+                if open { return; }
             }
             window.open_item(item);
             return;
@@ -1384,14 +1420,15 @@ impl App {
     }
 
     /// A click on a row: the first chooses it, one on the chosen row opens it. In the conversation the first opens it, but
-    /// for what `x` can end. `double`: the second of two quick ones.
+    /// for a task, which `x` can stop. `double`: the second of two quick ones.
     pub(super) fn click_crew(&mut self, at: usize, double: bool) {
         let Screen::Crew(window) = &mut self.screen else { return };
         let chosen = match &mut window.page {
             Page::Talk => {
                 let Some((item, _)) = window.items.get(at).cloned() else { return };
-                if !matches!(item, Item::Open(_) | Item::Task(_)) {
-                    window.selected = None;
+                if !matches!(item, Item::Task(_)) {
+                    // `x` can dismiss what was left open.
+                    window.selected = Some(item).filter(|item| matches!(item, Item::Open(_)));
                     if !double { window.open_item(item); }
                     return;
                 }
@@ -1400,7 +1437,13 @@ impl App {
             Page::Changes(changes, _) => std::mem::replace(&mut changes.sel, at) == at,
             Page::Roles(roles) if roles.form.is_none() => std::mem::replace(&mut roles.sel, at) == at,
             Page::Context(context) => std::mem::replace(&mut context.sel, at) == at,
-            Page::Detail(..) | Page::Roles(_) => return,
+            Page::Detail(..) => {
+                let Some(id) = window.long.get(at).copied().filter(|_| !double) else { return };
+                if !window.thoughts.remove(&id) { window.thoughts.insert(id); }
+                window.drawn = None;
+                return;
+            }
+            Page::Roles(_) => return,
         };
         if chosen { self.on_key(KeyCode::Enter.into()); }
     }
@@ -1451,12 +1494,27 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     let body = if matches!(window.page, Page::Talk) || body.height < AIR { body } else { Rect { height: body.height - 1, ..body } };
     match &window.page {
         Page::Talk => draw_talk(f, body, window, free),
-        Page::Detail(item, _) => {
+        &Page::Detail(Some(item), top) => {
             let width = usize::from(body.width).saturating_sub(2);
-            let lines = match item {
-                Some(item) => crew_detail::lines(&window.view, *item, width, &|def| shown_spec(live.models(def.agent), &def.model, &def.effort)),
-                None => window.asks().map(|(id, role, card)| crew_card::lines(&window.view.def, window.class(*id, card), role, card, width, usize::MAX)).unwrap_or_default(),
-            };
+            let (lines, folds) = crew_detail::lines(&window.view, item, width, &window.thoughts, &|def| shown_spec(live.models(def.agent), &def.model, &def.effort));
+            // Who reads further down stays there when something new comes above. The output of a task grows at its end.
+            if top > 0 && !matches!(item, Item::Task(_)) && let Some((_, _, rows)) = window.drawn.filter(|(of, wide, _)| (*of, *wide) == (item, width)) {
+                window.page = Page::Detail(Some(item), (top + lines.len()).saturating_sub(rows).max(1));
+            }
+            window.drawn = Some((item, width, lines.len()));
+            window.long.clear();
+            for id in folds.values() { if !window.long.contains(id) { window.long.push(*id); } }
+            draw_text(f, body, window, lines);
+            let Page::Detail(_, top) = window.page else { return };
+            let area = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
+            for (at, id) in folds.range(top..top + window.height) {
+                let Some(place) = window.long.iter().position(|long| long == id) else { continue };
+                mouse::hit(mouse::row(area, at - top), Target::Row(place, "crew".into()));
+            }
+        }
+        Page::Detail(None, _) => {
+            let width = usize::from(body.width).saturating_sub(2);
+            let lines = window.asks().map(|(id, role, card)| crew_card::lines(&window.view.def, window.class(*id, card), role, card, width, usize::MAX)).unwrap_or_default();
             draw_text(f, body, window, lines);
         }
         Page::Roles(Roles { form: Some(form), .. }) => {
@@ -1611,7 +1669,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         Command::Images { text, images, numbers } => Some((text.as_str(), images::numbered(text, images, numbers))),
         _ => None,
     });
-    let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2), &window.unfolded, &mut window.rows_made);
+    let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2), (&window.unfolded, &window.points), &mut window.rows_made);
     window.items.clear();
     for (at, row) in rows.iter().enumerate() {
         let Some(item) = row.item else { continue };
@@ -1633,7 +1691,9 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     for (y, row) in rows.into_iter().skip(first).take(window.height).enumerate() {
         let area = mouse::row(talk, y);
         pictures::show(&row.line);
-        if let Some(at) = row.item.and_then(|item| window.items.iter().position(|(known, _)| *known == item)) {
+        // Below the line that folds them the points are text to be read.
+        let folds = |(item, rows): &(Item, Range<usize>)| !matches!(item, Item::Open(_)) || rows.start == first + y;
+        if let Some(at) = row.item.and_then(|item| window.items.iter().position(|(known, _)| *known == item)).filter(|at| folds(&window.items[*at])) {
             mouse::hit(area, Target::Row(at, "crew".into()));
         }
         let chosen = row.item.is_some() && row.item == window.selected;

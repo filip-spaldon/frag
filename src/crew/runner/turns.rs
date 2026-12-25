@@ -75,6 +75,8 @@ pub(super) struct Turn {
     pub parts: String,
     /// Its event, when the log has that message already.
     pub said: Option<i64>,
+    /// What it thinks, until its next step.
+    pub thought: String,
     /// Why the agent could not finish.
     pub failure: String,
     pub requests: BTreeMap<String, Open>,
@@ -519,6 +521,7 @@ impl Runner {
 
     /// Ends the turn of a role: its tools at once, then the recorder, then all that comes of it in one transaction.
     pub(super) fn end_turn(&mut self, role: &str, end: End) -> Result<()> {
+        self.thought(role, false)?;
         let Some(turn) = &self.live(role).turn else { return Ok(()) };
         let (id, own) = (turn.id, turn.item == Some(Item::Own));
         if !own { calls::end_turn(&self.store, &self.session)?; }

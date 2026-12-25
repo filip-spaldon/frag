@@ -576,7 +576,7 @@ impl ClaudeDriver {
                     self.begin_turn();
                     self.events.push_back(DriverEvent::Message(strings(&block["text"]).to_owned()));
                 }
-                Some("thinking") => {
+                Some("thinking") if own => {
                     self.events.push_back(DriverEvent::Thinking(strings(&block["thinking"]).to_owned()));
                 }
                 Some("tool_use") => {

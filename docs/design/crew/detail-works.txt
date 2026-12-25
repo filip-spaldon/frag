@@ -11,15 +11,14 @@
    ◐ Filter and save the tasks on the page
    · The look on a phone
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 21:44
-   → Executor: Create the server, the page and the tests in this folder.
+   ◐ Executor  edits public/app.js
 
- Executor · Codex ─────────────────────────────────────────────────────────────────────────── 21:44
+ Executor · Codex ─────────────────────────────────────────────────────────────────────────── 16:12
    Server a testy su hotove, teraz filter a ukladanie uloh na stranke.
 
-   $ ls -la && node --version
-   $ node --test 2>&1 | tail -20
-     exit 1
+   ▸ Thinking · 7 lines
+     The tests need a free port. The one of the server can be taken, so port 0 is safer: the
+     system picks one.
 
    1 │ python3 - <<'EOF'
    2 │ import json
@@ -29,6 +28,6 @@
    6 │     json.dump([{'text': 'mlieko', 'done': False}], file)
    7 │ EOF
 
+   $ node --test 2>&1 | tail -20
 
- ↑↓ Scroll   c Changes   esc Back
-
+ ↑↓ Scroll   t Unfold thinking   c Changes   esc Back

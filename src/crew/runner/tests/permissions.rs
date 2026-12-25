@@ -711,6 +711,30 @@ fn what_publishes_needs_the_users_words_whatever_the_table_calls_it() {
     }
 }
 
+/// A command that waits for the user comes with plain words about it, in every mode. They decide nothing, and no secret goes to the model.
+#[test]
+fn a_card_says_what_its_command_does() {
+    let summary = |crew: &Crew| match crew.cards().pop().unwrap().2 { db::Card::Permission { summary, .. } => summary, other => panic!("{other:?}") };
+    for mode in [Mode::Auto, Mode::Ask] {
+        let mut crew = Crew::with(crew_without_checks(mode));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        crew.runner.as_mut().unwrap().explain = Arc::new(move |prompt, _| { seen.lock().unwrap().push(prompt.to_owned()); Ok("Posle vetvu dev\nna server.".into()) });
+        crew.agents.rules(false, "nobody asked for it");
+        assert!(asks(&mut crew, command("git push origin dev # sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")), "{mode:?}");
+        for _ in 0..3 { crew.runner.as_mut().unwrap().step().unwrap(); }
+        assert_eq!(summary(&crew).as_deref(), Some("Posle vetvu dev na server."), "{mode:?}");
+        let asked = asked.lock().unwrap();
+        assert!(asked.len() == 1 && asked[0].contains("git push origin dev") && !asked[0].contains("AAAAAAAA"), "{mode:?}: {asked:?}");
+        crew.deny("no");
+    }
+    // Without the model the card asks all the same.
+    let mut crew = Crew::new();
+    crew.agents.rules(false, "nobody asked for it");
+    assert!(asks(&mut crew, command("git push origin dev")));
+    assert_eq!(summary(&crew), None);
+}
+
 /// After an answer to a card nothing that was refused before is refused unseen.
 #[test]
 fn an_answer_of_the_user_forgets_the_refusals() {

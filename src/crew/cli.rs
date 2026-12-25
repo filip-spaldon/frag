@@ -273,6 +273,6 @@ pub fn line(session: &str, event: &Event) -> Option<String> {
         Kind::Refused => format!("{role} was refused: {text}\n"),
         Kind::Notice | Kind::Undo => format!("- {text}\n"),
         Kind::Error => format!("error: {role}: {text}\n"),
-        Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Said | Kind::Tool | Kind::ToolEnd | Kind::Command | Kind::File | Kind::Subagent => return None,
+        Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Said | Kind::Thinking | Kind::Tool | Kind::ToolEnd | Kind::Command | Kind::File | Kind::Subagent => return None,
     })
 }

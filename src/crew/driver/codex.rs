@@ -367,6 +367,12 @@ impl CodexDriver {
                     self.events.push_back(DriverEvent::Message(text.into()));
                 }
             }
+            // What it thought, summed up by itself. The whole of it Codex does not give.
+            "reasoning" if ended && thread == self.thread => {
+                let parts = |field: &str| rows(&item[field]).filter_map(Value::as_str).filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+                let text = [parts("summary"), parts("content")].into_iter().find(|text| !text.is_empty());
+                self.events.extend(text.map(DriverEvent::Thinking));
+            }
             "contextCompaction" if thread == self.thread => {
                 if ended { self.events.push_back(self.room.made()); } else { self.room.begins(); }
             }
@@ -794,6 +800,8 @@ fn thread_start(role: &RoleStart<'_>, cwd: &Path, servers: &RoleServers, effecti
             _ => {}
         }
     }
+    // The user reads it in the details of the crew. Their own choice counts.
+    if effective["model_reasoning_summary"].is_null() { config["model_reasoning_summary"] = json!("auto"); }
     if !role.def.effort.is_empty() { config["model_reasoning_effort"] = json!(role.def.effort); }
     if !role.def.subagents { config["agents.enabled"] = json!(false); }
     if !role.def.model.is_empty() { params["model"] = json!(role.def.model); }

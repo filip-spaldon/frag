@@ -27,6 +27,8 @@ const QUIET_AFTER_WORK: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Between two looks for the session of an agent that started without one.
 const SESSION_LOOK: Duration = Duration::from_secs(2);
+/// A program that ends leaves its full screen first and says goodbye outside of it. Only one that stays longer is shown there.
+const LEFT_WAIT: Duration = Duration::from_secs(3);
 
 /// What to run, and what the state file says about it.
 pub struct AgentRun {
@@ -294,6 +296,7 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
     let mut stopped_at: Option<Instant> = None;
     let mut finished: Option<(Instant, HostMsg, i64)> = None;
     let mut collected = false;
+    let mut left_at: Option<Instant> = None;
     loop {
         let events = libc::POLLIN | if input.is_empty() { 0 } else { libc::POLLOUT };
         let mut fds = [libc::pollfd { fd: if open { fd } else { -1 }, events, revents: 0 }];
@@ -316,6 +319,7 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
                     } else {
                         let (rows, cols) = screen.resize(rows, cols);
                         pty::set_size(master, rows, cols);
+                        screen.show_all();
                         host.send(&HostMsg::Screen(screen.paint()));
                         if screen.reports_focus() {
                             input.push(b"\x1b[I");
@@ -375,7 +379,10 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
         }
         if open {
             input.flush_to(fd).context("writing to the program")?;
-            if host.needs_screen() {
+            left_at = if screen.left() { left_at.or(Some(now)) } else { None };
+            let shows = left_at.is_some_and(|at| now.duration_since(at) >= LEFT_WAIT);
+            if shows { screen.show_all(); }
+            if shows || host.needs_screen() && !screen.left() {
                 host.send(&HostMsg::Screen(screen.paint()));
             }
         }
@@ -398,7 +405,9 @@ fn show(host: &mut Host, screen: &mut Screen, chunk: &[u8], input: &mut WriteQue
     if input.remaining() < 4 * MAX_PENDING_INPUT {
         input.push(&answers);
     }
-    if !shown.is_empty() {
+    if screen.returned() {
+        host.send(&HostMsg::Screen(screen.paint()));
+    } else if !shown.is_empty() {
         host.send(&HostMsg::Output(shown));
     }
     asked
@@ -748,6 +757,40 @@ pub(crate) mod tests {
         term.shows("size 20 60");
         let rows: Vec<_> = term.screen.contents().lines().map(str::to_string).collect();
         assert_eq!((rows.len(), rows[19].as_str()), (20, "last row"));
+    }
+
+    #[test]
+    fn the_last_words_after_a_full_screen_are_not_shown() {
+        // As Claude and Codex end: back to the shell's screen, how to resume, and then some more work.
+        let mut host = Running::start(r#"
+            printf '\033[?1049h\033[2J\033[Hfull screen'; read -r line
+            printf 'bye\033[?1049l\r\nResume this session with:\r\nclaude --resume 1\r\n'; sleep 0.5; exit 3"#, None);
+        let mut term = host.attach(30, 100);
+        term.shows("full screen");
+        term.keys(b"\r");
+        term.shows("bye");
+        until("the end", || { term.read(); term.end.is_finished() });
+        term.read();
+        let raw = String::from_utf8_lossy(&term.raw).into_owned();
+        assert!(!raw.contains("esume"), "{raw:?}");
+        assert!(matches!(term.ends().0, AttachEnd::Exited(Some(3), ref text) if text.contains("claude --resume 1")), "the reason of a failure stays");
+        host.end().unwrap();
+    }
+
+    #[test]
+    fn a_program_that_only_leaves_its_full_screen_is_shown() {
+        // An editor of its own full screen in between, then a long stay outside.
+        let host = Running::start(r#"
+            printf '\033[?1049hfirst'; read -r line
+            printf '\033[?1049lbetween\033[?1049h\033[2J\033[Hsecond'; read -r line
+            printf '\033[?1049l\033[2J\033[Houtside'; while :; do sleep 0.02; done"#, None);
+        let mut term = host.attach(30, 100);
+        term.shows("first");
+        term.keys(b"\r");
+        term.shows("second");
+        assert!(!String::from_utf8_lossy(&term.raw).contains("between"));
+        term.keys(b"\r");
+        term.shows("outside");
     }
 
     /// Not a test: the process `attach_from_a_process` starts.

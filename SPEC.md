@@ -1623,6 +1623,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
   and as modifyOtherKeys, never inside a paste), with the end of the program or when another window
   attaches; then the terminal modes of the program are taken back, modifyOtherKeys too (Claude sets it; frag's
   own window cannot read such keys and switches it off at its start as well).
+- What a program writes after it left its own full screen is not shown: agents say there how to resume the session, which
+  frag does itself. If the program opens a full screen again, or still runs after 3 s, the whole screen is painted again.
 - State from the output alone: `works`, `idle` after 5 quiet seconds, `needs you` after a terminal
   bell while nobody is attached, until somebody attaches. Output in the first 1.5 s after a detach is
   a repaint, not work; the time of the work before it is kept.

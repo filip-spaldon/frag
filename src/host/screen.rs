@@ -125,12 +125,15 @@ pub(super) struct Screen {
     pending: Vec<u8>,
     sequence: Sequence,
     dropping: bool,
+    /// Between the end of a full screen and the next one, `output` gives nothing to show: agents write there how to resume.
+    left: bool,
+    returned: bool,
 }
 
 impl Screen {
     pub(super) fn new(rows: u16, cols: u16) -> Self {
         let (rows, cols) = usable_size(rows, cols);
-        Screen { parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Tracker::default()), pending: Vec::new(), sequence: Sequence::Ground, dropping: false }
+        Screen { parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Tracker::default()), pending: Vec::new(), sequence: Sequence::Ground, dropping: false, left: false, returned: false }
     }
 
     /// Commits whole characters and sequences to both streams. A paint always represents the
@@ -142,7 +145,7 @@ impl Screen {
             if self.sequence == Sequence::Ground && byte.is_ascii() && byte != 0x1b {
                 let end = chunk.iter().position(|&b| b == 0x1b || !b.is_ascii()).unwrap_or(chunk.len());
                 self.parser.process(&chunk[..end]);
-                shown.extend_from_slice(&chunk[..end]);
+                if !self.left { shown.extend_from_slice(&chunk[..end]); }
                 chunk = &chunk[end..];
                 continue;
             }
@@ -199,14 +202,29 @@ impl Screen {
     }
 
     fn commit(&mut self, bytes: &[u8], shown: &mut Vec<u8>, replies: &mut Vec<u8>) {
+        let full = self.parser.screen().alternate_screen();
         self.parser.process(bytes);
+        match (full, self.parser.screen().alternate_screen()) {
+            (true, false) => self.left = true,
+            (_, true) if self.left => (self.left, self.returned) = (false, true),
+            _ => {}
+        }
         let answers = &mut self.parser.callbacks_mut().replies;
         if answers.is_empty() {
-            filter_alt(bytes, shown);
+            if !self.left { filter_alt(bytes, shown); }
         } else {
             replies.append(answers);
         }
     }
+
+    /// The program left its full screen and has not come back. What it writes now is not in `output`.
+    pub(super) fn left(&self) -> bool { self.left }
+
+    /// From now on `output` has everything again; the client needs a new paint.
+    pub(super) fn show_all(&mut self) { self.left = false; }
+
+    /// Whether the program came back to its full screen since the last call: the client needs a new paint.
+    pub(super) fn returned(&mut self) -> bool { std::mem::take(&mut self.returned) }
 
     #[cfg(test)]
     pub(super) fn feed(&mut self, chunk: &[u8]) -> (bool, Vec<u8>) {
@@ -439,10 +457,10 @@ mod tests {
 
     #[test]
     fn filter_split_across_one_byte_chunks() {
-        let input = b"hi\x1b[?1049h\x1b[31mred\x1b[?1049;2004l\x1b[?1049lbye";
+        let input = b"hi\x1b[?1049h\x1b[31mred\x1b[?2004;1049hblue\x1b[?1049lbye\x1b[?1049l";
         let mut screen = Screen::new(24, 80);
         let out: Vec<_> = input.iter().flat_map(|b| screen.output(std::slice::from_ref(b)).2).collect();
-        assert_eq!(out, b"hi\x1b[2J\x1b[H\x1b[31mred\x1b[?2004lbye");
+        assert_eq!(out, b"hi\x1b[2J\x1b[H\x1b[31mred\x1b[?2004h\x1b[2J\x1b[Hblue");
     }
 
     #[test]

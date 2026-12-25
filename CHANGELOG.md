@@ -111,6 +111,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - Note search in a team workspace no longer returns shared sessions as notes.
 - `frag watch` shares new sessions of a team folder like the window does.
 - After an agent closed or was left, `shift+tab` and capital letters work again in frag's own window in terminals such as herdr.
+- An agent that ends no longer flashes its "Resume this session with …" on the screen before the list returns.
 - A crew in `auto` no longer asks for reading GitHub with `gh` in loops and longer lines, searching the shared notes,
   running tests that clean up behind them, removing empty folders and, with Claude, its own git worktrees. Publishing, deleting files and logins still ask.
 - CI runs on pushes to `dev` and by hand, and a newer push cancels the older run.

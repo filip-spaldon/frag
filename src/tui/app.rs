@@ -1689,6 +1689,8 @@ impl App {
     /// the index.
     fn show_agent(&mut self, host: &HostInfo) {
         let ended = DetachKey::of(&self.ctx.cfg).and_then(|key| host::attach(host, key));
+        // Not the shell's screen while the index is read.
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen);
         self.came_back(host, ended);
     }
 

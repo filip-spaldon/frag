@@ -76,8 +76,8 @@ pub struct NewCrew {
 
 enum Page {
     Talk,
-    /// One item in full, or the card. The first row shown.
-    Detail(Option<Item>, usize),
+    /// One item in full, or the card. The first row shown, none: the end, also when something is added.
+    Detail(Option<Item>, Option<usize>),
     Changes(Box<Changes>, usize),
     Roles(Roles),
     Context(Contexts),
@@ -119,8 +119,6 @@ pub struct CrewWindow {
     /// The long thoughts that are unfolded in the details, by their events, and all long ones of the page that is shown.
     thoughts: BTreeSet<i64>,
     long: Vec<i64>,
-    /// The item whose details were drawn last, with the width and the rows: what is new comes at the top.
-    drawn: Option<(Item, usize, usize)>,
     /// The one folded or unfolded since the last drawing, and the first row shown then.
     folded: Option<(Item, usize)>,
     /// The question the line says no to. It can be gone while the user still writes.
@@ -399,7 +397,7 @@ impl CrewWindow {
                 (&mut self.unfolded, turn)
             }
             Item::Open(job) => (&mut self.points, job),
-            _ => { self.page = Page::Detail(Some(item), 0); return }
+            _ => { self.page = Page::Detail(Some(item), (!crew_detail::grows(&self.view, item)).then_some(0)); return }
         };
         if !known.remove(&id) { known.insert(id); }
         self.folded = Some((item, self.top.unwrap_or(self.end())));
@@ -459,7 +457,6 @@ impl CrewWindow {
     fn turn_thoughts(&mut self) {
         let open = !self.all_thoughts();
         for id in &self.long { if open { self.thoughts.insert(*id); } else { self.thoughts.remove(id); } }
-        self.drawn = None;
     }
 
     fn scroll(&mut self, down: bool, by: usize) {
@@ -467,7 +464,7 @@ impl CrewWindow {
         let moved = |top: usize| if down { top + by } else { top.min(end).saturating_sub(by) };
         match &mut self.page {
             Page::Talk => self.top = Some(moved(self.top.unwrap_or(end))).filter(|top| *top < end),
-            Page::Detail(_, top) => *top = moved(*top).min(end),
+            Page::Detail(_, top) => *top = Some(moved(top.unwrap_or(end))).filter(|top| *top < end),
             Page::Roles(roles) if roles.form.is_some() => {}
             Page::Roles(roles) => {
                 let last = crew_roles::rows(&self.view, self.post.pending()).len().saturating_sub(1);
@@ -524,8 +521,9 @@ impl CrewWindow {
             }
             Page::Context(_) => vec![hint("enter", "Make room now", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
             Page::Detail(None, _) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
-            Page::Detail(..) => {
+            Page::Detail(item, top) => {
                 let mut keys = vec![hint("↑↓", "Scroll", 1), hint("c", "Changes", 0), hint("esc", "Back", 0)];
+                if top.is_some_and(|top| top < self.end()) && item.is_some_and(|item| crew_detail::grows(&self.view, item)) { keys.insert(1, hint("end", "Newest", 1)); }
                 if !self.long.is_empty() { keys.insert(1, hint("t", if self.all_thoughts() { "Fold thinking" } else { "Unfold thinking" }, 1)); }
                 keys
             }
@@ -614,7 +612,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), drawn: None, folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
                 #[cfg(test)]
                 skill_scans: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
@@ -1137,9 +1135,11 @@ impl App {
         }
         match &window.page {
             Page::Talk => self.talk_key(k),
-            Page::Detail(..) => match k.code {
+            &Page::Detail(item, _) => match k.code {
                 KeyCode::Esc => window.page = Page::Talk,
                 KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
+                KeyCode::Home => window.page = Page::Detail(item, Some(0)),
+                KeyCode::End => window.page = Page::Detail(item, None),
                 KeyCode::Char('c') if k.modifiers.is_empty() => self.show_changes(),
                 KeyCode::Char('t') if k.modifiers.is_empty() => window.turn_thoughts(),
                 _ => {}
@@ -1370,7 +1370,7 @@ impl App {
         } else if window.rests() {
             (window.view.state == State::Paused).then_some(Command::Pause(false))
         } else if window.asks().is_some() {
-            window.page = Page::Detail(None, 0);
+            window.page = Page::Detail(None, Some(0));
             return;
         } else {
             let Some(item) = window.main_item() else { return };
@@ -1423,6 +1423,7 @@ impl App {
     /// for a task, which `x` can stop. `double`: the second of two quick ones.
     pub(super) fn click_crew(&mut self, at: usize, double: bool) {
         let Screen::Crew(window) = &mut self.screen else { return };
+        let end = window.end();
         let chosen = match &mut window.page {
             Page::Talk => {
                 let Some((item, _)) = window.items.get(at).cloned() else { return };
@@ -1437,10 +1438,11 @@ impl App {
             Page::Changes(changes, _) => std::mem::replace(&mut changes.sel, at) == at,
             Page::Roles(roles) if roles.form.is_none() => std::mem::replace(&mut roles.sel, at) == at,
             Page::Context(context) => std::mem::replace(&mut context.sel, at) == at,
-            Page::Detail(..) => {
+            Page::Detail(_, top) => {
                 let Some(id) = window.long.get(at).copied().filter(|_| !double) else { return };
                 if !window.thoughts.remove(&id) { window.thoughts.insert(id); }
-                window.drawn = None;
+                // Its head stays where it was clicked, also at the end.
+                *top = Some(top.unwrap_or(end));
                 return;
             }
             Page::Roles(_) => return,
@@ -1496,17 +1498,22 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
         Page::Talk => draw_talk(f, body, window, free),
         &Page::Detail(Some(item), top) => {
             let width = usize::from(body.width).saturating_sub(2);
-            let (lines, folds) = crew_detail::lines(&window.view, item, width, &window.thoughts, &|def| shown_spec(live.models(def.agent), &def.model, &def.effort));
-            // Who reads further down stays there when something new comes above. The output of a task grows at its end.
-            if top > 0 && !matches!(item, Item::Task(_)) && let Some((_, _, rows)) = window.drawn.filter(|(of, wide, _)| (*of, *wide) == (item, width)) {
-                window.page = Page::Detail(Some(item), (top + lines.len()).saturating_sub(rows).max(1));
-            }
-            window.drawn = Some((item, width, lines.len()));
+            let crew_detail::Details { lines, folds, mut now } = crew_detail::details(&window.view, item, (window.word(), window.runs), width, &window.thoughts, &|def| shown_spec(live.models(def.agent), &def.model, &def.effort));
+            // What is done now stands below the text, and at the bottom when that is longer: it stays in sight.
+            let height = usize::from(body.height);
+            now.truncate(height / 3);
+            let gap = usize::from(!now.is_empty() && height >= RULED);
+            let text = height.saturating_sub(now.len() + gap);
+            let below = lines.len().min(text) + gap;
             window.long.clear();
             for id in folds.values() { if !window.long.contains(id) { window.long.push(*id); } }
-            draw_text(f, body, window, lines);
-            let Page::Detail(_, top) = window.page else { return };
+            draw_text(f, Rect { height: text as u16, ..body }, window, lines);
+            // Who has come to the end stays there with what is new.
+            let end = window.end();
+            if crew_detail::grows(&window.view, item) && top.is_some_and(|top| top >= end) { window.page = Page::Detail(Some(item), None); }
+            let top = top.map_or(end, |top| top.min(end));
             let area = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
+            for (y, line) in now.into_iter().enumerate() { f.render_widget(Paragraph::new(line), mouse::row(area, below + y)); }
             for (at, id) in folds.range(top..top + window.height) {
                 let Some(place) = window.long.iter().position(|long| long == id) else { continue };
                 mouse::hit(mouse::row(area, at - top), Target::Row(place, "crew".into()));
@@ -1550,8 +1557,11 @@ fn draw_text(f: &mut Frame, area: Rect, window: &mut CrewWindow, lines: Vec<Line
     let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
     (window.rows, window.height) = (lines.len(), usize::from(area.height));
     let end = window.end();
-    let (Page::Detail(_, top) | Page::Changes(_, top)) = &mut window.page else { return };
-    *top = (*top).min(end);
+    let top = &match window.page {
+        Page::Detail(_, top) => top.map_or(end, |top| top.min(end)),
+        Page::Changes(_, ref mut top) => { *top = (*top).min(end); *top }
+        _ => return,
+    };
     let mut doc = Document::default();
     for line in &lines { if pictures::is_part(line) || crew_motion::is(line) { doc.skip(); } else { doc.extend(std::slice::from_ref(line), 1); } }
     selection::register(Region::Crew, area, *top, doc.into());

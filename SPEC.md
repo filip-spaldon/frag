@@ -641,9 +641,11 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   what the Coordinator did itself, with its start, mark, agent, changed files (or what it was told), how the commands that ran tests
   ended, time and tokens; then the open points; then "Whole conversation of the crew". Each row leads to its details. With nothing to unfold the line leads
   to the whole turn at once. What is unfolded stays so while the window is open. frag puts it together from its log; no model is asked.
-- **Details** begin with what is new: what is done now stands at the top (in a job below its head, its open points and its steps), then the steps
-  of the crew from the newest to the oldest, and in a turn the user's message last. The answer to a question of frag stays below the question. Who reads
-  further down keeps their place when something new comes above. The output of a background task runs downward as it was written.
+- **Details** go from the oldest to the newest: in a turn the user's message first, in a job its head, its open points and its steps, then all that was
+  done. The answer to a question of frag stays below the question. What is done now has lines of its own below the text, fixed at the bottom
+  when the text is longer, so it stays in sight wherever one reads; why the crew does not go on (your answer, a quota, paused, stopped) stands there too.
+  Work that still goes on opens at its end, all else at its start. Who is at the end follows what comes; who scrolls up keeps their place, and `end` (or
+  scrolling down) leads back. `home` goes to the start. Unfolding a thought at the end stops the following, so that it can be read. A background task's output is the same.
 - **Thinking** (event `thinking`) stands in the details between the steps, dim, as far as the agent tells it: Claude and Codex sum it up themselves, Antigravity
   sends its text. More than four rows fold to the first two; a click folds or unfolds one, `t` all of them. At most 16 KB before one step are kept. It is only for the
   window: no role, handoff, note, judge or team gets it.

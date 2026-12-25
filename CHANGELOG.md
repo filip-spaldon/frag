@@ -25,8 +25,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
   shows herdr's states.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
   Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
-  your language, and the roles as lines with status, time and tokens; `enter` shows the details, the newest step first,
-    with what the agents think; a long thought folds (`t` or a click).
+  your language, and the roles as lines with status, time and tokens; `enter` shows the details
+  with what the agents think; a long thought folds (`t` or a click). While the crew works they follow what comes as long as you are at the
+  end, and a line at the bottom says what is done now.
   - Five modes with the same meaning in every agent: Ask, Edits, Auto, Plan, Bypass. A question of any role is a card in
     the window: once, until the crew ends (not in Auto), or no with a reason. What was refused or failed stays listed until it is solved, and the details say why it was refused.
   - **Auto asks as little as it can**, the same for every role and agent. Reading, looking around, skills, notes, tests, builds and ordinary work

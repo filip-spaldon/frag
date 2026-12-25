@@ -1,5 +1,5 @@
-//! Everything of a turn or a job, behind `enter`: progress texts, thinking, reports, commands. What is done now stands
-//! at the top, and below it the steps, the newest first.
+//! Everything of a turn or a job, behind `enter`: progress texts, thinking, reports, commands, in the
+//! order they came. What is done now is apart from them: the window keeps it in sight.
 
 use super::code::{self, Lang};
 use super::{crew_motion, crew_progress, crew_talk};
@@ -9,7 +9,7 @@ use super::theme::{self, accent, bold, dim, err, plain, warn};
 use super::ui::{head_fit, plural};
 use crate::cli::plain as printable;
 use crate::crew::JobId;
-use crate::crew::db::{Event, JobState, Kind, State, TaskState};
+use crate::crew::db::{Event, JobState, Kind, TaskState};
 use crate::crew::def::{COORDINATOR, RoleDef};
 use crate::crew::view::View;
 use ratatui::text::{Line, Span};
@@ -24,6 +24,8 @@ type Shown<'a> = &'a dyn Fn(&RoleDef) -> (String, String);
 
 struct Page<'a> {
     view: &'a View,
+    word: &'static str,
+    alive: bool,
     shown: Shown<'a>,
     width: usize,
     lines: Vec<Line<'static>>,
@@ -34,24 +36,44 @@ struct Page<'a> {
     /// The long thoughts the user has unfolded, and the lines that fold one or unfold it, by its event.
     unfolded: &'a BTreeSet<i64>,
     folds: BTreeMap<usize, i64>,
+    now: Vec<Line<'static>>,
 }
 
-/// The lines of the page, and those of them that fold a long thought or unfold it.
-pub(super) fn lines(view: &View, item: Item, width: usize, unfolded: &BTreeSet<i64>, shown: Shown) -> (Vec<Line<'static>>, BTreeMap<usize, i64>) {
-    let mut page = Page { view, shown, width, lines: Vec::new(), speaker: None, last: None, unfolded, folds: BTreeMap::new() };
+#[derive(Default)]
+pub(super) struct Details {
+    pub lines: Vec<Line<'static>>,
+    /// The lines that fold a long thought or unfold it, by its event.
+    pub folds: BTreeMap<usize, i64>,
+    /// What is done at this moment, a line for each that works.
+    pub now: Vec<Line<'static>>,
+}
+
+/// Whether more comes at the end of the details of an item.
+pub(super) fn grows(view: &View, item: Item) -> bool {
+    match item {
+        Item::Turn(at) => at == view.now && view.turns.get(at).is_some_and(|turn| !view.is_over(at, turn)),
+        Item::Job(id) => view.jobs.get(&id).is_some_and(|job| matches!(job.job.state, JobState::Queued | JobState::Runs | JobState::Waits)),
+        Item::Task(at) => view.tasks.get(at).is_some_and(|task| task.state == TaskState::Works),
+        _ => false,
+    }
+}
+
+/// `word`, `alive`: what the crew does, and whether its process runs.
+pub(super) fn details(view: &View, item: Item, (word, alive): (&'static str, bool), width: usize, unfolded: &BTreeSet<i64>, shown: Shown) -> Details {
+    let mut page = Page { view, word, alive, shown, width, lines: Vec::new(), speaker: None, last: None, unfolded, folds: BTreeMap::new(), now: Vec::new() };
     match item {
         Item::Turn(at) => {
             let Some(turn) = view.turns.get(at) else { return Default::default() };
-            if at == view.now {
-                let jobs: Vec<JobId> = turn.jobs.iter().copied().filter(|id| view.jobs.get(id).is_some_and(|job| job.job.state == JobState::Runs)).collect();
-                if jobs.is_empty() { page.now(None); }
-                for id in jobs { page.now(Some(id)); }
-            }
-            page.backwards(turn.events.iter());
             for message in &turn.messages {
                 page.gap();
                 page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX));
                 page.lines.extend(images(&message.images, width).into_iter().map(|(line, _)| line));
+            }
+            page.events(turn.events.iter());
+            if at == view.now {
+                let jobs: Vec<JobId> = turn.jobs.iter().copied().filter(|id| view.jobs.get(id).is_some_and(|job| job.job.state == JobState::Runs)).collect();
+                if jobs.is_empty() { page.now(None); }
+                for id in jobs { page.now(Some(id)); }
             }
         }
         // It has no page of its own.
@@ -63,14 +85,15 @@ pub(super) fn lines(view: &View, item: Item, width: usize, unfolded: &BTreeSet<i
         }
         Item::Own(at) => {
             page.head(COORDINATOR, None);
-            page.backwards(view.turns.get(at).iter().flat_map(|turn| &turn.events).filter(|event| own(event)));
+            page.events(view.turns.get(at).iter().flat_map(|turn| &turn.events).filter(|event| own(event)));
         }
         // It unfolds in the conversation.
         Item::Open(_) => {}
         Item::Job(id) => page.job(id),
         Item::Task(at) => page.task(at),
     }
-    (page.lines, page.folds)
+    if grows(view, item) && !matches!(item, Item::Task(_)) { page.held(); }
+    Details { lines: page.lines, folds: page.folds, now: page.now }
 }
 
 impl Page<'_> {
@@ -88,14 +111,26 @@ impl Page<'_> {
 
     fn command(&mut self, text: &str) { self.lines.extend(code::rows(&crate::cli::exact(text), Lang::Shell, "  $ ", self.width)); }
 
-    /// What is done at this moment, above all that was.
+    /// What is done at this moment.
     fn now(&mut self, job: Option<JobId>) {
-        if self.view.state != State::Works { return; }
+        // While one waits for an answer another role can go on.
+        if !(self.word == "works" || self.word == "needs you" && job.is_some()) { return; }
         let words = crew_talk::now(&self.view.doing(job, crate::model::now_ms()));
         let name = job.and_then(|id| self.view.jobs.get(&id)).map_or(COORDINATOR, |job| job.job.role.as_str());
-        self.gap();
         let words = head_fit(&printable(&format!("{}  {words}", role_name(name))), self.width.saturating_sub(4));
-        self.lines.push(crew_motion::now(&words));
+        self.now.push(crew_motion::now(&words));
+    }
+
+    /// Why the crew does not go on, in the words of the conversation.
+    fn held(&mut self) {
+        let text = match self.word {
+            "needs you" if !self.view.cards.is_empty() => "◌ waits for your answer",
+            "waits" => "◌ waits for a quota",
+            "paused" => "■ paused",
+            "stopped" => "■ stopped: the crew's process has ended",
+            _ => return,
+        };
+        self.now.push(Line::styled(format!("  {}", head_fit(text, self.width.saturating_sub(2))), accent()));
     }
 
     fn markdown(&mut self, text: &str) { self.lines.extend(markdown::render(&printable(text), "  ", self.width, plain())); }
@@ -141,8 +176,8 @@ impl Page<'_> {
         let steps = crew_progress::steps(&self.view.plan(id, crate::model::now_ms()), job.job.state == JobState::Runs, self.width);
         if !steps.is_empty() { self.gap(); }
         self.lines.extend(steps);
+        self.events(self.view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.job == Some(id)));
         if job.job.state == JobState::Runs { self.now(Some(id)); }
-        self.backwards(self.view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.job == Some(id)));
     }
 
     fn task(&mut self, at: usize) {
@@ -153,8 +188,10 @@ impl Page<'_> {
         self.gap();
         let state = if task.may_run { "may still run: frag could not stop it" } else { task.state.as_str() };
         let state = format!("{state} · {}", span(task.ended.unwrap_or_else(crate::model::now_ms) - task.started));
-        if task.state == TaskState::Works && !task.may_run { self.lines.push(crew_motion::now(&state)); } else { self.text("  ", &state, dim()); }
-        self.lines.push(Line::default());
+        if task.state == TaskState::Works && !task.may_run && self.alive { self.now.push(crew_motion::now(&state)); } else {
+            self.text("  ", &state, dim());
+            self.gap();
+        }
         if task.tail.trim().is_empty() { self.text("  ", "No output yet.", dim()); } else { self.text("  ", &task.tail, plain()); }
     }
 
@@ -173,8 +210,8 @@ impl Page<'_> {
         self.last = None;
     }
 
-    /// The events, the newest first. The answer to a question of frag stays below it.
-    fn backwards<'e>(&mut self, events: impl Iterator<Item = &'e Event>) {
+    /// The events as they came. The answer to a question of frag stays below it.
+    fn events<'e>(&mut self, events: impl Iterator<Item = &'e Event>) {
         let mut steps: Vec<Vec<&Event>> = Vec::new();
         for event in events {
             if matches!(event.kind, Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent) { continue; }
@@ -184,7 +221,7 @@ impl Page<'_> {
                 None => steps.push(vec![event]),
             }
         }
-        for event in steps.into_iter().rev().flatten() { self.event(event); }
+        for event in steps.into_iter().flatten() { self.event(event); }
     }
 
     /// What a role thought, quieter than what it said. A long one folds.

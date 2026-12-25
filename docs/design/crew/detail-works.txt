@@ -1,24 +1,18 @@
  todo stranka · default · auto                                                       ~/app · master
 
- Executor · Codex
- ◐ works · 8 min
-   40k new input · 900k cached input · 1k output
-
- Steps ──────────────────────────────────────────────────────────────────────────────────────── 3/5
-   ✓ server.js and the REST API
-   ✓ Save to a file
    ✓ Tests of the API
    ◐ Filter and save the tasks on the page
    · The look on a phone
 
-   ◐ Executor  edits public/app.js
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 22:19
+   → Executor: Create the server, the page and the tests in this folder.
 
- Executor · Codex ─────────────────────────────────────────────────────────────────────────── 16:12
+ Executor · Codex ─────────────────────────────────────────────────────────────────────────── 22:19
    Server a testy su hotove, teraz filter a ukladanie uloh na stranke.
 
-   ▸ Thinking · 7 lines
-     The tests need a free port. The one of the server can be taken, so port 0 is safer: the
-     system picks one.
+   $ ls -la && node --version
+   $ node --test 2>&1 | tail -20
+     exit 1
 
    1 │ python3 - <<'EOF'
    2 │ import json
@@ -28,6 +22,12 @@
    6 │     json.dump([{'text': 'mlieko', 'done': False}], file)
    7 │ EOF
 
-   $ node --test 2>&1 | tail -20
+   ▸ Thinking · 7 lines
+     The tests need a free port. The one of the server can be taken, so port 0 is safer: the
+     system picks one.
+
+   Server a testy su hotove, teraz filter a ukladanie uloh na stranke.
+
+   ◐ Executor  edits public/app.js
 
  ↑↓ Scroll   t Unfold thinking   c Changes   esc Back

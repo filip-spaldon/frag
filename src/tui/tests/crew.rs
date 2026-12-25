@@ -1120,9 +1120,9 @@ fn the_details_say_why_something_was_refused() {
     assert!(out.contains("refused: vendor-tool x") && out.contains("because: nobody knows it: the purpose is unclear") && out.contains("because: this role only reads or tests"), "{out}");
 }
 
-/// What is done now stands at the top of the details, below it the steps from the newest on. A long thought folds.
+/// The details tell the steps as they came, and below them what is done now. A long thought folds.
 #[test]
-fn the_details_begin_with_what_is_new() {
+fn the_details_go_down_to_what_is_done_now() {
     let mut c = crew();
     c.asks("build it");
     c.job(1, "executor", JobState::Runs, None);
@@ -1139,11 +1139,11 @@ fn the_details_begin_with_what_is_new() {
     c.key(KeyCode::Enter);
     let out = c.see(120, 30);
     let at = |out: &str, text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
-    let rows = ["works", "Executor  ", "$ node --test", "▸ Thinking · 9 lines", "thought 2", "First words.", "A short thought."].map(|text| at(&out, text));
+    let rows = ["works", "A short thought.", "First words.", "▸ Thinking · 9 lines", "thought 2", "$ node --test", "◐ Executor  "].map(|text| at(&out, text));
     assert!(rows.is_sorted() && !out.contains("thought 3") && out.contains("t Unfold thinking"), "{out}");
     for (w, h) in [(160, 8), (60, 16), (50, 30)] {
         let out = c.see(w, h);
-        assert!(out.contains("Executor · Codex") && (h == 8 || out.contains("$ node --test")), "{w}x{h}: {out}");
+        assert!(out.contains("$ node --test") && out.contains("◐ Executor  "), "{w}x{h}: {out}");
     }
     // A click unfolds that one, `t` all of them.
     let place = locate(&mut c.f.app, "Thinking · 9 lines");
@@ -1154,19 +1154,79 @@ fn the_details_begin_with_what_is_new() {
     assert!(!c.see(120, 30).contains("thought 3"));
     c.key(KeyCode::Char('t'));
     assert!(c.see(120, 30).contains("thought 9"));
-    // Who reads further down stays there, who is at the top sees what is new.
+}
+
+/// Who is at the end sees what comes, who reads further up keeps their place. What is done now stays in sight for both.
+#[test]
+fn the_details_follow_at_the_end() {
+    let mut c = crew();
+    let first = c.asks("build it");
+    c.job(1, "executor", JobState::Runs, None);
+    db::set_state(&c.runner.conn, &c.sid, db::State::Works).unwrap();
+    let turn = c.turn("executor", Some(1), json!({"agent": "codex"}));
+    let says = |c: &mut Crew, text: &str| {
+        c.write(Entry::new(Kind::Said, text).role("executor").job(Some(1)).parent(turn));
+        c.f.app.poll_running();
+    };
+    says(&mut c, "Word 0.");
     c.see(120, 16);
-    for _ in 0..8 { c.key(KeyCode::Down); }
-    let first = |out: &str| out.lines().nth(2).unwrap_or_default().trim().to_owned();
-    let before = first(&c.see(120, 16));
-    c.write(Entry::new(Kind::Said, "Newest words.").role("executor").job(Some(1)).parent(turn));
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    // It fits, and the line of the present stands right below it.
+    let out = c.see(120, 24);
+    let row = |out: &str, text: &str| out.lines().position(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text}: {out}"));
+    assert!(row(&out, "◐ Executor  ") == row(&out, "Word 0.") + 2 && !out.contains("end Newest"), "{out}");
+    for n in 1..=20 { says(&mut c, &format!("Word {n}.")); }
+    for h in 1..8 { c.see(60, h); }
+    for (w, h) in [(160, 8), (120, 16), (60, 16), (50, 30)] {
+        let out = c.see(w, h);
+        assert!(out.contains("Word 20.") && row(&out, "Word 20.") < row(&out, "◐ Executor  ") && !out.contains("end Newest"), "{w}x{h}: {out}");
+    }
+    c.see(120, 16);
+    for _ in 0..4 { c.key(KeyCode::Up); }
+    let words = |out: &str| out.lines().filter(|line| line.contains("Word ")).map(str::to_owned).collect::<Vec<_>>();
+    let before = words(&c.see(120, 16));
+    says(&mut c, "Word 21.");
+    let out = c.see(120, 16);
+    assert!(words(&out) == before && !out.contains("Word 21.") && out.contains("◐ Executor  ") && out.contains("end Newest"), "{before:?}\n{out}");
+    // Down to the end by steps or at once, and it follows again.
+    for keys in [vec![KeyCode::Down; 6], vec![KeyCode::Home, KeyCode::End]] {
+        for key in keys { c.key(key); c.see(120, 16); }
+        says(&mut c, "Newest words.");
+        let out = c.see(120, 16);
+        assert!(out.contains("Newest words.") && !out.contains("end Newest"), "{out}");
+        c.key(KeyCode::PageUp);
+        assert!(c.see(120, 16).contains("end Newest"));
+        c.key(KeyCode::PageDown);
+    }
+    // Why it does not go on stands there too.
+    for (state, says) in [(db::State::Paused, "■ paused"), (db::State::Waits, "◌ waits for a quota")] {
+        db::set_state(&c.runner.conn, &c.sid, state).unwrap();
+        c.f.app.poll_running();
+        let out = c.see(120, 16);
+        assert!(out.contains(says) && !out.contains("◐"), "{out}");
+    }
+    let card = c.asks_for("executor", "cargo install x", true);
+    db::set_state(&c.runner.conn, &c.sid, db::State::Asks).unwrap();
     c.f.app.poll_running();
     let out = c.see(120, 16);
-    assert!(first(&out) == before && !out.contains("Newest words."), "{before}\n{out}");
-    c.key(KeyCode::PageUp);
-    c.key(KeyCode::PageUp);
-    let out = c.see(120, 30);
-    assert!(at(&out, "Newest words.") < at(&out, "$ node --test"), "{out}");
+    assert!(row(&out, "◐ Executor  ") + 1 == row(&out, "◌ waits for your answer"), "{out}");
+    db::settle(&c.runner.conn, card, None).unwrap();
+    // Its end is seen too, and with it the line goes. Opened again the page begins at its start.
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    c.runner.conn.execute("UPDATE crew_jobs SET status='done', ended_at=started_at+1000", []).unwrap();
+    let out = c.see(120, 16);
+    assert!(out.contains("Newest words.") && !out.contains("◐"), "{out}");
+    c.write(Entry::new(Kind::TurnEnd, "").role("executor").job(Some(1)).parent(turn));
+    c.answers(first, "Built.");
+    c.key(KeyCode::Esc);
+    c.see(120, 30);
+    c.key(KeyCode::Enter);
+    c.see(120, 30);
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 16);
+    assert!(out.contains("Executor · Codex") && out.contains("✓ done") && !out.contains("Newest words."), "{out}");
 }
 
 /// A turn that took 24 minutes, as its events tell it.

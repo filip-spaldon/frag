@@ -99,14 +99,12 @@ pub(super) fn lines(rows: &[Row], sel: usize, width: usize, shown: &dyn Fn(&Role
             Some(None) => text.extend(crew_talk::marked("    → ", "off, once its work has ended", accent(), width, usize::MAX)),
             None => {}
         }
-        // The rest only of the chosen one, so that all roles are in sight.
-        if row.on && at == sel {
-            let subagents = if def.subagents { "yes" } else { "no" };
-            let run = match def.run { RunRule::OnRequest => "on request", RunRule::AfterChanges => "after changes" };
-            let work = if name == COORDINATOR { String::new() } else { format!("access: {} · run: {run} · ", def.access.as_str()) };
-            text.extend(crew_talk::marked("    ", &format!("{work}own subagents: {subagents}"), dim(), width, usize::MAX));
-            if !def.job.is_empty() { text.extend(crew_talk::marked("    ", &def.job, dim(), width, usize::MAX)); }
-        }
+        let subagents = if def.subagents { "yes" } else { "no" };
+        let run = match def.run { RunRule::OnRequest => "on request", RunRule::AfterChanges => "after changes" };
+        let work = if name == COORDINATOR { String::new() } else { format!("access: {} · run: {run} · ", def.access.as_str()) };
+        text.extend(crew_talk::marked("    ", &format!("{work}own subagents: {subagents}"), dim(), width, usize::MAX));
+        if !def.job.is_empty() { text.extend(crew_talk::marked("    ", &def.job, dim(), width, usize::MAX)); }
+        if at > 0 { lines.push((Line::default(), None)); }
         lines.extend(text.into_iter().map(|line| (line, Some(at))));
     }
     lines

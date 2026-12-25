@@ -50,7 +50,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
     last row to the whole conversation of the crew. Work that still runs opens the same way. `/context` shows how full the context of each role is and lets Claude and Codex make room now.
   - Commands, code in answers and diffs have colors and line numbers. What the mouse is on stands out, everywhere in frag.
   - Models show with their whole name, and a default effort says which one it is.
-  - `/roles` changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
+  - `/roles` shows what each role does and may do, changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
     A role that works changes once its work has ended.
   - Programs a role leaves running are listed with their output and can be stopped; their results go back to the role.
   - Before a job frag warns when more than 95 % of the agent's quota is used, and offers another agent or to wait.

@@ -1554,7 +1554,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   tasks, the title, the log and the open items as they were. One that is taken opens a paused or finished crew as a
   message does.
 - **Roles of a running crew** (`/roles`, `src/tui/crew_roles.rs`, `set_role` in `src/crew/runner/commands.rs`). The page
-  lists each role with its agent, model, effort, own subagents, access, run rule and job, the Coordinator first. `↑↓` or
+  lists each role with its agent, model, effort, own subagents, access, run rule and job, the Coordinator first. All of it stands under
+  every role, also one that is off, with an empty line between them; what does not fit scrolls with the chosen role. `↑↓` or
   a click choose, `enter` opens the form of the settings (§16.1) and saves with `enter`, `x` turns a role off or on
   again; the Coordinator can change but not be turned off. A change is for this crew only and never touches
   `config.toml`; a crew keeps the roles it was made with, so changes in the settings reach only new crews. A role that

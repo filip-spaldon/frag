@@ -1608,8 +1608,15 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     let out = c.see(80, 24);
     assert!(["Coordinator", "Claude", "Executor", "Codex", "gpt-6", "high", "own subagents: yes"]
         .iter().all(|needle| out.contains(needle)), "{out}");
+    // Every role explains itself, not only the chosen one, and stands apart from the next.
+    let out = c.see(80, 40);
+    assert!(out.contains("own subagents: no") && out.matches("own subagents: ").count() == out.matches("model: ").count(), "{out}");
+    // Where they do not all fit, the whole chosen one is in sight.
+    let whole = c.see(80, 12);
+    assert!(!whole.contains("own subagents: no"), "{whole}");
     for _ in 0..2 { c.key(KeyCode::Down); }
-    assert!(c.see(80, 24).contains("own subagents: no"));
+    let out = c.see(80, 12);
+    assert!(out.contains("▌ Planner") && out.contains("own subagents: no"), "{out}");
     c.key(KeyCode::Esc);
 
     // /changes opens the changes view.
@@ -2170,12 +2177,12 @@ fn screens() {
     c.f.app.live = crate::live::Live::with(std::sync::Arc::new(fake));
     for agent in AgentKind::ALL { catalog(&mut c.f.app, agent); }
     c.runner.rename_session(&c.sid, "todo stranka").unwrap();
-    shoot(&mut c, "roles", 100, 18);
+    shoot(&mut c, "roles", 100, 28);
     c.key(KeyCode::Down);
     let mut next = CrewDef::built_in().roles["executor"].clone();
     (next.agent, next.model, next.effort) = (AgentKind::Claude, "opus".into(), "high".into());
     save(&c, None, json!({"next_roles": {"executor": next}}));
-    shoot(&mut c, "roles-change", 100, 18);
+    shoot(&mut c, "roles-change", 100, 28);
     c.key(KeyCode::Enter);
     shoot(&mut c, "role-form", 100, 18);
     c.key(KeyCode::Esc);

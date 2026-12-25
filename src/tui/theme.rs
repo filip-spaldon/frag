@@ -140,9 +140,10 @@ pub fn code(code: Code) -> Style {
 pub fn hover() -> Style {
     if colored() { accent().add_modifier(Modifier::BOLD).remove_modifier(Modifier::DIM) } else { Style::new().add_modifier(Modifier::UNDERLINED) }
 }
-/// The same for a key drawn as a button, where the accent would be the color of the button.
+/// The same for a key drawn as a button: it is filled with the color of the text instead of the accent. A line below its
+/// letter would have the color of the background, which hardly shows on some themes.
 pub fn hover_button() -> Style {
-    Style::new().add_modifier(Modifier::UNDERLINED)
+    if colored() { Style::new().fg(Color::Reset) } else { Style::new().add_modifier(Modifier::UNDERLINED).remove_modifier(Modifier::REVERSED) }
 }
 
 /// Secondary text.

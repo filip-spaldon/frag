@@ -1002,7 +1002,8 @@ fn what_the_mouse_is_on_stands_out() {
         let now = render_buffer(&mut c.f.app, 120, 30);
         let changed: Vec<_> = now.content.iter().zip(&still.content).filter(|(now, still)| now.style() != still.style()).collect();
         assert!(changed.iter().all(|(now, still)| now.bg == still.bg && now.symbol() == still.symbol()), "only the letters change");
-        assert!(changed.iter().all(|(now, _)| now.fg == ratatui::style::Color::Blue && now.modifier.contains(ratatui::style::Modifier::BOLD) || now.modifier.contains(ratatui::style::Modifier::UNDERLINED)));
+        assert!(changed.iter().all(|(now, _)| now.fg == ratatui::style::Color::Blue && now.modifier.contains(ratatui::style::Modifier::BOLD)
+            || now.fg == ratatui::style::Color::Reset && now.modifier.contains(ratatui::style::Modifier::REVERSED)));
         changed.iter().map(|(now, _)| now.symbol().to_owned()).collect::<String>()
     };
     assert_eq!(bright(&mut c), "");

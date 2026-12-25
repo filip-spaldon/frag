@@ -97,8 +97,10 @@ pub(super) fn now(doing: &crate::crew::doing::Doing) -> String {
 }
 
 /// The time and tokens of a job as they stand at the right.
-fn cost(job: &Job) -> String {
-    let columns = format!("{:>9} {:>6}", time(job).unwrap_or_default(), tokens(job.job.seen.tokens).unwrap_or_default());
+fn cost(job: &Job) -> String { columns(time(job), job.job.seen.tokens) }
+
+fn columns(time: Option<String>, used: Tokens) -> String {
+    let columns = format!("{:>9} {:>6}", time.unwrap_or_default(), tokens(used).unwrap_or_default());
     if columns.trim().is_empty() { String::new() } else { columns }
 }
 
@@ -241,8 +243,6 @@ impl Rows<'_> {
         let left = || left.iter().filter(|(of, ..)| *of == at);
         let points = left().map(|(.., points)| points.len()).sum();
         let unfolded = self.shows(&self.view.turns[at]);
-        // With nothing to unfold it leads to all of it at once.
-        if story.parts.is_empty() && points == 0 { return self.add(Some(Item::Turn(at)), [crew_progress::went(story, 0, false, self.width)]); }
         self.add(Some(Item::Went(at)), [crew_progress::went(story, points, unfolded, self.width)]);
         if !unfolded { return; }
         let view = self.view;
@@ -265,7 +265,7 @@ impl Rows<'_> {
             let clock = chrono::DateTime::from_timestamp_millis(part.at).map(|at| at.with_timezone(&chrono::Local).format("%H:%M  ").to_string());
             let clock = clock.filter(|_| self.width >= CLOCK).unwrap_or_default();
             let lead = vec![Span::styled(format!("    {clock}"), dim()), Span::styled(format!("{mark} "), style)];
-            let line = self.line(lead, (&part.role, who(part)), widths, &job.map(cost).unwrap_or_default(), 12, |room| crew_progress::did(part, word.as_deref(), room));
+            let line = self.line(lead, (&part.role, who(part)), widths, &job.map_or_else(|| columns(Some(part.took).filter(|ms| *ms >= 1000).map(span), part.tokens), cost), 12, |room| crew_progress::did(part, word.as_deref(), room));
             rows.push((Some(part.job.map_or(Item::Own(at), Item::Job)), line));
         }
         for (_, job, points) in left() {

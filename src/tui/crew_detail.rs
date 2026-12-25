@@ -8,12 +8,13 @@ use super::markdown;
 use super::theme::{self, accent, bold, dim, err, plain, warn};
 use super::ui::{head_fit, plural};
 use crate::cli::plain as printable;
-use crate::crew::JobId;
+use crate::crew::{JobId, Tokens};
 use crate::crew::db::{Event, JobState, Kind, TaskState};
 use crate::crew::def::{COORDINATOR, RoleDef};
-use crate::crew::view::View;
+use crate::crew::view::{Turn, View};
 use ratatui::text::{Line, Span};
 use std::collections::{BTreeMap, BTreeSet};
+use unicode_width::UnicodeWidthStr;
 
 /// Rows of a thought that is shown whole. A longer one folds to its first rows.
 const THOUGHT: usize = 4;
@@ -70,6 +71,7 @@ pub(super) fn details(view: &View, item: Item, (word, alive): (&'static str, boo
                 page.lines.extend(images(&message.images, width).into_iter().map(|(line, _)| line));
             }
             page.events(turn.events.iter());
+            if view.is_over(at, turn) { page.used(turn); }
             if at == view.now {
                 let jobs: Vec<JobId> = turn.jobs.iter().copied().filter(|id| view.jobs.get(id).is_some_and(|job| job.job.state == JobState::Runs)).collect();
                 if jobs.is_empty() { page.now(None); }
@@ -85,6 +87,11 @@ pub(super) fn details(view: &View, item: Item, (word, alive): (&'static str, boo
         }
         Item::Own(at) => {
             page.head(COORDINATOR, None);
+            if let Some(turn) = view.turns.get(at) {
+                let (took, tokens) = View::own_use(turn);
+                let words = (took >= 1000).then(|| span(took)).into_iter().chain(counts(tokens)).collect::<Vec<_>>().join(" · ");
+                if !words.is_empty() { page.text("  ", &words, dim()); }
+            }
             page.events(view.turns.get(at).iter().flat_map(|turn| &turn.events).filter(|event| own(event)));
         }
         // It unfolds in the conversation.
@@ -164,13 +171,10 @@ impl Page<'_> {
         let mark = if job.job.state == JobState::Runs { crew_motion::mark(crew_motion::step()) } else { mark };
         let elapsed = time(job).map_or_else(String::new, |time| format!(" · {time}"));
         self.lines.push(Line::from(vec![Span::styled(format!("{mark} {word}"), style), Span::styled(elapsed, dim())]));
-        let used = job.job.seen.tokens;
-        let count = |n: u64, what: &str| (n > 0).then(|| format!("{} {what}", theme::token_amount(n as i64)));
-        let tokens = [count(used.new, "new input"), count(used.cached, "cached input"), count(used.out, "output")];
         // The session of the role, so only while it works on this.
         let own = job.job.state == JobState::Runs && self.view.def.roles.get(&job.job.role).is_some_and(|role| job.agent.is_none_or(|agent| agent == role.agent));
         let context = self.view.contexts.get(&job.job.role).filter(|_| own).and_then(crew_progress::filled).map(|text| format!("context {text}"));
-        let tokens = tokens.into_iter().flatten().chain(context).collect::<Vec<_>>().join(" · ");
+        let tokens = counts(job.job.seen.tokens).chain(context).collect::<Vec<_>>().join(" · ");
         if !tokens.is_empty() { self.text("  ", &tokens, dim()); }
         self.open(id);
         let steps = crew_progress::steps(&self.view.plan(id, crate::model::now_ms()), job.job.state == JobState::Runs, self.width);
@@ -178,6 +182,20 @@ impl Page<'_> {
         self.lines.extend(steps);
         self.events(self.view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.job == Some(id)));
         if job.job.state == JobState::Runs { self.now(Some(id)); }
+    }
+
+    /// What each role used for a turn, below all of it.
+    fn used(&mut self, turn: &Turn) {
+        let used = self.view.used(turn);
+        if used.is_empty() { return; }
+        let all = used.iter().map(|(_, tokens)| tokens.new + tokens.out).sum::<u64>();
+        self.gap();
+        self.lines.push(ruled(vec![Span::styled("Tokens", bold())], &theme::token_amount(all as i64), self.width));
+        let widest = used.iter().map(|(role, _)| role_name(role).width()).max().unwrap_or(0);
+        for (role, tokens) in used {
+            let (name, words) = (role_name(role), counts(tokens).collect::<Vec<_>>().join(" · "));
+            self.text(&format!("  {name}{}  ", " ".repeat(widest - name.width())), &words, dim());
+        }
     }
 
     fn task(&mut self, at: usize) {
@@ -302,6 +320,12 @@ impl Page<'_> {
         for item in &report.not_done { self.text("  not done: ", item, plain()); }
         for check in &report.checks { self.text("  checked: ", check, plain()); }
     }
+}
+
+/// Tokens in words, each kind there is.
+fn counts(used: Tokens) -> impl Iterator<Item = String> {
+    let count = |n: u64, what: &str| (n > 0).then(|| format!("{} {what}", theme::token_amount(n as i64)));
+    [count(used.new, "new input"), count(used.cached, "cached input"), count(used.out, "output")].into_iter().flatten()
 }
 
 /// Whether an event is of the Coordinator's own work.

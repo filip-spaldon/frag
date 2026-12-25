@@ -634,18 +634,19 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
 - **Plan** (`src/crew/progress.rs`, `src/tui/crew_progress.rs`). Where an agent sends its list of steps (Claude's todo and task tools,
   Codex `turn/plan/updated`, ACP `plan`), a bar with `3 of 5` and the present step stands below the role instead of what it said last,
   and the detail of the job lists all steps. Without a plan there is no bar: frag guesses no progress.
-- **How it went**: `▸ How it went · 24 min · 5 jobs · tests passed`, below the answer of each turn that is over and had jobs, commands,
+- **How it went**: `▸ How it went · 24 min · 5 jobs · 205k tokens · tests passed`, below the answer of each turn that is over and had jobs, commands,
   changes, a refusal or an error, or that got no answer. An answer without any of it has no such line. The tests read "passed" once no
   command that ran some is left with a failure: the same one, or one with fewer last words, clears it. What was left open stands there too, in the color of a warning: `! 2 points not finished`. In a narrow window
-  the passed tests go first, then the jobs and the time. `enter` or a click unfolds the line in place, and folds it again: a row for each job and for
-  what the Coordinator did itself, with its start, mark, agent, changed files (or what it was told), how the commands that ran tests
-  ended, time and tokens; then the open points; then "Whole conversation of the crew". Each row leads to its details. With nothing to unfold the line leads
-  to the whole turn at once. What is unfolded stays so while the window is open. frag puts it together from its log; no model is asked.
+  the passed tests go first, then the jobs, the time and the tokens. `enter` or a click always unfolds the line in place, and folds it again: a row for the
+  Coordinator's own turns and for each job, with its start, mark, agent, changed files (or what it was told, or how much the Coordinator ran), how the commands that ran tests
+  ended, time and tokens; then the open points; then "Whole conversation of the crew". Each row leads to its details. What is unfolded stays so while the window is open. frag puts it together from its log; no model is asked.
 - **Details** go from the oldest to the newest: in a turn the user's message first, in a job its head, its open points and its steps, then all that was
   done. The answer to a question of frag stays below the question. What is done now has lines of its own below the text, fixed at the bottom
   when the text is longer, so it stays in sight wherever one reads; why the crew does not go on (your answer, a quota, paused, stopped) stands there too.
   Work that still goes on opens at its end, all else at its start. Who is at the end follows what comes; who scrolls up keeps their place, and `end` (or
   scrolling down) leads back. `home` goes to the start. Unfolding a thought at the end stops the following, so that it can be read. A background task's output is the same.
+- **Tokens** are new input plus output, as each agent counts them at the end of its turn; what came from its cache stands apart in the details. The details of
+  a turn that is over end with a list of what each role used, those of the Coordinator's own work begin with it like those of a job.
 - **Thinking** (event `thinking`) stands in the details between the steps, dim, as far as the agent tells it: Claude and Codex sum it up themselves, Antigravity
   sends its text. More than four rows fold to the first two; a click folds or unfolds one, `t` all of them. At most 16 KB before one step are kept. It is only for the
   window: no role, handoff, note, judge or team gets it.

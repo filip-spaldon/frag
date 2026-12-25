@@ -7,7 +7,7 @@
 
    Spustenie: node server.js, potom http://127.0.0.1:3210.
 
-   ▸ How it went · 11 min · 2 jobs · tests passed
+   ▸ How it went · 11 min · 2 jobs · 53k tokens · tests passed
 
  ❯ uprav vzhlad podla @frontend-design [Image #1]
    └ [Image #1]

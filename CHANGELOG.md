@@ -48,7 +48,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
   - A role that works shows what it does now, with a small animation. A question says in plain words what the command does and
     shows its start and its keys as buttons; `enter` shows all of it.
   - The plan of a working role shows as a bar with its present step. Below an answer one line says how the work behind it
-    went: time, jobs, tests and what was not finished. `enter` or a click unfolds it: each job leads to its details, what it did not finish unfolds on its own, the
+    went: time, jobs, tokens, tests and what was not finished. `enter` or a click unfolds it: each job leads to its details, what it did not finish unfolds on its own, the
     last row to the whole conversation of the crew. Work that still runs opens the same way. `/context` shows how full the context of each role is and lets Claude and Codex make room now.
   - Commands, code in answers and diffs have colors and line numbers. What the mouse is on stands out, everywhere in frag.
   - Models show with their whole name, also in Settings → Crew, and a default effort says which one it is.

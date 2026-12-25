@@ -5,7 +5,7 @@
 
    Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
 
-   ▸ How it went · 24 min · 5 jobs · tests passed
+   ▸ How it went · 24 min · 5 jobs · 147k tokens · tests passed
 
 
 

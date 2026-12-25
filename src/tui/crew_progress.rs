@@ -1,7 +1,7 @@
 //! How far the roles are and how it went, below the lines of the conversation and in the detail of a job.
 
 use super::crew_motion;
-use super::crew_talk::{COLUMNS, ruled, span};
+use super::crew_talk::{COLUMNS, ruled, span, tokens};
 use super::theme::{self, accent, bold, dim, ok, plain, warn};
 use super::ui::{head_fit, plural};
 use crate::cli::plain as printable;
@@ -74,11 +74,12 @@ pub(super) fn went(story: &Story, points: usize, open: bool, width: usize) -> Li
         (jobs, _) => Some(plural(jobs, "job", "jobs")),
     };
     let left = (points > 0).then(|| (format!("! {} not finished", plural(points, "point", "points")), warn()));
-    let mut bits: Vec<Option<(String, Style)>> = vec![story.took.map(|took| (span(took), dim())), work.map(|work| (work, dim())), tests, left];
+    let used = tokens(story.tokens).map(|used| (format!("{used} tokens"), dim()));
+    let mut bits: Vec<Option<(String, Style)>> = vec![story.took.map(|took| (span(took), dim())), work.map(|work| (work, dim())), used, tests, left];
     let (mark, title) = (if open { "  ▾ " } else { "  ▸ " }, "How it went");
     let wide = |bits: &[Option<(String, Style)>]| mark.width() + title.width() + bits.iter().flatten().map(|(text, _)| text.width() + 3).sum::<usize>();
     // The least telling gives way first. What went wrong stays.
-    for at in if story.passed == Some(false) { [1, 0, 2] } else { [2, 1, 0] } {
+    for at in if story.passed == Some(false) { [1, 0, 2, 3] } else { [3, 1, 0, 2] } {
         if wide(&bits) > width { bits[at] = None; }
     }
     let mut spans = vec![Span::raw(mark), Span::styled(title, bold())];
@@ -139,7 +140,7 @@ mod tests {
 
     #[test]
     fn one_line_says_how_a_turn_went_at_every_width() {
-        let story = |passed| Story { took: Some(24 * 60_000), jobs: 5, commands: 2, passed, parts: Vec::new() };
+        let story = |passed| Story { took: Some(24 * 60_000), jobs: 5, commands: 2, tokens: Default::default(), passed, parts: Vec::new() };
         let line = |passed, points, width| text(&went(&story(passed), points, false, width));
         assert_eq!(line(Some(true), 0, 100), "  ▸ How it went · 24 min · 5 jobs · tests passed");
         assert_eq!(line(None, 2, 100), "  ▸ How it went · 24 min · 5 jobs · ! 2 points not finished");
@@ -151,7 +152,7 @@ mod tests {
     #[test]
     fn a_row_keeps_the_tests_in_sight() {
         let part = |what: &str, files: &[&str], tests: &[(&str, i64)]| Part { job: Some(1), at: 0, role: "executor".into(), what: what.into(),
-            files: files.iter().map(|file| file.to_string()).collect(), tests: tests.iter().map(|(line, exit)| (line.to_string(), *exit)).collect() };
+            files: files.iter().map(|file| file.to_string()).collect(), tests: tests.iter().map(|(line, exit)| (line.to_string(), *exit)).collect(), took: 0, tokens: Default::default() };
         let row = |part: &Part, word, room| text(&Line::from(did(part, word, room)));
         let whole = part("server and API", &["a.js", "b.js", "c.js", "d.js"], &[("node --test", 1)]);
         assert_eq!(row(&whole, None, 80), "a.js, b.js, c.js and 1 more · node --test: failed (exit 1)");

@@ -5,14 +5,14 @@
 
    Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
 
-▌  ▾ How it went · 24 min · 5 jobs · tests passed
-     13:50  ✓ Executor  Codex   server.js, store.js                                    8 min    41k
-     13:55  ✓ Executor  Codex   public/index.html, app.js, style.css                   8 min    41k
-     14:00  ! Tester    Claude  node --test: failed (exit 1)                           2 min    12k
-     14:05  ✓ Executor  Codex   public/app.js                                          8 min    41k
-     14:10  ✓ Tester    Claude  node --test: passed                                    2 min    12k
+▌  ▾ How it went · 24 min · 5 jobs · 147k tokens · tests passed
+     22:06  · Coordinator  Claude  gave 5 jobs                                        24 min
+     22:07  ✓ Executor     Codex   server.js, store.js                                 8 min    41k
+     22:12  ✓ Executor     Codex   public/index.html, app.js, style.css                8 min    41k
+     22:17  ! Tester       Claude  node --test: failed (exit 1)                        2 min    12k
+     22:22  ✓ Executor     Codex   public/app.js                                       8 min    41k
+     22:27  ✓ Tester       Claude  node --test: passed                                 2 min    12k
      Whole conversation of the crew
-
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────

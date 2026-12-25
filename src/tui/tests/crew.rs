@@ -177,7 +177,7 @@ fn what_was_not_finished_stands_in_the_line_of_its_answer() {
     let next = c.asks("something else");
     c.answers(next, "Sure.");
     let out = c.see(100, 30);
-    assert!(out.contains("▸ How it went · 2 jobs · ! 2 points not finished") && !out.contains("the README") && out.matches("not finished").count() == 1, "{out}");
+    assert!(out.contains("▸ How it went · 2 jobs · 82k tokens · ! 2 points not finished") && !out.contains("the README") && out.matches("not finished").count() == 1, "{out}");
     // Solved.
     db::set_report(&c.runner.conn, &c.sid, 2, &report(Outcome::Done, "", &[])).unwrap();
     assert!(c.see(100, 30).contains("! 1 point not finished"));
@@ -185,8 +185,8 @@ fn what_was_not_finished_stands_in_the_line_of_its_answer() {
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!(out.contains("▾ How it went") && out.contains("▸ ! 1 point not finished · Tester") && !out.contains("- the README"), "{out}");
-    // Past the two jobs. It unfolds in place, by a key and by a click.
-    for _ in 0..3 { c.key(KeyCode::Down); }
+    // Past the Coordinator and the two jobs. It unfolds in place, by a key and by a click.
+    for _ in 0..4 { c.key(KeyCode::Down); }
     let out = c.see(100, 30);
     assert!(out.contains("x Dismiss") && out.contains("enter Open"), "{out}");
     c.key(KeyCode::Enter);
@@ -217,7 +217,7 @@ fn unfinished_points_go_one_after_the_other() {
     c.see(100, 40);
     c.key(KeyCode::Enter);
     c.see(100, 40);
-    for _ in 0..5 { c.key(KeyCode::Down); }
+    for _ in 0..6 { c.key(KeyCode::Down); }
     for (n, left) in [(2, 2), (3, 1), (1, 0)] {
         c.press('x');
         assert_eq!(c.told(), Command::Dismiss(n));
@@ -235,8 +235,10 @@ fn what_the_user_stopped_and_what_a_role_left_unsaid_have_words() {
     c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn).with(json!({"stopped": true})));
     let out = c.see(100, 30);
     assert!(out.contains("you stopped it") && !out.contains("no answer") && out.contains("▸ How it went"), "{out}");
-    // Nothing to unfold: it leads to what was done.
     c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    assert!(c.see(100, 30).contains("▾ How it went") && c.see(100, 30).contains("Whole conversation of the crew"));
+    c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
     assert!(c.see(100, 30).contains("I count."));
     c.key(KeyCode::Esc);
@@ -247,7 +249,7 @@ fn what_the_user_stopped_and_what_a_role_left_unsaid_have_words() {
     c.see(100, 30);
     c.key(KeyCode::Enter);
     c.see(100, 30);
-    for _ in 0..2 { c.key(KeyCode::Down); }
+    for _ in 0..3 { c.key(KeyCode::Down); }
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!(out.contains("- it did not say whether all of it is done") && out.contains("! Tester") && out.contains("partial"), "{out}");
@@ -839,7 +841,7 @@ fn what_the_coordinator_left_open_is_listed_once_and_can_go() {
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!(!out.contains("cargo install failed") && out.contains("How it went · 1 command · ! 1 point not finished") && out.contains("▸ ! 1 point not finished · Coordinator"), "{out}");
-    c.key(KeyCode::Down);
+    for _ in 0..2 { c.key(KeyCode::Down); }
     c.key(KeyCode::Enter);
     assert_eq!(c.see(100, 30).matches("cargo install failed").count(), 1);
     let next = c.asks("and now?");
@@ -1223,7 +1225,7 @@ fn the_details_follow_at_the_end() {
     c.see(120, 30);
     c.key(KeyCode::Enter);
     c.see(120, 30);
-    c.key(KeyCode::Down);
+    for _ in 0..2 { c.key(KeyCode::Down); }
     c.key(KeyCode::Enter);
     let out = c.see(120, 16);
     assert!(out.contains("Executor · Codex") && out.contains("✓ done") && !out.contains("Newest words."), "{out}");
@@ -1261,14 +1263,14 @@ fn how_it_went_is_one_line_that_unfolds() {
     c.f.app.poll_running();
     let out = c.see(120, 40);
     let at = |out: &str, text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
-    assert!(at(&out, "It is done.") < at(&out, "▸ How it went · 24 min · 5 jobs · tests passed") && !out.contains("Executor") && out.contains("enter Open"), "{out}");
+    assert!(at(&out, "It is done.") < at(&out, "▸ How it went · 24 min · 5 jobs · 205k tokens · tests passed") && !out.contains("Executor") && out.contains("enter Open"), "{out}");
     c.key(KeyCode::Enter);
     let out = c.see(120, 40);
-    let rows = ["▾ How it went · 24 min", "✓ Executor  Codex   server.js, store.js", "! Tester    Claude  node --test: failed (exit 1)", "✓ Executor  Codex   public/app.js",
-        "✓ Tester    Claude  node --test: passed", "Whole conversation of the crew"].map(|row| at(&out, row));
+    let rows = ["▾ How it went · 24 min", "· Coordinator  Claude  gave 5 jobs", "✓ Executor     Codex   server.js, store.js", "! Tester       Claude  node --test: failed (exit 1)", "✓ Executor     Codex   public/app.js",
+        "✓ Tester       Claude  node --test: passed", "Whole conversation of the crew"].map(|row| at(&out, row));
     assert!(rows.is_sorted() && out.contains("41k") && out.contains("enter Fold") && !out.contains("with all details"), "{out}");
     // Each row leads to its job, the last one to everything, and the line stays unfolded.
-    c.key(KeyCode::Down);
+    for _ in 0..2 { c.key(KeyCode::Down); }
     c.key(KeyCode::Enter);
     let out = c.see(120, 40);
     assert!(out.contains("Executor · Codex") && out.contains("40k new input") && !out.contains("exit 1"), "{out}");
@@ -1279,7 +1281,7 @@ fn how_it_went_is_one_line_that_unfolds() {
     assert!(out.contains("with all details") && out.contains("exit 1") && out.contains("It is done."), "{out}");
     c.key(KeyCode::Esc);
     assert!(c.see(120, 40).contains("▾ How it went"));
-    for _ in 0..6 { c.key(KeyCode::Up); }
+    for _ in 0..7 { c.key(KeyCode::Up); }
     c.key(KeyCode::Enter);
     assert!(c.see(120, 40).contains("▸ How it went"));
     // What comes out of it is in sight in a small window too.
@@ -1298,6 +1300,47 @@ fn how_it_went_is_one_line_that_unfolds() {
     assert_eq!(c.see(120, 60).matches("How it went").count(), 1);
     c.key(KeyCode::Enter);
     assert!(c.see(120, 60).contains("I look."));
+}
+
+/// Work of the Coordinator alone unfolds like that of the roles, and all of it says what it cost.
+#[test]
+fn how_much_was_used_stands_with_the_work() {
+    let mut c = crew();
+    let used = |new: u64, out: u64| json!({"tokens": {"new": new, "cached": 1_000_000, "out": out}});
+    let turn = c.asks("look at the comments");
+    for line in ["gh pr list", "gh pr view 22"] { c.write(Entry::new(Kind::Command, line).role("coordinator").parent(turn).with(json!({"exit": 0}))); }
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn).with(used(20_000, 4_000)));
+    c.write(Entry::new(Kind::Answer, "Two new ones.").role("coordinator").parent(turn).with(json!({"open": []})));
+    c.runner.conn.execute("UPDATE crew_events SET ts=ts-78000 WHERE id<=?1", [turn]).unwrap();
+    assert!(c.see(100, 30).contains("▸ How it went · 1 min · 2 commands · 24k tokens"));
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 30);
+    let row = out.lines().find(|line| line.contains("2 commands") && !line.contains("How")).unwrap_or_else(|| panic!("{out}"));
+    assert!(row.contains("Coordinator  Claude") && row.trim_end().ends_with("1 min    24k") && out.contains("Whole conversation of the crew"), "{out}");
+    // Its own page, then all of it.
+    for head in ["1 min · 20k new input · 1000k cached input · 4k output", "Coordinator  20k new input · 1000k cached input · 4k output"] {
+        c.key(KeyCode::Down);
+        c.key(KeyCode::Enter);
+        let out = c.see(100, 30);
+        assert!(out.contains(head) && out.contains("gh pr view 22") && out.contains("esc Back"), "{out}");
+        c.key(KeyCode::Esc);
+        assert!(c.see(100, 30).contains("▾ How it went"));
+    }
+    // With roles each is named once, with all it used.
+    let next = c.asks("build it");
+    for (id, role) in [(1, "executor"), (2, "tester"), (3, "executor")] { c.job(id, role, JobState::Done, Some(report(Outcome::Done, "", &[]))); }
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(next).with(used(1_000, 1_000)));
+    c.write(Entry::new(Kind::Answer, "Built.").role("coordinator").parent(next).with(json!({"open": []})));
+    c.key(KeyCode::Esc);
+    assert!(c.see(100, 40).contains("▸ How it went · 3 jobs · 125k tokens"));
+    c.key(KeyCode::Enter);
+    c.see(100, 40);
+    for _ in 0..5 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Enter);
+    for w in [50, 60, 100, 160] {
+        let out = c.see(w, 60);
+        assert!(out.contains("Tokens ─") && out.contains(" 125k") && out.contains("Executor     80k new input"), "{w}: {out}");
+    }
 }
 
 #[test]
@@ -2297,10 +2340,10 @@ fn screens() {
     shoot(&mut c, "not-finished", 100, 20);
     c.key(KeyCode::Enter);
     c.see(100, 26);
-    for _ in 0..3 { c.key(KeyCode::Down); }
+    for _ in 0..4 { c.key(KeyCode::Down); }
     c.key(KeyCode::Enter);
     shoot(&mut c, "not-finished-open", 100, 26);
-    for _ in 0..3 { c.key(KeyCode::Up); }
+    for _ in 0..4 { c.key(KeyCode::Up); }
     c.key(KeyCode::Enter);
     c.key(KeyCode::Esc);
     let turn = c.asks("ako to cele spustim?");
@@ -2312,7 +2355,7 @@ fn screens() {
     shoot(&mut c, "selected", 100, 32);
     c.key(KeyCode::Enter);
     c.see(100, 32);
-    for _ in 0..2 { c.key(KeyCode::Down); }
+    for _ in 0..3 { c.key(KeyCode::Down); }
     c.key(KeyCode::Enter);
     shoot(&mut c, "detail-job", 100, 24);
     c.key(KeyCode::Esc);
@@ -2330,7 +2373,7 @@ fn screens() {
     for _ in 0..8 { c.key(KeyCode::Down); }
     c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
-    shoot(&mut c, "detail-turn", 100, 30);
+    shoot(&mut c, "detail-turn", 100, 40);
     c.press('c');
     shoot(&mut c, "changes", 100, 18);
     c.key(KeyCode::Down);

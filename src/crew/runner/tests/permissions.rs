@@ -1,4 +1,5 @@
 use super::*;
+use super::tasks::{finished, starts, task};
 use crate::crew::def::Access;
 
 /// The user's case: the crew could not install frag, and made a job of it.
@@ -1118,6 +1119,50 @@ fn review_26b_an_agent_that_took_its_request_back_gets_no_answer() {
     runner.live(COORDINATOR).events.push_back(DriverEvent::PermissionCancelled { id: id.clone() });
     assert!(runner.decide(COORDINATOR, &id, agents::Decision::Allow).is_err());
     assert_eq!(crew.agents.world().decisions, [agents::Decision::Ask]);
+}
+
+/// Agy takes back what it asked beside something that was refused.
+#[test]
+fn what_an_agent_took_back_itself_is_no_error() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
+    assert!(asks(&mut crew, command("cargo install x")));
+    let runner = crew.runner.as_mut().unwrap();
+    let id = runner.live(COORDINATOR).turn.as_ref().unwrap().requests.keys().next().unwrap().clone();
+    runner.live(COORDINATOR).events.push_back(DriverEvent::PermissionCancelled { id });
+    runner.def.mode = Mode::Plan;
+    runner.atomic(|runner| runner.withdraw_forbidden_permissions()).unwrap();
+    assert!(crew.texts(Kind::Error).is_empty(), "{:?}", crew.texts(Kind::Error));
+    assert_eq!(crew.texts(Kind::Refused), ["cargo install x"]);
+}
+
+/// Agy lists each command as a task too, also one that it was not allowed to run.
+#[test]
+fn a_refused_command_is_not_open_as_a_task_as_well() {
+    let line = "node tests/one.js";
+    let run = |ends: Vec<Step>| {
+        let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+        crew.agents.turn(COORDINATOR, [give("planner", "look")]);
+        let begins = starts(&crew, "planner", vec![task("b1", line)]);
+        crew.agents.turn("planner", begins.into_iter().chain(ends).chain([finished("b1", line, Some(false), None, ""), report("done", "Looked."), done("")]));
+        crew.agents.turn(COORDINATOR, [done("ok")]);
+        crew.say("look");
+        (crew.texts(Kind::Refused), crew.open_items())
+    };
+    assert_eq!(run(vec![Step::Ask(command(line), vec![])]), (vec![line.to_owned()], vec![]));
+    assert_eq!(run(vec![]), (vec![], vec![format!("planner: not done: background task '{line}' failed")]));
+}
+
+/// What the agents keep for themselves is no change of the crew, but their settings are.
+#[test]
+fn the_state_of_the_agents_is_no_change() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    crew.say("go");
+    let home = crew.paths.home.clone();
+    let agy = crew.paths.agent_root(AgentKind::Agy).to_owned();
+    let runner = crew.runner.as_ref().unwrap();
+    for own in [agy.join("antigravity-cli/brain/x/transcript.jsonl"), home.join(".config/herdr-app/view.json"), crew.paths.claude_json()] { assert!(runner.own_state(&own), "{own:?}"); }
+    for other in [agy.join("settings.json"), agy.join("antigravity-cli/settings.json"), home.join(".config/omarchy/shell.json"), home.join(".config/herdr/config.toml"), crew.project.join("a.rs")] { assert!(!runner.own_state(&other), "{other:?}"); }
 }
 
 /// The request ends without a word, so only the agent's process knows it.

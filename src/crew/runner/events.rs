@@ -103,7 +103,7 @@ impl Runner {
             }
             DriverEvent::TaskTurnOver => {
                 let said = self.live(role).turn.as_mut().map(Turn::take_words).unwrap_or_default();
-                if !said.trim().is_empty() { log(self, Kind::Said, &said, json!({}))?; }
+                if says_something(&said) { log(self, Kind::Said, &said, json!({}))?; }
             }
             DriverEvent::SubagentStarted { native_id, name } => {
                 db::hide_native(&self.store.conn, &self.session, role, self.agent(role), &native_id)?;
@@ -153,7 +153,7 @@ impl Runner {
                 // Only the last message counts as the answer, and it is not known before the end.
                 let earlier = std::mem::replace(&mut turn.text, text.clone());
                 let told = if earlier == text { Some(0) } else { turn.said.take() };
-                if told.is_none() && !earlier.is_empty() { log(self, Kind::Said, &earlier, json!({}))?; }
+                if told.is_none() && says_something(&earlier) { log(self, Kind::Said, &earlier, json!({}))?; }
             }
             DriverEvent::TextDelta(text) => {
                 if let Some(turn) = &mut self.live(role).turn && turn.parts.len() + text.len() <= PARTS { turn.parts.push_str(&text); }
@@ -194,7 +194,10 @@ impl Runner {
                 self.live(role).commands.retain(|command| command.request != id);
                 if let Some(turn) = &mut self.live(role).turn {
                     turn.left.remove(&id);
-                    if let Some(open) = turn.requests.remove(&id) { self.withdraw(&open)?; }
+                    if let Some(open) = turn.requests.remove(&id) {
+                        turn.not_run.insert(requests::describe(&open.request));
+                        self.withdraw(&open)?;
+                    }
                 }
             }
             DriverEvent::Runs { id } => {
@@ -374,7 +377,7 @@ impl Runner {
         // The log may have its last message already, and only that one.
         if !text.trim().is_empty() && text.trim() != turn.text.trim() { (turn.text, turn.said) = (text, None); }
         let (id, job) = (turn.id, turn.todo.job);
-        if !progress.trim().is_empty() { self.event(Entry::new(Kind::Said, &progress).role(role).job(job).parent(id))?; }
+        if says_something(&progress) { self.event(Entry::new(Kind::Said, &progress).role(role).job(job).parent(id))?; }
         let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
         let whole = !turn.cut && turn.limit.is_none() && turn.crew_calls.is_empty();
         // Antigravity ends at a refusal; the reason goes with its next message.
@@ -407,6 +410,7 @@ impl Runner {
             None if matches!(request.kind, OwnedKind::Unknown) => json!({}),
             None => json!({"origin": "parent"}),
         };
+        if let Some(turn) = &mut self.live(role).turn { turn.not_run.insert(what.into()); }
         self.record_refusal(role, what, by, origin)
     }
 
@@ -510,7 +514,9 @@ impl Runner {
             .with(json!({"background_ended": task.id, "background_start": task.event, "ok": ok, "in_turn": in_turn, "may_run": end == TaskEnd::MayRun}));
         self.event(match task.origin { Some(origin) => entry.parent(origin), None => entry })?;
         self.record_task(role, &task)?;
-        if ok == Some(false) && !task.saw_result {
+        // Agy lists each command as a task, also one that never ran. That it was refused is a point of its own.
+        let never_ran = in_turn && self.live(role).turn.as_ref().is_some_and(|turn| turn.not_run.contains(&task.title));
+        if ok == Some(false) && !task.saw_result && !never_ran {
             self.leave_open(role, task.job, &task.id, format!("background task '{}' failed", task.title))?;
         }
         self.update_background(role, task.job)?;
@@ -560,7 +566,25 @@ impl Runner {
     pub(super) fn no_tests(&self, role: &str, files: &[ChangedFile]) -> Vec<PathBuf> {
         if self.def.roles.get(role).is_none_or(|role| role.access != Access::Tests) { return Vec::new(); }
         let test = |file: &ChangedFile| file.path.strip_prefix(self.recorder.project()).is_ok_and(policy::test_file);
-        files.iter().filter(|file| file.named && !test(file)).map(|file| file.path.clone()).collect()
+        // A file that the crew made in an ordinary folder outside the project is a helper of its own, such as a script that it runs.
+        // Hidden folders of the home hold settings.
+        let runs = std::cell::OnceCell::new();
+        let helper = |file: &ChangedFile| {
+            let ordinary = match file.path.strip_prefix(&self.paths.home) {
+                Ok(rest) => rest.components().next().is_some_and(|first| !first.as_os_str().to_string_lossy().starts_with('.')),
+                Err(_) => file.path.starts_with(std::env::temp_dir()) || file.path.starts_with("/tmp"),
+            };
+            ordinary && !file.path.starts_with(self.recorder.project()) && (file.status == 'A' || self.made(&file.path, runs.get_or_init(|| self.runs())))
+        };
+        files.iter().filter(|file| file.named && !test(file) && !helper(file)).map(|file| file.path.clone()).collect()
+    }
+
+    /// Whether a program keeps its own state here all the time, as each agent does in its home. Their settings are no such thing.
+    pub(super) fn own_state(&self, path: &Path) -> bool {
+        const SETTINGS: &[&str] = &["settings.json", "settings.local.json", "config.toml", "mcp_config.json", "hooks.json", "CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+        let settings = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| SETTINGS.contains(&name));
+        path == self.paths.claude_json() || path.starts_with(self.paths.home.join(".config/herdr-app"))
+            || !settings && AgentKind::ALL.into_iter().any(|agent| path.starts_with(self.paths.agent_root(agent)))
     }
 
     /// Whether `paths` name this file, or a folder inside the project that holds it.
@@ -837,6 +861,9 @@ pub(super) fn still_run(left: &[(TaskRef, String)]) -> String {
 
 /// The name of a failure that no job can be charged with, among the ids of background tasks.
 fn unclear_name(line: &str, cwd: &Path) -> String { format!("unclear {} {line}", cwd.display()) }
+
+/// Whether a message is more than the dots that Antigravity sends while it goes on.
+fn says_something(text: &str) -> bool { !text.chars().all(|c| c.is_whitespace() || matches!(c, '.' | '…')) }
 
 /// The only one, if there is just one.
 fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {

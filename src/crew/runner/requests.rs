@@ -83,7 +83,7 @@ impl Grant {
 
 /// A request without an answer, and its card if the user has to give it.
 pub(super) struct Open {
-    request: OwnedRequest,
+    pub request: OwnedRequest,
     escalated: bool,
     card: Option<i64>,
     /// The judge has it. Without that and a card the agent gets its answer just now.
@@ -148,7 +148,7 @@ const CLOCK: i64 = 20;
 const LONG: i64 = 15 * 60_000;
 
 /// What a tool of the crew did, and when.
-struct Run { from: i64, to: i64, text: String, looks: std::cell::OnceCell<bool> }
+pub(super) struct Run { from: i64, to: i64, text: String, looks: std::cell::OnceCell<bool> }
 
 /// By which name a command has to know a path to have made it: that of the entry of a temporary folder, or of the second folder
 /// below home, as in `~/Work/review`.
@@ -277,7 +277,7 @@ impl Runner {
     }
 
     /// What the tools of the crew did, and from when to when they ran. The time a question waited for the user does not count.
-    fn runs(&self) -> Vec<Run> {
+    pub(super) fn runs(&self) -> Vec<Run> {
         let events = db::events(&self.store.conn, &self.session, 0).unwrap_or_default();
         let ends: BTreeMap<&str, i64> = events.iter().filter(|event| event.kind == Kind::ToolEnd).filter_map(|event| Some((event.payload["id"].as_str()?, event.at))).collect();
         let settled: Vec<(i64, bool)> = events.iter().filter(|event| event.kind == Kind::Settled).map(|event| (event.at, event.text.starts_with("allowed"))).collect();
@@ -296,7 +296,7 @@ impl Runner {
 
     /// Whether the crew made a file or folder, with all that is in it: it came to be, and was changed, only while commands of
     /// the crew ran that name it or the folder it lies in. What was moved there keeps the time of its last change.
-    fn made(&self, path: &Path, runs: &[Run]) -> bool {
+    pub(super) fn made(&self, path: &Path, runs: &[Run]) -> bool {
         let Some(name) = own_folder(path, &self.paths.home) else { return false };
         let ms = |time: std::io::Result<std::time::SystemTime>| Some(time.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64);
         let times = |path: &Path| { let meta = path.symlink_metadata().ok()?; Some((ms(meta.created())?, ms(meta.modified())?)) };
@@ -497,7 +497,10 @@ impl Runner {
         self.after_commit(move |this| {
             let told = this.decide(&role, &id, decision.clone());
             this.atomic(|this| match (told, decision) {
-                (Err(error), _) => this.not_told(&role, &id, answer.as_ref(), &error),
+                (Err(error), _) => {
+                    if let Some(turn) = &mut this.live(&role).turn { turn.not_run.insert(describe(&request)); }
+                    this.not_told(&role, &id, answer.as_ref(), &error)
+                }
                 // The agent's own sandbox or check would decide, but there is none. What Claude's check gives back is for the user,
                 // whose own rules can ask for that.
                 (Ok(Decided::Card), _) if answer.is_none() && this.def.mode == Mode::Auto && this.agent(&role) != AgentKind::Claude => this.weigh(&role, id, request, false, (NO_CHECK, Care::Judge), false),
@@ -540,6 +543,7 @@ impl Runner {
     pub(super) fn approved(&mut self, role: &str, id: &str, request: &OwnedRequest, paths: Vec<PathBuf>, looked: bool) -> Result<()> {
         self.command_allowed(role, id, request, &paths);
         let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
+        turn.not_run.remove(&describe(request));
         turn.named.extend(paths.iter().cloned());
         let job = turn.todo.job;
         self.update_seen(role, job, |seen| seen.facts.allowed(&describe(request)))?;
@@ -563,7 +567,8 @@ impl Runner {
     /// The agent did not get its answer, for example because it does not wait for it any more.
     fn not_told(&mut self, role: &str, id: &str, answer: Option<&Answer>, error: &anyhow::Error) -> Result<()> {
         let why = format!("no answer was possible: {error:#}");
-        self.event(Entry::new(Kind::Error, &why).role(role))?;
+        // Agy takes back all that it asked at the same time once one of it is refused. Without a word of the user that is no failure.
+        if answer.is_some() || !self.cancelled(role, id) { self.event(Entry::new(Kind::Error, &why).role(role))?; }
         self.end_request(role, id, answer, "withdrawn", &Err(anyhow!(why)))
     }
 
@@ -574,6 +579,11 @@ impl Runner {
             Ok(_) => Ok(()),
             Err(error) => this.atomic(|this| this.not_told(&role, &id, None, &error)),
         })
+    }
+
+    /// Whether the agent itself has taken a request back.
+    fn cancelled(&self, role: &str, id: &str) -> bool {
+        self.roles.get(role).is_some_and(|live| live.events.iter().any(|event| matches!(event, DriverEvent::PermissionCancelled { id: gone } if gone == id)))
     }
 
     /// Gives an answer to the agent now, unless it needs none any more.

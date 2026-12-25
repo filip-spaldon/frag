@@ -90,6 +90,8 @@ pub(super) struct Turn {
     pub denied_actions: BTreeMap<String, (String, Vec<String>)>,
     /// What the judge let through, with the words for the log, until the agent has its answer.
     pub let_through: BTreeMap<String, String>,
+    /// What was refused or taken back, so that it never ran.
+    pub not_run: BTreeSet<String>,
     /// The reasons of frag's own refusals, which the agent's process reports again.
     pub told: Vec<String>,
     pub tools: BTreeSet<String>,
@@ -552,6 +554,7 @@ impl Runner {
         let error = error.map_or_else(String::new, |error| format!("frag could not record the changes: {error:#}"));
         let theirs: BTreeSet<PathBuf> = std::mem::take(&mut turn.of_others).into_iter().chain(self.paths_of_other_tasks(turn.id)).collect();
         files.retain(|file| self.names(&turn.named, &file.path) || !self.names(&theirs, &file.path));
+        files.retain(|file| file.named || !self.own_state(&file.path));
         for open in std::mem::take(&mut turn.requests).into_values() { self.withdraw(&open)?; }
         if !files.is_empty() || !refs.is_empty() {
             let text = files.iter().map(|file| format!("{} {} +{} -{}", file.status, file.path.display(), file.added, file.removed))

@@ -270,7 +270,10 @@ pub fn line(session: &str, event: &Event) -> Option<String> {
             format!("! {role}: {text}\n  frag crew answer {} {} {answers}\n", short(session), event.payload["card"])
         }
         Kind::Settled => format!("  {text}\n"),
-        Kind::Refused => format!("{role} was refused: {text}\n"),
+        Kind::Refused => {
+            let why = super::report::why_refused(&event.payload).map_or_else(String::new, |why| format!("  because: {why}\n"));
+            format!("{role} was refused: {text}\n{why}")
+        }
         Kind::Notice | Kind::Undo => format!("- {text}\n"),
         Kind::Error => format!("error: {role}: {text}\n"),
         Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Said | Kind::Thinking | Kind::Tool | Kind::ToolEnd | Kind::Command | Kind::File | Kind::Subagent => return None,

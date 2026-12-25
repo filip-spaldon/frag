@@ -466,7 +466,7 @@ impl<'a> Outside<'a> {
         // The whole text without any grammar first, only for names that need no context.
         if self.text(text, &[], false) == Reach::Protected { return (Reach::Protected, false); }
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         // Twice, because a variable can be used above the place where it is set.
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
@@ -481,7 +481,7 @@ impl<'a> Outside<'a> {
     /// The commands of a line, also those in `$(…)` and of a shell that it starts, with the values of its variables.
     pub fn parts(&self, place: &Place, text: &str) -> Parts {
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
         shell.unfold();
@@ -493,7 +493,7 @@ impl<'a> Outside<'a> {
         // Only an address, not data, is what `curl -G` gives.
         let asks = |words: &Vec<Word>| words.iter().any(|word| base(&word[0]) == "curl") && words.iter().any(|word| matches!(&*word[0], "-G" | "--get")) && !words.iter().flatten().any(|word| word.contains('@'));
         let sends = shell.sends(&commands.iter().filter(|words| !asks(words)).cloned().collect::<Vec<_>>()) != Reach::Ordinary;
-        Parts { writes: shell.writes, reads: shell.reads, texts: shell.texts, fed: shell.fed, given: shell.given, folders, sends, login: shell.login, broken: shell.broken || self.budget.spent(), commands }
+        Parts { writes: shell.writes, reads: shell.reads, texts: shell.texts, fed: shell.fed, given: shell.given, folders, sends, login: shell.login, broken: shell.broken || self.budget.spent(), cut: shell.cut, commands }
     }
 
     /// The real place of a path as a command in `folder` names it.
@@ -655,6 +655,8 @@ struct Shell<'a> {
     /// It uses a login that stands in the environment, or its end cannot be told.
     login: bool,
     broken: bool,
+    /// Some values of a variable are left out.
+    cut: bool,
     worst: Reach,
 }
 
@@ -670,6 +672,8 @@ pub(super) struct Parts {
     pub sends: bool,
     pub login: bool,
     pub broken: bool,
+    /// Its words do not say all that they can be: a variable has too many values.
+    pub cut: bool,
 }
 
 /// The words of the command that is being read.
@@ -948,6 +952,7 @@ impl Shell<'_> {
         let word = open.word.take().unwrap_or_else(|| vec![String::new()]);
         if word.len() * values.len() > MAX_VALUES || word.iter().map(String::len).max().unwrap_or(0) + values.iter().map(String::len).max().unwrap_or(0) > MAX_WORD {
             self.doubt();
+            self.cut = true;
             values.truncate(1);
             if values[0].len() > 1_000 { values[0] = UNKNOWN.to_string(); }
         }
@@ -973,7 +978,7 @@ impl Shell<'_> {
         let values = self.vars.entry(name.into()).or_default();
         self.outside.budget.spend(values.len() * (2 + value.len() / 32));
         if !values.contains(&value) { values.push(value); }
-        if values.len() > MAX_VALUES { values.truncate(MAX_VALUES); self.doubt(); }
+        if values.len() > MAX_VALUES { values.truncate(MAX_VALUES); self.cut = true; self.doubt(); }
     }
 
     fn end(&mut self, open: &mut Open) {
@@ -1001,7 +1006,7 @@ impl Shell<'_> {
         if fed { self.fed.insert(self.commands.len()); }
         self.outside.budget.spend(60);
         self.commands.push(words);
-        if self.commands.len() > MAX_WORDS { self.commands.truncate(MAX_WORDS); self.doubt(); }
+        if self.commands.len() > MAX_WORDS { self.commands.truncate(MAX_WORDS); self.torn(); }
     }
 
     /// Takes the texts of the here-documents of the line that has ended.
@@ -1246,6 +1251,58 @@ impl Shell<'_> {
         let mut urls = all().filter_map(|word| word.split_once("://")).map(|(_, url)| url).peekable();
         if urls.peek().is_some() && urls.all(here) { Reach::Ordinary } else { Reach::Doubt }
     }
+}
+
+/// Whether a word is long and mixed enough to be a key, or data that was put into letters.
+fn odd(text: &str) -> bool {
+    let hex = |part: &str, len: usize| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit());
+    let parts = text.split(|c: char| !c.is_ascii_alphanumeric()).collect::<Vec<_>>();
+    parts.iter().any(|run| run.len() > 40 || run.len() > 18 && run.bytes().any(|b| b.is_ascii_digit()) && run.bytes().any(|b| b.is_ascii_alphabetic()))
+        || parts.windows(5).any(|five| five.iter().zip([8, 4, 4, 4, 12]).all(|(part, len)| hex(part, len)))
+}
+
+/// Whether an address only names a public page: nothing in it can carry data out, and it is not in the user's own network.
+pub(super) fn plain_address(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let labels = host.split('.').collect::<Vec<_>>();
+    let label = |label: &&str| !label.is_empty() && label.len() <= 30 && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let own = ["local", "localhost", "localdomain", "internal", "intranet", "lan", "home", "corp", "private", "test", "arpa", "onion", "box"];
+    // Names that lead into the user's own network, or to any address that stands in them.
+    let inside = ["ts.net", "nip.io", "sslip.io", "xip.io", "localtest.me", "lvh.me", "vcap.me", "traefik.me", "myfritz.net", "plex.direct", "local-ip.sh", "local-ip.co",
+        "router.asus.com", "asusrouter.com", "tplinkwifi.net", "tplinklogin.net", "routerlogin.net", "routerlogin.com", "miwifi.com", "mywifiext.net", "linksyssmartwifi.com"];
+    let address = |label: &str| label.split('-').filter(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())).count() >= 4;
+    // The name of a commit is a public word at those who keep them.
+    let hosts = ["github.com", "raw.githubusercontent.com", "gitlab.com", "codeberg.org"];
+    let commit = |part: &str| part.len() == 40 && part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let path = if hosts.contains(&host) { path.split('/').filter(|part| !commit(part)).collect::<Vec<_>>().join("/") } else { path.to_owned() };
+    let public = (2..=5).contains(&labels.len()) && labels.iter().all(label) && !labels.iter().any(|label| address(label))
+        && labels.last().is_some_and(|last| last.len() > 1 && last.bytes().all(|b| b.is_ascii_lowercase()) && !own.contains(last)) && !inside.iter().any(|name| host == *name || host.strip_suffix(name).is_some_and(|before| before.ends_with('.')));
+    public && url.len() <= 200 && !odd(host) && !odd(&path) && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-~+@:,".contains(&b))
+}
+
+/// Whether a request to the network only looks for a public page, or for some words. The name of a host alone, as the sandbox of
+/// Codex gives it, does not say what goes there.
+pub(super) fn only_asks(target: &str) -> bool {
+    let words = target.contains(' ') && !target.contains("://") && target.chars().count() <= 200 && !target.contains(char::is_control) && !odd(target);
+    words || plain_address(target)
+}
+
+/// Whether `curl` only gets public pages and shows them.
+pub(super) fn plain_get(rest: &[&str]) -> bool {
+    let mut words = rest.iter().copied();
+    let mut pages = 0;
+    while let Some(word) = words.next() {
+        let good = match word {
+            "--fail" | "--silent" | "--show-error" | "--location" | "--head" | "--compressed" => true,
+            "-m" | "--max-time" | "--connect-timeout" | "--retry" => words.next().is_some_and(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())),
+            _ if word.starts_with("--") => false,
+            _ if word.starts_with('-') => word.len() > 1 && word[1..].bytes().all(|b| b"fsSLI".contains(&b)),
+            _ => { pages += 1; plain_address(word) }
+        };
+        if !good { return false; }
+    }
+    pages > 0
 }
 
 /// Whether an address, without its scheme, is on this computer.

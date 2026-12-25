@@ -207,6 +207,21 @@ fn a_new_role_checks_the_next_changes() {
     assert_eq!(crew.open_items(), [item]);
 }
 
+/// A script of its own, outside the project, is not what a tester should leave alone.
+#[test]
+fn a_tester_may_make_helpers_outside_the_project() {
+    let mut crew = Crew::new();
+    crew.tell(set("tester", CrewDef::built_in().roles.remove("tester").unwrap().into()));
+    let (helper, there) = (crew.paths.home.join("Work/live/p1.sh"), crew.paths.home.join("Work/notes.md"));
+    std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    std::fs::write(&there, "one\n").unwrap();
+    crew.agents.turn(COORDINATOR, [give("tester", "test it")]);
+    crew.agents.turn("tester", [Step::Ask(OwnedKind::Edit(vec![helper.clone()]), vec![crew.writes(&helper, "ls\n")]), Step::Ask(OwnedKind::Edit(vec![there.clone()]), vec![crew.writes(&there, "two\n")]), report("done", "Passed."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    assert_eq!(crew.say("test it"), State::Idle);
+    assert_eq!(crew.open_items(), [format!("tester: may only change tests, but changed {}", there.display())]);
+}
+
 #[test]
 fn a_slash_command_is_a_turn_of_the_coordinator() {
     let mut crew = Crew::new();

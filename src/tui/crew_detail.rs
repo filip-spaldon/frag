@@ -78,6 +78,11 @@ impl Page<'_> {
         self.lines.extend(marked(mark, text, style, self.width, usize::MAX));
     }
 
+    /// Why something was refused, whole.
+    fn why(&mut self, event: &Event) {
+        if let Some(why) = crate::crew::report::why_refused(&event.payload) { self.text("    ", &format!("because: {why}"), dim()); }
+    }
+
     /// An empty row before something else, once.
     fn gap(&mut self) { if self.lines.last().is_some_and(|line| !line.spans.is_empty()) { self.lines.push(Line::default()); } }
 
@@ -236,8 +241,12 @@ impl Page<'_> {
             Kind::Refused if event.text.trim_end().contains('\n') => {
                 self.text("  ✗ ", "refused:", warn());
                 self.command(&event.text);
+                self.why(event);
             }
-            Kind::Refused => self.text("  ✗ ", &format!("refused: {}", event.text), warn()),
+            Kind::Refused => {
+                self.text("  ✗ ", &format!("refused: {}", event.text), warn());
+                self.why(event);
+            }
             Kind::Error => self.text("  ✗ ", &event.text, err()),
             Kind::Notice | Kind::Undo => self.text("  ", &event.text, dim()),
             Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent => {}

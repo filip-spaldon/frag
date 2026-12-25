@@ -90,6 +90,18 @@ pub enum RefusedBy {
     Frag(String),
 }
 
+/// Why something was refused, from what the log holds of it.
+pub fn why_refused(payload: &serde_json::Value) -> Option<String> {
+    let with = |who: &str, reason: String| if reason.is_empty() { None } else { Some(format!("{who}{reason}")) };
+    match serde_json::from_value(payload["by"].clone()).ok()? {
+        RefusedBy::User(reason) => with("you: ", reason).or_else(|| Some("you said no".into())),
+        RefusedBy::Agent(reason) => with("its agent: ", reason).or_else(|| Some("its agent said no".into())),
+        RefusedBy::Access => Some("this role only reads or tests".into()),
+        RefusedBy::Mode => Some("the mode of the crew does not allow it".into()),
+        RefusedBy::Frag(reason) => with("", reason),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     pub what: String,
@@ -276,7 +288,7 @@ impl JobResult {
             .map(|command| format!("{} failed with exit {}", program(&clean(&command.line)), command.exit)).collect();
         if failed.len() > LIST { open.push(format!("and {} more failed commands", failed.len() - LIST)); }
         let refused = self.facts.refused.iter().filter(|refusal| !refusal.solved && refusal.by != RefusedBy::Access).count();
-        let points = self.report.not_done.len() + refused + self.facts.no_tests.len() + self.report.waits_for.len();
+        let points = self.report.not_done.len() + refused + usize::from(!self.facts.no_tests.is_empty()) + self.report.waits_for.len();
         if points > 0 { open.push(format!("{points} open point{}", if points == 1 { "" } else { "s" })); }
         open
     }
@@ -319,9 +331,9 @@ impl JobResult {
         }).collect();
         add("refused permissions", refused.len(), &mut refused.into_iter());
         let no_tests = &self.facts.no_tests;
-        add("files that are no tests", no_tests.len(), &mut no_tests.iter().map(|path| {
-            format!("may only change tests, but changed {}", line(&path.to_string_lossy()))
-        }));
+        let mut others = no_tests.iter().take(3).map(|path| line(&path.to_string_lossy())).collect::<Vec<_>>().join(", ");
+        if no_tests.len() > 3 { others.push_str(&format!(" and {} more", no_tests.len() - 3)); }
+        add("files that are no tests", 1, &mut (!no_tests.is_empty()).then(|| format!("may only change tests, but changed {others}")).into_iter());
         add("waited for", report.waits_for.len(), &mut report.waits_for.iter().map(|task| format!("waits for: {}", line(task))));
         open
     }
@@ -784,6 +796,18 @@ mod tests {
         result.facts.no_tests.push("/p/src/lib.rs".into());
         assert!(!result.finished());
         assert_eq!(result.open_items(), ["executor: may only change tests, but changed /p/src/lib.rs"]);
+        result.facts.no_tests.extend(["/p/a", "/p/b", "/p/c", "/p/d"].map(Into::into));
+        assert_eq!(result.open_items(), ["executor: may only change tests, but changed /p/src/lib.rs, /p/a, /p/b and 2 more"]);
+        assert_eq!(result.open_facts(&mut str::to_owned), ["1 open point"]);
+    }
+
+    #[test]
+    fn a_refusal_says_why() {
+        for (by, why) in [(RefusedBy::Access, "this role only reads or tests"), (RefusedBy::Mode, "the mode of the crew does not allow it"), (RefusedBy::User("not now".into()), "you: not now"),
+            (RefusedBy::User(String::new()), "you said no"), (RefusedBy::Frag("starts an agent: nobody asked".into()), "starts an agent: nobody asked"), (RefusedBy::Agent("no".into()), "its agent: no")] {
+            assert_eq!(why_refused(&serde_json::json!({"by": by})).as_deref(), Some(why));
+        }
+        assert_eq!(why_refused(&serde_json::json!({})), None);
     }
 
     #[test]

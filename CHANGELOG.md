@@ -28,12 +28,12 @@ sessions over. Update `frag-server` first, then join each workspace again.
   your language, and the roles as lines with status, time and tokens; `enter` shows the details, the newest step first,
     with what the agents think; a long thought folds (`t` or a click).
   - Five modes with the same meaning in every agent: Ask, Edits, Auto, Plan, Bypass. A question of any role is a card in
-    the window: once, until the crew ends (not in Auto), or no with a reason. What was refused or failed stays listed until it is solved.
+    the window: once, until the crew ends (not in Auto), or no with a reason. What was refused or failed stays listed until it is solved, and the details say why it was refused.
   - **Auto asks as little as it can**, the same for every role and agent. Reading, looking around, skills, notes, tests, builds and ordinary work
     in and outside the project need no question. What is unclear goes to Claude's own check, to the sandbox of Codex, or to a small Claude model
     as a judge (for Agy, and for what leaves the sandbox of Codex), which sees only your messages and the command. Your word counts: after "merge it" or a yes to a question that named it,
     pushing, merging, tagging or deleting needs no card, and the log says which words allowed it. What is not clear is refused with a reason, so that the role
-    finds a safer way; after three refusals in a row you are asked. Always a card: logins, agents' homes and startup files,
+    finds a safer way; after three refusals in a row you are asked. Searching the web and reading a public page is free for every role. Always a card: logins, agents' homes and startup files,
     `sudo` and the system, force push and deleting what is published. Bringing in the code of a pull request that you did not ask for asks once.
     A tester that may change only tests can run everything else. The Coordinator finishes what follows from your request and asks at most once, at the end.
   - `c` shows what the crew changed: from git in a git project, else from frag's own record, also for files outside the

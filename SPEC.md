@@ -647,6 +647,7 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
 - **Thinking** (event `thinking`) stands in the details between the steps, dim, as far as the agent tells it: Claude and Codex sum it up themselves, Antigravity
   sends its text. More than four rows fold to the first two; a click folds or unfolds one, `t` all of them. At most 16 KB before one step are kept. It is only for the
   window: no role, handoff, note, judge or team gets it.
+- **A refusal** names its reason below it, in the details and in `frag crew log` (`report::why_refused`).
 - **Work in progress** opens too: the line of a role leads to the details of its job, the Coordinator's own line (also "waits for your answer" while its question stands below) and `enter` on an empty
   line to those of the whole turn. They grow while the work goes on.
 - **Context** (`/context`, `src/tui/crew_context.rs`): how much of its context the own session of each role uses, as its agent reports it;
@@ -1406,7 +1407,9 @@ Results (`src/crew/report.rs`). A role's report has a status (`done`, `partial`,
 message is a `partial` report. frag adds what it saw: changed files, moved refs, commands whose last
 run failed (with the last 600 characters of output; not listed is a line whose exit code comes from a command that
 only reads, wherever it reads, unless a sandbox seems to have refused it: `ls` of a file that is not there yet),
-refused permissions, background tasks, and files that are no tests but were changed by a role with access `tests`. A failed command is passed later when the
+refused permissions, background tasks, and files that are no tests but were changed by a role with access `tests` (one item for all of them; what the
+crew made in an ordinary folder outside the project is a helper of its own and does not count). A command that was refused, or that Antigravity took back because another one was
+refused, never ran and is no failed task. A failed command is passed later when the
 same command, or the same one with fewer last words (`cargo test` after `cargo test foo`), succeeds
 after it in the same folder: it is no open item, and the Coordinator gets it as one line after the
 changed files. An option or assignment that the failed line did not have as often lets it pass nothing,
@@ -1701,7 +1704,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
   Browsers, caches and logs are skipped. All places together hold at most 20,000 files; a place that does not fit is
   left out. `Recorder::left_out` names every folder where changes can be missed. For a crew opened
   outside git their content is kept up to 1 MB per file; from a git project only names, sizes and times are compared.
-  A change there that no action named has `named` false ("also changed").
+  A change there that no action named has `named` false ("also changed"). What agents and herdr keep for themselves in their homes is then left
+  out (`Runner::own_state`), but not the settings there. `~/.claude.json` is left out too: Claude writes it all the time, and frag keeps nothing of it to compare.
 - **Store**: everything outside git goes to `<data>/snapshots/places.git`, shared by all crews. A file lock is held from a
   new object until a ref leads to it, and by the prune. When a crew opens, snapshots older than 30 days are deleted
   with their objects.
@@ -1719,7 +1723,11 @@ Every running item is one host process of its own (`src/host/`), detached from t
   - **`auto` asks as little as it can** (`policy::in_auto`, `runner/requests.rs`). The same rules hold for every agent and for the roles that write and
     that test. What the table allows runs. Each other request gets one of these:
     - *Free*: it only reads or shows (`only_shows`: a list of programs and options that change nothing, files that are no login, wherever they
-      lie). It runs, for a role that only reads too. The skills and notes of the user are among it, with every spelling of their paths.
+      lie). It runs, for a role that only reads too. So do a search on the web and a request that only names a public page (`outside::only_asks`,
+      `plain_get` for `curl`): `https`, a public name of a host, no port, login, query or data, no variable in the line, no file written, and no word in it that is long and
+      mixed enough to be a key. Known limit: `curl -L` goes where the page sends it. A word that only the shell knows (`$(…)`) can be an option, so a
+      program with options that write is not free with one. The name of a host alone, as the sandbox of Codex gives it, is none of these. Also free: `--help` and `--version` of
+      installed programs, `agy changelog`, `objdump` and `readelf`. The skills and notes of the user are among it, with every spelling of their paths.
     - *Ordinary*: nothing of the list below is in it. Claude's own check decides, or the sandbox of Codex. For Agy, and for a Codex command that
       has to leave the sandbox, the judge does. An edit outside the project runs without a question if the recorder can bring back every file of
       it, else the judge decides (Claude: its own check).
@@ -1756,7 +1764,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     `gh`, `publish`, data sent to an address outside), rewriting what is published (`push --force`, `--delete`, `+ref`, `gh repo delete`), logins and what shows them, changing what the agents and frag keep or what starts programs by
     itself, the system and other machines, starting an agent, typing into another terminal, keys and windows of the desktop (`wtype`, `hyprctl dispatch` of a few known kinds; another one is the system), running code from the network, and a line that cannot be
     read to its end. frag looks at each command of the line, behind wrappers, in `sh -c`, here-documents and in the text of the scripts it runs. The project's
-    own scripts may clean up in the project and in temporary folders, and in its own code only what is a command there counts as publishing, not a word that names it. Reading settings and transcripts of the agents is no question; logins among them are one.
+    own scripts may clean up in the project and in temporary folders, and in its own code only what is a command there counts as publishing, not a word that names it. Code that only opens the program of an agent, or gives it to `objdump` or `strings`, starts no agent. Reading settings and transcripts of the agents is no question; logins among them are one.
   - **In other words** (`src/crew/policy/simpler.rs`): before that, fixed variables get their values, a stored output counts as a plain file, and each `rm` that
     only takes away what the crew made is left out. The crew made a file or folder outside the project if it is not there yet when the line is judged
     (and the line moves and links nothing), or if it and all that is in it came to be and was last changed only while commands of the crew ran that name

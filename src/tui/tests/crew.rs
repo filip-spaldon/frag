@@ -1104,6 +1104,22 @@ fn the_words_of_a_role_and_of_a_card_are_whole() {
     assert!(!left.contains("late"));
 }
 
+#[test]
+fn the_details_say_why_something_was_refused() {
+    let mut c = crew();
+    c.asks("look");
+    c.job(1, "executor", JobState::Runs, None);
+    let turn = c.turn("executor", Some(1), json!({"agent": "codex"}));
+    for (what, by) in [("vendor-tool x", json!({"Frag": "nobody knows it: the purpose is unclear"})), ("one\ntwo", json!("Access"))] {
+        c.write(Entry::new(Kind::Refused, what).role("executor").job(Some(1)).parent(turn).with(json!({"by": by})));
+    }
+    c.see(120, 30);
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 30);
+    assert!(out.contains("refused: vendor-tool x") && out.contains("because: nobody knows it: the purpose is unclear") && out.contains("because: this role only reads or tests"), "{out}");
+}
+
 /// What is done now stands at the top of the details, below it the steps from the newest on. A long thought folds.
 #[test]
 fn the_details_begin_with_what_is_new() {

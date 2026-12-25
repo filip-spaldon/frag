@@ -182,6 +182,9 @@ impl Selection {
         self.mark.take().is_some_and(|m| m.dragging)
     }
 
+    /// The click opened something: a second quick one is of that, not for a word.
+    pub fn opened(&mut self) { self.clicks = None; }
+
     pub fn finish(&mut self) {
         self.areas = FRAME.take().unwrap_or_default().areas;
         if let Some(mark) = &mut self.mark {

@@ -28,6 +28,9 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// What it is known by: its place can change while messages wait.
+    pub fn id(&self) -> Option<i64> { self.events.first().map(|event| event.id) }
+
     /// Whether the turn of an agent that began with `start` is over.
     fn ended(&self, start: &Event) -> bool { self.events.iter().any(|event| event.kind == Kind::TurnEnd && event.parent == Some(start.id)) }
 

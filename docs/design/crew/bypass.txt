@@ -1,12 +1,12 @@
  todo stranka · default · bypass                                                     ~/app · master
 
+   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
    Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
 
    Spustenie: node server.js, potom http://127.0.0.1:3210.
 
-   ✓ Executor  Codex   done                                                            8 min    41k
-   ✓ Tester    Claude  done                                                            2 min    12k
+   ▸ How it went · 11 min · 2 jobs · tests passed
 
  ❯ uprav vzhlad podla @frontend-design [Image #1]
    └ [Image #1]
@@ -19,4 +19,3 @@
  ❯
 
  enter Turn bypass on   shift+tab Next mode   esc Leave it
-

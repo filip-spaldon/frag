@@ -7,8 +7,8 @@
 
    Spustenie: node server.js, potom http://127.0.0.1:3210.
 
-   ✓ Executor  Codex   done                                                            8 min    41k
-   ✓ Tester    Claude  done                                                            2 min    12k
+   ▸ How it went · 11 min · 2 jobs · tests passed
+
 
 
 
@@ -18,5 +18,4 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
 
- enter Details   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List
-
+ enter Open   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List

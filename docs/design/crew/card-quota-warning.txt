@@ -10,11 +10,10 @@
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
- ! Executor (Codex) · Weekly is 93.0% used. Resets at 2026-12-23 23:07.
+ ! Executor (Codex) · Weekly is 93.0% used. Resets at 2026-12-25 15:36.
 
     1  use Claude once    2  go on    3  wait
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
 
  enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List
-

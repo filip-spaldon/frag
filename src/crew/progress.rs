@@ -10,9 +10,6 @@ use super::policy;
 use super::view::View;
 use std::path::Path;
 
-/// A turn of the crew that took longer gets a summary.
-const LONG: i64 = 5 * 60_000;
-
 pub struct Step {
     pub text: String,
     pub state: StepState,
@@ -54,8 +51,22 @@ impl Plan {
     }
 }
 
+/// How a turn that is over went.
+#[derive(Default)]
+pub struct Story {
+    /// From its start to the answer, or to its end without one. None for less than a second.
+    pub took: Option<i64>,
+    pub jobs: usize,
+    /// What the Coordinator ran itself.
+    pub commands: usize,
+    /// Whether the tests passed. One that failed does until the same command, or one with fewer last words, passes. None without tests.
+    pub passed: Option<bool>,
+    pub parts: Vec<Part>,
+}
+
 /// What a job did, or the Coordinator itself.
 pub struct Part {
+    pub job: Option<JobId>,
     pub at: i64,
     pub role: String,
     /// The first line of what it was told, or the steps it planned.
@@ -74,15 +85,26 @@ impl View {
             .map_or_else(Plan::default, |turn| Plan::read(turn.events.iter().filter(|event| event.job == Some(job)), now))
     }
 
-    /// How a long turn went and how long it took, from its start to the answer. None for one that is short or not over.
-    pub fn story(&self, at: usize) -> Option<(i64, Vec<Part>)> {
-        let turn = self.turns.get(at)?;
-        let took = turn.answer()?.at - turn.events.iter().find(|event| event.kind == Kind::Turn)?.at;
-        if took <= LONG || !self.is_over(at, turn) { return None; }
+    /// How a turn went. None while it is not over, and for an answer without any work behind it.
+    pub fn story(&self, at: usize) -> Option<Story> {
+        let turn = self.turns.get(at).filter(|turn| self.is_over(at, turn))?;
+        let worked = |event: &Event| matches!(event.kind, Kind::Command | Kind::Changes | Kind::Refused | Kind::Error);
+        let unanswered = turn.answer().is_none() && !turn.messages.is_empty() && turn.messages.iter().all(|message| !message.dropped);
+        if turn.jobs.is_empty() && !unanswered && !turn.events.iter().any(worked) { return None; }
+        let start = turn.events.iter().find(|event| event.kind == Kind::Turn);
+        let end = turn.answer().or_else(|| turn.events.iter().rfind(|event| event.kind == Kind::TurnEnd));
         let jobs = turn.jobs.iter().map(|job| Some(*job));
         let mut parts: Vec<Part> = std::iter::once(None).chain(jobs).filter_map(|job| self.part(&turn.events, job)).collect();
         parts.sort_by_key(|part| part.at);
-        (!parts.is_empty()).then_some((took, parts))
+        let runs = turn.events.iter().filter(|event| self.tests.contains(&event.id));
+        let passed = passed(runs.filter_map(|event| Some((event.text.as_str(), event.payload["exit"].as_i64()?))));
+        Some(Story {
+            took: start.zip(end).map(|(start, end)| end.at - start.at).filter(|ms| *ms >= 1000),
+            jobs: turn.jobs.len(),
+            commands: turn.events.iter().filter(|event| event.kind == Kind::Command && event.job.is_none()).count(),
+            passed,
+            parts,
+        })
     }
 
     fn part(&self, events: &[Event], job: Option<JobId>) -> Option<Part> {
@@ -102,26 +124,24 @@ impl View {
         let Some(id) = job else {
             // What it only said or read is in its answer.
             let at = own().find(|event| event.kind == Kind::Changes || self.tests.contains(&event.id))?.at;
-            return Some(Part { at, role: COORDINATOR.into(), what: String::new(), files, tests });
+            return Some(Part { job, at, role: COORDINATOR.into(), what: String::new(), files, tests });
         };
-        // One that never began did nothing.
-        let at = own().find(|event| event.kind == Kind::Turn)?.at;
         let told = own().find(|event| event.kind == Kind::Job)?;
+        let at = own().find(|event| event.kind == Kind::Turn).unwrap_or(told).at;
         let mut what = told.text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().trim_end_matches(['.', ':']).to_owned();
         if what.is_empty() { what = self.plan(id, 0).0.into_iter().map(|step| step.text).collect::<Vec<_>>().join(", "); }
         if what.is_empty() && files.is_empty() && tests.is_empty() { what = "check the changes".into(); }
-        Some(Part { at, role: told.role.clone().unwrap_or_default(), what, files, tests })
+        Some(Part { job, at, role: told.role.clone().unwrap_or_default(), what, files, tests })
     }
 }
 
 /// What these are given are names of files and texts, also `test`.
 const FILES: [&str; 14] = ["git", "cd", "rm", "mv", "cp", "ln", "touch", "mkdir", "rmdir", "chmod", "chown", "tar", "rsync", "echo"];
 
-/// Whether a command runs tests, by its own words: `cargo test`, `npm run test:unit`, `node --test`, `python -m pytest`.
-/// Not one that only reads or edits something with such a name.
-pub(super) fn runs_tests(line: &str, cwd: &Path) -> bool {
-    let line = command(line.trim());
-    let runs = |part: &str| {
+/// The part of a command that runs tests, by its own words: `cargo test`, `npm run test:unit`, `node --test`,
+/// `python -m pytest`. Not one that only reads or edits something with such a name.
+fn test_part(line: &str) -> Option<&str> {
+    line.split(['\n', ';', '|', '&']).find(|part| {
         let mut words = part.split_whitespace().skip_while(|word| word.split_once('=').is_some_and(|(name, _)| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')));
         let Some(program) = words.next().map(|word| word.rsplit('/').next().unwrap_or(word)) else { return false };
         let words: Vec<&str> = words.collect();
@@ -129,9 +149,27 @@ pub(super) fn runs_tests(line: &str, cwd: &Path) -> bool {
         let named = |word: &str| word.split([':', '-']).next() == Some("test") || word.ends_with("test") && !word.contains(['/', '.', '=']);
         !FILES.contains(&program) && (program != "test" && named(program) || words.contains(&"--test")
             || words.iter().filter(|word| !word.starts_with(['-', '+'])).take(2).any(|word| named(word)))
-    };
+    })
+}
+
+/// Whether all tests pass after these commands, each with its exit.
+fn passed<'a>(runs: impl Iterator<Item = (&'a str, i64)>) -> Option<bool> {
+    let (mut ran, mut failed): (bool, Vec<Vec<&str>>) = (false, Vec::new());
+    for (line, exit) in runs {
+        let Some(line) = test_part(command(line.trim())) else { continue };
+        let words: Vec<&str> = line.split_whitespace().collect();
+        ran = true;
+        failed.retain(|known| !known.starts_with(&words));
+        if exit != 0 { failed.push(words); }
+    }
+    ran.then_some(failed.is_empty())
+}
+
+/// Whether a command runs tests.
+pub(super) fn runs_tests(line: &str, cwd: &Path) -> bool {
+    let line = command(line.trim());
     // Most commands are out by their words, before the policy looks at the files they name.
-    line.split(['\n', ';', '|', '&']).any(runs) && {
+    test_part(line).is_some() && {
         let request = policy::Request { kind: policy::Kind::Command(line), cwd, project: cwd, closed: &[] };
         !matches!(policy::classify(&request), policy::Class::Read | policy::Class::EditInside)
     }
@@ -165,6 +203,16 @@ mod tests {
         assert!(plan.done() == 3 && plan.present().is_none() && times(&plan) == [Some(100_000), Some(400_000), None]);
         events.push(event(5, 600_000, Kind::Plan, json!({"steps": []})));
         assert!(Plan::read(events.iter(), None).0.is_empty());
+    }
+
+    #[test]
+    fn tests_pass_once_none_is_left_that_failed() {
+        let passed = |runs: &[(&'static str, i64)]| passed(runs.iter().copied());
+        assert_eq!(passed(&[("ls", 0)]), None);
+        assert_eq!(passed(&[("cd app && node --test 2>&1", 1), ("node --test", 0)]), Some(true));
+        assert_eq!(passed(&[("cargo test one", 101), ("cargo test", 0)]), Some(true));
+        assert_eq!(passed(&[("cargo test -p a", 101), ("cargo test -p b", 0)]), Some(false));
+        assert_eq!(passed(&[("npm run test:unit", 1), ("npm run test:e2e", 0)]), Some(false));
     }
 
     #[test]

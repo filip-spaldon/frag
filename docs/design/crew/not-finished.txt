@@ -7,12 +7,8 @@
 
    Spustenie: node server.js, potom http://127.0.0.1:3210.
 
-   ✓ Executor  Codex   done                                                            8 min    41k
-   ! Tester    Claude  partial                                                         2 min    12k
+   ▸ How it went · 11 min · 2 jobs · tests passed · ! 2 points not finished
 
- ! Not finished · Tester · ↑ to read or dismiss
-   - Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie
-   - Kontrast textu na tlacidlach
 
 
 
@@ -20,5 +16,4 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
 
- enter Details   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List
-
+ enter Open   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List

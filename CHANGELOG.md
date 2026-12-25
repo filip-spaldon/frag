@@ -48,8 +48,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
     from the clipboard; terminals with kitty graphics show it below the message.
   - A role that works shows what it does now, with a small animation. A question shows the start of a long command and its
     keys as buttons; `enter` shows all of it.
-  - The plan of a working role shows as a bar with its present step, and work of more than 5 minutes ends with a short
-    "How it went". `/context` shows how full the context of each role is and lets Claude and Codex make room now.
+  - The plan of a working role shows as a bar with its present step. Below an answer one line says how the work behind it
+    went: time, jobs, tests and what was not finished. `enter` or a click unfolds it: each job leads to its details, the
+    last row to the whole conversation of the crew. Work that still runs opens the same way. `/context` shows how full the context of each role is and lets Claude and Codex make room now.
   - Commands, code in answers and diffs have colors and line numbers. What the mouse is on stands out, everywhere in frag.
   - Models show with their whole name, and a default effort says which one it is.
   - `/roles` changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
@@ -78,8 +79,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
 
 ### Changed
 - **New look of the crew window.** Your messages stand on a soft background of their own, answers, roles and notices have
-  room between them, and a rule separates the line you write in. The list "Open" is now "Not finished": short points
-  without repeated words, one line once you have gone on. What roles run in the background has a row; `enter` shows
+  room between them, and a rule separates the line you write in. The list "Open" is gone: what was not finished stands in the
+  line "How it went" of its answer, and `x` dismisses it there. Messages and answers no longer light up below the mouse, and
+  a double click on something that opens no longer marks a word. What roles run in the background has a row; `enter` shows
   its output, `x` stops it.
 - A role that writes a project file with `cat > file <<'EOF'` no longer causes a wrong "outside the project" question, a
   question about a skill names the skill, and looking for programs that are not installed no longer counts as a failure.

@@ -16,5 +16,4 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯
 
- enter Details   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List
-
+ enter Open   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List

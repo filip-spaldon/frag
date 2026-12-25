@@ -43,6 +43,17 @@ pub(super) fn lines(view: &View, item: Item, width: usize, shown: Shown) -> Vec<
                 for id in jobs { page.now(Some(id)); }
             }
         }
+        // It has no page of its own.
+        Item::Went(_) => {}
+        Item::Message(id) => {
+            let Some(message) = view.turns.iter().flat_map(|turn| &turn.messages).find(|message| message.id == id) else { return Vec::new() };
+            page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX));
+            page.lines.extend(images(&message.images, width).into_iter().map(|(line, _)| line));
+        }
+        Item::Own(at) => {
+            page.head(COORDINATOR, None);
+            for event in view.turns.get(at).iter().flat_map(|turn| &turn.events).filter(|event| own(event)) { page.event(event); }
+        }
         Item::Open(0) => page.coordinator(),
         Item::Job(id) | Item::Open(id) => page.job(id),
         Item::Task(at) => page.task(at),
@@ -98,9 +109,8 @@ impl Page<'_> {
     fn coordinator(&mut self) {
         self.head(COORDINATOR, None);
         self.open(0);
-        let own = |event: &&Event| event.job.is_none() && event.role.as_deref() == Some(COORDINATOR)
-            && matches!(event.kind, Kind::Command | Kind::Refused);
-        for event in self.view.turns.iter().flat_map(|turn| &turn.events).filter(own) { self.event(event); }
+        let failed = |event: &&Event| own(event) && matches!(event.kind, Kind::Command | Kind::Refused);
+        for event in self.view.turns.iter().flat_map(|turn| &turn.events).filter(failed) { self.event(event); }
     }
 
     fn job(&mut self, id: JobId) {
@@ -215,6 +225,9 @@ impl Page<'_> {
         for check in &report.checks { self.text("  checked: ", check, plain()); }
     }
 }
+
+/// Whether an event is of the Coordinator's own work.
+fn own(event: &Event) -> bool { event.job.is_none() && event.role.as_deref() == Some(COORDINATOR) }
 
 /// How long ago and by whom, for the head of a diff.
 pub(super) fn made(role: &str, at: i64) -> String { format!("{} · {} ago", role_name(role), span(crate::model::now_ms() - at)) }

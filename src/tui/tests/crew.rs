@@ -168,75 +168,77 @@ fn an_answer_stands_under_the_message_it_belongs_to() {
 }
 
 #[test]
-fn open_items_stay_visible() {
+fn what_was_not_finished_stands_in_the_line_of_its_answer() {
     let mut c = crew();
     let turn = c.asks("write it down");
     c.job(1, "tester", JobState::Partial, Some(report(Outcome::Done, "", &["the README"])));
     c.job(2, "executor", JobState::Partial, Some(report(Outcome::Done, "", &["the changelog"])));
     c.answers(turn, "Nearly done.");
+    let next = c.asks("something else");
+    c.answers(next, "Sure.");
     let out = c.see(100, 30);
-    assert!(out.contains("! Not finished · Tester · ↑ to read or dismiss") && out.contains("- the README"), "{out}");
-    // Under later answers a line reminds of them.
-    let turn = c.asks("something else");
-    c.answers(turn, "Sure.");
-    let out = c.see(100, 30);
-    let item = out.find("! Not finished: 1 point · Tester").expect("open item");
-    assert!(item > out.find("Sure.").unwrap() && out.contains("! Not finished: 1 point · Executor") && !out.contains("the README"), "{out}");
+    assert!(out.contains("▸ How it went · 2 jobs · ! 2 points not finished") && !out.contains("the README") && out.matches("not finished").count() == 1, "{out}");
     // Solved.
     db::set_report(&c.runner.conn, &c.sid, 2, &report(Outcome::Done, "", &[])).unwrap();
-    let out = c.see(100, 30);
-    assert!(!out.contains("· Executor") && out.contains("· Tester"), "{out}");
-    // All of it is behind its line.
+    assert!(c.see(100, 30).contains("! 1 point not finished"));
     c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
-    assert!(c.see(100, 30).contains("- the README"));
+    let out = c.see(100, 30);
+    assert!(out.contains("▾ How it went") && out.contains("! 1 point not finished · Tester") && out.contains("- the README"), "{out}");
+    // Past the two jobs. All of it is behind its rows.
+    for _ in 0..3 { c.key(KeyCode::Down); }
+    assert!(c.see(100, 30).contains("x Dismiss"));
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 30);
+    assert!(out.contains("Tester · ") && out.contains("- the README") && !out.contains("How it went"), "{out}");
     c.key(KeyCode::Esc);
-    // Dismissed.
     c.press('x');
     assert_eq!(c.told(), Command::Dismiss(1));
     db::dismiss(&c.runner.conn, &c.sid, 1).unwrap();
-    assert!(!c.see(100, 30).contains("Not finished"));
+    let out = c.see(100, 30);
+    assert!(out.contains("▾ How it went · 2 jobs") && !out.contains("not finished"), "{out}");
 }
 
 #[test]
-fn reminders_stand_together_and_go_one_after_the_other() {
+fn unfinished_points_go_one_after_the_other() {
     let mut c = crew();
-    for n in 1..=5 {
-        let turn = c.asks("more");
-        c.job(n, "tester", JobState::Partial, Some(report(Outcome::Done, "", &[&format!("part {n}")])));
-        c.answers(turn, "Nearly.");
-    }
-    let turn = c.asks("and now?");
-    c.answers(turn, "Nothing new.");
-    let out = c.see(100, 40);
-    let rows: Vec<usize> = out.lines().enumerate().filter(|(_, line)| line.contains("! Not finished: 1 point")).map(|(at, _)| at).collect();
-    assert!(rows.len() == 3 && rows[2] == rows[0] + 2 && out.contains("2 more from before these"), "{out}");
-    c.key(KeyCode::Up);
-    c.key(KeyCode::Up);
-    c.press('x');
-    assert_eq!(c.told(), Command::Dismiss(4));
-    db::dismiss(&c.runner.conn, &c.sid, 4).unwrap();
-    let out = c.see(100, 40);
-    assert!(out.contains("1 more from before these") && out.contains("Dismiss"), "{out}");
-    c.press('x');
-    assert_eq!(c.told(), Command::Dismiss(5));
-    db::dismiss(&c.runner.conn, &c.sid, 5).unwrap();
+    let turn = c.asks("more");
+    for n in 1..=3 { c.job(n, "tester", JobState::Partial, Some(report(Outcome::Done, "", &[&format!("part {n}")]))); }
+    c.answers(turn, "Nearly.");
     c.see(100, 40);
-    c.press('x');
-    assert_eq!(c.told(), Command::Dismiss(3));
+    c.key(KeyCode::Enter);
+    c.see(100, 40);
+    for _ in 0..5 { c.key(KeyCode::Down); }
+    for (n, left) in [(2, "part 3"), (3, "part 1"), (1, "Whole conversation")] {
+        c.press('x');
+        assert_eq!(c.told(), Command::Dismiss(n));
+        db::dismiss(&c.runner.conn, &c.sid, n).unwrap();
+        let out = c.see(100, 40);
+        assert!(out.contains(left) && !out.contains(&format!("part {n}")), "{out}");
+    }
 }
 
 #[test]
 fn what_the_user_stopped_and_what_a_role_left_unsaid_have_words() {
     let mut c = crew();
     let turn = c.asks("count to a million");
+    c.write(Entry::new(Kind::Said, "I count.").role("coordinator").parent(turn));
     c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn).with(json!({"stopped": true})));
+    let out = c.see(100, 30);
+    assert!(out.contains("you stopped it") && !out.contains("no answer") && out.contains("▸ How it went"), "{out}");
+    // Nothing to unfold: it leads to what was done.
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    assert!(c.see(100, 30).contains("I count."));
+    c.key(KeyCode::Esc);
     let turn = c.asks("something else");
     c.job(1, "tester", JobState::Partial, Some(Report::from_last_message("I looked at it.")));
     c.answers(turn, "Sure.");
+    c.key(KeyCode::Esc);
+    c.see(100, 30);
+    c.key(KeyCode::Enter);
     let out = c.see(100, 30);
-    assert!(out.contains("you stopped it · enter shows what was done") && !out.contains("no answer"), "{out}");
-    assert!(out.contains("- it did not say whether all of it is done"), "{out}");
+    assert!(out.contains("- it did not say whether all of it is done") && out.contains("! Tester") && out.contains("partial"), "{out}");
 }
 
 #[test]
@@ -820,16 +822,19 @@ fn what_the_coordinator_left_open_is_listed_once_and_can_go() {
     seen.background_failures.insert("t1".into(), "cargo install failed".into());
     save(&c, None, json!({"coordinator": seen}));
     c.write(Entry::new(Kind::Answer, "It broke.").role("coordinator").parent(turn).with(json!({"open": seen.coordinator_items()})));
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn));
+    c.see(100, 30);
+    c.key(KeyCode::Enter);
     let out = c.see(100, 30);
-    assert_eq!(out.matches("cargo install failed").count(), 1, "{out}");
-    c.key(KeyCode::Up);
+    assert!(out.matches("cargo install failed").count() == 1 && out.contains("How it went · 1 command · ! 1 point not finished") && out.contains("not finished · Coordinator"), "{out}");
+    c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!(["Coordinator · Claude", "cargo install failed", "exit 101"].iter().all(|text| out.contains(text)), "{out}");
     c.key(KeyCode::Esc);
     let next = c.asks("and now?");
     c.answers(next, "Nothing new.");
-    assert!(c.see(100, 30).contains("! Not finished: 1 point · Coordinator"));
+    assert!(c.see(100, 30).contains("! 1 point not finished · Coordinator"));
     c.press('x');
     assert_eq!(c.told(), Command::Dismiss(0));
 }
@@ -1080,21 +1085,176 @@ fn long_work(c: &Crew, ask: &str, answer: &str) {
 }
 
 #[test]
-fn long_work_says_how_it_went() {
+fn how_it_went_is_one_line_that_unfolds() {
     let mut c = crew();
     db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
     long_work(&c, "build it", "It is done.");
     c.f.app.poll_running();
     let out = c.see(120, 40);
-    let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
-    assert!(at("It is done.") < at("How it went · 24 min") && at("How it went") < at("✓ Executor"), "{out}");
-    for row in ["Executor  The server and its API: server.js, store.js", "Tester    node --test: failed (exit 1)", "Executor  Repair the filter: public/app.js", "Tester    node --test: passed"] { at(row); }
-    assert!(!out.contains("with all details"), "{out}");
-    for (w, h) in [(60, 16), (50, 40)] { assert!(c.see(w, h).contains("passed"), "{w}x{h}"); }
-    // A short one needs none.
+    let at = |out: &str, text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
+    assert!(at(&out, "It is done.") < at(&out, "▸ How it went · 24 min · 5 jobs · tests passed") && !out.contains("Executor") && out.contains("enter Open"), "{out}");
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 40);
+    let rows = ["▾ How it went · 24 min", "✓ Executor  Codex   server.js, store.js", "! Tester    Claude  node --test: failed (exit 1)", "✓ Executor  Codex   public/app.js",
+        "✓ Tester    Claude  node --test: passed", "Whole conversation of the crew"].map(|row| at(&out, row));
+    assert!(rows.is_sorted() && out.contains("41k") && out.contains("enter Fold") && !out.contains("with all details"), "{out}");
+    // Each row leads to its job, the last one to everything, and the line stays unfolded.
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 40);
+    assert!(out.contains("Executor · Codex") && out.contains("40k new input") && !out.contains("exit 1"), "{out}");
+    c.key(KeyCode::Esc);
+    for _ in 0..5 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 60);
+    assert!(out.contains("with all details") && out.contains("exit 1") && out.contains("It is done."), "{out}");
+    c.key(KeyCode::Esc);
+    assert!(c.see(120, 40).contains("▾ How it went"));
+    for _ in 0..6 { c.key(KeyCode::Up); }
+    c.key(KeyCode::Enter);
+    assert!(c.see(120, 40).contains("▸ How it went"));
+    // What comes out of it is in sight in a small window too.
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
+        c.key(KeyCode::Enter);
+        let out = c.see(w, h);
+        assert!(out.contains("Whole conversation") || h == 8 && out.contains("▾ How it went"), "{w}x{h}: {out}");
+        c.key(KeyCode::Enter);
+        assert!(c.see(w, h).contains("▸ How it went"), "{w}x{h}");
+    }
+    // An answer without work behind it has none, and enter shows all of its turn.
+    c.key(KeyCode::Esc);
     let turn = c.asks("and this");
+    c.write(Entry::new(Kind::Said, "I look.").role("coordinator").parent(turn));
     c.answers(turn, "Sure.");
     assert_eq!(c.see(120, 60).matches("How it went").count(), 1);
+    c.key(KeyCode::Enter);
+    assert!(c.see(120, 60).contains("I look."));
+}
+
+#[test]
+fn work_opens_while_it_runs() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    let turn = c.asks("build it");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Works).unwrap();
+    c.write(Entry::new(Kind::Said, "I read the project.").role("coordinator").parent(turn));
+    // The Coordinator alone.
+    for by_mouse in [true, false] {
+        assert!(!c.see(120, 30).contains("How it went"));
+        if by_mouse {
+            let at = locate(&mut c.f.app, "Coordinator (Claude)");
+            click(&mut c.f.app, at);
+        } else {
+            c.key(KeyCode::Up);
+            c.key(KeyCode::Enter);
+        }
+        let out = c.see(120, 30);
+        assert!(out.contains("I read the project.") && out.contains("esc Back") && !out.contains("(Claude)"), "{out}");
+        c.key(KeyCode::Esc);
+    }
+    c.key(KeyCode::Esc);
+    // A role that works, and one that has ended before the answer.
+    c.job(1, "executor", JobState::Done, None);
+    c.job(2, "tester", JobState::Runs, None);
+    let work = c.turn("tester", Some(2), json!({}));
+    c.write(Entry::new(Kind::Said, "I try the page.").role("tester").job(Some(2)).parent(work));
+    let out = c.see(120, 30);
+    assert!(out.contains("✓ Executor") && !out.contains("How it went"), "{out}");
+    let at = locate(&mut c.f.app, "Tester");
+    click(&mut c.f.app, at);
+    let out = c.see(120, 30);
+    assert!(out.contains("Tester · Claude") && out.contains("I try the page.") && !out.contains("I read the project."), "{out}");
+    // It stays open and goes on.
+    c.write(Entry::new(Kind::Said, "I found something.").role("tester").job(Some(2)).parent(work));
+    assert!(c.see(120, 30).contains("I found something."));
+    c.key(KeyCode::Esc);
+    // Enter alone opens all of it.
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 60);
+    assert!(out.contains("I read the project.") && out.contains("I try the page."), "{out}");
+}
+
+#[test]
+fn what_was_done_before_a_question_can_be_read() {
+    let mut c = crew();
+    let turn = c.asks("install it");
+    c.write(Entry::new(Kind::Said, "I look at the project.").role("coordinator").parent(turn));
+    c.asks_for("coordinator", "cargo install --path .", true);
+    db::set_state(&c.runner.conn, &c.sid, db::State::NeedsYou).unwrap();
+    assert!(c.see(100, 30).contains("waits for your answer"));
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    assert!(c.see(100, 30).contains("I look at the project."));
+}
+
+#[test]
+fn the_arrows_reach_every_row_while_a_job_waits() {
+    let mut c = crew();
+    c.asks("build it");
+    c.job(1, "executor", JobState::Waits, None);
+    db::set_state(&c.runner.conn, &c.sid, db::State::Waits).unwrap();
+    c.write(Entry::new(Kind::User, "and this"));
+    let out = c.see(100, 30);
+    assert!(out.contains("waits for a quota") && !out.contains("no answer"), "{out}");
+    c.key(KeyCode::Up);
+    assert!(c.see(100, 30).lines().any(|line| line.contains("▌") && line.contains("waits for a quota")));
+    c.key(KeyCode::Up);
+    assert!(c.see(100, 30).lines().any(|line| line.contains("▌") && line.contains("Executor")));
+    for _ in 0..2 { c.key(KeyCode::Down); }
+    assert!(!c.see(100, 30).contains("▌"));
+}
+
+#[test]
+fn points_without_work_behind_them_have_a_line_too() {
+    let mut c = crew();
+    let turn = c.asks("start the server");
+    c.answers(turn, "It runs.");
+    let mut seen = Seen::default();
+    seen.background_failures.insert("t1".into(), "npm run dev failed".into());
+    save(&c, None, json!({"coordinator": seen}));
+    let out = c.see(100, 30);
+    assert!(out.contains("▸ How it went · ! 1 point not finished"), "{out}");
+    c.key(KeyCode::Enter);
+    c.see(100, 30);
+    c.key(KeyCode::Down);
+    c.press('x');
+    assert_eq!(c.told(), Command::Dismiss(0));
+}
+
+#[test]
+fn time_and_tokens_stand_whole_or_not_at_all() {
+    let mut c = crew();
+    long_work(&c, "build it", "It is done.");
+    c.see(100, 40);
+    c.key(KeyCode::Enter);
+    for w in 50..=100 {
+        let out = c.see(w, 40);
+        for line in out.lines().filter(|line| line.contains("Executor") || line.contains("Tester")) {
+            assert!(line.trim_end().ends_with("41k") || !line.contains("0 s"), "{w}: {out}");
+        }
+        assert!(out.contains("failed (exit 1)"), "{w}: {out}");
+    }
+}
+
+#[test]
+fn only_what_opens_something_is_a_target() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    let turn = c.asks(&(1..=9).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n"));
+    c.job(1, "executor", JobState::Done, Some(report(Outcome::Done, "", &[])));
+    c.answers(turn, "All there.");
+    c.see(120, 30);
+    for text in ["line 3", "All there."] {
+        let at = locate(&mut c.f.app, text);
+        click(&mut c.f.app, at);
+        let out = c.see(120, 30);
+        assert!(out.contains("▸ How it went") && !out.contains("▌"), "{text}: {out}");
+    }
+    // The rest of a long message opens all of it.
+    let at = locate(&mut c.f.app, "…");
+    click(&mut c.f.app, at);
+    let out = c.see(120, 30);
+    assert!(out.contains("line 9") && !out.contains("All there."), "{out}");
 }
 
 fn contexts(c: &Crew) {
@@ -1307,26 +1467,40 @@ fn the_mode_changes_once_the_choice_rests() {
 }
 
 #[test]
-fn a_click_chooses_and_opens_and_the_wheel_scrolls() {
+fn a_click_opens_and_the_wheel_scrolls() {
     let mut c = crew();
     c.f.app.ctx.cfg.frag.mouse = true;
     let turn = c.asks("add the quotas");
     c.job(1, "executor", JobState::Done, Some(report(Outcome::Done, "ROLE-DID", &[])));
     c.write(Entry::new(Kind::Result, "ROLE-DID").role("executor").job(Some(1)));
     c.answers(turn, "All there.");
-    let out = c.see(80, 24);
-    let row = out.lines().position(|line| line.contains("Executor")).unwrap() as u16;
-    let mouse = |c: &mut Crew, kind| c.f.app.on_mouse(MouseEvent { kind, column: 6, row, modifiers: KeyModifiers::NONE });
-    let click = |c: &mut Crew| {
+    c.see(80, 24);
+    let row = std::cell::Cell::new(0);
+    let mouse = |c: &mut Crew, kind| c.f.app.on_mouse(MouseEvent { kind, column: 6, row: row.get(), modifiers: KeyModifiers::NONE });
+    let click = |c: &mut Crew, text: &str| {
+        row.set(c.see(80, 24).lines().position(|line| line.contains(text)).unwrap() as u16);
         mouse(c, MouseEventKind::Down(MouseButton::Left));
         mouse(c, MouseEventKind::Up(MouseButton::Left));
     };
-    click(&mut c);
-    let out = c.see(80, 24);
-    assert!(out.contains("▌") && !out.contains("ROLE-DID"), "{out}");
-    std::thread::sleep(Duration::from_millis(460));
-    click(&mut c);
+    // The second click of a double one does not fold it again.
+    for _ in 0..2 { click(&mut c, "How it went"); }
+    assert!(c.see(80, 24).contains("▾ How it went") && c.f.app.mouse.selection.text().is_none());
+    // Nor does that of the one that opened a page mark a word there.
+    click(&mut c, "Executor");
     assert!(c.see(80, 24).contains("ROLE-DID"));
+    for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] { mouse(&mut c, kind); }
+    assert!(c.see(80, 24).contains("ROLE-DID") && c.f.app.mouse.selection.text().is_none());
+    c.key(KeyCode::Esc);
+    std::thread::sleep(Duration::from_millis(460));
+    click(&mut c, "How it went");
+    assert!(c.see(80, 24).contains("▸ How it went"));
+    // What x can end is chosen first.
+    serves(&c);
+    click(&mut c, "npm run dev");
+    let out = c.see(80, 24);
+    assert!(out.contains("▌") && out.contains("Stop it"), "{out}");
+    click(&mut c, "npm run dev");
+    assert!(c.see(80, 24).contains("listening on"));
     c.key(KeyCode::Esc);
     for n in 0..20 {
         let turn = c.asks(&format!("question {n}."));
@@ -1797,6 +1971,10 @@ fn screens() {
         let check = c.turn("tester", Some(2), json!({}));
         c.write(Entry::new(Kind::Command, "node --test").role("tester").job(Some(2)).parent(check).with(json!({"exit": 0})));
         c.write(Entry::new(Kind::Result, "API je overene.").role("tester").job(Some(2)).with(json!({"status": "done", "open": []})));
+        for (role, job, start, ago) in [("executor", 1, work, 10), ("tester", 2, check, 2), ("coordinator", 0, turn, 11)] {
+            if job > 0 { c.write(Entry::new(Kind::TurnEnd, "").role(role).job(Some(job)).parent(start)); }
+            c.runner.conn.execute("UPDATE crew_events SET ts=ts-?1 WHERE id=?2", [ago * 60_000, start]).unwrap();
+        }
         c.answers(turn, "Todo appka je hotova: `node --test` preslo 16/16 a API reaguje spravne.\n\nSpustenie: `node server.js`, potom http://127.0.0.1:3210.");
         turn
     };
@@ -1823,8 +2001,7 @@ fn screens() {
     }
     acts(&c, 1, "executor");
     c.see(100, 20);
-    for _ in 0..8 { c.key(KeyCode::Up); }
-    c.key(KeyCode::Down);
+    c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
     shoot(&mut c, "detail-works", 100, 34);
     c.key(KeyCode::Esc);
@@ -1922,8 +2099,11 @@ fn screens() {
     let mut c = empty();
     long_work(&c, FIRST, "Todo appka je hotova: `node --test` preslo 16/16 a API reaguje spravne.");
     does(&mut c, db::State::Idle);
-    shoot(&mut c, "summary", 100, 30);
-    shoot(&mut c, "summary-narrow", 50, 40);
+    shoot(&mut c, "summary", 100, 18);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "summary-open", 100, 22);
+    shoot(&mut c, "summary-narrow", 50, 28);
+    c.key(KeyCode::Esc);
     contexts(&c);
     look(&mut c.f.app);
     type_str(&mut c.f.app, "/context");
@@ -1935,7 +2115,14 @@ fn screens() {
     let mut c = empty();
     done(&mut c, &LEFT);
     does(&mut c, db::State::Idle);
-    shoot(&mut c, "not-finished", 100, 24);
+    shoot(&mut c, "not-finished", 100, 20);
+    c.key(KeyCode::Enter);
+    c.see(100, 26);
+    for _ in 0..3 { c.key(KeyCode::Down); }
+    shoot(&mut c, "not-finished-open", 100, 26);
+    for _ in 0..3 { c.key(KeyCode::Up); }
+    c.key(KeyCode::Enter);
+    c.key(KeyCode::Esc);
     let turn = c.asks("ako to cele spustim?");
     c.answers(turn, "```\ncd ~/Work/todo\nnode server.js\n```\nPotom otvor http://127.0.0.1:3210. Server zastavis cez Ctrl+C.");
     let turn = c.asks("vyzera to dobre");
@@ -1943,6 +2130,9 @@ fn screens() {
     shoot(&mut c, "later", 100, 32);
     c.key(KeyCode::Up);
     shoot(&mut c, "selected", 100, 32);
+    c.key(KeyCode::Enter);
+    c.see(100, 32);
+    for _ in 0..2 { c.key(KeyCode::Down); }
     c.key(KeyCode::Enter);
     shoot(&mut c, "detail-job", 100, 24);
     c.key(KeyCode::Esc);
@@ -1955,6 +2145,10 @@ fn screens() {
     changed(&c, turn, &outside);
     does(&mut c, db::State::Idle);
     c.see(100, 24);
+    c.key(KeyCode::Enter);
+    c.see(100, 24);
+    for _ in 0..8 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
     shoot(&mut c, "detail-turn", 100, 30);
     c.press('c');

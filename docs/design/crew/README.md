@@ -23,7 +23,9 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `works-without-a-plan` | A role works without a plan |
 | `chat` | Answer |
 | `summary` | After long work |
+| `summary-open` | How it went, unfolded |
 | `not-finished` | Something was not finished |
+| `not-finished-open` | The same, unfolded |
 | `later` | Not finished, after more messages |
 | `selected` | Chosen with ↑ |
 | `background` | Runs in the background |

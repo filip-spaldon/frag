@@ -290,6 +290,7 @@ impl App {
             return;
         }
         let Some((target, double)) = self.mouse.gesture(event) else { return };
+        if matches!(target, Target::Row(..)) { self.mouse.selection.opened(); }
         let direction = match event.kind {
             MouseEventKind::ScrollUp => KeyCode::Up,
             MouseEventKind::ScrollLeft => KeyCode::Left,
@@ -331,7 +332,7 @@ impl App {
                 } { input.place(at); }
                 if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) { self.sync_line(); }
             }
-            Target::Row(i, _) if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) => self.click_crew(i),
+            Target::Row(i, _) if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) => self.click_crew(i, double),
             Target::Row(i, _) => {
                 self.mouse.selection.offset = None;
                 match &mut self.dialog {

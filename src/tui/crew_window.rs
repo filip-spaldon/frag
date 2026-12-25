@@ -30,7 +30,7 @@ use crate::crew::mentions::{self, Listing};
 use crate::crew::policy::Class;
 use crate::crew::runner::Runner;
 use crate::crew::title;
-use crate::crew::view::View;
+use crate::crew::view::{Turn, View};
 use crate::git;
 use crate::host::crew::{self as hosts, Crews, Start};
 use crate::live::{Live, shown_spec};
@@ -43,7 +43,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -112,6 +112,10 @@ pub struct CrewWindow {
     height: usize,
     card: crew_card::Seen,
     rows_made: crew_talk::Cache,
+    /// The turns whose line "How it went" is unfolded, by their id.
+    unfolded: BTreeSet<i64>,
+    /// The one folded or unfolded since the last drawing, and the first row shown then.
+    folded: Option<(usize, usize)>,
     /// The question the line says no to. It can be gone while the user still writes.
     refusing: Option<i64>,
     /// The line is a message whatever it begins with, until it is empty.
@@ -380,8 +384,38 @@ impl CrewWindow {
         path.strip_prefix(project).map_or_else(|_| home_rel(paths, &path.to_string_lossy()), |path| path.to_string_lossy().into_owned())
     }
 
+    /// What enter does with an item: the line "How it went" unfolds or folds in place, everything else has a page.
+    fn open_item(&mut self, item: Item) {
+        let Item::Went(at) = item else { self.page = Page::Detail(Some(item), 0); return };
+        let Some(turn) = self.view.turns.get(at).and_then(Turn::id) else { return };
+        self.folded = Some((at, self.top.unwrap_or(self.end())));
+        if !self.unfolded.remove(&turn) { self.unfolded.insert(turn); }
+    }
+
+    fn unfolds(&self, at: usize) -> bool { self.view.turns.get(at).and_then(Turn::id).is_some_and(|turn| self.unfolded.contains(&turn)) }
+
+    /// What enter opens without a choice: all of the turn the crew is at, else how the last one went, or all of that one.
+    fn main_item(&self) -> Option<Item> {
+        let (view, now) = (&self.view, self.view.now);
+        if view.turns.get(now).is_some_and(|turn| turn.taken && !view.is_over(now, turn)) { return Some(Item::Turn(now)); }
+        let at = view.turns.iter().rposition(|turn| !turn.messages.is_empty() || !turn.jobs.is_empty() || turn.answer().is_some())?;
+        let went = Item::Went(at);
+        Some(if self.items.iter().any(|(item, _)| *item == went) { went } else { Item::Turn(at) })
+    }
+
+    /// Keeps the line that was unfolded where it stood, or moves it up as far as its rows need.
+    fn unfold(&mut self) {
+        let Some((at, first)) = self.folded.take() else { return };
+        let rows = |of| self.items.iter().find(|(item, _)| *item == of).map(|(_, rows)| rows.clone());
+        let Some(line) = rows(Item::Went(at)) else { return };
+        let last = rows(Item::Turn(at)).map_or(line.end, |rows| rows.end);
+        let top = if last > first + self.height { last - self.height } else { first };
+        self.top = Some(top.min(line.start)).filter(|top| *top < self.end());
+    }
+
     /// Chooses the item above or below; below the last one is the line.
     fn step(&mut self, down: bool) {
+        if self.items.is_empty() { return self.scroll(down, 1); }
         let at = self.selected.and_then(|item| self.items.iter().position(|(known, _)| *known == item));
         let next = match (at, down) {
             (None, true) => return,
@@ -483,7 +517,11 @@ impl CrewWindow {
             Page::Talk if self.refusal_gone() => vec![hint("tab", "Make it a message", 0), hint("esc", "Drop it", 0)],
             Page::Talk if self.refusing.is_some() => vec![hint("enter", "Refuse", 0), hint("esc", "Back", 0)],
             Page::Talk if self.selected.is_some() => {
-                let mut keys = vec![hint("enter", "Details", 0), hint("c", "Changes", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)];
+                let enter = match self.selected {
+                    Some(Item::Went(at)) => if self.unfolds(at) { "Fold" } else { "Open" },
+                    _ => "Details",
+                };
+                let mut keys = vec![hint("enter", enter, 0), hint("c", "Changes", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)];
                 match self.selected {
                     Some(Item::Open(_)) => keys.insert(0, hint("x", "Dismiss", 0)),
                     Some(Item::Task(at)) if self.stoppable(at).is_some() => keys.insert(0, hint("x", "Stop it", 0)),
@@ -496,7 +534,7 @@ impl CrewWindow {
                     (false, ..) => "Send",
                     (_, true, _) => "Go on",
                     (_, _, true) => "Whole question",
-                    _ => "Details",
+                    _ => "Open",
                 };
                 vec![hint("enter", enter, 0), hint("/", "Commands", 1), hint("@", "Skill, file", 2), hint("ctrl+v", "Image", 5), hint("↑", "Select", 3), hint("shift+tab", "Mode", 4), hint(detach, list, 0)]
             }
@@ -541,7 +579,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
                 #[cfg(test)]
                 skill_scans: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
@@ -1279,7 +1317,7 @@ impl App {
 
     fn crew_enter(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
-        if let Some(item) = window.selected { window.page = Page::Detail(Some(item), 0); return; }
+        if let Some(item) = window.selected { return window.open_item(item); }
         if window.refusal_gone() { return; }
         let text = window.input.text().to_owned();
         if window.refusing.is_none() && !window.literal && text.starts_with('/') {
@@ -1299,8 +1337,13 @@ impl App {
             window.page = Page::Detail(None, 0);
             return;
         } else {
-            let last = window.items.iter().rev().find(|(item, _)| matches!(item, Item::Turn(_)));
-            if let Some((item, _)) = last { window.page = Page::Detail(Some(*item), 0); }
+            let Some(item) = window.main_item() else { return };
+            // Its rows are next with the arrows. One that is unfolded already is only chosen.
+            if let Item::Went(at) = item {
+                window.selected = Some(item);
+                if window.unfolds(at) { return; }
+            }
+            window.open_item(item);
             return;
         };
         window.input.clear();
@@ -1340,13 +1383,19 @@ impl App {
         if let Err(e) = done { self.error(format!("{e:#}")); }
     }
 
-    /// A click on a row: the first chooses it, one on the chosen row opens it.
-    pub(super) fn click_crew(&mut self, at: usize) {
+    /// A click on a row: the first chooses it, one on the chosen row opens it. In the conversation the first opens it, but
+    /// for what `x` can end. `double`: the second of two quick ones.
+    pub(super) fn click_crew(&mut self, at: usize, double: bool) {
         let Screen::Crew(window) = &mut self.screen else { return };
         let chosen = match &mut window.page {
             Page::Talk => {
-                let item = window.items.get(at).map(|(item, _)| *item);
-                std::mem::replace(&mut window.selected, item) == item
+                let Some((item, _)) = window.items.get(at).cloned() else { return };
+                if !matches!(item, Item::Open(_) | Item::Task(_)) {
+                    window.selected = None;
+                    if !double { window.open_item(item); }
+                    return;
+                }
+                window.selected.replace(item) == Some(item)
             }
             Page::Changes(changes, _) => std::mem::replace(&mut changes.sel, at) == at,
             Page::Roles(roles) if roles.form.is_none() => std::mem::replace(&mut roles.sel, at) == at,
@@ -1562,7 +1611,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         Command::Images { text, images, numbers } => Some((text.as_str(), images::numbered(text, images, numbers))),
         _ => None,
     });
-    let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2), &mut window.rows_made);
+    let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2), &window.unfolded, &mut window.rows_made);
     window.items.clear();
     for (at, row) in rows.iter().enumerate() {
         let Some(item) = row.item else { continue };
@@ -1573,6 +1622,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     }
     if window.selected.is_some_and(|item| !window.items.iter().any(|(known, _)| *known == item)) { window.selected = None; }
     (window.rows, window.height) = (rows.len(), usize::from(talk.height));
+    window.unfold();
     let end = window.end();
     let first = window.top.map_or(end, |top| top.min(end));
     let mut doc = Document::default();

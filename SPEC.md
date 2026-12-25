@@ -525,7 +525,7 @@ line reports the character count or a short error and never displays the payload
 
 - Left-drag selects text within the pane where the press began. Release copies the text
   and reports `Copied N characters` or an error. Drag near a vertical edge to scroll.
-  Double-click in text copies a word and triple-click copies the whole logical line.
+  Double-click in text copies a word and triple-click copies the whole logical line, but not where a click opens something.
   Click elsewhere or press Esc to clear the highlight. A changed text map cancels stale
   gestures. Disabling mouse input disables selection. Shift-drag stays with the terminal.
 - Session details, list titles, search snippets, Help, dialog text and input fields expose
@@ -605,9 +605,9 @@ again with what was typed and the reason, after any dialog that is open meanwhil
 with `"continue a teammate's session with an agent first, then start a crew in it"`.
 
 **Crew window** (`src/tui/crew_window.rs`, screens in `docs/design/crew/`). A conversation: the user's messages, one answer
-of the crew to each, and the roles only as lines below it with frag's own status, time and tokens. Progress texts, reports
-and commands are behind `enter` (a turn, a job or an open item, chosen with `↑↓` or the mouse); a role's own word on its
-job stands there beside frag's status.
+of the crew to each, and below it one line for the work behind it ("How it went"). The roles have lines of their own only while the
+crew works on a message, with frag's own status, time and tokens. Progress texts, reports and commands are in the details of a turn,
+a job or an open point, behind `enter` or a click; a role's own word on its job stands there beside frag's status.
 
 - **Look.** The user's messages stand on a soft background from edge to edge: the terminal's own (OSC 11), 11 % lighter or
   darker (`theme::chat_user`). Where the terminal does not say its background, shows no exact colors or `NO_COLOR` is
@@ -634,8 +634,15 @@ job stands there beside frag's status.
 - **Plan** (`src/crew/progress.rs`, `src/tui/crew_progress.rs`). Where an agent sends its list of steps (Claude's todo and task tools,
   Codex `turn/plan/updated`, ACP `plan`), a bar with `3 of 5` and the present step stands below the role instead of what it said last,
   and the detail of the job lists all steps. Without a plan there is no bar: frag guesses no progress.
-- **How it went**: below the answer of a turn that took more than 5 minutes, at most 6 rows say when which role did what: the job, the changed
-  files, and the commands that ran tests with their exit. frag puts it together from its log; no model is asked.
+- **How it went**: `▸ How it went · 24 min · 5 jobs · tests passed`, below the answer of each turn that is over and had jobs, commands,
+  changes, a refusal or an error, or that got no answer. An answer without any of it has no such line. The tests read "passed" once no
+  command that ran some is left with a failure: the same one, or one with fewer last words, clears it. What was left open stands there too, in the color of a warning: `! 2 points not finished`. In a narrow window
+  the passed tests go first, then the jobs and the time. `enter` or a click unfolds the line in place, and folds it again: a row for each job and for
+  what the Coordinator did itself, with its start, mark, agent, changed files (or what it was told), how the commands that ran tests
+  ended, time and tokens; then the open points; then "Whole conversation of the crew". Each row leads to its details. With nothing to unfold the line leads
+  to the whole turn at once. What is unfolded stays so while the window is open. frag puts it together from its log; no model is asked.
+- **Work in progress** opens too: the line of a role leads to the details of its job, the Coordinator's own line (also "waits for your answer" while its question stands below) and `enter` on an empty
+  line to those of the whole turn. They grow while the work goes on.
 - **Context** (`/context`, `src/tui/crew_context.rs`): how much of its context the own session of each role uses, as its agent reports it;
   what is not reported reads "not known yet". The agents compact by themselves, and the conversation says when. `enter` lets a role that rests make
   room now, Claude through its `/compact`, Codex through `thread/compact/start`. For Agy frag has no such call and says so.
@@ -644,17 +651,18 @@ job stands there beside frag's status.
   SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks after each `;` and before each `&&`, and at a pipe that does not fit.
 - The details of what still runs, `/roles`, `/context` and the states in the list move like the conversation. In the details each part stands apart.
 - **Mouse**: the text a click would act on takes the accent color below the mouse, everywhere in frag; its background
-  stays. A button is filled with the color of the text. A key press takes that away.
+  stays. A button is filled with the color of the text. A key press takes that away. In the conversation only what leads
+  somewhere is such a text: no message and no answer, but the `…` below a long message, which shows all of it. One click opens it;
+  what `x` can end (an open point, a background task) is chosen by the first click and opened by the second.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did
-  not do) is listed at the end, at most three points a job with a row each, until it is solved or dismissed with `x`. Once the user has
-  written again, one line with the number of points reminds of it; `enter` shows them all. The newest three such lines stand
-  together, with the number of the older ones. After `x` the next one is chosen. A turn without an answer says whether the user stopped it.
+  not do) counts in the line "How it went" of its turn until it is solved or dismissed. Unfolded, the points of each job have a row
+  each; `x` dismisses those of the chosen job, and the next one is chosen. A turn without an answer says whether the user stopped it.
 - **In the background**: each task that still runs has a line `↻ command` with its role and time, whichever message it
   was started for. `enter` shows its command and last output, `x` stops it. One that frag could not stop reads
   "may still run" until the user writes again.
 
-- `enter` sends; with an empty line it lets a paused or stopped crew go on, else shows the whole question or the last
-  turn. `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
+- `enter` sends; with an empty line it lets a paused or stopped crew go on, else shows the whole question, the turn
+  the crew works on, or unfolds how the last one went (without such a line: shows all of it). `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
   `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
   or is on its way goes on in its order.
 - A question of a role is a card above the line: who wants what, then dim at most two rows of the command and of the reason, then

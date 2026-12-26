@@ -213,6 +213,7 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"HERDR_")) {
         cmd.env_remove(key);
     }
+    if info.agent == Some(AgentKind::Agy) { crate::launch::agy_sign_in(&mut cmd); }
     pty::attach_slave(cmd.args(args), slave.as_raw_fd());
     let scope = info.agent.map(|_| match &info.session {
         Some(sid) => crate::sync::Scope::Session(sid.clone()),

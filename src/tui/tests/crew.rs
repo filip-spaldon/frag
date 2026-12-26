@@ -1528,9 +1528,7 @@ fn the_at_list_never_outlives_its_word() {
     let mut c = crew();
     std::fs::create_dir_all(c.folder.join("src")).unwrap();
     a_skill(&c, "review");
-    type_str(&mut c.f.app, "/rev");
-    until(&mut c, "the skill", |out| out.contains("About review"));
-    type_str(&mut c.f.app, "iew @src");
+    type_str(&mut c.f.app, "/review @src");
     until(&mut c, "the folder", |out| out.contains("src/"));
     c.key(KeyCode::Enter);
     assert!(!render(&mut c.f.app, 100, 30).contains("src/  "));
@@ -1744,30 +1742,17 @@ fn what_is_written_stays_when_the_window_is_left() {
 #[test]
 fn slash_menu_navigation_completion_and_frag_commands() {
     let mut c = crew();
-    // Seed one valid skill and one broken SKILL.md in Claude's folder.
-    let skills_root = c.f.app.ctx.paths.agent_root(AgentKind::Claude).join("skills");
-    std::fs::create_dir_all(skills_root.join("review")).unwrap();
-    std::fs::write(skills_root.join("review/SKILL.md"), "---\nname: review\ndescription: Review the diff\n---\n").unwrap();
-    std::fs::create_dir_all(skills_root.join("broken")).unwrap();
-    std::fs::write(skills_root.join("broken/SKILL.md"), [0xff, 0xfe]).unwrap();
-
+    a_skill(&c, "review");
     // Hint line shows "/ Commands".
     let out = c.see(100, 24);
     assert!(out.contains("/ Commands"), "{out}");
 
-    // Typing "/" opens the list above the input (frag commands first, then skills) and skips broken SKILL.md with 1-line notice.
+    // Typing "/" opens the list above the input. Skills are not in it: they have theirs behind `@`.
     c.press('/');
-    let end = Instant::now() + Duration::from_secs(5);
-    let out = loop {
-        let s = c.see(80, 24);
-        if s.contains("/review") { break s; }
-        assert!(Instant::now() < end, "skills did not load: {s}");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let out = c.see(80, 24);
     let pos = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("missing {needle}: {out}"));
     assert!(pos("/mode") < pos("/roles") && pos("/roles") < pos("/changes") && pos("/changes") < pos("/stop"), "{out}");
-    assert!(pos("/stop") < pos("/review"), "{out}");
-    assert!(out.contains("skipped") && out.contains("broken"), "{out}");
+    assert!(!out.contains("review") && !out.contains("skills"), "{out}");
 
     // Renders cleanly at 50x30 and 160x8.
     for (w, h) in [(50, 30), (160, 8)] {
@@ -1778,26 +1763,17 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     // Esc closes the list without leaving the crew window.
     c.key(KeyCode::Esc);
     assert!(matches!(c.f.app.screen, Screen::Crew(_)));
-    assert!(!c.see(80, 24).contains("Review the diff"));
+    assert!(!c.see(80, 24).contains("/mode"));
+    c.key(KeyCode::Backspace);
 
-    // Clear and reopen, then test that typing filters without rescanning folders, Tab completes, Enter runs skill.
-    let scans_before = match &c.f.app.screen { Screen::Crew(w) => w.skill_scans, _ => panic!() };
-    assert_eq!(scans_before, 1);
-    c.key(KeyCode::Backspace);
-    c.press('/');
-    let end = Instant::now() + Duration::from_secs(5);
-    while !c.see(80, 24).contains("/review") {
-        assert!(Instant::now() < end);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    type_str(&mut c.f.app, "rev");
-    c.key(KeyCode::Backspace);
-    c.press('v');
-    let scans_after = match &c.f.app.screen { Screen::Crew(w) => w.skill_scans, _ => panic!() };
-    assert_eq!(scans_after, 2, "folder scan must run once when popup opens, never on filter key presses");
+    // Tab completes; what somebody knows by name still runs.
+    type_str(&mut c.f.app, "/ch");
     c.key(KeyCode::Tab);
-    assert!(c.see(80, 24).contains("❯ /review"));
-    type_str(&mut c.f.app, "lib.rs");
+    assert_eq!(line(&c), "/changes");
+    for _ in 0..8 { c.key(KeyCode::Backspace); }
+    type_str(&mut c.f.app, "/review");
+    assert!(c.see(80, 24).contains("enter sends /review to the Coordinator"));
+    type_str(&mut c.f.app, " lib.rs");
     c.key(KeyCode::Enter);
     assert_eq!(c.told(), Command::RunCommand {
         name: "review".into(),
@@ -1872,7 +1848,8 @@ fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
     // A part of a name is no command, least of all /stop.
     for text in ["/s", "/st", "/plan", "/rev"] {
         type_str(&mut c.f.app, text);
-        assert!(c.see(80, 24).contains("a skill"));
+        let out = c.see(80, 24);
+        assert!(!out.contains("a skill") && ("/stop".starts_with(text) || out.contains("no such command · @ lists the skills")), "{out}");
         c.key(KeyCode::Enter);
         c.told_nothing();
         let out = c.see(80, 24);
@@ -1880,25 +1857,20 @@ fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
         c.key(KeyCode::Esc);
         for _ in text.chars() { c.key(KeyCode::Backspace); }
     }
-    let run = |name: &str| Command::RunCommand { name: name.into(), args: String::new(), typed: Some(format!("/{name}")) };
-    // The whole name, a choice with the arrows, a click.
+    // The whole name, also of a skill, a choice with the arrows, a click.
     type_str(&mut c.f.app, "/status");
     c.key(KeyCode::Enter);
-    assert_eq!(c.told(), run("status"));
-    type_str(&mut c.f.app, "/st");
+    assert_eq!(c.told(), Command::RunCommand { name: "status".into(), args: String::new(), typed: Some("/status".into()) });
+    type_str(&mut c.f.app, "/s");
     c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
-    assert_eq!(c.told(), run("status"));
-    type_str(&mut c.f.app, "/re");
-    c.key(KeyCode::Down);
-    c.key(KeyCode::Enter);
-    assert_eq!(c.told(), run("revert"));
-    type_str(&mut c.f.app, "/st");
-    let at = locate(&mut c.f.app, "/status  a skill");
+    assert_eq!(c.told(), Command::Stop);
+    type_str(&mut c.f.app, "/s");
+    let at = locate(&mut c.f.app, "/stop  Stop");
     click(&mut c.f.app, at);
     c.told_nothing();
     c.key(KeyCode::Enter);
-    assert_eq!(c.told(), run("status"));
+    assert_eq!(c.told(), Command::Stop);
     // Typing on ends the choice; tab completes the marked entry.
     type_str(&mut c.f.app, "/s");
     c.key(KeyCode::Down);
@@ -1912,14 +1884,65 @@ fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
 }
 
 #[test]
-fn a_choice_stays_on_its_entry_when_the_list_changes() {
-    let mut c = with_skills(&["revert"]);
-    type_str(&mut c.f.app, "/re");
-    c.key(KeyCode::Down);
-    save(&c, None, json!({"coordinator_commands": [{"name": "release", "about": "new"}, {"name": "revert", "about": "a skill"}]}));
-    assert!(c.see(80, 24).contains("/release"));
+fn a_long_paste_stands_as_a_mark_and_goes_whole() {
+    let mut c = crew();
+    let log = "one\n[Image #1]\nthree\nfour";
+    type_str(&mut c.f.app, "look: ");
+    c.f.app.on_paste("one\r\n[Image #1]\r\nthree\r\nfour\r\n");
+    type_str(&mut c.f.app, " and ");
+    c.f.app.on_paste(&"x".repeat(900));
+    c.f.app.on_paste(" two\nlines");
+    assert_eq!(line(&c), "look: [Pasted text #1 +3 lines] and [Pasted text #2 +900 characters] two\nlines");
+    assert!(c.see(100, 30).contains("[Pasted text #1 +3 lines]"));
+    // It waits as it is while the window is left.
+    c.key(KeyCode::Esc);
+    let sid = c.sid.clone();
+    c.f.app.show_crew(&sid, false);
     c.key(KeyCode::Enter);
-    assert!(matches!(c.told(), Command::RunCommand { name, .. } if name == "revert"));
+    assert_eq!(c.told(), Command::Message(format!("look: {log}\n and {} two\nlines", "x".repeat(900))));
+    // The numbers begin again, and a paste that begins with a slash is no command.
+    c.f.app.on_paste("/stop\n2\n3\n4");
+    assert_eq!(line(&c), "[Pasted text #1 +3 lines]");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Message("/stop\n2\n3\n4".into()));
+}
+
+#[test]
+fn a_mark_goes_as_a_whole() {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    let ctrl = |c: &mut Crew, key| c.f.app.on_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL));
+    let mut c = crew();
+    let paste = |c: &mut Crew| {
+        c.key(KeyCode::End);
+        ctrl(c, 'u');
+        type_str(&mut c.f.app, "a ");
+        c.f.app.on_paste("1\n2\n3\n4");
+        assert_eq!(line(c), "a [Pasted text #1 +3 lines]");
+    };
+    paste(&mut c);
+    c.key(KeyCode::Backspace);
+    assert_eq!(line(&c), "a ");
+    paste(&mut c);
+    c.press(' ');
+    ctrl(&mut c, 'w');
+    assert_eq!(line(&c), "a ");
+    // The cursor goes over it, and delete before it takes it.
+    paste(&mut c);
+    c.key(KeyCode::Left);
+    c.press('b');
+    assert_eq!(line(&c), "a b[Pasted text #1 +3 lines]");
+    c.key(KeyCode::Right);
+    c.press('c');
+    assert_eq!(line(&c), "a b[Pasted text #1 +3 lines]c");
+    c.key(KeyCode::Home);
+    for _ in 0..3 { c.key(KeyCode::Right); }
+    c.key(KeyCode::Delete);
+    assert_eq!(line(&c), "a bc");
+    // A click into it.
+    paste(&mut c);
+    if let Screen::Crew(window) = &mut c.f.app.screen { window.input.place(9); }
+    c.press('!');
+    assert_eq!(line(&c), "a [Pasted text #1 +3 lines]!");
 }
 
 #[test]
@@ -1935,7 +1958,7 @@ fn a_paste_into_another_view_does_not_reach_the_line() {
 }
 
 #[test]
-fn slash_menu_prefers_protocol_list_and_sends_unknown_from_folders() {
+fn an_unknown_command_is_refused_once_the_agent_has_said_its_own() {
     let mut c = crew();
     // 1. Folder-only mode (no coordinator_commands in runtime_json): unknown /grill-me is NOT refused by window.
     type_str(&mut c.f.app, "/grill-me now");
@@ -1967,15 +1990,12 @@ fn slash_menu_prefers_protocol_list_and_sends_unknown_from_folders() {
     c.f.app.msg = None;
     if let Screen::Crew(w) = &mut c.f.app.screen { w.input.clear(); }
 
-    // 2. Live protocol list in runtime_json: preferred over folders (no folder scan); unknown /nope IS refused by window.
-    let scans_before = match &c.f.app.screen { Screen::Crew(w) => w.skill_scans, _ => panic!() };
+    // 2. Live protocol list in runtime_json: unknown /nope IS refused by window.
     save(&c, None, json!({"coordinator_commands": [{"name": "grill-me", "about": "Built-in Agy command"}]}));
     c.see(80, 24);
     c.press('/');
     let out = c.see(80, 24);
-    assert!(out.contains("/grill-me") && out.contains("Built-in Agy command"), "{out}");
-    let scans_after = match &c.f.app.screen { Screen::Crew(w) => w.skill_scans, _ => panic!() };
-    assert_eq!(scans_after, scans_before, "protocol list should not scan folders");
+    assert!(!out.contains("grill-me"), "{out}");
     type_str(&mut c.f.app, "nope");
     c.key(KeyCode::Enter);
     let out = c.see(80, 24);

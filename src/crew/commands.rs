@@ -31,35 +31,12 @@ pub const FRAG_COMMANDS: [(&str, &str); 7] = [
     ("stop", "Stop the running turn and drop waiting messages"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommandKind {
-    Frag,
-    Skill,
-}
-
+/// A command in the list for `/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashEntry {
-    /// Text after `/` (e.g. `"mode"`, `"review"`, or `"skill:stop"` on a name clash).
-    pub name: String,
-    /// Single-line description.
-    pub description: String,
-    pub kind: CommandKind,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlashMenu {
-    pub entries: Vec<SlashEntry>,
-    /// Present when skills could not be read at all: `"skills unavailable: <reason>"`.
-    pub unavailable: Option<String>,
-    /// Present when one or more broken/unreadable skills were skipped while others loaded (one line).
-    pub warning: Option<String>,
-}
-
-impl SlashMenu {
-    /// Single notice line for the slash list: unavailable error or skipped-skill summary.
-    pub fn notice(&self) -> Option<&str> {
-        self.unavailable.as_deref().or(self.warning.as_deref())
-    }
+    /// Text after `/`.
+    pub name: &'static str,
+    pub description: &'static str,
 }
 
 /// Where the live skill catalog came from.
@@ -184,53 +161,10 @@ fn scan_folders(paths: &Paths, agent: AgentKind, cwd: &Path, skipped: &mut Vec<S
     found
 }
 
-/// Lists frag's own commands first and then matching skills for `prefix` (with or without leading `/`).
-pub fn entries(prefix: &str, skills: &Skills) -> SlashMenu {
-    let raw = prefix.strip_prefix('/').unwrap_or(prefix);
-    let unavailable = skills.unavailable_notice();
-    let warning = skills.warning().map(str::to_owned);
-    if raw.chars().any(char::is_whitespace) {
-        return SlashMenu { entries: Vec::new(), unavailable, warning };
-    }
-    let query = raw.to_ascii_lowercase();
-    let explicit_skill = query.strip_prefix("skill:");
-    let mut out = Vec::new();
-
-    if explicit_skill.is_none() {
-        for &(name, description) in &FRAG_COMMANDS {
-            if name.starts_with(&query) {
-                out.push(SlashEntry { name: name.into(), description: description.into(), kind: CommandKind::Frag });
-            }
-        }
-    }
-
-    if let Skills::Available { list, .. } = skills {
-        let mut seen = BTreeSet::new();
-        for cmd in list {
-            let raw_name = cmd.name.trim_start_matches('/');
-            if raw_name.is_empty() || raw_name.chars().any(char::is_whitespace) || !seen.insert(raw_name.to_owned()) {
-                continue;
-            }
-            let raw_lower = raw_name.to_ascii_lowercase();
-            let (matches, display_name) = if let Some(skill_query) = explicit_skill {
-                let display = if raw_name.starts_with("skill:") { raw_name.to_owned() } else { format!("skill:{raw_name}") };
-                (raw_lower.starts_with(skill_query) || display.to_ascii_lowercase().starts_with(&query), display)
-            } else {
-                let display = if is_frag_command(raw_name) { format!("skill:{raw_name}") } else { raw_name.to_owned() };
-                let matches = display.to_ascii_lowercase().starts_with(&query) || raw_lower.starts_with(&query);
-                (matches, display)
-            };
-            if matches {
-                out.push(SlashEntry {
-                    name: display_name,
-                    description: one_line(&cmd.about),
-                    kind: CommandKind::Skill,
-                });
-            }
-        }
-    }
-
-    SlashMenu { entries: out, unavailable, warning }
+/// Frag's own commands that begin with `prefix` (with or without leading `/`). The skills have their list behind `@`.
+pub fn entries(prefix: &str) -> Vec<SlashEntry> {
+    let query = prefix.strip_prefix('/').unwrap_or(prefix).to_ascii_lowercase();
+    FRAG_COMMANDS.iter().filter(|(name, _)| name.starts_with(&query)).map(|&(name, description)| SlashEntry { name, description }).collect()
 }
 
 /// Turns a typed or chosen line into a runner `Command` or a `WindowCommand`.
@@ -318,10 +252,6 @@ pub fn resolve(line: &str, skills: &Skills) -> Result<Resolved> {
         }));
     }
     bail!("unknown command or skill '/{head}'")
-}
-
-fn is_frag_command(name: &str) -> bool {
-    FRAG_COMMANDS.iter().any(|&(cmd, _)| cmd == name)
 }
 
 fn unavailable_message(reason: &str) -> String {
@@ -567,52 +497,15 @@ mod tests {
     }
 
     #[test]
-    fn slash_lists_frag_commands_then_skills() {
-        let skills = Skills::from_protocol(vec![
-            skill("review", "Review diff\nwith details"),
-            skill("migrate", "Run DB\tmigrations"),
-            skill("caveman:caveman", "Terse mode"),
-        ]);
+    fn slash_lists_only_frags_own_commands() {
+        let names = |prefix: &str| entries(prefix).iter().map(|entry| entry.name).collect::<Vec<_>>();
+        assert_eq!(names("/"), ["mode", "roles", "changes", "usage", "context", "rename", "stop"]);
+        // Filtered while typing, also without the slash and in capitals; arguments close the list.
+        assert_eq!((names("/r"), names("ST")), (vec!["roles", "rename"], vec!["stop"]));
+        assert!(names("/mode auto").is_empty() && names("/review").is_empty());
 
-        // Empty prefix lists all of frag.s commands first, then all skills.
-        let all = entries("/", &skills);
-        assert_eq!(all.unavailable, None);
-        let names: Vec<(&str, CommandKind)> = all.entries.iter().map(|e| (e.name.as_str(), e.kind)).collect();
-        assert_eq!(names, [
-            ("mode", CommandKind::Frag),
-            ("roles", CommandKind::Frag),
-            ("changes", CommandKind::Frag),
-            ("usage", CommandKind::Frag),
-            ("context", CommandKind::Frag),
-            ("rename", CommandKind::Frag),
-            ("stop", CommandKind::Frag),
-            ("review", CommandKind::Skill),
-            ("migrate", CommandKind::Skill),
-            ("caveman:caveman", CommandKind::Skill),
-        ]);
-        // Descriptions are single-line.
-        for entry in &all.entries {
-            assert!(!entry.description.contains('\n') && !entry.description.contains('\t'), "{entry:?}");
-        }
-        assert_eq!(all.entries[7].description, "Review diff with details");
-        assert_eq!(all.entries[8].description, "Run DB migrations");
-
-        // Filtered while typing: frag command still precedes matching skill.
-        let m = entries("/m", &skills);
-        let m_names: Vec<(&str, CommandKind)> = m.entries.iter().map(|e| (e.name.as_str(), e.kind)).collect();
-        assert_eq!(m_names, [("mode", CommandKind::Frag), ("migrate", CommandKind::Skill)]);
-
-        // Prefix without leading slash works identically and is case-insensitive.
-        assert_eq!(entries("REV", &skills).entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["review"]);
-
-        // Typing arguments closes the slash list.
-        assert!(entries("/review lib.rs", &skills).entries.is_empty());
-
-        // Failed skill read shows "skills unavailable" with reason; frag commands stay usable.
+        // They need no skills.
         let failed = Skills::Unavailable("permission denied".into());
-        let menu = entries("/", &failed);
-        assert_eq!(menu.unavailable.as_deref(), Some("skills unavailable: permission denied"));
-        assert_eq!(menu.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["mode", "roles", "changes", "usage", "context", "rename", "stop"]);
         assert_eq!(resolve("/rename", &failed).unwrap(), Resolved::Rename(None));
         assert_eq!(resolve("/rename  Omni PR 19 ", &failed).unwrap(), Resolved::Rename(Some("Omni PR 19".into())));
         assert_eq!(resolve("/stop", &failed).unwrap(), Resolved::Runner(Command::Stop));
@@ -632,36 +525,6 @@ mod tests {
             skill("mode", "Agent mode skill"),
             skill("review", "Review code"),
         ]);
-
-        // Frag command wins in the menu; clashing skills are listed under skill:NAME.
-        let all = entries("/", &skills);
-        let names: Vec<(&str, CommandKind)> = all.entries.iter().map(|e| (e.name.as_str(), e.kind)).collect();
-        assert_eq!(names, [
-            ("mode", CommandKind::Frag),
-            ("roles", CommandKind::Frag),
-            ("changes", CommandKind::Frag),
-            ("usage", CommandKind::Frag),
-            ("context", CommandKind::Frag),
-            ("rename", CommandKind::Frag),
-            ("stop", CommandKind::Frag),
-            ("skill:stop", CommandKind::Skill),
-            ("skill:mode", CommandKind::Skill),
-            ("review", CommandKind::Skill),
-        ]);
-
-        // Typing /stop lists frag's stop first, with skill:stop discoverable after it.
-        let stop_menu = entries("/stop", &skills);
-        assert_eq!(
-            stop_menu.entries.iter().map(|e| (e.name.as_str(), e.kind)).collect::<Vec<_>>(),
-            [("stop", CommandKind::Frag), ("skill:stop", CommandKind::Skill)]
-        );
-
-        // Typing /skill:st filters to the clashing skill.
-        let explicit_menu = entries("/skill:st", &skills);
-        assert_eq!(
-            explicit_menu.entries.iter().map(|e| (e.name.as_str(), e.kind)).collect::<Vec<_>>(),
-            [("skill:stop", CommandKind::Skill)]
-        );
 
         // Resolving /stop or /mode always chooses frag's own command.
         assert_eq!(resolve("/stop", &skills).unwrap(), Resolved::Runner(Command::Stop));
@@ -776,7 +639,7 @@ mod tests {
         fs::write(home.join(".gemini/config/skills.json"), "{broken json").unwrap();
         let partial = discover_skills(&paths, AgentKind::Agy, &cwd);
         assert!(partial.warning().is_some_and(|w| w.contains("skills.json")), "{partial:?}");
-        assert!(entries("/", &partial).entries.iter().any(|e| e.name == "agy-only"));
+        assert!(partial.list().iter().any(|known| known.name == "agy-only"));
 
         // Block-scalar YAML description.
         let block = cwd.join(".claude/skills/block-desc");
@@ -809,7 +672,7 @@ mod tests {
         let paths = Paths::with_home(tmp.path());
         std::thread::spawn(move || done.send(discover_skills(&paths, AgentKind::Codex, &cwd)));
         let skills = ready.recv_timeout(std::time::Duration::from_secs(3)).expect("the scan waits for the pipe");
-        assert!(entries("/", &skills).entries.iter().any(|e| e.name == "good"));
+        assert!(skills.list().iter().any(|known| known.name == "good"));
         assert!(skills.warning().is_some_and(|w| w.contains("pipe") && w.contains("no regular file")), "{skills:?}");
     }
 
@@ -835,12 +698,11 @@ mod tests {
         fs::write(bad_fm.join("SKILL.md"), "---\nname: bad-fm\ndescription: unclosed\n").unwrap();
 
         let skills = discover_skills(&paths, AgentKind::Agy, &cwd);
-        let menu = entries("/", &skills);
         // Valid skill is NOT hidden by broken ones.
-        assert!(menu.entries.iter().any(|e| e.name == "good-skill" && e.kind == CommandKind::Skill), "{menu:?}");
+        assert!(skills.list().iter().any(|known| known.name == "good-skill"), "{skills:?}");
         // One-line notice names what was skipped (not unavailable).
-        assert_eq!(menu.unavailable, None);
-        let warning = menu.warning.as_deref().expect("expected skip warning");
+        assert_eq!(skills.unavailable_notice(), None);
+        let warning = skills.warning().expect("expected skip warning");
         assert!(!warning.contains('\n') && warning.contains("skipped") && warning.contains("bad-utf8") && warning.contains("bad-fm"), "{warning}");
         // Built-in / plugin skill not in folders is NOT refused in folder-only mode.
         assert_eq!(

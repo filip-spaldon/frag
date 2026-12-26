@@ -53,7 +53,7 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 
 | Screen | Shows |
 |---|---|
-| `commands` | / commands and skills |
+| `commands` | / commands |
 | `names` | @ skills and files |
 | `mode` | /mode |
 | `bypass` | Bypass asks first |

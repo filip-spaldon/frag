@@ -21,7 +21,7 @@ use super::{code, crew_detail, crew_motion, pictures, ui};
 use crate::cli::home_rel;
 use crate::config::{Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
-use crate::crew::commands::{self, CommandKind, Resolved, Skills, SlashMenu, WindowCommand};
+use crate::crew::commands::{self, Resolved, Skills, SlashEntry, WindowCommand};
 use crate::crew::db::{self, Card, Command, Fate, State, TaskState};
 use crate::crew::def::{COORDINATOR, CrewDef, Mode};
 use crate::crew::driver::NO_ROOM;
@@ -87,8 +87,6 @@ struct SlashPopup {
     dismissed: bool,
     /// The entry the user went to with the arrows or a click. Without one, enter takes what is typed.
     chosen: Option<String>,
-    skills: Option<Skills>,
-    epoch: u64,
 }
 
 pub struct CrewWindow {
@@ -130,16 +128,16 @@ pub struct CrewWindow {
     mode_picker: Option<usize>,
     /// A model makes a name for the session.
     pub(super) naming: bool,
-    /// Slash command & skill list above the input.
+    /// The list of frag's commands above the input.
     slash: Option<SlashPopup>,
     /// The list for the `@` word at the cursor.
     names: Option<Names>,
     /// The images whose marks the line can have.
     images: BTreeMap<usize, PathBuf>,
-    /// The last list for `/` or `@`.
-    slash_gen: u64,
-    #[cfg(test)]
-    pub(super) skill_scans: usize,
+    /// The long texts that were pasted, each with the mark that stands for it.
+    texts: BTreeMap<usize, (String, String)>,
+    /// The last list for `@`.
+    names_gen: u64,
     post: Post,
     branch: Option<String>,
     branch_asked: Option<Instant>,
@@ -158,7 +156,6 @@ enum CrewNews {
     /// A command and its number. `open`: the crew shows once it has it.
     Told { session: String, open: bool, command: Option<Command>, sent: Result<Option<i64>> },
     Branch(String, Option<String>),
-    Skills(String, u64, Skills),
     /// For the list of an `@`.
     Named(String, u64, Skills),
     Folder(String, u64, Listing),
@@ -264,6 +261,7 @@ impl CrewWindow {
     fn write(&mut self, draft: Draft) {
         self.input.paste(&draft.text);
         self.images.extend(draft.images);
+        self.texts = draft.texts;
         (self.refusing, self.literal) = (draft.refuses, draft.literal);
     }
 
@@ -290,11 +288,8 @@ impl CrewWindow {
             .map(Skills::from_protocol)
     }
 
-    fn effective_skills(&self) -> Skills {
-        self.live_protocol_skills()
-            .or_else(|| self.slash.as_ref().and_then(|s| s.skills.clone()))
-            .unwrap_or_else(|| Skills::from_folders(Vec::new(), None))
-    }
+    /// The commands the running agent knows. Without it an unknown one goes to the crew, whose agent decides.
+    fn effective_skills(&self) -> Skills { self.live_protocol_skills().unwrap_or_else(|| Skills::from_folders(Vec::new(), None)) }
 
     fn slash_visible(&self) -> bool {
         matches!(self.page, Page::Talk)
@@ -308,25 +303,19 @@ impl CrewWindow {
             && self.slash.as_ref().is_some_and(|s| !s.dismissed)
     }
 
-    fn slash_loading(&self) -> bool {
-        self.live_protocol_skills().is_none() && self.slash.as_ref().is_some_and(|s| s.skills.is_none())
-    }
+    fn slash_menu(&self) -> Vec<SlashEntry> { if self.slash_visible() { commands::entries(self.input.text()) } else { Vec::new() } }
 
-    fn slash_menu(&self) -> Option<SlashMenu> {
-        if !self.slash_visible() { return None; }
-        Some(commands::entries(self.input.text(), &self.effective_skills()))
-    }
-
-    fn chosen_slash(&self, menu: &SlashMenu) -> Option<usize> {
+    fn chosen_slash(&self, menu: &[SlashEntry]) -> Option<usize> {
         let chosen = self.slash.as_ref()?.chosen.as_deref()?;
-        menu.entries.iter().position(|entry| entry.name == chosen)
+        menu.iter().position(|entry| entry.name == chosen)
     }
 
     fn step_slash(&mut self, down: bool) {
-        let Some(menu) = self.slash_menu().filter(|menu| !menu.entries.is_empty()) else { return };
+        let menu = self.slash_menu();
+        if menu.is_empty() { return; }
         let at = self.chosen_slash(&menu).unwrap_or(0);
-        let at = if down { (at + 1).min(menu.entries.len() - 1) } else { at.saturating_sub(1) };
-        if let Some(slash) = &mut self.slash { slash.chosen = Some(menu.entries[at].name.clone()); }
+        let at = if down { (at + 1).min(menu.len() - 1) } else { at.saturating_sub(1) };
+        if let Some(slash) = &mut self.slash { slash.chosen = Some(menu[at].name.into()); }
     }
 
     fn names_visible(&self) -> bool {
@@ -355,10 +344,57 @@ impl CrewWindow {
         std::mem::take(&mut self.images).into_values().filter(|path| !kept.contains(&path)).collect()
     }
 
-    /// Where the mark of an image right before the cursor begins.
-    fn mark_before(&self) -> Option<usize> {
-        let before = self.input.before_cursor();
-        self.images.keys().find_map(|n| before.strip_suffix(images::mark(*n).as_str())).map(str::len)
+    /// Where the marks of images and pasted texts stand in the line.
+    fn marks(&self) -> Vec<Range<usize>> {
+        let marks = self.images.keys().map(|n| images::mark(*n)).chain(self.texts.values().map(|(mark, _)| mark.clone()));
+        marks.flat_map(|mark| self.input.text().match_indices(&mark).map(|(at, found)| at..at + found.len()).collect::<Vec<_>>()).collect()
+    }
+
+    /// The cursor never stands in a mark.
+    fn leave_mark(&mut self, back: bool) {
+        let at = self.input.before_cursor().len();
+        if let Some(mark) = self.marks().into_iter().find(|mark| mark.start < at && at < mark.end) { self.input.place(if back { mark.start } else { mark.end }); }
+    }
+
+    /// A key in the line. A mark goes as a whole: a part of it would stand for nothing.
+    fn edit(&mut self, k: KeyEvent) {
+        self.leave_mark(false);
+        let (before, marks) = (self.input.clone(), self.marks());
+        self.input.key_line(k);
+        let at = self.input.before_cursor().len();
+        let gone = at..at + before.len().saturating_sub(self.input.len());
+        if gone.is_empty() { return self.leave_mark(at < before.before_cursor().len()); }
+        let whole = marks.iter().filter(|mark| mark.start < gone.end && gone.start < mark.end)
+            .fold(gone.clone(), |gone, mark| gone.start.min(mark.start)..gone.end.max(mark.end));
+        if whole != gone {
+            self.input = before;
+            self.input.replace(whole, "");
+        }
+    }
+
+    /// Puts a pasted text in the line, a long one as a mark.
+    fn paste(&mut self, text: &str) {
+        self.selected = None;
+        self.leave_mark(false);
+        let mut clean = Input::whole();
+        clean.paste(text);
+        let line = self.input.text();
+        self.texts.retain(|_, (mark, _)| line.contains(mark.as_str()));
+        let n = self.texts.keys().last().map_or(1, |n| n + 1);
+        let Some(mark) = paste::mark(n, &clean) else { self.input.paste(&clean); return };
+        self.input.paste(&mark);
+        self.texts.insert(n, (mark, clean.text().to_owned()));
+    }
+
+    /// The text with what its marks stand for. Marks in a pasted text are only text.
+    fn whole(&self, text: &str) -> String {
+        let (mut whole, mut rest) = (String::new(), text);
+        while let Some((at, mark, pasted)) = self.texts.values().filter_map(|(mark, pasted)| Some((rest.find(mark.as_str())?, mark, pasted))).min_by_key(|found| found.0) {
+            whole.push_str(&rest[..at]);
+            whole.push_str(pasted);
+            rest = &rest[at + mark.len()..];
+        }
+        whole + rest
     }
 
     /// The number of the next image. One number means one image in the whole conversation.
@@ -366,7 +402,7 @@ impl CrewWindow {
         let shown = self.view.turns.iter().flat_map(|turn| &turn.messages).map(|message| message.text.as_str());
         let pending = self.post.pending().filter_map(|command| if let Command::Images { text, .. } = command { Some(text.as_str()) } else { None });
         let kept = self.post.kept.iter().map(|draft| draft.text.as_str());
-        shown.chain(pending).chain(kept).chain([self.input.text()]).flat_map(images::marks).chain(self.images.keys().copied()).max().map_or(1, |n| n.saturating_add(1))
+        shown.chain(pending).chain(kept).chain([self.whole(self.input.text()).as_str()]).flat_map(images::marks).chain(self.images.keys().copied()).max().map_or(1, |n| n.saturating_add(1))
     }
 
     fn class(&self, id: i64, card: &Card) -> Class { self.card.class(id, card, (&self.project, &self.closed)) }
@@ -612,9 +648,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), slash_gen: 0,
-                #[cfg(test)]
-                skill_scans: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
             };
             window.read(store, self.hosts.as_deref())?;
@@ -639,7 +673,7 @@ impl App {
     fn put_away(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
         let text = window.input.text();
-        let line = (!text.is_empty()).then(|| Draft { text: text.to_owned(), refuses: window.refusing, literal: window.literal, images: window.images.clone() });
+        let line = (!text.is_empty()).then(|| Draft { text: text.to_owned(), refuses: window.refusing, literal: window.literal, images: window.images.clone(), texts: window.texts.clone() });
         let post = Post { line, left: true, ..std::mem::take(&mut window.post) };
         self.crew_calls.posts.insert(window.session.clone(), post);
     }
@@ -769,16 +803,6 @@ impl App {
             CrewNews::Branch(session, branch) => {
                 if let Screen::Crew(window) = &mut self.screen && window.session == session { window.branch = branch; }
             }
-            CrewNews::Skills(session, epoch, skills) => {
-                if let Screen::Crew(window) = &mut self.screen
-                    && window.session == session
-                    && window.live_protocol_skills().is_none()
-                    && let Some(slash) = &mut window.slash
-                    && slash.epoch == epoch
-                {
-                    slash.skills = Some(skills);
-                }
-            }
             CrewNews::Named(session, epoch, skills) => if let Some(names) = self.names_of(&session, epoch) { names.skills(skills) },
             CrewNews::Folder(session, epoch, listing) => if let Some(names) = self.names_of(&session, epoch) { names.listed(listing) },
             CrewNews::Pasted(session, pasted) => self.pasted(&session, pasted),
@@ -880,12 +904,6 @@ impl App {
         window.offer();
         let session = window.session.clone();
         if failed.is_some() { self.msg = failed; }
-        if let Screen::Crew(window) = &mut self.screen
-            && let Some(proto) = window.live_protocol_skills()
-            && let Some(slash) = &mut window.slash
-        {
-            slash.skills = Some(proto);
-        }
         self.pump_crew(session);
         if again { self.ask_branch(); }
         self.report_crew();
@@ -912,6 +930,11 @@ impl App {
         });
     }
 
+    /// Whether the keys go into the line of a message, where a paste may come as keys.
+    pub(super) fn takes_text(&self) -> bool {
+        self.dialog.is_none() && matches!(&self.screen, Screen::Crew(window) if matches!(window.page, Page::Talk) && window.mode_picker.is_none())
+    }
+
     pub(super) fn crew_paste(&mut self, text: &str) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if let Page::Roles(Roles { form: Some(form), .. }) = &mut window.page && form.field == Field::Job { return form.paste(text); }
@@ -919,7 +942,7 @@ impl App {
         if !matches!(window.page, Page::Talk) { return; }
         // A terminal pastes nothing when the clipboard holds an image.
         if text.is_empty() { return self.paste_clipboard(); }
-        window.input.paste(text);
+        window.paste(text);
         self.sync_line();
     }
 
@@ -942,7 +965,7 @@ impl App {
             _ => { if let Ok(Pasted::Image(path)) = pasted { let _ = std::fs::remove_file(path); } return; }
         };
         let refused = match pasted {
-            Ok(Pasted::Text(text)) => { window.input.paste(&text); None }
+            Ok(Pasted::Text(text)) => { window.paste(&text); None }
             Ok(Pasted::Image(path)) => {
                 let why = if window.refusing.is_some() { Some("a reason has no image".to_owned()) }
                     else if window.attached(window.input.text()).len() >= images::MAX_IMAGES { Some(format!("a message has at most {} images", images::MAX_IMAGES)) }
@@ -953,6 +976,7 @@ impl App {
                     let n = window.next_image();
                     window.images.insert(n, path);
                     window.selected = None;
+                    window.leave_mark(false);
                     window.input.paste(&format!("{} ", images::mark(n)));
                 }
                 why
@@ -980,8 +1004,8 @@ impl App {
         let Some(word) = word else { window.names = None; return };
         let new = !window.names.as_ref().is_some_and(|names| names.is_for(&word));
         if new {
-            window.slash_gen += 1;
-            window.names = Some(Names::new(window.slash_gen, word.clone()));
+            window.names_gen += 1;
+            window.names = Some(Names::new(window.names_gen, word.clone()));
         }
         let live = window.live_names();
         let Some(names) = &mut window.names else { return };
@@ -1014,33 +1038,17 @@ impl App {
             window.slash = None;
             return;
         }
-        let proto = window.live_protocol_skills();
-        if let Some(slash) = &mut window.slash {
-            slash.chosen = None;
-            if let Some(proto) = proto { slash.skills = Some(proto); }
-            return;
+        match &mut window.slash {
+            Some(slash) => slash.chosen = None,
+            slash => *slash = Some(SlashPopup { dismissed: false, chosen: None }),
         }
-        window.slash_gen += 1;
-        let epoch = window.slash_gen;
-        if let Some(proto) = proto {
-            window.slash = Some(SlashPopup { dismissed: false, chosen: None, skills: Some(proto), epoch });
-            return;
-        }
-        window.slash = Some(SlashPopup { dismissed: false, chosen: None, skills: None, epoch });
-        #[cfg(test)]
-        { window.skill_scans += 1; }
-        let paths = self.ctx.paths.clone();
-        let agent = window.view.def.roles.get(COORDINATOR).map_or(crate::model::AgentKind::Claude, |role| role.agent);
-        let cwd = PathBuf::from(&window.view.cwd);
-        let session = window.session.clone();
-        self.crew_thread(move || CrewNews::Skills(session, epoch, commands::discover_skills(&paths, agent, &cwd)));
     }
 
     fn run_slash_line(&mut self, text: String) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if !window.attached(&text).is_empty() { return self.error("a command takes no image: send it with a message".to_owned()); }
         let skills = window.effective_skills();
-        match commands::resolve(&text, &skills) {
+        match commands::resolve(&window.whole(&text), &skills) {
             Ok(Resolved::Window(WindowCommand::Mode)) => {
                 window.clear_line();
                 let at = Mode::ALL.iter().position(|mode| *mode == window.current_mode()).unwrap_or(0);
@@ -1224,7 +1232,7 @@ impl App {
             Answer::AskWhy => {
                 // A click can meet a message in the line; it comes back after the reason.
                 let text = window.input.text().to_owned();
-                if !text.trim().is_empty() { window.post.kept.push_front(Draft { text, refuses: None, literal: window.literal, images: window.images.clone() }); }
+                if !text.trim().is_empty() { window.post.kept.push_front(Draft { text, refuses: None, literal: window.literal, images: window.images.clone(), texts: window.texts.clone() }); }
                 window.input.clear();
                 (window.slash, window.names, window.refusing, window.literal) = (None, None, Some(id), false);
             }
@@ -1282,12 +1290,9 @@ impl App {
                 }
                 KeyCode::Up | KeyCode::Down => return window.step_slash(k.code == KeyCode::Down),
                 KeyCode::Tab => {
-                    let marked = window.slash_menu().and_then(|menu| {
-                        let at = window.chosen_slash(&menu).unwrap_or(0);
-                        menu.entries.into_iter().nth(at)
-                    });
-                    if let Some(entry) = marked {
-                        let space = if entry.kind == CommandKind::Frag && matches!(entry.name.as_str(), "roles" | "changes" | "usage" | "context" | "stop") { "" } else { " " };
+                    let menu = window.slash_menu();
+                    if let Some(entry) = menu.get(window.chosen_slash(&menu).unwrap_or(0)) {
+                        let space = if matches!(entry.name, "roles" | "changes" | "usage" | "context" | "stop") { "" } else { " " };
                         let text = format!("/{}{space}", entry.name);
                         window.input.clear();
                         window.input.paste(&text);
@@ -1297,8 +1302,8 @@ impl App {
                 }
                 KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
                     // A part of a name runs nothing the user did not choose, least of all /stop.
-                    let line = window.slash_menu().and_then(|menu| Some(format!("/{}", menu.entries[window.chosen_slash(&menu)?].name)))
-                        .unwrap_or_else(|| window.input.text().to_owned());
+                    let menu = window.slash_menu();
+                    let line = window.chosen_slash(&menu).map_or_else(|| window.input.text().to_owned(), |at| format!("/{}", menu[at].name));
                     self.run_slash_line(line);
                     return;
                 }
@@ -1316,16 +1321,12 @@ impl App {
             }
         }
         match k.code {
-            // An image goes as a whole.
-            KeyCode::Backspace if plain && let Some(start) = window.mark_before() => {
-                window.input.replace(start..window.input.before_cursor().len(), "");
-                self.sync_line();
-            }
             KeyCode::Esc if window.refusing.is_some() => { window.refusing = None; window.input.clear(); }
             KeyCode::Esc if window.selected.is_some() => (window.selected, window.top) = (None, None),
             KeyCode::Esc => self.leave_crew(),
             KeyCode::Up | KeyCode::Down => window.step(k.code == KeyCode::Down),
             KeyCode::Enter if k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                window.leave_mark(false);
                 window.input.paste("\n");
                 self.sync_line();
             }
@@ -1345,7 +1346,7 @@ impl App {
             }
             _ => {
                 window.selected = None;
-                window.input.key_line(k);
+                window.edit(k);
                 self.sync_line();
             }
         }
@@ -1360,12 +1361,13 @@ impl App {
             return self.run_slash_line(text);
         }
         let command = if let Some(id) = window.refusing.take() {
-            Some(crew_card::refusal(id, text.trim().to_owned()))
+            Some(crew_card::refusal(id, window.whole(text.trim())))
         } else if !text.trim().is_empty() {
             let attached = window.attached(&text);
             let left = window.left_images(&attached);
             images::drop_unused(&self.ctx.store.conn, &window.session, left);
             let (numbers, images): (Vec<_>, Vec<_>) = attached.into_iter().unzip();
+            let text = window.whole(&text);
             Some(if images.is_empty() { Command::Message(text) } else { Command::Images { text, images, numbers } })
         } else if window.rests() {
             (window.view.state == State::Paused).then_some(Command::Pause(false))
@@ -1754,32 +1756,20 @@ fn name_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<L
 
 /// The list with a notice below it, and the entries its first rows show.
 fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<Line<'static>>, Vec<String>) {
-    if max_rows == 0 { return Default::default(); }
-    let Some(menu) = window.slash_menu() else { return Default::default() };
-    let notice = if window.slash_loading() {
-        Some(Line::styled("   loading skills…", dim()))
-    } else if let Some(text) = menu.notice() {
-        Some(Line::styled(format!(" ! {}", ui::head_fit(text, width.saturating_sub(4))), warn()))
-    } else if menu.entries.is_empty() {
-        let text = if window.effective_skills().source() == Some(commands::SkillSource::Folders) {
-            format!("enter sends {} to the Coordinator", window.input.text())
-        } else {
-            "no matching command or skill".into()
-        };
-        Some(Line::styled(format!("   {}", ui::head_fit(&text, width.saturating_sub(4))), dim()))
-    } else {
-        None
-    };
-
+    if max_rows == 0 || !window.slash_visible() { return Default::default(); }
+    let menu = window.slash_menu();
+    let notice = menu.is_empty().then(|| {
+        let line = window.input.text();
+        let text = if commands::resolve(line, &window.effective_skills()).is_ok() { format!("enter sends {line} to the Coordinator") } else { "no such command · @ lists the skills".into() };
+        Line::styled(format!("   {}", ui::head_fit(&text, width.saturating_sub(4))), dim())
+    });
     let entry_rows = max_rows.saturating_sub(usize::from(notice.is_some()));
     let picked = window.chosen_slash(&menu);
     // Dim where only tab would take it.
-    let strong = picked.is_some() || menu.entries.first().is_some_and(|first| window.input.text()[1..] == first.name);
-    let items: Vec<_> = menu.entries.iter().map(|entry| {
-        (format!("/{}", entry.name), entry.description.as_str(), if entry.kind == CommandKind::Frag { key() } else { theme::plain() })
-    }).collect();
+    let strong = picked.is_some() || menu.first().is_some_and(|first| window.input.text()[1..] == *first.name);
+    let items: Vec<_> = menu.iter().map(|entry| (format!("/{}", entry.name), entry.description, key())).collect();
     let (mut lines, first) = pick_lines(&items, picked.unwrap_or(0), strong, width, entry_rows);
-    let names = menu.entries.iter().skip(first).take(lines.len()).map(|entry| entry.name.clone()).collect();
+    let names = menu.iter().skip(first).take(lines.len()).map(|entry| entry.name.to_owned()).collect();
     if let Some(notice) = notice { lines.push(notice); }
     (lines, names)
 }

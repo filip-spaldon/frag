@@ -638,6 +638,7 @@ fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
 pub(crate) fn agy_usage_command(binary: &str) -> Command {
     let mut command = Command::new(binary);
     command.arg("usage").env("NO_COLOR", "1");
+    crate::launch::agy_sign_in(&mut command);
     command
 }
 

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 /// A text of the user that nobody got.
+#[derive(Default)]
 pub(super) struct Draft {
     pub text: String,
     /// The question it says no to. It is no answer to another one, and no message.
@@ -14,16 +15,18 @@ pub(super) struct Draft {
     pub literal: bool,
     /// What the marks in the text stand for.
     pub images: BTreeMap<usize, PathBuf>,
+    /// The long texts that were pasted, by their number, each with its mark.
+    pub texts: BTreeMap<usize, (String, String)>,
 }
 
 impl Draft {
     /// What the user typed of a command, if anything.
     fn of(command: Command) -> Option<Self> {
         match command {
-            Command::Message(text) => Some(Self { literal: text.starts_with('/'), text, refuses: None, images: BTreeMap::new() }),
-            Command::Images { text, images, numbers } => Some(Self { literal: text.starts_with('/'), images: numbered(&text, &images, &numbers).into_iter().collect(), text, refuses: None }),
-            Command::RunCommand { typed: Some(text), .. } => Some(Self { text, refuses: None, literal: false, images: BTreeMap::new() }),
-            Command::Decide { request, decision: Decision::Deny { reason }, .. } if !reason.is_empty() => Some(Self { text: reason, refuses: Some(request), literal: false, images: BTreeMap::new() }),
+            Command::Message(text) => Some(Self { literal: text.starts_with('/'), text, ..Self::default() }),
+            Command::Images { text, images, numbers } => Some(Self { literal: text.starts_with('/'), images: numbered(&text, &images, &numbers).into_iter().collect(), text, ..Self::default() }),
+            Command::RunCommand { typed: Some(text), .. } => Some(Self { text, ..Self::default() }),
+            Command::Decide { request, decision: Decision::Deny { reason }, .. } if !reason.is_empty() => Some(Self { text: reason, refuses: Some(request), ..Self::default() }),
             _ => None,
         }
     }

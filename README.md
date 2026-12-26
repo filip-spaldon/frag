@@ -120,7 +120,7 @@ frag crew ls | log <id> | stop <id>
 (`,`, tab Crew).
 
 The window shows one answer per message and one line per role. `enter` opens the details, `c` the
-changes, `/` the commands and the Coordinator's skills.
+changes, `/` the commands, `@` the Coordinator's skills and files.
 
 **Modes** hold for every role and can change while the crew works (`shift+tab`):
 

@@ -153,6 +153,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
     // Start the window after indexing, since replies may already be queued on stdin.
     let expires = Instant::now() + Duration::from_secs(2);
     let mut captured = false;
+    let (mut bursts, mut held, mut began) = (paste::Bursts::default(), None, Instant::now());
     while !app.quit {
         if SUSPEND.swap(false, Ordering::Relaxed) {
             app.mouse.reset();
@@ -226,19 +227,26 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
             wait = wait.min(expires.saturating_duration_since(Instant::now()));
         }
         let tick = Instant::now() + wait;
-        if keys.is_empty() && event::poll(wait)? {
+        if keys.is_empty() && (held.is_some() || event::poll(wait)?) {
             // Process a burst of drag reports before drawing, without delaying a release.
             let until = Instant::now() + Duration::from_millis(8);
             let mut moved = false;
             loop {
-                match event::read()? {
+                match match held.take() { Some(event) => event, None => event::read()? } {
                     Event::Key(key) => {
+                        began = Instant::now();
                         if let Some(filter) = &mut late {
                             if filter.feed(key, &mut keys) {
                                 late = None;
                             }
                         } else {
                             keys.push(key);
+                            while app.takes_text() && let Some(gap) = paste::Bursts::gap(&keys, began) && event::poll(gap)? {
+                                match event::read()? {
+                                    Event::Key(key) => keys.push(key),
+                                    other => { held = Some(other); break; }
+                                }
+                            }
                         }
                         // The parts of a late reply come in one burst.
                         if late.is_none() || !keys.is_empty() || !event::poll(Duration::ZERO)? { break; }
@@ -261,8 +269,13 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
                 }
             }
         }
-        for key in keys.drain(..) {
+        let typed = std::mem::take(&mut keys);
+        for typed in if app.takes_text() { bursts.split(typed, began) } else { typed.into_iter().map(paste::Typed::Key).collect() } {
             app.mouse.cancel_press();
+            let key = match typed {
+                paste::Typed::Key(key) => key,
+                paste::Typed::Text(text) => { app.on_paste(&text); continue; }
+            };
             if should_suspend(app, key) {
                 SUSPEND.store(true, Ordering::Relaxed);
                 continue;

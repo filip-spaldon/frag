@@ -163,6 +163,7 @@ fn run_command(
     c.args(rest);
     let base = Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or("");
     c.args(lockdown(base, rest));
+    if base == "agy" { crate::launch::agy_sign_in(&mut c); }
     let mut stream =
         rest.iter().any(|a| a == "--output-format=stream-json") || rest.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json");
     if base == "claude" && !rest.iter().any(|a| a.starts_with("--output-format")) {

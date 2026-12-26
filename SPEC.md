@@ -203,6 +203,10 @@ thread again updates the answer.
   from the source cache; internal conversations are skipped.
 - **Rewind**: Agy reuses step indices after a rewind, so ingest reconciles the conversation
   snapshot by replacing the diverging tail.
+- **Sign-in over SSH**: with `SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY` set, Agy keeps its sign-in in a file of its own and does not look in
+  the desktop's keyring. Where the keyring runs (`$XDG_RUNTIME_DIR/keyring/control` and a session bus), frag starts Agy without the three
+  (`launch::agy_sign_in`: sessions, roles, usage, `llm_command`), so the computer and a phone over SSH share one sign-in. Agy in a herdr tab has the
+  environment of herdr.
 - **Models**: `agy models` lists one `id<TAB>label` row per model and effort and needs no login.
   frag groups the rows by base model ID and lists the efforts it reports. Agy saves `/model` as
   a label. The live catalog has no file cache.
@@ -625,6 +629,11 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
 - **`ctrl+v`** takes an image from the clipboard (`src/tui/paste.rs`, `wl-paste` or `xclip`): `[Image #1]` stands in the line and
   the image goes with the message; deleting the label leaves the image out. Text in the clipboard is pasted as text. The private copy of an image that
   was not sent goes with the next message or when frag closes, those of a crew when the trash is emptied.
+- **A pasted text** with more than two line breaks or more than 800 characters stands in the line as `[Pasted text #1 +12 lines]`
+  (`+900 characters` when it has few lines); the whole text goes with the message, also as the reason of a refusal. The cursor goes over a mark and
+  deleting takes all of it, as with an image. A mark waits with its text while the window is left. Some terminals type a paste as keys (Termux with
+  the clipboard of the phone's keyboard): eight or more characters that come at once with a line break between them count as a paste, and for
+  100 ms so does what follows, so an enter in them breaks the line and does not send. One line that ends with an enter is sent (`Bursts` in `src/tui/paste.rs`).
 - **Keys** stand in the last rows, with an empty row below them from 20 rows of height on. Commands, the `@` list and
   questions have a rule between them and the input line from 12 rows on.
 - **What happens now** (`src/crew/doing.rs`, `src/tui/crew_motion.rs`). A role that works, and the Coordinator when no role does, says in
@@ -1553,8 +1562,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   what that one still says belongs to its own last turn. While background tasks of the role run, the next turn waits for them,
   and one notice names them: stop them or wait.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
-  crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/rename`, `/stop`) and then the live skills of the
-  Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
+  crew input shows frag's own commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/rename`, `/stop`) and nothing else: skills have
+  their list behind `@`. The list is filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
   closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
   only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
@@ -1565,11 +1574,10 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads (Claude:
   `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
   `.agents/skills` of the project; Agy: also its `config/skills.json`), run once
-  when the list opens off the drawing thread, with no cache file or built-in list. One unreadable or broken `SKILL.md`
-  is skipped with a one-line notice without hiding the rest; a full failure reports `skills unavailable: <reason>` while
-  frag's own commands stay usable. Frag's own command wins any name clash, and a clashing skill stays reachable as
-  `/skill:NAME`. When the list comes only from folders, an unknown `/name` is sent as `RunCommand` so the driver decides
-  and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude: `/name args`;
+  when the `@` list opens off the drawing thread, with no cache file or built-in list. One unreadable or broken `SKILL.md`
+  is skipped without hiding the rest. A skill or a command of the agent still runs when its whole `/name` is typed. Frag's own command
+  wins any name clash, and a clashing skill stays reachable as `/skill:NAME`. While the Coordinator's process does not run, an unknown
+  `/name` is sent as `RunCommand` so the driver decides and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude: `/name args`;
   Codex: `turn/start` skill input + text; Agy: `/name args` for a command of its protocol. Its protocol does not list the
   skills of its folders, so frag adds them to the list and sends one with an instruction that names the `SKILL.md` to
   read; a command wins a name clash) while the user's message stays in the crew log (`Kind::User`) exactly as

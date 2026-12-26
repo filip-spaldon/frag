@@ -31,7 +31,10 @@ pub(crate) fn role_command(binary: &str, role: &RoleStart<'_>) -> Result<(Comman
     match agent {
         AgentKind::Claude => claude::role_command(&mut command, role)?,
         AgentKind::Codex => codex::role_command(&mut command, role)?,
-        AgentKind::Agy => agy::role_command(&mut command),
+        AgentKind::Agy => {
+            crate::launch::agy_sign_in(&mut command);
+            agy::role_command(&mut command);
+        }
     }
     Ok((command, servers))
 }

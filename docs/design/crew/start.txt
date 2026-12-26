@@ -4,19 +4,19 @@
 │   Session                Agents    Folder                         Turns    Tokens  Last active ▼ │
 │ ──────────────────────────────────────────────────────────────────────────────────────────────── │
 │ ▌ todo stranka  ◐ works        W   ~/app                              0       <1k  just now      │
-│                                                                                                  │
-│                                                                                                  │
 │         ╭─ New session ────────────────────────────────────────────────────────────────╮         │
 │         │                                                                              │         │
 │         │    Folder     /work/alpha ✗ does not exist                                   │         │
-│         │  ❯ Claude   new                                                              │         │
+│         │    Claude   new                                                              │         │
 │         │    Codex    new                                                              │         │
 │         │    Agy      new                                                              │         │
-│         │    Crew     new · default · auto                                             │         │
+│         │  ❯ Crew     new · default · auto                                             │         │
+│         │             default · two-claudes                                            │         │
+│         │             Claude coordinator, planner, tester · Codex executor             │         │
+│         │             Agy reviewer                                                     │         │
 │         │  Message (optional)                                                          │         │
-│         │  enter open   esc back   tab message   ctrl+] in the agent returns           │         │
+│         │  enter open   esc back   tab message   shift+tab mode   ←→ preset            │         │
 │         ╰──────────────────────────────────────────────────────────────────────────────╯         │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

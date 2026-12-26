@@ -1674,7 +1674,8 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
             Dialog::Open(d) => {
                 let first = d.first.get();
                 // On a short screen only the chosen row shows: nothing else to click on.
-                if !d.compact.get() && *source >= first && *source <= first + d.rows.len() + 1 { select(*source - first); }
+                let (row, crew, presets) = (source.saturating_sub(first), d.rows.len(), d.presets.get());
+                if !d.compact.get() && *source >= first && row <= crew + presets + 1 { select(if row > crew + presets { crew + 1 } else { row.min(crew) }); }
                 if let Some(col) = col && let Some(input) = d.focused() { input.mouse_line(area, *col); }
             }
             Dialog::Rename(d) => if let Some(col) = col { d.title.mouse_line(area, *col); },

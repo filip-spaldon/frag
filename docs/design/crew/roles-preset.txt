@@ -1,0 +1,27 @@
+ todo stranka · default · auto · roles                                               ~/app · master
+
+ Changes here are for this crew only. s saves them as a preset, which a new crew can start with.
+
+   Coordinator    Claude  model: opus-5.6 · effort: default (high)
+     own subagents: yes
+
+ ▌ Executor       Codex   model: gpt-6.2-sol · effort: default (low)
+     → Claude · model: opus-5.6 · effort: high, once its work has ended
+     access: write · run: on request · own subagents: yes
+     Implements a change and verifies it.
+
+   Planner        Claude  model: opus-5.6 · effort: default (high)
+     access: read · run: on request · own subagents: yes
+     Plans larger work: what to change, in which order, and what could go wrong.
+
+   Reviewer       Agy     model: gemini-3.8-pro · effort: default (high)
+     access: read · run: after changes · own subagents: yes
+     Reviews the diff for bugs and security problems.
+
+   Tester         Claude  model: opus-5.6 · effort: default (high)
+     access: tests · run: after changes · own subagents: yes
+ ──────────────────────────────────────────────────────────────────────────────────────────────────
+ Save these roles as the preset: two-claudes
+
+
+ enter Save   esc Back

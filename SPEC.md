@@ -607,8 +607,9 @@ one that rests ends first. For an agent, and for a crew whose background tasks w
 loses nothing by it. When something does not end, the agent does not start, or the user opened something else meanwhile, the
 dialog comes back with the message and the reason.
 
-The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `←→` chooses the crew
-of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A
+The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `←→` chooses the preset
+(a crew of `config.toml`), `shift+tab` the next mode. With more than one, the lines below the row show the presets with the chosen one marked, and which agent
+plays which role in it; on a short screen only the row names it. Bypass, and an agent that works in the session, take a second `enter`. A
 session that has a crew goes on with that one, and its row is preselected. When no crew could be made, the dialog opens
 again with what was typed and the reason, after any dialog that is open meanwhile. On a teammate's session the Crew row refuses
 with `"continue a teammate's session with an agent first, then start a crew in it"`.
@@ -965,7 +966,7 @@ outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an a
 
 On the **Crew** tab each crew has a row with its mode, followed by its roles, the Coordinator first, with agent, model, effort
 and access. A model is always named itself, also the one an agent takes when none is set (`…` until its catalog is there); only an effort reads `default (high)`.
-On a crew row `n` adds a role (a name, then its form, with agent Codex, access `read`, run on request;
+These crews are the presets a new crew can start with. On a crew row `n` adds a role (a name, then its form, with agent Codex, access `read`, run on request;
 nothing is written before the form is saved) and `c` copies the crew under a new name. Names are
 checked while typed against the rule of role names, also for crews, and must be new. `x` removes a
 role or a crew after `y` (`esc` keeps it); the Coordinator cannot be removed, and removing
@@ -1643,7 +1644,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   every role, also one that is off, with an empty line between them; what does not fit scrolls with the chosen role. `↑↓` or
   a click choose, `enter` opens the form of the settings (§16.1) and saves with `enter`, `x` turns a role off or on
   again; the Coordinator can change but not be turned off. A change is for this crew only and never touches
-  `config.toml`; a crew keeps the roles it was made with, so changes in the settings reach only new crews. A role that
+  `config.toml`; a crew keeps the roles it was made with, so changes in the settings reach only new crews. `s` asks for a name and saves the
+  roles that are on, as the page wants them, with the mode as a new preset (`[crews.<name>]` in `config.toml`); a name in use is refused. A role that
   rests changes at once. One in a turn or with running background tasks changes when that has ended, before its next
   turn; until then the page shows what it becomes (`next_roles` in `crews.runtime_json`, so it outlives a restart), a
   notice names background tasks it waits for, the last wish counts, and a wish for what the role already is takes the

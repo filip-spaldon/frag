@@ -116,8 +116,8 @@ frag crew ls | log <id> | stop <id>
 ```
 
 `/roles` in the window changes the agent, model or effort of a role while the crew runs, and turns a role off or on
-(`x`), for this crew only; a role that works changes once its work has ended. The roles of new crews are in the settings
-(`,`, tab Crew).
+(`x`), for this crew only; a role that works changes once its work has ended. `s` there saves the roles as a preset. A new crew
+starts with the preset you choose with `←→` on its row in the New session dialog. The settings (`,`, tab Crew) copy, change and remove presets.
 
 The window shows one answer per message and one line per role. `enter` opens the details, `c` the
 changes, `/` the commands, `@` the Coordinator's skills and files.

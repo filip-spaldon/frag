@@ -1,7 +1,7 @@
 //! `/roles` of the crew window: who plays which role in this crew, and what the user changes about it.
 
 use super::{crew_motion, crew_talk};
-use super::role_form::RoleForm;
+use super::role_form::{NameForm, RoleForm};
 use super::theme::{self, accent, bold, dim, warn};
 use crate::crew::db::{Command, JobState, State};
 use crate::crew::def::{COORDINATOR, CrewDef, RoleDef, RunRule};
@@ -18,6 +18,8 @@ pub(super) struct Roles {
     /// The first line shown.
     pub top: usize,
     pub form: Option<Box<RoleForm>>,
+    /// The name of the preset these roles are saved as.
+    pub name: Option<Box<NameForm>>,
 }
 
 /// A role as it is now, and what the user has made of it since.
@@ -63,17 +65,22 @@ pub(super) fn rows<'a>(view: &View, sent: impl Iterator<Item = &'a Command>) -> 
     rows
 }
 
+/// The crew as the user wants it: with the roles that are on, once every change is done.
+pub(super) fn wanted(view: &View, rows: &[Row]) -> CrewDef {
+    let roles = rows.iter().map(|row| (row, row.wanted())).filter(|(_, (_, on))| *on).map(|(row, (def, _))| (row.name.clone(), def.clone())).collect();
+    CrewDef { mode: view.def.mode, roles }
+}
+
 /// Whether the crew is still whole with this change. The crew itself checks it again.
 pub(super) fn check(view: &View, rows: &[Row], name: &str, role: Option<&RoleDef>) -> Result<()> {
-    let mut roles: BTreeMap<String, RoleDef> = rows.iter().map(|row| (row, row.wanted())).filter(|(_, (_, on))| *on)
-        .map(|(row, (def, _))| (row.name.clone(), def.clone())).collect();
-    match role { Some(role) => _ = roles.insert(name.into(), role.clone()), None => _ = roles.remove(name) }
-    CrewDef { mode: view.def.mode, roles }.validate()
+    let mut def = wanted(view, rows);
+    match role { Some(role) => _ = def.roles.insert(name.into(), role.clone()), None => _ = def.roles.remove(name) }
+    def.validate()
 }
 
 /// The lines with the row each belongs to. `shown` names the model and the effort of a role.
 pub(super) fn lines(rows: &[Row], sel: usize, width: usize, shown: &dyn Fn(&RoleDef) -> (String, String)) -> Vec<(Line<'static>, Option<usize>)> {
-    let head = "Changes here are for this crew only. New crews take their roles from the settings.";
+    let head = "Changes here are for this crew only. s saves them as a preset, which a new crew can start with.";
     let mut lines: Vec<_> = crew_talk::marked("", head, dim(), width, usize::MAX).into_iter().map(|line| (line, None)).collect();
     lines.push((Line::default(), None));
     let widest = |text: fn(&Row) -> usize| rows.iter().map(text).max().unwrap_or(0) + 2;

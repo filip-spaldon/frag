@@ -5165,7 +5165,7 @@ fn the_open_dialog_starts_a_crew() {
     for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
     let out = render(&mut f.app, 120, 30);
     assert!(out.contains("❯ Crew     new · default · auto") && out.contains("shift+tab mode"), "{out}");
-    assert!(out.contains("tab message") && out.contains("←→ crew"), "{out}");
+    assert!(out.contains("tab message") && out.contains("←→ preset"), "{out}");
     f.app.on_key(code(KeyCode::Right));
     assert!(render(&mut f.app, 60, 16).contains("❯ Crew     new · small · ask"));
     assert!(render(&mut f.app, 60, 8).contains("❯ Crew     new · small · ask"));

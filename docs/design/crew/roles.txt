@@ -1,6 +1,6 @@
  todo stranka · default · auto · roles                                               ~/app · master
 
- Changes here are for this crew only. New crews take their roles from the settings.
+ Changes here are for this crew only. s saves them as a preset, which a new crew can start with.
 
  ▌ Coordinator    Claude  model: opus-5.6 · effort: default (high)
      own subagents: yes
@@ -24,4 +24,4 @@
 
 
 
- enter Change   ↑↓ Move   esc Back
+ enter Change   s Save as a preset   ↑↓ Move   esc Back

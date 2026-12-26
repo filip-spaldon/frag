@@ -79,6 +79,7 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 |---|---|
 | `roles` | /roles |
 | `roles-change` | A change waits for the role |
+| `roles-preset` | `s` saves the roles as a preset |
 | `role-form` | Change a role |
 | `settings` | Settings, Crew |
 
@@ -87,6 +88,7 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | Screen | Shows |
 |---|---|
 | `list` | Session list |
-| `start` | New session with a crew |
+| `start` | New session with a crew, and the presets to choose from |
+| `start-preset` | Another preset is chosen |
 | `quit` | Closing frag |
 | `narrow` | Narrow, 50 columns |

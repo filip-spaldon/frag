@@ -15,7 +15,7 @@ use super::input::Input;
 use super::mouse::{self, Target};
 use super::open_dialog::OpenForm;
 use super::paste::{self, Clip};
-use super::role_form::{Field, RoleForm};
+use super::role_form::{Field, NameForm, NewName, RoleForm};
 use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, dim, key, warn};
 use super::{code, crew_detail, crew_motion, pictures, ui};
@@ -551,8 +551,9 @@ impl CrewWindow {
                 vec![hint("↑↓", "Move", 2), hint("alt+enter", "Newline", 1), hint("enter", "Save", 0), hint("esc", "Back", 0)],
             Page::Roles(roles) if roles.form.is_some() =>
                 vec![hint("↑↓", "Field", 1), hint("←→", "Change", 1), hint("enter", "Save", 0), hint("esc", "Back", 0)],
+            Page::Roles(roles) if roles.name.is_some() => vec![hint("enter", "Save", 0), hint("esc", "Back", 0)],
             Page::Roles(roles) => {
-                let mut keys = vec![hint("enter", "Change", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)];
+                let mut keys = vec![hint("enter", "Change", 0), hint("s", "Save as a preset", 1), hint("↑↓", "Move", 2), hint("esc", "Back", 0)];
                 if let Some(row) = self.roles().get(roles.sel).filter(|row| row.name != COORDINATOR) {
                     keys.insert(1, hint("x", if row.wanted().1 { "Turn off" } else { "Turn on" }, 0));
                 }
@@ -956,6 +957,7 @@ impl App {
     pub(super) fn crew_paste(&mut self, text: &str) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if let Page::Roles(Roles { form: Some(form), .. }) = &mut window.page && form.field == Field::Job { return form.paste(text); }
+        if let Page::Roles(Roles { name: Some(name), .. }) = &mut window.page { _ = name.input.paste(text); return; }
         // The line is not in sight in another view.
         if !matches!(window.page, Page::Talk) { return; }
         // A terminal pastes nothing when the clipboard holds an image.
@@ -1225,8 +1227,24 @@ impl App {
             }
             return;
         }
+        if let Some(form) = &mut roles.name {
+            match k.code {
+                KeyCode::Esc => roles.name = None,
+                KeyCode::Enter if form.problem().is_none() => {
+                    let (name, def) = (form.input.text().to_owned(), crew_roles::wanted(&window.view, &rows));
+                    roles.name = None;
+                    match self.add_crew(&name, |_| Ok(def)) {
+                        Ok(()) => self.info(format!("saved the preset {name}: ←→ on the Crew row of a new session chooses it")),
+                        Err(error) => self.error(format!("{error:#}")),
+                    }
+                }
+                _ => _ = form.input.key_line(k),
+            }
+            return;
+        }
         let row = rows.get(roles.sel);
         match k.code {
+            KeyCode::Char('s') if k.modifiers.is_empty() => roles.name = Some(Box::new(NameForm::new(NewName::Preset, CrewDef::names(&self.ctx.cfg)))),
             KeyCode::Esc => window.page = Page::Talk,
             KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
             KeyCode::Enter => if let Some(row) = row {
@@ -1461,7 +1479,7 @@ impl App {
                 window.selected.replace(item) == Some(item)
             }
             Page::Changes(changes, _) => std::mem::replace(&mut changes.sel, at) == at,
-            Page::Roles(roles) if roles.form.is_none() => std::mem::replace(&mut roles.sel, at) == at,
+            Page::Roles(roles) if roles.form.is_none() && roles.name.is_none() => std::mem::replace(&mut roles.sel, at) == at,
             Page::Context(context) => std::mem::replace(&mut context.sel, at) == at,
             // A click only chooses.
             Page::Later(later) => {
@@ -1608,10 +1626,22 @@ fn draw_text(f: &mut Frame, area: Rect, window: &mut CrewWindow, lines: Vec<Line
 }
 
 fn draw_roles(f: &mut Frame, area: Rect, window: &mut CrewWindow, live: &Live) {
-    let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
+    let mut area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
     let rows = window.roles();
-    let height = usize::from(area.height);
     let Page::Roles(roles) = &mut window.page else { return };
+    if let Some(form) = &roles.name {
+        // Below the roles, with a rule above it where there is room.
+        let width = usize::from(area.width);
+        let (line, cursor) = form.input.line(Line::styled(format!("{} ", form.label()), bold()), width, theme::plain(), true);
+        let mut lines = vec![line, Line::styled(ui::head_fit(&form.problem().unwrap_or_default(), width), if form.input.text().is_empty() { dim() } else { theme::err() })];
+        let ruled = usize::from(area.height >= RULED as u16);
+        if ruled > 0 { lines.insert(0, Line::styled("─".repeat(width), theme::line())); }
+        let [above, below] = Layout::vertical([Constraint::Min(0), Constraint::Length(lines.len() as u16)]).areas(area);
+        for (y, line) in lines.into_iter().enumerate().take(usize::from(below.height)) { f.render_widget(Paragraph::new(line), mouse::row(below, y)); }
+        super::input::place_cursor(f, below, cursor, ruled);
+        area = above;
+    }
+    let height = usize::from(area.height);
     roles.sel = roles.sel.min(rows.len().saturating_sub(1));
     let lines = crew_roles::lines(&rows, roles.sel, usize::from(area.width), &|def| shown_spec(live.models(def.agent), &def.model, &def.effort));
     // The whole chosen role is in sight, its first line above all.

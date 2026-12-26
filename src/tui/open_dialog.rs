@@ -17,6 +17,7 @@ use crate::sync::{self, SavedShare};
 use crate::{git, ingest, launch, open, teammate, workspace};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Span};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -61,6 +62,8 @@ pub struct CrewRow {
     pub names: Vec<String>,
     pub at: usize,
     pub mode: Mode,
+    /// Which roles each agent plays in the chosen one, or why it cannot be read.
+    roles: Vec<String>,
     /// The session has a crew: its state. `names` is then the one name.
     pub state: Option<&'static str>,
     /// The user was told what bypass means.
@@ -103,6 +106,62 @@ pub struct OpenForm {
     pub compact: std::cell::Cell<bool>,
     /// Lines above the rows.
     pub first: std::cell::Cell<usize>,
+    /// Lines with the presets below the row of the crew.
+    pub presets: std::cell::Cell<usize>,
+}
+
+impl CrewRow {
+    /// Several presets to choose from: they stand below the row.
+    fn chooses(&self) -> bool { self.state.is_none() && self.names.len() > 1 }
+
+    fn take(&mut self, cfg: &crate::config::Config) {
+        (self.mode, self.roles) = match CrewDef::load(cfg, &self.names[self.at]) {
+            Ok(def) => (def.mode, roles_by_agent(&def)),
+            Err(error) => (Mode::default(), vec![format!("{error:#}")]),
+        };
+        self.warned = false;
+    }
+
+    /// The presets with the chosen one marked, and its roles. What has no room on the left or on the right is an `…`.
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        if !self.chooses() { return Vec::new(); }
+        let indent = " ".repeat(11);
+        let room = width.saturating_sub(indent.len() + 4);
+        let wide = |from: usize, to: usize| self.names[from..to].iter().map(|name| name.width() + 3).sum::<usize>().saturating_sub(3);
+        let (mut from, mut to) = (self.at, self.at + 1);
+        while to < self.names.len() && wide(from, to + 1) <= room { to += 1; }
+        while from > 0 && wide(from - 1, to) <= room { from -= 1; }
+        let mut spans = vec![Span::raw(indent.clone())];
+        if from > 0 { spans.push(Span::styled("… ", theme::dim())); }
+        for at in from..to {
+            if at > from { spans.push(Span::styled(" · ", theme::dim())); }
+            spans.push(Span::styled(self.names[at].clone(), if at == self.at { accent().add_modifier(ratatui::style::Modifier::BOLD) } else { theme::dim() }));
+        }
+        if to < self.names.len() { spans.push(Span::styled(" …", theme::dim())); }
+        let room = width.saturating_sub(indent.len()).max(1);
+        let mut rows: Vec<String> = Vec::new();
+        for agent in &self.roles {
+            match rows.last_mut() {
+                Some(row) if row.width() + 3 + agent.width() <= room => _ = write!(row, " · {agent}"),
+                _ => rows.push(agent.clone()),
+            }
+        }
+        let rows = rows.into_iter().map(|row| Line::styled(format!("{indent}{}", ui::head_fit(&row, room)), theme::dim()));
+        std::iter::once(Line::from(spans)).chain(rows).collect()
+    }
+}
+
+/// `Claude coordinator, planner` and `Codex executor (gpt-6)`: the Coordinator's agent first.
+fn roles_by_agent(def: &CrewDef) -> Vec<String> {
+    let first = def.roles.get(COORDINATOR).map(|role| role.agent);
+    let mut agents: Vec<AgentKind> = AgentKind::ALL.into_iter().filter(|agent| def.roles.values().any(|role| role.agent == *agent)).collect();
+    agents.sort_by_key(|agent| Some(*agent) != first);
+    let named = |agent: AgentKind| {
+        let mut roles: Vec<_> = def.roles.iter().filter(|(_, role)| role.agent == agent).collect();
+        roles.sort_by_key(|(name, _)| name.as_str() != COORDINATOR);
+        roles.into_iter().map(|(name, role)| if role.model.is_empty() { name.clone() } else { format!("{name} ({})", role.model) }).collect::<Vec<_>>().join(", ")
+    };
+    agents.into_iter().map(|agent| format!("{} {}", agent.name(), named(agent))).collect()
 }
 
 impl OpenForm {
@@ -319,10 +378,11 @@ impl App {
             Some(sid) => self.agents.get(sid).and_then(|a| a.first().copied()),
             None => self.ctx.store.last_agent()?,
         };
-        let crew = CrewRow {
-            names: session.and_then(|sid| self.crew_names.get(sid)).map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: self.crew_mode("default"),
-            state: session.and_then(|sid| self.crew_word(sid)), warned: false,
+        let mut crew = CrewRow {
+            names: session.and_then(|sid| self.crew_names.get(sid)).map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: Mode::default(),
+            roles: Vec::new(), state: session.and_then(|sid| self.crew_word(sid)), warned: false,
         };
+        crew.take(&self.ctx.cfg);
         let sel = if crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
         let place = row.as_ref().map_or(String::new(), |s| {
             let folder = crate::cli::home_rel(&self.ctx.paths, &s.cwd);
@@ -350,13 +410,11 @@ impl App {
             ends: None,
             compact: Default::default(),
             first: Default::default(),
+            presets: Default::default(),
         };
         form.set_team(&self.ctx);
         Ok(form)
     }
-
-    /// The mode a crew starts in; a broken one says what is wrong when it starts.
-    fn crew_mode(&self, name: &str) -> Mode { CrewDef::load(&self.ctx.cfg, name).map(|def| def.mode).unwrap_or_default() }
 
     /// Which of the agents run this session now.
     fn read_running(&self, session: Option<&str>, rows: &mut [AgentRow]) {
@@ -399,10 +457,11 @@ impl App {
                 None => match code {
                     KeyCode::Char('k') => f.step(false),
                     KeyCode::Char('j') => f.step(true),
-                    KeyCode::Left | KeyCode::Right if f.on_crew() && f.crew.state.is_none() && f.crew.names.len() > 1 => {
+                    KeyCode::Left | KeyCode::Right if f.on_crew() && f.crew.chooses() => {
                         let n = f.crew.names.len();
                         f.crew.at = (f.crew.at + if code == KeyCode::Right { 1 } else { n - 1 }) % n;
-                        (f.crew.mode, f.crew.warned, f.error) = (self.crew_mode(&f.crew.names[f.crew.at]), false, None);
+                        f.crew.take(&self.ctx.cfg);
+                        f.error = None;
                     }
                     // Every row has it: a message to an agent would else lead over the crew.
                     KeyCode::Tab => f.focus = Focus::Message,
@@ -657,6 +716,10 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         Span::styled(format!("{:<9}", "Crew"), theme::bold()),
         Span::styled(crew, if f.on_crew() && f.focus == Focus::Agent { theme::selected() } else { plain() }),
     ]));
+    // Their place stays on the other rows too, so the message does not move.
+    let presets = f.crew.lines(iw);
+    f.presets.set(presets.len());
+    lines.extend(presets);
     let active = f.focus == Focus::Message;
     let (line, column) = f.message.line(Line::raw("Message (optional) "), iw, if active { theme::selected() } else { plain() }, active);
     if active {
@@ -685,7 +748,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
     }
     if f.focus == Focus::Agent && f.on_crew() && f.crew.state.is_none() {
         keys.push(("shift+tab", "mode", 1));
-        if f.crew.names.len() > 1 { keys.push(("←→", "crew", 1)); }
+        if f.crew.chooses() { keys.push(("←→", "preset", 1)); }
     }
     if f.has_news() && f.focus == Focus::Agent && !f.on_crew() {
         keys.push(("x", if f.news { "leave out changes" } else { "add changes" }, 1));
@@ -706,6 +769,12 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         lines.remove(1);
         above = 1;
         cursor = cursor.map(|(row, column)| (if row > 0 { row - 1 } else { row }, column));
+    }
+    // Then the presets: the row names the chosen one.
+    if f.presets.get() > 0 && too_long(&lines) {
+        let (from, gone) = (above + f.rows.len() + 1, f.presets.take());
+        lines.drain(from..from + gone);
+        cursor = cursor.map(|(row, column)| (if row >= from { row - gone } else { row }, column));
     }
     f.first.set(above);
     f.compact.set(too_long(&lines));

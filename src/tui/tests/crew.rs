@@ -2144,6 +2144,64 @@ fn roles_change_agent_model_and_effort() {
     assert!(!c.see(100, 40).contains("for this crew only"));
 }
 
+/// What the user made of the roles is the start of other crews too (asked for on 2026-12-26).
+#[test]
+fn roles_are_saved_as_a_preset() {
+    let mut c = with_roles();
+    let mut saved = db::load(&c.runner.conn, &c.sid).unwrap();
+    let tester = saved.def.roles.remove("tester").unwrap();
+    let mut executor = saved.def.roles["executor"].clone();
+    (executor.agent, executor.model) = (AgentKind::Claude, "sonnet".into());
+    let runtime = json!({"off_roles": {"tester": tester}, "next_roles": {"executor": executor}});
+    let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder: None, runtime };
+    db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
+    look(&mut c.f.app);
+    assert!(c.see(100, 40).contains("s Save as a preset"));
+    c.press('s');
+    type_str(&mut c.f.app, "default");
+    for (w, h) in [(120, 30), (60, 16), (50, 30), (160, 8)] {
+        let out = c.see(w, h);
+        assert!(out.contains("Save these roles as the preset: default") && out.contains("'default' exists already") && out.contains("enter Save"), "{w}x{h}: {out}");
+    }
+    c.key(KeyCode::Enter);
+    for _ in 0..7 { c.key(KeyCode::Backspace); }
+    c.f.app.on_paste("two-claudes");
+    // Also in a window that does not know what was saved meanwhile.
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 30);
+    assert!(out.contains("saved the preset two-claudes") && !out.contains("Save these roles"), "{out}");
+    let def = CrewDef::load(&crate::config::Config::load(&c.f.app.ctx.paths).unwrap(), "two-claudes").unwrap();
+    assert_eq!(def.roles.keys().collect::<Vec<_>>(), ["coordinator", "executor", "planner", "reviewer"]);
+    assert_eq!((&def.roles["executor"], def.mode), (&executor, saved.def.mode));
+    c.told_nothing();
+    c.press('s');
+    c.key(KeyCode::Esc);
+    assert!(c.see(100, 40).contains("Coordinator") && c.f.app.dialog.is_none());
+
+    c.f.app.screen = Screen::List;
+    c.f.app.dialog = None;
+    c.f.app.on_key(super::ch('n'));
+    let on_crew = |c: &mut Crew| for _ in 0..6 { if c.see(120, 30).contains("❯ Crew") { break; } c.key(KeyCode::Down); };
+    on_crew(&mut c);
+    let out = c.see(120, 30);
+    assert!(out.contains("new · default · auto") && out.contains("default · two-claudes") && out.contains("Claude coordinator, planner, tester · Codex executor") && out.contains("  Agy reviewer  "), "{out}");
+    c.key(KeyCode::Right);
+    let out = c.see(120, 30);
+    assert!(out.contains("new · two-claudes · auto") && out.contains("Claude coordinator, executor (sonnet), planner · Agy reviewer"), "{out}");
+    // A click below the row means the row, and one on the message the message.
+    let at = locate(&mut c.f.app, "Message (optional)");
+    click(&mut c.f.app, at);
+    type_str(&mut c.f.app, "go");
+    assert!(c.see(120, 30).contains("(optional) go"));
+    let at = locate(&mut c.f.app, "Claude coordinator, executor");
+    click(&mut c.f.app, at);
+    assert!(c.see(120, 30).contains("❯ Crew") && c.see(120, 30).contains("←→ preset"));
+    for (w, h) in [(60, 16), (50, 30), (160, 8)] {
+        let out = c.see(w, h);
+        assert!(out.contains("❯ Crew     new · two-claudes · auto") && out.contains("go"), "{w}x{h}: {out}");
+    }
+}
+
 #[test]
 fn roles_turn_off_and_on_but_not_the_coordinator() {
     let mut c = with_roles();
@@ -2511,6 +2569,10 @@ fn screens() {
     c.key(KeyCode::Enter);
     shoot(&mut c, "role-form", 100, 18);
     c.key(KeyCode::Esc);
+    c.press('s');
+    type_str(&mut c.f.app, "two-claudes");
+    shoot(&mut c, "roles-preset", 100, 28);
+    c.key(KeyCode::Esc);
     c.key(KeyCode::Esc);
     type_str(&mut c.f.app, "/usage");
     c.key(KeyCode::Enter);
@@ -2527,8 +2589,25 @@ fn screens() {
     c.press('q');
     shoot(&mut c, "quit", 100, 22);
     c.key(KeyCode::Esc);
+    let crews = c.f.app.ctx.cfg.crews.clone();
+    c.f.app.ctx.cfg.crews.insert("two-claudes".into(), toml::toml! {
+        mode = "auto"
+        [roles.coordinator]
+        agent = "claude"
+        [roles.executor]
+        agent = "claude"
+        model = "sonnet"
+        access = "write"
+        [roles.reviewer]
+        agent = "agy"
+        run = "after_changes"
+    }.into());
     c.press('n');
+    for _ in 0..3 { c.key(KeyCode::Down); }
     shoot(&mut c, "start", 100, 26);
+    c.key(KeyCode::Right);
+    shoot(&mut c, "start-preset", 100, 26);
+    c.f.app.ctx.cfg.crews = crews;
     c.key(KeyCode::Esc);
     c.press(',');
     let at = locate(&mut c.f.app, " Crew");

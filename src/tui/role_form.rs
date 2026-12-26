@@ -1,4 +1,4 @@
-//! What the Settings Crew tab asks: the form of a role, a new name, a yes or no.
+//! What the Settings Crew tab and `/roles` of a crew ask: the form of a role, a new name, a yes or no.
 
 use super::input::Input;
 use super::ui::grapheme_cells;
@@ -21,6 +21,8 @@ pub enum NewName {
     Role(String),
     /// A copy of this crew.
     Copy(String),
+    /// A preset with the roles a running crew has now.
+    Preset,
 }
 
 /// The name of a new role or crew, checked while it is typed.
@@ -39,6 +41,7 @@ impl NameForm {
         match &self.what {
             NewName::Role(crew) => format!("New role of {crew}:"),
             NewName::Copy(from) => format!("Copy {from} as:"),
+            NewName::Preset => "Save these roles as the preset:".into(),
         }
     }
 

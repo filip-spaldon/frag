@@ -3627,6 +3627,7 @@ impl App {
                         f.role = Some(RoleForm::added(crew, name));
                     }
                     NewName::Copy(from) => self.copy_crew(f, &from, &name),
+                    NewName::Preset => {}
                 }
                 return;
             }
@@ -3636,14 +3637,7 @@ impl App {
     }
 
     fn copy_crew(&mut self, f: &mut SettingsForm, from: &str, name: &str) {
-        let copy = |app: &mut Self| -> Result<()> {
-            app.reload_config()?;
-            anyhow::ensure!(!CrewDef::names(&app.ctx.cfg).iter().any(|taken| taken == name), "crew '{name}' exists already");
-            let def = CrewDef::load(&app.ctx.cfg, from)?;
-            crate::config::save_crew(&app.ctx.paths, name, &def)?;
-            app.reload_config()
-        };
-        match copy(self) {
+        match self.add_crew(name, |cfg| CrewDef::load(cfg, from)) {
             Ok(()) => {
                 f.reload(&self.ctx);
                 f.select(|kind| matches!(kind, settings::Kind::Crew { crew } if crew == name));
@@ -3651,6 +3645,15 @@ impl App {
             }
             Err(error) => self.error(format!("{error:#}")),
         }
+    }
+
+    /// Saves a new crew under a name that none has yet.
+    pub(super) fn add_crew(&mut self, name: &str, def: impl FnOnce(&crate::config::Config) -> Result<CrewDef>) -> Result<()> {
+        self.reload_config()?;
+        anyhow::ensure!(!CrewDef::names(&self.ctx.cfg).iter().any(|taken| taken == name), "crew '{name}' exists already");
+        let def = def(&self.ctx.cfg)?;
+        crate::config::save_crew(&self.ctx.paths, name, &def)?;
+        self.reload_config()
     }
 
     fn ask_workspace_removal(&mut self, f: &mut SettingsForm) {

@@ -88,8 +88,15 @@ pub struct BackgroundTask {
     pub ok: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentCommand { pub name: String, pub about: String }
+/// What the user can call in an agent by its name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCommand {
+    pub name: String,
+    pub about: String,
+    /// A skill of a folder or a plugin, named with `@`. All others are commands of the agent, behind `/`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skill: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnInput {
@@ -129,12 +136,13 @@ pub trait Driver: Send {
     fn background(&mut self) -> Result<Vec<BackgroundTask>>;
     /// Stops a task within this time. One that has ended already is stopped.
     fn stop_background(&mut self, id: &str, limit: Duration) -> Result<()>;
+    /// The skills the agent knows, and those of its commands that work in a crew.
     fn commands(&mut self) -> Result<Vec<AgentCommand>>;
     /// Whether the agent takes this slash command. Nothing is sent as a turn.
-    fn check_command(&mut self, name: &str) -> Result<()>;
+    fn check_command(&mut self, name: &str) -> Result<()> { super::commands::check(name, &self.commands()?) }
     fn run_command(&mut self, name: &str, args: &str) -> Result<()>;
     /// Lets the agent sum up its session, which frees its context, as a turn of its own.
-    fn make_room(&mut self) -> Result<()> { anyhow::bail!(NO_ROOM) }
+    fn make_room(&mut self) -> Result<()>;
     fn native_id(&self) -> Option<&str>;
     /// Has to be called often: Claude refuses a tool when its hook gets no answer for four seconds.
     fn poll(&mut self) -> Result<Option<DriverEvent>>;
@@ -252,7 +260,6 @@ const MAX_PENDING: usize = 128;
 /// Other frames kept while a call waits for its reply.
 const MAX_BACKLOG: usize = 8 << 20;
 const MAX_TAIL: usize = 4096;
-pub const NO_ROOM: &str = "frag cannot ask this agent to make room; it does so by itself when its context gets full";
 const SUBAGENT_CREW_TOOL: &str = "only the role itself may call the crew's tools";
 
 fn is_crew_tool(kind: &OwnedKind) -> bool {

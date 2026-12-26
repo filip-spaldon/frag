@@ -1,4 +1,4 @@
-//! Slash commands and live Coordinator skills for the crew window (no drawing).
+//! Slash commands of frag and of the Coordinator's agent, and its live skills, for the crew window (no drawing).
 
 use super::db::Command;
 use super::def::Mode;
@@ -21,22 +21,34 @@ const MAX_DESCRIPTION: usize = 240;
 const MAX_WARNING: usize = 160;
 
 /// Frag's own crew commands (design §6.5).
-pub const FRAG_COMMANDS: [(&str, &str); 7] = [
+pub const FRAG_COMMANDS: [(&str, &str); 8] = [
     ("mode", "Change the crew's permission mode"),
     ("roles", "Show the crew's roles"),
     ("changes", "Show files changed by the crew"),
     ("usage", "Show the limits and the usage of every agent"),
     ("context", "Show how full the context of every role is, and make room"),
+    ("compact", "Let the Coordinator sum up its conversation, which frees its context"),
     ("rename", "Rename the session; without a text a model names it by its content"),
     ("stop", "Stop the running turn and drop waiting messages"),
 ];
+
+/// Of the commands built into Claude Code, those that work in a crew. The others change its session, its settings or its
+/// window, which here are frag's, or go on after the turn.
+pub const CLAUDE_COMMANDS: [&str; 12] = ["claude-api", "code-review", "dataviz", "deep-research", "init", "insights", "recap", "run",
+    "security-review", "simplify", "team-onboarding", "verify"];
+
+/// Commands of Agy that cannot work in a crew: jobs begin when the Coordinator's turn ends, which a goal puts off, and nobody
+/// hears a timer between two turns.
+pub const AGY_LEFT_OUT: [&str; 2] = ["goal", "schedule"];
 
 /// A command in the list for `/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashEntry {
     /// Text after `/`.
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
+    /// Of the Coordinator's agent, not frag's.
+    pub own: bool,
 }
 
 /// Where the live skill catalog came from.
@@ -154,15 +166,29 @@ fn scan_folders(paths: &Paths, agent: AgentKind, cwd: &Path, skipped: &mut Vec<S
     found
 }
 
-/// Frag's own commands that begin with `prefix` (with or without leading `/`). The skills have their list behind `@`.
-pub fn entries(prefix: &str) -> Vec<SlashEntry> {
+/// The commands that begin with `prefix` (with or without leading `/`): frag's, then those of the Coordinator's agent among
+/// `live`. The skills have their list behind `@`.
+pub fn entries(prefix: &str, live: &[AgentCommand]) -> Vec<SlashEntry> {
     let query = prefix.strip_prefix('/').unwrap_or(prefix).to_ascii_lowercase();
-    FRAG_COMMANDS.iter().filter(|(name, _)| name.starts_with(&query)).map(|&(name, description)| SlashEntry { name, description }).collect()
+    // Of a plugin's command, `plugin:command`, both names count.
+    let begins = |name: &str| name.to_ascii_lowercase().starts_with(&query) || name.split_once(':').is_some_and(|(_, own)| own.to_ascii_lowercase().starts_with(&query));
+    let frag = FRAG_COMMANDS.iter().filter(|(name, _)| begins(name))
+        .map(|&(name, about)| SlashEntry { name: name.into(), description: about.into(), own: false });
+    let own = live.iter().filter(|command| !command.skill && begins(&command.name) && !FRAG_COMMANDS.iter().any(|(name, _)| *name == command.name))
+        .map(|command| SlashEntry { name: command.name.clone(), description: one_line(&command.about), own: true });
+    frag.chain(own).collect()
 }
 
-/// Turns a typed or chosen line into a runner `Command` or a `WindowCommand`. A `/` is only for frag's own commands:
-/// a skill is named with `@`.
-pub fn resolve(line: &str) -> Result<Resolved> {
+/// Whether `name` is a command among those of an agent.
+pub fn check(name: &str, known: &[AgentCommand]) -> Result<()> {
+    if known.iter().any(|command| !command.skill && command.name == name) { return Ok(()); }
+    ensure!(!known.iter().any(|command| command.name == name), "'/{name}' is a skill: name it with @{name}");
+    bail!("unknown command '/{name}': / lists the commands that work here, @ the skills")
+}
+
+/// Turns a typed or chosen line into a runner `Command` or a `WindowCommand`. frag's own commands win a name clash. `live`:
+/// what the Coordinator's agent knows while it runs; until then only its start can tell. A skill is named with `@`.
+pub fn resolve(line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> {
     if !line.starts_with('/') {
         ensure!(!line.trim().is_empty(), "the message is empty");
         return Ok(Resolved::Runner(Command::Message(line.to_owned())));
@@ -195,12 +221,19 @@ pub fn resolve(line: &str) -> Result<Resolved> {
             ensure!(args.is_empty(), "/context takes no arguments");
             Ok(Resolved::Window(WindowCommand::Context))
         }
+        "compact" => {
+            ensure!(args.is_empty(), "/compact takes no arguments");
+            Ok(Resolved::Runner(Command::MakeRoom { role: super::def::COORDINATOR.into() }))
+        }
         "rename" => Ok(Resolved::Rename((!args.is_empty()).then(|| args.to_owned()))),
         "stop" => {
             ensure!(args.is_empty(), "/stop takes no arguments");
             Ok(Resolved::Runner(Command::Stop))
         }
-        _ => bail!("unknown command '/{head}': @ lists the skills"),
+        _ => {
+            live.map_or(Ok(()), |live| check(head, live))?;
+            Ok(Resolved::Runner(Command::RunCommand { name: head.to_owned(), args: args.to_owned(), typed: Some(line.to_owned()) }))
+        }
     }
 }
 
@@ -369,7 +402,7 @@ fn insert_skill(found: &mut Found, content: &str, fallback_name: &str, file: Pat
     };
     let name = name.trim_start_matches('/').to_owned();
     if name.is_empty() || name.chars().any(char::is_whitespace) { return; }
-    found.entry(name.clone()).or_insert((AgentCommand { name, about }, file));
+    found.entry(name.clone()).or_insert((AgentCommand { name, about, skill: true }, file));
 }
 
 fn parse_skill_md(content: &str, fallback_name: &str) -> Result<(String, String)> {
@@ -443,17 +476,38 @@ mod tests {
     use std::fs;
 
     fn skill(name: &str, about: &str) -> AgentCommand {
-        AgentCommand { name: name.into(), about: about.into() }
+        AgentCommand { name: name.into(), about: about.into(), skill: true }
     }
 
-    #[test]
-    fn slash_lists_only_frags_own_commands() {
-        let names = |prefix: &str| entries(prefix).iter().map(|entry| entry.name).collect::<Vec<_>>();
-        assert_eq!(names("/"), ["mode", "roles", "changes", "usage", "context", "rename", "stop"]);
-        // Filtered while typing, also without the slash and in capitals; arguments close the list.
-        assert_eq!((names("/r"), names("ST")), (vec!["roles", "rename"], vec!["stop"]));
-        assert!(names("/mode auto").is_empty() && names("/review").is_empty());
+    fn command(name: &str, about: &str) -> AgentCommand { AgentCommand { skill: false, ..skill(name, about) } }
 
+    #[test]
+    fn slash_lists_frags_commands_and_those_of_the_agent() {
+        let live = [command("grill-me", "Interview\n me"), skill("omarchy", "The desktop"), command("usage", "Agy's own"), command("team:review", "")];
+        let names = |prefix: &str, live: &[AgentCommand]| entries(prefix, live).into_iter().map(|entry| entry.name).collect::<Vec<_>>();
+        let frag = ["mode", "roles", "changes", "usage", "context", "compact", "rename", "stop"];
+        assert_eq!(names("/", &[]), frag);
+        // A skill is not in it, and of two with one name frag's stays.
+        assert_eq!(names("/", &live), [&frag[..], &["grill-me", "team:review"]].concat());
+        let own = &entries("/gr", &live)[0];
+        assert_eq!((own.description.as_str(), own.own, entries("/m", &live)[0].own), ("Interview me", true, false));
+        // Filtered while typing, also without the slash and in capitals; arguments close the list.
+        assert_eq!(names("/r", &live), ["roles", "rename", "team:review"]);
+        assert_eq!(names("ST", &live), ["stop"]);
+        assert!(names("/mode auto", &live).is_empty() && names("/oma", &live).is_empty());
+
+        let run = |line: &str, name: &str, args: &str| Resolved::Runner(Command::RunCommand { name: name.into(), args: args.into(), typed: Some(line.into()) });
+        assert_eq!(resolve("/grill-me  the plan ", Some(&live)).unwrap(), run("/grill-me  the plan ", "grill-me", "the plan"));
+        let refused = |line: &str| resolve(line, Some(&live)).unwrap_err().to_string();
+        assert!(refused("/omarchy now").contains("is a skill: name it with @omarchy"));
+        assert!(refused("/goal x").contains("unknown command '/goal'"));
+        // While the agent does not run, its start tells.
+        assert_eq!(resolve("/omarchy", None).unwrap(), run("/omarchy", "omarchy", ""));
+
+        let resolve = |line: &str| resolve(line, Some(&live));
+        assert_eq!(resolve("/usage").unwrap(), Resolved::Window(WindowCommand::Usage));
+        assert_eq!(resolve("/compact").unwrap(), Resolved::Runner(Command::MakeRoom { role: "coordinator".into() }));
+        assert!(resolve("/compact all").is_err());
         assert_eq!(resolve("/rename").unwrap(), Resolved::Rename(None));
         assert_eq!(resolve("/rename  Omni PR 19 ").unwrap(), Resolved::Rename(Some("Omni PR 19".into())));
         assert_eq!(resolve("/stop").unwrap(), Resolved::Runner(Command::Stop));
@@ -462,11 +516,6 @@ mod tests {
         assert_eq!(resolve("/changes").unwrap(), Resolved::Window(WindowCommand::Changes));
         assert_eq!(resolve("/context").unwrap(), Resolved::Window(WindowCommand::Context));
         assert!(resolve("/context now").is_err());
-        // A skill is no command, by whatever name.
-        for line in ["/review", "/review lib.rs", "/skill:review", "/skill:stop now", "/compact"] {
-            let refused = resolve(line).unwrap_err().to_string();
-            assert!(refused.contains("unknown command") && refused.contains("@ lists the skills"), "{refused}");
-        }
     }
 
     #[test]

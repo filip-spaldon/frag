@@ -10,6 +10,8 @@ use std::process::Command;
 const RECENT: usize = 512;
 /// How long Codex may take to confirm the start of a turn. The turn itself has no limit.
 const START_LIMIT: Duration = Duration::from_secs(60);
+/// The one command of Codex that its protocol has for a client.
+const REVIEW: &str = "review";
 /// How long a terminal has to be missing at least before the next list decides that its result is lost.
 const MISSING: Duration = Duration::from_secs(1);
 
@@ -36,6 +38,15 @@ struct Turn {
     refused: bool,
     /// It only makes room. Codex names its id not in the reply but in the events.
     room: bool,
+    /// A review. Its reviewer works in a turn of its own inside this one, and only that one can be interrupted.
+    review: bool,
+    inner: Option<String>,
+}
+
+impl Turn {
+    fn new(start: Option<(u64, Instant)>, id: Option<String>) -> Self {
+        Self { start, id, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false, room: false, review: false, inner: None }
+    }
 }
 
 struct Terminal {
@@ -148,8 +159,13 @@ impl CodexDriver {
                 let Some(id) = nonempty(&params["turn"]["id"]) else {
                     return self.protocol_error("Codex omitted the turn id");
                 };
-                if self.turn.is_none() {
-                    self.turn = Some(Turn { start: None, id: Some(id.into()), early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false, room: false });
+                let is_inner = nonempty(&params["turn"]["rootTurnId"]).is_some_and(|root| root != id);
+                if is_inner && let Some(turn) = &mut self.turn {
+                    turn.inner = Some(id.into());
+                    // Stopped before there was a reviewer.
+                    if turn.interrupt { self.control.insert(self.rpc.request("turn/interrupt", json!({"threadId":self.thread,"turnId":id}))?); }
+                } else if self.turn.is_none() {
+                    self.turn = Some(Turn::new(None, Some(id.into())));
                     self.events.push_back(DriverEvent::TurnStarted);
                 } else {
                     self.set_turn_id(id)?;
@@ -249,7 +265,8 @@ impl CodexDriver {
                 None => self.set_turn_id(id),
             }
         } else if self.control.remove(&id) {
-            if !frame["error"].is_null() {
+            // A review may have had no reviewer yet, or no longer one. Its end is waited for in any case.
+            if !frame["error"].is_null() && !self.turn.as_ref().is_none_or(|turn| turn.review) {
                 return self.protocol_error(nonempty(&frame["error"]["message"]).unwrap_or("Codex rejected interrupt"));
             }
             Ok(())
@@ -372,6 +389,9 @@ impl CodexDriver {
                 let parts = |field: &str| rows(&item[field]).filter_map(Value::as_str).filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
                 let text = [parts("summary"), parts("content")].into_iter().find(|text| !text.is_empty());
                 self.events.extend(text.map(DriverEvent::Thinking));
+            }
+            "exitedReviewMode" if ended && thread == self.thread => {
+                if let (Some(text), Some(turn)) = (nonempty(&item["review"]), &mut self.turn) { turn.text = text.into(); }
             }
             "contextCompaction" if thread == self.thread => {
                 if ended { self.events.push_back(self.room.made()); } else { self.room.begins(); }
@@ -525,7 +545,7 @@ impl CodexDriver {
     fn is_open(&self, thread: &str, turn: Option<&str>) -> bool {
         let Some(open) = self.turn.as_ref().filter(|open| !open.interrupt) else { return false };
         let Some(turn) = turn else { return true };
-        let other = thread == self.thread && open.id.as_deref().is_some_and(|id| id != turn);
+        let other = thread == self.thread && open.id.as_deref().is_some_and(|id| id != turn) && open.inner.as_deref() != Some(turn);
         let ended_early = thread == self.thread && open.early_ends.contains_key(turn);
         !other && !ended_early && !self.completed_turns.contains(&(thread.into(), turn.into()))
     }
@@ -546,7 +566,7 @@ impl CodexDriver {
         self.limits = limits;
         self.refusal.clear();
         self.resume_prompt.clear();
-        self.turn = Some(Turn { start: Some((id, Instant::now() + START_LIMIT)), id: None, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false, room: false });
+        self.turn = Some(Turn::new(Some((id, Instant::now() + START_LIMIT)), None));
         self.events.push_back(DriverEvent::TurnStarted);
         Ok(())
     }
@@ -619,17 +639,11 @@ impl CodexDriver {
         Ok(tasks)
     }
 
-    fn skill(&mut self, name: &str) -> Result<(AgentCommand, String)> {
-        let name = name.trim_start_matches('/');
-        self.skills()?.into_iter().find(|(command, _)| command.name == name).context("unknown Codex skill")
-    }
-
-    fn skills(&mut self) -> Result<Vec<(AgentCommand, String)>> {
+    fn skills(&mut self) -> Result<Vec<AgentCommand>> {
         let result = self.rpc.call("skills/list", json!({"cwds":[self.cwd],"forceReload":true}), CONTROL_TIMEOUT)?;
         Ok(rows(&result["data"]).flat_map(|group| rows(&group["skills"])).filter_map(|skill| {
             if skill["enabled"] == false { return None; }
-            Some((AgentCommand { name: nonempty(&skill["name"])?.into(), about: strings(&skill["description"]).into() },
-                nonempty(&skill["path"])?.into()))
+            Some(AgentCommand { name: nonempty(&skill["name"])?.into(), about: strings(&skill["description"]).into(), skill: true })
         }).take(RECENT).collect())
     }
 }
@@ -651,7 +665,7 @@ impl Driver for CodexDriver {
             self.events.push_back(DriverEvent::PermissionCancelled { id });
         }
         let Some(turn) = &mut self.turn else { return Ok(()); };
-        if let Some(id) = &turn.id {
+        if let Some(id) = turn.inner.as_ref().or(turn.id.as_ref()) {
             if turn.interrupt && !self.control.is_empty() { return Ok(()); }
             ensure!(self.control.len() < MAX_PENDING, "Codex exceeded the pending interrupt limit");
             self.control.insert(self.rpc.request("turn/interrupt", json!({"threadId":self.thread,"turnId":id}))?);
@@ -714,21 +728,35 @@ impl Driver for CodexDriver {
         Ok(())
     }
 
+    /// The commands of its window are no part of its protocol. A review is.
     fn commands(&mut self) -> Result<Vec<AgentCommand>> {
-        Ok(self.skills()?.into_iter().map(|(command, _)| command).collect())
+        let review = AgentCommand { name: REVIEW.into(), about: "Review the changes that are not committed, or what the text says".into(), skill: false };
+        Ok(std::iter::once(review).chain(self.skills()?).collect())
     }
 
-    fn check_command(&mut self, name: &str) -> Result<()> { self.skill(name).map(drop) }
+    fn check_command(&mut self, name: &str) -> Result<()> {
+        if name != REVIEW { return crate::crew::commands::check(name, &self.commands()?); }
+        // Its reviewer asks nobody: it does what the sandbox lets it.
+        ensure!(!matches!(self.mode, Mode::Ask | Mode::Edits), "/review of Codex runs commands without asking, which this mode does not allow: use /mode auto or plan");
+        // A review takes no mode, only a message does.
+        ensure!(role_mode(self.mode, self.access) == self.limits, "the mode has changed, and Codex takes a new one only with a message: write one first");
+        Ok(())
+    }
 
     fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
-        let (command, path) = self.skill(name)?;
-        self.input(vec![json!({"type":"skill","name":command.name,"path":path})], args.into())
+        self.check_command(name)?;
+        ensure!(self.turn.is_none(), "Codex turn is already active");
+        let target = if args.is_empty() { json!({"type":"uncommittedChanges"}) } else { json!({"type":"custom","instructions":args}) };
+        let id = self.rpc.request("review/start", json!({"threadId":self.thread,"target":target}))?;
+        self.turn = Some(Turn { review: true, ..Turn::new(Some((id, Instant::now() + START_LIMIT)), None) });
+        self.events.push_back(DriverEvent::TurnStarted);
+        Ok(())
     }
 
     fn make_room(&mut self) -> Result<()> {
         ensure!(self.turn.is_none(), "Codex turn is already active");
         let id = self.rpc.request("thread/compact/start", json!({"threadId":self.thread}))?;
-        self.turn = Some(Turn { start: Some((id, Instant::now() + START_LIMIT)), id: None, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false, room: true });
+        self.turn = Some(Turn { room: true, ..Turn::new(Some((id, Instant::now() + START_LIMIT)), None) });
         self.events.push_back(DriverEvent::TurnStarted);
         Ok(())
     }

@@ -4,7 +4,7 @@
 use super::*;
 use crate::adapters::claude::role_mode;
 use crate::crew::def::Access;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 #[cfg(test)]
@@ -136,8 +136,13 @@ pub(super) struct ClaudeDriver {
     refused: VecDeque<String>,
     agents: BTreeMap<String, String>,
     tasks: BTreeMap<String, Task>,
-    commands: Vec<AgentCommand>,
-    commands_seen: bool,
+    /// What it takes behind `/`, each with whether the user or a plugin made it.
+    commands: Vec<(AgentCommand, bool)>,
+    /// Those of them that are skills: by the folders and the names, until its first turn tells.
+    skills: BTreeSet<String>,
+    skills_seen: bool,
+    /// Skills of the user's account. Only in the first turn they have a name in front.
+    synced: BTreeSet<String>,
     /// Claude's own list of tasks by their ids, and the calls that make a new one. It stays for the whole session: only
     /// those the present turn made or changed (true) are its plan.
     plan: Vec<(String, PlanStep, bool)>,
@@ -159,10 +164,15 @@ impl ClaudeDriver {
         let init = driver.control(json!({"subtype":"initialize","hooks":{"PreToolUse":[
             {"matcher":null,"hookCallbackIds":["frag-permission"],"timeout":HOOK_TIMEOUT.as_secs()}
         ]}}), START_TIMEOUT)?;
-        if init.get("commands").is_some() { driver.commands_seen = true; }
         for entry in rows(&init["commands"]).take(MAX_PENDING) {
-            driver.add_command(strings(&entry["name"]), strings(&entry["description"]));
+            let (name, source) = (strings(&entry["name"]), strings(&entry["source"]));
+            // Those of a plugin have its name in front, and no source.
+            let plugin = name.contains(':');
+            driver.add_command(name, strings(&entry["description"]), entry["builtin"] != true && (plugin || !source.is_empty()));
+            if plugin { driver.skills.insert(name.into()); }
+            if source == "synced" { driver.synced.insert(name.into()); }
         }
+        driver.skills.extend(crate::crew::commands::skill_files(paths, AgentKind::Claude, role.cwd).into_keys());
         driver.events.push_front(DriverEvent::Ready { native_id: driver.native_id.clone() });
         Ok(driver)
     }
@@ -176,7 +186,7 @@ impl ClaudeDriver {
             pending: BTreeMap::new(), seen_requests: VecDeque::new(), seen_responses: VecDeque::new(),
             unanswered: VecDeque::new(),
             hooks: BTreeMap::new(), tools: BTreeMap::new(), passed: BTreeMap::new(), refused: VecDeque::new(),
-            agents: BTreeMap::new(), tasks: BTreeMap::new(), commands: Vec::new(), commands_seen: false,
+            agents: BTreeMap::new(), tasks: BTreeMap::new(), commands: Vec::new(), skills: BTreeSet::new(), skills_seen: false, synced: BTreeSet::new(),
             plan: Vec::new(), new_steps: BTreeMap::new(), room: Room::default(), model: String::new(), window: None,
         }
     }
@@ -328,9 +338,9 @@ impl ClaudeDriver {
                     return;
                 }
                 self.begin_turn();
-                if frame.get("slash_commands").is_some() || frame.get("skills").is_some() { self.commands_seen = true; }
-                for command in rows(&frame["slash_commands"]).chain(rows(&frame["skills"])).take(MAX_PENDING) {
-                    self.add_command(strings(command), "");
+                if frame["skills"].is_array() {
+                    self.skills = rows(&frame["skills"]).filter_map(Value::as_str).map(str::to_owned).collect();
+                    self.skills_seen = true;
                 }
             }
             Some("task_started") if frame["task_type"] == "local_agent" => {
@@ -466,12 +476,12 @@ impl ClaudeDriver {
         if let Some(passed) = self.passed.remove(call) { self.events.push_back(DriverEvent::PermissionCancelled { id: passed.request }); }
     }
 
-    fn add_command(&mut self, name: &str, about: &str) {
+    fn add_command(&mut self, name: &str, about: &str, made: bool) {
         let name = name.trim_start_matches('/');
         if !name.is_empty() && self.commands.len() < MAX_PENDING
-            && !self.commands.iter().any(|entry| entry.name == name)
+            && !self.commands.iter().any(|(entry, _)| entry.name == name)
         {
-            self.commands.push(AgentCommand { name: name.into(), about: clipped_tail(about).into() });
+            self.commands.push((AgentCommand { name: name.into(), about: clipped_tail(about).into(), skill: false }, made));
         }
     }
 
@@ -932,25 +942,27 @@ impl Driver for ClaudeDriver {
         if self.has_ended(id) { Ok(()) } else { stopped.map(drop) }
     }
 
-    fn commands(&mut self) -> Result<Vec<AgentCommand>> { Ok(self.commands.clone()) }
+    /// Claude lists the skills built into it as well. They are commands here: some of them it cannot load by itself.
+    fn commands(&mut self) -> Result<Vec<AgentCommand>> {
+        let works = |name: &str| crate::crew::commands::CLAUDE_COMMANDS.contains(&name);
+        Ok(self.commands.iter().filter(|(command, made)| *made || works(&command.name))
+            .map(|(command, made)| AgentCommand { skill: *made && (self.skills.contains(&command.name) || self.synced.contains(&command.name)), ..command.clone() }).collect())
+    }
 
     fn check_command(&mut self, name: &str) -> Result<()> {
-        let name = name.trim_start_matches('/');
-        ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid Claude slash command");
-        if self.commands_seen || !self.commands.is_empty() {
-            ensure!(self.commands.iter().any(|command| command.name == name), "unknown Claude slash command");
-        }
-        Ok(())
+        let known = self.commands()?;
+        ensure!(self.skills_seen || !name.contains(':') || !known.iter().any(|command| command.name == name),
+            "Claude tells only with its first message whether '/{name}' is a command or a skill: write one first, or name it with @{name}");
+        crate::crew::commands::check(name, &known)
     }
 
     fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
         self.check_command(name)?;
-        let name = name.trim_start_matches('/');
         let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
         self.write_turn(json!(text))
     }
 
-    fn make_room(&mut self) -> Result<()> { self.run_command("compact", "") }
+    fn make_room(&mut self) -> Result<()> { self.write_turn(json!("/compact")) }
 
     fn native_id(&self) -> Option<&str> { Some(&self.native_id) }
 

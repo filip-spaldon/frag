@@ -41,7 +41,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
     project, with diffs and undo. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
-  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/rename`, `/stop`); skills are chosen with `@`.
+  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/rename`, `/stop`) and those of the Coordinator's agent that
+    work in a crew, such as `/plan` and `/grill-me` of Agy, `/code-review` and `/init` of Claude, `/review` of Codex. Skills are chosen with `@`.
     `/rename TEXT` names the session; `/rename` alone lets a model name it with a few key words.
   - `@` names a skill, a file or a folder anywhere in a message, with a list and `tab` completion. `ctrl+v` adds an image
     from the clipboard; terminals with kitty graphics show it below the message. A long pasted text stands in the line as
@@ -51,7 +52,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
     shows its start and its keys as buttons; `enter` shows all of it.
   - The plan of a working role shows as a bar with its present step. Below an answer one line says how the work behind it
     went: time, jobs, tokens, tests and what was not finished. `enter` or a click unfolds it: each job leads to its details, what it did not finish unfolds on its own, the
-    last row to the whole conversation of the crew. Work that still runs opens the same way. `/context` shows how full the context of each role is and lets Claude and Codex make room now.
+    last row to the whole conversation of the crew. Work that still runs opens the same way. `/context` shows how full the context of each role is and lets each make room now.
   - Commands, code in answers and diffs have colors and line numbers. What the mouse is on stands out, everywhere in frag.
   - Models show with their whole name, also in Settings → Crew, and a default effort says which one it is.
   - `/roles` shows what each role does and may do, changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.

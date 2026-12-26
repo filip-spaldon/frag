@@ -623,7 +623,7 @@ fn stdio_roundtrip_sends_sdk_ask_and_denial_reason() {
     let script = r#"
         IFS= read -r init || exit 1
         id=$(printf '%s\n' "$init" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-        printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{"commands":[{"name":"checks","description":"Run checks"}]}}}\n' "$id"
+        printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{"commands":[{"name":"checks","description":"Run checks","source":"project"},{"name":"notes","description":"","source":"user"},{"name":"docx","description":"","source":"synced"},{"name":"team:ask","description":""},{"name":"model","description":"","builtin":true},{"name":"verify","description":"","builtin":true}]}}}\n' "$id"
         IFS= read -r turn || exit 2
         cat fixture
         IFS= read -r hook || exit 3
@@ -632,11 +632,26 @@ fn stdio_roundtrip_sends_sdk_ask_and_denial_reason() {
         printf '%s\n' '{"type":"result","subtype":"success","result":"finished"}'
     "#;
     command.current_dir(project.path()).args(["-c", script]);
+    let notes = project.path().join(".claude/skills/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("SKILL.md"), "---\nname: notes\n---\n").unwrap();
     let input = REQUESTS.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
     std::fs::write(project.path().join("fixture"), input).unwrap();
     let servers = RoleServers { program: "/tool/frag".into() };
     let mut driver = ClaudeDriver::launch(command, &role(&def(), Some(NATIVE)), servers, &Paths::with_home(project.path())).unwrap();
-    assert_eq!(driver.commands().unwrap(), [AgentCommand { name: "checks".into(), about: "Run checks".into() }]);
+    let names = |driver: &mut ClaudeDriver| driver.commands().unwrap().into_iter().map(|known| format!("{}{}", if known.skill { "@" } else { "/" }, known.name)).collect::<Vec<_>>();
+    assert_eq!(driver.commands().unwrap()[0], AgentCommand { name: "checks".into(), about: "Run checks".into(), skill: false });
+    // The skill in the folder is known at once, a plugin's command only with the first turn. What changes Claude's session is left out.
+    assert_eq!(names(&mut driver), ["/checks", "@notes", "@docx", "@team:ask", "/verify"]);
+    for name in ["notes", "model"] { assert!(driver.run_command(name, "").is_err(), "{name}"); }
+    assert!(driver.check_command("team:ask").unwrap_err().to_string().contains("write one first"));
+    let first = |skills: Value| json!({"type":"system","subtype":"init","session_id":NATIVE,"skills":skills});
+    let mut other = ClaudeDriver::new(JsonChild::spawn(&mut Command::new("cat")).unwrap(), &role(&def(), Some(NATIVE)), NATIVE.into());
+    (other.commands, other.synced) = (driver.commands.clone(), driver.synced.clone());
+    other.frame(&first(json!(["notes", "team:checks", "anthropic-skills:docx", "verify"]))).unwrap();
+    // A plugin's skill with the name of the user's own command does not change that one.
+    assert_eq!(names(&mut other), ["/checks", "@notes", "@docx", "/team:ask", "/verify"]);
+    other.check_command("team:ask").unwrap();
     driver.run_command("checks", "alpha beta").unwrap();
     let end = Instant::now() + Duration::from_secs(2);
     let mut refusals = 0;

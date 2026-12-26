@@ -5,7 +5,7 @@ use super::turns::End;
 use super::*;
 use crate::crew::db::{Card, Command};
 use crate::crew::def::{Mode, RoleDef, role_name, valid_name};
-use crate::crew::driver::{Applied, NO_ROOM};
+use crate::crew::driver::Applied;
 use crate::crew::flow::Input;
 use crate::crew::images;
 use crate::crew::report::{clip, flat};
@@ -165,7 +165,6 @@ impl Runner {
     fn make_room(&mut self, role: &str) -> Result<()> {
         ensure!(self.def.roles.contains_key(role), "no role '{role}'");
         let (agent, name) = (self.def.roles[role].agent, role_name(role));
-        ensure!(agent != AgentKind::Agy, "{name} ({}): {NO_ROOM}", agent.name());
         ensure!(self.halted != Some(State::Paused), "the crew is paused; let it go on first");
         ensure!(self.halted.is_none(), "the crew has ended");
         let live = self.live(role);
@@ -189,7 +188,8 @@ impl Runner {
         bail!("{} is working; a command needs a crew that rests", if role == COORDINATOR { "the Coordinator" } else { role })
     }
 
-    /// Only the agent knows its commands. Nothing is written before it has taken this one, and a refusal ends nothing.
+    /// Only the agent knows its commands. What the user named with `@` stands behind the arguments: the command has to come first.
+    /// Nothing is written before it has taken this one, and a refusal ends nothing.
     fn run_command(&mut self, command: Option<i64>, name: &str, args: &str, typed: &str) -> Result<()> {
         let taken = self.start_process(COORDINATOR, i64::MAX).and_then(|()| {
             self.live(COORDINATOR).process.as_mut().context("the agent does not run")?.driver.check_command(name)?;
@@ -202,7 +202,9 @@ impl Runner {
                 this.flow.apply(Input::Woke(None))?;
                 let user_id = this.event(Entry::new(Kind::User, typed).with(json!({"images": []})))?;
                 this.goes_on_with(typed)?;
-                this.begin(COORDINATOR, Todo::command(name, args, typed, user_id))?;
+                let named = this.named(this.agent(COORDINATOR), args);
+                let args = named.map_or_else(|| args.to_owned(), |named| format!("{args}\n\n{}", crate::noise::crew_note(&named)));
+                this.begin(COORDINATOR, Todo::command(name, &args, typed, user_id))?;
             }
             command.map_or(Ok(()), |command| db::finish(&this.store.conn, command, &taken))
         })

@@ -89,7 +89,7 @@ fn an_agent_makes_room_by_itself_in_the_middle_of_a_job() {
 fn who_cannot_make_room_says_why() {
     let mut crew = Crew::with(CrewDef::built_in());
     assert!(crew.refused(make("nobody")).contains("no role"));
-    assert!(crew.refused(make("reviewer")).contains("cannot ask"));
+    assert!(crew.refused(make("reviewer")).contains("has not worked yet"));
     assert!(crew.refused(make("executor")).contains("has not worked yet"));
     let mut crew = worked(1_000);
     crew.agents.turn(COORDINATOR, [give("executor", "more")]);

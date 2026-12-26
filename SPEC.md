@@ -664,7 +664,8 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   line to those of the whole turn. They grow while the work goes on.
 - **Context** (`/context`, `src/tui/crew_context.rs`): how much of its context the own session of each role uses, as its agent reports it;
   what is not reported reads "not known yet". The agents compact by themselves, and the conversation says when. `enter` lets a role that rests make
-  room now, Claude through its `/compact`, Codex through `thread/compact/start`. For Agy frag has no such call and says so.
+  room now, Claude and Agy through their `/compact`, Codex through `thread/compact/start`; `/compact` does it for the Coordinator. Agy ends that turn
+  without a word about it, so frag notes it itself, and what is left shows after the next turn.
 - **Code** (`src/tui/code.rs`): commands in the details, the whole question, code in answers and diffs have colors and, from two lines on,
   line numbers, which a copied selection leaves out. frag's own small reader knows the shell with its heredocs, scripts, Python, Rust, Lua,
   SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks after each `;` and before each `&&`, and at a pipe that does not fit.
@@ -1562,8 +1563,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   what that one still says belongs to its own last turn. While background tasks of the role run, the next turn waits for them,
   and one notice names them: stop them or wait.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
-  crew input shows frag's own commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/rename`, `/stop`) and nothing else: skills have
-  their list behind `@`. The list is filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
+  crew input shows frag's own commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/rename`, `/stop`), then those of the
+  Coordinator's agent that work in a crew, with its name in front of what they do: skills have their list behind `@`. The list is filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
   closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
   only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
@@ -1575,13 +1576,23 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
   `.agents/skills` of the project; Agy: also its `config/skills.json`), run once
   when the `@` list opens off the drawing thread, with no cache file or built-in list. One unreadable or broken `SKILL.md`
-  is skipped without hiding the rest. Only `@` loads a skill: any `/name` that is not frag's own, a skill's or an agent's
-  command too, is refused in the window (`unknown command '/x': @ lists the skills`) and the text stays.
-  The runner still takes the `RunCommand` an earlier frag queued; the window sends none. It runs only in the Coordinator's session (Claude: `/name args`;
-  Codex: `turn/start` skill input + text; Agy: `/name args` for a command of its protocol. Its protocol does not list the
-  skills of its folders, so frag adds them to the list and sends one with an instruction that names the `SKILL.md` to
-  read; a command wins a name clash) while the user's message stays in the crew log (`Kind::User`) exactly as
-  typed. A command does not wait: it is refused, with the reason, while a role works (also in a turn it began itself), a job waits, the Coordinator's quota
+  is skipped without hiding the rest. Only `@` loads a skill: `/name` of one is refused (`'/x' is a skill: name it with @x`), like an unknown
+  one, and the text stays.
+  **Which commands an agent has** its driver tells (`Driver::commands`, `AgentCommand::skill`). What an agent has built in is a command; what comes from a
+  folder or a plugin as a skill is a skill.
+  - Claude: the user's own commands and those of plugins, and of the built-in ones `CLAUDE_COMMANDS`. The others change its session, settings or
+    window, which are frag's here (`/clear`, `/model`, …), or go on after the turn. Its built-in skills (`/code-review`, `/verify`) are commands, because it cannot load
+    all of them by itself. Its answer to `initialize` does not say which entries are skills: until the first turn does, those of the folders,
+    synced ones and all of plugins count as such, and `/plugin:name` asks for a message first.
+  - Codex: its protocol has no commands, only calls. `/review` reviews what is not committed, or what its text says (`review/start`). It takes no mode, so after a
+    change of the mode a message has to come first. The reviewer has a turn of its own inside that of the review, which a stop has to name. It asks nobody and
+    does what the sandbox of the mode allows, so Ask and Edits refuse it.
+  - Agy: the commands of its protocol but `goal` (jobs begin when the Coordinator's turn ends, which a goal puts off) and `schedule` (nobody hears a timer between
+    two turns). One that has the name and the description of a skill in a folder is that skill. Skills it does not list are added from the folders.
+
+  While the agent does not run, the list has a line that says so, and a typed `/name` starts it: the driver then takes or refuses it.
+  A command (`RunCommand`) runs only in the Coordinator's session. The user's message stays in the crew log (`Kind::User`) exactly as typed; what its `@` words mean
+  stands behind the arguments. A list longer than its place says which rows it shows. A command does not wait: it is refused, with the reason, while a role works (also in a turn it began itself), a job waits, the Coordinator's quota
   is used up, or the Coordinator has to start again and still has background tasks. frag starts the Coordinator if needed
   and asks its agent before it writes anything: a command the agent does not know is refused and leaves the process, its
   tasks, the title, the log and the open items as they were. One that is taken opens a paused or finished crew as a

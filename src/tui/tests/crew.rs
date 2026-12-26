@@ -1503,7 +1503,7 @@ fn context_shows_how_full_each_role_is_and_makes_room() {
     c.write(Entry::new(Kind::TurnEnd, "").role("executor").parent(turn));
     db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
     assert!(!c.see(100, 20).contains("makes room"));
-    // Antigravity cannot be asked: the crew does not even start for that.
+    // Antigravity can be asked like the others.
     type_str(&mut c.f.app, "/context");
     c.key(KeyCode::Enter);
     for _ in 0..4 { c.key(KeyCode::Down); }
@@ -1512,8 +1512,7 @@ fn context_shows_how_full_each_role_is_and_makes_room() {
     assert!(names.lines().nth(at).unwrap().contains("Tester"), "{names}");
     c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
-    assert!(c.f.app.msg.as_ref().is_some_and(|msg| msg.text.contains("Reviewer (Agy)") && msg.text.contains("cannot ask")), "{:?}", c.f.app.msg.as_ref().map(|msg| &msg.text));
-    c.told_nothing();
+    assert_eq!(c.told(), Command::MakeRoom { role: "reviewer".into() });
 }
 
 /// What a skill of the Coordinator looks like.
@@ -1746,12 +1745,13 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     let out = c.see(100, 24);
     assert!(out.contains("/ Commands"), "{out}");
 
-    // Typing "/" opens the list above the input. Skills are not in it: they have theirs behind `@`.
+    // Typing "/" opens the list above the input. Skills are not in it: they have theirs behind `@`. The commands of the
+    // agent are known only while it runs.
     c.press('/');
     let out = c.see(80, 24);
     let pos = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("missing {needle}: {out}"));
     assert!(pos("/mode") < pos("/roles") && pos("/roles") < pos("/changes") && pos("/changes") < pos("/stop"), "{out}");
-    assert!(!out.contains("review") && !out.contains("skills"), "{out}");
+    assert!(!out.contains("review") && out.contains("Claude's own commands show here once it runs · @ lists the skills"), "{out}");
 
     // Renders cleanly at 50x30 and 160x8.
     for (w, h) in [(50, 30), (160, 8)] {
@@ -1826,7 +1826,7 @@ fn slash_menu_navigation_completion_and_frag_commands() {
 /// A crew whose Coordinator reports these commands.
 fn with_skills(names: &[&str]) -> Crew {
     let mut c = crew();
-    let list: Vec<_> = names.iter().map(|name| json!({"name": name, "about": "a skill"})).collect();
+    let list: Vec<_> = names.iter().map(|name| json!({"name": name, "about": "a skill", "skill": true})).collect();
     save(&c, None, json!({"coordinator_commands": list}));
     c.see(80, 24);
     c
@@ -1843,7 +1843,7 @@ fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
         c.key(KeyCode::Enter);
         c.told_nothing();
         let out = c.see(80, 24);
-        assert!(out.contains(&format!("❯ {text}")) && out.contains(&format!("unknown command '{text}'")), "{out}");
+        assert!(out.contains(&format!("❯ {text}")) && (out.contains(&format!("unknown command '{text}'")) || text == "/status" && out.contains("is a skill: name it with @status")), "{out}");
         c.key(KeyCode::Esc);
         for _ in text.chars() { c.key(KeyCode::Backspace); }
     }
@@ -1945,15 +1945,46 @@ fn a_paste_into_another_view_does_not_reach_the_line() {
 }
 
 #[test]
-fn a_skill_comes_only_with_an_at() {
-    // Also while no agent runs, when nobody knows its commands.
-    for mut c in [crew(), with_skills(&["grill-me"])] {
-        type_str(&mut c.f.app, "/grill-me now");
-        c.key(KeyCode::Enter);
-        let out = c.see(80, 24);
-        assert!(out.contains("unknown command '/grill-me': @ lists the skills") && out.contains("❯ /grill-me now"), "{out}");
-        c.told_nothing();
+fn the_commands_of_the_agent_stand_behind_those_of_frag() {
+    let mut c = crew();
+    save(&c, None, json!({"coordinator_commands": [{"name": "plan", "about": "Plan it first"}, {"name": "omarchy", "about": "The desktop", "skill": true}, {"name": "mode", "about": "Its own"}]}));
+    c.see(80, 24);
+    c.press('/');
+    for (w, h) in [(120, 30), (80, 24), (50, 30)] {
+        let out = c.see(w, h);
+        let at = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("{w}x{h}: missing {needle}: {out}"));
+        assert!(at("/stop") < at("/plan") && out.contains("Claude · Plan it"), "{out}");
+        assert!(out.matches("/mode").count() == 1 && !out.contains("/omarchy") && !out.contains("once it runs"), "{out}");
     }
+    c.see(160, 8);
+    type_str(&mut c.f.app, "pl");
+    c.key(KeyCode::Tab);
+    type_str(&mut c.f.app, "the page");
+    assert_eq!(line(&c), "/plan the page");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::RunCommand { name: "plan".into(), args: "the page".into(), typed: Some("/plan the page".into()) });
+    type_str(&mut c.f.app, "/compact");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::MakeRoom { role: crate::crew::def::COORDINATOR.into() });
+    // The skill has its place behind the other sign, and there no command stands.
+    type_str(&mut c.f.app, "@");
+    until(&mut c, "the skill", |out| out.contains("omarchy"));
+    assert!(!c.see(80, 24).contains("Plan it first"));
+}
+
+#[test]
+fn a_skill_comes_only_with_an_at() {
+    let mut c = with_skills(&["grill-me"]);
+    type_str(&mut c.f.app, "/grill-me now");
+    c.key(KeyCode::Enter);
+    let out = c.see(80, 24);
+    assert!(out.contains("'/grill-me' is a skill: name it with @grill-me") && out.contains("❯ /grill-me now"), "{out}");
+    c.told_nothing();
+    // While no agent runs nobody knows its commands: its start tells.
+    let mut c = crew();
+    type_str(&mut c.f.app, "/grill-me now");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::RunCommand { name: "grill-me".into(), args: "now".into(), typed: Some("/grill-me now".into()) });
     let mut c = crew();
     a_skill(&c, "grill-me");
     type_str(&mut c.f.app, "@gri");
@@ -2255,7 +2286,7 @@ fn screens() {
     done(&mut c, &[]);
     does(&mut c, db::State::Idle);
     shoot(&mut c, "chat", 100, 22);
-    save(&c, None, json!({"coordinator_commands": [{"name": "review", "about": "Review the diff for bugs and risks"}, {"name": "release", "about": "Prepare changelog and release notes"}]}));
+    save(&c, None, json!({"coordinator_commands": [{"name": "code-review", "about": "Review the current diff for bugs"}, {"name": "init", "about": "Write a CLAUDE.md for this project"}]}));
     c.press('/');
     shoot(&mut c, "commands", 100, 27);
     c.key(KeyCode::Esc);

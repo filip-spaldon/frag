@@ -21,10 +21,10 @@ use super::{code, crew_detail, crew_motion, pictures, ui};
 use crate::cli::home_rel;
 use crate::config::{Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
+use crate::crew::driver::AgentCommand;
 use crate::crew::commands::{self, Resolved, Skills, SlashEntry, WindowCommand};
 use crate::crew::db::{self, Card, Command, Fate, State, TaskState};
 use crate::crew::def::{COORDINATOR, CrewDef, Mode};
-use crate::crew::driver::NO_ROOM;
 use crate::crew::images;
 use crate::crew::mentions::{self, Listing};
 use crate::crew::policy::Class;
@@ -34,7 +34,7 @@ use crate::crew::view::{Turn, View};
 use crate::git;
 use crate::host::crew::{self as hosts, Crews, Start};
 use crate::live::{Live, shown_spec};
-use crate::model::{AgentKind, now_ms};
+use crate::model::now_ms;
 use crate::store::Store;
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -280,14 +280,8 @@ impl CrewWindow {
         crew_card::answer(&self.card, id, card, digit)
     }
 
-    /// Live protocol skills published by the running Coordinator, if the host runs.
-    fn live_protocol_skills(&self) -> Option<Skills> {
-        self.runs.then(|| self.view.coordinator_commands.clone())
-            .flatten()
-            .filter(|list| !list.is_empty())
-            .map(Skills::from_protocol)
-    }
-
+    /// The commands and skills the Coordinator's agent tells of, while it runs.
+    fn live(&self) -> Option<&[AgentCommand]> { self.view.coordinator_commands.as_deref().filter(|list| self.runs && !list.is_empty()) }
 
     fn slash_visible(&self) -> bool {
         matches!(self.page, Page::Talk)
@@ -301,7 +295,7 @@ impl CrewWindow {
             && self.slash.as_ref().is_some_and(|s| !s.dismissed)
     }
 
-    fn slash_menu(&self) -> Vec<SlashEntry> { if self.slash_visible() { commands::entries(self.input.text()) } else { Vec::new() } }
+    fn slash_menu(&self) -> Vec<SlashEntry> { if self.slash_visible() { commands::entries(self.input.text(), self.live().unwrap_or_default()) } else { Vec::new() } }
 
     fn chosen_slash(&self, menu: &[SlashEntry]) -> Option<usize> {
         let chosen = self.slash.as_ref()?.chosen.as_deref()?;
@@ -313,7 +307,7 @@ impl CrewWindow {
         if menu.is_empty() { return; }
         let at = self.chosen_slash(&menu).unwrap_or(0);
         let at = if down { (at + 1).min(menu.len() - 1) } else { at.saturating_sub(1) };
-        if let Some(slash) = &mut self.slash { slash.chosen = Some(menu[at].name.into()); }
+        if let Some(slash) = &mut self.slash { slash.chosen = Some(menu[at].name.clone()); }
     }
 
     fn names_visible(&self) -> bool {
@@ -321,12 +315,8 @@ impl CrewWindow {
             && self.selected.is_none() && !self.slash_visible() && self.names.as_ref().is_some_and(Names::has_list)
     }
 
-    /// The skills only the running agent knows. Claude Code lists its commands with them, except those of plugins.
-    fn live_names(&self) -> Option<Skills> {
-        let claude = self.view.def.roles.get(COORDINATOR).is_some_and(|role| role.agent == crate::model::AgentKind::Claude);
-        let skills = self.live_protocol_skills()?;
-        Some(if claude { Skills::from_protocol(skills.list().iter().filter(|skill| skill.name.contains(':')).cloned().collect()) } else { skills })
-    }
+    /// The skills of the running agent: it knows more of them than the folders show.
+    fn live_names(&self) -> Option<Skills> { Some(Skills::from_protocol(self.live()?.iter().filter(|known| known.skill).cloned().collect())) }
 
     /// The images the text names, in its order, with their numbers.
     fn attached(&self, text: &str) -> Vec<(usize, PathBuf)> { images::marks(text).into_iter().filter_map(|n| Some((n, self.images.get(&n)?.clone()))).collect() }
@@ -1045,7 +1035,7 @@ impl App {
     fn run_slash_line(&mut self, text: String) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if !window.attached(&text).is_empty() { return self.error("a command takes no image: send it with a message".to_owned()); }
-        match commands::resolve(&window.whole(&text)) {
+        match commands::resolve(&window.whole(&text), window.live()) {
             Ok(Resolved::Window(WindowCommand::Mode)) => {
                 window.clear_line();
                 let at = Mode::ALL.iter().position(|mode| *mode == window.current_mode()).unwrap_or(0);
@@ -1161,11 +1151,9 @@ impl App {
         match k.code {
             KeyCode::Esc => window.page = Page::Talk,
             KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
-            KeyCode::Enter => match crew_context::roles(&window.view).get(context.sel) {
-                // The crew would only refuse it, and may have to start for that.
-                Some((role, AgentKind::Agy)) => { let who = crew_talk::speaker(&window.view.def, role); self.error(format!("{who}: {NO_ROOM}")); }
-                Some((role, _)) => { let role = role.to_string(); self.send_crew(Some(Command::MakeRoom { role })); }
-                None => {}
+            KeyCode::Enter => if let Some((role, _)) = crew_context::roles(&window.view).get(context.sel) {
+                let role = role.to_string();
+                self.send_crew(Some(Command::MakeRoom { role }));
             },
             _ => {}
         }
@@ -1289,7 +1277,7 @@ impl App {
                 KeyCode::Tab => {
                     let menu = window.slash_menu();
                     if let Some(entry) = menu.get(window.chosen_slash(&menu).unwrap_or(0)) {
-                        let space = if matches!(entry.name, "roles" | "changes" | "usage" | "context" | "stop") { "" } else { " " };
+                        let space = if matches!(entry.name.as_str(), "roles" | "changes" | "usage" | "context" | "compact" | "stop") { "" } else { " " };
                         let text = format!("/{}{space}", entry.name);
                         window.input.clear();
                         window.input.paste(&text);
@@ -1755,15 +1743,24 @@ fn name_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<L
 fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<Line<'static>>, Vec<String>) {
     if max_rows == 0 || !window.slash_visible() { return Default::default(); }
     let menu = window.slash_menu();
-    let notice = menu.is_empty().then(|| Line::styled(format!("   {}", ui::head_fit("no such command · @ lists the skills", width.saturating_sub(4))), dim()));
-    let entry_rows = max_rows.saturating_sub(usize::from(notice.is_some()));
+    let agent = window.view.def.roles.get(COORDINATOR).map_or("the agent", |role| role.agent.name());
+    let notice = match window.live() {
+        // Below the entries, where there is a row left for it.
+        None if menu.len() < max_rows => Some(format!("{agent}'s own commands show here once it runs · @ lists the skills")),
+        _ if menu.is_empty() => Some("no such command · @ lists the skills".to_owned()),
+        _ => None,
+    };
+    let long = menu.len() > max_rows && max_rows > 3;
+    let entry_rows = max_rows.saturating_sub(usize::from(notice.is_some() || long));
     let picked = window.chosen_slash(&menu);
     // Dim where only tab would take it.
-    let strong = picked.is_some() || menu.first().is_some_and(|first| window.input.text()[1..] == *first.name);
-    let items: Vec<_> = menu.iter().map(|entry| (format!("/{}", entry.name), entry.description, key())).collect();
+    let strong = picked.is_some() || menu.first().is_some_and(|first| window.input.text()[1..] == first.name);
+    let about: Vec<_> = menu.iter().map(|entry| if entry.own { format!("{agent} · {}", entry.description) } else { entry.description.clone() }).collect();
+    let items: Vec<_> = menu.iter().zip(&about).map(|(entry, about)| (format!("/{}", entry.name), about.as_str(), key())).collect();
     let (mut lines, first) = pick_lines(&items, picked.unwrap_or(0), strong, width, entry_rows);
-    let names = menu.iter().skip(first).take(lines.len()).map(|entry| entry.name.to_owned()).collect();
-    if let Some(notice) = notice { lines.push(notice); }
+    let names = menu.iter().skip(first).take(lines.len()).map(|entry| entry.name.clone()).collect();
+    let notice = notice.or_else(|| long.then(|| format!("{}–{} of {} · ↑↓ or type on", first + 1, first + lines.len(), menu.len())));
+    lines.extend(notice.map(|text| Line::styled(format!("   {}", ui::head_fit(&text, width.saturating_sub(4))), dim())));
     (lines, names)
 }
 

@@ -235,7 +235,7 @@ fn a_slash_command_is_a_turn_of_the_coordinator() {
 }
 
 #[test]
-fn skill_runs_in_the_coordinator_session() {
+fn a_command_of_the_agent_runs_in_the_coordinator_session() {
     use crate::crew::commands::{Skills, discover_skills};
     use crate::crew::view::View;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -256,11 +256,12 @@ fn skill_runs_in_the_coordinator_session() {
         }
     };
 
-    // 1. Claude (S7): initialize lists commands; skill runs as "/name args" user message in Coordinator only.
+    // 1. Claude (S7): initialize lists commands; one runs as "/name args" user message in Coordinator only.
     {
         let mut def = crew_without_checks(Mode::Auto);
         def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Claude;
         let mut crew = Crew::with(def);
+        fs::write(crew.project.join("plan.md"), "").unwrap();
         let log_file = crew.project.join("claude-wire.jsonl");
         let log_out = log_file.clone();
         let paths = crew.paths.clone();
@@ -272,7 +273,7 @@ fn skill_runs_in_the_coordinator_session() {
             cmd.current_dir(role.cwd).args(["-c", r#"
                 IFS= read -r init || exit 1
                 id=$(printf '%s\n' "$init" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-                printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{"commands":[{"name":"spike-skill","description":"Claude spike"},{"name":"stop","description":"Clashing skill"}]}}}\n' "$id"
+                printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{"commands":[{"name":"spike-command","description":"Claude spike","source":"user"},{"name":"stop","description":"Clashing command","source":"user"}]}}}\n' "$id"
                 while IFS= read -r line; do
                     printf '%s\n' "$line" >> "$WIRE_LOG"
                     printf '{"type":"result","subtype":"success","result":"claude-ok"}\n'
@@ -282,10 +283,10 @@ fn skill_runs_in_the_coordinator_session() {
         });
 
         let skills = Skills::from_protocol(vec![
-            agents::AgentCommand { name: "spike-skill".into(), about: "Claude spike".into() },
-            agents::AgentCommand { name: "stop".into(), about: "Clashing skill".into() },
+            agents::AgentCommand { name: "spike-command".into(), about: "Claude spike".into(), skill: false },
+            agents::AgentCommand { name: "stop".into(), about: "Clashing command".into(), skill: false },
         ]);
-        let cmd1 = Command::RunCommand { name: "spike-skill".into(), args: "ALPHA BETA".into(), typed: Some("/spike-skill ALPHA BETA".into()) };
+        let cmd1 = Command::RunCommand { name: "spike-command".into(), args: "ALPHA @plan.md".into(), typed: Some("/spike-command ALPHA @plan.md".into()) };
         assert_eq!(tell_stub(&mut crew, cmd1), State::Idle);
         // Live protocol list from running Coordinator driver.
         assert_eq!(crew.runner.as_mut().unwrap().coordinator_skills(), skills);
@@ -293,18 +294,20 @@ fn skill_runs_in_the_coordinator_session() {
         assert_eq!(tell_stub(&mut crew, cmd2), State::Idle);
 
         assert_eq!(non_coord.load(Ordering::Relaxed), 0, "no other role started");
-        assert_eq!(crew.texts(Kind::User), ["/spike-skill ALPHA BETA", "/skill:stop   now"]);
+        assert_eq!(crew.texts(Kind::User), ["/spike-command ALPHA @plan.md", "/skill:stop   now"]);
         assert_eq!(crew.answers(), ["claude-ok", "claude-ok"]);
         let view = View::open(&crew.store, &crew.session).unwrap();
         assert_eq!(view.turns[1].messages[0].text, "/skill:stop   now");
 
         let wire: Vec<serde_json::Value> = fs::read_to_string(&log_file).unwrap()
             .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(wire[0]["message"]["content"], "/spike-skill ALPHA BETA");
+        // What an `@` means stands behind the command.
+        let sent = wire[0]["message"]["content"].as_str().unwrap();
+        assert!(sent.starts_with("/spike-command ALPHA @plan.md\n\n<frag-crew>\nPaths") && sent.contains(&crew.project.join("plan.md").display().to_string()), "{sent}");
         assert_eq!(wire[1]["message"]["content"], "/stop now");
     }
 
-    // 2. Codex (S7): skills/list discovers path; turn/start sends typed skill + text input in Coordinator only.
+    // 2. Codex: skills/list tells the skills; its one command is a review, in Coordinator only.
     {
         let mut def = crew_without_checks(Mode::Auto);
         def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Codex;
@@ -332,9 +335,9 @@ fn skill_runs_in_the_coordinator_session() {
                         *'"method":"thread/name/set"'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
                         *'"method":"thread/backgroundTerminals/list"'*) printf '{"id":%s,"result":{"data":[]}}\n' "$id" ;;
                         *'"method":"skills/list"'*) printf '{"id":%s,"result":{"data":[{"cwd":"%s","skills":[{"name":"spike-skill","description":"Codex spike","path":"%s","scope":"repo","enabled":true}]}]}}\n' "$id" "$PWD" "$SKILL_PATH" ;;
-                        *'"method":"turn/start"'*)
+                        *'"method":"review/start"'*)
                             printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
-                            printf '{"method":"turn/started","params":{"threadId":"codex-coord","turn":{"id":"turn-1"}}}\n'
+                            printf '{"method":"turn/started","params":{"threadId":"codex-coord","turn":{"id":"turn-2","rootTurnId":"turn-1"}}}\n'
                             printf '{"method":"item/completed","params":{"threadId":"codex-coord","item":{"type":"agentMessage","id":"m1","text":"codex-ok"}}}\n'
                             printf '{"method":"turn/completed","params":{"threadId":"codex-coord","turn":{"id":"turn-1","status":"completed","items":[]}}}\n'
                             ;;
@@ -346,24 +349,20 @@ fn skill_runs_in_the_coordinator_session() {
 
         let skills = discover_skills(&crew.paths, AgentKind::Codex, &crew.project);
         assert_eq!(crew.runner.as_mut().unwrap().coordinator_skills(), skills);
-        let cmd = Command::RunCommand { name: "spike-skill".into(), args: "ALPHA BETA".into(), typed: Some("/spike-skill ALPHA BETA".into()) };
+        let cmd = Command::RunCommand { name: "review".into(), args: "ALPHA BETA".into(), typed: Some("/review ALPHA BETA".into()) };
         assert_eq!(tell_stub(&mut crew, cmd), State::Idle);
         // After launch, live skills/list is queried via Codex protocol.
-        assert_eq!(
-            crew.runner.as_mut().unwrap().coordinator_skills(),
-            Skills::from_protocol(vec![agents::AgentCommand { name: "spike-skill".into(), about: "Codex spike".into() }])
-        );
+        let live = crew.runner.as_mut().unwrap().coordinator_skills();
+        assert_eq!(live.list().iter().map(|known| (known.name.as_str(), known.skill)).collect::<Vec<_>>(), [("review", false), ("spike-skill", true)]);
 
         assert_eq!(non_coord.load(Ordering::Relaxed), 0, "no other role started");
-        assert_eq!(crew.texts(Kind::User), ["/spike-skill ALPHA BETA"]);
+        assert_eq!(crew.texts(Kind::User), ["/review ALPHA BETA"]);
         assert_eq!(crew.answers(), ["codex-ok"]);
 
         let wire: Vec<serde_json::Value> = fs::read_to_string(&log_file).unwrap()
             .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        let start = wire.iter().find(|f| f["method"] == "turn/start").expect("turn/start");
-        assert_eq!(start["params"]["input"][0], json!({"type":"skill","name":"spike-skill","path":skill_path}));
-        assert_eq!(start["params"]["input"][1]["type"], "text");
-        assert_eq!(start["params"]["input"][1]["text"], "ALPHA BETA");
+        let start = wire.iter().find(|f| f["method"] == "review/start").expect("review/start");
+        assert_eq!(start["params"]["target"], json!({"type":"custom","instructions":"ALPHA BETA"}));
     }
 
     // 3. Agy (S7): available_commands_update lists commands; session/prompt sends "/name args" in Coordinator only.
@@ -400,7 +399,7 @@ fn skill_runs_in_the_coordinator_session() {
         });
 
         let skills = Skills::from_protocol(vec![
-            agents::AgentCommand { name: "spikeskill".into(), about: "Agy spike".into() },
+            agents::AgentCommand { name: "spikeskill".into(), about: "Agy spike".into(), skill: false },
         ]);
         let cmd = Command::RunCommand { name: "spikeskill".into(), args: "ALPHA BETA".into(), typed: Some("/spikeskill ALPHA BETA".into()) };
         assert_eq!(tell_stub(&mut crew, cmd), State::Idle);
@@ -465,7 +464,7 @@ fn runner_publishes_live_protocol_skills_and_clears_on_close() {
     }
     assert_eq!(db::fate(&crew.store.conn, id).unwrap(), Fate::Applied);
     let published = db::load(&crew.store.conn, &crew.session).unwrap().runtime["coordinator_commands"].clone();
-    assert_eq!(published, json!([{"name":"grill-me","about":"Interview to align on a plan."}, {"name":"notes","about":"Of the project."}]));
+    assert_eq!(published, json!([{"name":"grill-me","about":"Interview to align on a plan."}, {"name":"notes","about":"Of the project.","skill":true}]));
 
     // Ending the Coordinator clears coordinator_commands from runtime_json.
     assert_eq!(crew.tell(Command::Finish), State::Done);

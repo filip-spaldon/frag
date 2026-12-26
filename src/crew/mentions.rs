@@ -1,6 +1,7 @@
 //! What the user names with `@` in a message: a skill, a file or a folder (no drawing).
 
 use super::commands::{Skills, skill_files};
+use super::driver::AgentCommand;
 use crate::config::Paths;
 use crate::model::AgentKind;
 use std::collections::BTreeSet;
@@ -140,8 +141,8 @@ pub fn is_whole(name: &str, entries: &[Entry]) -> bool {
     name.is_empty() || name.ends_with('/') || entries.iter().any(|entry| entry.name.trim_end_matches('/') == name)
 }
 
-/// What the `@` words of `text` mean, for the agent that gets it. None when they name nothing.
-pub fn note(paths: &Paths, agent: AgentKind, cwd: &Path, text: &str) -> Option<String> {
+/// What the `@` words of `text` mean, for the agent that gets it. None when they name nothing. `live`: what that agent says it knows.
+pub fn note(paths: &Paths, agent: AgentKind, cwd: &Path, text: &str, live: &[AgentCommand]) -> Option<String> {
     let words: Vec<_> = words(text).into_iter().filter(|word| !word.open && !word.name.is_empty()).collect();
     if words.is_empty() { return None; }
     // A skill only another agent has is still a text to read.
@@ -161,7 +162,11 @@ pub fn note(paths: &Paths, agent: AgentKind, cwd: &Path, text: &str) -> Option<S
                 files.insert(format!("- {} {}", if data.is_dir() { "folder" } else { "file" }, path.display()));
                 break;
             }
-            // Only the agent knows the skills of its plugins.
+            // Only the agent knows where these are.
+            if live.iter().any(|known| known.skill && known.name == name) {
+                skills.insert(format!("- {name}"));
+                break;
+            }
             let plugin = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
             if line.is_none() && name.split_once(':').is_some_and(|(of, own)| plugin(of) && plugin(own)) {
                 skills.insert(format!("- {name}"));
@@ -178,7 +183,6 @@ pub fn note(paths: &Paths, agent: AgentKind, cwd: &Path, text: &str) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crew::driver::AgentCommand;
 
     fn home() -> (tempfile::TempDir, Paths, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -203,7 +207,7 @@ mod tests {
     #[test]
     fn offers_skills_files_and_folders() {
         let (dir, _, cwd) = home();
-        let skill = |name: &str| AgentCommand { name: name.into(), about: "The\n desktop".into() };
+        let skill = |name: &str| AgentCommand { name: name.into(), about: "The\n desktop".into(), skill: true };
         let skills = Skills::from_protocol(vec![skill("omarchy"), skill("tools:serve"), skill("omarchy")]);
         let offers = |name: &str| {
             let listing = list(folder_of(name), &cwd, dir.path());
@@ -237,7 +241,7 @@ mod tests {
     fn an_agent_is_told_what_the_names_mean() {
         let (dir, paths, cwd) = home();
         let at = |path: &str| dir.path().join(path).display().to_string();
-        let told = |agent, text: &str| note(&paths, agent, &cwd, text);
+        let told = |agent, text: &str| note(&paths, agent, &cwd, text, &[]);
         let all = told(AgentKind::Claude, "Use @omarchy, look at @~/Work and (@src/main.rs:12). @\"~/Work/My Files\" too").unwrap();
         for part in [format!("- omarchy: {}", at(".claude/skills/omarchy/SKILL.md")), format!("- folder {}\n", at("Work")),
             format!("- file {}", at("app/src/main.rs")), format!("- folder {}", at("Work/My Files"))] {
@@ -247,6 +251,10 @@ mod tests {
         assert!(told(AgentKind::Codex, "@omarchy").unwrap().contains(&at(".claude/skills/omarchy/SKILL.md")));
         assert!(told(AgentKind::Claude, "@./omarchy.txt").unwrap().contains(&at("app/./omarchy.txt")));
         assert!(told(AgentKind::Claude, "@tools:serve").unwrap().contains("- tools:serve"));
+        // One that only the running agent knows. Its commands are none.
+        let live = [AgentCommand { name: "docx".into(), skill: true, ..AgentCommand::default() }, AgentCommand { name: "review".into(), ..AgentCommand::default() }];
+        assert!(note(&paths, AgentKind::Claude, &cwd, "make a @docx", &live).unwrap().ends_with("\n- docx"));
+        for text in ["@docx", "@review"] { assert_eq!(note(&paths, AgentKind::Claude, &cwd, text, &live[1..]), None, "{text}"); }
         for text in ["no names", "me@example.com", "@nobody", "@types/node", "@", "@\"~/Work"] { assert_eq!(told(AgentKind::Claude, text), None, "{text}"); }
     }
 }

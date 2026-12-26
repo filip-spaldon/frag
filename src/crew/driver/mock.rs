@@ -217,7 +217,7 @@ impl Driver for MockDriver {
     }
 
     fn commands(&mut self) -> Result<Vec<AgentCommand>> {
-        Ok(self.agents.world().commands.iter().map(|name| AgentCommand { name: name.clone(), about: String::new() }).collect())
+        Ok(self.agents.world().commands.iter().map(|name| AgentCommand { name: name.clone(), ..AgentCommand::default() }).collect())
     }
 
     fn check_command(&mut self, name: &str) -> Result<()> {
@@ -232,7 +232,6 @@ impl Driver for MockDriver {
     }
 
     fn make_room(&mut self) -> Result<()> {
-        ensure!(self.agent != AgentKind::Agy, NO_ROOM);
         self.begin("(make room)".into())
     }
 

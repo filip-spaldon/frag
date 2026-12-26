@@ -274,7 +274,7 @@ impl Runner {
                 if message.trim().is_empty() { notes.push_str("\nThe user sent only images."); }
                 let numbers: Vec<String> = messages.iter().flat_map(db::image_numbers).map(crate::crew::images::mark).collect();
                 if !numbers.is_empty() { let _ = write!(notes, "\nThe attached images are, in this order: {}.", numbers.join(", ")); }
-                if let Some(named) = mentions::note(&self.paths, self.agent(COORDINATOR), self.recorder.cwd(), &message) {
+                if let Some(named) = self.named(self.agent(COORDINATOR), &message) {
                     notes.push('\n');
                     notes.push_str(&named);
                 }
@@ -330,7 +330,7 @@ impl Runner {
         let message = db::message(&self.store.conn, &self.session, Some(id))?;
         let ended: Vec<&str> = self.flow.ended_tasks(id).iter().filter_map(|task| Some(task.split_once(':')?.1)).collect();
         let mut input = prompts::job_input(&self.def.roles[&job.role], &message, &job);
-        let named = mentions::note(&self.paths, self.agent_for(&job.role, Some(id)), self.recorder.cwd(), &format!("{message}\n{}", job.instruction));
+        let named = self.named(self.agent_for(&job.role, Some(id)), &format!("{message}\n{}", job.instruction));
         if let Some(named) = named { let _ = write!(input, "\n\n{named}"); }
         let mut text = noise::crew_note(&input);
         let why = if !ended.is_empty() {
@@ -390,6 +390,12 @@ impl Runner {
             }
             Ok(())
         })
+    }
+
+    /// What the `@` words of a text mean for this agent. The Coordinator's has said what it knows.
+    pub(super) fn named(&self, agent: AgentKind, text: &str) -> Option<String> {
+        let live = self.runtime.coordinator_commands.as_deref().filter(|_| agent == self.agent(COORDINATOR));
+        mentions::note(&self.paths, agent, self.recorder.cwd(), text, live.unwrap_or_default())
     }
 
     /// What frag knows from earlier turns of the same job, or of the Coordinator.

@@ -129,7 +129,7 @@ for raw in sys.stdin:
     if call["type"] == "control_request":
         request = call["request"]
         if request["subtype"] == "stop_task": stop(request["task_id"])
-        out(type="control_response", response=dict(request_id=call["request_id"], subtype="success", response=dict(commands=[dict(name="review", description="")])))
+        out(type="control_response", response=dict(request_id=call["request_id"], subtype="success", response=dict(commands=[dict(name="review", description="", source="project")])))
     elif call["type"] == "user":
         n += 1
         system("init")
@@ -357,7 +357,7 @@ fn review28_5_a_refused_command_leaves_the_process_and_its_tasks() {
 fn review28_5_a_command_refused_by_a_new_process_leaves_no_trace() {
     let mut crew = Crew::with_stub(COORDINATOR, AgentKind::Claude, claude("def turn(n, text): result('Reviewed.')"));
     let title = crew.title();
-    assert!(crew.refused(slash("typo")).contains("unknown Claude slash command"));
+    assert!(crew.refused(slash("typo")).contains("unknown command '/typo'"));
     assert_eq!((crew.title(), crew.texts(Kind::User), crew.open_items()), (title, vec![], vec![]));
     assert!(crew.runner.as_ref().unwrap().roles[COORDINATOR].process.is_some(), "it is there for the next one");
     let runtime = db::load(&crew.store.conn, &crew.session).unwrap().runtime;

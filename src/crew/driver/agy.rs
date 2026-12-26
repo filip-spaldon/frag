@@ -50,6 +50,8 @@ pub(super) struct AgyDriver {
     commands: Vec<AgentCommand>,
     commands_seen: bool,
     room: Room,
+    /// The turn only makes room.
+    makes_room: bool,
     /// For its folders with skills, which its protocol does not list.
     paths: Paths,
     permissions: BTreeMap<RequestId, Permission>,
@@ -111,7 +113,7 @@ impl AgyDriver {
             rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
             preamble: role.prompt.into(),
             active: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
-            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), paths: paths.clone(), permissions: BTreeMap::new(),
+            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), makes_room: false, paths: paths.clone(), permissions: BTreeMap::new(),
             seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
         };
@@ -258,7 +260,7 @@ impl AgyDriver {
                 self.commands_seen = true;
                 self.commands = rows(&update["availableCommands"]).take(MAX_PENDING)
                     .filter_map(|row| row["name"].as_str().map(bare).filter(|name| !name.is_empty() && name.len() <= 256)
-                        .map(|name| AgentCommand { name: name.into(), about: clipped_tail(strings(&row["description"])).into() }))
+                        .map(|name| AgentCommand { name: name.into(), about: clipped_tail(strings(&row["description"])).into(), skill: false }))
                     .collect();
             }
             Some("usage_update") => {
@@ -270,7 +272,7 @@ impl AgyDriver {
             Some("plan") if self.active.is_some() => self.events.push_back(plan(&update["entries"], "content")),
             Some("compaction_update") => match update["status"].as_str() {
                 Some("in_progress") => self.room.begins(),
-                Some("completed") => self.events.push_back(self.room.made()),
+                Some("completed") => { self.makes_room = false; self.events.push_back(self.room.made()); }
                 _ => {}
             },
             Some("tool_call" | "tool_call_update") => self.tool(update),
@@ -425,10 +427,24 @@ impl AgyDriver {
                     ok: (!cut).then_some(false), exit: None, tail: String::new() });
             }
         }
+        // For a room it was asked for Agy sends no news of its own.
+        if std::mem::take(&mut self.makes_room) && !cut && !refused { self.events.push_back(self.room.made()); }
         self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
     }
 
-    fn knows(&self, name: &str) -> bool { self.commands.iter().any(|command| command.name == name) }
+    /// Agy tells its commands soon after its start.
+    fn read_commands(&mut self) -> Result<()> {
+        self.drain_ready()?;
+        // Meanwhile no role gets an answer, and Claude waits four seconds for one.
+        let end = Instant::now() + Duration::from_secs(2);
+        while !self.commands_seen && let Some(item) = self.rpc.child.read_until(end) {
+            match item {
+                Item::Json(frame) => self.frame(frame)?,
+                other => { self.events.extend(child_event(other)); break; }
+            }
+        }
+        Ok(())
+    }
 
     fn skills(&self) -> crate::crew::commands::Found { crate::crew::commands::skill_files(&self.paths, AgentKind::Agy, &self.cwd) }
 
@@ -461,6 +477,7 @@ impl AgyDriver {
         self.overlapping_children = false;
         self.named_child = false;
         self.refused = false;
+        self.makes_room = false;
         self.events.push_back(DriverEvent::TurnStarted);
         Ok(())
     }
@@ -555,29 +572,36 @@ impl Driver for AgyDriver {
     fn commands(&mut self) -> Result<Vec<AgentCommand>> {
         self.drain_ready()?;
         // Until then nobody knows what else there is.
-        if !self.commands_seen { return Ok(self.commands.clone()); }
-        let mut list = self.commands.clone();
-        list.extend(self.skills().into_iter().filter(|(name, _)| !self.knows(name)).map(|(_, (skill, _))| skill));
-        Ok(list)
+        if !self.commands_seen { return Ok(Vec::new()); }
+        let skills = self.skills();
+        // It lists the skills of some folders too. A command of its own with the name of one says something else.
+        let start = |about: &str| about.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect::<String>();
+        let is_skill = |command: &AgentCommand| skills.get(&command.name).is_some_and(|(skill, _)| start(&skill.about) == start(&command.about));
+        let left_out = |name: &str| crate::crew::commands::AGY_LEFT_OUT.contains(&name);
+        let own: Vec<_> = self.commands.iter().filter(|command| !left_out(&command.name) && !is_skill(command)).cloned().collect();
+        Ok(own.into_iter().chain(skills.into_values().map(|(skill, _)| skill)).collect())
     }
 
     fn check_command(&mut self, name: &str) -> Result<()> {
-        self.drain_ready()?;
-        ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid Antigravity command");
-        if self.commands_seen || !self.commands.is_empty() {
-            ensure!(self.knows(name) || self.skills().contains_key(name), "unknown Antigravity command");
-        }
-        Ok(())
+        self.read_commands()?;
+        crate::crew::commands::check(name, &self.commands()?)
     }
 
     fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
         self.check_command(name)?;
-        let text = if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") };
-        let skill = if self.knows(name) { None } else { self.skills().remove(name) };
-        let Some((_, file)) = skill else { return self.prompt(&text, &[]) };
-        let note = format!("The user calls the skill \"{name}\". Read {} first and do what it says.", file.display());
-        self.prompt(&prefaced([&self.preamble, &note], &text), &[])?;
-        self.preamble.clear();
+        self.prompt(&if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") }, &[])
+    }
+
+    fn make_room(&mut self) -> Result<()> {
+        self.read_commands()?;
+        if !self.commands.iter().any(|command| command.name == "compact") {
+            let text = "this version of Antigravity makes room only by itself".into();
+            self.events.extend([DriverEvent::TurnStarted, DriverEvent::TurnDone { text, refused: false, cut: false }]);
+            return Ok(());
+        }
+        self.prompt("/compact", &[])?;
+        self.makes_room = true;
+        self.room.begins();
         Ok(())
     }
 

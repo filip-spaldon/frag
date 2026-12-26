@@ -68,6 +68,11 @@ fn stub(resume: Option<&'static str>) -> Result<AgyDriver> {
     AgyDriver::launch(command, &start_role(&def, resume), RoleServers { program: "/fixture/frag".into() }, &Paths::with_home(Path::new("/fixture")))
 }
 
+fn knows(driver: &mut AgyDriver, names: &[&str]) {
+    let list: Vec<_> = names.iter().map(|name| json!({"name":name,"description":""})).collect();
+    driver.update(&json!({"sessionUpdate":"available_commands_update","availableCommands":list}));
+}
+
 fn frames(name: &str) -> Vec<Value> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew").join(name);
     std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
@@ -227,7 +232,7 @@ fn refusal_ends_turn_and_keeps_reason_for_the_next_prompt() -> Result<()> {
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::TurnDone { refused: true, .. })));
     assert_eq!(echo(&mut driver)["reply"]["result"]["outcome"], json!({"outcome":"selected","optionId":"deny"}));
     // A command of Agy starts with its slash, so the reason waits for the next message.
-    driver.commands = vec![AgentCommand { name: "checks".into(), about: String::new() }];
+    knows(&mut driver, &["checks"]);
     driver.run_command("checks", "all")?;
     assert_eq!(echo(&mut driver)["text"], "/checks all");
     assert!(!end_turn(&mut driver)?);
@@ -339,7 +344,7 @@ fn a_long_answer_keeps_its_end() -> Result<()> {
 #[test]
 fn the_role_text_and_a_refusal_go_out_together() -> Result<()> {
     let mut driver = stub(None)?;
-    driver.commands = vec![AgentCommand { name: "checks".into(), about: String::new() }];
+    knows(&mut driver, &["checks"]);
     driver.run_command("checks", "")?;
     assert_eq!(echo(&mut driver)["text"], "/checks");
     let id = ask(&mut driver, "51", "call_1")?;
@@ -351,36 +356,35 @@ fn the_role_text_and_a_refusal_go_out_together() -> Result<()> {
     Ok(())
 }
 
-/// Agy's protocol lists only its own commands; it finds the skills in its folders by itself, but takes none as a command.
+/// Agy lists its own commands and the skills of some folders. frag adds the other skills, and no skill is a command.
 #[test]
-fn skills_of_the_folders_stay_and_go_out_as_an_instruction() -> Result<()> {
+fn commands_and_skills_are_told_apart() -> Result<()> {
     let home = tempfile::tempdir()?;
     let cwd = home.path().join("app");
     let write = |file: PathBuf, name: &str| {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, format!("---\nname: {name}\ndescription: About {name}\n---\n")).unwrap();
     };
-    let notes = cwd.join(".agents/skills/notes/SKILL.md");
-    write(notes.clone(), "notes");
+    write(cwd.join(".agents/skills/notes/SKILL.md"), "notes");
+    write(home.path().join(".agents/skills/draw/SKILL.md"), "draw");
     write(home.path().join(".agents/skills/plan/SKILL.md"), "plan");
     let mut driver = stub(None)?;
     (driver.paths, driver.cwd) = (Paths::with_home(home.path()), cwd);
-    let names = |driver: &mut AgyDriver| driver.commands().unwrap().into_iter().map(|command| command.name).collect::<Vec<_>>();
+    let names = |driver: &mut AgyDriver| driver.commands().unwrap().into_iter().map(|known| format!("{}{}", if known.skill { "@" } else { "/" }, known.name)).collect::<Vec<_>>();
     assert!(names(&mut driver).is_empty(), "the window reads the folders until Agy has told its commands");
     driver.update(&json!({"sessionUpdate":"available_commands_update","availableCommands":[
-        {"name":"/plan","description":"Agy's own"}, {"name":"compact","description":"Shorter"}, {"name":"/","description":"none"}]}));
-    assert_eq!(names(&mut driver), ["plan", "compact", "notes"]);
+        {"name":"/plan","description":"Agy's own"}, {"name":"draw","description":"About draw"}, {"name":"goal","description":"Until it is done"},
+        {"name":"schedule","description":"Later"}, {"name":"/","description":"none"}]}));
+    // Of two with one name each stays what it is. A goal and a timer do not work in a crew.
+    assert_eq!(names(&mut driver), ["/plan", "@draw", "@notes", "@plan"]);
     assert_eq!(driver.commands()?[0].about, "Agy's own");
 
-    driver.run_command("notes", "all of it")?;
-    let sent = echo(&mut driver)["text"].as_str().unwrap().to_owned();
-    assert!(sent.starts_with("<frag-crew>\nRole brief.\n\n") && sent.contains(&notes.display().to_string()), "{sent}");
-    assert!(sent.ends_with("</frag-crew>\n\n/notes all of it"), "{sent}");
-    end_turn(&mut driver)?;
+    for (name, why) in [("notes", "is a skill: name it with @notes"), ("draw", "is a skill"), ("goal", "unknown command '/goal'"), ("other", "unknown command"), ("/plan", "unknown command")] {
+        assert!(driver.run_command(name, "all of it").unwrap_err().to_string().contains(why), "{name}");
+    }
     driver.run_command("plan", "it")?;
     assert_eq!(echo(&mut driver)["text"], "/plan it");
     end_turn(&mut driver)?;
-    assert!(driver.check_command("other").is_err() && driver.check_command("/plan").is_err());
     Ok(())
 }
 
@@ -578,6 +582,32 @@ fn a_plan_and_the_context_come_as_updates() -> Result<()> {
     driver.frame(update(ROOT, json!({"sessionUpdate":"compaction_update","compactionId":"c","status":"in_progress"})))?;
     driver.frame(update(ROOT, json!({"sessionUpdate":"compaction_update","compactionId":"c","status":"completed"})))?;
     assert_eq!(facts(&mut driver.events), ["server:Done page:Doing phone:Todo", "23000 of Some(1000000)", "Some(23000) to None"]);
-    assert!(driver.make_room().unwrap_err().to_string().contains("cannot ask"));
+    Ok(())
+}
+
+/// Seen with Agy 1.6.4: `/compact` ends its turn without a text and without an update of its own.
+#[test]
+fn agy_makes_room_when_asked() -> Result<()> {
+    let mut driver = stub(None)?;
+    let usage = |used: u64| json!({"sessionUpdate":"usage_update","used":used,"size":1_000_000});
+    driver.update(&usage(83_589));
+    knows(&mut driver, &["compact"]);
+    driver.make_room()?;
+    assert_eq!(echo(&mut driver)["text"], "/compact");
+    // What it read and wrote for the summary is no measure of what is left.
+    driver.update(&usage(85_916));
+    end_turn(&mut driver)?;
+    assert_eq!(facts(&mut driver.events), ["83589 of Some(1000000)", "85916 of Some(1000000)", "Some(83589) to None"]);
+    // The next turn is none of that kind, and one that was stopped made no room.
+    prompt(&mut driver)?;
+    end_turn(&mut driver)?;
+    driver.make_room()?;
+    driver.interrupt()?;
+    end_turn(&mut driver)?;
+    assert!(facts(&mut driver.events).is_empty());
+    knows(&mut driver, &["plan"]);
+    // One that cannot do it says so, and its process stays.
+    driver.make_room()?;
+    assert!(driver.active.is_none() && driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { text, .. } if text.contains("only by itself"))));
     Ok(())
 }

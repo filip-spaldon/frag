@@ -813,6 +813,73 @@ fn a_plan_and_the_context_are_those_of_the_role() -> Result<()> {
     Ok(())
 }
 
+/// Seen with codex-cli 0.180.0: the reviewer has a turn of its own inside the review, on the same thread.
+#[test]
+fn a_review_is_a_turn_with_another_one_inside() -> Result<()> {
+    let mut driver = replay()?;
+    driver.run_command("review", "")?;
+    let asked = sent(&mut driver);
+    assert_eq!((&asked["method"], &asked["params"]), (&json!("review/start"), &json!({"threadId":"role-thread","target":{"type":"uncommittedChanges"}})));
+    driver.frame(json!({"id":asked["id"],"result":{"turn":{"id":"review","status":"inProgress"},"reviewThreadId":"role-thread"}}))?;
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"inner","rootTurnId":"review"}}}))?;
+    // A question of the reviewer can name either turn.
+    for (id, turn) in [(7, "inner"), (8, "review")] {
+        let mut request = command_request(id, "role-thread");
+        request["params"]["turnId"] = json!(turn);
+        driver.frame(request)?;
+    }
+    assert_eq!(requests(&driver).len(), 2);
+    driver.frame(json!({"method":"item/completed","params":{"threadId":"role-thread","turnId":"review","item":{"type":"exitedReviewMode","id":"e","review":"No findings."}}}))?;
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"inner","status":"completed"}}}))?;
+    assert!(driver.turn.is_some());
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"review","rootTurnId":"review","status":"completed"}}}))?;
+    let ends: Vec<_> = driver.events.iter().filter_map(|event| if let DriverEvent::TurnDone { text, cut, .. } = event { Some((text.as_str(), *cut)) } else { None }).collect();
+    assert_eq!(ends, [("No findings.", false)]);
+
+    driver.run_command("review", "only lib.rs")?;
+    let asked = std::iter::from_fn(|| Some(sent(&mut driver))).find(|frame| frame["method"] == "review/start").unwrap();
+    assert_eq!(asked["params"]["target"], json!({"type":"custom","instructions":"only lib.rs"}));
+    Ok(())
+}
+
+#[test]
+fn a_review_does_not_run_with_the_limits_of_another_mode() -> Result<()> {
+    let mut driver = replay()?;
+    for (mode, why) in [(Mode::Plan, "the mode has changed"), (Mode::Ask, "without asking"), (Mode::Edits, "without asking")] {
+        driver.set_mode(mode)?;
+        // Before anything of a turn begins.
+        assert!(driver.check_command("review").unwrap_err().to_string().contains(why));
+    }
+    driver.set_mode(Mode::Auto)?;
+    driver.check_command("review")
+}
+
+/// Codex refuses to interrupt the review itself: "expected active turn id review but found inner".
+#[test]
+fn a_stop_ends_the_reviewer() -> Result<()> {
+    for early in [false, true] {
+        let mut driver = replay()?;
+        driver.run_command("review", "")?;
+        let asked = sent(&mut driver);
+        driver.frame(json!({"id":asked["id"],"result":{"turn":{"id":"review"}}}))?;
+        if early {
+            driver.interrupt()?;
+            let first = sent(&mut driver);
+            assert_eq!(first["params"]["turnId"], "review");
+            driver.frame(json!({"id":first["id"],"error":{"code":-32600,"message":"no active turn"}}))?;
+        }
+        driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"inner","rootTurnId":"review"}}}))?;
+        if !early { driver.interrupt()?; }
+        let stop = sent(&mut driver);
+        assert_eq!((&stop["method"], &stop["params"]["turnId"]), (&json!("turn/interrupt"), &json!("inner")), "{early}");
+        driver.frame(json!({"id":stop["id"],"result":{}}))?;
+        driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"review","status":"interrupted"}}}))?;
+        assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { cut: true, .. })));
+        assert!(!driver.events.iter().any(|event| matches!(event, DriverEvent::ProtocolError(_) | DriverEvent::Exited { .. })));
+    }
+    Ok(())
+}
+
 #[test]
 fn codex_makes_room_in_a_turn_of_its_own() -> Result<()> {
     let mut driver = replay()?;

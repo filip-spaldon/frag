@@ -201,6 +201,8 @@ thread again updates the answer.
   (user and assistant text). A database without a filled `-wal` or `-journal` is read as immutable, so
   SQLite makes no files beside it; when it changes meanwhile, the next scan reads it again. Per-conversation title, workspace URIs and the internal flag come
   from the source cache; internal conversations are skipped.
+- **How it was started** stands in the conversation itself, a protobuf in `trajectory_metadata_blob`: field 25 is 2 for `agy -p` and 1 for a window or
+  ACP (stored as source `print`, so §13 hides it as `one-shot`), and field 17 is the depth of a subagent's conversation, which is skipped.
 - **Rewind**: Agy reuses step indices after a rewind, so ingest reconciles the conversation
   snapshot by replacing the diverging tail.
 - **Sign-in over SSH**: with `SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY` set, Agy keeps its sign-in in a file of its own and does not look in
@@ -488,8 +490,8 @@ OpenCode import (`~/opencode-work/session-import-pilot/revise_imports.py`) and l
 
 | Reason | Rule |
 |---|---|
-| `subagent` | the first user message starts with `You are a subagent spawned by another session` (OpenCode subagents on Claude). Claude `subagents/` transcripts and Codex subagent/guardian rollouts are not ingested at all. |
-| `one-shot` | Codex `source: exec`, or Claude `entrypoint: sdk-cli` (`claude -p`) with at most one request. IDE plugins also run as `sdk-cli`, with many requests. |
+| `subagent` | the first user message starts with `You are a subagent spawned by another session` (OpenCode subagents on Claude). Claude `subagents/` transcripts and Codex subagent/guardian rollouts and Agy subagent conversations are not ingested at all. |
+| `one-shot` | Codex `source: exec`, Agy `agy -p` (§8.3), or Claude `entrypoint: sdk-cli` (`claude -p`) with at most one request. IDE plugins also run as `sdk-cli`, with many requests. |
 | `no-task` | no request: only settings commands (`/model`, `/effort`, `/login`, `/resume`, `/help`, ...), greetings, or nothing |
 | `smoke-test` | every request matches `^(reply\|respond\|answer) with (exactly\|just)` |
 | `no-reply` | no tool call except planning tools (`Skill`, `ToolSearch`, `TaskCreate`, `TaskUpdate`, `ExitPlanMode`, `update_plan`) and no reply longer than 60 characters |

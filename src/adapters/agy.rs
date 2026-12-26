@@ -33,6 +33,19 @@ struct SideConversation {
     boundary: Option<i64>,
 }
 
+/// How the conversation came to be, from its own metadata.
+struct Start {
+    /// `agy -p` (field 25 is 2; 1 is a window or ACP).
+    print: bool,
+    /// Another conversation started it (field 17, the depth below that one).
+    subagent: bool,
+}
+
+fn start(db: &Connection) -> Option<Start> {
+    let data: Vec<u8> = db.query_row("SELECT data FROM trajectory_metadata_blob LIMIT 1", [], |r| r.get(0)).ok()?;
+    Some(Start { print: number(&data, 25) == Some(2), subagent: number(&data, 17).is_some_and(|depth| depth > 0) })
+}
+
 fn trajectory_type(db: &Connection, id: &str) -> Option<i64> {
     db.query_row(
         "SELECT trajectory_type FROM trajectory_meta WHERE cascade_id = ?1",
@@ -179,6 +192,10 @@ impl AgyAdapter {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+        }
+        if let Some(start) = start(&db) {
+            out.meta.is_subagent |= start.subagent;
+            out.meta.source = start.print.then(|| "print".into());
         }
         let unsupported: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM steps WHERE step_type IN (14, 15) AND step_format <> 0)",
@@ -614,6 +631,26 @@ mod tests {
         db.execute("DELETE FROM steps WHERE step_type=101", []).unwrap();
         db.execute("DELETE FROM trajectory_meta", []).unwrap();
         assert!(AgyAdapter::new(dir.path().into()).parse(&path, 0).unwrap().retry);
+    }
+
+    #[test]
+    fn a_conversation_tells_how_it_was_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e2223761-ef31-45c1-bc66-4b018b633233.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);
+            CREATE TABLE trajectory_metadata_blob(id TEXT, data BLOB);").unwrap();
+        db.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', x'')", []).unwrap();
+        // Field 25 (how) and field 17 (depth) as varints, after the folder.
+        for (tail, source, subagent) in [
+            (&[0xc8, 1, 1][..], None, false), (&[0xc8, 1, 2], Some("print"), false), (&[0x88, 1, 1, 0xc8, 1, 1], None, true), (&[], None, false),
+        ] {
+            let mut data = message(7, b"file:///app");
+            data.extend(tail);
+            db.execute("UPDATE trajectory_metadata_blob SET data=?1", [data]).unwrap();
+            let meta = AgyAdapter::new(dir.path().into()).parse(&path, 0).unwrap().meta;
+            assert_eq!((meta.source.as_deref(), meta.is_subagent), (source, subagent), "{tail:?}");
+        }
     }
 
     #[test]

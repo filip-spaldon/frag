@@ -129,6 +129,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - A message the Coordinator never got, for example because its agent had to be signed in first, comes with your next one, and so do results of jobs. Before,
   a "go on" after signing in reached it alone.
 - The tokens of a Claude role no longer count its earlier work again after its session was resumed.
+- One-off runs of Agy (`agy -p`) no longer stand in the list, like those of Claude and Codex, and neither do conversations of its subagents.
 - CI runs on pushes to `dev` and by hand, and a newer push cancels the older run.
 
 ## v0.10.0-beta.1 (2026-12-16)

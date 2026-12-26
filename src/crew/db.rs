@@ -739,6 +739,8 @@ pub enum Command {
         typed: Option<String>,
     },
     StopTask { role: String, task: TaskId },
+    /// Starts the Coordinator's agent without a message, so that it tells its commands. Not while the crew works.
+    Wake,
     /// Lets the agent of a role that rests sum up its session.
     MakeRoom { role: String },
     /// The same for every role that has a session, one after another.

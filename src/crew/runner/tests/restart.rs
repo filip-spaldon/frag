@@ -407,6 +407,9 @@ fn continues_an_ordinary_session_as_a_crew() {
         crew.say("and on");
         let sent = crew.agents.sent(COORDINATOR);
         assert_eq!(sent[1], "and on");
+        // Only what the Coordinator made itself is the crew's.
+        let natives = crew.runner.as_ref().unwrap().runtime.natives.clone().unwrap();
+        assert_eq!(natives.len(), usize::from(!same), "{natives:?}");
         let resume = crew.agents.world().started[0].resume.clone();
         if same {
             assert_eq!((resume.as_deref(), sent[0].as_str()), (Some(NATIVE), "go on"));

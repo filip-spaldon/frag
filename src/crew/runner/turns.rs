@@ -427,6 +427,7 @@ impl Runner {
     fn send(&mut self, role: &str) -> Result<()> {
         let Some(Live { process: Some(process), turn: Some(turn), task_wakeup, .. }) = self.roles.get_mut(role) else { bail!("the agent of {role} does not run") };
         *task_wakeup = None;
+        process.unused = false;
         let todo = &turn.todo;
         if todo.is_room() { return process.driver.make_room(); }
         if let Some(command) = todo.info.get("command") {
@@ -518,7 +519,7 @@ impl Runner {
         let mut driver = match resumed { Some(driver) => driver, None => start(None)? };
         let native = driver.native_id().context("the agent gave no session id")?.to_owned();
         let commands = (role == COORDINATOR).then(|| driver.commands().ok()).flatten().filter(|list| !list.is_empty());
-        let process = Process { driver, id, agent: def.agent, alternate_job };
+        let process = Process { driver, id, agent: def.agent, alternate_job, unused: is_new };
         self.atomic(|this| {
             if role == COORDINATOR { this.runtime.coordinator_commands = commands; }
             let text = this.introduce(role, &native, is_new, turn, &process)?;
@@ -543,8 +544,10 @@ impl Runner {
                 let before: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM segments g JOIN crews c ON c.session_id=g.session_id
                     WHERE g.session_id=?1 AND COALESCE(g.started_at,g.last_activity_at,0)<c.created_at)", [session], |row| row.get(0))?;
                 let link = open::link_native(&self.store, session, agent, native, false)?;
+                self.runtime.natives.get_or_insert_default().insert(segment_id(agent, native));
                 before.then_some(link)
-            } else if open::current(&self.paths, &self.store, session, agent)?.is_some_and(|known| known.native_id == native && known.news) {
+            } else if self.runtime.prefaces.get(role).is_none_or(|text| !text.contains("[frag:"))
+                && open::by_id(&self.paths, &self.store, session, agent, native)?.is_some_and(|known| known.news) {
                 Some(open::link_native(&self.store, session, agent, native, true)?)
             } else {
                 None
@@ -583,8 +586,11 @@ impl Runner {
             live.read_ahead();
             let told: Vec<_> = std::mem::take(&mut live.events).into_iter()
                 .filter(|event| matches!(event, DriverEvent::Runs { .. } | DriverEvent::TaskFinished { .. } | DriverEvent::CommandEnd { .. })).collect();
-            let ended = live.process.take().map_or(Ok(()), |process| process.driver.shutdown());
+            let process = live.process.take();
+            let unused = process.as_ref().is_some_and(|process| process.unused && process.alternate_job.is_none());
+            let ended = process.map_or(Ok(()), |process| process.driver.shutdown());
             this.atomic(|this| {
+                if unused { db::set_native(&this.store.conn, &this.session, &role, None)?; }
                 if role == COORDINATOR { this.runtime.coordinator_commands = None; }
                 if let Err(error) = ended { this.event(Entry::new(Kind::Error, &format!("{error:#}")).role(&role))?; }
                 for event in told { this.heard(&role, event)?; }

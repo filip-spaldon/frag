@@ -715,7 +715,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                                 _ if s.stays_here() => Span::styled("not shared here", theme::dim()),
                                 _ => Span::styled("team", theme::ok()),
                             }),
-                            WsCol::Agent => Cell::from(Line::from(theme::agent_letters(&s.chain, app.crews.contains_key(&s.id)))),
+                            WsCol::Agent => Cell::from(Line::from(app.lives_in(&s.id))),
                             WsCol::LastActive => Cell::from(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)),
                         })
                         .collect();

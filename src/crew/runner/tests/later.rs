@@ -266,3 +266,43 @@ fn a_command_for_every_agent_is_its_own_or_a_message() {
     assert_eq!(crew.texts(Kind::User)[1], "/review the parser");
     assert!(crew.refused(run("other")).contains("unknown mock command"));
 }
+
+/// Its commands are known before the first message, and nothing of that start stays behind.
+#[test]
+fn the_coordinators_agent_starts_without_a_message() {
+    let mut crew = Crew::new();
+    crew.agents.world().commands = vec!["init".into()];
+    let started = |crew: &Crew| crew.agents.world().started.iter().map(|start| start.resume.clone()).collect::<Vec<_>>();
+    let known = |crew: &Crew| db::load(&crew.store.conn, &crew.session).unwrap().runtime["coordinator_commands"][0]["name"].clone();
+    let native = |crew: &Crew| db::native(&crew.store.conn, &crew.session, COORDINATOR).unwrap();
+    assert_eq!(crew.tell(Command::Wake), State::Idle);
+    assert_eq!((started(&crew), known(&crew)), (vec![None], json!("init")));
+    assert!(crew.agents.sent(COORDINATOR).is_empty() && crew.events(Kind::Turn).is_empty());
+    crew.tell(Command::Wake);
+    assert_eq!(started(&crew).len(), 1, "it runs");
+    assert!(crew.refused(Command::MakeRoom { role: COORDINATOR.into() }).contains("has not worked yet"));
+    // Without a message there is no session to go on with.
+    crew.runner.as_mut().unwrap().leave().unwrap();
+    assert_eq!((native(&crew), known(&crew)), (None, json!(null)));
+    crew.restore();
+    crew.tell(Command::Wake);
+    crew.agents.turn(COORDINATOR, [done("Hello.")]);
+    crew.say("hello");
+    assert_eq!((started(&crew), crew.answers()), (vec![None, None], vec!["Hello.".to_owned()]));
+    assert!(crew.texts(Kind::Notice).is_empty() && crew.texts(Kind::Error).is_empty());
+    // One with a message goes on.
+    let own = native(&crew);
+    crew.restore();
+    crew.tell(Command::Wake);
+    assert_eq!((started(&crew)[2].clone(), native(&crew)), (own.clone(), own));
+    // Another agent starts at once.
+    let mut role = crew.runner.as_ref().unwrap().def.roles[COORDINATOR].clone();
+    role.agent = AgentKind::Codex;
+    crew.agents.world().commands = vec!["review".into()];
+    assert_eq!(crew.tell(Command::SetRole { name: COORDINATOR.into(), role: Some(role) }), State::Idle);
+    assert_eq!((started(&crew).len(), started(&crew)[3].clone(), known(&crew)), (4, None, json!("review")));
+    // A paused crew stays as it is.
+    crew.tell(Command::Finish);
+    crew.tell(Command::Wake);
+    assert_eq!(started(&crew).len(), 5, "an ended crew can go on, so its list is full too");
+}

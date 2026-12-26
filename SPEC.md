@@ -556,8 +556,8 @@ fields scroll horizontally. Screen actions take precedence over editing keys.
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
 Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title, then what runs there, see State below; a long state gets shorter when the title
-needs the room), Agents (who has a native session of it, one letter each in a place of its own: `C` Claude, `X` Codex, `A` Agy,
-`W` a crew), Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
+needs the room), Agents (who has a native session of its own in it, one letter each in a place of its own: `C` Claude, `X` Codex, `A` Agy,
+`W` a crew; the sessions a crew's Coordinator made are the crew's and give their agent no letter), Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
 markers, shown as `22k` or `<1k`), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
@@ -587,7 +587,10 @@ shows a hidden session for good.
 
 **Open dialog** (`enter` on a session, in the list, the search or Detail). The title and, on the
 right, the folder and branch; one row per enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
-`· gets what changed since`, and the state of an agent that runs it); a row for a crew; an optional message. The agent used last is
+`· gets what changed since`, and the state of an agent that runs it); a row for a crew; an optional message. A session that the crew's Coordinator made is no session of that
+agent here (`store::made_by_crew`): the Crew row goes on with it, and the agent starts a new one with a handoff. The user's own session, from
+before the crew or beside it, stays the agent's, and gets as news what the crew did since. The runner notes which sessions its Coordinator
+made (`natives` in its saved state); in a crew of an earlier version it is each one that began during a turn of the Coordinator. The agent used last is
 preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on a
 row goes to the message (other letters or a paste there say so). In the folder, `tab` completes the name: as much as all that fit share,
 then one after the other (`shift+tab` back), and `/` goes into the chosen one; the names stand below the field, without hidden ones
@@ -1625,7 +1628,10 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   - Agy: the commands of its protocol but `goal` (jobs begin when the Coordinator's turn ends, which a goal puts off) and `schedule` (nobody hears a timer between
     two turns). One that has the name and the description of a skill in a folder is that skill. Skills it does not list are added from the folders.
 
-  While the agent does not run, the list has a line that says so, and a typed `/name` starts it: the driver then takes or refuses it.
+  They are known only while the agent runs. So the first `/` starts it when the crew rests (`Command::Wake`: no message, no turn, no quota), and
+  so does giving the Coordinator another agent in `/roles`; the list says meanwhile that they are loading. Nothing starts while the crew works, is paused
+  or was stopped (its process would go on with the work); there the list says that they show once the agent runs. A start that fails is told once and tried again with
+  the next list. A new native session that ends without a message is forgotten: the next start makes another one. A typed `/name` starts the agent too, and the driver then takes or refuses it.
   A command (`RunCommand`) runs only in the Coordinator's session. The user's message stays in the crew log (`Kind::User`) exactly as typed; what its `@` words mean
   stands behind the arguments. A list longer than its place says which rows it shows. A command does not wait: it is refused, with the reason, while a role works (also in a turn it began itself), a job waits, the Coordinator's quota
   is used up, or the Coordinator has to start again and still has background tasks. frag starts the Coordinator if needed

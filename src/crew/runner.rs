@@ -22,7 +22,7 @@ use crate::config::{Config, Paths};
 use crate::launch::{ActiveSessionLock, PLACEHOLDER_TITLE};
 use crate::memory::privacy::Scrubber;
 use crate::model::{AgentKind, now_ms};
-use crate::store::Store;
+use crate::store::{Store, made_by_crew, segment_id};
 use crate::{open, sync, workspace};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,9 @@ struct Runtime {
     goal: Option<super::later::Goal>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     timers: Vec<super::later::Timer>,
+    /// The segments of the native sessions that the Coordinator made (`store::made_by_crew` reads this).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    natives: Option<BTreeSet<String>>,
 }
 
 pub struct Runner {
@@ -166,6 +169,8 @@ struct Process {
     agent: AgentKind,
     alternate_job: Option<JobId>,
     id: String,
+    /// Its session is new and has got no message, so there is nothing to go on with.
+    unused: bool,
 }
 
 impl Live {
@@ -291,8 +296,13 @@ impl Runner {
     fn build(store: Store, paths: &Paths, cfg: &Config, session: String, saved: db::Saved, locks: [ActiveSessionLock; 2]) -> Result<Self> {
         let db::Saved { state, def, flow, recorder, runtime } = saved;
         let closed = crate::fs_safe::closed_places(paths, recorder.project());
+        let mut runtime: Runtime = serde_json::from_value(runtime)?;
+        if runtime.natives.is_none() {
+            let sql = format!("SELECT g.id FROM segments g WHERE g.session_id=?1 AND {}", made_by_crew("g"));
+            runtime.natives = Some(store.conn.prepare(&sql)?.query_map([&session], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?);
+        }
         Ok(Self { store, paths: paths.clone(), session, def, flow, recorder, closed, roles: BTreeMap::new(),
-            runtime: serde_json::from_value(runtime)?, effects: Vec::new(), command: None, recorder_dirty: false,
+            runtime, effects: Vec::new(), command: None, recorder_dirty: false,
             #[cfg(test)]
             cut_after: None,
             #[cfg(test)]

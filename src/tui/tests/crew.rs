@@ -76,6 +76,8 @@ impl Crew {
         loop {
             if let Some((id, command)) = db::take(&self.runner.conn, &self.sid).unwrap() {
                 db::finish(&self.runner.conn, id, &Ok(())).unwrap();
+                // The list of commands sends it by itself.
+                if command == Command::Wake { continue; }
                 return command;
             }
             assert!(Instant::now() < end, "nothing was sent: {:?}", self.f.app.msg.as_ref().map(|m| &m.text));
@@ -99,7 +101,10 @@ impl Crew {
         std::thread::sleep(Duration::from_millis(100));
         look(&mut self.f.app);
         assert!(self.f.app.pending.is_none());
-        assert_eq!(db::take(&self.runner.conn, &self.sid).unwrap(), None);
+        while let Some((id, command)) = db::take(&self.runner.conn, &self.sid).unwrap() {
+            assert_eq!(command, Command::Wake);
+            db::finish(&self.runner.conn, id, &Ok(())).unwrap();
+        }
     }
 }
 
@@ -1725,6 +1730,59 @@ fn what_is_written_stays_when_the_window_is_left() {
     assert_eq!(c.told(), Command::Message("half a thought".into()));
 }
 
+/// The Coordinator's agent need not have worked for its commands to stand in the list (asked for on 2026-12-26).
+#[test]
+fn the_first_slash_loads_the_commands_of_the_agent() {
+    fn taken(c: &mut Crew) -> Option<(i64, Command)> {
+        let end = Instant::now() + Duration::from_secs(2);
+        while c.f.app.crew_calls.under_way > 0 && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)); look(&mut c.f.app); }
+        db::take(&c.runner.conn, &c.sid).unwrap()
+    }
+    let mut c = crew();
+    c.press('/');
+    let (id, command) = taken(&mut c).unwrap();
+    assert_eq!(command, Command::Wake);
+    for (w, h) in [(120, 30), (80, 24), (60, 16), (50, 30)] {
+        let out = c.see(w, h);
+        assert!(out.contains("loading Claude's own…"), "{w}x{h}: {out}");
+    }
+    assert!(c.see(160, 8).contains("/mode"));
+    type_str(&mut c.f.app, "re");
+    let out = c.see(80, 24);
+    assert!(out.contains("loading Claude's own commands… · @ lists the skills"), "{out}");
+    // Once, however much is typed.
+    assert_eq!(taken(&mut c), None);
+    // What came to nothing gives nothing back into the line, and is tried again with the next list.
+    db::finish(&c.runner.conn, id, &Err(anyhow::anyhow!("not logged in"))).unwrap();
+    look(&mut c.f.app);
+    let out = c.see(80, 24);
+    assert!(out.contains("not logged in") && !out.contains("loading") && line(&c) == "/re", "{out}");
+    assert_eq!(taken(&mut c), None);
+    for _ in 0..3 { c.key(KeyCode::Backspace); }
+    c.press('/');
+    let (id, _) = taken(&mut c).unwrap();
+    db::finish(&c.runner.conn, id, &Ok(())).unwrap();
+    save(&c, None, json!({"coordinator_commands": [{"name": "grill", "about": "Ask it first"}]}));
+    look(&mut c.f.app);
+    let out = c.see(120, 40);
+    assert!(out.contains("of 15 · ↑↓") && !out.contains("loading") && !out.contains("once it runs"), "{out}");
+    type_str(&mut c.f.app, "gr");
+    assert!(c.see(120, 40).contains("/grill"));
+    for _ in 0..3 { c.key(KeyCode::Backspace); }
+    c.press('/');
+    assert_eq!(taken(&mut c), None, "it runs");
+    // Nothing starts beside work, and the process of a crew that was stopped would go on with it.
+    for state in [db::State::Works, db::State::Paused] {
+        c.key(KeyCode::Backspace);
+        save(&c, None, json!({}));
+        crew_does(&mut c.f.app, &c.sid.clone(), state);
+        look(&mut c.f.app);
+        c.press('/');
+        assert_eq!(taken(&mut c), None, "{state:?}");
+        assert!(c.see(80, 24).contains("Claude's own once it runs"));
+    }
+}
+
 #[test]
 fn slash_menu_navigation_completion_and_frag_commands() {
     let mut c = crew();
@@ -1739,13 +1797,13 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     let out = c.see(80, 24);
     let pos = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("missing {needle}: {out}"));
     assert!(pos("/mode") < pos("/roles") && pos("/roles") < pos("/changes") && pos("/changes") < pos("/goal"), "{out}");
-    assert!(!out.contains("/stop") && out.contains("1–9 of 14 · ↑↓ or type on · Claude's own once it runs"), "{out}");
+    assert!(!out.contains("/stop") && out.contains("1–9 of 14 · loading Claude's own… · ↑↓ or type on"), "{out}");
     for _ in 0..13 { c.key(KeyCode::Down); }
     let out = c.see(80, 24);
     assert!(out.contains("❯ /stop") && out.matches("/review").count() == 1, "{out}");
     type_str(&mut c.f.app, "re");
     let out = c.see(80, 24);
-    assert!(out.contains("/rename") && out.contains("Claude's own commands show here once it runs · @ lists the skills"), "{out}");
+    assert!(out.contains("/rename") && out.contains("loading Claude's own commands… · @ lists the skills"), "{out}");
     for _ in 0..2 { c.key(KeyCode::Backspace); }
 
     // Renders cleanly at 50x30 and 160x8.

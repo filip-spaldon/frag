@@ -5,7 +5,7 @@ use crate::config::{Config, Paths};
 use crate::herdr::{Herdr, PaneAgent, Started};
 use crate::host::{self, HostInfo};
 use crate::model::{AgentKind, now_ms};
-use crate::store::{SharedSessionCacheRow, Store, new_session_id, segment_id};
+use crate::store::{SharedSessionCacheRow, Store, made_by_crew, new_session_id, segment_id};
 use crate::teammate::{self, Teammate};
 use crate::{launch, noise, private_start, running, setup, sync, workspace};
 use anyhow::{Context, Result, bail};
@@ -50,25 +50,29 @@ pub struct Native {
     pub cwd: String,
     pub turns: i64,
     pub last_activity_at: Option<i64>,
-    /// Another agent worked since.
+    /// Another agent, or a crew, worked since.
     pub news: bool,
     /// Its transcript is outside the transcript folders of now: another account wrote it.
     pub foreign: bool,
 }
 
-/// The newest segment of the agent, when its native file is still there.
-pub fn current(paths: &Paths, store: &Store, session: &str, agent: AgentKind) -> Result<Option<Native>> {
-    let row: Option<(String, String, Native)> = store.conn.query_row(
-        "SELECT g.transcript_path, g.id, g.native_id, g.cwd, g.turns, g.last_activity_at,
-                EXISTS (SELECT 1 FROM segments o WHERE o.session_id=g.session_id AND o.agent<>g.agent
+/// The newest segment of the agent that is not the work of a crew, when its native file is still there.
+pub fn current(paths: &Paths, store: &Store, session: &str, agent: AgentKind) -> Result<Option<Native>> { find(paths, store, session, agent, None) }
+
+/// The segment with this native id, also one that a crew made.
+pub fn by_id(paths: &Paths, store: &Store, session: &str, agent: AgentKind, native: &str) -> Result<Option<Native>> { find(paths, store, session, agent, Some(native)) }
+
+fn find(paths: &Paths, store: &Store, session: &str, agent: AgentKind, native: Option<&str>) -> Result<Option<Native>> {
+    let sql = format!(
+        "SELECT g.transcript_path, g.native_id, g.cwd, g.turns, g.last_activity_at,
+                EXISTS (SELECT 1 FROM segments o WHERE o.session_id=g.session_id AND o.id<>g.id AND (o.agent<>g.agent OR {1}<>{0})
                         AND COALESCE(o.last_activity_at, o.started_at, 0) > COALESCE(g.last_activity_at, g.started_at, 0))
-         FROM segments g WHERE g.session_id=?1 AND g.agent=?2 ORDER BY g.position DESC LIMIT 1",
-        [session, agent.as_str()],
-        |r| Ok((r.get(0)?, r.get(1)?, Native {
-            native_id: r.get(2)?, cwd: r.get(3)?, turns: r.get(4)?, last_activity_at: r.get(5)?, news: r.get(6)?, foreign: false,
-        })),
-    ).optional()?;
-    Ok(row.filter(|(file, _, _)| Path::new(file).exists()).map(|(file, _, mut native)| {
+         FROM segments g WHERE g.session_id=?1 AND g.agent=?2 AND CASE WHEN ?3 IS NULL THEN NOT {0} ELSE g.native_id=?3 END
+         ORDER BY g.position DESC LIMIT 1", made_by_crew("g"), made_by_crew("o"));
+    let row: Option<(String, Native)> = store.conn.query_row(&sql, params![session, agent.as_str(), native], |r| Ok((r.get(0)?, Native {
+        native_id: r.get(1)?, cwd: r.get(2)?, turns: r.get(3)?, last_activity_at: r.get(4)?, news: r.get(5)?, foreign: false,
+    }))).optional()?;
+    Ok(row.filter(|(file, _)| Path::new(file).exists()).map(|(file, mut native)| {
         native.foreign = !crate::homes::in_account(paths, agent, Path::new(&file));
         native
     }))

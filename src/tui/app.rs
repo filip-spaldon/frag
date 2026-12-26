@@ -186,7 +186,7 @@ fn remote_turn_kind(role: &str) -> ItemKind {
 }
 
 /// Sorts unified list rows; ties keep the most recently active first.
-pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx, crews: &HashMap<String, String>) {
+pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx, crews: &HashMap<String, String>, agents: &HashMap<String, Vec<AgentKind>>) {
     let active = |r: &ListRow| match r {
         ListRow::Local(session) => session.last_activity_at.unwrap_or(session.updated_at),
         ListRow::Remote(snap) => snap.updated_at,
@@ -197,7 +197,7 @@ pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx, crews: &HashM
             (SortCol::Session, ListRow::Remote(snap)) => snap.title.to_lowercase(),
             (SortCol::Hidden, ListRow::Local(session)) => theme::hidden_label(session.hidden.as_deref().unwrap_or("")).to_lowercase(),
             (SortCol::Hidden, ListRow::Remote(_)) => String::new(),
-            (SortCol::Agent, ListRow::Local(session)) => agents_key(session, crews),
+            (SortCol::Agent, ListRow::Local(session)) => agents_key(session, crews, agents),
             (SortCol::Agent, ListRow::Remote(snap)) => snap.shared_by.to_lowercase(),
             (SortCol::Folder, ListRow::Local(session)) => cli::home_rel(&ctx.paths, &session.cwd).to_lowercase(),
             (SortCol::Folder, ListRow::Remote(_)) => String::new(),
@@ -236,19 +236,20 @@ pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx, crews: &HashM
 }
 
 /// Sessions of the same agents stand together: Claude's first, one with a crew after those without.
-fn agents_key(session: &SessionRow, crews: &HashMap<String, String>) -> String {
-    let used = AgentKind::ALL.iter().filter(|agent| session.chain.contains(agent)).map(|agent| agent.index().to_string());
+fn agents_key(session: &SessionRow, crews: &HashMap<String, String>, agents: &HashMap<String, Vec<AgentKind>>) -> String {
+    let own = agents.get(&session.id);
+    let used = AgentKind::ALL.iter().filter(|agent| own.is_some_and(|own| own.contains(agent))).map(|agent| agent.index().to_string());
     used.chain(crews.contains_key(&session.id).then(|| "9".to_string())).collect()
 }
 
 /// Sorts the session list; ties keep the most recently active first.
-fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx, crews: &HashMap<String, String>) {
+fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx, crews: &HashMap<String, String>, agents: &HashMap<String, Vec<AgentKind>>) {
     let active = |s: &SessionRow| s.last_activity_at.unwrap_or(s.updated_at);
     let text = |s: &SessionRow| -> String {
         match sort.col {
             SortCol::Session => s.title.to_lowercase(),
             SortCol::Hidden => theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_lowercase(),
-            SortCol::Agent => agents_key(s, crews),
+            SortCol::Agent => agents_key(s, crews, agents),
             SortCol::Folder => cli::home_rel(&ctx.paths, &s.cwd).to_lowercase(),
             _ => String::new(),
         }
@@ -1412,7 +1413,7 @@ impl App {
 
         if self.workspace == "personal" {
             let mut rows = local_rows;
-            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_names);
+            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_names, &self.agents);
             self.list_rows = rows
                 .iter()
                 .cloned()
@@ -1466,9 +1467,9 @@ impl App {
             if self.view == View::Active && self.filter == Filter::All {
                 list_rows.extend(theirs.into_iter().map(ListRow::Remote));
             }
-            sort_list_rows(&mut list_rows, self.sort, &self.ctx, &self.crew_names);
+            sort_list_rows(&mut list_rows, self.sort, &self.ctx, &self.crew_names, &self.agents);
             let mut sorted_local = local_rows;
-            sort_sessions(&mut sorted_local, self.sort, &self.ctx, &self.crew_names);
+            sort_sessions(&mut sorted_local, self.sort, &self.ctx, &self.crew_names, &self.agents);
             self.sessions = sorted_local;
             self.list_rows = list_rows;
             self.counts = counts;
@@ -2367,7 +2368,7 @@ impl App {
         if self.workspace == "personal" {
             let keep = self.selected().map(|s| s.id.clone());
             let mut rows = std::mem::take(&mut self.sessions);
-            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_names);
+            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_names, &self.agents);
             self.sessions = rows;
             self.sel = keep.and_then(|id| self.sessions.iter().position(|s| s.id == id)).unwrap_or(0);
         } else {
@@ -2382,7 +2383,7 @@ impl App {
                 None => None,
             };
             let mut rows = std::mem::take(&mut self.list_rows);
-            sort_list_rows(&mut rows, self.sort, &self.ctx, &self.crew_names);
+            sort_list_rows(&mut rows, self.sort, &self.ctx, &self.crew_names, &self.agents);
             self.list_rows = rows;
             self.sel = keep
                 .and_then(|k| match k {

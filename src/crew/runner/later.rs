@@ -47,7 +47,7 @@ impl Runner {
         ensure!(self.halted.is_none(), "the crew does not run; let it go on first");
         let mut roles: Vec<String> = Vec::new();
         for role in self.def.roles.keys() {
-            if db::native(&self.store.conn, &self.session, role)?.is_some() { roles.push(role.clone()); }
+            if self.has_worked(role)? { roles.push(role.clone()); }
         }
         ensure!(!roles.is_empty(), "no role has worked yet, so there is nothing to make room in");
         self.runtime.rooms = roles.into();

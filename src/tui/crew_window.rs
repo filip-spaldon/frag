@@ -290,6 +290,13 @@ impl CrewWindow {
     /// The commands and skills the Coordinator's agent tells of, while it runs.
     fn live(&self) -> Option<&[AgentCommand]> { self.view.coordinator_commands.as_deref().filter(|list| self.runs && !list.is_empty()) }
 
+    /// Whether the Coordinator's agent can start now only to tell its commands. The process of a stopped crew would go on with its work.
+    fn can_wake(&self) -> bool {
+        self.live().is_none() && !self.rests() && !matches!(self.view.state, State::Works | State::Waits) && !self.is_waking()
+    }
+
+    fn is_waking(&self) -> bool { self.post.pending().any(|command| *command == Command::Wake) }
+
     fn slash_visible(&self) -> bool {
         matches!(self.page, Page::Talk)
             && self.refusing.is_none()
@@ -824,6 +831,8 @@ impl App {
                         post.sent.extend(id.zip(command));
                         if open && !here { self.open_crew(&session); }
                     }
+                    // The user did not ask for it, and is elsewhere.
+                    Err(_) if !here && command == Some(Command::Wake) => {}
                     Err(e) => {
                         post.give_back(command);
                         if here { self.error(format!("{e:#}")); } else { self.crew_failed(&session, format!("not sent: {e:#}")); }
@@ -850,6 +859,7 @@ impl App {
                     Ok(Fate::Cancelled) => NOT_DONE.into(),
                     Ok(Fate::Waits | Fate::Taken) | Err(_) => { post.sent.push((id, command)); continue; }
                 };
+                if command == Command::Wake { continue; }
                 post.give_back(Some(command));
                 failed.push((session.clone(), why));
             }
@@ -883,6 +893,7 @@ impl App {
             Ok(fates) => for (fate, (id, command)) in fates.into_iter().zip(std::mem::take(&mut window.post.sent)) {
                 let why = match fate {
                     Fate::Applied => continue,
+                    Fate::Waits | Fate::Taken | Fate::UnknownOutcome | Fate::Cancelled if command == Command::Wake && !window.runs => continue,
                     Fate::Waits if !window.runs && left && db::cancel(&store.conn, id).unwrap_or(false) => NOT_DONE.into(),
                     Fate::Waits if !window.runs => {
                         window.post.queue.push_back(Outgoing { command: Some(command), lost: Some(id) });
@@ -1047,7 +1058,10 @@ impl App {
         }
         match &mut window.slash {
             Some(slash) => slash.chosen = None,
-            slash => *slash = Some(SlashPopup { dismissed: false, chosen: None }),
+            slash => {
+                *slash = Some(SlashPopup { dismissed: false, chosen: None });
+                if window.can_wake() { self.send_crew(Some(Command::Wake)); }
+            }
         }
     }
 
@@ -1776,7 +1790,9 @@ fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<
     if max_rows == 0 || !window.slash_visible() { return Default::default(); }
     let menu = window.slash_menu();
     let agent = window.view.def.roles.get(COORDINATOR).map_or("the agent", |role| role.agent.name());
+    let waking = window.is_waking();
     let notice = match window.live() {
+        None if menu.len() < max_rows && waking => Some(format!("loading {agent}'s own commands… · @ lists the skills")),
         // Below the entries, where there is a row left for it.
         None if menu.len() < max_rows => Some(format!("{agent}'s own commands show here once it runs · @ lists the skills")),
         _ if menu.is_empty() => Some("no such command · @ lists the skills".to_owned()),
@@ -1791,8 +1807,12 @@ fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<
     let items: Vec<_> = menu.iter().zip(&about).map(|(entry, about)| (format!("/{}", entry.name), about.as_str(), key())).collect();
     let (mut lines, first) = pick_lines(&items, picked.unwrap_or(0), strong, width, entry_rows);
     let names = menu.iter().skip(first).take(lines.len()).map(|entry| entry.name.clone()).collect();
-    let more = if window.live().is_none() { format!(" · {agent}'s own once it runs") } else { String::new() };
-    let notice = notice.or_else(|| long.then(|| format!("{}–{} of {} · ↑↓ or type on{more}", first + 1, first + lines.len(), menu.len())));
+    let more = match window.live() {
+        None if waking => format!(" · loading {agent}'s own…"),
+        None => format!(" · {agent}'s own once it runs"),
+        Some(_) => String::new(),
+    };
+    let notice = notice.or_else(|| long.then(|| format!("{}–{} of {}{more} · ↑↓ or type on", first + 1, first + lines.len(), menu.len())));
     lines.extend(notice.map(|text| Line::styled(format!("   {}", ui::head_fit(&text, width.saturating_sub(4))), dim())));
     (lines, names)
 }

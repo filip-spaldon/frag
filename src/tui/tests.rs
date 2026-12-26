@@ -4891,6 +4891,51 @@ fn crewed() -> (Fx, String, std::path::PathBuf) {
     (f, sid, folder)
 }
 
+/// What a crew's Coordinator made is the crew's to go on with (asked for on 2026-12-26).
+#[test]
+fn sessions_a_crew_made_are_no_agents_own() {
+    let (mut f, sid, folder) = crewed();
+    let paths = f.app.ctx.paths.clone();
+    let add = |f: &Fx, agent: AgentKind, id: &str, at: i64| {
+        let file = crate::homes::transcript_folders(&paths, agent)[0].join(id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let meta = SegmentMeta { started_at: Some(at), last_activity_at: Some(at), ..Default::default() };
+        let segment = f.app.ctx.store.upsert_segment(&SegmentUpsert { agent, native_id: id, transcript_path: &file.to_string_lossy(), cwd: &folder.to_string_lossy(), meta: &meta }).unwrap();
+        f.app.ctx.store.attach_segment(&segment, &sid).unwrap();
+        f.app.ctx.store.conn.execute("UPDATE segments SET turns=3 WHERE id=?1", [&segment]).unwrap();
+        segment
+    };
+    let turn = db::event(&f.app.ctx.store.conn, &sid, db::Entry::new(Kind::Turn, "go").role("coordinator")).unwrap();
+    let now = crate::model::now_ms();
+    let made = add(&f, AgentKind::Claude, "crews", now);
+    db::event(&f.app.ctx.store.conn, &sid, db::Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn)).unwrap();
+    let old: Option<String> = f.app.ctx.store.conn.query_row("SELECT json_extract(runtime_json,'$.natives') FROM crews", [], |r| r.get(0)).unwrap();
+    assert_eq!(old, None);
+    let agy = add(&f, AgentKind::Agy, "own", now + 60_000);
+    // A crew of an earlier version noted nothing: what began in a turn of its Coordinator is its own. A later one did.
+    for noted in [false, true] {
+        if noted { f.app.ctx.store.conn.execute("UPDATE crews SET runtime_json=json_object('natives',json_array(?1))", [&made]).unwrap(); }
+        f.app.reload();
+        let list = render(&mut f.app, 120, 30);
+        let row = list.lines().find(|line| line.contains("build it")).unwrap();
+        assert!(row.contains("A W") && !row.contains('C'), "{noted}: {list}");
+        f.app.on_key(code(KeyCode::Enter));
+        for (w, h) in [(120, 30), (60, 16)] {
+            let out = render(&mut f.app, w, h);
+            for text in ["Claude   new · gets a handoff", "Agy      continue · 3 turns", "Crew     continue"] { assert!(out.contains(text), "{noted} {w}x{h} misses {text}: {out}"); }
+        }
+        f.app.on_key(code(KeyCode::Esc));
+    }
+    // The crew itself finds its own, and hears of what the user did beside it.
+    let store = &f.app.ctx.store;
+    assert!(crate::open::current(&paths, store, &sid, AgentKind::Claude).unwrap().is_none());
+    assert!(crate::open::by_id(&paths, store, &sid, AgentKind::Claude, "crews").unwrap().unwrap().news);
+    let own = add(&f, AgentKind::Claude, "users", now - 1_000);
+    let current = crate::open::current(&paths, &f.app.ctx.store, &sid, AgentKind::Claude).unwrap().unwrap();
+    assert!(current.native_id == "users" && current.news, "the crew worked since, also with the same agent: {own} {agy}");
+}
+
 /// The user goes between a crew and its agents, both ways (asked for on 2026-12-23).
 #[test]
 fn enter_on_a_crew_asks_unless_it_is_busy() {

@@ -220,6 +220,15 @@ pub enum Visibility {
     Any,
 }
 
+/// SQL: whether the Coordinator of the session's crew made this segment. Such a one is the crew's to go on with, and no agent's
+/// own session. Crews of earlier versions did not note that: there it is one that began in a turn of the Coordinator.
+pub fn made_by_crew(segment: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM crews c WHERE c.session_id={segment}.session_id AND CASE WHEN json_type(c.runtime_json, '$.natives') IS NOT NULL
+        THEN EXISTS (SELECT 1 FROM json_each(c.runtime_json, '$.natives') n WHERE n.value={segment}.id)
+        ELSE EXISTS (SELECT 1 FROM crew_events t WHERE t.session_id=c.session_id AND t.kind='turn' AND t.role='coordinator' AND t.ts<={segment}.started_at+2000
+            AND NOT EXISTS (SELECT 1 FROM crew_events e WHERE e.session_id=c.session_id AND e.kind='turn_end' AND e.parent_id=t.id AND e.ts<{segment}.started_at)) END)")
+}
+
 pub fn segment_id(agent: AgentKind, native_id: &str) -> String {
     format!("{}:{}", agent.as_str(), native_id)
 }
@@ -1490,11 +1499,11 @@ impl Store {
         rows.pop().context("session not found")
     }
 
-    /// The agents of every session, the one used last first.
+    /// The agents that have an own session in every session, the one used last first. What a crew made is the crew's.
     pub fn agents_by_use(&self) -> Result<HashMap<String, Vec<AgentKind>>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT session_id, agent FROM segments WHERE session_id IS NOT NULL GROUP BY session_id, agent
-             ORDER BY MAX(COALESCE(last_activity_at, started_at, 0)) DESC, MAX(position) DESC")?;
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT session_id, agent FROM segments g WHERE session_id IS NOT NULL AND NOT {} GROUP BY session_id, agent
+             ORDER BY MAX(COALESCE(last_activity_at, started_at, 0)) DESC, MAX(position) DESC", made_by_crew("g")))?;
         let mut out: HashMap<String, Vec<AgentKind>> = HashMap::new();
         for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (session, agent) = row?;

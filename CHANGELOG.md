@@ -17,7 +17,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   stops an agent, `q` closes only the list and says what goes on. The list says beside the title `works`, `needs you`, `idle`,
   `done in the background` or `open in another window`. An agent that only rests starts again when it has to get news or a
   message, after a second `enter`.
-- The list shows with one letter each who has a session: `C` Claude, `X` Codex, `A` Agy, `W` a crew.
+- The list shows with one letter each who has a session: `C` Claude, `X` Codex, `A` Agy, `W` a crew. What a crew's Coordinator wrote counts as the crew's:
+  its agent has no letter for it and starts anew with a handoff, while the crew goes on.
 - `enter` goes straight to the one agent or crew that still runs, also when it only rests. When nothing
   runs it asks whether the crew, Claude, Codex or Agy opens it (the details, `v`, always ask), and the crew and the agent make room for each other.
 - A Claude session that moved to the background, where Claude Code goes on in a new file, stays one session in the list.
@@ -44,7 +45,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
   - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/rename`, `/stop` and the ones below) and those of the Coordinator's agent that
-    work in a crew, such as `/grill-me` of Agy and `/code-review` of Claude. Skills are chosen with `@`.
+    work in a crew, such as `/grill-me` of Agy and `/code-review` of Claude. They load with the first `/` and when the Coordinator gets another agent, before any message. Skills are chosen with `@`.
   - `/goal TEXT` lets the crew work until TEXT is done; after 10 rounds or 500k tokens it asks. `/loop 30m TEXT` repeats a message or a command, and
     `/schedule 18:00 TEXT` (also `2h`, `tomorrow 9:00`, `daily 9:00`) sends it later. Each of the three without a text shows what is set, and `x` removes it.
   - `/plan`, `/review` and `/init` work with every agent. `/compact ROLE` or `/compact all` frees the context of other roles too.

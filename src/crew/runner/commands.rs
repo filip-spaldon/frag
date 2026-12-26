@@ -25,7 +25,7 @@ impl Runner {
             // The agent may have taken back what the user answers, ended what he stops, or begun a turn by itself. It is not
             // read within the transaction.
             if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish
-                | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::SetRole { .. }) {
+                | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::SetRole { .. } | Command::Wake) {
                 read_ahead(&mut self.roles);
             }
             // Taken stays taken when the rest is not written: nobody does a command twice.
@@ -138,6 +138,14 @@ impl Runner {
                 let due = rhythm.is_some();
                 self.after_commit(move |this| this.run_command(command, &name, &args, &typed, due))
             }
+            Command::Wake => {
+                let command = self.command.take();
+                self.after_commit(move |this| {
+                    let woken = this.wake();
+                    if woken.as_ref().is_err_and(is_lost) { return woken; }
+                    this.end_command(command, woken)
+                })
+            }
             Command::MakeRoom { role } => self.make_room(&role),
             Command::MakeRoomAll => self.make_room_everywhere(),
             Command::Goal(text) => self.set_goal(text.as_deref()),
@@ -177,6 +185,18 @@ impl Runner {
         Ok(())
     }
 
+    /// Starts the Coordinator's agent, unless it runs or has to wait. It gets no message, so this costs no quota.
+    fn wake(&mut self) -> Result<()> {
+        if self.live(COORDINATOR).process.is_some() || self.can_run_command().is_err() { return Ok(()); }
+        self.start_process(COORDINATOR, i64::MAX)
+    }
+
+    /// Whether a role has a session with something in it.
+    pub(super) fn has_worked(&self, role: &str) -> Result<bool> {
+        let unused = self.roles.get(role).and_then(|live| live.process.as_ref()).is_some_and(|process| process.unused);
+        Ok(!unused && db::native(&self.store.conn, &self.session, role)?.is_some())
+    }
+
     /// Lets the agent of a role sum up the session it has. The others may work meanwhile.
     pub(super) fn make_room(&mut self, role: &str) -> Result<()> {
         ensure!(self.def.roles.contains_key(role), "no role '{role}': this crew has {}", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
@@ -189,7 +209,7 @@ impl Runner {
         let ends = live.restart || live.process.as_ref().is_some_and(|process| process.alternate_job.is_some());
         ensure!(!ends || live.tasks.is_empty(), "{name} has to start again, and that would end its background tasks. Stop them or wait");
         ensure!(!self.is_limited(role, agent), "the quota of {name} is used up");
-        ensure!(db::native(&self.store.conn, &self.session, role)?.is_some(), "{name} has not worked yet, so its context is empty");
+        ensure!(self.has_worked(role)?, "{name} has not worked yet, so its context is empty");
         // A start can take half a minute, in which nobody would answer the requests of those who work.
         if ends || self.live(role).process.is_none() {
             let other = self.roles.iter().find(|(_, live)| live.turn.is_some() || live.speaks_first()).map(|(other, _)| role_name(other));
@@ -368,7 +388,14 @@ impl Runner {
             self.live(name).hits.clear();
             self.lift_all(name)?;
         }
-        Ok(())
+        if !other_agent || name != COORDINATOR { return Ok(()); }
+        // Its commands are other ones, which it tells once it runs.
+        self.after_commit(|this| match this.wake() {
+            Err(error) if !is_lost(&error) => this.atomic(|this| {
+                this.event(Entry::new(Kind::Error, &format!("the new agent of the Coordinator did not start: {error:#}")).role(COORDINATOR)).map(drop)
+            }),
+            woken => woken,
+        })
     }
 
     /// The jobs of a role that is turned off go back to the Coordinator.

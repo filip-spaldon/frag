@@ -4,6 +4,7 @@ use super::*;
 use super::events::STOP_LIMIT;
 use crate::crew::calls::{self, Call, Caller};
 use crate::crew::db::{Card, Event, JobState, Seen};
+use crate::crew::def::Access;
 use crate::crew::driver::{PlanStep, TurnInput};
 use crate::crew::flow::{self, Action, Input};
 use crate::crew::mentions;
@@ -344,7 +345,8 @@ impl Runner {
         }
         let message = db::message(&self.store.conn, &self.session, Some(id))?;
         let ended: Vec<&str> = self.flow.ended_tasks(id).iter().filter_map(|task| Some(task.split_once(':')?.1)).collect();
-        let mut input = prompts::job_input(&self.def.roles[&job.role], &message, &job);
+        let outside = db::written_outside(&self.store.conn, &self.session)?;
+        let mut input = prompts::job_input(&self.def.roles[&job.role], &message, &job, &outside);
         let named = self.named(self.agent_for(&job.role, Some(id)), &format!("{message}\n{}", job.instruction));
         if let Some(named) = named { let _ = write!(input, "\n\n{named}"); }
         let mut text = noise::crew_note(&input);
@@ -603,7 +605,7 @@ impl Runner {
             this.with_record(move |recorder| {
                 let changes = if recorder.open_turns().contains(&id) { recorder.end(id)? } else { Default::default() };
                 // What a background task changes from now on is still the work of this turn's job.
-                let late = late.iter().try_for_each(|(task, paths)| { recorder.begin(*task)?; recorder.before(*task, paths) });
+                let late = late.iter().try_for_each(|task| recorder.begin(*task));
                 Ok((changes, late.err()))
             }, move |this, changes| this.finish_turn(&role, end, changes))
         })
@@ -624,7 +626,6 @@ impl Runner {
         let error = error.map_or_else(String::new, |error| format!("frag could not record the changes: {error:#}"));
         let theirs: BTreeSet<PathBuf> = std::mem::take(&mut turn.of_others).into_iter().chain(self.paths_of_other_tasks(turn.id)).collect();
         files.retain(|file| self.names(&turn.named, &file.path) || !self.names(&theirs, &file.path));
-        files.retain(|file| file.named || !self.own_state(&file.path));
         for open in std::mem::take(&mut turn.requests).into_values() { self.withdraw(&open)?; }
         if !files.is_empty() || !refs.is_empty() {
             let text = files.iter().map(|file| format!("{} {} +{} -{}", file.status, file.path.display(), file.added, file.removed))
@@ -652,7 +653,9 @@ impl Runner {
         }
         turn.seen.facts.changes(files, refs);
         // Also what the job changed before a pause.
-        let changed = turn.seen.facts.changed.iter().any(|file| file.named);
+        // What a tester writes outside the project is a help of its own and needs no check.
+        let helps = self.def.roles.get(role).is_some_and(|role| role.access == Access::Tests);
+        let changed = !turn.seen.facts.changed.is_empty() || !helps && !turn.seen.facts.outside.is_empty();
         self.live(role).commands.clear();
         turn.seen.facts.background = self.background_for(role, turn.todo.job);
         match item {

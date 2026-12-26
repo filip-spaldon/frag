@@ -140,7 +140,7 @@ impl View {
         let own = || events.iter().filter(|event| event.job == job && (job.is_some() || event.role.as_deref() == Some(COORDINATOR)));
         let mut files: Vec<String> = Vec::new();
         for file in own().filter(|event| event.kind == Kind::Changes).flat_map(|event| event.payload["files"].as_array().into_iter().flatten()) {
-            let Some(path) = file["path"].as_str().filter(|_| file["named"] == true).map(Path::new) else { continue };
+            let Some(path) = file["path"].as_str().filter(|_| file["named"] != false).map(Path::new) else { continue };
             let name = path.strip_prefix(&self.cwd).ok().or(path.file_name().map(Path::new)).unwrap_or(path).to_string_lossy().into_owned();
             if !files.contains(&name) { files.push(name); }
         }

@@ -1,4 +1,4 @@
-//! What the crew changed, over all its turns: files with their diff and undo, and moved refs.
+//! What the crew changed, over all its turns: files with their diff, and moved refs.
 
 use super::code::{self, Lang, Reader};
 use super::crew_detail::made;
@@ -6,11 +6,11 @@ use super::crew_talk::ruled;
 use super::theme::{self, accent, bold, dim, warn};
 use super::ui::{plural, spread, truncate_left};
 use crate::cli::plain as printable;
-use crate::crew::db::{self, Command, Kind};
-use crate::crew::record::{ChangedFile, Recorder, RefMove, Undo};
+use crate::crew::db::{self, Kind};
+use crate::crew::record::{ChangedFile, Recorder, RefMove, listed};
 use crate::crew::view::View;
 use crate::store::Store;
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::path::{Path, PathBuf};
@@ -18,18 +18,14 @@ use std::path::{Path, PathBuf};
 /// Bytes of one diff.
 const DIFF: usize = 256 << 10;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Place { Project, Outside, Also }
-
 struct File {
     path: PathBuf,
-    place: Place,
-    /// In each turn that changed it: the turn, its role and time, and whether it was brought back.
-    by: Vec<(i64, String, i64, ChangedFile, bool)>,
+    /// In each turn that changed it: the turn, its role and time.
+    by: Vec<(i64, String, i64, ChangedFile)>,
 }
 
 #[derive(Clone, Copy)]
-enum Row { Gap, Title(&'static str, usize), File(usize), Fold(usize), Ref(usize) }
+enum Row { Gap, Title(&'static str, usize), File(usize), Ref(usize) }
 
 /// The first line of a part of a diff, before and after.
 fn hunk(line: &str) -> Option<(usize, usize)> {
@@ -38,18 +34,16 @@ fn hunk(line: &str) -> Option<(usize, usize)> {
     Some((start(words.next()?)?, start(words.next()?.strip_prefix('+')?)?))
 }
 
-/// A diff on the screen, with what `y` brings back.
+/// A diff on the screen.
 pub(super) struct Diff {
     pub title: String,
     pub lines: Vec<Line<'static>>,
-    pub undo: Option<(Command, Option<String>)>,
 }
 
 pub(super) struct Changes {
     recorder: Recorder,
     files: Vec<File>,
     refs: Vec<RefMove>,
-    unfolded: bool,
     pub sel: usize,
     pub diff: Option<Diff>,
 }
@@ -58,31 +52,16 @@ impl Changes {
     pub fn open(store: &Store, session: &str, view: &View) -> Result<Self> {
         let recorder = db::load(&store.conn, session)?.recorder;
         let (mut files, mut refs) = (Vec::<File>::new(), Vec::<RefMove>::new());
-        let mut events: Vec<_> = view.turns.iter().flat_map(|turn| &turn.events).collect();
+        let mut events: Vec<_> = view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.kind == Kind::Changes).collect();
         events.sort_by_key(|event| event.id);
         for event in events {
-            if event.kind == Kind::Undo && let Some(path) = event.payload["path"].as_str() {
-                let undone = files.iter_mut().find(|file| file.path == Path::new(path));
-                if let Some(by) = undone.and_then(|file| file.by.iter_mut().rev().find(|by| !by.4 && event.parent.is_none_or(|turn| by.0 == turn))) {
-                    by.4 = true;
-                }
-            }
-            if event.kind != Kind::Changes { continue; }
-            let turn = event.parent.unwrap_or_default();
             let role = event.role.clone().unwrap_or_default();
-            for file in serde_json::from_value::<Vec<ChangedFile>>(event.payload["files"].clone())? {
-                let place = match file.named {
-                    false => Place::Also,
-                    true if file.path.starts_with(recorder.project()) => Place::Project,
-                    true => Place::Outside,
-                };
-                let by = (turn, role.clone(), event.at, file, false);
+            // Earlier versions also listed files outside git, whose contents are not used any more.
+            for file in listed(&event.payload["files"])?.into_iter().filter(|file| recorder.holds(&file.path)) {
+                let by = (event.parent.unwrap_or_default(), role.clone(), event.at, file);
                 match files.iter_mut().find(|known| known.path == by.3.path) {
-                    Some(known) => {
-                        known.place = known.place.min(place);
-                        known.by.push(by);
-                    }
-                    None => files.push(File { path: by.3.path.clone(), place, by: vec![by] }),
+                    Some(known) => known.by.push(by),
+                    None => files.push(File { path: by.3.path.clone(), by: vec![by] }),
                 }
             }
             for moved in serde_json::from_value::<Vec<RefMove>>(event.payload["refs"].clone())? {
@@ -92,26 +71,23 @@ impl Changes {
                 }
             }
         }
-        files.sort_by(|a, b| (a.place, &a.path).cmp(&(b.place, &b.path)));
-        Ok(Self { recorder, files, refs, unfolded: false, sel: 0, diff: None })
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Self { recorder, files, refs, sel: 0, diff: None })
     }
 
     /// The same view after the crew went on.
     pub fn renewed(&mut self, store: &Store, session: &str, view: &View) -> Result<()> {
         let new = Self::open(store, session, view)?;
-        let (unfolded, sel, diff) = (self.unfolded, self.sel, self.diff.take());
-        *self = Self { unfolded, sel, diff, ..new };
+        let (sel, diff) = (self.sel, self.diff.take());
+        *self = Self { sel, diff, ..new };
         Ok(())
     }
 
     fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        for (place, title) in [(Place::Project, "Project"), (Place::Outside, "Outside the project"), (Place::Also, "")] {
-            let files: Vec<usize> = (0..self.files.len()).filter(|&at| self.files[at].place == place).collect();
-            if files.is_empty() { continue; }
-            if !rows.is_empty() { rows.push(Row::Gap); }
-            rows.push(if place == Place::Also { Row::Fold(files.len()) } else { Row::Title(title, files.len()) });
-            if place != Place::Also || self.unfolded { rows.extend(files.into_iter().map(Row::File)); }
+        if !self.files.is_empty() {
+            rows.push(Row::Title("Files", self.files.len()));
+            rows.extend((0..self.files.len()).map(Row::File));
         }
         if !self.refs.is_empty() {
             if !rows.is_empty() { rows.push(Row::Gap); }
@@ -121,37 +97,30 @@ impl Changes {
         rows
     }
 
-    /// What can be chosen, by the row it stands in.
-    fn choices(&self) -> Vec<(usize, Row)> {
-        self.rows().into_iter().enumerate().filter(|(_, row)| matches!(row, Row::File(_) | Row::Fold(_))).collect()
+    /// The files, by the row each stands in.
+    fn choices(&self) -> Vec<(usize, usize)> {
+        self.rows().into_iter().enumerate().filter_map(|(row, what)| if let Row::File(at) = what { Some((row, at)) } else { None }).collect()
     }
+
+    /// No file has a diff to show.
+    pub fn is_empty(&self) -> bool { self.files.is_empty() }
 
     pub fn step(&mut self, down: bool) {
         let last = self.choices().len().saturating_sub(1);
         self.sel = if down { (self.sel + 1).min(last) } else { self.sel.min(last).saturating_sub(1) };
     }
 
-    fn chosen(&self) -> Option<Row> {
-        let choices = self.choices();
-        choices.get(self.sel.min(choices.len().saturating_sub(1))).map(|(_, row)| *row)
-    }
+    fn chosen(&self) -> Option<&File> { self.files.get(self.sel.min(self.files.len().saturating_sub(1))) }
 
-    /// Unfolds, or shows the diff of a file.
+    /// Shows the diff of the chosen file.
     pub fn enter(&mut self, shown: impl Fn(&Path) -> String) -> Result<()> {
-        match self.chosen() {
-            Some(Row::Fold(_)) => self.unfolded = !self.unfolded,
-            Some(Row::File(at)) => {
-                let file = &self.files[at];
-                let mut lines = Vec::new();
-                for (turn, role, when, _, back) in &file.by {
-                    let back = if *back { " · brought back" } else { "" };
-                    lines.push(Line::styled(format!("{}{back}", made(role, *when)), bold()));
-                    lines.extend(self.text(*turn, &file.path)?);
-                }
-                self.diff = Some(Diff { title: shown(&file.path), lines, undo: None });
-            }
-            _ => {}
+        let Some(file) = self.chosen() else { return Ok(()) };
+        let mut lines = Vec::new();
+        for (turn, role, when, _) in &file.by {
+            lines.push(Line::styled(made(role, *when), bold()));
+            lines.extend(self.text(*turn, &file.path)?);
         }
+        self.diff = Some(Diff { title: shown(&file.path), lines });
         Ok(())
     }
 
@@ -201,31 +170,13 @@ impl Changes {
         Ok(lines)
     }
 
-    /// Whether the chosen file has a change that frag can bring back.
-    pub fn can_undo(&self) -> bool {
-        let Some(Row::File(at)) = self.chosen() else { return false };
-        self.files[at].by.iter().rev().find(|by| !by.4).is_some_and(|by| !matches!(by.3.undo, Undo::No(_)))
-    }
-
-    /// Shows what an undo of the last change takes back. It is done after a yes.
-    pub fn undo(&mut self, shown: impl Fn(&Path) -> String) -> Result<()> {
-        let Some(Row::File(at)) = self.chosen() else { return Ok(()) };
-        let file = &self.files[at];
-        let (turn, .., change, _) = file.by.iter().rev().find(|by| !by.4).context("this file was brought back already")?;
-        let warning = match &change.undo {
-            Undo::No(why) => bail!("{}: {why}", shown(&file.path)),
-            Undo::Ask(text) => Some(text.clone()),
-            Undo::Yes => None,
-        };
-        let command = Command::Undo { turn: *turn, path: file.path.clone() };
-        self.diff = Some(Diff { title: shown(&file.path), lines: self.text(*turn, &file.path)?, undo: Some((command, warning)) });
-        Ok(())
-    }
-
     /// The list in rows, with the number of the choice each holds and the chosen row.
     pub fn lines(&self, shown: impl Fn(&Path) -> String, width: usize) -> (Vec<(Line<'static>, Option<usize>)>, usize) {
         let rows = self.rows();
-        if rows.is_empty() { return (vec![(Line::styled("The crew has changed no files.", dim()), None)], 0); }
+        if rows.is_empty() {
+            let none = if self.recorder.in_git() { "The crew has changed no files." } else { "This folder is not in a git repository, so frag follows no changes here." };
+            return (vec![(Line::styled(none, dim()), None)], 0);
+        }
         let choices = self.choices();
         let chosen = choices.get(self.sel.min(choices.len().saturating_sub(1))).map_or(0, |(row, _)| *row);
         let lines = rows.into_iter().enumerate().map(|(n, row)| {
@@ -237,8 +188,6 @@ impl Changes {
                     let count = if files > 0 { plural(files, "file", "files") } else { String::new() };
                     ruled(vec![Span::styled(title, bold())], &count, width)
                 }
-                Row::Fold(files) => Line::from(vec![mark,
-                    Span::raw(format!("{} {} also changed", if self.unfolded { "▾" } else { "▸" }, plural(files, "file", "files")))]),
                 Row::Ref(at) => {
                     let moved = &self.refs[at];
                     let side = |id: &Option<String>| id.as_deref().map_or("none".into(), |id| id.chars().take(7).collect::<String>());
@@ -257,11 +206,9 @@ impl Changes {
         // Created by the crew and changed later is still new.
         let last = file.by.last().map_or('M', |by| by.3.status);
         let status = if last == 'M' && all().next().is_some_and(|first| first.status == 'A') { 'A' } else { last };
-        let right = if file.by.iter().all(|by| by.4) { vec![Span::styled("brought back", dim())] } else {
-            let sum = |count: fn(&ChangedFile) -> u32| all().map(count).sum::<u32>();
-            vec![Span::styled(format!("+{}", sum(|file| file.added)), theme::added()), Span::raw(" "),
-                Span::styled(format!("−{}", sum(|file| file.removed)), theme::removed())]
-        };
+        let sum = |count: fn(&ChangedFile) -> u32| all().map(count).sum::<u32>();
+        let right = vec![Span::styled(format!("+{}", sum(|file| file.added)), theme::added()), Span::raw(" "),
+            Span::styled(format!("−{}", sum(|file| file.removed)), theme::removed())];
         let room = width.saturating_sub(7 + right.iter().map(Span::width).sum::<usize>());
         let left = vec![mark, Span::styled(format!("{status}  "), warn()), Span::raw(truncate_left(&shown(&file.path), room))];
         spread(left, right, width)

@@ -209,8 +209,8 @@ pub enum DriverEvent {
     Thinking(String),
     ToolStart { id: String, name: String, summary: String },
     ToolEnd { id: String, ok: bool, summary: String },
-    /// `content`: all that an edit tool wrote, if the agent says so.
-    FileChange { path: String, content: Option<String> },
+    /// An edit tool wrote this file.
+    FileChange { path: String },
     SubagentStarted { native_id: String, name: String },
     /// `escalated`: it would run outside the sandbox of its agent, whatever it is.
     Request { id: RequestId, request: OwnedRequest, escalated: bool },

@@ -3287,7 +3287,7 @@ mod tests {
         use crate::crew::db::{self, Entry, JobState, Kind as CrewKind, Seen};
         use crate::crew::def::{COORDINATOR, CrewDef};
         use crate::crew::flow::NewJob;
-        use crate::crew::record::{ChangedFile, Undo};
+        use crate::crew::record::ChangedFile;
         use crate::crew::report::{FailedCommand, Outcome, Report};
         use crate::crew::runner::Runner;
 
@@ -3308,8 +3308,8 @@ mod tests {
         db::add_job(conn, &sid, 1, &NewJob { role: "executor".into(), instruction: "implement dark mode".into(), files: vec![] }).unwrap();
         db::set_job(conn, &sid, 1, JobState::Partial).unwrap();
         let mut seen = Seen::default();
-        seen.facts.changed.push(ChangedFile { path: app.join("src/theme.rs"), status: 'M', added: 5, removed: 1, named: true, undo: Undo::Yes });
-        seen.facts.changed.push(ChangedFile { path: t.paths.home.join(".config/unrelated.toml"), status: 'M', added: 1, removed: 0, named: false, undo: Undo::Yes });
+        seen.facts.changed.push(ChangedFile { path: app.join("src/theme.rs"), status: 'M', added: 5, removed: 1 });
+        seen.facts.outside.push(t.paths.home.join(".config/unrelated.toml"));
         seen.facts.failed.push(FailedCommand {
             line: "cargo clippy".into(), exit: 1, tail: "COMMAND_OUTPUT_MUST_NOT_LEAK".into(),
             cwd: app.clone(), refused: false, passed_later: None,

@@ -448,11 +448,7 @@ impl CodexDriver {
             }
             "fileChange" if ok && status == "completed" => {
                 for path in file_paths(&item["changes"]).into_iter().flatten() {
-                    let path = path.to_string_lossy().into_owned();
-                    // For a new file the diff is the file.
-                    let new = rows(&item["changes"]).find(|change| change["path"] == path.as_str() && change["kind"]["type"] == "add");
-                    let content = new.and_then(|change| change["diff"].as_str()).map(str::to_owned);
-                    self.events.push_back(DriverEvent::FileChange { path, content });
+                    self.events.push_back(DriverEvent::FileChange { path: path.to_string_lossy().into_owned() });
                 }
             }
             _ => {}

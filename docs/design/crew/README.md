@@ -72,7 +72,6 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `detail-background` | Background output |
 | `changes` | Changes |
 | `diff` | Diff |
-| `undo` | Undo asks first |
 
 ## Roles
 

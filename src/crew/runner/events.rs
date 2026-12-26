@@ -7,7 +7,6 @@ use crate::crew::{amount, driver::{BackgroundTask, PlanStep}};
 use crate::crew::flow::Input;
 use crate::crew::policy::{self, OwnedKind, OwnedRequest};
 use crate::crew::record::ChangedFile;
-use crate::crew::record::paths::paths_in_command;
 use crate::crew::report::{self, Refusal, RefusedBy};
 use crate::noise;
 use anyhow::anyhow;
@@ -138,14 +137,15 @@ impl Runner {
             }
             DriverEvent::TaskFinished { id, line, ok, exit, tail } => self.task_finished(role, &id, &line, ok, exit, &tail)?,
             DriverEvent::CommandEnd { line, exit, tail } => self.command_ended(role, &line, exit, &tail, None)?,
-            DriverEvent::FileChange { path, content } => {
+            DriverEvent::FileChange { path } => {
                 log(self, Kind::File, &path, json!({}))?;
                 let path = self.recorder.cwd().join(path);
-                if let Some(turn) = &mut self.live(role).turn { turn.named.insert(path.clone()); }
-                self.done(role, move |recorder, turn| match content {
-                    Some(content) => recorder.wrote(turn, &path, content.as_bytes()),
-                    None => recorder.after(turn, &[path]),
-                })?;
+                let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
+                turn.named.insert(path.clone());
+                let job = turn.todo.job;
+                if !self.recorder.holds(&path) && !self.is_helper(&path) {
+                    self.update_seen(role, job, |seen| if !seen.facts.outside.contains(&path) { seen.facts.outside.push(path); })?;
+                }
             }
             DriverEvent::Message(text) => {
                 let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
@@ -202,7 +202,7 @@ impl Runner {
             }
             DriverEvent::Runs { id } => {
                 if let Some(left) = self.live(role).turn.as_mut().and_then(|turn| turn.left.remove(&id)) {
-                    self.approved(role, &id, &left.request, left.paths, true)?;
+                    self.approved(role, &id, &left.request, left.paths)?;
                     self.name_task(role, &id)?;
                 }
             }
@@ -422,16 +422,6 @@ impl Runner {
         self.update_seen(role, job, |seen| seen.facts.refused.push(Refusal { what: what.into(), by, solved: false }))
     }
 
-    /// Tells the recorder that an action has ended.
-    pub(super) fn done(&mut self, role: &str, tell: impl FnOnce(&mut Recorder, JobId) -> Result<()> + Send + 'static) -> Result<()> {
-        let Some(turn) = &self.live(role).turn else { return Ok(()) };
-        let (role, id) = (role.to_owned(), turn.id);
-        self.with_record(move |recorder| tell(recorder, id), move |this, told| {
-            let Err(error) = told else { return Ok(()) };
-            this.event(Entry::new(Kind::Error, &format!("frag could not record a change: {error:#}")).role(&role).parent(id)).map(drop)
-        })
-    }
-
     fn look_at_tasks(&mut self, role: &str, tasks: Result<Vec<BackgroundTask>>) -> Result<()> {
         let now = match tasks {
             Ok(now) => now,
@@ -536,9 +526,9 @@ impl Runner {
     /// What a task changed after the turn that started it goes to the job of that turn.
     fn record_task(&mut self, role: &str, task: &RunningTask) -> Result<()> {
         if !self.recorder.open_turns().contains(&task.event) { return Ok(()); }
-        let (role, id, turn, job, paths) = (role.to_owned(), task.event, task.origin.unwrap_or_default(), task.job, task.paths().to_vec());
-        let named: BTreeSet<PathBuf> = paths.iter().cloned().collect();
-        self.with_record(move |recorder| { recorder.after(id, &paths)?; recorder.end(id) }, move |this, changes| {
+        let (role, id, turn, job) = (role.to_owned(), task.event, task.origin.unwrap_or_default(), task.job);
+        let named: BTreeSet<PathBuf> = task.paths().iter().cloned().collect();
+        self.with_record(move |recorder| recorder.end(id), move |this, changes| {
             let mut files = match changes {
                 Ok((files, _)) => files,
                 Err(error) => {
@@ -562,29 +552,17 @@ impl Runner {
         })
     }
 
-    /// The files that a role which may only change tests should not have changed.
+    /// The files of the project that a role which may only change tests should not have changed.
     pub(super) fn no_tests(&self, role: &str, files: &[ChangedFile]) -> Vec<PathBuf> {
         if self.def.roles.get(role).is_none_or(|role| role.access != Access::Tests) { return Vec::new(); }
-        let test = |file: &ChangedFile| file.path.strip_prefix(self.recorder.project()).is_ok_and(policy::test_file);
-        // A file that the crew made in an ordinary folder outside the project is a helper of its own, such as a script that it runs.
-        // Hidden folders of the home hold settings.
-        let runs = std::cell::OnceCell::new();
-        let helper = |file: &ChangedFile| {
-            let ordinary = match file.path.strip_prefix(&self.paths.home) {
-                Ok(rest) => rest.components().next().is_some_and(|first| !first.as_os_str().to_string_lossy().starts_with('.')),
-                Err(_) => file.path.starts_with(std::env::temp_dir()) || file.path.starts_with("/tmp"),
-            };
-            ordinary && !file.path.starts_with(self.recorder.project()) && (file.status == 'A' || self.made(&file.path, runs.get_or_init(|| self.runs())))
-        };
-        files.iter().filter(|file| file.named && !test(file) && !helper(file)).map(|file| file.path.clone()).collect()
+        files.iter().map(|file| &file.path).filter(|path| path.strip_prefix(self.recorder.project()).is_ok_and(|path| !policy::test_file(path))).cloned().collect()
     }
 
-    /// Whether a program keeps its own state here all the time, as each agent does in its home. Their settings are no such thing.
-    pub(super) fn own_state(&self, path: &Path) -> bool {
-        const SETTINGS: &[&str] = &["settings.json", "settings.local.json", "config.toml", "mcp_config.json", "hooks.json", "CLAUDE.md", "AGENTS.md", "GEMINI.md"];
-        let settings = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| SETTINGS.contains(&name));
-        path == self.paths.claude_json() || path.starts_with(self.paths.home.join(".config/herdr-app"))
-            || !settings && AgentKind::ALL.into_iter().any(|agent| path.starts_with(self.paths.agent_root(agent)))
+    /// Whether a file outside the project is only a help for the work: one in a folder for temporary files, or in an agent's home.
+    fn is_helper(&self, path: &Path) -> bool {
+        let agents = || AgentKind::ALL.into_iter().any(|agent| path.starts_with(self.paths.agent_root(agent)));
+        let temporary = || !path.starts_with(&self.paths.home) && (path.starts_with("/tmp") || path.starts_with(std::env::temp_dir()));
+        !path.starts_with(self.recorder.project()) && (temporary() || agents())
     }
 
     /// Whether `paths` name this file, or a folder inside the project that holds it.
@@ -592,10 +570,10 @@ impl Runner {
         file.ancestors().any(|path| paths.contains(path) && !self.recorder.project().starts_with(path))
     }
 
-    /// The tasks a turn started that still run, by their events, with the paths they may change.
-    pub(super) fn tasks_of(&self, role: &str, turn: i64) -> Vec<(i64, Vec<PathBuf>)> {
+    /// The tasks a turn started that still run and may change files, by their events.
+    pub(super) fn tasks_of(&self, role: &str, turn: i64) -> Vec<i64> {
         self.roles.get(role).into_iter().flat_map(|live| live.tasks.values())
-            .filter(|task| task.origin == Some(turn) && !task.paths().is_empty()).map(|task| (task.event, task.paths().to_vec())).collect()
+            .filter(|task| task.origin == Some(turn) && !task.paths().is_empty()).map(|task| task.event).collect()
     }
 
     pub(super) fn paths_of_other_tasks(&self, turn: i64) -> Vec<PathBuf> {
@@ -764,10 +742,6 @@ impl Runner {
                 if exit == 0 { seen.background_failures.remove(&unclear_name(line, &cwd)); }
                 seen.facts.ran(line, &cwd, &project, exit, tail);
             })?;
-        }
-        if turn.is_some() && turn == now.map(|(turn, _)| turn) {
-            let paths = paths_in_command(line, &cwd, &self.paths.home);
-            if !paths.is_empty() { self.done(role, move |recorder, turn| recorder.after(turn, &paths))?; }
         }
         Ok(())
     }

@@ -356,7 +356,7 @@ impl AgyDriver {
             self.events.push_back(DriverEvent::ToolEnd { id: id.into(), ok, summary: clipped_tail(tail).into() });
             if ok {
                 self.events.extend(std::mem::take(&mut tool.files).into_iter().map(|path| DriverEvent::FileChange {
-                    path: path.to_string_lossy().into_owned(), content: None,
+                    path: path.to_string_lossy().into_owned(),
                 }));
             }
         }

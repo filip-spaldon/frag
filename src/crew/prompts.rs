@@ -9,10 +9,12 @@ use crate::config::Paths;
 use crate::store::Store;
 use crate::workspace;
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Characters of the Coordinator's prompt; the jobs of the roles are cut to fit.
 const LEAD: usize = 1_600;
+/// Files outside git that a check is told, the newest ones.
+const FILES: usize = 20;
 /// Characters of the user's message in a job.
 const MESSAGE: usize = 2_000;
 
@@ -82,8 +84,8 @@ fn member(name: &str, role: &RoleDef) -> String {
 }
 
 /// The message that starts a job. `message` is what the user wrote; a role gets nothing else of the
-/// conversation. A job without an instruction checks the changes.
-pub fn job_input(role: &RoleDef, message: &str, job: &NewJob) -> String {
+/// conversation. A job without an instruction checks the changes; `outside` are those that git cannot show.
+pub fn job_input(role: &RoleDef, message: &str, job: &NewJob, outside: &[PathBuf]) -> String {
     let mut text = format!("Your job in the crew: {}\n\nThe user's message:\n", role.job.trim());
     match message.char_indices().nth(MESSAGE) {
         Some((end, _)) => {
@@ -95,6 +97,10 @@ pub fn job_input(role: &RoleDef, message: &str, job: &NewJob) -> String {
     }
     if job.instruction.is_empty() {
         text.push_str("\nThe crew changed files, and crew_diff shows what. Do your job for these changes.\n");
+        if !outside.is_empty() {
+            text.push_str("\nIt also wrote these files, which are not in the project's git. crew_diff does not show them, so read them:\n");
+            for file in &outside[outside.len().saturating_sub(FILES)..] { let _ = writeln!(text, "- {}", flat(&file.to_string_lossy())); }
+        }
     } else {
         let _ = writeln!(text, "\nWhat the Coordinator wants from you:\n{}", job.instruction.trim());
     }
@@ -240,8 +246,8 @@ mod tests {
         let first = NewJob { role: "tester".into(), instruction: "Run the parser tests.".into(), files: vec!["src/parser.rs".into()] };
         let second = NewJob { role: "tester".into(), instruction: "Run the CLI tests.\nOnly those.".into(),
             files: vec!["src/cli.rs".into(), "tests/cli tests.rs".into()] };
-        job_input(&tester, "sprav parser", &first);
-        assert_eq!(job_input(&tester, "a teraz\n  CLI, prosím", &second), "\
+        job_input(&tester, "sprav parser", &first, &[]);
+        assert_eq!(job_input(&tester, "a teraz\n  CLI, prosím", &second, &[]), "\
 Your job in the crew: Runs the checks.
 
 The user's message:
@@ -258,13 +264,13 @@ Files:
 ");
         // Word for word up to the limit, and it says when there was more.
         let long = "ž".repeat(1_999) + "\nkoniec";
-        let text = job_input(&tester, &long, &first);
+        let text = job_input(&tester, &long, &first, &[]);
         assert!(text.contains(&("ž".repeat(1_999) + "\n")) && !text.contains("koniec"), "{text}");
         assert!(text.contains("(frag cut the message here, after 2,000 characters)"), "{text}");
-        assert!(!job_input(&tester, &"ž".repeat(2_000), &first).contains("cut"));
+        assert!(!job_input(&tester, &"ž".repeat(2_000), &first, &[]).contains("cut"));
         // A role that runs after changes has no instruction.
         let check = NewJob { role: "tester".into(), instruction: String::new(), files: Vec::new() };
-        let text = job_input(&tester, "sprav parser", &check);
+        let text = job_input(&tester, "sprav parser", &check, &[]);
         assert!(text.contains("crew_diff") && text.contains("sprav parser") && !text.contains("Files:"), "{text}");
         assert!(!text.contains("parser tests"), "{text}");
     }
@@ -379,6 +385,7 @@ Files:
             &def.roles["executor"],
             "fix auth",
             &NewJob { role: "executor".into(), instruction: "do it".into(), files: vec![] },
+            &[],
         );
         assert!(!role_prompt.contains("Always use team auth helper."));
         assert!(!role_input.contains("Always use team auth helper."));

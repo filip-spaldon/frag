@@ -183,7 +183,7 @@ fn report(status: &str, did: &str) -> Step {
     Step::Call("crew_report", json!({"status":status,"did":did,"why":why}))
 }
 
-fn changed(path: &Path) -> Step { Step::Event(DriverEvent::FileChange { path: path.to_string_lossy().into_owned(), content: None }) }
+fn changed(path: &Path) -> Step { Step::Event(DriverEvent::FileChange { path: path.to_string_lossy().into_owned() }) }
 
 /// The text without what frag marks as its own.
 fn own_words(text: &str) -> String { noise::user_text(text) }
@@ -502,26 +502,25 @@ fn finish_and_drop_end_every_agent() {
 }
 
 #[test]
-fn undo_brings_a_file_outside_git_back() {
+fn a_file_outside_git_is_only_named_to_the_checks() {
     let mut crew = Crew::new();
+    crew.tell(Command::SetRole { name: "tester".into(), role: CrewDef::built_in().roles.remove("tester") });
     let file = crew.paths.home.join(".profile");
     fs::write(&file, "old\n").unwrap();
     let edit = OwnedKind::Edit(vec![file.clone()]);
-    let wrote = Step::Event(DriverEvent::FileChange { path: file.to_string_lossy().into_owned(), content: Some("new\n".into()) });
-    crew.agents.turn(COORDINATOR, [Step::Ask(edit, vec![crew.writes(&file, "new\n"), wrote, done("Changed.")])]);
-    assert_eq!(crew.say("change my profile"), State::NeedsYou);
-    crew.allow(Scope::Once);
+    crew.agents.turn(COORDINATOR, [give("executor", "change my profile")]);
+    crew.agents.turn("executor", [Step::Ask(edit, vec![crew.writes(&file, "new\n"), changed(&file), changed(Path::new("/tmp/frag-notes.txt")), report("done", "Changed."), done("")])]);
+    crew.agents.turn("tester", [report("done", "Fine."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    crew.say("change my profile");
+    while let Some(State::NeedsYou) = crew.runner.as_ref().map(|runner| runner.state) { crew.allow(Scope::Once); }
     assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
-    let changes = crew.events(Kind::Changes).pop().unwrap();
-    assert_eq!(changes.payload["files"][0]["path"], json!(file));
-    assert_eq!(changes.payload["files"][0]["undo"], "Yes", "an edit tool wrote it");
-    let turn = changes.parent.unwrap();
-    crew.tell(Command::Undo { turn, path: file.clone() });
-    assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
-    let rows = db::events(&crew.store.conn, &crew.session, changes.id).unwrap();
-    assert!(rows.iter().any(|row| row.kind == Kind::Undo && row.parent == Some(turn) && row.payload["path"] == json!(file)),
-        "undo row should identify its turn and path");
-    assert!(crew.refused(Command::Undo { turn, path: crew.project.join("lib.rs") }).contains("git"));
+    let listed: Vec<_> = crew.events(Kind::Changes).into_iter().filter(|event| event.payload["files"].as_array().is_some_and(|files| !files.is_empty())).collect();
+    assert!(listed.is_empty(), "frag follows no files outside git");
+    let jobs = db::jobs(&crew.store.conn, &crew.session).unwrap();
+    assert_eq!(jobs[0].seen.facts.outside, std::slice::from_ref(&file));
+    let checks: Vec<_> = crew.events(Kind::Turn).into_iter().filter(|turn| turn.job.is_some_and(|job| job > 1)).collect();
+    assert!(!checks.is_empty() && checks.iter().all(|turn| turn.text.contains(file.to_str().unwrap()) && !turn.text.contains("frag-notes")), "{checks:?}");
 }
 
 #[test]

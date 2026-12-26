@@ -484,7 +484,7 @@ impl Look<'_> {
         !known.is_empty() && folders.iter().any(|folder| self.outside.at(folder, known).is_none_or(|real| !self.outside.own_code(&real) && !self.outside.is_temporary(&real)))
     }
 
-    /// Whether all are single files of the project, which frag can bring back.
+    /// Whether all are single files of the project.
     fn own_file<'w>(&self, files: impl Iterator<Item = &'w str>, folders: &[PathBuf]) -> bool {
         let mut some = false;
         let own = files.into_iter().all(|word| {

@@ -683,10 +683,7 @@ impl ClaudeDriver {
         if known_refusal { return; }
         match kind {
             Some(OwnedKind::Edit(files)) if ok => {
-                let content = written(&frame["tool_use_result"]);
-                self.events.extend(files.into_iter().map(|path| DriverEvent::FileChange {
-                    path: path.to_string_lossy().into_owned(), content: content.clone(),
-                }));
+                self.events.extend(files.into_iter().map(|path| DriverEvent::FileChange { path: path.to_string_lossy().into_owned() }));
             }
             Some(OwnedKind::Command(line)) => {
                 let result = &frame["tool_use_result"];
@@ -773,15 +770,6 @@ impl ClaudeDriver {
         let cut = std::mem::take(&mut self.interrupting) || frame["is_error"] == true;
         self.events.push_back(DriverEvent::TurnDone { text, refused: false, cut });
     }
-}
-
-/// What a file holds after Write or Edit. None when the user changed the text, or Claude does not say.
-fn written(result: &Value) -> Option<String> {
-    if result["userModified"] == true { return None; }
-    if let Some(content) = result["content"].as_str() { return Some(content.to_owned()); }
-    let (before, old, new) = (result["originalFile"].as_str()?, result["oldString"].as_str()?, result["newString"].as_str()?);
-    if old.is_empty() { return None; }
-    Some(if result["replaceAll"] == true { before.replace(old, new) } else { before.replacen(old, new, 1) })
 }
 
 fn remember(ids: &mut VecDeque<String>, id: &str) -> bool {

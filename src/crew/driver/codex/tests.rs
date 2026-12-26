@@ -706,14 +706,14 @@ fn a_used_up_quota_is_no_failure_of_the_turn() -> Result<()> {
 }
 
 #[test]
-fn a_new_file_comes_with_its_content() -> Result<()> {
+fn an_edit_tells_its_files() -> Result<()> {
     let mut driver = replay()?;
     let item = json!({"type":"fileChange","status":"completed","changes":[{"path":"/project/new","kind":{"type":"add"},"diff":"hi\n"},
         {"path":"/project/old","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-a\n+b\n"}]});
     driver.completed_item(&item, "role-thread", "1", String::new());
     let changes: Vec<_> = driver.events.iter().filter_map(|event|
-        if let DriverEvent::FileChange { path, content } = event { Some((path.as_str(), content.as_deref())) } else { None }).collect();
-    assert_eq!(changes, [("/project/new", Some("hi\n")), ("/project/old", None)]);
+        if let DriverEvent::FileChange { path } = event { Some(path.as_str()) } else { None }).collect();
+    assert_eq!(changes, ["/project/new", "/project/old"]);
     Ok(())
 }
 

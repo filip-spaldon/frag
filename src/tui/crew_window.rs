@@ -562,13 +562,9 @@ impl CrewWindow {
                 keys
             }
             Page::Changes(changes, _) => match &changes.diff {
-                Some(diff) if diff.undo.is_some() => vec![hint("y", "Bring it back", 0), hint("↑↓", "Scroll", 1), hint("esc", "Leave it", 0)],
                 Some(_) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
-                None => {
-                    let mut keys = vec![hint("enter", "Diff", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)];
-                    if changes.can_undo() { keys.insert(1, hint("u", "Undo", 0)); }
-                    keys
-                }
+                None if changes.is_empty() => vec![hint("esc", "Back", 0)],
+                None => vec![hint("enter", "Diff", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
             },
             Page::Talk if self.mode_picker.is_some() =>
                 vec![hint("enter", "Choose", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)],
@@ -1428,13 +1424,7 @@ impl App {
             (KeyCode::Up | KeyCode::Down, _) => { window.scroll(k.code == KeyCode::Down, 1); return; }
             (KeyCode::Esc, true) => { changes.diff = None; Ok(()) }
             (KeyCode::Esc, false) => { window.page = Page::Talk; Ok(()) }
-            (KeyCode::Char('y'), true) => {
-                let Some((command, _)) = changes.diff.as_mut().and_then(|diff| diff.undo.take()) else { return };
-                changes.diff = None;
-                return self.send_crew(Some(command));
-            }
             (KeyCode::Enter, false) => { *top = 0; changes.enter(shown) }
-            (KeyCode::Char('u'), false) => { *top = 0; changes.undo(shown) }
             _ => Ok(()),
         };
         if let Err(e) = done { self.error(format!("{e:#}")); }
@@ -1571,17 +1561,10 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
         }
         Page::Changes(changes, _) => match &changes.diff {
             Some(diff) => {
-                let mut ask = Vec::new();
-                if let Some((_, warning)) = &diff.undo {
-                    if let Some(text) = warning { ask.extend(crew_talk::marked("! ", text, warn(), usize::from(body.width).saturating_sub(2), 4)); }
-                    ask.push(Line::styled("Bring it back as it was before this change?", warn().patch(bold())));
-                }
                 let mut lines = vec![Line::styled(diff.title.clone(), bold())];
                 lines.push(Line::default());
                 lines.extend(diff.lines.iter().flat_map(|line| code::wrap(line, usize::from(body.width).saturating_sub(2))));
-                let [text, below] = Layout::vertical([Constraint::Min(1), Constraint::Length(ask.len() as u16)]).areas(body);
-                f.render_widget(Paragraph::new(ask), Rect { x: below.x + 1, width: below.width.saturating_sub(1), ..below });
-                draw_text(f, text, window, lines);
+                draw_text(f, body, window, lines);
             }
             None => draw_changes(f, body, window, paths),
         },

@@ -551,6 +551,7 @@ mod tests {
         let crew = Crew::new();
         let (home, project) = (crew.dir.path().join("home"), crew.dir.path().join("home/project"));
         std::fs::create_dir_all(&project).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&project).status().unwrap().success());
         let mut paths = Paths::with_home(&home);
         paths.data_dir = crew.dir.path().join("data");
         std::fs::create_dir_all(&paths.data_dir).unwrap();
@@ -562,10 +563,8 @@ mod tests {
         let long: String = (0..3_000).map(|n| format!("riadok č. {n}\n")).collect();
         let files = [project.join("long.txt"), project.join("short.txt")];
         recorder.begin(1).unwrap();
-        recorder.before(1, &files).unwrap();
         std::fs::write(&files[0], &long).unwrap();
         std::fs::write(&files[1], "krátky\n").unwrap();
-        recorder.after(1, &files).unwrap();
         recorder.end(1).unwrap();
         let whole = recorder.diff(None, None, 0, usize::MAX).unwrap();
         crew.save("recorder_json", serde_json::to_string(&recorder).unwrap());

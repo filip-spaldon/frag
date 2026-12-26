@@ -40,8 +40,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
     finds a safer way; after three refusals in a row you are asked. Searching the web and reading a public page is free for every role. Always a card: logins, agents' homes and startup files,
     `sudo` and the system, force push and deleting what is published. Bringing in the code of a pull request that you did not ask for asks once.
     A tester that may change only tests can run everything else. The Coordinator finishes what follows from your request and asks at most once, at the end.
-  - `c` shows what the crew changed: from git in a git project, else from frag's own record, also for files outside the
-    project, with diffs and undo. The crew works on the current branch.
+  - `c` shows what the crew changed in the git project, with diffs. Files outside git are not followed. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
   - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/rename`, `/stop` and the ones below) and those of the Coordinator's agent that

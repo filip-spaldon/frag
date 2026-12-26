@@ -16,6 +16,7 @@ use serde_json::json;
 const STOPPED: &str = "the user stopped the crew";
 const FOREIGN: &str = "brings in code of a pull request or another address, which others may have written";
 const NO_CHECK: &str = "no rule of frag and no check of its agent knows it";
+const OUTSIDE: &str = "it edits a file outside the project";
 const FOREIGN_TOOL: &str = "uses a tool of another server, of which frag knows only the name";
 /// What a role is told behind the reason of a refusal in `auto`.
 const SAFER: &str = "Do it in a safer way that needs no permission, or go on without it and say so at the end. Do not try to get around this.";
@@ -192,9 +193,13 @@ impl Runner {
             .is_some_and(|allowed| grants.iter().all(|grant| allowed.contains(grant)));
         match verdict {
             Verdict::Weigh(why, care) => self.weigh(role, id, request, escalated, (why, care), true),
-            // No check stands behind an edit of these two. One that frag can bring back needs none.
-            Verdict::Agent if !granted && self.agent(role) != AgentKind::Claude && matches!(request.kind, OwnedKind::Edit(_)) =>
-                self.release_if_kept(role, id, request, escalated),
+            // No check stands behind an edit of these two, so in `auto` the judge looks at one outside the project.
+            Verdict::Agent if !granted && self.def.mode == Mode::Auto && self.agent(role) != AgentKind::Claude && matches!(request.kind, OwnedKind::Edit(_)) =>
+                self.weigh(role, id, request, escalated, (OUTSIDE, Care::Judge), true),
+            Verdict::Agent if !granted && self.agent(role) != AgentKind::Claude && matches!(request.kind, OwnedKind::Edit(_)) => {
+                self.ask(role, &id, request, escalated)?;
+                self.answer_agent(role, id, agents::Decision::Ask)
+            }
             // Nothing stands behind Antigravity, so there the user decides.
             Verdict::Agent if !granted && self.agent(role) != AgentKind::Agy => self.release(role, id, request, agents::Decision::Agent, None),
             Verdict::Card | Verdict::Agent if !granted => {
@@ -225,8 +230,7 @@ impl Runner {
             Auto::Free => Verdict::Allow,
             // Claude's own check, or the sandbox of Codex, stands behind what is only unclear or outside the project.
             Auto::Listed(_, Care::Split) if verdict == Verdict::Agent && (agent == AgentKind::Claude && !escalated || sandboxed) => Verdict::Agent,
-            // The paths of an edit say all that it does, so one that frag can bring back needs no check. Behind a command stands
-            // Claude's own check or the sandbox of Codex.
+            // Claude's own check or the sandbox of Codex stands behind it. `request` gives an edit of the others to the judge.
             Auto::Ordinary if sandboxed || agent == AgentKind::Claude && !escalated || matches!(request.kind, OwnedKind::Edit(_)) => Verdict::Agent,
             Auto::Ordinary => Verdict::Weigh(NO_CHECK, Care::Judge),
             Auto::Listed(_, Care::Always) => Verdict::Card,
@@ -446,38 +450,11 @@ impl Runner {
         self.refuse(role, id, request, &format!("{reason}. {SAFER}"), RefusedBy::Frag(reason.into()))
     }
 
-    /// Lets an edit outside the project run if frag can bring back every file of it, else asks the user.
-    fn release_if_kept(&mut self, role: &str, id: String, request: OwnedRequest, escalated: bool) -> Result<()> {
-        let OwnedKind::Edit(files) = &request.kind else { return Ok(()) };
-        let paths: Vec<PathBuf> = files.iter().map(|path| request.cwd.join(path)).collect();
-        let (role, turn) = (role.to_owned(), self.turn_id(role));
-        self.with_record(move |recorder| recorder.keeps(turn, &paths), move |this, kept| {
-            if kept.unwrap_or(false) { return this.release(&role, id, request, agents::Decision::Allow, None); }
-            if this.def.mode == Mode::Auto { return this.weigh(&role, id, request, escalated, ("frag could not bring the file back", Care::Judge), true); }
-            this.ask(&role, &id, request, escalated)?;
-            this.answer_agent(&role, id, agents::Decision::Ask)
-        })
-    }
-
-    /// Lets an action run, once what it may change is kept. Without that it does not run.
+    /// Lets an action run.
     fn release(&mut self, role: &str, id: String, request: OwnedRequest, decision: agents::Decision, answer: Option<Answer>) -> Result<()> {
         let paths = self.named_files(&request);
-        let (role, turn, named) = (role.to_owned(), self.turn_id(role), paths.clone());
-        let sure = decision == agents::Decision::Allow;
-        self.with_record(move |recorder| match paths.is_empty() {
-            true => Ok(()),
-            false if sure => recorder.before(turn, &paths),
-            false => recorder.look(turn, &paths),
-        }, move |this, kept| {
-            if let Err(error) = kept {
-                let reason = format!("frag could not record the files before the change: {error:#}");
-                this.event(Entry::new(Kind::Error, &reason).role(&role).parent(turn))?;
-                this.end_request(&role, &id, answer.as_ref(), &format!("refused: {reason}"), &Err(anyhow!("{reason}")))?;
-                return this.refuse(&role, &id, &request, &reason, RefusedBy::Frag(format!("{error:#}")));
-            }
-            if let Some(answer) = &answer { db::answering(&this.store.conn, answer.card)?; }
-            this.tell(&role, id, request, named, decision, answer)
-        })
+        if let Some(answer) = &answer { db::answering(&self.store.conn, answer.card)?; }
+        self.tell(role, id, request, paths, decision, answer)
     }
 
     /// The files that an action names.
@@ -517,7 +494,7 @@ impl Runner {
                     if let Some(turn) = &mut this.live(&role).turn { turn.left.insert(id, Left { request, paths }); }
                     Ok(())
                 }
-                (Ok(Decided::Answered), decision) => {
+                (Ok(Decided::Answered), _) => {
                     if let Some(turn) = &mut this.live(&role).turn && let Some(text) = turn.let_through.remove(&id) {
                         turn.denied_in_a_row = 0;
                         turn.foreign.extend(policy::foreign_code(&request));
@@ -525,7 +502,7 @@ impl Runner {
                         this.event(Entry::new(Kind::Settled, &text).role(&role).parent(turn))?;
                     }
                     if answer.is_some() && let Some(turn) = &mut this.live(&role).turn { turn.foreign.extend(policy::foreign_code(&request)); }
-                    this.approved(&role, &id, &request, paths, decision == agents::Decision::Agent)?;
+                    this.approved(&role, &id, &request, paths)?;
                     let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
                     if lasting {
                         // Each use of a stored one comes through `grants` too, so none counts where each edit is a question.
@@ -538,16 +515,14 @@ impl Runner {
         })
     }
 
-    /// What follows from a yes, once for each call. `looked`: the recorder does not know yet that the action names `paths`.
-    pub(super) fn approved(&mut self, role: &str, id: &str, request: &OwnedRequest, paths: Vec<PathBuf>, looked: bool) -> Result<()> {
+    /// What follows from a yes, once for each call.
+    pub(super) fn approved(&mut self, role: &str, id: &str, request: &OwnedRequest, paths: Vec<PathBuf>) -> Result<()> {
         self.command_allowed(role, id, request, &paths);
         let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
         turn.not_run.remove(&describe(request));
         turn.named.extend(paths.iter().cloned());
         let job = turn.todo.job;
-        self.update_seen(role, job, |seen| seen.facts.allowed(&describe(request)))?;
-        if !looked || paths.is_empty() { return Ok(()); }
-        self.done(role, move |recorder, turn| recorder.confirm(turn, &paths))
+        self.update_seen(role, job, |seen| seen.facts.allowed(&describe(request))).map(drop)
     }
 
     /// Ends a request, its card and the command that answered it.

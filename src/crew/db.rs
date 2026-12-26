@@ -584,6 +584,13 @@ pub fn jobs(conn: &Connection, session: &str) -> Result<Vec<Job>> {
     Ok(query.query_map([session], read_job)?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The files the crew wrote outside the project's git, for those who check its work.
+pub fn written_outside(conn: &Connection, session: &str) -> Result<Vec<PathBuf>> {
+    let mut all = Vec::new();
+    for path in jobs(conn, session)?.into_iter().flat_map(|job| job.seen.facts.outside) { if !all.contains(&path) { all.push(path); } }
+    Ok(all)
+}
+
 pub fn set_job(conn: &Connection, session: &str, id: JobId, state: JobState) -> Result<()> {
     let started = (state == JobState::Runs).then(now_ms);
     let ended = (!matches!(state, JobState::Queued | JobState::Runs | JobState::Waits)).then(now_ms);
@@ -723,8 +730,6 @@ pub enum Command {
     Decide { request: i64, decision: Decision, scope: Scope },
     /// The user has seen what a job left open.
     Dismiss(JobId),
-    /// Brings back a file that a turn changed.
-    Undo { turn: i64, path: PathBuf },
     /// A slash command of the Coordinator's agent.
     RunCommand {
         name: String,

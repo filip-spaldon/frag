@@ -136,9 +136,8 @@ A question from any role appears in the window: once, until the crew ends (not i
 rules you gave Codex or Agy yourself apply before frag is asked; `frag doctor` lists them.
 
 **Changes.** In a git project the crew works on your current branch, also with uncommitted changes,
-and makes no branches or commits of its own. Changes outside git, such as in `~/.config` or
-`/usr/local/bin`, are recorded as diffs and can be undone. A file that a script changes in a place
-its command does not name can be missed.
+and makes no branches or commits of its own. `/changes` shows what it changed there. Files outside git, such as in `~/.config`,
+are not followed: frag has no diff and no undo for them.
 
 **Your own crews** go to `~/.config/frag/config.toml`:
 

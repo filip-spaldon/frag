@@ -281,7 +281,7 @@ impl Page<'_> {
                 if exit != 0 { self.text("    ", &format!("exit {exit}"), warn()); }
             }
             Kind::Changes => {
-                let files = event.payload["files"].as_array().into_iter().flatten().filter(|file| file["named"] == true).count();
+                let files = event.payload["files"].as_array().into_iter().flatten().filter(|file| file["named"] != false).count();
                 self.text("  ", &format!("changed {} · c shows them", plural(files, "file", "files")), dim());
             }
             Kind::Card => {

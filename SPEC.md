@@ -1524,9 +1524,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 - **What the user sees** of a Coordinator turn is its last message, once. A turn that gave jobs or asked has no answer; the
   answer comes with the results, which reach the Coordinator in one text. frag marks its own texts to a role with
   `<frag-crew>`, so the history, titles and the team see only the user's words.
-- **A request** goes to the policy, then to the user if it is a card. Only when it is allowed the recorder keeps the files it
-  names, and only then the agent gets its answer; without the record it is refused. The order of an answer to a card: the
-  request is still open and the crew not stopped, the files are kept, the card is `answering`, the agent is told, and only when
+- **A request** goes to the policy, then to the user if it is a card. The order of an answer to a card: the
+  request is still open and the crew not stopped, the card is `answering`, the agent is told, and only when
   the agent has it the outcome is written: the card's text, the permission for the crew, the earlier refusal that is solved now,
   the refusal, and the end of the user's command. An agent that took its request back, or cannot take a yes, leaves no
   permission, and the user's command says so. Stop withdraws the open cards of the turns it ends. What frag leaves to Claude's own
@@ -1749,40 +1748,23 @@ Every running item is one host process of its own (`src/host/`), detached from t
   agents' homes are the active ones when the crew is opened, and all `~/.claude-*` and `~/.codex-*`. What a link with a
   secret name leads to is secret too. Contents that only the user's git holds are checked whole, up to 5 MB, before a
   job's changes are listed.
-- `fs_safe::read_regular` is the only way to open a file a command named: no links, pipes or devices, and a size limit.
-- `Recorder` (`mod.rs`) follows a job: `begin`, `before` an allowed action and `after` it, `end` with the changed
-  files and moved refs. `wrote` replaces `after` for an edit tool whose exact text is known. What it knows of the files
-  is on disk for a restart (`seen.json`, replaced whole). If that cannot be read while a job runs, the job's files are
-  listed as not seen before, without undo. A file counts as new only where frag had looked before the job; else it
-  is changed, with its earlier text unknown.
-- **Project in git** (`project.rs`): the files that differ from HEAD, before and after, read with plumbing that
-  never writes to `.git`. New contents go to `<data>/snapshots/<session>/project.git`, which reads the repository's
+- `fs_safe::read_regular` is the only way to open a file of the project: no links, pipes or devices, and a size limit.
+- `Recorder` (`mod.rs`) follows a job: `begin`, and `end` with the changed files and moved refs.
+- **Only the project's git** (`project.rs`) is followed, as in the agents themselves: the files that differ from HEAD, before and after, read
+  with plumbing that never writes to `.git`. New contents go to `<data>/snapshots/<session>/project.git`, which reads the repository's
   objects as an alternate. If HEAD moved, the list holds what differs from the new HEAD and what commits made during
   the job in this worktree changed (on a new branch or a detached HEAD compared with the commit they started from);
-  branch, tag and HEAD moves are listed as refs. No undo: that is git's job. A
-  submodule shows its commit; files inside it only when they are named. A repository that holds the whole home is
-  treated as a folder.
-- **Folder outside git**: a snapshot of up to 20,000 files (without `.git`, `target`, `node_modules`, `.venv`, logins and
-  the agents' homes; content up to 5 MB). In a larger folder the first-level subfolder of a named path is captured when
-  first seen.
-- **Outside the project**: named paths are captured wherever they are, also from a git project. A named folder with
-  more than 1,000 files is only listed, one with more than 20,000 not looked at.
-- **Known places** (`places.rs`): `~/.config`, `~/.local/bin`, `~/.agents`, files directly in home, `/usr/local`, and what
-  symlinks in them lead to inside home, under the real path; directly in home only links to files are followed.
-  A linked single file is taken before the places still waiting.
-  Browsers, caches and logs are skipped. All places together hold at most 20,000 files; a place that does not fit is
-  left out. `Recorder::left_out` names every folder where changes can be missed. For a crew opened
-  outside git their content is kept up to 1 MB per file; from a git project only names, sizes and times are compared.
-  A change there that no action named has `named` false ("also changed"). What agents and herdr keep for themselves in their homes is then left
-  out (`Runner::own_state`), but not the settings there. `~/.claude.json` is left out too: Claude writes it all the time, and frag keeps nothing of it to compare.
-- **Store**: everything outside git goes to `<data>/snapshots/places.git`, shared by all crews. A file lock is held from a
-  new object until a ref leads to it, and by the prune. When a crew opens, snapshots older than 30 days are deleted
-  with their objects.
-- **Undo** outside git restores content and mode of one file, only while it still is what the crew left, with the same
-  permissions. It checks that before and after it moves the file aside. It never deletes a file older than the job. An
-  edit between two actions of the job, after it or during the undo is a refusal. A file changed by a command can hold
-  someone else's text too, so frag asks first. Where frag cannot write (root) or never writes (`~/.agents` and whatever
-  a link in it or below it names, under any path), it gives the shell command that restores the file.
+  branch, tag and HEAD moves are listed as refs. A submodule shows its commit, not the files inside it. Ignored files are not listed.
+  Nothing is brought back by frag: that is git's job.
+- **Outside git nothing is recorded**: no copy, no diff, no undo. That holds for files beside the project, for a crew opened in a
+  folder without git, and for a repository that holds the whole home. `/changes` of such a crew says so. The names of the files that edit
+  tools wrote there (`Facts::outside`, without folders for temporary files and the agents' homes) stay with the job: they count as a change,
+  so that the checking roles run, and those roles and the Coordinator get them as a list to read. What a tester writes there starts no check.
+  What a command writes outside git nobody lists.
+- **Store**: a file lock is held from a new object until a ref leads to it, and by the prune. When a crew opens, folders of sessions
+  without a job for 30 days are deleted; snapshots older than 30 days go when the next job begins.
+- What earlier versions recorded outside git (`snapshots/places.git`, `seen.json`) is not read any more. Their crews still open; `/changes` shows
+  the part in git.
 
 - **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one classifier and decision table
   for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`: `read`, `tests`,
@@ -1798,8 +1780,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
       program with options that write is not free with one. The name of a host alone, as the sandbox of Codex gives it, is none of these. Also free: `--help` and `--version` of
       installed programs, `agy changelog`, `objdump` and `readelf`. The skills and notes of the user are among it, with every spelling of their paths.
     - *Ordinary*: nothing of the list below is in it. Claude's own check decides, or the sandbox of Codex. For Agy, and for a Codex command that
-      has to leave the sandbox, the judge does. An edit outside the project runs without a question if the recorder can bring back every file of
-      it, else the judge decides (Claude: its own check).
+      has to leave the sandbox, the judge does. So does it for their edits outside the project.
     - *On the list*: `Care` says who can let it through:
 
       | Care | What | Who decides |
@@ -1914,7 +1895,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     included. `Access::Tests` limits edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,
     `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*_tests.rs`); other edits, and every edit made by a
     command, become a card. In `auto` a direct edit of another file of the project is refused with that reason, and commands may write, which shows in the changes. Project commands stay allowed for it, because tests run the project's code
-    anyway; the change recorder reports what a role changed.
+    anyway; the change recorder reports what a role changed in the project.
 
 ## 17. Initial content (seed)
 

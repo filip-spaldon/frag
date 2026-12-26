@@ -726,21 +726,6 @@ fn the_role_text_of_a_resumed_session_is_marked_as_frags() {
     assert_eq!(crate::noise::user_text(text), "Go on");
 }
 
-#[test]
-fn an_edit_tells_what_it_wrote() {
-    let edit = |all: bool| json!({"filePath":"/project/a","originalFile":"one two two","oldString":"two","newString":"three","replaceAll":all});
-    let by_the_user = json!({"filePath":"/project/a","content":"all","userModified":true});
-    let results = [(json!({"filePath":"/project/a","content":"all\n"}), Some("all\n")), (edit(true), Some("one three three")),
-        (edit(false), Some("one three two")), (by_the_user, None), (json!("The file was changed"), None)];
-    for (result, wrote) in results {
-        let mut driver = parser();
-        driver.frame(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Write","input":{"file_path":"/project/a"}}]}})).unwrap();
-        driver.frame(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]},"tool_use_result":result})).unwrap();
-        let content = driver.events.iter().find_map(|event| if let DriverEvent::FileChange { path, content } = event { Some((path.as_str(), content.as_deref())) } else { None });
-        assert_eq!(content, Some(("/project/a", wrote)), "{result}");
-    }
-}
-
 /// What a subagent thinks is not the role's.
 #[test]
 fn only_the_roles_own_thinking_is_told() {

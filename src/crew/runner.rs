@@ -429,12 +429,8 @@ impl Runner {
     fn with_record<T: Send + 'static>(&mut self, work: impl FnOnce(&mut Recorder) -> Result<T> + Send + 'static,
         then: impl FnOnce(&mut Self, Result<T>) -> Result<()> + Send + 'static) -> Result<()> {
         self.after_commit(move |this| {
-            let known = this.left_out();
             let done = this.record(work);
-            this.atomic(|this| {
-                this.tell_left_out(&known)?;
-                then(this, done)
-            })
+            this.atomic(|this| then(this, done))
         })
     }
 
@@ -453,14 +449,4 @@ impl Runner {
             job.join().unwrap_or_else(|_| bail!("the recorder failed"))
         })
     }
-
-    /// Shows once which folders are too large to be recorded.
-    fn tell_left_out(&mut self, known: &BTreeSet<PathBuf>) -> Result<()> {
-        let new: Vec<String> = self.left_out().difference(known).map(|folder| folder.display().to_string()).collect();
-        if new.is_empty() { return Ok(()); }
-        self.event(Entry::new(Kind::Notice, &format!("too many files, so frag can miss changes in: {}", new.join(", "))))?;
-        Ok(())
-    }
-
-    fn left_out(&self) -> BTreeSet<PathBuf> { self.recorder.left_out().into_iter().map(Path::to_path_buf).collect() }
 }

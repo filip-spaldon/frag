@@ -65,7 +65,7 @@ pub(super) fn span(ms: i64) -> String {
 
 /// How a job stands, as frag sees it: mark, words, color. The role's own word is only in the detail.
 pub(super) fn status(job: &Job) -> (&'static str, String, Style) {
-    let files = job.job.seen.facts.changed.iter().filter(|file| file.named).count();
+    let files = job.job.seen.facts.changed.len();
     let (mark, word, style) = match job.job.state {
         JobState::Queued => ("○", "queued", dim()),
         JobState::Runs => ("◐", "works", accent()),

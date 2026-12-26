@@ -1,17 +1,17 @@
 //! Files as frag saw them, and their contents in a bare git repository of frag's own.
 
 use super::{MAX_FILE, store_allowed};
-use crate::fs_safe::{read_regular, rename_exclusive, safe_location};
+use crate::fs_safe::read_regular;
 use crate::git::{clear_git_env, run_git};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,7 +25,7 @@ pub(super) type State = BTreeMap<PathBuf, Seen>;
 
 /// Why a file is listed by name only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Hidden { Secret, Large, Unreadable, Listed, Submodule, Unseen, Missing }
+pub(super) enum Hidden { Secret, Large, Unreadable, Submodule, Missing }
 
 impl Hidden {
     pub fn reason(self) -> &'static str {
@@ -33,9 +33,7 @@ impl Hidden {
             Self::Secret => "it may hold a secret, so frag kept no content",
             Self::Large => "it is too large, so frag kept no content",
             Self::Unreadable => "frag cannot read it",
-            Self::Listed => "frag kept only its name, size and time",
             Self::Submodule => "files inside this submodule changed",
-            Self::Unseen => "frag did not see the file before the change",
             Self::Missing => "its content is not there any more",
         }
     }
@@ -66,14 +64,8 @@ impl Seen {
 
     pub fn stored(mode: u32, oid: String) -> Self { Self { mode, oid: Some(oid), ..Self::default() } }
 
-    pub fn hidden(mode: u32, hidden: Hidden) -> Self { Self { mode, hidden: Some(hidden), ..Self::default() } }
 
     fn numbers(&self) -> (u32, u64, i64, u64) { (self.mode, self.size, self.mtime, self.ino) }
-
-    /// Whether these are the numbers of a file that was not written since.
-    pub fn is(&self, meta: &fs::Metadata) -> bool { self.numbers() == Self::of(meta).numbers() }
-
-    pub fn is_link(&self) -> bool { self.mode & 0o170000 == 0o120000 }
 
     pub fn is_submodule(&self) -> bool { self.mode & 0o170000 == 0o160000 }
 }
@@ -111,7 +103,7 @@ impl Drop for Lock {
 
 /// A private repository whose trees start at `root`.
 #[derive(Clone)]
-pub(super) struct Store { pub dir: PathBuf, pub root: PathBuf, pub objects: Option<PathBuf>, pub format: String, pub private: Vec<PathBuf> }
+pub(super) struct Store { pub dir: PathBuf, pub root: PathBuf, pub objects: PathBuf, pub format: String, pub private: Vec<PathBuf> }
 
 impl Store {
     fn git(&self, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -132,25 +124,23 @@ impl Store {
         if new.dir.exists() { fs::remove_dir_all(&new.dir)?; }
         fs::DirBuilder::new().mode(0o700).create(&new.dir)?;
         new.git(&["init", "--quiet", "--bare", "--template=", &format!("--object-format={}", self.format)], &[], None)?;
-        if let Some(objects) = &self.objects {
-            let mut line = Vec::new();
-            quote(&mut line, objects);
-            fs::create_dir_all(new.dir.join("objects/info"))?;
-            fs::write(new.dir.join("objects/info/alternates"), line)?;
-        }
+        let mut line = Vec::new();
+        quote(&mut line, &self.objects);
+        fs::create_dir_all(new.dir.join("objects/info"))?;
+        fs::write(new.dir.join("objects/info/alternates"), line)?;
         fs::rename(&new.dir, &self.dir).with_context(|| format!("{} is no repository", self.dir.display()))
     }
 
-    /// Reads a file or link of at most `max` bytes. The content comes back only if it may be stored.
-    pub fn look(&self, path: &Path, meta: &fs::Metadata, max: u64) -> (Seen, Option<Vec<u8>>) {
+    /// Reads a file or link of at most `MAX_FILE` bytes. The content comes back only if it may be stored.
+    fn look(&self, path: &Path, meta: &fs::Metadata) -> (Seen, Option<Vec<u8>>) {
         let read = if meta.is_symlink() {
             fs::read_link(path).map(|target| (meta.clone(), target.as_os_str().as_bytes().to_vec()))
         } else {
-            read_regular(path, max)
+            read_regular(path, MAX_FILE)
         };
         let Ok((meta, bytes)) = read else { return (Seen { hidden: Some(Hidden::Unreadable), ..Seen::of(meta) }, None) };
         let real = path.canonicalize().unwrap_or_else(|_| path.into());
-        let hidden = if bytes.len() as u64 > max { Some(Hidden::Large) } else { self.secret(path, &real, &bytes) };
+        let hidden = if bytes.len() as u64 > MAX_FILE { Some(Hidden::Large) } else { self.secret(path, &real, &bytes) };
         (Seen { hidden, ..Seen::of(&meta) }, hidden.is_none().then_some(bytes))
     }
 
@@ -190,31 +180,26 @@ impl Store {
         Ok(())
     }
 
-    /// Looks at files again; `None` stands for the content limit of files that are only listed. A file with the
-    /// numbers it had keeps what is known of it. New contents are stored and stay reachable from `reference`.
-    pub fn observe(&self, reference: Option<&str>, files: BTreeMap<PathBuf, Option<u64>>, known: &State)
-                   -> Result<Vec<(PathBuf, Option<Seen>)>> {
+    /// Looks at files again. A file with the numbers it had keeps what is known of it. New contents are stored.
+    pub fn observe(&self, files: BTreeSet<PathBuf>, known: &State) -> Result<Vec<(PathBuf, Option<Seen>)>> {
         let mut out = Vec::with_capacity(files.len());
         let (mut contents, mut size) = (Vec::new(), 0);
-        for (path, max) in files {
+        for path in files {
             let meta = match path.symlink_metadata() {
                 Ok(meta) if meta.is_file() || meta.is_symlink() => meta,
                 // A file in a folder that was closed is not deleted.
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    out.push((path, Some(Seen::hidden(0, Hidden::Unreadable))));
+                    out.push((path, Some(Seen { hidden: Some(Hidden::Unreadable), ..Seen::default() })));
                     continue;
                 }
                 _ => { out.push((path, None)); continue; }
             };
             let numbers = Seen::of(&meta);
-            let old = known.get(&path).filter(|old| !old.fresh && old.numbers() == numbers.numbers()
-                && (max.is_none() || old.hidden != Some(Hidden::Listed)));
-            let seen = match (old, max) {
-                (Some(old), _) => old.clone(),
-                (None, None) => Seen { hidden: Some(Hidden::Listed), ..numbers },
-                (None, Some(max)) if meta.is_file() && meta.len() > max => Seen { hidden: Some(Hidden::Large), ..numbers },
-                (None, Some(max)) => {
-                    let (seen, bytes) = self.look(&path, &meta, max);
+            let seen = match known.get(&path).filter(|old| !old.fresh && old.numbers() == numbers.numbers()) {
+                Some(old) => old.clone(),
+                None if meta.is_file() && meta.len() > MAX_FILE => Seen { hidden: Some(Hidden::Large), ..numbers },
+                None => {
+                    let (seen, bytes) = self.look(&path, &meta);
                     if let Some(bytes) = bytes {
                         size += bytes.len();
                         contents.push((out.len(), bytes));
@@ -223,18 +208,18 @@ impl Store {
                 }
             };
             out.push((path, Some(seen)));
-            if size > BATCH { self.fill(reference, &mut out, std::mem::take(&mut contents))?; size = 0; }
+            if size > BATCH { self.fill(&mut out, std::mem::take(&mut contents))?; size = 0; }
         }
-        self.fill(reference, &mut out, contents)?;
+        self.fill(&mut out, contents)?;
         Ok(out)
     }
 
-    fn fill(&self, reference: Option<&str>, out: &mut [(PathBuf, Option<Seen>)], contents: Vec<(usize, Vec<u8>)>) -> Result<()> {
+    fn fill(&self, out: &mut [(PathBuf, Option<Seen>)], contents: Vec<(usize, Vec<u8>)>) -> Result<()> {
         let files: Vec<_> = contents.iter().filter_map(|(at, bytes)| {
             let (path, seen) = &out[*at];
             Some((path.as_path(), seen.as_ref()?.mode, bytes.as_slice()))
         }).collect();
-        let ids = self.add(reference, &files)?;
+        let ids = self.add(&files)?;
         for ((at, _), oid) in contents.iter().zip(ids) {
             if let Some(seen) = &mut out[*at].1 { seen.oid = Some(oid); }
         }
@@ -242,7 +227,7 @@ impl Store {
     }
 
     /// Stores contents the filter has let through and gives their object ids.
-    pub fn add(&self, reference: Option<&str>, files: &[(&Path, u32, &[u8])]) -> Result<Vec<String>> {
+    fn add(&self, files: &[(&Path, u32, &[u8])]) -> Result<Vec<String>> {
         if files.is_empty() { return Ok(Vec::new()); }
         let _lock = self.lock()?;
         self.create()?;
@@ -252,18 +237,14 @@ impl Store {
             input.extend_from_slice(bytes);
             write!(input, "\nget-mark :{}\n", mark + 1)?;
         }
-        if let Some(reference) = reference {
-            commit(&mut input, reference, self.id(reference).as_deref());
-            for (mark, (path, mode, _)) in files.iter().enumerate() { self.entry(&mut input, *mode, &format!(":{}", mark + 1), path); }
-        }
         let out = String::from_utf8(self.import(&input)?)?;
         let ids: Vec<_> = out.lines().map(str::to_owned).collect();
         ensure!(ids.len() == files.len(), "git stored {} of {} files", ids.len(), files.len());
         Ok(ids)
     }
 
-    /// Holds other crews back: no new object may be pruned before a ref leads to it.
-    pub fn lock(&self) -> Result<Lock> {
+    /// Holds back who else reads the crew's changes: no new object may be pruned before a ref leads to it.
+    fn lock(&self) -> Result<Lock> {
         if let Some(folder) = self.dir.parent() { fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?; }
         let file = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(self.dir.with_extension("lock"))?;
         // SAFETY: the descriptor is open for as long as the call lasts.
@@ -271,18 +252,19 @@ impl Store {
         Ok(Lock(file))
     }
 
-    /// Deletes snapshots older than 30 days, and all contents nothing leads to; without `always` only after an old
-    /// one. True if contents that were known may be gone.
-    pub fn expire(&self, always: bool) -> Result<bool> {
+    /// Deletes snapshots older than 30 days, and after one all contents nothing leads to. True if contents that were known
+    /// may be gone.
+    pub fn expire(&self) -> Result<bool> {
         if !self.ready() { return Ok(true); }
         let _lock = self.lock()?;
         let list = self.git(&["for-each-ref", "--format=%(committerdate:unix) %(refname)"], &[], None)?;
         let limit = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().saturating_sub(KEPT).as_secs();
         let old: String = String::from_utf8_lossy(&list).lines().filter_map(|line| line.split_once(' '))
             .filter(|(time, _)| time.parse::<u64>().is_ok_and(|time| time < limit)).map(|(_, name)| format!("delete {name}\n")).collect();
-        if !old.is_empty() { self.git(&["update-ref", "--stdin"], &[], Some(old.as_bytes()))?; }
-        if always || !old.is_empty() { self.git(&["prune", "--expire=now"], &[], None)?; }
-        Ok(!old.is_empty())
+        if old.is_empty() { return Ok(false); }
+        self.git(&["update-ref", "--stdin"], &[], Some(old.as_bytes()))?;
+        self.git(&["prune", "--expire=now"], &[], None)?;
+        Ok(true)
     }
 
     fn import(&self, input: &[u8]) -> Result<Vec<u8>> {
@@ -294,27 +276,13 @@ impl Store {
         quote(input, path.strip_prefix(&self.root).unwrap_or(path));
     }
 
-    fn id(&self, name: &str) -> Option<String> {
-        let id = self.git(&["rev-parse", "--quiet", "--verify", name], &[], None).ok()?;
-        String::from_utf8(id).ok().map(|id| id.trim_end().to_owned())
-    }
-
-    /// Lets `reference` hold exactly the contents of `known`, without its history. False if one of them is gone.
-    pub fn renew(&self, reference: &str, known: &State) -> Result<bool> {
-        let _lock = self.lock()?;
-        let mut input = Vec::new();
-        commit(&mut input, reference, None);
-        for (path, seen) in known { if let Some(oid) = &seen.oid { self.entry(&mut input, seen.mode, oid, path); } }
-        Ok(self.ready() && self.import(&input).is_ok())
-    }
-
     /// Keeps the two sides of some changes as `<base>/before` and `<base>/after`.
     pub fn save(&self, base: &str, pairs: &[Pair]) -> Result<()> {
         let _lock = self.lock()?;
         self.create()?;
         let mut input = Vec::new();
         for side in ["before", "after"] {
-            commit(&mut input, &format!("{base}/{side}"), None);
+            commit(&mut input, &format!("{base}/{side}"));
             for (path, before, after) in pairs {
                 let seen = if side == "before" { before } else { after };
                 if let Some(seen) = seen && let Some(oid) = &seen.oid { self.entry(&mut input, seen.mode, oid, path); }
@@ -334,12 +302,9 @@ impl Store {
         }).collect())
     }
 
-    /// The unified diff of what `save` kept. Files outside a project have their absolute path.
+    /// The unified diff of what `save` kept.
     pub fn diff(&self, base: &str, path: Option<&Path>) -> Result<String> {
-        let absolute = ["--src-prefix=/", "--dst-prefix=/"];
-        let options = if self.objects.is_none() { &absolute[..] } else { &[] };
-        let out = self.compare(base, &[&["-p", "--no-ext-diff", "--no-textconv"], options].concat(), path)
-            .context(GONE)?;
+        let out = self.compare(base, &["-p", "--no-ext-diff", "--no-textconv"], path).context(GONE)?;
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
@@ -348,10 +313,6 @@ impl Store {
         let path = path.map(|path| path.strip_prefix(&self.root).unwrap_or(path).as_os_str());
         self.git(&[&["diff-tree", "-r", "--no-renames"], options, &[&before, &after, "--"]].concat(), path.as_slice(), None)
     }
-
-    pub fn read(&self, oid: &str) -> Result<Vec<u8>> {
-        self.git(&["cat-file", "blob", oid], &[], None).context(GONE)
-    }
 }
 
 /// The names in git's output with `-z`.
@@ -359,10 +320,9 @@ pub(super) fn paths(bytes: &[u8]) -> impl Iterator<Item = &Path> {
     bytes.split(|byte| *byte == 0).filter(|name| !name.is_empty()).map(|name| Path::new(OsStr::from_bytes(name)))
 }
 
-fn commit(input: &mut Vec<u8>, reference: &str, parent: Option<&str>) {
+fn commit(input: &mut Vec<u8>, reference: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let from = parent.map(|id| format!("from {id}\n")).unwrap_or_default();
-    input.extend_from_slice(format!("commit {reference}\ncommitter frag <frag> {now} +0000\ndata 0\n{from}").as_bytes());
+    input.extend_from_slice(format!("commit {reference}\ncommitter frag <frag> {now} +0000\ndata 0\n").as_bytes());
 }
 
 /// A path as git's input formats take it.
@@ -376,37 +336,4 @@ fn quote(out: &mut Vec<u8>, path: &Path) {
         }
     }
     out.extend_from_slice(b"\"\n");
-}
-
-/// Gives a file its old mode and content back, or takes it away if there was none. `verify` must accept the live
-/// file twice: in its place before anything is written, and again once nobody else can reach it by its name.
-pub(super) fn restore(path: &Path, old: Option<(u32, Vec<u8>)>, mut verify: impl FnMut(&Path) -> Result<()>) -> Result<()> {
-    safe_location(path)?;
-    verify(path)?;
-    let folder = path.parent().context("file has no folder")?;
-    if !folder.exists() { fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?; }
-    let replacement = old.map(|(mode, bytes)| -> Result<_> {
-        let mut file = tempfile::Builder::new().prefix(".frag-undo-").tempfile_in(folder)?;
-        file.write_all(&bytes)?;
-        file.as_file().set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
-        file.as_file().sync_all()?;
-        Ok(file)
-    }).transpose()?;
-    let install = || replacement.map(|file| file.persist_noclobber(path)).transpose();
-    if path.symlink_metadata().is_err() {
-        // It may have gone while the replacement was written.
-        verify(path)?;
-        return install().map(drop).map_err(Into::into);
-    }
-    let aside = tempfile::Builder::new().prefix(".frag-displaced-").tempdir_in(folder)?;
-    let displaced = aside.path().join("original");
-    fs::rename(path, &displaced)?;
-    if let Err(error) = verify(&displaced).and_then(|()| install().map(drop).map_err(Into::into)) {
-        if let Err(recovery) = rename_exclusive(&displaced, path) {
-            let kept = aside.keep();
-            return Err(error.context(format!("cannot put the file back ({recovery}); it is in {}", kept.display())));
-        }
-        return Err(error);
-    }
-    Ok(())
 }

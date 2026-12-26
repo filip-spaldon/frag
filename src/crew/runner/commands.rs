@@ -128,14 +128,6 @@ impl Runner {
                 }
                 Ok(())
             }
-            Command::Undo { turn, path } => {
-                self.recorder_dirty = true;
-                let path = self.recorder.undo(turn, &path)?;
-                let text = format!("The user brought back {} as it was before.", path.display());
-                let shown = format!("The user brought back {} as it was before.", crate::cli::home_rel(&self.paths, &path.to_string_lossy()));
-                self.event(Entry::new(Kind::Undo, &shown).parent(turn).with(json!({"path": path})))?;
-                self.flow.apply(Input::Notice(text)).map(drop)
-            }
             Command::RunCommand { name, args, typed } => {
                 let name = name.trim_start_matches('/');
                 ensure!(!name.is_empty() && !name.chars().any(char::is_whitespace), "invalid skill or command name");

@@ -553,21 +553,18 @@ fn save(c: &Crew, recorder: Option<&Recorder>, runtime: Value) {
     db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
 }
 
-/// A turn that changed a file of the project and one beside it, as the recorder has it.
-fn changed(c: &Crew, turn: i64, outside: &Path) {
+fn in_git(c: &Crew) { assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&c.folder).status().unwrap().success()); }
+
+/// A turn that changed two files of the project, as the recorder has it. The folder must be in git before the crew begins.
+fn changed(c: &Crew, turn: i64, file: &Path) {
     let paths = &c.f.app.ctx.paths;
     let mut recorder = Recorder::open(&c.folder, paths, &c.sid).unwrap();
     recorder.begin(turn).unwrap();
-    recorder.before(turn, &[outside.to_owned()]).unwrap();
     std::fs::write(c.folder.join("quota.rs"), "fn quota() {}\n").unwrap();
-    let new = std::fs::read_to_string(outside).unwrap().replace("old", "new").replace("count = 1", "count = 20").replace("  return list;", "  // The newest first.\n  return list.reverse();");
-    std::fs::write(outside, new).unwrap();
-    recorder.after(turn, &[outside.to_owned()]).unwrap();
-    let (mut files, _) = recorder.end(turn).unwrap();
+    let new = std::fs::read_to_string(file).unwrap().replace("old", "new").replace("count = 1", "count = 20").replace("  return list;", "  // The newest first.\n  return list.reverse();");
+    std::fs::write(file, new).unwrap();
+    let (files, _) = recorder.end(turn).unwrap();
     save(c, Some(&recorder), json!({}));
-    let mut other = files[0].clone();
-    (other.path, other.named) = (c.f.dir.path().join("meanwhile.txt"), false);
-    files.push(other);
     let refs = [RefMove { name: "refs/heads/dev".into(), from: Some("1f2e3d4a5b".into()), to: Some("5a6b7c8d9e".into()) }];
     c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": files, "refs": refs})));
 }
@@ -575,64 +572,47 @@ fn changed(c: &Crew, turn: i64, outside: &Path) {
 #[test]
 fn changes_view() {
     let mut c = crew();
-    let outside = c.f.dir.path().join("notes.txt");
-    std::fs::write(&outside, "old\n").unwrap();
+    in_git(&c);
+    let notes = c.folder.join("notes.txt");
+    std::fs::write(&notes, "old\n").unwrap();
     let turn = c.asks("change them");
-    changed(&c, turn, &outside);
+    changed(&c, turn, &notes);
+    // An older version also listed files outside git, and what was brought back.
+    let old = json!({"path": c.f.dir.path().join("outside.txt"), "status": "M", "added": 1, "removed": 0, "named": true, "undo": "Yes"});
+    c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": [old], "refs": []})));
+    c.write(Entry::new(Kind::Undo, "The user brought back outside.txt as it was before.").parent(turn).with(json!({"path": c.f.dir.path().join("outside.txt")})));
     c.answers(turn, "Changed.");
     c.see(100, 30);
     c.key(KeyCode::Enter);
     c.press('c');
     let out = c.see(100, 30);
-    assert!(["Project", "quota.rs", "Outside the project", "notes.txt", "1 file also changed", "refs/heads/dev", "1f2e3d4 → 5a6b7c8"]
-        .iter().all(|text| out.contains(text)), "{out}");
-    assert!(!out.contains("meanwhile.txt"), "folded: {out}");
-    // Git undoes what is in the project: no key is offered, and pressing it says so.
-    assert!(!out.contains("Undo"), "{out}");
-    c.press('u');
-    let out = c.see(100, 30);
-    assert!(out.contains("bring it back with git"), "{out}");
+    assert!(["Files", "2 files", "quota.rs", "notes.txt", "refs/heads/dev", "1f2e3d4 → 5a6b7c8"].iter().all(|text| out.contains(text)), "{out}");
+    assert!(!out.contains("outside.txt") && !out.contains("Undo"), "{out}");
+    c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!(out.contains("+fn quota() {}"), "{out}");
     c.key(KeyCode::Esc);
-    // Outside it frag does, after a look at what goes.
-    c.key(KeyCode::Down);
-    assert!(c.see(100, 30).contains("Undo"));
-    c.press('u');
-    let out = c.see(100, 30);
-    assert!(out.contains("-old") && out.contains("+new") && out.contains("Bring it back"), "{out}");
-    c.key(KeyCode::Esc);
-    c.told_nothing();
-    c.press('u');
-    c.press('y');
-    assert_eq!(c.told(), Command::Undo { turn, path: outside.clone() });
-    // The log says what was undone, not the key.
-    assert!(!c.see(100, 30).contains("brought back"));
-    c.write(Entry::new(Kind::Notice, &format!("The user brought back {} as it was before.", outside.display())));
-    assert!(c.see(100, 30).contains("brought back"));
-    c.press('u');
-    assert!(c.see(100, 30).contains("brought back already"));
-    c.key(KeyCode::Down);
+    c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
-    assert!(out.contains("meanwhile.txt"), "{out}");
+    assert!(out.contains("-old") && out.contains("+new"), "{out}");
+    c.told_nothing();
 }
 
 #[test]
-fn undo_row_uses_its_turn_and_path() {
+fn a_crew_outside_git_says_that_it_follows_no_changes() {
     let mut c = crew();
-    let outside = c.f.dir.path().join("notes.txt");
-    std::fs::write(&outside, "old\n").unwrap();
-    let turn = c.asks("change them");
-    changed(&c, turn, &outside);
-    c.answers(turn, "Changed.");
-    c.write(Entry::new(Kind::Undo, "Restored.").parent(turn).with(json!({"path": outside})));
-    c.see(100, 30);
-    c.key(KeyCode::Enter);
-    c.press('c');
-    let out = c.see(100, 30);
-    assert!(out.contains("notes.txt") && out.contains("brought back"), "{out}");
+    let folder = c.f.dir.path().join("plain");
+    std::fs::create_dir_all(&folder).unwrap();
+    save(&c, Some(&Recorder::open(&folder, &c.f.app.ctx.paths, &c.sid).unwrap()), json!({}));
+    for (w, h) in [(120, 30), (50, 30), (160, 8)] {
+        type_str(&mut c.f.app, "/changes");
+        c.key(KeyCode::Enter);
+        let out = c.see(w, h);
+        assert!(out.contains("not in a git repository"), "{w}x{h}: {out}");
+        c.key(KeyCode::Esc);
+    }
 }
 
 #[test]
@@ -2443,9 +2423,10 @@ fn screens() {
 
     let mut c = empty();
     let turn = done(&mut c, &[]);
-    let outside = c.f.dir.path().join("store.js");
-    std::fs::write(&outside, "'use strict';\n\nconst fs = require('node:fs');\nconst count = 1;\n\nfunction load(file) {\n  const list = JSON.parse(fs.readFileSync(file, 'utf8'));\n  return list;\n}\n").unwrap();
-    changed(&c, turn, &outside);
+    in_git(&c);
+    let store = c.folder.join("store.js");
+    std::fs::write(&store, "'use strict';\n\nconst fs = require('node:fs');\nconst count = 1;\n\nfunction load(file) {\n  const list = JSON.parse(fs.readFileSync(file, 'utf8'));\n  return list;\n}\n").unwrap();
+    changed(&c, turn, &store);
     does(&mut c, db::State::Idle);
     c.see(100, 24);
     c.key(KeyCode::Enter);
@@ -2459,9 +2440,6 @@ fn screens() {
     c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
     shoot(&mut c, "diff", 100, 22);
-    c.key(KeyCode::Esc);
-    c.press('u');
-    shoot(&mut c, "undo", 100, 18);
 
     let mut c = with_roles();
     models(&mut c);

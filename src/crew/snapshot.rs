@@ -141,7 +141,7 @@ fn job_line(job: &SnapshotJob) -> String {
 fn build_job(view: &View, job: &Job, cwd: &Path, home: &str, clean: Clean) -> SnapshotJob {
     let agent = view.def.roles.get(&job.job.role).map(|spec| spec.agent);
     let mut files = Vec::new();
-    for changed in job.job.seen.facts.changed.iter().filter(|file| file.named) {
+    for changed in &job.job.seen.facts.changed {
         let name = display_path(&clean("changed file", &changed.path.to_string_lossy()), cwd, home);
         if !name.is_empty() && !files.contains(&name) {
             files.push(name);

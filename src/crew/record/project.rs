@@ -1,7 +1,7 @@
 //! The project in git: its state before and after a job, compared without touching `.git`.
 
 use super::store::{Hidden, Seen, State, Store, paths, same};
-use super::{MAX_FILE, RefMove};
+use super::RefMove;
 use crate::fs_safe::read_regular;
 use crate::git::{clear_git_env, run_git};
 use anyhow::{Context, Result};
@@ -77,7 +77,7 @@ impl Project {
             .filter_map(|line| line.split_once(' ')).map(|(oid, name)| (name.to_owned(), oid.to_owned())).collect();
         let base = self.tree(head.as_deref())?;
         let raw = self.git(&["diff-index", "--raw", "-z", "--no-renames", "--ignore-submodules=none", &base, "--"], None)?;
-        let (mut dirty, mut files) = (BTreeMap::new(), BTreeMap::new());
+        let (mut dirty, mut files) = (BTreeMap::new(), BTreeSet::new());
         for (path, old, new) in self.entries(&raw) {
             let old = in_git(old);
             let seen = if new.0 == 0o160000 || new.0 == 0 && old.as_ref().is_some_and(|old| old.mode == 0o160000) {
@@ -85,7 +85,7 @@ impl Project {
             } else if new.1.bytes().any(|byte| byte != b'0') {
                 in_git(new)
             } else {
-                files.insert(path.clone(), Some(MAX_FILE));
+                files.insert(path.clone());
                 None
             };
             dirty.insert(path, (old, seen));
@@ -93,10 +93,10 @@ impl Project {
         let untracked = self.git(&["ls-files", "--others", "--exclude-standard", "-z"], None)?;
         for path in paths(&untracked).filter(|path| path.to_str().is_some_and(|path| !path.ends_with('/'))) {
             let path = self.top.join(path);
-            files.insert(path.clone(), Some(MAX_FILE));
+            files.insert(path.clone());
             dirty.entry(path).or_insert((None, None));
         }
-        for (path, seen) in store.observe(None, files, known)? {
+        for (path, seen) in store.observe(files, known)? {
             if let Some(sides) = dirty.get_mut(&path) { sides.1 = seen; }
         }
         Ok(Moment { head, branch: self.line(&["symbolic-ref", "--quiet", "HEAD"]), refs, dirty, at,

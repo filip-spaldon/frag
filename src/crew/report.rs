@@ -112,7 +112,11 @@ pub struct Refusal {
 /// What frag saw of a job.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
+    #[serde(deserialize_with = "super::record::listed")]
     pub changed: Vec<ChangedFile>,
+    /// What its edit tools wrote and the project's git cannot show. Of these frag knows only the names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside: Vec<PathBuf>,
     pub refs: Vec<RefMove>,
     pub failed: Vec<FailedCommand>,
     pub refused: Vec<Refusal>,
@@ -251,8 +255,7 @@ impl Facts {
             match self.changed.iter_mut().find(|known| known.path == file.path) {
                 Some(known) => {
                     let status = if known.status == 'A' && file.status == 'M' { 'A' } else { file.status };
-                    *known = ChangedFile { status, added: known.added + file.added, removed: known.removed + file.removed,
-                        named: known.named || file.named, ..file };
+                    *known = ChangedFile { status, added: known.added + file.added, removed: known.removed + file.removed, ..file };
                 }
                 None => self.changed.push(file),
             }
@@ -362,13 +365,12 @@ impl JobResult {
         text
     }
 
-    /// What frag saw and is not open. Files that only changed meanwhile are the user's to see: other programs write
-    /// them, and the Coordinator would explain them.
+    /// What frag saw and is not open.
     fn facts(&self, text: &mut String) {
-        let own: Vec<&ChangedFile> = self.facts.changed.iter().filter(|file| file.named).collect();
-        section(text, "changed files", own.iter().map(|file| {
+        section(text, "changed files", self.facts.changed.iter().map(|file| {
             format!("{} {} +{} -{}", file.status, line(&file.path.to_string_lossy()), file.added, file.removed)
         }));
+        section(text, "files written outside git", self.facts.outside.iter().map(|path| line(&path.to_string_lossy())));
         let later: Vec<(&String, &String)> = self.facts.failed.iter()
             .filter_map(|command| Some((command.passed_later.as_ref()?, &command.line))).collect();
         for (by, command) in later.iter().take(LIST) {
@@ -454,7 +456,6 @@ fn line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crew::record::Undo;
     use std::path::Path;
 
     #[test]
@@ -560,16 +561,7 @@ mod tests {
         assert_eq!(result.open_items().len(), 1, "what a sandbox refused is told");
     }
 
-    #[test]
-    fn files_of_other_programs_are_not_for_the_coordinator() {
-        let file = |path: &str, named| ChangedFile { path: path.into(), status: 'M', added: 0, removed: 0, named, undo: Undo::Yes };
-        let mut result = job(Outcome::Done);
-        result.facts.changed = vec![file("/home/u/.claude.json", false), file("src/lib.rs", true)];
-        let text = result.for_coordinator(8_000);
-        assert!(text.contains("src/lib.rs") && !text.contains(".claude.json"), "{text}");
-    }
-
-    #[test]
+        #[test]
     fn a_later_success_of_the_same_subcommand_is_no_open_item_but_stays_listed() {
         let mut result = job(Outcome::Done);
         ran(&mut result.facts, "cargo test foo", 101, "1 failed");
@@ -579,7 +571,7 @@ mod tests {
         ran(&mut result.facts, "npm run lint", 0, "");
         assert_eq!(result.open_items().len(), 1, "{:?}", result.open_items());
         assert!(result.open_items()[0].contains("cargo build"));
-        result.facts.changed.push(ChangedFile { path: "src/lib.rs".into(), status: 'M', added: 1, removed: 0, named: true, undo: Undo::Yes });
+        result.facts.changed.push(ChangedFile { path: "src/lib.rs".into(), status: 'M', added: 1, removed: 0 });
         result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("abc".into()) });
         let text = result.for_coordinator(8_000);
         let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}\n{text}"));
@@ -597,7 +589,7 @@ mod tests {
         result.report.checks = vec!["c".repeat(200); 20];
         result.report.not_done = vec!["the docs".into()];
         result.facts.changed = (0..20).map(|i| ChangedFile { path: format!("src/file{i}.rs").into(), status: 'M',
-            added: 1, removed: 1, named: true, undo: Undo::Yes }).collect();
+            added: 1, removed: 1 }).collect();
         ran(&mut result.facts, "cargo test foo", 101, "");
         ran(&mut result.facts, "cargo test", 0, "");
         result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("abc".into()) });
@@ -771,7 +763,7 @@ mod tests {
         result.report.why = "w".repeat(1_000_000);
         result.report.checks = vec!["č".repeat(1_000_000); 1_000];
         result.facts.changed = (0..10_000).map(|i| ChangedFile { path: format!("f{i}\nopen:").into(), status: 'M',
-            added: 1, removed: 2, named: true, undo: Undo::Yes }).collect();
+            added: 1, removed: 2 }).collect();
         result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("é".repeat(50)) });
         let open = result.open_items();
         assert_eq!(open.len(), LIST + 1);
@@ -812,7 +804,7 @@ mod tests {
 
     #[test]
     fn the_changes_of_several_turns_add_up() {
-        let file = |status, added, removed| ChangedFile { path: "a.rs".into(), status, added, removed, named: true, undo: Undo::Yes };
+        let file = |status, added, removed| ChangedFile { path: "a.rs".into(), status, added, removed };
         let moved = |from: &str, to: &str| RefMove { name: "HEAD".into(), from: Some(from.into()), to: Some(to.into()) };
         let mut facts = Facts::default();
         facts.changes(vec![file('A', 5, 0)], vec![moved("1", "2")]);

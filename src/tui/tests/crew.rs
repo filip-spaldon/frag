@@ -1527,8 +1527,7 @@ fn a_skill(c: &Crew, name: &str) {
 fn the_at_list_never_outlives_its_word() {
     let mut c = crew();
     std::fs::create_dir_all(c.folder.join("src")).unwrap();
-    a_skill(&c, "review");
-    type_str(&mut c.f.app, "/review @src");
+    type_str(&mut c.f.app, "/rename @src");
     until(&mut c, "the folder", |out| out.contains("src/"));
     c.key(KeyCode::Enter);
     assert!(!render(&mut c.f.app, 100, 30).contains("src/  "));
@@ -1766,20 +1765,11 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     assert!(!c.see(80, 24).contains("/mode"));
     c.key(KeyCode::Backspace);
 
-    // Tab completes; what somebody knows by name still runs.
+    // Tab completes.
     type_str(&mut c.f.app, "/ch");
     c.key(KeyCode::Tab);
     assert_eq!(line(&c), "/changes");
     for _ in 0..8 { c.key(KeyCode::Backspace); }
-    type_str(&mut c.f.app, "/review");
-    assert!(c.see(80, 24).contains("enter sends /review to the Coordinator"));
-    type_str(&mut c.f.app, " lib.rs");
-    c.key(KeyCode::Enter);
-    assert_eq!(c.told(), Command::RunCommand {
-        name: "review".into(),
-        args: "lib.rs".into(),
-        typed: Some("/review lib.rs".into()),
-    });
 
     // /roles shows agent, model, effort, own subagents yes/no.
     {
@@ -1845,22 +1835,19 @@ fn with_skills(names: &[&str]) -> Crew {
 #[test]
 fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
     let mut c = with_skills(&["plan-review", "revert", "status"]);
-    // A part of a name is no command, least of all /stop.
-    for text in ["/s", "/st", "/plan", "/rev"] {
+    // A part of a name is no command, least of all /stop, and neither is a skill.
+    for text in ["/s", "/st", "/plan", "/rev", "/status", "/skill:status"] {
         type_str(&mut c.f.app, text);
         let out = c.see(80, 24);
         assert!(!out.contains("a skill") && ("/stop".starts_with(text) || out.contains("no such command · @ lists the skills")), "{out}");
         c.key(KeyCode::Enter);
         c.told_nothing();
         let out = c.see(80, 24);
-        assert!(out.contains(&format!("❯ {text}")) && out.contains(&format!("unknown command or skill '{text}'")), "{out}");
+        assert!(out.contains(&format!("❯ {text}")) && out.contains(&format!("unknown command '{text}'")), "{out}");
         c.key(KeyCode::Esc);
         for _ in text.chars() { c.key(KeyCode::Backspace); }
     }
-    // The whole name, also of a skill, a choice with the arrows, a click.
-    type_str(&mut c.f.app, "/status");
-    c.key(KeyCode::Enter);
-    assert_eq!(c.told(), Command::RunCommand { name: "status".into(), args: String::new(), typed: Some("/status".into()) });
+    // A choice with the arrows, a click.
     type_str(&mut c.f.app, "/s");
     c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
@@ -1958,49 +1945,23 @@ fn a_paste_into_another_view_does_not_reach_the_line() {
 }
 
 #[test]
-fn an_unknown_command_is_refused_once_the_agent_has_said_its_own() {
-    let mut c = crew();
-    // 1. Folder-only mode (no coordinator_commands in runtime_json): unknown /grill-me is NOT refused by window.
-    type_str(&mut c.f.app, "/grill-me now");
-    let end = Instant::now() + Duration::from_secs(5);
-    while c.f.app.msg.is_some() {
-        assert!(Instant::now() < end);
-        std::thread::sleep(Duration::from_millis(10));
-        c.f.app.tick_crew();
+fn a_skill_comes_only_with_an_at() {
+    // Also while no agent runs, when nobody knows its commands.
+    for mut c in [crew(), with_skills(&["grill-me"])] {
+        type_str(&mut c.f.app, "/grill-me now");
+        c.key(KeyCode::Enter);
+        let out = c.see(80, 24);
+        assert!(out.contains("unknown command '/grill-me': @ lists the skills") && out.contains("❯ /grill-me now"), "{out}");
+        c.told_nothing();
     }
-    c.see(80, 24);
+    let mut c = crew();
+    a_skill(&c, "grill-me");
+    type_str(&mut c.f.app, "@gri");
+    until(&mut c, "the skill", |out| out.contains("About grill-me"));
+    c.key(KeyCode::Tab);
+    type_str(&mut c.f.app, "now");
     c.key(KeyCode::Enter);
-    // Simulate driver/runner refusal on inbox and verify refusal is shown to user.
-    let end = Instant::now() + Duration::from_secs(5);
-    let (id, cmd) = loop {
-        c.f.app.tick_crew();
-        if let Some(pair) = db::take(&c.runner.conn, &c.sid).unwrap() { break pair; }
-        assert!(Instant::now() < end, "RunCommand was not sent: {:?}", c.f.app.msg.as_ref().map(|m| &m.text));
-        std::thread::sleep(Duration::from_millis(15));
-    };
-    assert_eq!(cmd, Command::RunCommand {
-        name: "grill-me".into(),
-        args: "now".into(),
-        typed: Some("/grill-me now".into()),
-    });
-    db::finish(&c.runner.conn, id, &Err(anyhow::anyhow!("unknown Antigravity command"))).unwrap();
-    std::thread::sleep(Duration::from_millis(30));
-    let out = c.see(80, 24);
-    assert!(out.contains("unknown Antigravity command"), "{out}");
-    c.f.app.msg = None;
-    if let Screen::Crew(w) = &mut c.f.app.screen { w.input.clear(); }
-
-    // 2. Live protocol list in runtime_json: unknown /nope IS refused by window.
-    save(&c, None, json!({"coordinator_commands": [{"name": "grill-me", "about": "Built-in Agy command"}]}));
-    c.see(80, 24);
-    c.press('/');
-    let out = c.see(80, 24);
-    assert!(!out.contains("grill-me"), "{out}");
-    type_str(&mut c.f.app, "nope");
-    c.key(KeyCode::Enter);
-    let out = c.see(80, 24);
-    assert!(out.contains("unknown"), "{out}");
-    c.told_nothing();
+    assert_eq!(c.told(), Command::Message("@grill-me now".into()));
 }
 
 #[test]

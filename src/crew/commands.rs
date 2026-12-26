@@ -77,13 +77,6 @@ impl Skills {
 
     pub fn list(&self) -> &[AgentCommand] { if let Self::Available { list, .. } = self { list } else { &[] } }
 
-    pub fn source(&self) -> Option<SkillSource> {
-        match self {
-            Self::Available { source, .. } => Some(*source),
-            Self::Unavailable(_) => None,
-        }
-    }
-
     /// `"skills unavailable: <reason>"` when live skills could not be read.
     pub fn unavailable_notice(&self) -> Option<String> {
         match self {
@@ -167,11 +160,9 @@ pub fn entries(prefix: &str) -> Vec<SlashEntry> {
     FRAG_COMMANDS.iter().filter(|(name, _)| name.starts_with(&query)).map(|&(name, description)| SlashEntry { name, description }).collect()
 }
 
-/// Turns a typed or chosen line into a runner `Command` or a `WindowCommand`.
-/// Frag's own commands win any name clash; clashing skills stay reachable as `/skill:NAME`.
-/// When the skill list comes only from folders, an unknown `/name` is forwarded as `RunCommand`
-/// so the Coordinator's driver decides (covering built-in and plugin skills).
-pub fn resolve(line: &str, skills: &Skills) -> Result<Resolved> {
+/// Turns a typed or chosen line into a runner `Command` or a `WindowCommand`. A `/` is only for frag's own commands:
+/// a skill is named with `@`.
+pub fn resolve(line: &str) -> Result<Resolved> {
     if !line.starts_with('/') {
         ensure!(!line.trim().is_empty(), "the message is empty");
         return Ok(Resolved::Runner(Command::Message(line.to_owned())));
@@ -186,72 +177,31 @@ pub fn resolve(line: &str, skills: &Skills) -> Result<Resolved> {
     match head {
         "mode" => {
             if args.is_empty() { return Ok(Resolved::Window(WindowCommand::Mode)); }
-            return Ok(Resolved::Runner(Command::Mode(parse_mode(args)?)));
+            Ok(Resolved::Runner(Command::Mode(parse_mode(args)?)))
         }
         "roles" => {
             ensure!(args.is_empty(), "/roles takes no arguments");
-            return Ok(Resolved::Window(WindowCommand::Roles));
+            Ok(Resolved::Window(WindowCommand::Roles))
         }
         "changes" => {
             ensure!(args.is_empty(), "/changes takes no arguments");
-            return Ok(Resolved::Window(WindowCommand::Changes));
+            Ok(Resolved::Window(WindowCommand::Changes))
         }
         "usage" => {
             ensure!(args.is_empty(), "/usage takes no arguments");
-            return Ok(Resolved::Window(WindowCommand::Usage));
+            Ok(Resolved::Window(WindowCommand::Usage))
         }
         "context" => {
             ensure!(args.is_empty(), "/context takes no arguments");
-            return Ok(Resolved::Window(WindowCommand::Context));
+            Ok(Resolved::Window(WindowCommand::Context))
         }
-        "rename" => return Ok(Resolved::Rename((!args.is_empty()).then(|| args.to_owned()))),
+        "rename" => Ok(Resolved::Rename((!args.is_empty()).then(|| args.to_owned()))),
         "stop" => {
             ensure!(args.is_empty(), "/stop takes no arguments");
-            return Ok(Resolved::Runner(Command::Stop));
+            Ok(Resolved::Runner(Command::Stop))
         }
-        _ => {}
+        _ => bail!("unknown command '/{head}': @ lists the skills"),
     }
-
-    let (list, source) = match skills {
-        Skills::Available { list, source, .. } => (list, *source),
-        Skills::Unavailable(reason) => bail!("{}", unavailable_message(reason)),
-    };
-    let find = |wanted: &str| list.iter().find(|cmd| cmd.name.trim_start_matches('/') == wanted);
-    if let Some(wanted) = head.strip_prefix("skill:") {
-        ensure!(!wanted.is_empty(), "missing skill name after /skill:");
-        if let Some(cmd) = find(wanted).or_else(|| find(head)) {
-            let name = cmd.name.trim_start_matches('/').to_owned();
-            return Ok(Resolved::Runner(Command::RunCommand {
-                name,
-                args: args.to_owned(),
-                typed: Some(line.to_owned()),
-            }));
-        }
-        if source == SkillSource::Folders {
-            return Ok(Resolved::Runner(Command::RunCommand {
-                name: wanted.to_owned(),
-                args: args.to_owned(),
-                typed: Some(line.to_owned()),
-            }));
-        }
-        bail!("unknown skill '{wanted}'");
-    }
-    if let Some(cmd) = find(head) {
-        let name = cmd.name.trim_start_matches('/').to_owned();
-        return Ok(Resolved::Runner(Command::RunCommand {
-            name,
-            args: args.to_owned(),
-            typed: Some(line.to_owned()),
-        }));
-    }
-    if source == SkillSource::Folders {
-        return Ok(Resolved::Runner(Command::RunCommand {
-            name: head.to_owned(),
-            args: args.to_owned(),
-            typed: Some(line.to_owned()),
-        }));
-    }
-    bail!("unknown command or skill '/{head}'")
 }
 
 fn unavailable_message(reason: &str) -> String {
@@ -504,67 +454,19 @@ mod tests {
         assert_eq!((names("/r"), names("ST")), (vec!["roles", "rename"], vec!["stop"]));
         assert!(names("/mode auto").is_empty() && names("/review").is_empty());
 
-        // They need no skills.
-        let failed = Skills::Unavailable("permission denied".into());
-        assert_eq!(resolve("/rename", &failed).unwrap(), Resolved::Rename(None));
-        assert_eq!(resolve("/rename  Omni PR 19 ", &failed).unwrap(), Resolved::Rename(Some("Omni PR 19".into())));
-        assert_eq!(resolve("/stop", &failed).unwrap(), Resolved::Runner(Command::Stop));
-        assert_eq!(resolve("/mode auto", &failed).unwrap(), Resolved::Runner(Command::Mode(Mode::Auto)));
-        assert_eq!(resolve("/roles", &failed).unwrap(), Resolved::Window(WindowCommand::Roles));
-        assert_eq!(resolve("/changes", &failed).unwrap(), Resolved::Window(WindowCommand::Changes));
-        assert_eq!(resolve("/context", &failed).unwrap(), Resolved::Window(WindowCommand::Context));
-        assert!(resolve("/context now", &failed).is_err());
-        let err = resolve("/review", &failed).unwrap_err().to_string();
-        assert!(err.contains("skills unavailable") && err.contains("permission denied"), "{err}");
-    }
-
-    #[test]
-    fn frag_command_wins_a_name_clash() {
-        let skills = Skills::from_protocol(vec![
-            skill("stop", "Agent stop skill"),
-            skill("mode", "Agent mode skill"),
-            skill("review", "Review code"),
-        ]);
-
-        // Resolving /stop or /mode always chooses frag's own command.
-        assert_eq!(resolve("/stop", &skills).unwrap(), Resolved::Runner(Command::Stop));
-        assert_eq!(resolve("/mode", &skills).unwrap(), Resolved::Window(WindowCommand::Mode));
-        assert_eq!(resolve("/mode plan", &skills).unwrap(), Resolved::Runner(Command::Mode(Mode::Plan)));
-
-        // The clashing skill stays reachable via /skill:NAME and preserves exact typed text.
-        assert_eq!(
-            resolve("/skill:stop   now", &skills).unwrap(),
-            Resolved::Runner(Command::RunCommand {
-                name: "stop".into(),
-                args: "now".into(),
-                typed: Some("/skill:stop   now".into()),
-            })
-        );
-        assert_eq!(
-            resolve("/skill:mode", &skills).unwrap(),
-            Resolved::Runner(Command::RunCommand {
-                name: "mode".into(),
-                args: String::new(),
-                typed: Some("/skill:mode".into()),
-            })
-        );
-        // Non-clashing skills work both directly and via /skill:NAME.
-        assert_eq!(
-            resolve("/review lib.rs", &skills).unwrap(),
-            Resolved::Runner(Command::RunCommand {
-                name: "review".into(),
-                args: "lib.rs".into(),
-                typed: Some("/review lib.rs".into()),
-            })
-        );
-        assert_eq!(
-            resolve("/skill:review lib.rs", &skills).unwrap(),
-            Resolved::Runner(Command::RunCommand {
-                name: "review".into(),
-                args: "lib.rs".into(),
-                typed: Some("/skill:review lib.rs".into()),
-            })
-        );
+        assert_eq!(resolve("/rename").unwrap(), Resolved::Rename(None));
+        assert_eq!(resolve("/rename  Omni PR 19 ").unwrap(), Resolved::Rename(Some("Omni PR 19".into())));
+        assert_eq!(resolve("/stop").unwrap(), Resolved::Runner(Command::Stop));
+        assert_eq!(resolve("/mode auto").unwrap(), Resolved::Runner(Command::Mode(Mode::Auto)));
+        assert_eq!(resolve("/roles").unwrap(), Resolved::Window(WindowCommand::Roles));
+        assert_eq!(resolve("/changes").unwrap(), Resolved::Window(WindowCommand::Changes));
+        assert_eq!(resolve("/context").unwrap(), Resolved::Window(WindowCommand::Context));
+        assert!(resolve("/context now").is_err());
+        // A skill is no command, by whatever name.
+        for line in ["/review", "/review lib.rs", "/skill:review", "/skill:stop now", "/compact"] {
+            let refused = resolve(line).unwrap_err().to_string();
+            assert!(refused.contains("unknown command") && refused.contains("@ lists the skills"), "{refused}");
+        }
     }
 
     #[test]
@@ -704,17 +606,5 @@ mod tests {
         assert_eq!(skills.unavailable_notice(), None);
         let warning = skills.warning().expect("expected skip warning");
         assert!(!warning.contains('\n') && warning.contains("skipped") && warning.contains("bad-utf8") && warning.contains("bad-fm"), "{warning}");
-        // Built-in / plugin skill not in folders is NOT refused in folder-only mode.
-        assert_eq!(
-            resolve("/grill-me now", &skills).unwrap(),
-            Resolved::Runner(Command::RunCommand {
-                name: "grill-me".into(),
-                args: "now".into(),
-                typed: Some("/grill-me now".into()),
-            })
-        );
-        // In protocol mode, unknown skills ARE refused.
-        let proto = Skills::from_protocol(vec![skill("good-skill", "Works fine")]);
-        assert!(resolve("/grill-me now", &proto).is_err());
     }
 }

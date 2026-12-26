@@ -288,8 +288,6 @@ impl CrewWindow {
             .map(Skills::from_protocol)
     }
 
-    /// The commands the running agent knows. Without it an unknown one goes to the crew, whose agent decides.
-    fn effective_skills(&self) -> Skills { self.live_protocol_skills().unwrap_or_else(|| Skills::from_folders(Vec::new(), None)) }
 
     fn slash_visible(&self) -> bool {
         matches!(self.page, Page::Talk)
@@ -1047,8 +1045,7 @@ impl App {
     fn run_slash_line(&mut self, text: String) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if !window.attached(&text).is_empty() { return self.error("a command takes no image: send it with a message".to_owned()); }
-        let skills = window.effective_skills();
-        match commands::resolve(&window.whole(&text), &skills) {
+        match commands::resolve(&window.whole(&text)) {
             Ok(Resolved::Window(WindowCommand::Mode)) => {
                 window.clear_line();
                 let at = Mode::ALL.iter().position(|mode| *mode == window.current_mode()).unwrap_or(0);
@@ -1758,11 +1755,7 @@ fn name_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<L
 fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<Line<'static>>, Vec<String>) {
     if max_rows == 0 || !window.slash_visible() { return Default::default(); }
     let menu = window.slash_menu();
-    let notice = menu.is_empty().then(|| {
-        let line = window.input.text();
-        let text = if commands::resolve(line, &window.effective_skills()).is_ok() { format!("enter sends {line} to the Coordinator") } else { "no such command · @ lists the skills".into() };
-        Line::styled(format!("   {}", ui::head_fit(&text, width.saturating_sub(4))), dim())
-    });
+    let notice = menu.is_empty().then(|| Line::styled(format!("   {}", ui::head_fit("no such command · @ lists the skills", width.saturating_sub(4))), dim()));
     let entry_rows = max_rows.saturating_sub(usize::from(notice.is_some()));
     let picked = window.chosen_slash(&menu);
     // Dim where only tab would take it.

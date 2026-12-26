@@ -236,7 +236,7 @@ fn a_slash_command_is_a_turn_of_the_coordinator() {
 
 #[test]
 fn skill_runs_in_the_coordinator_session() {
-    use crate::crew::commands::{Resolved, Skills, discover_skills, resolve};
+    use crate::crew::commands::{Skills, discover_skills};
     use crate::crew::view::View;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -285,11 +285,11 @@ fn skill_runs_in_the_coordinator_session() {
             agents::AgentCommand { name: "spike-skill".into(), about: "Claude spike".into() },
             agents::AgentCommand { name: "stop".into(), about: "Clashing skill".into() },
         ]);
-        let Resolved::Runner(cmd1) = resolve("/spike-skill ALPHA BETA", &skills).unwrap() else { panic!("expected runner") };
+        let cmd1 = Command::RunCommand { name: "spike-skill".into(), args: "ALPHA BETA".into(), typed: Some("/spike-skill ALPHA BETA".into()) };
         assert_eq!(tell_stub(&mut crew, cmd1), State::Idle);
         // Live protocol list from running Coordinator driver.
         assert_eq!(crew.runner.as_mut().unwrap().coordinator_skills(), skills);
-        let Resolved::Runner(cmd2) = resolve("/skill:stop   now", &skills).unwrap() else { panic!("expected runner") };
+        let cmd2 = Command::RunCommand { name: "stop".into(), args: "now".into(), typed: Some("/skill:stop   now".into()) };
         assert_eq!(tell_stub(&mut crew, cmd2), State::Idle);
 
         assert_eq!(non_coord.load(Ordering::Relaxed), 0, "no other role started");
@@ -346,7 +346,7 @@ fn skill_runs_in_the_coordinator_session() {
 
         let skills = discover_skills(&crew.paths, AgentKind::Codex, &crew.project);
         assert_eq!(crew.runner.as_mut().unwrap().coordinator_skills(), skills);
-        let Resolved::Runner(cmd) = resolve("/spike-skill ALPHA BETA", &skills).unwrap() else { panic!("expected runner") };
+        let cmd = Command::RunCommand { name: "spike-skill".into(), args: "ALPHA BETA".into(), typed: Some("/spike-skill ALPHA BETA".into()) };
         assert_eq!(tell_stub(&mut crew, cmd), State::Idle);
         // After launch, live skills/list is queried via Codex protocol.
         assert_eq!(
@@ -402,7 +402,7 @@ fn skill_runs_in_the_coordinator_session() {
         let skills = Skills::from_protocol(vec![
             agents::AgentCommand { name: "spikeskill".into(), about: "Agy spike".into() },
         ]);
-        let Resolved::Runner(cmd) = resolve("/spikeskill ALPHA BETA", &skills).unwrap() else { panic!("expected runner") };
+        let cmd = Command::RunCommand { name: "spikeskill".into(), args: "ALPHA BETA".into(), typed: Some("/spikeskill ALPHA BETA".into()) };
         assert_eq!(tell_stub(&mut crew, cmd), State::Idle);
         assert_eq!(crew.runner.as_mut().unwrap().coordinator_skills(), skills);
 

@@ -1575,9 +1575,9 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
   `.agents/skills` of the project; Agy: also its `config/skills.json`), run once
   when the `@` list opens off the drawing thread, with no cache file or built-in list. One unreadable or broken `SKILL.md`
-  is skipped without hiding the rest. A skill or a command of the agent still runs when its whole `/name` is typed. Frag's own command
-  wins any name clash, and a clashing skill stays reachable as `/skill:NAME`. While the Coordinator's process does not run, an unknown
-  `/name` is sent as `RunCommand` so the driver decides and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude: `/name args`;
+  is skipped without hiding the rest. Only `@` loads a skill: any `/name` that is not frag's own, a skill's or an agent's
+  command too, is refused in the window (`unknown command '/x': @ lists the skills`) and the text stays.
+  The runner still takes the `RunCommand` an earlier frag queued; the window sends none. It runs only in the Coordinator's session (Claude: `/name args`;
   Codex: `turn/start` skill input + text; Agy: `/name args` for a command of its protocol. Its protocol does not list the
   skills of its folders, so frag adds them to the list and sends one with an instruction that names the `SKILL.md` to
   read; a command wins a name clash) while the user's message stays in the crew log (`Kind::User`) exactly as

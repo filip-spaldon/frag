@@ -386,6 +386,12 @@ pub fn last_turn(conn: &Connection, session: &str, role: &str, job: Option<JobId
         params![session, role, job], read_event).optional()?)
 }
 
+/// When the agent of a role read its session last. A turn that failed before that used no tokens.
+pub fn last_use(conn: &Connection, session: &str, role: &str) -> Result<Option<i64>> {
+    Ok(conn.query_row("SELECT MAX(ts) FROM crew_events WHERE session_id=?1 AND kind='turn_end' AND role=?2
+        AND json_extract(payload_json,'$.tokens.new')+json_extract(payload_json,'$.tokens.cached')>0", [session, role], |row| row.get(0))?)
+}
+
 /// The job a role worked on last.
 pub(crate) fn last_job(conn: &Connection, session: &str, role: &str) -> Result<Option<JobId>> {
     Ok(conn.query_row(&format!("SELECT task_id FROM crew_events e WHERE session_id=?1 AND kind='turn' AND role=?2 AND task_id IS NOT NULL

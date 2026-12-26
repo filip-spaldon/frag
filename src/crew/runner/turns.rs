@@ -23,6 +23,11 @@ const RESULT: usize = 4_000;
 /// Characters of a waiting job in the Coordinator's message.
 const WAITING: usize = 300;
 
+/// Tokens in a role's session from which it is not worth sending all of it again, and the rest after which an agent
+/// has to: by then it no longer has what it read before.
+const LARGE: u64 = 100_000;
+const COLD_MINUTES: i64 = 30;
+
 /// What a turn is given. It is kept until the turn has ended, for the case that it has to go on later.
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Todo {
@@ -192,6 +197,10 @@ impl Runner {
         if let Some(job) = job {
             let (gated, moved) = self.check_quota(job, &role)?;
             if gated { return Ok(moved); }
+            if let Some(held) = self.stale(&role, job)? {
+                self.start_afresh(&role, held)?;
+                return Ok(true);
+            }
         }
         let alternate_job = self.alternate_job(job);
         let live = self.live(&role);
@@ -206,6 +215,30 @@ impl Runner {
         let todo = self.runtime.todo.take().unwrap_or_default();
         self.begin(&role, todo)?;
         Ok(true)
+    }
+
+    /// What the session of a role holds, when a new job is better off without it: it is large and has rested for long.
+    /// The Coordinator's is the user's own, and a job that was begun needs the one it has.
+    fn stale(&self, role: &str, job: JobId) -> Result<Option<u64>> {
+        let held = self.runtime.contexts.get(role).and_then(|context| context.used).filter(|used| *used >= LARGE);
+        let has_tasks = self.roles.get(role).is_some_and(|live| !live.tasks.is_empty());
+        let conn = &self.store.conn;
+        if held.is_none() || has_tasks || self.alternate_job(Some(job)).is_some() || db::native(conn, &self.session, role)?.is_none()
+            || db::last_turn(conn, &self.session, role, Some(job))?.is_some() { return Ok(None); }
+        let rests = db::last_use(conn, &self.session, role)?.is_some_and(|at| (self.clock)() - at > COLD_MINUTES * 60_000);
+        Ok(held.filter(|_| rests))
+    }
+
+    /// The next turn of a role begins a new session, with what the log knows of the old one.
+    fn start_afresh(&mut self, role: &str, held: u64) -> Result<()> {
+        self.atomic(|this| {
+            let text = format!("{} starts a new session: the old one holds {} tokens, and after more than {COLD_MINUTES} minutes all of them would be sent again.",
+                this.speaker(role), crate::crew::amount(held));
+            this.event(Entry::new(Kind::Notice, &text).role(role))?;
+            db::set_native(&this.store.conn, &this.session, role, None)?;
+            this.runtime.contexts.remove(role);
+            this.close(role)
+        })
     }
 
     /// Background tasks end with their process, so the next turn waits for them. The user is told once.

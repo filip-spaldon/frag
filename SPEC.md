@@ -1540,7 +1540,10 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   has an unknown outcome and is never done twice. A card whose answer no agent confirmed ends as "unknown outcome" too:
   it does not count as allowed, and an earlier refusal of the same action stays open.
 - **Sessions.** A role goes on with its native session. When that fails, or the role got another agent, a new one starts with
-  a text of at most 24 KiB from the crew's log (`transcript.rs`), through the secret filter. A crew made of an ordinary
+  a text of at most 24 KiB from the crew's log (`transcript.rs`), through the secret filter. The same happens before a new job of a
+  role whose session holds 100,000 tokens or more and was last used more than 30 minutes ago (`Runner::stale`): the agent's cache is
+  gone by then, so all of it would be sent again. A notice says so. It never happens to the Coordinator, to a job that was
+  begun, to the other agent of one job, or while background tasks of the role run. A crew made of an ordinary
   session works in the folder of that session (an error names it when it is gone) and resumes the native session of the
   Coordinator's agent, or starts one with the handoff of §11. A new crew session
   in a team's folder belongs to the team like any other.

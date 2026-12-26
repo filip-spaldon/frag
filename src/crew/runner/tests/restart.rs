@@ -290,6 +290,95 @@ fn resume_failure_starts_a_new_session_with_a_seed() {
     assert_ne!(db::native(&crew.store.conn, &crew.session, COORDINATOR).unwrap(), Some(native));
 }
 
+/// What a job of the Executor sends to its agent, how full its session is then, and its report.
+fn works(cached: u64, used: u64, did: &str) -> [Step; 4] {
+    [Step::Event(DriverEvent::Usage { new: 1_000, cached, out: 10 }), Step::Event(DriverEvent::Context { used, size: Some(258_000) }), report("done", did), done("")]
+}
+
+/// The sessions the Executor's processes went on with.
+fn resumed(crew: &Crew) -> Vec<Option<String>> {
+    crew.agents.world().started.iter().filter(|start| start.role == "executor").map(|start| start.resume.clone()).collect()
+}
+
+/// A second job for an Executor whose session holds `used`, `pause` after the first.
+fn second_job(used: u64, pause: i64) -> Crew {
+    let mut crew = Crew::new();
+    for (said, did) in [("go", "Added one."), ("more", "Added two.")] {
+        crew.agents.turn(COORDINATOR, [give("executor", "add it")]);
+        crew.agents.turn("executor", works(5_000, used, did));
+        crew.agents.turn(COORDINATOR, [done("It is there.")]);
+        assert_eq!(crew.say(said), State::Idle);
+        if said == "go" { crew.pass(pause); }
+    }
+    assert_eq!([crew.job(1).state, crew.job(2).state], [JobState::Done; 2]);
+    crew
+}
+
+#[test]
+fn a_large_session_that_rested_long_is_not_sent_again() {
+    let mut crew = second_job(231_000, 31 * MINUTE);
+    assert_eq!(resumed(&crew), [None, None]);
+    assert_eq!(crew.texts(Kind::Notice), ["Executor (Codex) starts a new session: the old one holds 231k tokens, and after more than 30 minutes all of them would be sent again."]);
+    // It knows what it did.
+    let sent = crew.agents.sent("executor");
+    assert!(sent[1].contains("Your earlier session") && sent[1].contains("Added one."), "{}", sent[1]);
+    // The Coordinator talks with the user, so it goes on, however long that takes.
+    let lead = |crew: &Crew| crew.agents.world().started.iter().filter(|start| start.role == COORDINATOR).count();
+    assert_eq!(lead(&crew), 1);
+    // The new one goes on in its turn, and also a new process of frag knows it. The log has the real time.
+    crew.pass(-31 * MINUTE);
+    crew.restore();
+    crew.agents.turn(COORDINATOR, [give("executor", "add it")]);
+    crew.agents.turn("executor", works(5_000, 40_000, "Added three."));
+    crew.agents.turn(COORDINATOR, [done("It is there.")]);
+    crew.say("and more");
+    assert!(resumed(&crew)[2].is_some());
+}
+
+#[test]
+fn a_small_or_a_warm_session_goes_on() {
+    for (used, pause) in [(99_000, 600 * MINUTE), (231_000, 29 * MINUTE)] {
+        let crew = second_job(used, pause);
+        assert_eq!((resumed(&crew).len(), crew.texts(Kind::Notice)), (1, Vec::new()), "{used} {pause}");
+    }
+}
+
+#[test]
+fn a_job_that_was_begun_keeps_its_session() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "add it")]);
+    let [usage, context, ..] = works(5_000, 231_000, "");
+    crew.agents.turn("executor", [usage, context, Step::Wait]);
+    assert_eq!(crew.say("go"), State::Works);
+    crew.tell(Command::Pause(true));
+    crew.pass(600 * MINUTE);
+    crew.agents.turn("executor", works(5_000, 231_000, "Added."));
+    crew.agents.turn(COORDINATOR, [done("It is there.")]);
+    crew.tell(Command::Pause(false));
+    let resumed = resumed(&crew);
+    assert!(resumed.len() == 1 || resumed[1].is_some(), "{resumed:?}");
+    assert_eq!((crew.job(1).state, crew.texts(Kind::Notice).iter().any(|text| text.contains("new session"))), (JobState::Done, false));
+}
+
+#[test]
+fn a_background_task_keeps_the_session_of_its_role() {
+    let task = BackgroundTask { id: "b1".into(), title: "npm run dev".into(), running: true, ok: None };
+    let mut crew = Crew::new();
+    crew.agents.world().tasks.insert("executor".into(), vec![task]);
+    crew.agents.turn(COORDINATOR, [give("executor", "start it")]);
+    let [usage, context, report, done_] = works(5_000, 231_000, "It runs.");
+    crew.agents.turn("executor", [usage, context, Step::Event(DriverEvent::BackgroundChanged), report, done_]);
+    crew.agents.turn(COORDINATOR, [done("It runs.")]);
+    crew.say("go");
+    crew.pass(600 * MINUTE);
+    crew.agents.turn(COORDINATOR, [give("executor", "look at it")]);
+    crew.agents.turn("executor", works(5_000, 231_000, "Looked."));
+    crew.agents.turn(COORDINATOR, [done("Fine.")]);
+    crew.say("and now?");
+    assert_eq!(resumed(&crew), [None]);
+    assert_eq!(crew.job(2).state, JobState::Done);
+}
+
 impl Crew {
     /// An ordinary session with one native session of `agent` in the index.
     fn ordinary(&self, agent: AgentKind) -> String {

@@ -55,6 +55,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   - `/roles` shows what each role does and may do, changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
     A role that works changes once its work has ended.
   - Programs a role leaves running are listed with their output and can be stopped; their results go back to the role.
+  - A role whose session is large and has rested for more than 30 minutes starts its next job in a new one, with a short text of what it did,
+    instead of sending the whole old session again. The Coordinator always keeps its session.
   - Before a job frag warns when more than 95 % of the agent's quota is used, and offers another agent or to wait.
   - Crews are defined in `config.toml` (`[crews.<name>]`) or in Settings → Crew. `frag crew new|open|say|answer|ls|log|stop`
     works without the window.

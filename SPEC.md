@@ -665,7 +665,8 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
 - **Work in progress** opens too: the line of a role leads to the details of its job, the Coordinator's own line (also "waits for your answer" while its question stands below) and `enter` on an empty
   line to those of the whole turn. They grow while the work goes on.
 - **Context** (`/context`, `src/tui/crew_context.rs`): how much of its context the own session of each role uses, as its agent reports it;
-  what is not reported reads "not known yet". The agents compact by themselves, and the conversation says when. `enter` lets a role that rests make
+  what is not reported reads "not known yet". It looks like `/usage`: a line with the role, its agent, model and effort, and below it a block bar in the colors of a quota,
+  with a rule between two roles when there is room; one line for each role when the window is narrower than 64 columns or they do not all fit. The agents compact by themselves, and the conversation says when. `enter` lets a role that rests make
   room now, Claude and Agy through their `/compact`, Codex through `thread/compact/start`; `/compact` does it for the Coordinator, `/compact ROLE` for one role and `/compact all` for
   every role that has a session, one after another once the crew rests. Agy ends that turn
   without a word about it, so frag notes it itself, and what is left shows after the next turn.

@@ -1484,11 +1484,19 @@ fn context_shows_how_full_each_role_is_and_makes_room() {
     let out = c.see(100, 20);
     let line = |out: &str, role: &str| out.lines().find(|line| line.contains(role)).unwrap_or_else(|| panic!("no {role}: {out}")).to_owned();
     assert!(out.contains(" · context") && out.contains("Make room now"), "{out}");
-    assert!(line(&out, "Coordinator").contains("━───────────────────   4%   37k of 1M"), "{out}");
+    // Two lines for each role, as in the usage.
+    let below = |out: &str, role: &str| out.lines().skip_while(|line| !line.contains(role)).nth(1).unwrap().to_owned();
+    assert!(line(&out, "Coordinator").trim() == "▌ Coordinator · Claude" && below(&out, "Coordinator").contains(&format!("▌ {}   4%  37k of 1M", "█".repeat(30))), "{out}");
     let executor = line(&out, "Executor");
-    assert!(executor.contains("━━━━━━━━━━━━━───────  64%   164k of 258k") && executor.contains("made room "), "{out}");
-    assert!(line(&out, "Planner").contains("not known yet"), "{out}");
-    for (w, h) in [(160, 8), (60, 16), (50, 30)] { assert!(line(&c.see(w, h), "Coordinator").contains("37k of 1M"), "{w}x{h}"); }
+    assert!(executor.contains("Executor · Codex") && executor.contains("made room ") && below(&out, "Executor").contains("█  64%  164k of 258k"), "{out}");
+    assert!(below(&out, "Planner").trim() == "not known yet" && !out.contains("┄"), "{out}");
+    assert_eq!(c.see(100, 30).matches("┄┄┄").count() / 32, 4, "a rule between two roles when there is room");
+    c.f.app.live = crate::live::Live::with(std::sync::Arc::new(crate::live::tests::Fake::default()));
+    catalog(&mut c.f.app, AgentKind::Codex);
+    let named = line(&c.see(100, 30), "Executor");
+    assert!(named.contains("Executor · Codex · ") && !named.contains("unavailable"), "the page asks for the models: {named}");
+    // One line for each when they do not all fit.
+    for (w, h) in [(160, 8), (100, 12), (60, 16), (50, 30)] { assert!(line(&c.see(w, h), "Coordinator").contains("37k of 1M"), "{w}x{h}"); }
     // The Executor stands behind the Coordinator.
     c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
@@ -2231,6 +2239,16 @@ fn screens() {
         c
     };
     let does = |c: &mut Crew, state| { db::set_state(&c.runner.conn, &c.sid, state).unwrap(); c.f.app.poll_running(); };
+    let models = |c: &mut Crew| {
+        let fake = crate::live::tests::Fake::default();
+        let model = |id: &str, resolved: &str, default, effort: &str| crate::live::ModelInfo { id: id.into(), resolved: resolved.into(), default,
+            efforts: ["low", "medium", "high"].map(String::from).into(), default_effort: Some(effort.into()), ..Default::default() };
+        let known = [(AgentKind::Claude, vec![model("opus", "claude-opus-5-6", true, "high"), model("sonnet", "claude-sonnet-5-6", false, "high")]),
+            (AgentKind::Codex, vec![model("gpt-6.2-sol", "", true, "low")]), (AgentKind::Agy, vec![model("gemini-3.8-pro", "", true, "high")])];
+        fake.catalogs.lock().unwrap().extend(known);
+        c.f.app.live = crate::live::Live::with(std::sync::Arc::new(fake));
+        for agent in AgentKind::ALL { catalog(&mut c.f.app, agent); }
+    };
     // The first message with two jobs; `left`: the Tester left something.
     let done = |c: &mut Crew, left: &[&str]| {
         let turn = c.asks(FIRST);
@@ -2383,8 +2401,9 @@ fn screens() {
     look(&mut c.f.app);
     type_str(&mut c.f.app, "/context");
     c.key(KeyCode::Enter);
+    models(&mut c);
     c.key(KeyCode::Down);
-    shoot(&mut c, "context", 100, 18);
+    shoot(&mut c, "context", 100, 24);
     shoot(&mut c, "context-narrow", 50, 18);
     c.key(KeyCode::Esc);
     let timer = |text: &str, minutes: i64, every| json!({"text": text, "command": Command::Message(text.into()), "at": crate::model::now_ms() + minutes * 60_000, "every": every, "made": 0});
@@ -2444,16 +2463,6 @@ fn screens() {
     c.press('u');
     shoot(&mut c, "undo", 100, 18);
 
-    let models = |c: &mut Crew| {
-        let fake = crate::live::tests::Fake::default();
-        let model = |id: &str, resolved: &str, default, effort: &str| crate::live::ModelInfo { id: id.into(), resolved: resolved.into(), default,
-            efforts: ["low", "medium", "high"].map(String::from).into(), default_effort: Some(effort.into()), ..Default::default() };
-        let known = [(AgentKind::Claude, vec![model("opus", "claude-opus-5-6", true, "high"), model("sonnet", "claude-sonnet-5-6", false, "high")]),
-            (AgentKind::Codex, vec![model("gpt-6.2-sol", "", true, "low")]), (AgentKind::Agy, vec![model("gemini-3.8-pro", "", true, "high")])];
-        fake.catalogs.lock().unwrap().extend(known);
-        c.f.app.live = crate::live::Live::with(std::sync::Arc::new(fake));
-        for agent in AgentKind::ALL { catalog(&mut c.f.app, agent); }
-    };
     let mut c = with_roles();
     models(&mut c);
     c.runner.rename_session(&c.sid, "todo stranka").unwrap();

@@ -2443,7 +2443,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                         for win in windows {
                             if !row.is_empty() { row.push(Span::raw("  ")); }
                             row.push(Span::raw(format!("{} ", short_window_label(&win.label))));
-                            row.extend(quota_bar(win.percent, 6));
+                            row.extend(quota_bar(win.percent, win.percent, 6));
                             let pct = (win.percent * 100.0).round() as u32;
                             row.push(Span::styled(format!(" {pct:>3}%"), theme::quota(win.percent)));
                             let rst = crate::usage::format_reset(win.resets_at_ms, now, true);
@@ -2457,7 +2457,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                 } else {
                     for win in &a.live.limits {
                         let mut row: Vec<Span<'static>> = vec![Span::raw(format!("{:<15}", truncate(&win.label, 14)))];
-                        row.extend(quota_bar(win.percent, 20));
+                        row.extend(quota_bar(win.percent, win.percent, 20));
                         let pct = (win.percent * 100.0).round() as u32;
                         row.push(Span::styled(format!(" {:>3}%  ", pct), theme::quota(win.percent)));
                         let rst = crate::usage::format_reset(win.resets_at_ms, now, false);
@@ -2504,7 +2504,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                 } else {
                     for win in &a.live.limits {
                         let mut row: Vec<Span<'static>> = vec![Span::raw(format!("{:<15}", truncate(&win.label, 14)))];
-                        row.extend(quota_bar(win.percent, 20));
+                        row.extend(quota_bar(win.percent, win.percent, 20));
                         let pct = (win.percent * 100.0).round() as u32;
                         row.push(Span::styled(format!(" {:>3}%  ", pct), theme::quota(win.percent)));
                         let rst = crate::usage::format_reset(win.resets_at_ms, now, false);
@@ -2575,8 +2575,9 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(v), inner);
 }
 
-fn quota_bar(percent: f64, width: usize) -> Vec<Span<'static>> {
-    let filled = ((percent.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
+/// The color goes by `percent`, the length by `drawn`.
+pub(super) fn quota_bar(percent: f64, drawn: f64, width: usize) -> Vec<Span<'static>> {
+    let filled = ((drawn.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
     let empty = width.saturating_sub(filled);
     let fill_glyph = "█";
     let empty_glyph = if theme::colored() { "█" } else { "░" };

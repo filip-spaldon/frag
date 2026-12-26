@@ -34,7 +34,7 @@ use crate::crew::title;
 use crate::crew::view::{Turn, View};
 use crate::git;
 use crate::host::crew::{self as hosts, Crews, Start};
-use crate::live::{Live, shown_spec};
+use crate::live::{self, Live, shown_spec};
 use crate::model::now_ms;
 use crate::store::Store;
 use anyhow::{Context, Result};
@@ -515,7 +515,7 @@ impl CrewWindow {
         if let Page::Roles(Roles { form: Some(form), .. }) = &self.page { Some(form.agent()) } else { None }
     }
 
-    /// The agents whose models the roles name or the open form offers.
+    /// The agents whose models the page names or the open form offers.
     pub(super) fn model_agents(&self) -> Vec<crate::model::AgentKind> {
         match &self.page {
             Page::Roles(Roles { form: Some(form), .. }) => vec![form.agent()],
@@ -525,7 +525,7 @@ impl CrewWindow {
                 agents.dedup();
                 agents
             }
-            Page::Detail(Some(_), _) => {
+            Page::Detail(Some(_), _) | Page::Context(_) => {
                 let mut agents: Vec<_> = self.view.def.roles.values().map(|role| role.agent).collect();
                 agents.sort_by_key(|agent| agent.name());
                 agents.dedup();
@@ -1558,7 +1558,12 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
         Page::Roles(_) => draw_roles(f, body, window, live),
         Page::Context(_) => {
             let Page::Context(context) = &mut window.page else { return };
-            (window.rows, window.height) = context.draw(f, body, &window.view, window.post.pending());
+            (window.rows, window.height) = context.draw(f, body, &window.view, window.post.pending(),
+                &|def| match live.models(def.agent) {
+                    // Only its agent is known then, and that stands before it.
+                    models if def.model.is_empty() && !matches!(models, live::State::Ready(..)) => Default::default(),
+                    models => shown_spec(models, &def.model, &def.effort),
+                });
         }
         Page::Later(_) => {
             let Page::Later(later) = &mut window.page else { return };

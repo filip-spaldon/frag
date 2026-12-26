@@ -10,16 +10,16 @@
    ▸ How it went · 11 min · 2 jobs · 53k tokens · tests passed
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
- ❯ /mode         Change the crew's permission mode
-   /roles        Show the crew's roles
-   /changes      Show files changed by the crew
-   /usage        Show the limits and the usage of every agent
-   /context      Show how full the context of every role is, and make room
-   /compact      Let the Coordinator sum up its conversation, which frees its context
-   /rename       Rename the session; without a text a model names it by its content
-   /stop         Stop the running turn and drop waiting messages
-   /code-review  Claude · Review the current diff for bugs
-   /init         Claude · Write a CLAUDE.md for this project
+ ❯ /mode      Change the crew's permission mode
+   /roles     Show the crew's roles
+   /changes   Show files changed by the crew
+   /usage     Show the limits and the usage of every agent
+   /context   Show how full the context of every role is, and make room
+   /compact   Free the context of the Coordinator, of a ROLE or of all, by summing up what is in it
+   /goal      Work until TEXT is done; without a text show the goal
+   /loop      Repeat a message or a command: /loop 30m TEXT
+   /schedule  Send a message or a command later: /schedule 18:00 TEXT
+   1–9 of 15 · ↑↓ or type on
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ❯ /
 

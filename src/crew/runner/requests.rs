@@ -685,6 +685,7 @@ impl Runner {
                 if !yes { self.notice("The crew stopped after three rounds of jobs. The jobs that waited will not run.")?; }
                 Ok(())
             }
+            Card::Goal { .. } => self.goal_answer(card, &decision),
             Card::Quota { .. } => self.quota_card(card, &decision),
             Card::Permission { lasting, .. } => {
                 ensure!(!yes || scope == Scope::Once || lasting, "this can only be allowed once");

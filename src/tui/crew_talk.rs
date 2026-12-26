@@ -200,6 +200,7 @@ impl Rows<'_> {
             self.add(None, lines);
             self.add(Some(Item::Message(message.id)), rest);
             self.images(None, &message.images);
+            if let Some(comes) = &message.comes { self.add(None, [Line::styled(format!("  came at its time: {comes}"), dim())]); }
             if message.dropped { self.add(None, [Line::styled("  not sent: the crew was stopped", dim())]); }
         }
         let skills = turn.skills().into_iter().map(|(name, role)| {

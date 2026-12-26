@@ -404,6 +404,12 @@ pub fn worked(conn: &Connection, session: &str, turn: i64) -> Result<bool> {
         AND kind NOT IN ('turn_end','error','notice','changes'))", params![session, turn], |row| row.get(0))?)
 }
 
+/// Whether an agent did more in a turn than write.
+pub fn acted(conn: &Connection, session: &str, turn: i64) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND parent_id=?2
+        AND kind IN ('tool','command','file','subagent','changes'))", params![session, turn], |row| row.get(0))?)
+}
+
 /// The turns that have no end: frag was killed in them.
 pub fn open_turns(conn: &Connection, session: &str) -> Result<Vec<Event>> {
     let mut query = conn.prepare(&format!("{EVENT} e WHERE session_id=?1 AND kind='turn'
@@ -635,6 +641,8 @@ pub enum Card {
     Permission { what: String, request: OwnedRequest, lasting: bool, #[serde(default, skip_serializing_if = "Option::is_none")] summary: Option<String> },
     /// Three rounds of jobs are over: go on?
     Rounds,
+    /// The goal is not met after its rounds or tokens: go on?
+    Goal { rounds: u32, tokens: u64 },
     /// The quota of a role is used up: try again now? `agent`: the one that hit it; older cards do not name it.
     Quota { until: Option<i64>, hits: u32, #[serde(default)] agent: Option<AgentKind> },
     /// Without another agent that is turned on, or without the time of the reset, that choice is not there.
@@ -728,6 +736,14 @@ pub enum Command {
     StopTask { role: String, task: TaskId },
     /// Lets the agent of a role that rests sum up its session.
     MakeRoom { role: String },
+    /// The same for every role that has a session, one after another.
+    MakeRoomAll,
+    /// Works until this is done. None ends the goal.
+    Goal(Option<String>),
+    /// Sends a message or runs a command at its time.
+    Later(Box<super::later::Timer>),
+    /// Takes back a timer, by its place, if it still has this text.
+    DropLater { at: usize, text: String },
     /// Changes a role, or turns it off.
     SetRole { name: String, role: Option<RoleDef> },
     Finish,

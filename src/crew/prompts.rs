@@ -107,6 +107,31 @@ pub fn job_input(role: &RoleDef, message: &str, job: &NewJob) -> String {
     text
 }
 
+/// What the Coordinator does for a command of `commands::FOR_EVERY_AGENT` that its agent does not have.
+pub fn instead(command: &str, agent: crate::model::AgentKind) -> Option<String> {
+    let what = match command {
+        "plan" => "Plan what the text after it says, or what you were talking about. Look at the code first. Change no files, and give no job that changes some. \
+            Answer with the steps in their order, the files each one touches, how to check it, and what could go wrong. Then wait: the user says when to begin.".to_owned(),
+        "review" => "Review the changes that are not committed, or what the text after it names, and change nothing. Read the code around them too. \
+            Answer with the real bugs only, the worst first, each with its file and line and a case in which it fails. Say so if there is none.".to_owned(),
+        "init" => {
+            let file = if agent == crate::model::AgentKind::Claude { "CLAUDE.md" } else { "AGENTS.md" };
+            format!("Write {file} in the root of the project, or bring the one that is there up to date: a short guide for coding agents. How to build, run and test it, \
+                where things are, and what the code does not show by itself. Read the project first, and write only what you have checked. No general advice.")
+        }
+        _ => return None,
+    };
+    Some(format!("The user's message begins with /{command}, a command of frag. It means: {what}"))
+}
+
+/// What the Coordinator has to know of the user's goal. `round`: it goes on by itself, for this time.
+pub fn goal(text: &str, round: Option<u32>) -> String {
+    let begins = round.map_or_else(|| "The user has set a goal".into(), |round| format!("The goal is not met yet, so you go on with it (round {round})"));
+    format!("{begins}:\n{}\n\nThe crew works until it is met. Do the next step now, yourself or with jobs. Check with commands whether it is met, not from memory: \
+        then call crew_goal with 'met' and what shows it. Call it with 'blocked' only if the user has to do or decide something first. \
+        Otherwise end your turn with one sentence about what is left, and frag lets you go on.", text.trim())
+}
+
 /// The team brief for the Coordinator's first turn in a bound folder; `None` in unbound folders,
 /// on later turns, or when neither the server nor a stored copy is available.
 pub fn coordinator_brief(

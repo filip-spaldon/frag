@@ -1,0 +1,14 @@
+ todo stranka · default · auto · later                                               ~/app · master
+ What the crew goes on with by itself, in its present mode. What comes later needs this computer
+ to run.
+
+ ▌ goal         all tests pass and the page works on a phone            round 3 of 10 · 120k tokens
+   every 30m    check the build                                         12:39
+   once         /review                                                 14:02
+   daily 09:00  look at the open issues                                 2026-12-27 09:00
+
+
+
+
+
+ x Remove   ↑↓ Move   esc Back

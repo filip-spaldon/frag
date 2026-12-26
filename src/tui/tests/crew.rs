@@ -1750,8 +1750,15 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     c.press('/');
     let out = c.see(80, 24);
     let pos = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("missing {needle}: {out}"));
-    assert!(pos("/mode") < pos("/roles") && pos("/roles") < pos("/changes") && pos("/changes") < pos("/stop"), "{out}");
-    assert!(!out.contains("review") && out.contains("Claude's own commands show here once it runs · @ lists the skills"), "{out}");
+    assert!(pos("/mode") < pos("/roles") && pos("/roles") < pos("/changes") && pos("/changes") < pos("/goal"), "{out}");
+    assert!(!out.contains("/stop") && out.contains("1–9 of 14 · ↑↓ or type on · Claude's own once it runs"), "{out}");
+    for _ in 0..13 { c.key(KeyCode::Down); }
+    let out = c.see(80, 24);
+    assert!(out.contains("❯ /stop") && out.matches("/review").count() == 1, "{out}");
+    type_str(&mut c.f.app, "re");
+    let out = c.see(80, 24);
+    assert!(out.contains("/rename") && out.contains("Claude's own commands show here once it runs · @ lists the skills"), "{out}");
+    for _ in 0..2 { c.key(KeyCode::Backspace); }
 
     // Renders cleanly at 50x30 and 160x8.
     for (w, h) in [(50, 30), (160, 8)] {
@@ -1836,7 +1843,7 @@ fn with_skills(names: &[&str]) -> Crew {
 fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
     let mut c = with_skills(&["plan-review", "revert", "status"]);
     // A part of a name is no command, least of all /stop, and neither is a skill.
-    for text in ["/s", "/st", "/plan", "/rev", "/status", "/skill:status"] {
+    for text in ["/s", "/st", "/plan-", "/reve", "/status", "/skill:status"] {
         type_str(&mut c.f.app, text);
         let out = c.see(80, 24);
         assert!(!out.contains("a skill") && ("/stop".starts_with(text) || out.contains("no such command · @ lists the skills")), "{out}");
@@ -1853,7 +1860,7 @@ fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
     c.key(KeyCode::Enter);
     assert_eq!(c.told(), Command::Stop);
     type_str(&mut c.f.app, "/s");
-    let at = locate(&mut c.f.app, "/stop  Stop");
+    let at = locate(&mut c.f.app, "/stop      Stop");
     click(&mut c.f.app, at);
     c.told_nothing();
     c.key(KeyCode::Enter);
@@ -1947,14 +1954,17 @@ fn a_paste_into_another_view_does_not_reach_the_line() {
 #[test]
 fn the_commands_of_the_agent_stand_behind_those_of_frag() {
     let mut c = crew();
-    save(&c, None, json!({"coordinator_commands": [{"name": "plan", "about": "Plan it first"}, {"name": "omarchy", "about": "The desktop", "skill": true}, {"name": "mode", "about": "Its own"}]}));
+    save(&c, None, json!({"coordinator_commands": [{"name": "grill", "about": "Ask it first"}, {"name": "plan", "about": "Its own"}, {"name": "omarchy", "about": "The desktop", "skill": true}, {"name": "mode", "about": "Its own"}]}));
     c.see(80, 24);
     c.press('/');
+    let out = c.see(120, 30);
+    assert!(out.matches("/mode").count() == 1 && out.contains("of 15") && !out.contains("once it runs"), "{out}");
+    for _ in 0..14 { c.key(KeyCode::Down); }
     for (w, h) in [(120, 30), (80, 24), (50, 30)] {
         let out = c.see(w, h);
         let at = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("{w}x{h}: missing {needle}: {out}"));
-        assert!(at("/stop") < at("/plan") && out.contains("Claude · Plan it"), "{out}");
-        assert!(out.matches("/mode").count() == 1 && !out.contains("/omarchy") && !out.contains("once it runs"), "{out}");
+        assert!(at("/stop") < at("/grill") && out.contains("Claude · Ask it"), "{out}");
+        assert!(out.matches("/plan").count() == 1 && !out.contains("/omarchy"), "{out}");
     }
     c.see(160, 8);
     type_str(&mut c.f.app, "pl");
@@ -1969,7 +1979,38 @@ fn the_commands_of_the_agent_stand_behind_those_of_frag() {
     // The skill has its place behind the other sign, and there no command stands.
     type_str(&mut c.f.app, "@");
     until(&mut c, "the skill", |out| out.contains("omarchy"));
-    assert!(!c.see(80, 24).contains("Plan it first"));
+    assert!(!c.see(80, 24).contains("Ask it first"));
+}
+
+/// The page shows the goal and what comes later, and takes one back.
+#[test]
+fn what_the_crew_goes_on_with_has_its_page() {
+    let mut c = crew();
+    type_str(&mut c.f.app, "/goal");
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 24);
+    assert!(out.contains("Nothing comes by itself. /goal TEXT works") && !out.contains("Remove"), "{out}");
+    c.key(KeyCode::Esc);
+    let at = crate::model::now_ms() + 3 * 3_600_000;
+    let timer = |text: &str, every| json!({"text": text, "command": Command::Message(text.into()), "at": at, "every": every, "made": 0});
+    save(&c, None, json!({"goal": {"text": "all tests pass on every system we have", "rounds": 3, "tokens": 120_000}, "timers": [timer("check the build", json!({"ms": 1_800_000})), timer("publish it", json!(null))]}));
+    let clock = crate::model::local_time(at);
+    let clock = clock.split_once(' ').unwrap().1;
+    let out = c.see(100, 24);
+    assert!(out.contains("goal 3/10 · next ") && out.contains(clock), "{out}");
+    type_str(&mut c.f.app, "/schedule");
+    c.key(KeyCode::Enter);
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = c.see(w, h);
+        assert!(["▌ ", "goal", "all tests pass", "round 3 of 10", "· later"].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");
+        assert!(h < 16 || out.contains("every 30m") && out.contains("publish it"), "{w}x{h}: {out}");
+    }
+    c.key(KeyCode::Down);
+    c.press('x');
+    assert_eq!(c.told(), Command::DropLater { at: 0, text: "check the build".into() });
+    c.key(KeyCode::Up);
+    c.press('x');
+    assert_eq!(c.told(), Command::Goal(None));
 }
 
 #[test]
@@ -2256,7 +2297,7 @@ fn screens() {
         db::settle(&c.runner.conn, card, None).unwrap();
     }
     let reset = Some(crate::model::now_ms() + 5_000_000);
-    let cards = [("card-quota", Card::Quota { until: reset, hits: 1, agent: None }), ("card-rounds", Card::Rounds),
+    let cards = [("card-quota", Card::Quota { until: reset, hits: 1, agent: None }), ("card-rounds", Card::Rounds), ("card-goal", Card::Goal { rounds: 10, tokens: 312_000 }),
         ("card-quota-warning", Card::QuotaWarning { job: 1, agent: AgentKind::Codex, alternative: Some(AgentKind::Claude), label: "Weekly".into(), percent: 0.93, reset })];
     for (name, card) in cards {
         let id = db::add_card(&c.runner.conn, &c.sid, "executor", 0, &card).unwrap();
@@ -2345,6 +2386,14 @@ fn screens() {
     c.key(KeyCode::Down);
     shoot(&mut c, "context", 100, 18);
     shoot(&mut c, "context-narrow", 50, 18);
+    c.key(KeyCode::Esc);
+    let timer = |text: &str, minutes: i64, every| json!({"text": text, "command": Command::Message(text.into()), "at": crate::model::now_ms() + minutes * 60_000, "every": every, "made": 0});
+    save(&c, None, json!({"goal": {"text": "all tests pass and the page works on a phone", "rounds": 3, "tokens": 120_000},
+        "timers": [timer("check the build", 12, json!({"ms": 1_800_000})), timer("/review", 95, json!(null)), timer("look at the open issues", (crate::crew::later::parse_schedule("daily 9:00 x", crate::model::now_ms()).unwrap().0 - crate::model::now_ms()) / 60_000 + 1, json!({"daily": 540}))]}));
+    type_str(&mut c.f.app, "/goal");
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "goal", 100, 14);
+    shoot(&mut c, "goal-narrow", 50, 18);
 
     let mut c = empty();
     done(&mut c, &LEFT);

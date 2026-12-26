@@ -79,7 +79,7 @@ pub(super) fn keys(card: &Card) -> Vec<(&'static str, String)> {
         }
         Card::Permission { lasting: true, .. } => &[("1", "once"), ("2", "until the crew ends"), ("3", "no, say why")],
         Card::Permission { .. } => &[("1", "once"), ("3", "no, say why")],
-        Card::Rounds => &[("1", "go on"), ("3", "stop")],
+        Card::Rounds | Card::Goal { .. } => &[("1", "go on"), ("3", "stop")],
         Card::Quota { .. } => &[("1", "try now"), ("3", "give up")],
     };
     keys.iter().map(|(key, text)| (*key, (*text).into())).collect()
@@ -90,6 +90,9 @@ fn text(def: &CrewDef, class: Class, role: &str, card: &Card) -> (String, Vec<St
     let who = speaker(def, role);
     let (what, request, lasting) = match card {
         Card::Rounds => return ("The crew has done three rounds of jobs for this message. Go on?".into(), Vec::new(), None),
+        Card::Goal { rounds, tokens } => {
+            return (format!("The goal is not met after {rounds} rounds and {} tokens. Go on?", crate::crew::amount(*tokens)), Vec::new(), None);
+        }
         Card::QuotaWarning { agent, label, percent, reset, .. } => {
             let reset = reset.map_or_else(|| "Reset time unknown.".into(), |at| format!("Resets at {}.", crate::model::local_time(at)));
             return (format!("{} ({}) · {label} is {:.1}% used. {reset}",

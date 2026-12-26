@@ -115,6 +115,12 @@ fn work(host: &mut Host, mut info: HostInfo, store: &Store, runner: &mut Runner,
         } else if rested.elapsed() >= idle {
             // Read the inbox again before leaving. A message may have arrived during the pass.
             if runner.memory_pass()? { continue; }
+            // Nobody else would send what comes later. The agents are not needed until then.
+            if runner.has_timers() {
+                runner.leave()?;
+                rested = Instant::now();
+                continue;
+            }
             return runner.leave();
         }
         let next = Instant::now() + match progress {

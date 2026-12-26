@@ -181,7 +181,7 @@ impl Runner {
         if self.runtime.todo.is_none() {
             if self.flow.ready().is_some_and(|job| self.begins_itself(job)) { return Ok(false); }
             self.runtime.todo = match self.flow.next() {
-                Action::Idle => return Ok(false),
+                Action::Idle => return self.goes_further(),
                 Action::AskRounds => return self.ask_rounds(),
                 Action::Coordinator(turn) => Some(self.lead_turn(turn)?),
                 Action::Job(id) => self.job_turn(id)?,
@@ -253,12 +253,13 @@ impl Runner {
     }
 
     fn ask_rounds(&mut self) -> Result<bool> {
+        if let Some(moved) = self.goal_takes_rounds()? { return Ok(moved); }
         if db::cards(&self.store.conn, &self.session)?.iter().any(|(_, _, card)| matches!(card, Card::Rounds)) { return Ok(false); }
         self.show(COORDINATOR, 0, "Three rounds of jobs are over. Go on?", &Card::Rounds)?;
         Ok(true)
     }
 
-    fn lead_turn(&mut self, turn: flow::Turn) -> Result<Todo> {
+    pub(super) fn lead_turn(&mut self, turn: flow::Turn) -> Result<Todo> {
         let mut todo = match turn {
             flow::Turn::Message(texts) => {
                 let messages = db::waiting_messages(&self.store.conn, &self.session)?;
@@ -271,7 +272,17 @@ impl Runner {
                         let _ = writeln!(notes, "- {id} {}: {}", job.role, report::clip(&report::flat(&job.instruction), WAITING));
                     }
                 }
-                if message.trim().is_empty() { notes.push_str("\nThe user sent only images."); }
+                if message.trim().is_empty() && !messages.is_empty() { notes.push_str("\nThe user sent only images."); }
+                let agent = self.agent(COORDINATOR);
+                for asked in messages.iter().filter_map(|event| prompts::instead(event.payload["asks"].as_str()?, agent)) {
+                    notes.push('\n');
+                    notes.push_str(&asked);
+                }
+                if let Some(goal) = self.runtime.goal.as_mut().filter(|goal| !goal.held) {
+                    goal.told();
+                    notes.push('\n');
+                    notes.push_str(&prompts::goal(&goal.text, messages.is_empty().then_some(goal.rounds)));
+                }
                 let numbers: Vec<String> = messages.iter().flat_map(db::image_numbers).map(crate::crew::images::mark).collect();
                 if !numbers.is_empty() { let _ = write!(notes, "\nThe attached images are, in this order: {}.", numbers.join(", ")); }
                 if let Some(named) = self.named(self.agent(COORDINATOR), &message) {
@@ -299,6 +310,10 @@ impl Runner {
                     }
                 }
                 for notice in self.flow.take_notices() { let _ = writeln!(text, "{notice}"); }
+                if let Some(goal) = self.runtime.goal.as_mut().filter(|goal| !goal.held) {
+                    goal.told();
+                    let _ = writeln!(text, "The user's goal still counts: {}\nCall crew_goal once it is met.", report::clip(&report::flat(&goal.text), 1_000));
+                }
                 let _ = write!(text, "The user's message was:\n{message}\n\nAnswer it once, in its language, and say what is left open. \
                     Do not retell the results. If more work is needed, give jobs instead of an answer.");
                 Todo { text: noise::crew_note(&text), info: json!({"results": jobs, "message": message}), ..Todo::default() }
@@ -617,7 +632,7 @@ impl Runner {
             self.event(Entry::new(Kind::Changes, &text).role(role).job(job).parent(turn.id).with(json!({"files": files, "refs": refs})))?;
         }
         if !error.is_empty() { self.event(Entry::new(Kind::Error, &error).role(role).job(job).parent(turn.id))?; }
-        db::add_tokens(&self.store.conn, &self.session, role, turn.tokens)?;
+        self.count_tokens(role, turn.tokens)?;
         let mut info = json!({"tokens": turn.tokens});
         if unsent { info["unsent"] = json!(true); }
         if self.flow.stopped() { info["stopped"] = json!(true); }
@@ -715,6 +730,7 @@ impl Runner {
         let failure = report::clip(failure, WAITING);
         // What Claude says about the end of a task is no answer to the user, and neither are the words of a turn that failed.
         let failed = turn.cut && !turn.failure.is_empty();
+        let mut gave = false;
         let mut kind = if stopped || failed || turn.todo.info["task_wakeup"] == true { Kind::Said } else { Kind::Answer };
         if let End::Broken(reason) = &end {
             kind = Kind::Said;
@@ -722,6 +738,7 @@ impl Runner {
             if !unheard { self.flow.apply(Input::Notice(format!("Your last turn broke off: {failure}")))?; }
         } else if !stopped {
             for (_, call) in calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())? {
+                gave = true;
                 match call {
                     // The user can turn a role off meanwhile.
                     Call::Run(job) if !self.def.roles.contains_key(&job.role) => {
@@ -742,6 +759,10 @@ impl Runner {
                     Call::Ask { question, options } => {
                         self.event(Entry::new(Kind::Question, &question).role(COORDINATOR).parent(turn.id).with(json!({"options": options})))?;
                     }
+                    Call::Goal { status, why } => {
+                        self.judged_goal(status, &why)?;
+                        continue;
+                    }
                     Call::Report(_) | Call::Diff { .. } => continue,
                 }
                 // The answer comes with the results, or after the user's.
@@ -754,6 +775,10 @@ impl Runner {
             self.runtime.unheard = Some(turn.todo.clone());
         }
         self.live(COORDINATOR).hits.clear();
+        if !stopped {
+            let acted = gave || db::acted(&self.store.conn, &self.session, turn.id)?;
+            self.goal_after(!failure.is_empty(), acted)?;
+        }
         // An answer makes up for a turn that failed before.
         if kind == Kind::Answer && turn.failure.is_empty() && !turn.last_words().trim().is_empty() { self.runtime.coordinator.interrupted.clear(); }
         if turn.last_words() != turn.failure {

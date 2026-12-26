@@ -6,6 +6,7 @@ use super::crew_card::{self, Answer};
 use super::crew_changes::Changes;
 use super::crew_context::{self, Contexts};
 use super::crew_input::Wrapped;
+use super::crew_later::{self, Later};
 use super::crew_names::Names;
 use super::crew_post::{Draft, Outgoing, Post};
 use super::crew_roles::{self, Roles};
@@ -81,6 +82,7 @@ enum Page {
     Changes(Box<Changes>, usize),
     Roles(Roles),
     Context(Contexts),
+    Later(Later),
 }
 
 struct SlashPopup {
@@ -495,6 +497,7 @@ impl CrewWindow {
                 roles.sel = if down { (roles.sel + 1).min(last) } else { roles.sel.saturating_sub(1) };
             }
             Page::Context(context) => context.step(&self.view, down),
+            Page::Later(later) => later.step(&self.view, down),
             Page::Changes(changes, top) if changes.diff.is_some() => *top = moved(*top).min(end),
             Page::Changes(changes, _) => changes.step(down),
         }
@@ -543,6 +546,8 @@ impl CrewWindow {
                 }
                 keys
             }
+            Page::Later(_) if self.view.goal.is_none() && self.view.timers.is_empty() => vec![hint("esc", "Back", 0)],
+            Page::Later(_) => vec![hint("x", "Remove", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
             Page::Context(_) => vec![hint("enter", "Make room now", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
             Page::Detail(None, _) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
             Page::Detail(item, top) => {
@@ -649,9 +654,12 @@ impl App {
                 if let Some(draft) = window.post.line.take() { window.write(draft); }
                 window.offer();
                 (self.search, self.search_back) = (None, None);
+                // Only its process sends what comes later.
+                let waits = !window.runs && !window.view.timers.is_empty() && !matches!(window.view.state, State::Paused | State::Done);
                 self.screen = Screen::Crew(Box::new(window));
                 self.ask_branch();
                 self.report_crew();
+                if waits { self.send_crew(None); }
             }
             Err(e) => self.error(format!("{e:#}")),
         }
@@ -1049,6 +1057,10 @@ impl App {
                 window.clear_line();
                 window.page = Page::Context(Contexts::default());
             }
+            Ok(Resolved::Window(WindowCommand::Later)) => {
+                window.clear_line();
+                window.page = Page::Later(Later::default());
+            }
             Ok(Resolved::Window(WindowCommand::Usage)) => {
                 window.clear_line();
                 self.dialog = Some(Dialog::Usage(Box::new(UsageForm::new(&self.ctx))));
@@ -1141,6 +1153,12 @@ impl App {
             },
             Page::Roles(_) => self.roles_key(k),
             Page::Context(_) => self.context_key(k),
+            Page::Later(later) => match k.code {
+                KeyCode::Esc => window.page = Page::Talk,
+                KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
+                KeyCode::Char('x') if k.modifiers.is_empty() => if let Some(command) = later.remove(&window.view) { self.send_crew(Some(command)); },
+                _ => {}
+            },
             Page::Changes(..) => self.changes_key(k),
         }
     }
@@ -1425,6 +1443,11 @@ impl App {
             Page::Changes(changes, _) => std::mem::replace(&mut changes.sel, at) == at,
             Page::Roles(roles) if roles.form.is_none() => std::mem::replace(&mut roles.sel, at) == at,
             Page::Context(context) => std::mem::replace(&mut context.sel, at) == at,
+            // A click only chooses.
+            Page::Later(later) => {
+                later.sel = at;
+                return;
+            }
             Page::Detail(_, top) => {
                 let Some(id) = window.long.get(at).copied().filter(|_| !double) else { return };
                 if !window.thoughts.remove(&id) { window.thoughts.insert(id); }
@@ -1448,17 +1471,18 @@ impl App {
 fn head(window: &CrewWindow, paths: &Paths, width: usize) -> Line<'static> {
     let mode = window.current_mode();
     let style = if mode == Mode::Bypass { theme::err() } else if window.mode.is_some() { accent() } else { theme::plain() };
-    let page = match window.page {
-        Page::Changes(..) => " · changes",
-        Page::Roles(_) => " · roles",
-        Page::Context(_) => " · context",
-        _ => "",
+    let page: std::borrow::Cow<str> = match window.page {
+        Page::Changes(..) => " · changes".into(),
+        Page::Roles(_) => " · roles".into(),
+        Page::Context(_) => " · context".into(),
+        Page::Later(_) => " · later".into(),
+        _ => crew_later::short(&window.view).into(),
     };
     let name = &window.view.name;
     let rest = 6 + name.len() + mode.as_str().len() + page.len();
     let title = crate::cli::plain(&window.view.title).replace('\n', " ");
     let left = vec![Span::raw(" "), Span::styled(ui::head_fit(&title, width.saturating_sub(rest + 1)), bold()), Span::raw(format!(" · {name} · ")),
-        Span::styled(mode.as_str(), style), Span::styled(page, dim())];
+        Span::styled(mode.as_str(), style), Span::styled(page.into_owned(), dim())];
     let used: usize = left.iter().map(Span::width).sum();
     let (cwd, branch) = (home_rel(paths, &window.view.cwd), window.branch.clone().unwrap_or_default());
     let both = if branch.is_empty() { cwd.clone() } else { format!("{cwd} · {branch}") };
@@ -1519,6 +1543,10 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
         Page::Context(_) => {
             let Page::Context(context) = &mut window.page else { return };
             (window.rows, window.height) = context.draw(f, body, &window.view, window.post.pending());
+        }
+        Page::Later(_) => {
+            let Page::Later(later) = &mut window.page else { return };
+            (window.rows, window.height) = later.draw(f, body, &window.view);
         }
         Page::Changes(changes, _) => match &changes.diff {
             Some(diff) => {
@@ -1759,7 +1787,8 @@ fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<
     let items: Vec<_> = menu.iter().zip(&about).map(|(entry, about)| (format!("/{}", entry.name), about.as_str(), key())).collect();
     let (mut lines, first) = pick_lines(&items, picked.unwrap_or(0), strong, width, entry_rows);
     let names = menu.iter().skip(first).take(lines.len()).map(|entry| entry.name.clone()).collect();
-    let notice = notice.or_else(|| long.then(|| format!("{}–{} of {} · ↑↓ or type on", first + 1, first + lines.len(), menu.len())));
+    let more = if window.live().is_none() { format!(" · {agent}'s own once it runs") } else { String::new() };
+    let notice = notice.or_else(|| long.then(|| format!("{}–{} of {} · ↑↓ or type on{more}", first + 1, first + lines.len(), menu.len())));
     lines.extend(notice.map(|text| Line::styled(format!("   {}", ui::head_fit(&text, width.saturating_sub(4))), dim())));
     (lines, names)
 }

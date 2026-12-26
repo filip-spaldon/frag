@@ -15,6 +15,8 @@ pub struct Message {
     pub images: Vec<(usize, std::path::PathBuf)>,
     /// Stop dropped it before anybody read it.
     pub dropped: bool,
+    /// It came at its time: how often.
+    pub comes: Option<String>,
 }
 
 /// What the crew did for one or more messages of the user, or by itself.
@@ -96,6 +98,9 @@ pub struct View {
     pub off_roles: BTreeMap<String, RoleDef>,
     /// How full the native session of each role is, as far as its agent has said it.
     pub contexts: BTreeMap<String, super::ContextUse>,
+    /// What the crew goes on with by itself.
+    pub goal: Option<super::later::Goal>,
+    pub timers: Vec<super::later::Timer>,
     /// The roles that only make room in their session now, by the event it began with.
     pub rooms: BTreeMap<i64, String>,
     /// The events of commands that ran tests.
@@ -108,7 +113,7 @@ pub struct View {
 impl View {
     pub fn open(store: &Store, session: &str) -> Result<Self> {
         let mut view = Self { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
         view.update(store, session)?;
         Ok(view)
     }
@@ -130,6 +135,8 @@ impl View {
             .filter(|list: &Vec<super::driver::AgentCommand>| !list.is_empty());
         self.next_roles = runtime.get("next_roles").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
         self.contexts = runtime.get("contexts").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
+        self.goal = runtime.get("goal").and_then(|value| serde_json::from_value(value.clone()).ok());
+        self.timers = runtime.get("timers").and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
         self.off_roles = runtime.get("off_roles").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
         let seen = self.last;
         for event in db::events(conn, session, self.last)? {
@@ -209,7 +216,8 @@ impl View {
             self.job_agents.insert(job, agent);
         }
         if event.kind == Kind::User {
-            let messages = vec![Message { id: event.id, at: event.at, images: db::numbered_images(&event), text: event.text, dropped: false }];
+            let comes = event.payload["comes"].as_str().map(str::to_owned);
+            let messages = vec![Message { id: event.id, at: event.at, images: db::numbered_images(&event), text: event.text, dropped: false, comes }];
             return self.turns.push(Turn { messages, ..Turn::default() });
         }
         if event.kind == Kind::NotSent {
@@ -225,7 +233,7 @@ impl View {
                 self.take(last);
             } else if event.payload["own"] == true || event.payload["command"].is_object() {
                 let command = event.payload["command"].is_object();
-                let messages = command.then(|| Message { id: event.id, at: event.at, text: event.text.clone(), images: Vec::new(), dropped: false }).into_iter().collect();
+                let messages = command.then(|| Message { id: event.id, at: event.at, text: event.text.clone(), images: Vec::new(), dropped: false, comes: None }).into_iter().collect();
                 self.now = self.turns.len();
                 self.turns.push(Turn { messages, taken: true, ..Turn::default() });
             }
@@ -263,7 +271,7 @@ mod tests {
 
     fn view(events: &[(i64, Kind, &str, Value)]) -> View {
         let mut view = View { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
         for (id, kind, text, payload) in events {
             let parent = payload["parent"].as_i64();
             view.add(Event { id: *id, at: 0, kind: *kind, role: Some(COORDINATOR.into()), job: payload["job"].as_i64(), parent,

@@ -210,6 +210,18 @@ impl Flow {
         Action::Coordinator(Turn::Results(std::mem::take(&mut self.results)))
     }
 
+    /// The Coordinator gets a turn without a message of the user, once there is nothing else to start. It counts like a message.
+    pub fn again(&mut self) -> Option<Turn> {
+        if self.running.is_some() || self.goes_on() { return None; }
+        self.held = !self.jobs.is_empty() || self.unchecked;
+        self.rounds = 0;
+        self.running = Some(Slot { job: None, dropped: false });
+        Some(Turn::Message(std::mem::take(&mut self.notices)))
+    }
+
+    /// Whether the question about a further round is open.
+    pub fn asks(&self) -> bool { self.asking }
+
     /// Whether there is something to start now.
     pub fn goes_on(&self) -> bool { self.clone().next() != Action::Idle }
 
@@ -452,6 +464,36 @@ mod tests {
         assert_eq!(f.next(), Action::Idle);
         end_turn(&mut f);
         assert_eq!(f.next(), Action::Idle);
+    }
+
+    #[test]
+    fn the_coordinator_goes_on_without_a_message() {
+        let mut f = flow();
+        start(&mut f, "build");
+        assert!(f.again().is_none(), "it still works");
+        let a = run(&mut f, "executor");
+        end_turn(&mut f);
+        assert!(f.again().is_none(), "a job comes first");
+        assert_eq!(next_job(&mut f).0, a);
+        done(&mut f, a, false, true, &[]);
+        assert!(f.again().is_none(), "its result too");
+        assert_eq!(results(&mut f), [a]);
+        end_turn(&mut f);
+        f.apply(Input::Notice("n".into())).unwrap();
+        assert_eq!(f.again(), Some(Turn::Message(vec!["n".into()])));
+        assert_eq!(f.running(), Some(None));
+        // Its rounds count from here.
+        for _ in 0..ROUNDS {
+            let id = run(&mut f, "executor");
+            end_turn(&mut f);
+            assert_eq!(next_job(&mut f).0, id);
+            done(&mut f, id, false, true, &[]);
+            results(&mut f);
+        }
+        run(&mut f, "executor");
+        end_turn(&mut f);
+        assert_eq!(f.next(), Action::AskRounds);
+        assert!(f.asks());
     }
 
     #[test]
@@ -948,6 +990,10 @@ mod tests {
                     7 => Input::Notice("n".into()),
                     8 if rng.below(3) == 0 => Input::Stop,
                     9 => Input::MoreRounds(rng.below(4) > 0),
+                    15 if w.running.is_none() => {
+                        if f.again().is_some() { w.running = Some(None); }
+                        continue;
+                    }
                     14 => Input::Woke((rng.below(3) > 0).then(|| any(&mut rng, &w.jobs))),
                     10..=13 => match w.running {
                         Some(Some(job)) => Input::JobDone {

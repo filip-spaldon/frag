@@ -664,7 +664,8 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   line to those of the whole turn. They grow while the work goes on.
 - **Context** (`/context`, `src/tui/crew_context.rs`): how much of its context the own session of each role uses, as its agent reports it;
   what is not reported reads "not known yet". The agents compact by themselves, and the conversation says when. `enter` lets a role that rests make
-  room now, Claude and Agy through their `/compact`, Codex through `thread/compact/start`; `/compact` does it for the Coordinator. Agy ends that turn
+  room now, Claude and Agy through their `/compact`, Codex through `thread/compact/start`; `/compact` does it for the Coordinator, `/compact ROLE` for one role and `/compact all` for
+  every role that has a session, one after another once the crew rests. Agy ends that turn
   without a word about it, so frag notes it itself, and what is left shows after the next turn.
 - **Code** (`src/tui/code.rs`): commands in the details, the whole question, code in answers and diffs have colors and, from two lines on,
   line numbers, which a copied selection leaves out. frag's own small reader knows the shell with its heredocs, scripts, Python, Rust, Lua,
@@ -1441,7 +1442,7 @@ Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
 
 | Role | Tools |
 |---|---|
-| Coordinator | `crew_run{role, instruction, files?}`, `crew_continue{}`, `crew_cancel{job}`, `crew_ask{question, options?}` |
+| Coordinator | `crew_run{role, instruction, files?}`, `crew_continue{}`, `crew_cancel{job}`, `crew_ask{question, options?}`, `crew_goal{status, why}` (only while there is a goal) |
 | Others | `crew_report{status, did, not_done?, why?, checks?, waits_for?}`, `crew_ask`, `crew_diff{path?, offset?}` |
 
 - The server knows its crew, role and driver from `FRAG_CREW`, `FRAG_ROLE` and `FRAG_CREW_DRIVER` and does not
@@ -1557,13 +1558,24 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   session works in the folder of that session (an error names it when it is gone) and resumes the native session of the
   Coordinator's agent, or starts one with the handoff of §11. A new crew session
   in a team's folder belongs to the team like any other.
+- **What a crew goes on with by itself** (`src/crew/later.rs`, `runner/later.rs`, saved in `crews.runtime_json`). It comes only when nothing else is to be
+  started, in the crew's present mode: first the roles that are to make room, then what is due, then the goal. A question of the Coordinator or a card stops the last two, because the answer has to be the user's own.
+  - **Goal** (`/goal TEXT`): after an answer the Coordinator gets the next turn without a message, until it calls `crew_goal` with `met` and what shows it. Three rounds of jobs
+    ask nothing then. After 10 such rounds or 500,000 tokens of all roles (without those of a cache) a card asks whether to go on; a yes or the next
+    message of the user counts from the start. It waits for the user after `crew_goal` with `blocked`, after a turn that failed and after two rounds without any
+    action; their next message lets it go on. The same holds when they give up waiting for the Coordinator's quota. What a turn says about the goal counts only if that turn was given it. Tasks the Coordinator left running hold the next round for up to 10 minutes. `/goal stop` and Stop end it.
+  - **Timers** (`/loop 30m TEXT`, `/schedule 18:00 TEXT`, also `2h`, `tomorrow 9:00`, `daily 9:00`, `2027-01-31 9:00`): a message, a goal, `/compact` or a command of the agent, at most 10. A loop begins at once and
+    ends after 7 days. What could not come within an hour of its time is not done, and a notice says so; a loop comes once and goes on. An error stands in the conversation. Stop leaves
+    timers, ending the crew does not. A paused crew takes no new one, and nothing comes while it is paused. They come from the crew's own process, which stays while there are some, with its agents closed after 30 minutes of rest. After a restart of the computer
+    they go on when the crew is opened.
+  - `/goal`, `/loop` and `/schedule` without a text open one page (`src/tui/crew_later.rs`) with the goal and the timers; `x` removes one. The head of the window shows the round and the next time.
 - **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
   to the Coordinator.
 - **A new process for a role** (another agent for one job, a new mode, after a turn that was cut) ends the old one first, and
   what that one still says belongs to its own last turn. While background tasks of the role run, the next turn waits for them,
   and one notice names them: stop them or wait.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
-  crew input shows frag's own commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/rename`, `/stop`), then those of the
+  crew input shows frag's own commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/goal`, `/loop`, `/schedule`, `/plan`, `/review`, `/init`, `/rename`, `/stop`), then those of the
   Coordinator's agent that work in a crew, with its name in front of what they do: skills have their list behind `@`. The list is filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
   closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
@@ -1578,6 +1590,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   when the `@` list opens off the drawing thread, with no cache file or built-in list. One unreadable or broken `SKILL.md`
   is skipped without hiding the rest. Only `@` loads a skill: `/name` of one is refused (`'/x' is a skill: name it with @x`), like an unknown
   one, and the text stays.
+  **Commands for every agent** (`commands::FOR_EVERY_AGENT`): `/plan`, `/review` and `/init` are the agent's own if it takes them now (Claude's
+  `/review` is its `/code-review`). Else the typed text goes as an ordinary message, and a note of frag says what it means (`prompts::instead`).
   **Which commands an agent has** its driver tells (`Driver::commands`, `AgentCommand::skill`). What an agent has built in is a command; what comes from a
   folder or a plugin as a skill is a skill.
   - Claude: the user's own commands and those of plugins, and of the built-in ones `CLAUDE_COMMANDS`. The others change its session, settings or

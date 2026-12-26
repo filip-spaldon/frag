@@ -41,8 +41,11 @@ sessions over. Update `frag-server` first, then join each workspace again.
     project, with diffs and undo. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
-  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/rename`, `/stop`) and those of the Coordinator's agent that
-    work in a crew, such as `/plan` and `/grill-me` of Agy, `/code-review` and `/init` of Claude, `/review` of Codex. Skills are chosen with `@`.
+  - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/rename`, `/stop` and the ones below) and those of the Coordinator's agent that
+    work in a crew, such as `/grill-me` of Agy and `/code-review` of Claude. Skills are chosen with `@`.
+  - `/goal TEXT` lets the crew work until TEXT is done; after 10 rounds or 500k tokens it asks. `/loop 30m TEXT` repeats a message or a command, and
+    `/schedule 18:00 TEXT` (also `2h`, `tomorrow 9:00`, `daily 9:00`) sends it later. Each of the three without a text shows what is set, and `x` removes it.
+  - `/plan`, `/review` and `/init` work with every agent. `/compact ROLE` or `/compact all` frees the context of other roles too.
     `/rename TEXT` names the session; `/rename` alone lets a model name it with a few key words.
   - `@` names a skill, a file or a folder anywhere in a message, with a list and `tab` completion. `ctrl+v` adds an image
     from the clipboard; terminals with kitty graphics show it below the message. A long pasted text stands in the line as

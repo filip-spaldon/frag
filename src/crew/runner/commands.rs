@@ -3,6 +3,7 @@
 use super::events::{STOP_LIMIT, still_run};
 use super::turns::End;
 use super::*;
+use crate::crew::commands::FOR_EVERY_AGENT;
 use crate::crew::db::{Card, Command};
 use crate::crew::def::{Mode, RoleDef, role_name, valid_name};
 use crate::crew::driver::Applied;
@@ -29,18 +30,9 @@ impl Runner {
             }
             // Taken stays taken when the rest is not written: nobody does a command twice.
             self.atomic(|this| {
-                this.store.conn.execute_batch("SAVEPOINT command")?;
-                let before = (this.def.clone(), this.flow.clone(), this.runtime.clone(), this.halted);
                 this.command = Some(id);
-                let outcome = this.apply(command);
+                let outcome = this.whole(|this| this.apply(command))?;
                 let ended = this.command.take().is_some();
-                if let Err(error) = &outcome {
-                    if is_lost(error) { return outcome; }
-                    this.store.conn.execute_batch("ROLLBACK TO command")?;
-                    (this.def, this.flow, this.runtime, this.halted) = before;
-                    this.effects.clear();
-                }
-                this.store.conn.execute_batch("RELEASE command")?;
                 // An answer to an agent ends when the agent has it.
                 if outcome.is_ok() && !ended { return Ok(()); }
                 db::finish(&this.store.conn, id, &outcome)
@@ -50,11 +42,37 @@ impl Runner {
         Ok(moved)
     }
 
+    /// Does all of it or nothing. The inner result is why nothing was done.
+    pub(super) fn whole(&mut self, work: impl FnOnce(&mut Self) -> Result<()>) -> Result<Result<()>> {
+        self.store.conn.execute_batch("SAVEPOINT command")?;
+        let before = (self.def.clone(), self.flow.clone(), self.runtime.clone(), self.halted);
+        let effects = self.effects.len();
+        let outcome = work(self);
+        if let Err(error) = &outcome {
+            if is_lost(error) { return outcome.map(Ok); }
+            self.store.conn.execute_batch("ROLLBACK TO command")?;
+            (self.def, self.flow, self.runtime, self.halted) = before;
+            self.effects.truncate(effects);
+        }
+        self.store.conn.execute_batch("RELEASE command")?;
+        Ok(outcome)
+    }
+
+    /// Nobody waits for the outcome of what came at its time.
+    pub(super) fn not_done(&self, why: &anyhow::Error) -> Result<()> { self.event(Entry::new(Kind::Error, &format!("What was due now was not done: {why:#}"))).map(drop) }
+
     fn apply(&mut self, command: Command) -> Result<()> {
+        // The user is there: all limits of the goal count from now.
+        if matches!(command, Command::Message(_) | Command::Images { .. } | Command::RunCommand { .. }) { self.renew_goal(); }
+        self.carry_out(command, None)
+    }
+
+    /// `rhythm`: it is no command of the user now, but one that comes at its time.
+    pub(super) fn carry_out(&mut self, command: Command, rhythm: Option<&str>) -> Result<()> {
         match command {
             Command::Message(text) => {
                 ensure!(!text.trim().is_empty(), "the message is empty");
-                self.message(&text, json!({"images": []}))
+                self.message(&text, rhythm.map_or_else(|| json!({"images": []}), |rhythm| json!({"images": [], "comes": rhythm})))
             }
             Command::Images { text, images: files, numbers } => {
                 ensure!(!files.is_empty(), "no images");
@@ -125,14 +143,20 @@ impl Runner {
                 let typed = typed.filter(|text| !text.trim().is_empty())
                     .unwrap_or_else(|| if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") });
                 let (name, command) = (name.to_owned(), self.command.take());
-                self.after_commit(move |this| this.run_command(command, &name, &args, &typed))
+                let due = rhythm.is_some();
+                self.after_commit(move |this| this.run_command(command, &name, &args, &typed, due))
             }
             Command::MakeRoom { role } => self.make_room(&role),
+            Command::MakeRoomAll => self.make_room_everywhere(),
+            Command::Goal(text) => self.set_goal(text.as_deref()),
+            Command::Later(timer) => self.add_timer(*timer),
+            Command::DropLater { at, text } => self.drop_timer(at, &text),
             Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),
             Command::Finish => {
                 let tasks = self.running_tasks();
                 ensure!(tasks.is_empty(), "running tasks: {}. Stop them before ending the crew", Self::task_names(&tasks));
+                self.runtime.timers.clear();
                 self.stop()?;
                 self.halted = Some(State::Done);
                 // What the user allowed ends with it.
@@ -162,8 +186,8 @@ impl Runner {
     }
 
     /// Lets the agent of a role sum up the session it has. The others may work meanwhile.
-    fn make_room(&mut self, role: &str) -> Result<()> {
-        ensure!(self.def.roles.contains_key(role), "no role '{role}'");
+    pub(super) fn make_room(&mut self, role: &str) -> Result<()> {
+        ensure!(self.def.roles.contains_key(role), "no role '{role}': this crew has {}", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
         let (agent, name) = (self.def.roles[role].agent, role_name(role));
         ensure!(self.halted != Some(State::Paused), "the crew is paused; let it go on first");
         ensure!(self.halted.is_none(), "the crew has ended");
@@ -190,15 +214,27 @@ impl Runner {
 
     /// Only the agent knows its commands. What the user named with `@` stands behind the arguments: the command has to come first.
     /// Nothing is written before it has taken this one, and a refusal ends nothing.
-    fn run_command(&mut self, command: Option<i64>, name: &str, args: &str, typed: &str) -> Result<()> {
-        let taken = self.start_process(COORDINATOR, i64::MAX).and_then(|()| {
-            self.live(COORDINATOR).process.as_mut().context("the agent does not run")?.driver.check_command(name)?;
+    fn run_command(&mut self, command: Option<i64>, name: &str, args: &str, typed: &str, due: bool) -> Result<()> {
+        // None: a command for every agent that this one does not have, or not now.
+        let found = self.start_process(COORDINATOR, i64::MAX).and_then(|()| {
+            let driver = &mut self.live(COORDINATOR).process.as_mut().context("the agent does not run")?.driver;
+            // Claude has it under another name.
+            let own = if name == "review" && driver.check_command(name).is_err() { "code-review" } else { name };
+            let own = match driver.check_command(own) {
+                Ok(()) => Some(own),
+                Err(error) if is_lost(&error) || !FOR_EVERY_AGENT.contains(&name) => return Err(error),
+                Err(_) => None,
+            };
             self.live(COORDINATOR).read_all();
-            self.nobody_begins()
+            self.nobody_begins().map(|()| own)
         });
+        let (taken, own) = match found { Ok(own) => (Ok(()), own), Err(error) => (Err(error), None) };
         if taken.as_ref().is_err_and(is_lost) { return taken; }
         self.atomic(|this| {
-            if taken.is_ok() {
+            if let (Err(error), true) = (&taken, due) { this.not_done(error)?; }
+            if taken.is_ok() && own.is_none() {
+                this.message(typed, json!({"images": [], "asks": name}))?;
+            } else if let Some(name) = own {
                 this.flow.apply(Input::Woke(None))?;
                 let user_id = this.event(Entry::new(Kind::User, typed).with(json!({"images": []})))?;
                 this.goes_on_with(typed)?;
@@ -210,7 +246,7 @@ impl Runner {
         })
     }
 
-    fn message(&mut self, text: &str, images: serde_json::Value) -> Result<()> {
+    pub(super) fn message(&mut self, text: &str, images: serde_json::Value) -> Result<()> {
         self.event(Entry::new(Kind::User, text).with(images))?;
         if self.halted == Some(State::Paused) || self.runtime.todo.as_ref().is_some_and(|todo| todo.job.is_some()) {
             self.set_aside()?;
@@ -223,7 +259,7 @@ impl Runner {
     fn goes_on_with(&mut self, text: &str) -> Result<()> {
         self.halted = None;
         for (id, _, card) in db::cards(&self.store.conn, &self.session)? {
-            if matches!(card, Card::Rounds) { self.settle(id, None, "withdrawn")?; }
+            if matches!(card, Card::Rounds | Card::Goal { .. }) { self.settle(id, None, "withdrawn")?; }
         }
         if self.store.session(&self.session)?.title == PLACEHOLDER_TITLE { self.store.sync_title(&self.session, &clip(&flat(text), TITLE))?; }
         self.store.touch_session(&self.session)

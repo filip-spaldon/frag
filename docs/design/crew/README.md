@@ -59,6 +59,8 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `bypass` | Bypass asks first |
 | `usage` | /usage |
 | `context` | /context |
+| `goal` | /goal, /loop and /schedule: what the crew goes on with by itself |
+| `card-goal` | The goal is not met after its rounds |
 
 ## Details and changes
 

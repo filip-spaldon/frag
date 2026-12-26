@@ -170,7 +170,7 @@ impl Runner {
                 let tokens = crate::crew::Tokens { new, cached, out };
                 match &mut self.live(role).turn {
                     Some(turn) => turn.tokens += tokens,
-                    None => db::add_tokens(&self.store.conn, &self.session, role, tokens)?,
+                    None => self.count_tokens(role, tokens)?,
                 }
             }
             DriverEvent::Plan(steps) => {
@@ -285,7 +285,7 @@ impl Runner {
             turn.tokens += tokens;
             return Ok(());
         }
-        db::add_tokens(&self.store.conn, &self.session, role, tokens)?;
+        self.count_tokens(role, tokens)?;
         if let Some(id) = job {
             let mut seen = db::job(&self.store.conn, &self.session, id)?.seen;
             seen.tokens += tokens;

@@ -3,6 +3,7 @@
 use super::db::Command;
 use super::def::Mode;
 use super::driver::AgentCommand;
+use super::later::{self, Timer};
 use crate::config::Paths;
 use crate::model::AgentKind;
 use anyhow::{Context, Result, bail, ensure};
@@ -21,16 +22,25 @@ const MAX_DESCRIPTION: usize = 240;
 const MAX_WARNING: usize = 160;
 
 /// Frag's own crew commands (design §6.5).
-pub const FRAG_COMMANDS: [(&str, &str); 8] = [
+pub const FRAG_COMMANDS: [(&str, &str); 14] = [
     ("mode", "Change the crew's permission mode"),
     ("roles", "Show the crew's roles"),
     ("changes", "Show files changed by the crew"),
     ("usage", "Show the limits and the usage of every agent"),
     ("context", "Show how full the context of every role is, and make room"),
-    ("compact", "Let the Coordinator sum up its conversation, which frees its context"),
+    ("compact", "Free the context of the Coordinator, of a ROLE or of all, by summing up what is in it"),
+    ("goal", "Work until TEXT is done; without a text show the goal"),
+    ("loop", "Repeat a message or a command: /loop 30m TEXT"),
+    ("schedule", "Send a message or a command later: /schedule 18:00 TEXT"),
+    ("plan", "Plan TEXT before anything changes"),
+    ("review", "Review the changes that are not committed, or what TEXT says"),
+    ("init", "Write the project's instructions for agents"),
     ("rename", "Rename the session; without a text a model names it by its content"),
-    ("stop", "Stop the running turn and drop waiting messages"),
+    ("stop", "Stop the running turn, the goal and waiting messages"),
 ];
+
+/// Commands every agent gets: its own of that name, else frag tells it what to do (`prompts::instead`).
+pub const FOR_EVERY_AGENT: [&str; 3] = ["plan", "review", "init"];
 
 /// Of the commands built into Claude Code, those that work in a crew. The others change its session, its settings or its
 /// window, which here are frag's, or go on after the turn.
@@ -38,7 +48,7 @@ pub const CLAUDE_COMMANDS: [&str; 12] = ["claude-api", "code-review", "dataviz",
     "security-review", "simplify", "team-onboarding", "verify"];
 
 /// Commands of Agy that cannot work in a crew: jobs begin when the Coordinator's turn ends, which a goal puts off, and nobody
-/// hears a timer between two turns.
+/// hears a timer between two turns. frag has its own for all agents.
 pub const AGY_LEFT_OUT: [&str; 2] = ["goal", "schedule"];
 
 /// A command in the list for `/`.
@@ -119,6 +129,8 @@ pub enum WindowCommand {
     Usage,
     /// `/context`: open the page with the context of each role.
     Context,
+    /// `/goal`, `/loop` or `/schedule` without an argument: what the crew goes on with by itself.
+    Later,
 }
 
 /// What a submitted input line resolves to.
@@ -221,9 +233,31 @@ pub fn resolve(line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> {
             ensure!(args.is_empty(), "/context takes no arguments");
             Ok(Resolved::Window(WindowCommand::Context))
         }
-        "compact" => {
-            ensure!(args.is_empty(), "/compact takes no arguments");
-            Ok(Resolved::Runner(Command::MakeRoom { role: super::def::COORDINATOR.into() }))
+        "compact" => Ok(Resolved::Runner(match args.to_lowercase().as_str() {
+            "" => Command::MakeRoom { role: super::def::COORDINATOR.into() },
+            "all" => Command::MakeRoomAll,
+            role => Command::MakeRoom { role: role.into() },
+        })),
+        "goal" => Ok(match args.to_ascii_lowercase().as_str() {
+            "" => Resolved::Window(WindowCommand::Later),
+            "stop" | "off" | "clear" => Resolved::Runner(Command::Goal(None)),
+            _ => Resolved::Runner(Command::Goal(Some(args.to_owned()))),
+        }),
+        "loop" | "schedule" if args.is_empty() => Ok(Resolved::Window(WindowCommand::Later)),
+        "loop" | "schedule" => {
+            let now = crate::model::now_ms();
+            // A loop begins at once.
+            let (at, every, text) = if head == "loop" {
+                let (every, text) = later::parse_loop(args)?;
+                (now, Some(every), text)
+            } else {
+                later::parse_schedule(args, now)?
+            };
+            let command = match resolve(text, live)? {
+                Resolved::Runner(command @ (Command::Message(_) | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::MakeRoomAll | Command::Goal(Some(_)))) => command,
+                _ => bail!("'{text}' cannot come later: only a message, a goal, /compact and the commands of the agent can"),
+            };
+            Ok(Resolved::Runner(Command::Later(Box::new(Timer { text: text.to_owned(), command, at, every, made: now }))))
         }
         "rename" => Ok(Resolved::Rename((!args.is_empty()).then(|| args.to_owned()))),
         "stop" => {
@@ -231,7 +265,7 @@ pub fn resolve(line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> {
             Ok(Resolved::Runner(Command::Stop))
         }
         _ => {
-            live.map_or(Ok(()), |live| check(head, live))?;
+            if !FOR_EVERY_AGENT.contains(&head) { live.map_or(Ok(()), |live| check(head, live))?; }
             Ok(Resolved::Runner(Command::RunCommand { name: head.to_owned(), args: args.to_owned(), typed: Some(line.to_owned()) }))
         }
     }
@@ -483,16 +517,17 @@ mod tests {
 
     #[test]
     fn slash_lists_frags_commands_and_those_of_the_agent() {
-        let live = [command("grill-me", "Interview\n me"), skill("omarchy", "The desktop"), command("usage", "Agy's own"), command("team:review", "")];
+        let live = [command("grill-me", "Interview\n me"), skill("omarchy", "The desktop"), command("usage", "Agy's own"), command("team:lint", ""), command("review", "Agy's own")];
         let names = |prefix: &str, live: &[AgentCommand]| entries(prefix, live).into_iter().map(|entry| entry.name).collect::<Vec<_>>();
-        let frag = ["mode", "roles", "changes", "usage", "context", "compact", "rename", "stop"];
+        let frag = ["mode", "roles", "changes", "usage", "context", "compact", "goal", "loop", "schedule", "plan", "review", "init", "rename", "stop"];
         assert_eq!(names("/", &[]), frag);
         // A skill is not in it, and of two with one name frag's stays.
-        assert_eq!(names("/", &live), [&frag[..], &["grill-me", "team:review"]].concat());
+        assert_eq!(names("/", &live), [&frag[..], &["grill-me", "team:lint"]].concat());
         let own = &entries("/gr", &live)[0];
         assert_eq!((own.description.as_str(), own.own, entries("/m", &live)[0].own), ("Interview me", true, false));
         // Filtered while typing, also without the slash and in capitals; arguments close the list.
-        assert_eq!(names("/r", &live), ["roles", "rename", "team:review"]);
+        assert_eq!(names("/r", &live), ["roles", "review", "rename"]);
+        assert_eq!(names("/li", &live), ["team:lint"]);
         assert_eq!(names("ST", &live), ["stop"]);
         assert!(names("/mode auto", &live).is_empty() && names("/oma", &live).is_empty());
 
@@ -500,14 +535,26 @@ mod tests {
         assert_eq!(resolve("/grill-me  the plan ", Some(&live)).unwrap(), run("/grill-me  the plan ", "grill-me", "the plan"));
         let refused = |line: &str| resolve(line, Some(&live)).unwrap_err().to_string();
         assert!(refused("/omarchy now").contains("is a skill: name it with @omarchy"));
-        assert!(refused("/goal x").contains("unknown command '/goal'"));
+        assert!(refused("/swarm x").contains("unknown command '/swarm'"));
+        // These every agent has, by itself or from frag.
+        assert_eq!(resolve("/plan the page", Some(&live)).unwrap(), run("/plan the page", "plan", "the page"));
         // While the agent does not run, its start tells.
         assert_eq!(resolve("/omarchy", None).unwrap(), run("/omarchy", "omarchy", ""));
 
         let resolve = |line: &str| resolve(line, Some(&live));
         assert_eq!(resolve("/usage").unwrap(), Resolved::Window(WindowCommand::Usage));
         assert_eq!(resolve("/compact").unwrap(), Resolved::Runner(Command::MakeRoom { role: "coordinator".into() }));
-        assert!(resolve("/compact all").is_err());
+        assert_eq!(resolve("/compact all").unwrap(), Resolved::Runner(Command::MakeRoomAll));
+        assert_eq!(resolve("/compact Executor").unwrap(), Resolved::Runner(Command::MakeRoom { role: "executor".into() }));
+        assert_eq!(resolve("/goal all tests pass").unwrap(), Resolved::Runner(Command::Goal(Some("all tests pass".into()))));
+        assert_eq!(resolve("/goal stop").unwrap(), Resolved::Runner(Command::Goal(None)));
+        for line in ["/goal", "/loop", "/schedule"] { assert_eq!(resolve(line).unwrap(), Resolved::Window(WindowCommand::Later)); }
+        // What comes later is checked now.
+        let timed = |line: &str| match resolve(line).unwrap() { Resolved::Runner(Command::Later(timer)) => (timer.text, timer.command, timer.every), other => panic!("{other:?}") };
+        assert_eq!(timed("/loop 30m look"), ("look".into(), Command::Message("look".into()), Some(later::Every::Ms(1_800_000))));
+        assert_eq!(timed("/loop 1d /compact all").1, Command::MakeRoomAll);
+        assert_eq!(timed("/schedule 2h /goal it works"), ("/goal it works".into(), Command::Goal(Some("it works".into())), None));
+        for wrong in ["/loop look", "/loop 5m /stop", "/loop 5m /loop 5m x", "/loop 5m /mode auto", "/schedule 2h /omarchy", "/schedule look"] { assert!(resolve(wrong).is_err(), "{wrong}"); }
         assert_eq!(resolve("/rename").unwrap(), Resolved::Rename(None));
         assert_eq!(resolve("/rename  Omni PR 19 ").unwrap(), Resolved::Rename(Some("Omni PR 19".into())));
         assert_eq!(resolve("/stop").unwrap(), Resolved::Runner(Command::Stop));

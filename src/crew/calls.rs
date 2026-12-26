@@ -41,6 +41,8 @@ pub enum Call {
         #[serde(default)]
         options: Vec<String>,
     },
+    #[serde(rename = "crew_goal")]
+    Goal { status: GoalStatus, why: String },
     #[serde(rename = "crew_report")]
     Report(Report),
     #[serde(rename = "crew_diff")]
@@ -50,6 +52,10 @@ pub enum Call {
         offset: usize,
     },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus { Met, Blocked }
 
 /// The process that calls: one role of one crew, and the driver that started it.
 #[derive(Debug, Clone)]
@@ -96,6 +102,10 @@ pub fn tools(role: &str) -> Value {
                 "job": {"type": "integer", "description": "Its number in the list of waiting jobs"},
             })),
             ask("Ask the user what only they can decide, once, then end your turn. The answer is their next message."),
+            tool("crew_goal", "Only for a goal the user has set: it is met, or it cannot go on without them.", &["status", "why"], json!({
+                "status": {"type": "string", "enum": ["met", "blocked"]},
+                "why": {"type": "string", "description": "What shows it, or what the user has to do", "maxLength": QUESTION},
+            })),
         ]);
     }
     json!([
@@ -227,6 +237,16 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<
                 "The Coordinator gets the question with your result. End your turn now."
             }
         }
+        Call::Goal { status, why } => {
+            filled("why", why)?;
+            let runtime: Value = saved(&tx, caller, "runtime_json")?;
+            ensure!(runtime["goal"].is_object(), "the user has set no goal");
+            ensure!(runtime["goal"]["known"] == true, "the user has set a new goal: it comes with your next turn");
+            match status {
+                GoalStatus::Met => "The goal ends with this turn. Tell the user what came out of it.",
+                GoalStatus::Blocked => "The goal waits for the user. End your turn, and say what they have to do.",
+            }
+        }
         Call::Report(report) => {
             filled("did", &report.did)?;
             if report.status != Outcome::Done {
@@ -334,7 +354,7 @@ mod tests {
         let names = |role: &str| -> Vec<String> {
             tools(role).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
         };
-        assert_eq!(names(COORDINATOR), ["crew_run", "crew_continue", "crew_cancel", "crew_ask"]);
+        assert_eq!(names(COORDINATOR), ["crew_run", "crew_continue", "crew_cancel", "crew_ask", "crew_goal"]);
         for role in ["planner", "executor", "tester", "reviewer", "anything"] {
             assert_eq!(names(role), ["crew_report", "crew_ask", "crew_diff"]);
         }

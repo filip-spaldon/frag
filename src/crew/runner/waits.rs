@@ -180,6 +180,7 @@ impl Runner {
         if give_up && role == COORDINATOR && self.runtime.todo.take().is_some() {
             self.event(Entry::new(Kind::Error, "The Coordinator has no quota left. It did not answer.").role(role))?;
             self.flow.apply(Input::CoordinatorDone)?;
+            self.hold_goal("the Coordinator has no quota left")?;
         }
         Ok(())
     }
@@ -202,7 +203,7 @@ impl Runner {
                     self.live(&role).hits.insert(agent, hits);
                     self.limits.insert((role, agent), Limit { until, card: id });
                 }
-                Card::Rounds | Card::QuotaWarning { .. } => {}
+                Card::Rounds | Card::Goal { .. } | Card::QuotaWarning { .. } => {}
             }
         }
         for card in db::unconfirmed(&self.store.conn, &self.session)? {
@@ -258,6 +259,7 @@ impl Runner {
             self.flow.apply(Input::Notice(format!("The user stopped the crew. These jobs did not end:\n- {jobs}")))?;
         }
         self.halted = None;
+        self.stop_further()?;
         self.end_requests()
     }
 

@@ -5,6 +5,7 @@
 
 mod commands;
 mod events;
+mod later;
 mod memory;
 mod quota;
 mod requests;
@@ -84,6 +85,13 @@ struct Runtime {
     /// How full the native session of each role is.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     contexts: BTreeMap<String, super::ContextUse>,
+    /// The roles that still are to make room, one after another.
+    #[serde(skip_serializing_if = "VecDeque::is_empty")]
+    rooms: VecDeque<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<super::later::Goal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    timers: Vec<super::later::Timer>,
 }
 
 pub struct Runner {
@@ -344,14 +352,18 @@ impl Runner {
             State::NeedsYou
         } else if self.roles.values().any(|live| live.turn.is_some()) {
             State::Works
-        } else if any(|card| matches!(card, db::Card::Rounds | db::Card::QuotaWarning { .. } | db::Card::Quota { until: None, .. })) {
+        } else if any(|card| matches!(card, db::Card::Rounds | db::Card::Goal { .. } | db::Card::QuotaWarning { .. } | db::Card::Quota { until: None, .. })) {
             State::NeedsYou
         } else if any(|card| matches!(card, db::Card::Quota { .. })) || self.runtime.todo.as_ref().and_then(|todo| todo.job)
             .and_then(|job| self.runtime.job_quota.get(&job)).is_some_and(|choice| choice.until.is_some()) {
             State::Waits
-        } else if !self.flow.waits().is_empty() || self.runtime.todo.is_some() || self.flow.goes_on() {
+        } else if !self.flow.waits().is_empty() || self.runtime.todo.is_some() || self.flow.goes_on() || !self.runtime.rooms.is_empty() {
             State::Works
-        } else if self.flow.open().next().is_some() || db::asked(&self.store.conn, &self.session)? {
+        } else if db::asked(&self.store.conn, &self.session)? {
+            State::NeedsYou
+        } else if self.goal_goes_on() {
+            State::Works
+        } else if self.flow.open().next().is_some() || self.runtime.goal.is_some() {
             State::NeedsYou
         } else {
             State::Idle

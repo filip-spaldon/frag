@@ -221,12 +221,12 @@ pub enum Visibility {
 }
 
 /// SQL: whether the Coordinator of the session's crew made this segment. Such a one is the crew's to go on with, and no agent's
-/// own session. Crews of earlier versions did not note that: there it is one that began in a turn of the Coordinator.
+/// own session. Crews of earlier versions did not note that: there it is one that began between the start and the last event of a turn of the Coordinator.
 pub fn made_by_crew(segment: &str) -> String {
     format!("EXISTS (SELECT 1 FROM crews c WHERE c.session_id={segment}.session_id AND CASE WHEN json_type(c.runtime_json, '$.natives') IS NOT NULL
         THEN EXISTS (SELECT 1 FROM json_each(c.runtime_json, '$.natives') n WHERE n.value={segment}.id)
         ELSE EXISTS (SELECT 1 FROM crew_events t WHERE t.session_id=c.session_id AND t.kind='turn' AND t.role='coordinator' AND t.ts<={segment}.started_at+2000
-            AND NOT EXISTS (SELECT 1 FROM crew_events e WHERE e.session_id=c.session_id AND e.kind='turn_end' AND e.parent_id=t.id AND e.ts<{segment}.started_at)) END)")
+            AND {segment}.started_at<=(SELECT MAX(e.ts) FROM crew_events e WHERE e.session_id=c.session_id AND e.parent_id=t.id)) END)")
 }
 
 pub fn segment_id(agent: AgentKind, native_id: &str) -> String {

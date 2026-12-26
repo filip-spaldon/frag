@@ -117,6 +117,9 @@ impl Recorder {
     /// Whether the project's git can tell that this file changed.
     pub fn holds(&self, path: &Path) -> bool { self.project.as_ref().is_some_and(|project| project.holds(path)) }
 
+    /// Whether git lists a change of this file: it holds it and no rule ignores it.
+    pub fn follows(&self, path: &Path) -> bool { self.project.as_ref().is_some_and(|project| project.holds(path) && !project.ignores(path)) }
+
     /// The turns that have begun and not ended.
     pub fn open_turns(&self) -> Vec<JobId> { self.jobs.iter().filter(|(_, job)| job.running).map(|(id, _)| *id).collect() }
 

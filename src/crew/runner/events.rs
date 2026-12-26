@@ -143,7 +143,7 @@ impl Runner {
                 let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
                 turn.named.insert(path.clone());
                 let job = turn.todo.job;
-                if !self.recorder.holds(&path) && !self.is_helper(&path) {
+                if !self.is_helper(&path) && !self.recorder.follows(&path) {
                     self.update_seen(role, job, |seen| if !seen.facts.outside.contains(&path) { seen.facts.outside.push(path); })?;
                 }
             }
@@ -558,9 +558,12 @@ impl Runner {
         files.iter().map(|file| &file.path).filter(|path| path.strip_prefix(self.recorder.project()).is_ok_and(|path| !policy::test_file(path))).cloned().collect()
     }
 
-    /// Whether a file outside the project is only a help for the work: one in a folder for temporary files, or in an agent's home.
+    /// Whether a file outside the project is only a help for the work: one in a folder for temporary files, or in an agent's
+    /// home. The settings of an agent are no such thing.
     fn is_helper(&self, path: &Path) -> bool {
-        let agents = || AgentKind::ALL.into_iter().any(|agent| path.starts_with(self.paths.agent_root(agent)));
+        const SETTINGS: &[&str] = &["settings.json", "settings.local.json", "config.toml", "mcp_config.json", "hooks.json", "CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+        let settings = || path.file_name().and_then(|name| name.to_str()).is_some_and(|name| SETTINGS.contains(&name));
+        let agents = || AgentKind::ALL.into_iter().any(|agent| path.starts_with(self.paths.agent_root(agent))) && !settings();
         let temporary = || !path.starts_with(&self.paths.home) && (path.starts_with("/tmp") || path.starts_with(std::env::temp_dir()));
         !path.starts_with(self.recorder.project()) && (temporary() || agents())
     }

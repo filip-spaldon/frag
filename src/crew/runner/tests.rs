@@ -523,6 +523,26 @@ fn a_file_outside_git_is_only_named_to_the_checks() {
     assert!(!checks.is_empty() && checks.iter().all(|turn| turn.text.contains(file.to_str().unwrap()) && !turn.text.contains("frag-notes")), "{checks:?}");
 }
 
+/// Git lists neither, so the checks would not know of them.
+#[test]
+fn ignored_files_and_agent_settings_are_named_too() {
+    let mut crew = Crew::new();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&crew.project).status().unwrap().success());
+    fs::write(crew.project.join(".gitignore"), ".env.local\n").unwrap();
+    // The recorder looks for the repository when the crew begins.
+    let session = crew.session.clone();
+    let recorder = crate::crew::record::Recorder::open(&crew.project, &crew.paths, &session).unwrap();
+    crew.runner.as_mut().unwrap().recorder = recorder;
+    let (local, listed) = (crew.project.join(".env.local"), crew.project.join("app.rs"));
+    let (settings, state) = (crew.paths.home.join(".claude/settings.json"), crew.paths.home.join(".claude/history.jsonl"));
+    crew.agents.turn(COORDINATOR, [give("executor", "set the port")]);
+    let edits = [changed(&local), changed(&listed), changed(&settings), changed(&state)];
+    crew.agents.turn("executor", edits.into_iter().chain([report("done", "Set."), done("")]));
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    crew.say("set the port");
+    assert_eq!(db::jobs(&crew.store.conn, &crew.session).unwrap()[0].seen.facts.outside, [local, settings]);
+}
+
 #[test]
 fn review26b_a_protocol_error_after_a_done_report_is_partial() {
     let mut crew = Crew::new();

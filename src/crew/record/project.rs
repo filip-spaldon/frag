@@ -58,10 +58,16 @@ impl Project {
 
     pub fn top(&self) -> &Path { &self.top }
 
-    /// Whether a path is part of the project itself: not in `.git` and not in a repository inside it.
+    /// Whether a path is part of the project itself: not in `.git` and not in a repository inside it. A submodule itself is.
     pub fn holds(&self, path: &Path) -> bool {
         path.strip_prefix(&self.top).is_ok_and(|inside| inside.components().all(|part| part.as_os_str() != ".git"))
-            && !path.ancestors().take_while(|folder| *folder != self.top).any(|folder| folder.join(".git").exists())
+            && !path.ancestors().skip(1).take_while(|folder| *folder != self.top).any(|folder| folder.join(".git").exists())
+    }
+
+    /// Whether git leaves this file of the project out by an ignore rule. Git fails when it does not. The path is a whole one, so nothing
+    /// in it is read as a pattern; this command takes no literal pathspecs.
+    pub fn ignores(&self, path: &Path) -> bool {
+        path.to_str().is_some_and(|path| self.git(&["--no-literal-pathspecs", "check-ignore", "--quiet", "--", path], None).is_ok())
     }
 
     fn git(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> { git(&self.top, args, input) }

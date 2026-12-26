@@ -701,9 +701,8 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   A click on a card's key answers only the card it was pressed on. A reason belongs to its question: when that got its
   answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
   That message is text whatever it begins with: `/stop` in it is no command of frag, nor of the agent.
-- `c` on a chosen item or in its details shows the changes: files of the project, files outside it, "also changed" folded,
-  and moved refs. `enter` shows a diff, `u` brings a file outside the project back after `y`; in the project that is git's. The key is only offered where frag can do it.
-  A file reads "brought back" once the log says so.
+- `c` on a chosen item or in its details shows the changes: the files of the project in git and the moved refs. `enter` shows a diff.
+  A crew outside git says that frag follows no changes there.
 - Commands reach the crew's process on threads. A text that was refused or not sent is kept for its
   crew while frag runs, also when its window closes, and stands in the line again once that is empty and no card asks. One
   no process took goes to the next, unless the window was left meanwhile: then it stands in the line; one whose process ended while it did it has an unknown outcome and is never sent again by itself. `q`
@@ -1630,8 +1629,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
     two turns). One that has the name and the description of a skill in a folder is that skill. Skills it does not list are added from the folders.
 
   They are known only while the agent runs. So the first `/` starts it when the crew rests (`Command::Wake`: no message, no turn, no quota), and
-  so does giving the Coordinator another agent in `/roles`; the list says meanwhile that they are loading. Nothing starts while the crew works, is paused
-  or was stopped (its process would go on with the work); there the list says that they show once the agent runs. A start that fails is told once and tried again with
+  so does giving the Coordinator another agent in `/roles`; the list says meanwhile that they are loading. Nothing starts while the crew works, is paused,
+  was stopped or lost its process while a role waited for a permission (its process would go on with the work); there the list says that they show once the agent runs. A start that fails is told once and tried again with
   the next list. A new native session that ends without a message is forgotten: the next start makes another one. A typed `/name` starts the agent too, and the driver then takes or refuses it.
   A command (`RunCommand`) runs only in the Coordinator's session. The user's message stays in the crew log (`Kind::User`) exactly as typed; what its `@` words mean
   stands behind the arguments. A list longer than its place says which rows it shows. A command does not wait: it is refused, with the reason, while a role works (also in a turn it began itself), a job waits, the Coordinator's quota
@@ -1766,7 +1765,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
   Nothing is brought back by frag: that is git's job.
 - **Outside git nothing is recorded**: no copy, no diff, no undo. That holds for files beside the project, for a crew opened in a
   folder without git, and for a repository that holds the whole home. `/changes` of such a crew says so. The names of the files that edit
-  tools wrote there (`Facts::outside`, without folders for temporary files and the agents' homes) stay with the job: they count as a change,
+  tools wrote there (`Facts::outside`, also files of the project that git ignores; without folders for temporary files and what agents keep in their homes besides their settings) stay with the job: they count as a change,
   so that the checking roles run, and those roles and the Coordinator get them as a list to read. What a tester writes there starts no check.
   What a command writes outside git nobody lists.
 - **Store**: a file lock is held from a new object until a ref leads to it, and by the prune. When a crew opens, folders of sessions

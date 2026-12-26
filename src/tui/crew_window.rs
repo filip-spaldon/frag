@@ -290,9 +290,11 @@ impl CrewWindow {
     /// The commands and skills the Coordinator's agent tells of, while it runs.
     fn live(&self) -> Option<&[AgentCommand]> { self.view.coordinator_commands.as_deref().filter(|list| self.runs && !list.is_empty()) }
 
-    /// Whether the Coordinator's agent can start now only to tell its commands. The process of a stopped crew would go on with its work.
+    /// Whether the Coordinator's agent can start now only to tell its commands. The process of a stopped crew would go on with its work,
+    /// and so would that of one whose process ended while a role waited for a permission.
     fn can_wake(&self) -> bool {
-        self.live().is_none() && !self.rests() && !matches!(self.view.state, State::Works | State::Waits) && !self.is_waking()
+        let cut = !self.runs && self.view.cards.iter().any(|(_, _, card)| matches!(card, Card::Permission { .. }));
+        !cut && self.live().is_none() && !self.rests() && !matches!(self.view.state, State::Works | State::Waits) && !self.is_waking()
     }
 
     fn is_waking(&self) -> bool { self.post.pending().any(|command| *command == Command::Wake) }

@@ -1781,6 +1781,16 @@ fn the_first_slash_loads_the_commands_of_the_agent() {
         assert_eq!(taken(&mut c), None, "{state:?}");
         assert!(c.see(80, 24).contains("Claude's own once it runs"));
     }
+    // Its process ended while a role waited for a permission: a new one would do that turn again.
+    c.key(KeyCode::Backspace);
+    save(&c, None, json!({}));
+    c.asks_for("executor", "make", true);
+    crew_does(&mut c.f.app, &c.sid.clone(), db::State::NeedsYou);
+    std::fs::remove_dir_all(c.f.app.hosts.as_ref().unwrap()).unwrap();
+    look(&mut c.f.app);
+    c.press('/');
+    assert_eq!(taken(&mut c), None);
+    assert_eq!(c.f.app.crew_calls.under_way, 0);
 }
 
 #[test]

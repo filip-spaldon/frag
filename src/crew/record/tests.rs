@@ -221,6 +221,7 @@ fn submodules_show_only_their_commit() {
     git(&repo.join("lib"), &["config", "status.showUntrackedFiles", "no"]);
     let (files, _) = whole_job(&mut recorder, 3, || put(&repo.join("lib/new.c"), "int c;\n"));
     assert_eq!(names(&repo, &files), ["M lib"], "a new file inside is at least told");
+    assert!(recorder.holds(&repo.join("lib")) && !recorder.holds(&file), "/changes lists what the job has");
 }
 
 #[test]

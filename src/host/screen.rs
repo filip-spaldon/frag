@@ -2,7 +2,7 @@
 //! attaches gets the whole screen and the terminal modes the program set. The client shows it
 //! inside its own alternate screen, so switches of that screen are left out.
 
-use super::Colors;
+use super::{Colors, RunState};
 use std::num::NonZeroU16;
 
 /// More rows or columns than any terminal has; a client cannot make the mirror larger.
@@ -24,6 +24,9 @@ struct Tracker {
     bell: bool,
     /// What the user's terminal said; white on black where it said nothing.
     colors: Colors,
+    /// The program's own word on what it does (`OSC 7501`), as it was written and as frag reads it.
+    report: Vec<u8>,
+    said: Option<RunState>,
     /// Replies owned by the mirror. Those query sequences never reach the outer terminal.
     replies: Vec<u8>,
 }
@@ -48,7 +51,27 @@ impl Tracker {
         if self.focus {
             v.extend_from_slice(b"\x1b[?1004h");
         }
+        v.extend_from_slice(&self.report);
         v
+    }
+}
+
+/// What frag tells a program that asks whether its terminal takes reports of its state.
+const TAKES_REPORTS: &[u8] = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+
+/// The state in a report of `OSC 7501`; `Some(None)` takes the last one back. A report on a part of the program
+/// (`id=`) says nothing about the whole.
+fn reported(unit: &[u8]) -> Option<Option<RunState>> {
+    let body = unit.strip_prefix(b"\x1b]7501;")?;
+    let body = body.strip_suffix(b"\x07").or_else(|| body.strip_suffix(b"\x1b\\"))?;
+    let mut fields = body.split(|&b| b == b':');
+    if fields.clone().any(|field| field.starts_with(b"id=") && field.len() > 3) { return None; }
+    match fields.find_map(|field| field.strip_prefix(b"state="))? {
+        b"working" => Some(Some(RunState::Works)),
+        b"blocked" | b"error" => Some(Some(RunState::NeedsYou)),
+        b"idle" | b"done" => Some(Some(RunState::Idle)),
+        b"clear" => Some(None),
+        _ => None,
     }
 }
 
@@ -58,6 +81,7 @@ impl vt100::Callbacks for Tracker {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if params == [&b"7501"[..], b"?"] { return self.replies.extend_from_slice(TAKES_REPORTS); }
         let (slot, unknown) = match params {
             [b"10", b"?"] => (0, [255; 3]),
             [b"11", b"?"] => (1, [0; 3]),
@@ -209,6 +233,11 @@ impl Screen {
             (_, true) if self.left => (self.left, self.returned) = (false, true),
             _ => {}
         }
+        if let Some(said) = reported(bytes) {
+            let tracker = self.parser.callbacks_mut();
+            tracker.said = said;
+            tracker.report = if said.is_some() { bytes.to_vec() } else { Vec::new() };
+        }
         let answers = &mut self.parser.callbacks_mut().replies;
         if answers.is_empty() {
             if !self.left { filter_alt(bytes, shown); }
@@ -219,6 +248,9 @@ impl Screen {
 
     /// The program left its full screen and has not come back. What it writes now is not in `output`.
     pub(super) fn left(&self) -> bool { self.left }
+
+    /// What the program says it does; `None` when it does not say.
+    pub(super) fn said(&self) -> Option<RunState> { self.parser.callbacks().said }
 
     /// From now on `output` has everything again; the client needs a new paint.
     pub(super) fn show_all(&mut self) { self.left = false; }
@@ -414,6 +446,27 @@ mod tests {
         // Another terminal attaches: what it does not know stays.
         screen.set_colors(Colors([Some([1, 2, 3]), None, None]));
         assert_eq!(ask(&mut screen), answers("0101/0202/0303", "efef/f1f1/f5f5", "ffff/ffff/ffff"));
+    }
+
+    #[test]
+    fn a_program_that_reports_its_state_is_taken_at_its_word() {
+        let mut screen = Screen::new(24, 80);
+        let (_, answer, shown) = screen.output(b"\x1b]7501;?\x1b\\");
+        assert_eq!((answer.as_slice(), shown.as_slice()), (TAKES_REPORTS, &b""[..]), "the outer terminal is not asked too");
+        for (state, said) in [("working", Some(RunState::Works)), ("blocked:kind=question", Some(RunState::NeedsYou)), ("done", Some(RunState::Idle))] {
+            let report = format!("\x1b]7501;state={state}:app=claude-code:msg=aGk=\x1b\\");
+            assert_eq!(screen.output(report.as_bytes()).2, report.as_bytes(), "the outer terminal learns it");
+            assert_eq!(screen.said(), said);
+            let paint = String::from_utf8(screen.paint()).unwrap();
+            assert!(paint.ends_with(&report), "one that attaches later too");
+        }
+        // Of a part of it, of a later version, and cut off.
+        for other in [&b"\x1b]7501;state=working:app=x:id=sub\x1b\\"[..], b"\x1b]7501;state=dreaming\x07", b"\x1b]7501;state=working\x1b[m"] {
+            screen.output(other);
+            assert_eq!(screen.said(), Some(RunState::Idle));
+        }
+        screen.output(b"\x1b]7501;state=clear\x07");
+        assert!(screen.said().is_none() && !String::from_utf8(screen.paint()).unwrap().contains("7501"));
     }
 
     #[test]

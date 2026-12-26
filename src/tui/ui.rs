@@ -1359,7 +1359,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             lines.extend(busy.iter().map(|r| {
                 // With some out of reach, each says whether `k` takes it.
                 let mark = if can > 0 && can < busy.len() && super::app::pausable(r) { " · k pauses it" } else { "" };
-                Line::raw(format!("  {} · {} · {}{mark}", truncate(&r.title, 30), r.who(), r.word()))
+                Line::raw(format!("  {} · {} · {}{mark}", truncate(&r.title, 30), r.who(), if r.attached { "open in another window" } else { r.word() }))
             }));
             let mut keys = vec![("enter", "Close"), ("esc", "Back")];
             if can > 0 {

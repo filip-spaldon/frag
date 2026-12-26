@@ -17,6 +17,7 @@ use crate::settings::{self, Tab};
 use crate::setup;
 use super::role_form::{Ask, Field, NameForm, NewName, RoleForm};
 use crate::herdr::Herdr;
+use crate::herdr_app::{self, HerdrApp};
 use crate::host::{self, AttachEnd, DetachKey, HostInfo, HostKind, RunState};
 use crate::live::{Live, Need, State};
 use crate::running::{self, Place, Running};
@@ -1020,7 +1021,22 @@ pub(super) enum HerdrNews {
     Crew(String, anyhow::Result<()>),
     /// herdr was told what the crew shown here does. Nobody waits for that; the next change is told again.
     Told,
+    /// Which tabs have the label they were to get: the pane, the label, and whether it is there now.
+    Labelled(Vec<(String, String, anyhow::Result<bool>)>),
+    /// herdr-app shows an agent or a crew, called so, in its tab.
+    Shown(String),
+    /// It does not: this window shows it.
+    Here(Box<HostInfo>),
+    CrewHere(String),
 }
+
+/// How a message begins that says why the agents that run are not listed.
+const NOT_LISTED: &str = "background agents: ";
+
+/// What is said while a tab of herdr-app opens.
+const OPENING: &str = "opening its tab…";
+/// What is said of an agent or a crew that runs and cannot be shown now.
+const READY: &str = "is ready: enter on its row opens it";
 
 /// frag's herdr calls: none of them holds up the screen.
 struct HerdrCalls {
@@ -1032,6 +1048,12 @@ struct HerdrCalls {
     /// The last list herdr gave, and why the newest one is missing.
     tabs: running::Tabs,
     failed: Option<String>,
+    /// herdr has answered, or failed to: before that nothing is wrong.
+    heard: bool,
+    /// What herdr-app is asked to show in a tab.
+    showing: Option<String>,
+    /// The label the tab of a pane was last to get, and the one frag knows it got.
+    labels: HashMap<String, (Option<String>, Option<String>)>,
     /// The start that waits for herdr.
     opening: Option<open::Prepared>,
 }
@@ -1041,7 +1063,7 @@ impl Default for HerdrCalls {
         let (tx, rx) = std::sync::mpsc::channel();
         HerdrCalls {
             tx, rx, under_way: 0, listing: false, asked: Instant::now(), tabs: Default::default(),
-            failed: Some("herdr has not answered yet".into()), opening: None,
+            failed: Some("herdr has not answered yet".into()), heard: false, showing: None, labels: HashMap::new(), opening: None,
         }
     }
 }
@@ -1128,6 +1150,10 @@ pub struct App {
     pub hosts: Option<PathBuf>,
     /// The herdr frag runs in; then agents open in its tabs. Unset until `tui::run`.
     pub herdr: Option<Herdr>,
+    /// The herdr-app frag runs in; then its tabs show the agents. Unset until `tui::run`.
+    pub herdr_app: Option<HerdrApp>,
+    /// The title and the state this window gave its terminal in herdr-app.
+    told: Option<(String, Option<RunState>)>,
     calls: HerdrCalls,
     host_start: Option<HostStart>,
     /// What the open dialog waits for.
@@ -1192,6 +1218,8 @@ impl App {
             agents: HashMap::new(),
             hosts: None,
             herdr: None,
+            herdr_app: None,
+            told: None,
             calls: Default::default(),
             host_start: None,
             reading: None,
@@ -1589,7 +1617,7 @@ impl App {
                 self.refresh();
                 self.info(format!("{} is ready: enter on its row opens it", agent.name()));
             }
-            Ok(Launched::Host(host, None)) => self.pending = Some(Pending::Attach(Box::new(host))),
+            Ok(Launched::Host(host, None)) => self.attach(host),
             Ok(Launched::Host(host, Some(why))) => {
                 // The line has to be read: nothing takes the screen.
                 self.refresh();
@@ -1612,13 +1640,55 @@ impl App {
 
     pub(super) fn call_herdr(&mut self, call: impl FnOnce(&Herdr) -> HerdrNews + Send + 'static) {
         let Some(herdr) = self.herdr.clone() else { return };
+        self.call_beside(move || call(&herdr));
+    }
+
+    fn call_beside(&mut self, call: impl FnOnce() -> HerdrNews + Send + 'static) {
         let tx = self.calls.tx.clone();
         self.calls.under_way += 1;
         // Nobody is left to tell once the app is gone.
         std::thread::spawn(move || {
-            let _ = tx.send(call(&herdr));
+            let _ = tx.send(call());
         });
     }
+
+    /// Shows an agent: in herdr-app in a tab of its own, else here.
+    fn attach(&mut self, host: HostInfo) {
+        let Some(dir) = self.hosts.clone().filter(|_| self.herdr_app.is_some()) else {
+            self.pending = Some(Pending::Attach(Box::new(host)));
+            return;
+        };
+        let name = host.agent.map_or("it", |agent| agent.name()).to_string();
+        self.show_in_tab(herdr_app::View::agent(&dir, &host), name, HerdrNews::Here(Box::new(host)));
+    }
+
+    pub(super) fn show_in_tab(&mut self, view: herdr_app::View, name: String, here: HerdrNews) {
+        let Some(app) = self.herdr_app.clone() else { return };
+        // A second enter would open a second tab.
+        if self.calls.showing.as_ref() == Some(&view.key) { return; }
+        if self.calls.showing.is_some() { return self.info(format!("{name} {READY}")); }
+        self.calls.showing = Some(view.key.clone());
+        self.info(OPENING);
+        self.call_beside(move || match launch::frag_exe() {
+            Ok(frag) if app.show(&frag, &view) => HerdrNews::Shown(name),
+            _ => here,
+        });
+    }
+
+    /// What the terminal in herdr-app is to be told now: a title for its tab, and what the crew shown here does.
+    pub(super) fn tell_terminal(&mut self) -> Option<String> {
+        self.herdr_app.as_ref()?;
+        let mut now = self.crew_shown().map_or_else(|| ("frag".to_string(), None), |(title, state)| (title, Some(state)));
+        // One that has stopped working is done: herdr-app says so until somebody looks.
+        if now.1 == Some(RunState::Idle) && matches!(self.told, Some((_, Some(RunState::Works | RunState::Done)))) { now.1 = Some(RunState::Done); }
+        if self.told.as_ref() == Some(&now) { return None; }
+        let text = herdr_app::title(&now.0) + herdr_app::report(now.1);
+        self.told = Some(now);
+        Some(text)
+    }
+
+    /// Another program had the terminal: it knows nothing any more.
+    pub(super) fn terminal_was_away(&mut self) { self.told = None; }
 
     /// Asks herdr what its panes hold.
     pub(super) fn list_tabs(&mut self) {
@@ -1645,9 +1715,12 @@ impl App {
         self.calls.under_way -= 1;
         match news {
             HerdrNews::Listed(asked_at, list) => {
-                self.calls.listing = false;
+                (self.calls.listing, self.calls.heard) = (false, true);
                 match list {
-                    Ok(list) => (self.calls.tabs, self.calls.failed) = (running::Tabs { list, asked_at }, None),
+                    Ok(list) => {
+                        (self.calls.tabs, self.calls.failed) = (running::Tabs { list, asked_at }, None);
+                        if self.msg.as_ref().is_some_and(|m| m.err && m.text.starts_with(NOT_LISTED)) { self.msg = None; }
+                    }
                     Err(e) => self.calls.failed = Some(format!("{e:#}")),
                 }
                 self.follow_running();
@@ -1665,7 +1738,65 @@ impl App {
             }
             HerdrNews::Crew(_, Ok(())) => self.info("the crew is in its herdr tab"),
             HerdrNews::Told => {}
+            HerdrNews::Labelled(tabs) => for (pane, label, has) in tabs {
+                let entry = self.calls.labels.entry(pane).or_default();
+                match has {
+                    Ok(true) => entry.1 = Some(label),
+                    // Somebody else named it.
+                    Ok(false) => {}
+                    Err(_) => entry.0 = None,
+                }
+            },
+            HerdrNews::Shown(name) => {
+                self.calls.showing = None;
+                self.info(format!("{name} is in its tab; not in front of it? enter again shows it here"));
+            }
+            HerdrNews::Here(host) => {
+                self.not_in_a_tab();
+                if self.is_busy() {
+                    self.info(format!("{} {READY}", host.agent.map_or("it", |agent| agent.name())));
+                } else {
+                    self.pending = Some(Pending::Attach(host));
+                }
+            }
+            HerdrNews::CrewHere(session) => {
+                self.not_in_a_tab();
+                if self.is_busy() { self.info(format!("the crew {READY}")); } else { self.show_crew(&session, false); }
+            }
         }
+    }
+
+    /// Keys that are meant for a dialog, a search or a crew would go to what opens now, or a start would be lost.
+    fn is_busy(&self) -> bool {
+        self.dialog.is_some() || self.search.is_some() || matches!(self.screen, Screen::Crew(_)) || self.is_starting()
+    }
+
+    fn not_in_a_tab(&mut self) {
+        self.calls.showing = None;
+        if self.msg.as_ref().is_some_and(|m| m.text == OPENING) { self.msg = None; }
+    }
+
+    /// The tabs frag opened are called after their sessions, also once those have a name.
+    fn label_tabs(&mut self) {
+        let mut renamed = Vec::new();
+        for r in self.running.iter().filter(|r| r.started_at.is_some()) {
+            let (Place::Tab(tab), Some(session)) = (&r.place, &r.session) else { continue };
+            let Ok(row) = self.ctx.store.session(session) else { continue };
+            if row.title == launch::PLACEHOLDER_TITLE { continue; }
+            let label = crate::herdr::tab_label(&row.title);
+            let (asked, given) = self.calls.labels.entry(tab.pane.clone()).or_default();
+            if asked.as_ref() == Some(&label) { continue; }
+            *asked = Some(label.clone());
+            let known: Vec<_> = given.iter().cloned().chain([format!("new {} session", r.agent.name())]).collect();
+            renamed.push((tab.pane.clone(), tab.tab.clone(), known, label));
+        }
+        if renamed.is_empty() { return; }
+        self.call_herdr(move |herdr| {
+            HerdrNews::Labelled(renamed.into_iter().map(|(pane, tab, known, label)| {
+                let has = herdr.rename_tab(&tab, &known, &label);
+                (pane, label, has)
+            }).collect())
+        });
     }
 
     /// Waits for every herdr call under way, as the event loop would take their news.
@@ -1744,7 +1875,8 @@ impl App {
         match self.ask_running() {
             Ok(changed) => changed,
             Err(e) => {
-                self.error(format!("background agents: {e:#}"));
+                // At the start herdr is still being asked, and nobody waits for its answer.
+                if self.herdr.is_none() || self.calls.heard { self.error(format!("{NOT_LISTED}{e:#}")); }
                 false
             }
         }
@@ -1812,7 +1944,9 @@ impl App {
     /// What the list says beside the title of a row.
     pub(super) fn state_word(&self, row: &str) -> &'static str {
         if let Some(r) = self.running_in(row).first() {
-            if self.stops.contains_key(r.id()) { "stopping" } else if self.stop_failed.contains_key(r.id()) { "stop failed" } else { r.word() }
+            if self.stops.contains_key(r.id()) { "stopping" } else if self.stop_failed.contains_key(r.id()) { "stop failed" }
+            // In herdr-app that window is a tab beside this one.
+            else if self.herdr_app.is_some() && r.attached && r.state == Some(RunState::Idle) { "idle" } else { r.word() }
         } else if let Some(&done) = self.finished.get(row) {
             if done { "done in the background" } else { "stopped" }
         } else if let Some(word) = self.crews.get(row).map(|&state| crew::cli::word(state, false)).filter(|word| !matches!(*word, "idle" | "done")) {
@@ -1910,7 +2044,7 @@ impl App {
         match place {
             Place::Tab(tab) => self.focus_tab(tab.tab.clone()),
             Place::Host(HostInfo { kind: HostKind::Crew, session: Some(session), .. }) => self.open_crew(session),
-            Place::Host(host) => self.pending = Some(Pending::Attach(Box::new(host.clone()))),
+            Place::Host(host) => self.attach(host.clone()),
         }
     }
 
@@ -3790,6 +3924,7 @@ impl App {
         let before: Vec<String> = self.running.iter().map(|r| r.id().to_string()).collect();
         // Nobody asked: a herdr that gives no answer is told when something is to be done.
         let Ok(changed) = self.update_running() else { return };
+        self.label_tabs();
         let gone = before.iter().any(|id| !self.running.iter().any(|r| r.id() == id));
         let unlisted = self.running.iter().any(|r| r.session.is_none());
         if gone || (unlisted && self.indexed_at.elapsed() >= Duration::from_secs(5)) {

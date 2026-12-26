@@ -710,8 +710,8 @@ When the agent ends, frag indexes its transcript and says so if it failed.
 - The state, behind the title, says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
   not show it), `stopped` (its host went without reporting an end, or a crew that should go on or asked for a permission
   has no process: nobody waits for that answer, so its card is not shown, and opening the crew goes on), `waits` and `paused` (crews; their state comes from the database),
-  `starting` (the host is there, the agent not yet), `stopping`, `stop failed` or `open in another window`, and is empty when nothing runs. With little room the long ones
-  are `done` and `open`. Of two agents the one that asks, then the one that works, is named.
+  `starting` (the host is there, the agent not yet), `stopping`, `stop failed` or `open in another window` (it rests there; in herdr-app, where that is a tab, `idle`), and is empty when nothing runs. With little
+  room the long ones are `done` and `open`. Of two agents the one that asks, then the one that works, is named.
 - A running session is listed and counted under Active even when the curation rules hide it. Trash, both ways,
   is refused while an agent runs it (also `frag rm`), and archiving while an agent or a crew works, waits or needs the user.
 - What the user opens or comes back from is selected; when another view or the filter leaves it out, the list goes to
@@ -728,7 +728,8 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   one stops is kept: when that is done frag closes, or names first what still works. It stays when something was
   opened meanwhile or a stop failed.
 - The list asks the hosts every second. herdr is asked every two seconds and for each action on a
-  thread of its own, so a slow herdr holds up neither keys nor the hosts.
+  thread of its own, so a slow herdr holds up neither keys nor the hosts. That herdr has not answered yet is no
+  error, and one its list had goes when it answers again.
 
 **In herdr** (`HERDR_ENV=1` with `HERDR_WORKSPACE_ID`) frag hosts no agent (`src/herdr.rs`):
 
@@ -750,14 +751,32 @@ When the agent ends, frag indexes its transcript and says so if it failed.
 - States come from `agent list`: `working` is `works`, `blocked` `needs you`, `idle`, `done`
   `done in the background`, `unknown` none. An agent belongs to a session by its native session or
   by frag's record of the pane.
+- A tab frag opened is named after its session, also when the title changes while frag runs, as long as its label is one frag gave it.
 - A crew keeps its own process (§16.6). `enter` focuses the tab with its log, or makes one and runs `pane run P "frag crew
-  open SID"` in it; without a tab the log opens in the list's window. The window reports each change of the crew's state with `pane
-  report-agent $HERDR_PANE_ID --source frag --agent crew` (`working`, `blocked`, `idle`) and ends that with `pane release-agent`.
+  open SID && exit"` in it, so the tab goes with the window; without a tab the log opens in the list's window. The window reports
+  each change of the crew's state with `pane report-agent $HERDR_PANE_ID --source frag --agent crew` (`working`, `blocked`, `idle`)
+  and its title with `pane report-metadata … --token frag=SID`; by that token, which `agent list` returns, the tab is found again.
+  At its end it clears both and runs `pane release-agent`.
 - frag stops nothing of herdr's and closes only a tab it made that got no agent: `x` says to close the
   tab there. A session in a tab cannot be trashed, and when `agent list` gives no answer nothing is.
   Native deletion asks `agent list` again under the start locks, and refuses a tab started since the
   list the user saw.
   herdr's configuration is not touched.
+
+**In herdr-app** (`HC_TERMINAL_ID`, and no `HERDR_ENV=1`; `src/herdr_app.rs`), the window over the terminals of herdr-core, frag keeps
+its own hosts. A tab only shows one, so closing it stops nothing:
+
+- `enter` and `n` open an agent, and a crew, in a tab of the space frag is in: `herdr-core run --bg --rm --label herdr.space=S --label
+  frag.view=KEY … frag host --dir D --id ID view --back T` (a crew: `frag crew open SID --back T`), then `herdr-app do pane.focus`.
+  A terminal that has the label already is focused instead, so there is one tab for each. Terminals get the environment of the login
+  shell; `HOME`, `PATH`, `XDG_*`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` of this frag go along.
+- That needs the window to have frag's own terminal in the focused pane. Else the keys came from elsewhere (`hc attach`, as from a
+  phone), or there is no window, and it opens in frag's window as outside herdr. So does one whose tab does not show within 3 s, and that
+  terminal is ended. When the window on the PC still has frag in front, the first `enter` on a phone opens the tab there; the next one shows it on the phone.
+- `ctrl+]` in such a tab, or the end of the agent, closes it and goes back to frag's tab. When the agent failed, the tab says why and waits for `enter`.
+- What runs says what it does through its terminal, with `OSC 7501` (`state=working|blocked|idle|done|clear`), and its title with `OSC 2`:
+  agents by themselves, passed on by their host (§16.6), and frag for a crew. The list reports nothing.
+- herdr-app is only asked, never configured, and no terminal frag did not open is changed.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
 and never written to `config.toml`, so concurrent terminals stay isolated. When remote workspaces
@@ -1697,7 +1716,10 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - State from the output alone: `works`, `idle` after 5 quiet seconds, `needs you` after a terminal
   bell while nobody is attached, until somebody attaches. Output in the first 1.5 s after a detach is
   a repaint, not work; the time of the work before it is kept.
-- The program gets no `HERDR_*` variable: its terminal is no pane, also when frag runs in herdr.
+- A program that says itself what it does (`OSC 7501`, which Claude Code, Codex and Agy know) is taken at its word instead. The host answers
+  its question whether the terminal takes such reports, passes them to the terminal that is attached, repeats the last one for
+  one that attaches later, and takes them back at the detach.
+- The program gets no `HERDR_*` variable and no `HC_TERMINAL_ID`: its terminal is no pane, also when frag runs in herdr or herdr-app.
 - When the program ends, the client gets its exit code and the last screen text (at most 4 KiB),
   which `frag open` prints and the list shows the last line of when the code is not 0. The host keeps
   both until a client has taken them, at most 5 s. Then the state is `done` while the session of an

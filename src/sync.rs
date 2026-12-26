@@ -2997,7 +2997,7 @@ mod tests {
         let prepared = open::prepare(&t.paths, &t.store, &plan, true).unwrap();
         let pane = |native: Option<&str>| crate::herdr::PaneAgent {
             pane: "p1".into(), tab: "t1".into(), name: String::new(), agent: Some(AgentKind::Codex), cwd: t.folder("app"),
-            native_id: native.map(str::to_string), state: None,
+            native_id: native.map(str::to_string), crew: None, state: None,
         };
         let started = open::Found::Started(crate::herdr::Started::Tab(pane(None)));
         open::finish(&t.paths, &t.store, &t.cfg, prepared, Some(Ok(started)), (24, 80), |_, _| unreachable!()).unwrap();

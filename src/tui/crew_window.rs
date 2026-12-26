@@ -147,7 +147,7 @@ pub struct CrewWindow {
     /// `data_version` of the database at the last reading.
     seen: Option<i64>,
     /// What herdr knows.
-    reported: &'static str,
+    reported: (&'static str, String),
     /// Tells the crew's process that somebody looks.
     _shown: Option<File>,
 }
@@ -235,6 +235,11 @@ impl CrewWindow {
     }
 
     fn word(&self) -> &'static str { cli::word(self.view.state, self.runs) }
+
+    /// The same for herdr and herdr-app. A crew without its process does nothing.
+    fn does(&self) -> crate::host::RunState {
+        if self.word() == "stopped" { State::Idle } else { self.view.state }.into()
+    }
 
     /// What stops a task, when frag still can.
     fn stoppable(&self, at: usize) -> Option<Command> {
@@ -619,13 +624,16 @@ impl App {
         std::thread::spawn(move || { let _ = tx.send(call()); });
     }
 
-    /// Opens a crew: in herdr in a tab of its own, else here.
+    /// Opens a crew: in herdr and in herdr-app in a tab of its own, else here.
     pub(super) fn open_crew(&mut self, session: &str) {
-        if self.herdr.is_none() { return self.show_crew(session, false); }
+        if self.herdr.is_none() && self.herdr_app.is_none() { return self.show_crew(session, false); }
         let (frag, row) = match crate::launch::frag_exe().and_then(|frag| Ok((frag, self.ctx.store.session(session)?))) {
             Ok(found) => found,
             Err(e) => return self.error(format!("{e:#}")),
         };
+        if self.herdr.is_none() {
+            return self.show_in_tab(crate::herdr_app::View::crew(&row.id, &row.cwd), "the crew".into(), HerdrNews::CrewHere(row.id));
+        }
         self.info("opening a herdr tab…");
         self.call_herdr(move |herdr| {
             let shown = herdr.show_crew(Path::new(&frag), &row.id, &row.cwd, &row.title);
@@ -642,7 +650,7 @@ impl App {
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
                 items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
-                post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
+                post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: Default::default(), _shown: shown,
             };
             window.read(store, self.hosts.as_deref())?;
             Ok(window)
@@ -736,7 +744,7 @@ impl App {
 
     /// Gives a crew its first or next message from outside its window, and shows it.
     pub(super) fn tell_crew(&mut self, session: String, command: Command) {
-        if self.herdr.is_none() {
+        if self.herdr.is_none() && self.herdr_app.is_none() {
             self.show_crew(&session, false);
             return self.send_crew(Some(command));
         }
@@ -916,14 +924,21 @@ impl App {
     /// Tells herdr about a new state of the crew this pane shows.
     fn report_crew(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
-        let word = window.word();
-        if self.herdr.is_none() || window.reported == word { return; }
-        window.reported = word;
-        let (session, state, seq) = (window.session.clone(), if word == "stopped" { State::Idle } else { window.view.state }, now_ms());
+        let (word, state, title) = (window.word(), window.does(), window.view.title.clone());
+        if self.herdr.is_none() || window.reported.0 == word && window.reported.1 == title { return; }
+        let (_, before) = std::mem::replace(&mut window.reported, (word, title.clone()));
+        let (session, seq) = (window.session.clone(), now_ms());
         self.call_herdr(move |herdr| {
-            let _ = herdr.report_crew(&session, state.into(), word, seq);
+            let _ = herdr.report_crew(&session, &title, state, word, seq);
+            if !before.is_empty() && before != title { let _ = herdr.rename_own_tab(&before, &title); }
             HerdrNews::Told
         });
+    }
+
+    /// The title of the crew shown here, and what it does.
+    pub(super) fn crew_shown(&self) -> Option<(String, crate::host::RunState)> {
+        let Screen::Crew(window) = &self.screen else { return None };
+        Some((window.view.title.clone(), window.does()))
     }
 
     /// Whether the keys go into the line of a message, where a paste may come as keys.
@@ -1096,6 +1111,7 @@ impl App {
                 if let Screen::Crew(window) = &mut self.screen && window.session == session { window.view.title.clone_from(&title); }
                 self.refresh();
                 self.info(format!("the session is now: {}", crate::cli::plain(&title)));
+                self.report_crew();
             }
             Err(e) => self.error(format!("{e:#}")),
         }

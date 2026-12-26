@@ -38,7 +38,12 @@ pub enum CrewCmd {
         private: bool,
     },
     /// Open a crew's window; without a terminal show its log and let it go on
-    Open { session: String },
+    Open {
+        session: String,
+        /// The terminal of herdr-app to go to when the window closes
+        #[arg(long, hide = true)]
+        back: Option<String>,
+    },
     /// Write to a crew
     Say {
         session: String,
@@ -101,9 +106,13 @@ pub fn run(command: CrewCmd) -> Result<()> {
             let Some(message) = message else { return Ok(()) };
             (session, Some(Command::Message(message)))
         }
-        CrewCmd::Open { session } => {
+        CrewCmd::Open { session, back } => {
             let session = crew(&ctx.store, &session)?;
-            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() { return crate::tui::run(Some(session)); }
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                crate::tui::run(Some(session))?;
+                if let Some((app, back)) = crate::herdr_app::HerdrApp::current().zip(back) { app.back(&back); }
+                return Ok(());
+            }
             show(&log(&ctx.store, &session)?)?;
             let paused = db::state(&ctx.store.conn, &session)? == State::Paused;
             (session, paused.then_some(Command::Pause(false)))

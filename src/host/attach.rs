@@ -19,12 +19,12 @@ const TERMINAL_QUEUE: usize = 2 * super::proto::MAX_PAYLOAD;
 /// Keys queued for a host that does not read; beyond it the terminal is not read either.
 pub(super) const MAX_PENDING_INPUT: usize = 64 * 1024;
 /// Takes back every terminal mode a program can have set (all kitty keyboard flags, xterm's modifyOtherKeys, cursor keys
-/// and shape, mouse, focus, paste, synchronized output, scroll region, colors) and clears. The
+/// and shape, mouse, focus, paste, synchronized output, scroll region, colors, its reported state) and clears. The
 /// alternate screen stays: it is frag's.
 const RESET: &[u8] = concat!(
     "\x18\x1b[<99u\x1b[=0;1u\x1b[>4m\x1b[?1l\x1b>\x1b[0 q",
     "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l\x1b[?2026l",
-    "\x1b[r\x1b[0m\x1b[?25h\x1b[2J\x1b[H",
+    "\x1b]7501;state=clear\x1b\\\x1b[r\x1b[0m\x1b[?25h\x1b[2J\x1b[H",
 ).as_bytes();
 
 #[derive(Clone, Debug, PartialEq, Eq)]

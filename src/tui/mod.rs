@@ -120,6 +120,7 @@ pub fn run(crew: Option<String>) -> Result<()> {
         app.hosts = crate::host::dir_of(&app.ctx.paths.data_dir).ok();
         if let Some(dir) = &app.hosts { crate::host::sweep(dir); }
         app.herdr = crate::herdr::Herdr::current();
+        app.herdr_app = crate::herdr_app::HerdrApp::current();
         app.list_tabs();
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         match crew {
@@ -128,6 +129,7 @@ pub fn run(crew: Option<String>) -> Result<()> {
         }
         let res = event_loop(&mut term, &mut app, startup, previous);
         app.shutdown();
+        if app.herdr_app.is_some() { let _ = execute!(stdout(), crossterm::style::Print(crate::herdr_app::report(None))); }
         res
     })();
     leave();
@@ -158,6 +160,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
     while !app.quit {
         if SUSPEND.swap(false, Ordering::Relaxed) {
             app.mouse.reset();
+            app.terminal_was_away();
             leave();
             captured = false;
             // Stop the foreground job together, including any shell wrapper waiting on us.
@@ -185,6 +188,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
         app.scroll_selection(Instant::now());
         let animating = app.tick() || app.mouse.clipboard.busy() || app.mouse.selection.at_edge();
         draw(term, app)?;
+        if let Some(words) = app.tell_terminal() { execute!(stdout(), crossterm::style::Print(words))?; }
         if app.want_refresh {
             app.want_refresh = false;
             if app.workspace == "personal" {
@@ -215,6 +219,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
             captured = false;
             if previous != libc::SIG_ERR { unsafe { libc::signal(libc::SIGTSTP, previous); } }
             app.execute(p);
+            app.terminal_was_away();
             unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t); }
             enter(Some(term))?;
             continue;

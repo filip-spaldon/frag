@@ -20,6 +20,7 @@ and memory are shared through `~/.agents`.
 - `src/store.rs` + `schema.sql` (SQLite), `src/ingest.rs`, `src/curation.rs` (hidden sessions).
 - `src/open.rs`, `src/handoff.rs`: opening a session in an agent, handoff and news.
 - `src/host/`: the process of each agent (PTY) or crew in the background. `src/herdr.rs`: herdr tabs.
+  `src/herdr_app.rs`: tabs of herdr-app (another program).
   `src/running.rs`: what runs now.
 - `src/setup.rs` (+ `setup/`): the only writer of agent configuration. `src/fs_safe.rs`: guarded writes.
 - `src/crew/`: `def.rs` (crews in config), `flow.rs` (order of work), `runner*` (one transaction per

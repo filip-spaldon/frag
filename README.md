@@ -11,7 +11,7 @@ together as a crew. A session begun in one agent goes on in another with a hando
 - **Any session in any agent.** Each agent keeps its own native session. A new agent gets a short
   handoff; when you return to an earlier one, its session resumes with the news since then.
 - **Background.** Agents and crews run in processes of their own. `ctrl+]` returns to the list, and
-  closing frag stops nothing. Inside herdr each one opens in its own tab.
+  closing frag stops nothing. Inside herdr and herdr-app each one opens in its own tab.
 - **Crew.** A Coordinator you talk to and roles of any agent, defined once. See [Crew](#crew).
 - **Shared rules, skills and memory** in `~/.agents`, used by all agents. See [Setup](#setup).
 - **Usage.** `u` or `frag usage` shows live subscription quotas and local usage.

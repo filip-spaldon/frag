@@ -347,26 +347,62 @@ fn tabs(herdr: Option<&Herdr>) -> Result<Option<running::Tabs>> {
     }).transpose()
 }
 
+/// The terminal is raw until this is dropped.
+struct Raw;
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// Right before a host is started or attached, as the agent asks for the colors as soon as it
+/// runs. The terminal stays raw until the attach, so a late answer is not echoed.
+fn ask_terminal() -> Result<Raw> {
+    crossterm::terminal::enable_raw_mode()?;
+    host::colors::probe_for_agent();
+    Ok(Raw)
+}
+
+/// Shows a running agent in a tab that herdr-app opened for it. The tab closes with this program.
+pub fn view(dir: &std::path::Path, id: &str, back: Option<&str>) -> Result<()> {
+    use std::io::Write;
+    let shown = || -> Result<Option<String>> {
+        let key = DetachKey::of(&Config::load(&Paths::from_env()?)?)?;
+        let host = host::list(dir).into_iter().find(|h| h.id == id).context("it does not run any more")?;
+        let name = host.agent.map_or("it", |agent| agent.name());
+        print!("{}", crate::herdr_app::title(&host.title));
+        std::io::stdout().flush()?;
+        let raw = ask_terminal()?;
+        let end = host::attach(&host, key);
+        drop(raw);
+        Ok(match end? {
+            AttachEnd::Detached | AttachEnd::Exited(Some(0), _) => None,
+            // Who took it over looks at it somewhere else.
+            AttachEnd::Replaced => return Ok(Some(String::new())),
+            AttachEnd::Exited(code, text) => Some(AttachEnd::exit_message(name, code, &text)),
+        })
+    }();
+    let why = match shown {
+        Ok(why) => why,
+        Err(e) => Some(format!("{e:#}")),
+    };
+    if why.as_deref() == Some("") { return Ok(()); }
+    if let Some(why) = why {
+        // The tab goes with its last line.
+        eprint!("frag: {why}\nPress enter to close this tab: ");
+        std::io::stdin().read_line(&mut String::new())?;
+    }
+    if let Some((app, back)) = crate::herdr_app::HerdrApp::current().zip(back) { app.back(back); }
+    Ok(())
+}
+
 pub fn open(session: Option<String>, agent: String, message: Option<String>, news: bool, private: bool) -> Result<()> {
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
     use std::io::IsTerminal;
     let agent = AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}' (claude|codex|agy)"))?;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("frag open needs an interactive terminal");
     }
-    // Right before a host is started or attached, as the agent asks for the colors as soon as it
-    // runs. The terminal stays raw until the attach, so a late answer is not echoed.
-    struct Raw;
-    impl Drop for Raw {
-        fn drop(&mut self) {
-            let _ = disable_raw_mode();
-        }
-    }
-    let ask_terminal = || -> Result<Raw> {
-        enable_raw_mode()?;
-        host::colors::probe_for_agent();
-        Ok(Raw)
-    };
     let mut raw = None;
     let mut ctx = Ctx::open()?;
     ctx.refresh()?;

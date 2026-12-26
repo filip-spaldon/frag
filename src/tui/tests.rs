@@ -4821,7 +4821,7 @@ fn a_late_herdr_tab_takes_the_focus_from_no_dialog() {
     f.app.herdr = Some(stub.herdr());
     let focused = |f: &mut Fx| {
         let pane = crate::herdr::PaneAgent {
-            pane: "w1:p7".into(), tab: "w1:t7".into(), name: String::new(), agent: Some(AgentKind::Claude), cwd: folder.clone(), native_id: None, state: None,
+            pane: "w1:p7".into(), tab: "w1:t7".into(), name: String::new(), agent: Some(AgentKind::Claude), cwd: folder.clone(), native_id: None, crew: None, state: None,
         };
         f.app.agent_started(AgentKind::Claude, Ok(crate::open::Launched::Tab(pane)));
         f.app.settle();
@@ -5296,7 +5296,7 @@ fn in_herdr_a_crew_opens_in_a_tab_and_its_window_reports() {
     for _ in 0..2 { f.app.on_key(code(KeyCode::Enter)); }
     f.app.settle();
     assert!(matches!(f.app.screen, Screen::List));
-    assert!(stub.calls().iter().any(|call| call.starts_with("pane run w1:p2 ") && call.ends_with(&format!("crew open {sid}"))), "{:?}", stub.calls());
+    assert!(stub.calls().iter().any(|call| call.starts_with("pane run w1:p2 ") && call.ends_with(&format!("crew open {sid} && exit"))), "{:?}", stub.calls());
 
     // The window in the tab.
     f.app.show_crew(&sid, true);
@@ -5307,9 +5307,10 @@ fn in_herdr_a_crew_opens_in_a_tab_and_its_window_reports() {
     f.app.settle();
     f.app.shutdown();
     let calls: Vec<String> = stub.calls().into_iter().filter(|call| call.starts_with("pane re")).collect();
-    let [idle, asks, gone] = &calls[..] else { panic!("{calls:?}") };
+    let [idle, named, asks, _, cleared, gone] = &calls[..] else { panic!("{calls:?}") };
     assert!(idle.contains("report-agent w1:p9") && idle.contains("--state idle") && asks.contains("--state blocked --message needs you"));
-    assert!(gone.starts_with("pane release-agent w1:p9"));
+    assert!(named.starts_with("pane report-metadata w1:p9") && named.contains(&format!("--token frag={sid}")));
+    assert!(cleared.contains("--clear-token frag") && gone.starts_with("pane release-agent w1:p9"));
 
     // No tab: the crew opens here.
     stub.answer("tab.create.err", "no");
@@ -5317,6 +5318,127 @@ fn in_herdr_a_crew_opens_in_a_tab_and_its_window_reports() {
     f.app.open_crew(&sid);
     f.app.settle();
     assert!(matches!(f.app.screen, Screen::Crew(_)) && f.app.msg.as_ref().unwrap().err);
+}
+
+#[test]
+fn in_herdr_app_agents_and_crews_open_in_tabs() {
+    let (mut f, sid, folder) = crewed();
+    let stub = crate::herdr_app::tests::Stub::new();
+    f.app.herdr_app = Some(stub.app());
+    hosted(&mut f, "h1", None, AgentKind::Claude, &folder, RunState::Idle);
+    let host = crate::host::list(f.app.hosts.as_ref().unwrap()).remove(0);
+    let place = crate::running::Place::Host(host);
+    // A second enter while the first is under way opens no second tab.
+    for _ in 0..2 { f.app.switch_to(&place); }
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "opening its tab…");
+    f.app.open_crew(&sid);
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "the crew is ready: enter on its row opens it", "one at a time");
+    f.app.settle();
+    assert!(f.app.pending.is_none(), "this window keeps its screen");
+    assert!(f.app.msg.as_ref().unwrap().text.starts_with("Claude is in its tab"));
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].contains("--label frag.view=h1 --label herdr.space=sp1") && calls[0].ends_with("--id h1 view --back t11"), "{calls:?}");
+
+    let shown = HostInfo { attached: true, state: RunState::Idle, ..crate::running::tests::info("h2", Some(&sid), AgentKind::Codex, &folder) };
+    crate::running::tests::put(f.app.hosts.as_ref().unwrap(), &shown);
+    f.app.poll_running();
+    assert_eq!(f.app.state_word(&sid), "idle", "a tab is no other window");
+
+    f.app.open_crew(&sid);
+    f.app.settle();
+    assert!(matches!(f.app.screen, Screen::List) && stub.calls()[2].ends_with(&format!("crew open {sid} --back t11")), "{:?}", stub.calls());
+
+    // Typed at a phone: the window has another pane in focus.
+    stub.focused("p1");
+    f.app.on_key(ch('?'));
+    f.app.switch_to(&place);
+    f.app.settle();
+    assert!(f.app.pending.is_none() && f.app.msg.as_ref().unwrap().text.starts_with("Claude is ready"), "the keys are for the dialog");
+    f.app.open_crew(&sid);
+    f.app.settle();
+    assert!(f.app.msg.as_ref().unwrap().text.starts_with("the crew is ready"));
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.switch_to(&place);
+    f.app.settle();
+    let first = f.app.pending.take().unwrap();
+    assert!(matches!(&first, Pending::Attach(host) if host.id == "h1"));
+    // Something else starts by now: it is not lost.
+    f.app.switch_to(&place);
+    f.app.pending = Some(first);
+    f.app.settle();
+    assert!(f.app.pending.take().is_some() && f.app.msg.as_ref().unwrap().text.starts_with("Claude is ready"));
+    f.app.open_crew(&sid);
+    f.app.settle();
+    assert!(matches!(f.app.screen, Screen::Crew(_)));
+    assert_eq!(stub.calls().len(), 4);
+}
+
+#[test]
+fn herdr_app_learns_what_the_window_shows() {
+    let (mut f, sid, folder) = crewed();
+    assert!(f.app.tell_terminal().is_none(), "another terminal is told nothing");
+    f.app.herdr_app = Some(crate::herdr_app::tests::Stub::new().app());
+    assert_eq!(f.app.tell_terminal().unwrap(), "\x1b]2;frag\x1b\\\x1b]7501;state=clear\x1b\\");
+    assert!(f.app.tell_terminal().is_none(), "once");
+    crew_host(&mut f, &sid, &folder);
+    f.app.show_crew(&sid, true);
+    let mut says = |state| { crew_does(&mut f.app, &sid, state); look(&mut f.app); look(&mut f.app); f.app.tell_terminal().unwrap_or_default() };
+    assert_eq!(says(db::State::NeedsYou), "\x1b]2;build it\x1b\\\x1b]7501;state=blocked:app=frag\x1b\\");
+    assert!(says(db::State::Idle).contains("state=idle"));
+    assert!(says(db::State::Works).contains("state=working"));
+    assert!(says(db::State::Idle).contains("state=done"));
+    Store::open(&f.app.ctx.paths.db).unwrap().rename_session(&sid, "new name").unwrap();
+    look(&mut f.app);
+    look(&mut f.app);
+    assert_eq!(f.app.tell_terminal().unwrap(), "\x1b]2;new name\x1b\\\x1b]7501;state=done:app=frag\x1b\\", "a new title takes nothing back");
+    f.app.terminal_was_away();
+    assert!(f.app.tell_terminal().is_some(), "an agent had the terminal meanwhile");
+}
+
+#[test]
+fn herdr_that_has_not_answered_yet_is_no_error() {
+    let (mut f, _, _) = login_flow();
+    let stub = crate::herdr::tests::Stub::new();
+    f.app.herdr = Some(stub.herdr());
+    f.app.refresh();
+    assert!(f.app.msg.is_none(), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    stub.answer("agent.list.err", "gone");
+    f.app.herdr_answers();
+    f.app.refresh();
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "background agents: herdr: gone");
+    std::fs::remove_file(stub.path("agent.list.err")).unwrap();
+    f.app.herdr_answers();
+    assert!(f.app.msg.is_none(), "it answers again");
+}
+
+#[test]
+fn a_herdr_tab_follows_the_title_of_its_session() {
+    let (mut f, sid, _) = login_flow();
+    let stub = crate::herdr::tests::Stub::new();
+    stub.list(&[(2, "frag-x-claude", "working", None)]);
+    f.app.herdr = Some(stub.herdr());
+    tab_record(&f.app, &sid, "w1:p2");
+    let label = |label: &str| stub.answer("tab.get.json", &serde_json::json!({"result": {"tab": {"label": label}}}).to_string());
+    let renames = || stub.calls().into_iter().filter(|c| c.starts_with("tab rename")).collect::<Vec<_>>();
+    label("new Claude session");
+    f.app.herdr_answers();
+    f.app.settle();
+    assert_eq!(renames(), ["tab rename w1:t2 login flow"]);
+    label("login flow");
+    f.app.ctx.store.rename_session(&sid, "sign-in").unwrap();
+    // herdr does not answer: it is asked again.
+    stub.answer("tab.get.err", "gone");
+    f.app.follow_running();
+    f.app.settle();
+    assert_eq!(renames().len(), 1);
+    std::fs::remove_file(stub.path("tab.get.err")).unwrap();
+    f.app.follow_running();
+    f.app.settle();
+    assert_eq!(renames()[1..], ["tab rename w1:t2 sign-in"]);
+    f.app.follow_running();
+    f.app.settle();
+    assert_eq!(renames().len(), 2, "once for each title");
 }
 
 #[test]

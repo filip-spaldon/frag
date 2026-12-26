@@ -318,7 +318,7 @@ pub fn prepare(paths: &Paths, store: &Store, plan: &OpenPlan, herdr: bool) -> Re
             None => Vec::new(),
         };
         let id = plan.session.as_deref().or(plan.native_id()).map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_string);
-        let label: String = title(store, plan)?.chars().take(40).collect();
+        let label = crate::herdr::tab_label(&title(store, plan)?);
         // Stored first: the agent asks for its handoff as soon as it runs.
         private = store_start(paths, store, plan, &before, started_at)?;
         Some(TabRequest { paths: paths.clone(), plan: plan.clone(), name: running::tab_name(&id, plan.agent), label, panes })

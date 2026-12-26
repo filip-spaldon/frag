@@ -125,9 +125,9 @@ impl Running {
     pub fn word(&self) -> &'static str {
         if let Some(state) = self.crew { return crew::cli::word(state, true); }
         match self.state {
-            _ if self.attached => "open in another window",
             Some(RunState::Works) => "works",
             Some(RunState::NeedsYou) => "needs you",
+            _ if self.attached => "open in another window",
             Some(RunState::Idle) => "idle",
             Some(RunState::Done) => "done in the background",
             Some(RunState::Starting) => "starting",
@@ -628,7 +628,7 @@ pub(crate) mod tests {
         new_tab(&store, "w1:p1", tmp.path());
         let sid = native(&store, AgentKind::Codex, "resumed", Path::new("/nowhere"), 1);
         let tabs = Tabs { list: vec![PaneAgent {
-            tab: "w1:t1".into(), pane: "w1:p1".into(), name: String::new(), agent: Some(AgentKind::Codex), state: None,
+            tab: "w1:t1".into(), pane: "w1:p1".into(), name: String::new(), agent: Some(AgentKind::Codex), crew: None, state: None,
             cwd: tmp.path().into(), native_id: Some("resumed".into()),
         }], asked_at: now_ms() + 1 };
         collect(&store, None, Some(&tabs)).unwrap();
@@ -680,5 +680,7 @@ pub(crate) mod tests {
         assert_eq!(words, ["works", "needs you", "idle", "done in the background"]);
         r.attached = true;
         assert_eq!(r.word(), "open in another window");
+        r.state = Some(RunState::NeedsYou);
+        assert_eq!(r.word(), "needs you", "it may be a tab nobody looks at");
     }
 }

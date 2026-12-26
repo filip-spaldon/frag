@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 /// What frag's crew windows are called in herdr.
 const CREW: &str = "crew";
+/// The token of a pane that names the crew it shows. herdr lists it with the pane; the session of an agent it does not
+/// know it leaves out.
+const TOKEN: &str = "frag";
 /// How long herdr has to answer.
 const ASK: Duration = Duration::from_secs(5);
 /// `agent start` returns once the agent is ready; herdr itself gives it 30 s.
@@ -25,6 +28,8 @@ pub struct Herdr {
     workspace: String,
     /// The pane this frag runs in.
     pane: Option<String>,
+    /// Its tab.
+    tab: Option<String>,
     ask: Duration,
     start: Duration,
 }
@@ -39,6 +44,8 @@ pub struct PaneAgent {
     pub agent: Option<AgentKind>,
     pub cwd: PathBuf,
     pub native_id: Option<String>,
+    /// The session of the crew a window of frag shows there.
+    pub crew: Option<String>,
     /// `None` when herdr cannot tell.
     pub state: Option<RunState>,
 }
@@ -73,7 +80,8 @@ impl Herdr {
         }
         let workspace = var("HERDR_WORKSPACE_ID").filter(|w| !w.is_empty())?;
         let pane = var("HERDR_PANE_ID").filter(|p| !p.is_empty());
-        Some(Herdr { bin, workspace, pane, ask: ASK, start: START })
+        let tab = var("HERDR_TAB_ID").filter(|t| !t.is_empty());
+        Some(Herdr { bin, workspace, pane, tab, ask: ASK, start: START })
     }
 
     #[cfg(test)]
@@ -125,14 +133,14 @@ impl Herdr {
     /// Shows the tab with the window of a crew; without one it opens a tab and starts `frag` there.
     pub fn show_crew(&self, frag: &Path, session: &str, cwd: &str, label: &str) -> Result<()> {
         // The window names its crew with its state (`report_crew`).
-        if let Some(open) = self.agents()?.into_iter().find(|a| a.agent.is_none() && a.native_id.as_deref() == Some(session)) {
+        if let Some(open) = self.agents()?.into_iter().find(|a| a.crew.as_deref() == Some(session)) {
             return self.focus(&open.tab);
         }
-        let answer = self.ask(&["tab", "create", "--workspace", &self.workspace, "--cwd", cwd, "--label", label, "--no-focus"])?;
+        let answer = self.ask(&["tab", "create", "--workspace", &self.workspace, "--cwd", cwd, "--label", &tab_label(label), "--no-focus"])?;
         let id = |of: &str, name: &str| answer["result"][of][name].as_str().map(str::to_string);
         let (Some(tab), Some(pane)) = (id("tab", "tab_id"), id("root_pane", "pane_id")) else { bail!("herdr: it named no tab") };
         let frag = frag.to_str().context("the path of frag is not UTF-8")?.replace('\'', r"'\''");
-        if let Err(error) = self.ask(&["pane", "run", &pane, &format!("'{frag}' crew open {session}")]) {
+        if let Err(error) = self.ask(&["pane", "run", &pane, &format!("'{frag}' crew open {session} && exit")]) {
             // Nothing runs in it.
             let _ = self.ask(&["tab", "close", &tab]);
             return Err(error);
@@ -140,22 +148,43 @@ impl Herdr {
         self.focus(&tab)
     }
 
+    /// Gives the tab a new label, unless somebody else named it: it has one of the `known` ones, which are frag's.
+    /// Whether it has the label now.
+    pub fn rename_tab(&self, tab: &str, known: &[String], label: &str) -> Result<bool> {
+        let answer = self.ask(&["tab", "get", tab])?;
+        let now = answer["result"]["tab"]["label"].as_str().unwrap_or_default();
+        if now == label || !known.iter().any(|k| k == now) { return Ok(now == label); }
+        self.ask(&["tab", "rename", tab, label]).map(|_| true)
+    }
+
+    /// The label of the tab this frag runs in follows the title of its crew.
+    pub fn rename_own_tab(&self, before: &str, label: &str) -> Result<()> {
+        let Some(tab) = &self.tab else { return Ok(()) };
+        self.rename_tab(tab, &[tab_label(before)], &tab_label(label)).map(drop)
+    }
+
     /// Tells what the crew shown in this pane does. The newest report counts, in whatever order they arrive.
-    pub fn report_crew(&self, session: &str, state: RunState, message: &str, seq: i64) -> Result<()> {
+    pub fn report_crew(&self, session: &str, title: &str, state: RunState, message: &str, seq: i64) -> Result<()> {
         let Some(pane) = &self.pane else { return Ok(()) };
         let state = match state {
             RunState::Works | RunState::Starting => "working",
             RunState::NeedsYou => "blocked",
             RunState::Idle | RunState::Done => "idle",
         };
+        let seq = seq.to_string();
         self.ask(&["pane", "report-agent", pane, "--source", "frag", "--agent", CREW, "--state", state, "--message", message,
-            "--agent-session-id", session, "--seq", &seq.to_string()]).map(drop)
+            "--agent-session-id", session, "--seq", &seq])?;
+        self.ask(&["pane", "report-metadata", pane, "--source", "frag", "--agent", CREW, "--title", title,
+            "--token", &format!("{TOKEN}={session}"), "--seq", &seq]).map(drop)
     }
 
     /// This pane shows no crew any more.
     pub fn release_crew(&self, seq: i64) -> Result<()> {
         let Some(pane) = &self.pane else { return Ok(()) };
-        self.ask(&["pane", "release-agent", pane, "--source", "frag", "--agent", CREW, "--seq", &seq.to_string()]).map(drop)
+        let seq = seq.to_string();
+        let cleared = self.ask(&["pane", "report-metadata", pane, "--source", "frag", "--agent", CREW, "--clear-title",
+            "--clear-token", TOKEN, "--seq", &seq]);
+        self.ask(&["pane", "release-agent", pane, "--source", "frag", "--agent", CREW, "--seq", &seq]).and(cleared).map(drop)
     }
 
     /// Opens a tab for the plan and starts the agent there under `name`. It never starts twice: a tab
@@ -173,7 +202,7 @@ impl Herdr {
         };
         let started = PaneAgent {
             pane: pane.clone(), tab, name: name.to_string(), agent: Some(plan.agent), cwd: plan.cwd.clone(),
-            native_id: plan.native_id().map(str::to_string), state: None,
+            native_id: plan.native_id().map(str::to_string), crew: None, state: None,
         };
         let mut args: Vec<&OsStr> = ["agent", "start", name, "--kind", plan.agent.as_str(), "--pane", &pane, "--"]
             .into_iter().map(OsStr::new).collect();
@@ -195,6 +224,9 @@ impl Herdr {
     }
 }
 
+/// A session's title as frag writes it on a tab.
+pub fn tab_label(title: &str) -> String { title.chars().take(40).collect() }
+
 fn pane_agent(agent: &Value) -> Option<PaneAgent> {
     let text = |name: &str| agent[name].as_str().unwrap_or_default().to_string();
     let name = text("name");
@@ -206,6 +238,7 @@ fn pane_agent(agent: &Value) -> Option<PaneAgent> {
         agent: kind,
         cwd: Path::new(agent["cwd"].as_str().or(agent["foreground_cwd"].as_str()).unwrap_or_default()).to_path_buf(),
         native_id: (session["kind"] == "id").then(|| session["value"].as_str().map(str::to_string)).flatten(),
+        crew: agent["tokens"][TOKEN].as_str().map(str::to_string),
         state: match agent["agent_status"].as_str() {
             Some("working") => Some(RunState::Works),
             Some("blocked") => Some(RunState::NeedsYou),
@@ -262,6 +295,7 @@ pub(crate) mod tests {
                 "HERDR_ENV" => Some("1".to_string()),
                 "HERDR_WORKSPACE_ID" => Some("w1".to_string()),
                 "HERDR_PANE_ID" => Some("w1:p9".to_string()),
+                "HERDR_TAB_ID" => Some("w1:t9".to_string()),
                 _ => None,
             };
             Herdr::from_env(env, self.dir.path().join("herdr")).unwrap()
@@ -352,18 +386,36 @@ pub(crate) mod tests {
         let herdr = stub.herdr();
         herdr.show_crew(Path::new("/opt/it's/frag"), "0123abcd", "/w", "login flow").unwrap();
         assert_eq!(stub.calls(), ["agent list", "tab create --workspace w1 --cwd /w --label login flow --no-focus",
-            r"pane run w1:p2 '/opt/it'\''s/frag' crew open 0123abcd", "tab focus w1:t2"]);
+            r"pane run w1:p2 '/opt/it'\''s/frag' crew open 0123abcd && exit", "tab focus w1:t2"]);
 
-        herdr.report_crew("0123abcd", RunState::NeedsYou, "needs you", 7).unwrap();
+        herdr.report_crew("0123abcd", "login flow", RunState::NeedsYou, "needs you", 7).unwrap();
         herdr.release_crew(8).unwrap();
         assert_eq!(stub.calls()[4..], ["pane report-agent w1:p9 --source frag --agent crew --state blocked --message needs you \
-            --agent-session-id 0123abcd --seq 7", "pane release-agent w1:p9 --source frag --agent crew --seq 8"]);
+            --agent-session-id 0123abcd --seq 7", "pane report-metadata w1:p9 --source frag --agent crew --title login flow --token frag=0123abcd --seq 7",
+            "pane report-metadata w1:p9 --source frag --agent crew --clear-title --clear-token frag --seq 8", "pane release-agent w1:p9 --source frag --agent crew --seq 8"]);
 
         // It shows it now: no second tab.
         stub.answer("agent.list.json", r#"{"result":{"agents":[{"pane_id":"w1:p5","tab_id":"w1:t5","agent":"crew","agent_status":"working",
-            "agent_session":{"source":"frag","agent":"crew","kind":"id","value":"0123abcd"}}]}}"#);
+            "title":"login flow","tokens":{"frag":"0123abcd"}}]}}"#);
         herdr.show_crew(Path::new("/opt/frag"), "0123abcd", "/w", "login flow").unwrap();
-        assert_eq!(stub.calls()[6..], ["agent list", "tab focus w1:t5"]);
+        assert_eq!(stub.calls()[8..], ["agent list", "tab focus w1:t5"]);
+    }
+
+    #[test]
+    fn a_tab_is_renamed_only_while_its_label_is_frags() {
+        let stub = Stub::new();
+        let herdr = stub.herdr();
+        let known = ["new Claude session".to_string()];
+        let label = |label: &str| stub.answer("tab.get.json", &serde_json::json!({"result": {"tab": {"tab_id": "w1:t2", "label": label}}}).to_string());
+        for (now, renamed) in [("new Claude session", true), ("mine", false), ("login flow", false)] {
+            label(now);
+            let before = stub.calls().len();
+            assert_eq!(herdr.rename_tab("w1:t2", &known, "login flow").unwrap(), now != "mine");
+            assert_eq!(stub.calls()[before + 1..].iter().any(|c| c == "tab rename w1:t2 login flow"), renamed, "{now}");
+        }
+        label("old");
+        herdr.rename_own_tab("old", "new").unwrap();
+        assert_eq!(stub.calls().last().unwrap(), "tab rename w1:t9 new");
     }
 
     #[test]

@@ -21,8 +21,11 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - `enter` goes straight to the one agent or crew that still runs, also when it only rests. When nothing
   runs it asks whether the crew, Claude, Codex or Agy opens it (the details, `v`, always ask), and the crew and the agent make room for each other.
 - A Claude session that moved to the background, where Claude Code goes on in a new file, stays one session in the list.
-- **herdr**: frag opens agents and crews in tabs of their own, `enter` on a running session shows its tab, and the list
+- **herdr**: frag opens agents and crews in tabs of their own, named after the session. `enter` on a running session shows its tab, and the list
   shows herdr's states.
+- **herdr-app**: agents and crews open in tabs beside frag, and the sidebar shows which of them work, are done or need you. Closing a tab stops
+  nothing, `ctrl+]` goes back to frag. From a phone, or with the window closed, they open in frag's own window as before.
+- An agent that tells its terminal what it does (Claude Code, Codex and Agy can) is shown by that: `needs you` and `idle` come at once.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
   Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
   your language, and the roles as lines with status, time and tokens; `enter` shows the details

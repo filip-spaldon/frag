@@ -46,9 +46,11 @@ pub struct AgentRun {
     pub command: Vec<OsString>,
 }
 
-/// What the output of a program says about it. A plain PTY tells no more than this.
+/// What the output of a program says about it. A plain PTY tells no more than this, but for what the program reports itself.
 struct Activity {
     attached: bool,
+    /// Its own report (`OSC 7501`); it knows better than its output shows.
+    said: Option<RunState>,
     asked: bool,
     detached_at: Option<Instant>,
     worked_at: Option<Instant>,
@@ -57,7 +59,7 @@ struct Activity {
 impl Activity {
     /// A program that has just started works.
     fn new(now: Instant) -> Self {
-        Activity { attached: false, asked: false, detached_at: None, worked_at: Some(now) }
+        Activity { attached: false, said: None, asked: false, detached_at: None, worked_at: Some(now) }
     }
 
     fn output(&mut self, now: Instant, asks: bool) {
@@ -79,6 +81,8 @@ impl Activity {
     fn state(&self, now: Instant) -> RunState {
         if self.asked {
             RunState::NeedsYou
+        } else if let Some(said) = self.said {
+            said
         } else if self.worked_at.is_some_and(|t| now.duration_since(t) < QUIET_AFTER_WORK) {
             RunState::Works
         } else {
@@ -209,8 +213,9 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     let (master, slave) = pty::open_pty(rows, cols)?;
     let (program, args) = run.command.split_first().context("no command to run")?;
     let mut cmd = Command::new(program);
-    // Its terminal is no pane of herdr, also when frag runs in one: nothing to report there.
-    for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"HERDR_")) {
+    // Its terminal is no pane of herdr and no terminal of herdr-app, also when frag runs in one: nothing to report there,
+    // and what herdr-app types into the terminal that started something would come to frag's list.
+    for (key, _) in std::env::vars_os().filter(|(key, _)| crate::launch::of_terminal(key.as_encoded_bytes())) {
         cmd.env_remove(key);
     }
     if info.agent == Some(AgentKind::Agy) { crate::launch::agy_sign_in(&mut cmd); }
@@ -373,7 +378,10 @@ fn serve(host: &mut Host, info: &mut HostInfo, program: &Program, master: &Owned
             }
         } else if fds[0].revents & !libc::POLLOUT != 0 {
             match pty::read_once(fd, &mut buf).context("reading from the program")? {
-                ReadOnce::Data(n) => activity.output(now, show(host, screen, &buf[..n], &mut input)),
+                ReadOnce::Data(n) => {
+                    activity.output(now, show(host, screen, &buf[..n], &mut input));
+                    activity.said = screen.said();
+                }
                 ReadOnce::Closed => open = false,
                 ReadOnce::Again => {}
             }
@@ -917,6 +925,20 @@ pub(crate) mod tests {
         assert_eq!(a.state(t + QUIET_AFTER_WORK * 9), RunState::NeedsYou, "until somebody attaches");
         a.attach();
         assert_eq!(a.state(t), RunState::Works);
+    }
+
+    #[test]
+    fn its_own_report_counts_more_than_its_output() {
+        let t = Instant::now();
+        let mut a = Activity::new(t);
+        a.said = Some(RunState::Idle);
+        a.output(t, false);
+        assert_eq!(a.state(t), RunState::Idle, "keys echoed are no work");
+        a.said = Some(RunState::Works);
+        assert_eq!(a.state(t + QUIET_AFTER_WORK * 9), RunState::Works, "nor is silence the end of it");
+        a.said = Some(RunState::NeedsYou);
+        a.attach();
+        assert_eq!(a.state(t), RunState::NeedsYou, "in a tab nobody may look at");
     }
 
     #[test]

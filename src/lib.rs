@@ -12,6 +12,7 @@ pub mod fs_safe;
 pub mod git;
 pub mod handoff;
 mod herdr;
+mod herdr_app;
 mod homes;
 pub mod host;
 mod ingest;
@@ -247,6 +248,12 @@ enum HostCmd {
     },
     /// Runs a crew
     Crew { session: String },
+    /// Shows it in a tab of herdr-app
+    View {
+        /// The terminal to go to when it ends
+        #[arg(long)]
+        back: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -589,6 +596,7 @@ pub fn run() -> Result<()> {
                 host::agent::handle_stop_signal()?;
                 host::agent::run(&config::Paths::from_env()?, &dir, &id, run)
             }
+            HostCmd::View { back } => cli::view(&dir, &id, back.as_deref()),
             HostCmd::Crew { session } => {
                 host::agent::handle_stop_signal()?;
                 host::crew::run(&config::Paths::from_env()?, &dir, &id, &session)

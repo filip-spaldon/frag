@@ -327,3 +327,23 @@ CREATE TABLE crew_native_sessions (
   role TEXT NOT NULL,
   PRIMARY KEY (agent, native_id)
 );
+
+-- BEGIN btw
+CREATE TABLE IF NOT EXISTS asides (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  agent TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, native_id TEXT,
+  seen_event INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE(agent,native_id)
+);
+CREATE INDEX IF NOT EXISTS asides_session ON asides(session_id,id);
+CREATE TABLE IF NOT EXISTS aside_messages (
+  id INTEGER PRIMARY KEY, aside_id INTEGER NOT NULL REFERENCES asides(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('question','answer')), text TEXT NOT NULL, at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('waiting','running','done','failed')), error TEXT NOT NULL DEFAULT '', tokens INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS aside_history ON aside_messages(aside_id,id);
+-- An agent can keep the transcript after deletion. Keep only the same exclusion as for a retired role.
+CREATE TRIGGER IF NOT EXISTS aside_retired AFTER DELETE ON asides WHEN old.native_id IS NOT NULL BEGIN
+  INSERT OR IGNORE INTO crew_native_sessions(agent,native_id,crew_session_id,role)
+  VALUES(old.agent,old.native_id,old.session_id,'btw');
+END;
+-- END btw

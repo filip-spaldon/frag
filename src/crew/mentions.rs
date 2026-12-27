@@ -147,11 +147,20 @@ pub fn is_whole(name: &str, entries: &[Entry]) -> bool {
 
 /// What the `@` words of `text` mean, for the agent that gets it. None when they name nothing. `live`: what that agent says it knows.
 pub fn note(paths: &Paths, agent: AgentKind, cwd: &Path, text: &str, live: &[AgentCommand]) -> Option<String> {
+    named(paths, Some(agent), cwd, text, live)
+}
+
+/// A private question can refer to files without asking the Coordinator about its skills.
+pub(super) fn files(paths: &Paths, cwd: &Path, text: &str) -> Option<String> {
+    named(paths, None, cwd, text, &[])
+}
+
+fn named(paths: &Paths, agent: Option<AgentKind>, cwd: &Path, text: &str, live: &[AgentCommand]) -> Option<String> {
     let words: Vec<_> = words(text).into_iter().filter(|word| !word.open && !word.name.is_empty()).collect();
     if words.is_empty() { return None; }
     // A skill only another agent has is still a text to read.
-    let others = AgentKind::ALL.into_iter().filter(|other| *other != agent);
-    let folders: Vec<_> = std::iter::once(agent).chain(others).map(|agent| skill_files(paths, agent, cwd)).collect();
+    let others = AgentKind::ALL.into_iter().filter(|other| agent.is_some_and(|own| *other != own));
+    let folders: Vec<_> = agent.into_iter().chain(others).map(|agent| skill_files(paths, agent, cwd)).collect();
     let (mut skills, mut files) = (BTreeSet::new(), BTreeSet::new());
     for word in words.into_iter().take(MAX_NAMED) {
         let bare = word.name.trim_end_matches(|c| ".,;:!?)]}'\"".contains(c));
@@ -166,6 +175,7 @@ pub fn note(paths: &Paths, agent: AgentKind, cwd: &Path, text: &str, live: &[Age
                 files.insert(format!("- {} {}", if data.is_dir() { "folder" } else { "file" }, path.display()));
                 break;
             }
+            if agent.is_none() { continue; }
             // Only the agent knows where these are.
             if live.iter().any(|known| known.skill && known.name == name) {
                 skills.insert(format!("- {name}"));

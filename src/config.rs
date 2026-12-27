@@ -1,6 +1,6 @@
 //! XDG paths and `~/.config/frag/config.toml`.
 
-use crate::crew::def::{Access, COORDINATOR, CrewDef, RunRule};
+use crate::crew::def::{Access, COORDINATOR, CrewDef, RoleDef, RunRule};
 use crate::model::AgentKind;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -182,6 +182,7 @@ pub struct Config {
     pub workspaces: WorkspacesCfg,
     /// `[crews.<name>]` as written; `CrewDef::load` reads one, so a bad crew breaks only itself.
     pub crews: toml::Table,
+    pub btw: Option<crate::crew::aside::Settings>,
     /// `config.toml` still has the `[crew]` table of earlier versions.
     #[serde(skip)]
     old_crew: bool,
@@ -1026,6 +1027,18 @@ pub const CREWS_OFF: &str = "crews are off; turn them on in Settings, Crew";
 
 /// Whether crews are on, as config.toml says now: a window can be older than the switch.
 pub fn crews_on(paths: &Paths) -> Result<bool> { Ok(Config::load(paths)?.frag.crew) }
+
+pub fn save_btw(paths: &Paths, role: &RoleDef, original: Option<&RoleDef>) -> Result<()> {
+    edit_config(paths, |doc| {
+        let cfg: Config = toml::from_str(&doc.to_string())?;
+        anyhow::ensure!(cfg.btw == original.map(crate::crew::aside::Settings::from), "config.toml changed btw meanwhile; esc and open it again");
+        let table = doc.entry("btw").or_insert_with(toml_edit::table).as_table_like_mut().context("btw is not a table")?;
+        set_value(table, "agent", Some(role.agent.as_str().into()));
+        set_text(table, "model", &role.model);
+        set_text(table, "effort", &role.effort);
+        Ok(())
+    })
+}
 
 /// Writes the crew to `[crews.<name>]`. Only values that differ are touched, so comments stay.
 pub fn save_crew(paths: &Paths, name: &str, crew: &CrewDef) -> Result<()> {

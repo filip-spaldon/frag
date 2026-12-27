@@ -23,6 +23,9 @@ pub(crate) fn role_command(binary: &str, role: &RoleStart<'_>) -> Result<(Comman
     command.current_dir(role.cwd)
         .envs(role.environment())
         .env_remove("FRAG_WORKSPACE");
+    if !role.in_crew() {
+        for key in ["FRAG_CREW", "FRAG_ROLE", "FRAG_CREW_DRIVER", "FRAG_SESSION_ID", "FRAG_CWD", "FRAG_AGENT"] { command.env_remove(key); }
+    }
 
     anyhow::ensure!(role.def.model.is_empty() || valid_model(&role.def.model), "invalid role model");
     anyhow::ensure!(role.def.effort.is_empty() || valid_model(&role.def.effort), "invalid role effort");

@@ -106,6 +106,7 @@ pub enum Field {
 }
 
 pub struct RoleForm {
+    pub btw: bool,
     pub crew: String,
     pub role: String,
     def: RoleDef,
@@ -133,7 +134,7 @@ impl RoleForm {
     pub fn new(crew: String, role: String, def: RoleDef) -> Self {
         let job = Input::from(def.job.clone());
         let original = Some(def.clone());
-        Self { crew, role, def, original, job, job_width: Cell::new(60), field: Field::Agent, error: None }
+        Self { btw: false, crew, role, def, original, job, job_width: Cell::new(60), field: Field::Agent, error: None }
     }
 
     /// The form of a role that is not saved yet.
@@ -151,6 +152,7 @@ impl RoleForm {
     /// Claude's subagents can be switched off.
     pub fn fields(&self) -> Vec<Field> {
         use Field::*;
+        if self.btw { return vec![Agent, Model, Effort]; }
         let lead = self.role == COORDINATOR;
         [Agent, Model, Effort, Access, Run, Subagents, Lean, Job].into_iter().filter(|field| match field {
             Access | Run | Lean => !lead,

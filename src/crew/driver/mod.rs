@@ -73,12 +73,15 @@ pub struct RoleStart<'a> {
 }
 
 impl RoleStart<'_> {
-    pub(crate) fn environment(&self) -> [(&'static str, &str); 6] {
+    /// Only a runner can give a role a driver id for the crew server.
+    pub(crate) fn in_crew(&self) -> bool { !self.driver_id.is_empty() }
+
+    pub(crate) fn environment(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
             ("FRAG_CREW", self.session), ("FRAG_CREW_DRIVER", self.driver_id), ("FRAG_ROLE", self.role),
             ("FRAG_SESSION_ID", self.session), ("FRAG_CWD", self.cwd.to_str().unwrap_or_default()),
             ("FRAG_AGENT", self.def.agent.as_str()),
-        ]
+        ].into_iter().filter(|_| self.in_crew())
     }
 }
 
@@ -315,10 +318,12 @@ impl RoleServers {
         let places: Vec<_> = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"].into_iter()
             .filter_map(|name| Some((name, std::env::var(name).ok().filter(|value| !value.is_empty())?))).collect();
         let env: std::collections::BTreeMap<_, _> = places.iter().map(|(name, value)| (*name, value.as_str())).chain(role.environment()).collect();
-        json!({
+        let mut servers = json!({
             "frag": {"command": self.program, "args": ["mcp"], "env": env},
             "frag-crew": {"command": self.program, "args": ["mcp", "--crew"], "env": env},
-        })
+        });
+        if !role.in_crew() { servers.as_object_mut().unwrap().remove("frag-crew"); }
+        servers
     }
 }
 

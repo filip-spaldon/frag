@@ -425,6 +425,7 @@ impl SettingsForm {
     }
 
     fn select_role(&mut self, form: &RoleForm) {
+        if form.btw { return self.select(|kind| *kind == settings::Kind::Btw); }
         self.select(|kind| matches!(kind, settings::Kind::CrewRole { crew, role, .. } if *crew == form.crew && *role == form.role));
     }
 
@@ -3500,7 +3501,7 @@ impl App {
             KeyCode::Char('c') if f.tab == Tab::Crew => self.name_copy(&mut f),
             KeyCode::Char('x') if f.tab == Tab::Crew => self.ask_removal(&mut f),
             KeyCode::Char('x') if f.tab == Tab::Workspaces => self.ask_workspace_removal(&mut f),
-            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewRole { .. })) => {
+            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewRole { .. } | settings::Kind::Btw)) => {
                 self.open_role(&mut f);
             }
             KeyCode::Char('m') if f.tab == Tab::Config => {
@@ -3947,7 +3948,20 @@ impl App {
     }
 
     fn open_role(&mut self, f: &mut SettingsForm) {
-        let Some(settings::Kind::CrewRole { crew, role, .. }) = self.fresh_row(f) else { return };
+        let row = self.fresh_row(f);
+        if matches!(row, Some(settings::Kind::Btw)) {
+            let original = self.ctx.cfg.btw.as_ref().map(|settings| settings.role());
+            let def = original.clone().unwrap_or_else(|| {
+                CrewDef::load(&self.ctx.cfg, "default").unwrap_or_else(|_| CrewDef::built_in()).roles[COORDINATOR].clone()
+            });
+            let mut form = RoleForm::new(String::new(), "btw".into(), def);
+            form.btw = true;
+            form.original = original;
+            self.live.retry_models();
+            f.role = Some(form);
+            return;
+        }
+        let Some(settings::Kind::CrewRole { crew, role, .. }) = row else { return };
         match CrewDef::load(&self.ctx.cfg, &crew) {
             Ok(mut def) => match def.roles.remove(&role) {
                 Some(def) => {
@@ -3972,17 +3986,19 @@ impl App {
             // With `alt` or `shift` it is a line break in the job.
             KeyCode::Enter if k.modifiers.is_empty() => {
                 let (name, role, original) = (form.role.clone(), form.result(), form.original.clone());
-                let saved = self.change_crew(&form.crew, |def| {
+                let saved = if form.btw {
+                    crate::config::save_btw(&self.ctx.paths, &role, original.as_ref()).and_then(|_| self.reload_config())
+                } else { self.change_crew(&form.crew, |def| {
                     anyhow::ensure!(def.roles.get(&name) == original.as_ref(),
                         "config.toml changed this role meanwhile; esc and open it again");
                     def.roles.insert(name.clone(), role);
                     Ok(())
-                });
+                }) };
                 match saved {
                     Ok(()) => {
                         f.reload(&self.ctx);
                         f.select_role(&form);
-                        self.info(format!("saved {} of crew {}", form.role, form.crew));
+                        self.info(if form.btw { "saved btw".to_owned() } else { format!("saved {} of crew {}", form.role, form.crew) });
                         return;
                     }
                     Err(error) => form.error = Some(format!("{}", error.root_cause())),

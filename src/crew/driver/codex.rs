@@ -1149,7 +1149,11 @@ fn thread_start(role: &RoleStart<'_>, cwd: &Path, servers: &RoleServers, effecti
     if approve {
         for name in ["frag", "frag-crew"] { entries[name]["default_tools_approval_mode"] = json!("approve"); }
     }
-    config["mcp_servers.frag-crew"] = entries["frag-crew"].clone();
+    if role.in_crew() {
+        config["mcp_servers.frag-crew"] = entries["frag-crew"].clone();
+    } else if effective["mcp_servers"].get("frag-crew").is_some() {
+        config["mcp_servers.frag-crew.enabled"] = json!(false);
+    }
     if effective["mcp_servers"].get("frag").is_none() {
         config["mcp_servers.frag"] = entries["frag"].clone();
     }

@@ -346,7 +346,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         v.extend(fit_hints(&[("↑↓", "Move", 1), ("enter", "Open", 0), ("tab", "Details at this prompt", 0), ("esc", "Close", 0)], w.saturating_sub(17)));
         Line::from(v)
     } else if let Screen::Crew(window) = &app.screen {
-        let keys = window.hints(&app.ctx.cfg.keys.detach);
+        let keys = window.hints(&app.ctx.cfg.keys.detach, w);
         let keys: Vec<(&str, &str, u8)> = keys.iter().map(|(name, what, rank)| (name.as_str(), *what, *rank)).collect();
         let mut line = vec![Span::raw(" ")];
         line.extend(fit_hints(&keys, w.saturating_sub(1)));
@@ -2136,6 +2136,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                             keys.push(("enter", "Edit", 1));
                         }
                     }
+                    Some(settings::Kind::Btw) => keys.push(("enter", "Edit", 0)),
                     Some(settings::Kind::CrewRole { role, .. }) => {
                         keys.push(("enter", "Edit", 0));
                         if role != COORDINATOR {
@@ -2179,7 +2180,8 @@ pub(super) fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<Mode
     let text_h = rows.len().min(room.saturating_sub(fields.len()).max(room / 2));
     let list_h = if editing { room.saturating_sub(text_h).max(1) } else { room };
     let new = if form.original.is_none() { "new · " } else { "" };
-    let mut v = vec![Line::styled(truncate(&format!("{} · {new}crew {}", form.role, form.crew), w), bold())];
+    let title = if form.btw { "btw · only reads".into() } else { format!("{} · {new}crew {}", form.role, form.crew) };
+    let mut v = vec![Line::styled(truncate(&title, w), bold())];
     v.extend(std::iter::repeat_n(Line::raw(""), gap));
     for &field in fields.iter().skip(at.saturating_sub(list_h - 1)).take(list_h) {
         let label = format!("{field:?}");

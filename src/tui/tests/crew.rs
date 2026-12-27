@@ -2131,6 +2131,7 @@ fn what_is_written_stays_when_the_window_is_left() {
 #[test]
 fn the_first_slash_loads_the_commands_of_the_agent() {
     fn taken(c: &mut Crew) -> Option<(i64, Command)> {
+        look(&mut c.f.app); // A slash that stays on the screen loads the catalog.
         let end = Instant::now() + Duration::from_secs(2);
         while c.f.app.crew_calls.under_way > 0 && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)); look(&mut c.f.app); }
         db::take(&c.runner.conn, &c.sid).unwrap()
@@ -2162,7 +2163,7 @@ fn the_first_slash_loads_the_commands_of_the_agent() {
     save(&c, None, json!({"coordinator_commands": [{"name": "grill", "about": "Ask it first"}]}));
     look(&mut c.f.app);
     let out = c.see(120, 40);
-    assert!(out.contains("of 15 · ↑↓") && !out.contains("loading") && !out.contains("once it runs"), "{out}");
+    assert!(out.contains("of 16 · ↑↓") && !out.contains("loading") && !out.contains("once it runs"), "{out}");
     type_str(&mut c.f.app, "gr");
     assert!(c.see(120, 40).contains("/grill"));
     for _ in 0..3 { c.key(KeyCode::Backspace); }
@@ -2204,8 +2205,8 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     let out = c.see(80, 24);
     let pos = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("missing {needle}: {out}"));
     assert!(pos("/mode") < pos("/roles") && pos("/roles") < pos("/changes") && pos("/changes") < pos("/goal"), "{out}");
-    assert!(!out.contains("/stop") && out.contains("1–9 of 14 · loading Claude's own… · ↑↓ or type on"), "{out}");
-    for _ in 0..13 { c.key(KeyCode::Down); }
+    assert!(!out.contains("/stop") && out.contains("1–9 of 15 · loading Claude's own… · ↑↓ or type on"), "{out}");
+    for _ in 0..14 { c.key(KeyCode::Down); }
     let out = c.see(80, 24);
     assert!(out.contains("❯ /stop") && out.matches("/review").count() == 1, "{out}");
     type_str(&mut c.f.app, "re");
@@ -2412,8 +2413,8 @@ fn the_commands_of_the_agent_stand_behind_those_of_frag() {
     c.see(80, 24);
     c.press('/');
     let out = c.see(120, 30);
-    assert!(out.matches("/mode").count() == 1 && out.contains("of 15") && !out.contains("once it runs"), "{out}");
-    for _ in 0..14 { c.key(KeyCode::Down); }
+    assert!(out.matches("/mode").count() == 1 && out.contains("of 16") && !out.contains("once it runs"), "{out}");
+    for _ in 0..15 { c.key(KeyCode::Down); }
     for (w, h) in [(120, 30), (80, 24), (50, 30)] {
         let out = c.see(w, h);
         let at = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("{w}x{h}: missing {needle}: {out}"));
@@ -3102,4 +3103,78 @@ fn screens() {
     click(&mut c.f.app, at);
     models(&mut c);
     shoot(&mut c, "settings", 100, 30);
+}
+
+#[test]
+fn btw_conversation_list_keys_and_sizes() {
+    use crate::crew::aside;
+    let mut c = crew();
+    let control = |c: &mut Crew, key| c.f.app.on_key(crossterm::event::KeyEvent::new(KeyCode::Char(key), crossterm::event::KeyModifiers::CONTROL));
+    let id = aside::enqueue(&c.runner, &c.sid, None, "why store?", &c.f.app.ctx.cfg).unwrap();
+    c.runner.conn.execute("UPDATE aside_messages SET state='done' WHERE aside_id=?1", [id]).unwrap();
+    c.runner.conn.execute("INSERT INTO aside_messages(aside_id,kind,text,at,state) VALUES(?1,'answer','**priority**',1,'done')", [id]).unwrap();
+    type_str(&mut c.f.app, "/btw");
+    c.key(KeyCode::Enter);
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = c.see(w, h);
+        for word in ["btw", "only reads", "why store?", "priority", "ctrl+s", "esc"] { assert!(out.contains(word), "{word}: {out}"); }
+    }
+    control(&mut c, 'n');
+    assert!(!c.see(120, 30).contains("priority"));
+    c.key(KeyCode::Esc);
+    type_str(&mut c.f.app, "/btw list");
+    c.key(KeyCode::Enter);
+    assert!(c.see(60, 16).contains("why store?"));
+    c.key(KeyCode::Enter);
+    control(&mut c, 's');
+    assert_eq!(c.told(), Command::Message("**priority**".into()));
+    type_str(&mut c.f.app, "/btw");
+    c.key(KeyCode::Enter);
+    c.f.app.on_paste("/stop");
+    control(&mut c, 's');
+    assert_eq!(c.told(), Command::Message("/stop".into()));
+    type_str(&mut c.f.app, "/btw list");
+    c.key(KeyCode::Enter);
+    c.key(KeyCode::Esc);
+    assert!(!c.see(120, 30).contains("why store?"));
+}
+
+#[test]
+fn btw_settings_are_only_agent_model_effort() {
+    let mut f = fx();
+    open_crew_tab(&mut f.app);
+    select_row(&mut f.app, "btw");
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+    assert_eq!(st.role.as_ref().unwrap().fields().len(), 3);
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(crate::config::Config::load(&f.app.ctx.paths).unwrap().btw.unwrap().agent, AgentKind::Codex);
+}
+
+#[test]
+fn btw_asks_immediately_retries_and_never_wakes_the_runner() {
+    let mut c = crew();
+    // Stand in for a live worker, so the window never starts a program in a unit test.
+    let lock = std::fs::File::create(c.f.app.ctx.paths.data_dir.join("btw-1.lock")).unwrap();
+    lock.lock().unwrap();
+    type_str(&mut c.f.app, "/btw why?");
+    c.key(KeyCode::Enter);
+    let out = c.see(60, 16);
+    assert!(out.contains("why?") && out.contains("waiting"), "{out}");
+    c.runner.conn.execute("UPDATE aside_messages SET state='running'", []).unwrap();
+    let out = c.see(60, 16);
+    assert!(out.contains("answering"), "{out}");
+    lock.unlock().unwrap();
+    let out = c.see(60, 16);
+    assert!(out.contains("not answered") && out.contains("Retry"), "{out}");
+    lock.lock().unwrap();
+    c.key(KeyCode::Enter);
+    assert_eq!(crate::crew::aside::messages(&c.runner.conn, 1).unwrap().iter().filter(|m| m.text == "why?").count(), 2);
+    c.key(KeyCode::Esc);
+    assert!(db::take(&c.runner.conn, &c.sid).unwrap().is_none());
+    crate::config::set_crew(&c.f.app.ctx.paths, false).unwrap();
+    type_str(&mut c.f.app, "/btw");
+    c.key(KeyCode::Enter);
+    assert!(c.f.app.msg.as_ref().is_some_and(|m| m.text.contains("crews are off")));
 }

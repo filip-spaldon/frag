@@ -1,5 +1,6 @@
 //! The crew: roles of different agents that work like subagents of one Coordinator.
 
+pub mod aside;
 pub mod calls;
 pub mod cli;
 pub mod commands;

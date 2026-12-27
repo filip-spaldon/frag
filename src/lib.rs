@@ -212,6 +212,8 @@ enum Cmd {
         #[arg(last = true)]
         words: Vec<String>,
     },
+    #[command(hide = true)]
+    Aside { id: i64 },
     /// One running agent or crew; started by frag itself (`host::spawn`)
     #[command(hide = true)]
     Host {
@@ -588,6 +590,7 @@ pub fn run() -> Result<()> {
         Some(Cmd::Setup { undo }) => setup::cmd(undo),
         Some(Cmd::Completions { shell, install, uninstall }) => completions::run(shell, install, uninstall),
         Some(Cmd::Complete { words }) => completions::complete(Cli::command(), &words),
+        Some(Cmd::Aside { id }) => crew::aside::run(&config::Paths::from_env()?, id),
         Some(Cmd::Host { dir, id, cmd }) => match cmd {
             HostCmd::Agent { session, link, agent, native, rows, cols, colors, command } => {
                 let agent = agent.map(|a| model::AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}'"))).transpose()?;

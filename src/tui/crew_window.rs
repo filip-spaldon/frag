@@ -1,6 +1,9 @@
 //! The crew window: one conversation, a line to write, and what is behind `enter` and `c`.
 //! What reaches the crew's process goes out on a thread of its own, so nothing here waits.
 
+#[path = "crew_aside.rs"]
+mod crew_aside;
+use crew_aside::Aside;
 use super::app::{App, Dialog, HerdrNews, Msg, Press, Screen, UsageForm};
 use super::crew_card::{self, Answer};
 use super::crew_changes::Changes;
@@ -78,6 +81,7 @@ pub struct NewCrew {
 
 enum Page {
     Talk,
+    Aside(Aside),
     /// One item in full, or the card. The first row shown, none: the end, also when something is added.
     Detail(Option<Item>, Option<usize>),
     Changes(Box<Changes>, usize),
@@ -87,6 +91,7 @@ enum Page {
 }
 
 struct SlashPopup {
+    wake: Option<Instant>,
     dismissed: bool,
     /// The entry the user went to with the arrows or a click. Without one, enter takes what is typed.
     chosen: Option<String>,
@@ -166,7 +171,7 @@ enum CrewNews {
     /// For the list of an `@`.
     Named(String, u64, Skills),
     Folder(String, u64, Listing),
-    Pasted(String, Result<Pasted>),
+    Pasted(String, bool, Result<Pasted>),
     /// A name a model made for a session that had the title `before`.
     Titled { session: String, before: String, made: Result<String> },
 }
@@ -254,6 +259,7 @@ impl CrewWindow {
 
     /// Something in sight moves: somebody works.
     pub(super) fn moves(&self) -> bool {
+        if let Page::Aside(aside) = &self.page { return aside.busy() || self.runs && self.view.state == State::Works; }
         if let Page::Changes(changes, _) = &self.page { return changes.diff.as_ref().is_some_and(|diff| diff.lines.is_empty()); }
         let task = matches!(self.page, Page::Detail(Some(Item::Task(at)), _) if self.view.tasks.get(at).is_some_and(|task| task.state == TaskState::Works));
         let shown = matches!(self.page, Page::Talk | Page::Detail(Some(_), _) | Page::Roles(Roles { form: None, .. }) | Page::Context(_));
@@ -265,6 +271,7 @@ impl CrewWindow {
 
     /// What was not sent stands in the line again once that is empty. Not while a card waits for a digit.
     fn offer(&mut self) {
+        if matches!(self.page, Page::Aside(_)) { return; }
         if !self.input.text().is_empty() || self.refusing.is_some() || self.mode_picker.is_some() { return; }
         let asks = self.asks().map(|(id, ..)| *id);
         let Some(draft) = self.post.kept.pop_front_if(|draft| asks.is_none() || draft.refuses == asks) else { return };
@@ -360,7 +367,7 @@ impl CrewWindow {
     }
 
     fn names_visible(&self) -> bool {
-        matches!(self.page, Page::Talk) && self.refusing.is_none() && self.mode.is_none() && self.mode_picker.is_none()
+        self.writing() && self.refusing.is_none() && self.mode.is_none() && self.mode_picker.is_none()
             && self.selected.is_none() && !self.slash_visible() && self.names.as_ref().is_some_and(Names::has_list)
     }
 
@@ -543,6 +550,8 @@ impl CrewWindow {
         let moved = |top: usize| if down { top + by } else { top.min(end).saturating_sub(by) };
         match &mut self.page {
             Page::Talk => self.top = Some(moved(self.top.unwrap_or(end))).filter(|top| *top < end),
+            Page::Aside(aside) if aside.listing => aside.step(down, by),
+            Page::Aside(aside) => aside.top = Some(moved(aside.top.unwrap_or(end))).filter(|top| *top < end),
             Page::Detail(_, top) => *top = Some(moved(top.unwrap_or(end))).filter(|top| *top < end),
             Page::Roles(roles) if roles.form.is_some() => {}
             Page::Roles(roles) => {
@@ -584,10 +593,13 @@ impl CrewWindow {
     }
 
     /// The keys that do something now, for the last row.
-    pub(super) fn hints(&self, detach: &str) -> Vec<(String, &'static str, u8)> {
+    pub(super) fn hints(&self, detach: &str, width: usize) -> Vec<(String, &'static str, u8)> {
         let hint = |name: &str, what, rank| (name.to_owned(), what, rank);
         let list = if self.alone { "Close" } else { "List" };
         match &self.page {
+            Page::Aside(aside) if aside.listing => vec![hint("enter", "Open", 0), hint("↑↓", "Move", 1), hint("esc", "Crew", 0)],
+            Page::Aside(aside) => vec![hint("enter", if aside.retry().is_some() && self.input.text().is_empty() { "Retry" } else { "Ask" }, 0),
+                hint("ctrl+s", if width >= 58 { "Send to the crew" } else { "Send" }, 0), hint("ctrl+n", "New", 0), hint("esc", "Crew", 0)],
             Page::Roles(Roles { form: Some(form), .. }) if form.field == Field::Job =>
                 vec![hint("↑↓", "Move", 2), hint("alt+enter", "Newline", 1), hint("enter", "Save", 0), hint("esc", "Back", 0)],
             Page::Roles(roles) if roles.form.is_some() =>
@@ -724,7 +736,7 @@ impl App {
     /// Keeps what the window has not sent, and what the crew has not done, for the next window.
     fn put_away(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
-        let text = window.input.text();
+        let text = if matches!(window.page, Page::Aside(_)) { "" } else { window.input.text() };
         let line = (!text.is_empty()).then(|| Draft { text: text.to_owned(), refuses: window.refusing, literal: window.literal, images: window.images.clone(), texts: window.texts.clone() });
         let post = Post { line, left: true, ..std::mem::take(&mut window.post) };
         self.crew_calls.posts.insert(window.session.clone(), post);
@@ -861,7 +873,7 @@ impl App {
             }
             CrewNews::Named(session, epoch, skills) => if let Some(names) = self.names_of(&session, epoch) { names.skills(skills) },
             CrewNews::Folder(session, epoch, listing) => if let Some(names) = self.names_of(&session, epoch) { names.listed(listing) },
-            CrewNews::Pasted(session, pasted) => self.pasted(&session, pasted),
+            CrewNews::Pasted(session, btw, pasted) => self.pasted(&session, btw, pasted),
             CrewNews::Titled { session, before, made } => {
                 if let Screen::Crew(window) = &mut self.screen && window.session == session { window.naming = false; }
                 match made {
@@ -933,6 +945,9 @@ impl App {
         let mut failed: Option<Msg> = None;
         let mut again = false;
         let fates = window.read(store, self.hosts.as_deref()).and_then(|new| {
+            if let Page::Aside(aside) = &mut window.page {
+                aside.refresh(store, &self.ctx.paths, new)?;
+            }
             again = new;
             window.post.sent.iter().map(|sent| db::fate(&store.conn, sent.id)).collect::<Result<Vec<_>>>()
         });
@@ -963,9 +978,14 @@ impl App {
             },
         }
         window.offer();
+        // An immediately typed /btw must not start a resting Coordinator just to discover commands.
+        let wake = window.slash_visible() && window.can_wake()
+            && window.slash.as_ref().and_then(|s| s.wake).is_some_and(|at| at.elapsed() >= LOOK)
+            && (window.input.text() == "/" || !"/btw".starts_with(window.input.text()));
+        if wake && let Some(slash) = &mut window.slash { slash.wake = None; }
         let session = window.session.clone();
         if failed.is_some() { self.msg = failed; }
-        self.pump_crew(session);
+        if wake { self.send_crew(Some(Command::Wake)); } else { self.pump_crew(session); }
         if again { self.ask_branch(); }
         self.report_crew();
     }
@@ -1000,7 +1020,7 @@ impl App {
 
     /// Whether the keys go into the line of a message, where a paste may come as keys.
     pub(super) fn takes_text(&self) -> bool {
-        self.dialog.is_none() && matches!(&self.screen, Screen::Crew(window) if matches!(window.page, Page::Talk) && window.mode_picker.is_none())
+        self.dialog.is_none() && matches!(&self.screen, Screen::Crew(window) if window.writing() && window.mode_picker.is_none())
     }
 
     /// Whether one key can answer a question now.
@@ -1022,7 +1042,7 @@ impl App {
         if let Page::Roles(Roles { form: Some(form), .. }) = &mut window.page && form.field == Field::Job { return form.paste(text); }
         if let Page::Roles(Roles { name: Some(name), .. }) = &mut window.page { _ = name.input.paste(text); return; }
         // The line is not in sight in another view.
-        if !matches!(window.page, Page::Talk) { return; }
+        if !window.writing() { return; }
         // A terminal pastes nothing when the clipboard holds an image.
         if text.is_empty() { return self.paste_clipboard(); }
         window.paste(text);
@@ -1031,19 +1051,21 @@ impl App {
 
     fn paste_clipboard(&mut self) {
         let Screen::Crew(window) = &self.screen else { return };
+        let btw = matches!(window.page, Page::Aside(_));
         let (session, paths, read) = (window.session.clone(), self.ctx.paths.clone(), self.crew_calls.clipboard.clone());
         self.crew_thread(move || {
             let pasted = read().and_then(|clip| Ok(match clip {
+                Clip::Image(_) if btw => anyhow::bail!("btw takes text only"),
                 Clip::Image(bytes) => Pasted::Image(images::put(&paths, &session, &bytes)?),
                 Clip::Text(text) => Pasted::Text(text),
             }));
-            CrewNews::Pasted(session, pasted)
+            CrewNews::Pasted(session, btw, pasted)
         });
     }
 
-    fn pasted(&mut self, session: &str, pasted: Result<Pasted>) {
+    fn pasted(&mut self, session: &str, btw: bool, pasted: Result<Pasted>) {
         let window = match &mut self.screen {
-            Screen::Crew(window) if window.session == session && matches!(window.page, Page::Talk) => window,
+            Screen::Crew(window) if window.session == session && window.writing() && matches!(window.page, Page::Aside(_)) == btw => window,
             // Nobody sees the line any more. A copy without its message is of no use.
             _ => { if let Ok(Pasted::Image(path)) = pasted { let _ = std::fs::remove_file(path); } return; }
         };
@@ -1091,12 +1113,14 @@ impl App {
             window.names_gen += 1;
             window.names = Some(Names::new(window.names_gen, word.clone()));
         }
-        let live = window.live_names();
+        let btw = matches!(window.page, Page::Aside(_));
+        let live = if btw { Some(Skills::from_protocol(vec![])) } else { window.live_names() };
         let Some(names) = &mut window.names else { return };
         let (epoch, folder) = (names.epoch, names.typed(word, live));
         let (session, cwd) = (window.session.clone(), PathBuf::from(&window.view.cwd));
         let agent = window.view.def.roles.get(COORDINATOR).map_or(crate::model::AgentKind::Claude, |role| role.agent);
-        if new {
+        if new && btw { names.skills(Skills::from_folders(vec![], None)); }
+        if new && !btw {
             let (paths, session, cwd) = (self.ctx.paths.clone(), session.clone(), cwd.clone());
             self.crew_thread(move || CrewNews::Named(session, epoch, commands::discover_skills(&paths, agent, &cwd)));
         }
@@ -1117,16 +1141,17 @@ impl App {
 
     fn sync_slash(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
+        if matches!(window.page, Page::Aside(_)) { return; }
         if window.input.text().is_empty() { window.literal = false; }
         if window.refusing.is_some() || window.literal || !window.input.text().starts_with('/') {
             window.slash = None;
             return;
         }
+        let wake = window.can_wake().then(Instant::now);
         match &mut window.slash {
             Some(slash) => slash.chosen = None,
             slash => {
-                *slash = Some(SlashPopup { dismissed: false, chosen: None });
-                if window.can_wake() { self.send_crew(Some(Command::Wake)); }
+                *slash = Some(SlashPopup { wake, dismissed: false, chosen: None });
             }
         }
     }
@@ -1136,6 +1161,7 @@ impl App {
         if !window.attached(&text).is_empty() { return self.error("a command takes no image: send it with a message".to_owned()); }
         let whole = window.whole(&text);
         match commands::resolve(&whole, window.live()) {
+            Ok(Resolved::Btw(args)) => self.open_aside(&args),
             Ok(Resolved::Window(WindowCommand::Mode)) => {
                 window.clear_line();
                 let at = Mode::ALL.iter().position(|mode| *mode == window.current_mode()).unwrap_or(0);
@@ -1235,6 +1261,7 @@ impl App {
         }
         match &window.page {
             Page::Talk => self.talk_key(k),
+            Page::Aside(_) => self.aside_key(k),
             &Page::Detail(item, _) => match k.code {
                 KeyCode::Esc => window.page = Page::Talk,
                 KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
@@ -1561,6 +1588,7 @@ impl App {
                 }
                 if window.selected.replace(item) == Some(item) { window.open_item(item); }
             }
+            Page::Aside(aside) => if aside.listing && !double { aside.index = at; self.aside_key(enter); },
             Page::Changes(changes, _) => if std::mem::replace(&mut changes.sel, at) == at { self.changes_key(enter); },
             Page::Roles(roles) if roles.form.is_none() && roles.name.is_none() => if roles.sel.click(&crew_roles::names(&rows), at) { self.roles_key(enter); },
             Page::Context(context) => if context.sel.click(&crew_context::names(&window.view), at) { self.context_key(enter); },
@@ -1585,6 +1613,7 @@ impl App {
 
 /// `title · crew · mode` and the folder with its branch; the folder goes first when it is narrow.
 fn head(window: &CrewWindow, paths: &Paths, width: usize) -> Line<'static> {
+    if let Page::Aside(aside) = &window.page { return aside.head(window, width); }
     let mode = window.current_mode();
     let style = if mode == Mode::Bypass { theme::err() } else if window.mode.is_some() { accent() } else { theme::plain() };
     let page: std::borrow::Cow<str> = match window.page {
@@ -1621,7 +1650,8 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     // Some air above the keys.
     let body = if matches!(window.page, Page::Talk) || body.height < AIR { body } else { Rect { height: body.height - 1, ..body } };
     match &window.page {
-        Page::Talk => draw_talk(f, body, window, free),
+        Page::Aside(aside) if aside.listing => aside.draw_list(f, body),
+        Page::Talk | Page::Aside(_) => draw_talk(f, body, window, free),
         &Page::Detail(Some(item), top) => {
             let width = usize::from(body.width).saturating_sub(2);
             let crew_detail::Details { lines, folds, mut now } = crew_detail::details(&window.view, item, (window.word(), window.runs), width, &window.thoughts, &|def| shown_spec(live.models(def.agent), &def.model, &def.effort));
@@ -1687,6 +1717,7 @@ fn draw_text(f: &mut Frame, area: Rect, window: &mut CrewWindow, lines: Vec<Line
     (window.rows, window.height) = (lines.len(), usize::from(area.height));
     let end = window.end();
     let top = &match window.page {
+        Page::Aside(ref aside) => aside.top.map_or(end, |top| top.min(end)),
         Page::Detail(_, top) => top.map_or(end, |top| top.min(end)),
         Page::Changes(_, ref mut top) => { *top = (*top).min(end); *top }
         _ => return,
@@ -1779,6 +1810,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         lines
     } else {
         match (window.mode, window.asks()) {
+            _ if matches!(window.page, Page::Aside(_)) => Vec::new(),
             _ if window.confirms() => crew_talk::marked(" ! ", "bypass: the agents ask for nothing, outside the project too", warn(), width, 2),
             _ if gone => crew_talk::marked(" ! ", "the question is gone: this was not sent", warn(), width, 2),
             (_, Some((id, role, card))) => {
@@ -1792,9 +1824,9 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     };
     let mut keys_ruled = 0;
     if ruled {
-        let kept = window.post.kept.len();
+        let kept = if matches!(window.page, Page::Aside(_)) { 0 } else { window.post.kept.len() };
         if kept > 0 { below.push(Line::styled(format!("   {} not sent: back here once the line is empty", ui::plural(kept, "text", "texts")), dim())); }
-        let asks = window.asks().is_some() && window.mode_picker.is_none() && !window.slash_visible() && !window.names_visible();
+        let asks = window.shows_cards() && window.asks().is_some() && window.mode_picker.is_none() && !window.slash_visible() && !window.names_visible();
         // What is above the line never runs into it.
         if !below.is_empty() {
             below.push(Line::styled("─".repeat(width), theme::line()));
@@ -1814,6 +1846,10 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     f.render_widget(Paragraph::new(Span::styled(prompt, key())), line);
     input.draw(f, Rect { x: line.x + (left as u16).min(line.width), width: line.width.saturating_sub(left as u16), ..line }, free);
 
+    if let Page::Aside(aside) = &window.page {
+        let lines = aside.lines(width.saturating_sub(2));
+        return draw_text(f, talk, window, lines);
+    }
     let word = window.word();
     let waiting = window.post.pending().filter_map(|command| match command {
         Command::Message(text) | Command::RunCommand { typed: Some(text), .. } => Some((text.as_str(), Vec::new())),
@@ -1898,7 +1934,7 @@ fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<
     if max_rows == 0 || !window.slash_visible() { return Default::default(); }
     let menu = window.slash_menu();
     let agent = window.view.def.roles.get(COORDINATOR).map_or("the agent", |role| role.agent.name());
-    let waking = window.is_waking();
+    let waking = window.is_waking() || window.slash.as_ref().is_some_and(|s| s.wake.is_some());
     let notice = match window.live() {
         None if menu.len() < max_rows && waking => Some(format!("loading {agent}'s own commands… · @ lists the skills")),
         // Below the entries, where there is a row left for it.

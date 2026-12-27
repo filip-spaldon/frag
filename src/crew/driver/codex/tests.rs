@@ -1099,6 +1099,69 @@ fn guardian(id: &str, line: &str) -> Value {
         "action":{"type":"command","source":"unifiedExec","command":line,"cwd":"/w/project"}}})
 }
 
+fn review_start(thread: &str, turn: &str, line: &str) -> Value {
+    let mut start = guardian("review", line);
+    start["method"] = json!("item/autoApprovalReview/started");
+    start["params"]["threadId"] = json!(thread);
+    start["params"]["turnId"] = json!(turn);
+    start["params"]["review"] = json!({"status":"inProgress"});
+    start
+}
+
+#[test]
+fn child_crew_tool_is_interrupted_before_the_reviewer_can_approve_it() -> Result<()> {
+    let mut driver = working()?;
+    driver.children.insert("child".into(), "test".into());
+    let mut frame = review_start("child", "c1", "");
+    frame["params"]["action"] = json!({"type":"mcpToolCall","server":"frag-crew","toolName":"crew_report"});
+    driver.frame(frame.clone())?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Refused { reason, .. }) if reason == SUBAGENT_CREW_TOOL));
+    let stop = sent(&mut driver);
+    assert_eq!(stop["method"], "turn/interrupt");
+    assert_eq!(stop["params"], json!({"threadId":"child","turnId":"c1"}));
+    driver.frame(json!({"id":stop["id"],"result":{}}))?;
+    frame["method"] = json!("item/autoApprovalReview/completed");
+    frame["params"]["review"]["status"] = json!("approved");
+    driver.frame(frame)?;
+    assert!(driver.events.is_empty());
+    assert!(!driver.turn.as_ref().unwrap().interrupt);
+    Ok(())
+}
+
+#[test]
+fn root_reviews_stop_their_own_turn_even_while_the_role_is_stopping_or_idle() -> Result<()> {
+    let mut driver = working()?;
+    driver.children.insert("child".into(), "test".into());
+    driver.interrupt()?;
+    assert_eq!(sent(&mut driver)["params"]["turnId"], "turn");
+    for (thread, turn) in [("child", "c1"), ("child", "c2"), ("role-thread", "other")] {
+        driver.events.clear();
+        driver.frame(review_start(thread, turn, "sudo id"))?;
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Refused { .. })));
+        let stop = sent(&mut driver);
+        assert_eq!(stop["method"], "turn/interrupt");
+        assert_eq!(stop["params"], json!({"threadId":thread,"turnId":turn}));
+        driver.frame(json!({"id":stop["id"],"result":{}}))?;
+        if turn == "c1" { finish(&mut driver, "turn", "interrupted")?; }
+        assert!(driver.turn.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn early_root_interrupt_error_waits_for_completion() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(review_start("role-thread", "turn", "sudo id"))?;
+    let stop = sent(&mut driver);
+    driver.frame(json!({"id":stop["id"],"error":{"message":"turn already ended"}}))?;
+    while let Some(event) = driver.poll()? {
+        assert!(!matches!(event, DriverEvent::ProtocolError(_) | DriverEvent::Exited { .. }));
+    }
+    finish(&mut driver, "turn", "completed")?;
+    assert_eq!(sent(&mut driver)["method"], "turn/start");
+    Ok(())
+}
+
 fn card(driver: &mut CodexDriver) -> RequestId {
     let Some(DriverEvent::Request { id, request, escalated: true }) = driver.events.pop_front() else { panic!("no card") };
     assert_eq!(request.cwd, Path::new("/w/project"));
@@ -1195,6 +1258,86 @@ fn two_denials_wait_for_one_answer_each_then_retry_only_the_yes() -> Result<()> 
     driver.turn.as_mut().unwrap().text = "finished".into();
     finish(&mut driver, "again", "completed")?;
     assert_eq!(done(&driver), [("finished", false, false)]);
+    Ok(())
+}
+
+#[test]
+fn stricter_modes_drop_queued_retries_and_unconfirmed_approvals() -> Result<()> {
+    for mode in [Mode::Plan, Mode::Ask, Mode::Edits] {
+        let mut driver = working()?;
+        driver.frame(guardian("r1", "touch ../a"))?;
+        let first = card(&mut driver);
+        driver.frame(guardian("r2", "touch ../b"))?;
+        let second = card(&mut driver);
+        driver.frame(guardian("r3", "touch ../c"))?;
+        let last = card(&mut driver);
+        finish(&mut driver, "turn", "completed")?;
+        driver.decide(&first, Decision::Allow)?;
+        let call = sent(&mut driver);
+        driver.frame(json!({"id":call["id"],"result":{}}))?;
+        driver.decide(&second, Decision::Allow)?;
+        let pending = sent(&mut driver);
+        driver.set_mode(mode)?;
+        driver.decide(&last, Decision::Deny { reason:String::new() })?;
+        driver.frame(json!({"id":pending["id"],"result":{}}))?;
+        assert!(driver.turn.is_none(), "{mode:?} retried a previous yes");
+        assert_eq!(done(&driver), [("", false, false)]);
+        assert_eq!(cancelled(&driver), [second.as_str()]);
+        assert!(!driver.events.iter().any(|e| matches!(e, DriverEvent::Answered { id } if *id == second)));
+    }
+    Ok(())
+}
+
+#[test]
+fn approval_in_flight_has_only_one_card() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(guardian("r1", "touch ../a"))?;
+    let first = card(&mut driver);
+    driver.decide(&first, Decision::Allow)?;
+    let call = sent(&mut driver);
+    driver.frame(guardian("r2", "touch ../a"))?;
+    assert!(requests(&driver).is_empty());
+    driver.frame(json!({"id":call["id"],"result":{}}))?;
+    finish(&mut driver, "turn", "completed")?;
+    assert_eq!(done(&driver), [("", false, false)]);
+    Ok(())
+}
+
+#[test]
+fn approved_child_step_can_be_retried_but_a_second_refusal_is_final() -> Result<()> {
+    let mut driver = working()?;
+    driver.children.insert("child".into(), "test".into());
+    let mut frame = guardian("first", "touch ../a");
+    frame["params"]["threadId"] = json!("child");
+    frame["params"]["turnId"] = json!("c1");
+    driver.frame(frame)?;
+    let id = card(&mut driver);
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"c1"}}}))?;
+    driver.decide(&id, Decision::Allow)?;
+    let call = sent(&mut driver);
+    assert_eq!(call["params"]["threadId"], "child");
+    driver.frame(json!({"id":call["id"],"result":{}}))?;
+    finish(&mut driver, "turn", "completed")?;
+    let again = sent(&mut driver);
+    assert_eq!(again["params"]["threadId"], "role-thread");
+    let note = again["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(note.contains("yourself") && note.contains("subagent") && note.contains("touch ../a"));
+    driver.frame(json!({"id":again["id"],"result":{"turn":{"id":"again"}}}))?;
+    for (thread, turn) in [("role-thread", "again"), ("child", "c2")] {
+        let mut denied = guardian("repeat", "touch ../a");
+        denied["params"]["threadId"] = json!(thread);
+        denied["params"]["turnId"] = json!(turn);
+        driver.frame(denied)?;
+        assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { .. })));
+        assert!(requests(&driver).is_empty());
+    }
+    finish(&mut driver, "again", "completed")?;
+    driver.events.clear();
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"next"}}}))?;
+    let mut next = guardian("fresh", "touch ../a");
+    next["params"]["turnId"] = json!("next");
+    driver.frame(next)?;
+    assert_eq!(requests(&driver).len(), 1);
     Ok(())
 }
 
@@ -1406,9 +1549,72 @@ fn interrupt_during_a_background_wakeup_releases_the_held_end_once() -> Result<(
     driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"wake"}}}))?;
     driver.interrupt()?;
     assert_eq!(cancelled(&driver), [id]);
-    assert_eq!(done(&driver), [("", false, false)]);
+    assert!(done(&driver).is_empty());
     assert_eq!(sent(&mut driver)["params"]["turnId"], "wake");
     finish(&mut driver, "wake", "interrupted")?;
+    assert_eq!(done(&driver), [("", false, false)]);
+    driver.send("next".into())
+}
+
+#[test]
+fn failed_turns_drop_cards_and_unconfirmed_approvals_even_at_quota() -> Result<()> {
+    for code in ["rateLimitExceeded", "other"] {
+        let mut driver = working()?;
+        driver.frame(guardian("r1", "touch ../a"))?;
+        let first = card(&mut driver);
+        driver.frame(guardian("r2", "touch ../b"))?;
+        let second = card(&mut driver);
+        driver.decide(&second, Decision::Allow)?;
+        let call = sent(&mut driver);
+        driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread",
+            "turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":code}}}}))?;
+        assert_eq!(cancelled(&driver), [first, second]);
+        assert_eq!(done(&driver), [("", true, false)]);
+        assert!(driver.events.iter().any(|e| if code == "other" { matches!(e, DriverEvent::ProtocolError(_)) }
+            else { matches!(e, DriverEvent::RateLimited { .. }) }));
+        driver.frame(json!({"id":call["id"],"result":{}}))?;
+        assert!(driver.turn.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn wakeup_cannot_replace_an_empty_answer_or_fail_the_held_turn() -> Result<()> {
+    for code in ["rateLimitExceeded", "other"] {
+        let mut driver = working()?;
+        driver.frame(guardian("r", "touch ../a"))?;
+        let id = card(&mut driver);
+        finish(&mut driver, "turn", "completed")?;
+        driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"wake"}}}))?;
+        driver.frame(json!({"method":"item/agentMessage/delta","params":{"threadId":"role-thread","turnId":"wake","delta":"part"}}))?;
+        let error = json!({"codexErrorInfo":code,"message":"wake failed"});
+        driver.frame(json!({"method":"error","params":{"threadId":"role-thread","turnId":"wake","willRetry":false,"error":error}}))?;
+        driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread",
+            "turn":{"id":"wake","status":"failed","error":error,"items":[{"id":"m","type":"agentMessage","text":"wake answer"}]}}}))?;
+        assert!(!driver.events.iter().any(|e| matches!(e, DriverEvent::Message(_) | DriverEvent::TextDelta(_)
+            | DriverEvent::RateLimited { .. } | DriverEvent::ProtocolError(_))));
+        assert!(done(&driver).is_empty());
+        driver.decide(&id, Decision::Deny { reason:String::new() })?;
+        assert_eq!(done(&driver), [("", false, false)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_wakeup_drops_only_its_own_reviews() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(guardian("r", "touch ../a"))?;
+    let original = card(&mut driver);
+    finish(&mut driver, "turn", "completed")?;
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"wake"}}}))?;
+    driver.events.clear();
+    let mut denied = guardian("wake-review", "touch ../b");
+    denied["params"]["turnId"] = json!("wake");
+    driver.frame(denied)?;
+    let wake = card(&mut driver);
+    finish(&mut driver, "wake", "failed")?;
+    assert_eq!(cancelled(&driver), [wake]);
+    driver.decide(&original, Decision::Deny { reason:String::new() })?;
     assert_eq!(done(&driver), [("", false, false)]);
     Ok(())
 }

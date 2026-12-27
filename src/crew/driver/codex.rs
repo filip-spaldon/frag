@@ -32,6 +32,8 @@ enum Response { Approval, Permissions(Value), Elicitation, Question, Unsupported
 /// A denied action is already over. Unlike a server request, its card can outlive its turn.
 struct Denial {
     thread: String,
+    /// The role turn that owns this review, also for a child thread.
+    owner: Option<String>,
     event: Value,
     what: String,
 }
@@ -45,7 +47,7 @@ struct Reviews {
     ignored: VecDeque<u64>,
     done: Option<(Option<String>, DriverEvent)>,
     /// Steps approved after their turn ended, to retry together once the last card closes.
-    retry: Vec<Value>,
+    retry: Vec<Denial>,
 }
 
 struct Turn {
@@ -57,8 +59,8 @@ struct Turn {
     interrupt: bool,
     /// An internal interrupt continues the same role turn.
     root: Option<String>,
-    /// A stop released the role's answer while a background wakeup was still running.
-    end_sent: bool,
+    /// Exact child actions the user already answered for this continuation.
+    child_retries: Vec<Value>,
     text: String,
     /// It only makes room. Codex names its id not in the reply but in the events.
     room: bool,
@@ -69,7 +71,7 @@ struct Turn {
 
 impl Turn {
     fn new(start: Option<(u64, Instant)>, id: Option<String>) -> Self {
-        Self { start, id, early_ends: BTreeMap::new(), interrupt: false, root: None, end_sent: false,
+        Self { start, id, early_ends: BTreeMap::new(), interrupt: false, root: None, child_retries: Vec::new(),
             text: String::new(), room: false, review: false, inner: None }
     }
 }
@@ -187,9 +189,8 @@ impl CodexDriver {
         let thread = thread.unwrap_or(&self.thread).to_owned();
         let own_turn = thread == self.thread;
         match method {
-            "item/autoApprovalReview/started" | "item/autoApprovalReview/completed" if self.limits["approvalsReviewer"] == "auto_review" => {
-                self.auto_review(params, method.ends_with("/started"))?;
-            }
+            "item/autoApprovalReview/started" => self.auto_review(params, true)?,
+            "item/autoApprovalReview/completed" if self.limits["approvalsReviewer"] == "auto_review" => self.auto_review(params, false)?,
             "turn/started" if own_turn => {
                 let Some(id) = nonempty(&params["turn"]["id"]) else {
                     return self.protocol_error("Codex omitted the turn id");
@@ -231,7 +232,7 @@ impl CodexDriver {
                     self.remember_turn(thread, id.to_owned())?;
                 }
             }
-            "item/agentMessage/delta" | "item/plan/delta" if own_turn => {
+            "item/agentMessage/delta" | "item/plan/delta" if own_turn && self.reviews.done.is_none() => {
                 if let Some(text) = nonempty(&params["delta"]) { self.events.push_back(DriverEvent::TextDelta(text.into())); }
             }
             "item/commandExecution/outputDelta" => {
@@ -255,7 +256,7 @@ impl CodexDriver {
             "account/rateLimits/updated" => self.quota = params["rateLimits"].clone(),
             // The end of the turn says it again.
             "error" if limited(&params["error"]) => {}
-            "error" if params["willRetry"] != true => {
+            "error" if params["willRetry"] != true && self.reviews.done.is_none() => {
                 if let Some(message) = nonempty(&params["error"]["message"]) {
                     self.events.push_back(DriverEvent::ProtocolError(message.into()));
                 }
@@ -309,8 +310,8 @@ impl CodexDriver {
             // A review takes no words, and the turn may have ended. The refusal holds without them.
             Ok(())
         } else if self.control.remove(&id) {
-            // A review may have had no reviewer yet, or no longer one. Its end is waited for in any case.
-            if !frame["error"].is_null() && !self.turn.as_ref().is_none_or(|turn| turn.review) {
+            // An internal stop can race the end of the turn. Its completion still has a deadline.
+            if !frame["error"].is_null() && self.turn.as_ref().is_some_and(|turn| !turn.review && turn.root.is_none()) {
                 return self.protocol_error(nonempty(&frame["error"]["message"]).unwrap_or("Codex rejected interrupt"));
             }
             Ok(())
@@ -372,17 +373,20 @@ impl CodexDriver {
             if pending.thread != thread { self.answer(&pending, false)?; }
             self.events.push_back(DriverEvent::PermissionCancelled { id });
         }
-        if turn.end_sent {
-            self.events.push_back(DriverEvent::BackgroundChanged);
-            return Ok(());
-        }
-        if frame["status"] == "failed" && limited(&frame["error"]) {
-            let now = chrono::Utc::now().timestamp();
-            let resets_at = limits::exhausted(&self.quota).filter(|at| *at > now);
-            self.events.push_back(DriverEvent::RateLimited { resets_at });
-        } else if frame["status"] == "failed" {
-            let error = nonempty(&frame["error"]["message"]).unwrap_or("Codex turn failed");
-            self.events.push_back(DriverEvent::ProtocolError(error.into()));
+        if frame["status"] == "failed" {
+            if self.reviews.done.is_some() {
+                self.cancel_reviews(|card| card.owner == turn.id);
+            } else {
+                self.cancel_reviews(|_| true);
+                if limited(&frame["error"]) {
+                    let now = chrono::Utc::now().timestamp();
+                    let resets_at = limits::exhausted(&self.quota).filter(|at| *at > now);
+                    self.events.push_back(DriverEvent::RateLimited { resets_at });
+                } else {
+                    let error = nonempty(&frame["error"]["message"]).unwrap_or("Codex turn failed");
+                    self.events.push_back(DriverEvent::ProtocolError(error.into()));
+                }
+            }
         }
         if let Some(line) = turn.root && frame["status"] != "failed" {
             self.continue_turn(format!("Running as root is never allowed here. Do not try another way. Write the exact command in your result. \
@@ -440,7 +444,7 @@ impl CodexDriver {
                     return self.protocol_error("Codex spawned a subagent with agents.enabled=false");
                 }
             }
-            "agentMessage" | "plan" if ended && thread == self.thread => {
+            "agentMessage" | "plan" if ended && thread == self.thread && self.reviews.done.is_none() => {
                 if let Some(text) = nonempty(&item["text"]) {
                     if kind == "agentMessage" && let Some(turn) = &mut self.turn {
                         turn.text = text.into();
@@ -523,21 +527,28 @@ impl CodexDriver {
     fn auto_review(&mut self, params: &Value, started: bool) -> Result<()> {
         let Some(thread) = nonempty(&params["threadId"]) else { return Ok(()) };
         let turn = nonempty(&params["turnId"]);
-        if !self.is_open(thread, turn) { return Ok(()); }
+        let open = self.is_open(thread, turn);
+        let status = strings(&params["review"]["status"]);
+        if !started && (!open || matches!(status, "approved" | "aborted")) { return Ok(()); }
         let action = &params["action"];
         let line = review_command(action);
-        let status = strings(&params["review"]["status"]);
-        if !started && matches!(status, "approved" | "aborted") { return Ok(()); }
-        if let Some(line) = &line && starts_root(line) {
+        let crew_tool = thread != self.thread && action["server"] == "frag-crew";
+        let root = line.as_deref().is_some_and(starts_root);
+        // A child can still run when the role is stopping, between turns or already in a new mode.
+        if started && (crew_tool || root) && (thread != self.thread || !open) && let Some(id) = turn {
+            let call = self.rpc.request("turn/interrupt", json!({"threadId":thread,"turnId":id}))?;
+            remember(&mut self.reviews.ignored, call);
+        }
+        if crew_tool {
+            self.events.push_back(DriverEvent::Refused { what: action.to_string(), reason: SUBAGENT_CREW_TOOL.into() });
+            return Ok(());
+        }
+        if root && let Some(line) = line {
             self.events.push_back(DriverEvent::Refused { what: line.clone(), reason: "Running as root is never allowed here".into() });
-            if started {
-                if thread != self.thread && let Some(id) = turn {
-                    let call = self.rpc.request("turn/interrupt", json!({"threadId":thread,"turnId":id}))?;
-                    remember(&mut self.reviews.ignored, call);
-                }
-                if let Some(open) = &mut self.turn {
-                    open.root = Some(line.clone());
-                    if open.id.is_none() && thread == self.thread { open.id = turn.map(str::to_owned); }
+            if started && open {
+                if let Some(active) = &mut self.turn {
+                    active.root = Some(line);
+                    if active.id.is_none() && thread == self.thread { active.id = turn.map(str::to_owned); }
                 }
                 self.stop_turn()?;
             }
@@ -560,12 +571,16 @@ impl CodexDriver {
             OwnedKind::Edit(paths) => paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(", "),
             _ => action.to_string(),
         };
-        if thread != self.thread && action["server"] == "frag-crew" {
-            self.events.push_back(DriverEvent::Refused { what, reason: SUBAGENT_CREW_TOOL.into() });
+        // A child's approval cannot be transferred to another thread. A second denial stands.
+        if self.turn.as_ref().is_some_and(|turn| turn.child_retries.contains(&event["action"])) {
+            let reason = format!("Codex refused the approved subagent step again: {}", rationale.unwrap_or("no reason given"));
+            self.events.push_back(DriverEvent::Refused { what, reason });
             return Ok(());
         }
-        // Keep one card for a repeated action, with the most recent event to send back.
-        if let Some(card) = self.reviews.cards.values_mut().find(|card| card.thread == thread && card.event["action"] == event["action"]) {
+        // Keep one card for a repeated action, with the most recent event until the answer goes out.
+        let same = |card: &Denial| card.thread == thread && card.event["action"] == event["action"];
+        if self.reviews.approving.values().any(|(_, card, _)| same(card)) { return Ok(()); }
+        if let Some(card) = self.reviews.cards.values_mut().find(|card| same(card)) {
             card.event = event;
             return Ok(());
         }
@@ -579,7 +594,8 @@ impl CodexDriver {
         self.reviews.next += 1;
         // Server request keys are JSON strings or numbers.
         let id = format!("guardian:{}", self.reviews.next);
-        self.reviews.cards.insert(id.clone(), Denial { thread: thread.into(), event, what });
+        let owner = self.turn.as_ref().and_then(|turn| turn.id.clone());
+        self.reviews.cards.insert(id.clone(), Denial { thread: thread.into(), owner, event, what });
         self.events.push_back(DriverEvent::Request { id, request, escalated: true });
         Ok(())
     }
@@ -607,7 +623,7 @@ impl CodexDriver {
         } else {
             self.events.push_back(DriverEvent::Answered { id });
             if !self.is_open(&card.thread, nonempty(&card.event["turn_id"])) {
-                self.reviews.retry.push(json!({"threadId":card.thread,"action":card.event["action"]}));
+                self.reviews.retry.push(card);
             }
         }
         self.finish_reviews()
@@ -620,7 +636,16 @@ impl CodexDriver {
         if retry.is_empty() {
             self.events.push_back(done);
         } else {
-            self.continue_turn(format!("The user allowed exactly the following steps once. Complete them and finish your answer. Steps: {}", json!(retry)))?;
+            let mut note = "The user allowed exactly the following steps once.".to_string();
+            if retry.iter().any(|card| card.thread != self.thread) {
+                note.push_str(" Do the subagent steps yourself or through a subagent. If Codex refuses again, report that and do not retry.");
+            }
+            let steps = Value::Array(retry.iter().map(|card| json!({"threadId":card.thread,"action":card.event["action"]})).collect());
+            self.continue_turn(format!("{note} Complete them and finish your answer. Steps: {steps}"))?;
+            if let Some(turn) = &mut self.turn {
+                turn.child_retries = retry.into_iter().filter(|card| card.thread != self.thread)
+                    .map(|mut card| card.event["action"].take()).collect();
+            }
         }
         Ok(())
     }
@@ -630,19 +655,24 @@ impl CodexDriver {
         self.input(Vec::new(), crate::noise::crew_note(&note))
     }
 
-    fn cancel_reviews(&mut self) {
-        for id in std::mem::take(&mut self.reviews.cards).into_keys() {
-            self.events.push_back(DriverEvent::PermissionCancelled { id });
-        }
-        for (call, (id, _, _)) in std::mem::take(&mut self.reviews.approving) {
+    fn cancel_approvals(&mut self, cancel: impl Fn(&Denial) -> bool) {
+        // Codex has no revoke RPC. Withdraw unconfirmed answers locally and ignore late replies.
+        self.reviews.approving.retain(|&call, (id, card, _)| {
+            if !cancel(card) { return true; }
             remember(&mut self.reviews.ignored, call);
-            self.events.push_back(DriverEvent::PermissionCancelled { id });
-        }
-        self.reviews.retry.clear();
-        if let Some((_, done)) = self.reviews.done.take() {
-            if let Some(turn) = &mut self.turn { turn.end_sent = true; }
-            self.events.push_back(done);
-        }
+            self.events.push_back(DriverEvent::PermissionCancelled { id: id.clone() });
+            false
+        });
+        self.reviews.retry.retain(|card| !cancel(card));
+    }
+
+    fn cancel_reviews(&mut self, cancel: impl Fn(&Denial) -> bool) {
+        self.reviews.cards.retain(|id, card| {
+            if !cancel(card) { return true; }
+            self.events.push_back(DriverEvent::PermissionCancelled { id: id.clone() });
+            false
+        });
+        self.cancel_approvals(cancel);
     }
 
     fn stop_turn(&mut self) -> Result<()> {
@@ -888,7 +918,9 @@ impl Driver for CodexDriver {
     }
 
     fn interrupt(&mut self) -> Result<()> {
-        self.cancel_reviews();
+        self.cancel_reviews(|_| true);
+        // A stopped wakeup must finish before the runner can start the next turn.
+        self.finish_reviews()?;
         if let Some(turn) = &mut self.turn { turn.root = None; }
         self.stop_turn()
     }
@@ -921,7 +953,12 @@ impl Driver for CodexDriver {
     }
 
     fn set_mode(&mut self, mode: Mode) -> Result<Applied> {
+        let stricter = mode.freedom() < self.mode.freedom();
         self.mode = mode;
+        if stricter {
+            self.cancel_approvals(|_| true);
+            self.finish_reviews()?;
+        }
         if self.leaves_bypass() { return Ok(Applied::Restart); }
         let waits = (self.turn.is_some() || self.reviews.done.is_some()) && role_mode(mode, self.access) != self.limits;
         Ok(if waits { Applied::NextTurn } else { Applied::Now })
@@ -1010,7 +1047,7 @@ impl Driver for CodexDriver {
     }
 
     fn shutdown(mut self: Box<Self>) -> Result<()> {
-        self.cancel_reviews();
+        self.cancel_reviews(|_| true);
         self.rpc.child.shutdown()
     }
 }

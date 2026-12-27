@@ -318,6 +318,7 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
     // Before the records of what ended are dropped.
     keep_answered(store)?;
     for id in gone {
+        ended(store, &id, now_ms())?;
         private_start::ended(store, &id, now_ms())?;
         forget(store, &id)?;
     }
@@ -341,7 +342,9 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
             // Only herdr sees which session a pane runs; `link` below guesses.
             if let Place::Tab(PaneAgent { native_id: Some(native), .. }) = &r.place {
                 private_start::found(store, &start.id, native)?;
-                store.conn.execute("UPDATE starts SET native_id=?2 WHERE id=?1", params![start.id, native])?;
+                // The user may have gone to another session in the agent itself.
+                store.conn.execute("UPDATE starts SET native_id=?2, session_id=COALESCE(?3, session_id) WHERE id=?1",
+                    params![start.id, native, of_native(store, start.agent, native)?])?;
             }
         }
     }
@@ -356,6 +359,42 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
     // A tab of an unknown session counts only when frag opened it.
     running.retain(|r| r.session.is_some() || r.started_at.is_some() || matches!(r.place, Place::Host(_)));
     Ok(running)
+}
+
+/// The agent of `start` is gone and its files are read: finds the session of one that started without any, by the
+/// rules of `link`, before nothing knows the start.
+pub(crate) fn ended(store: &Store, id: &str, at: i64) -> Result<()> {
+    let records: Vec<Start> = starts(store)?.into_iter().map(|(start, _)| start).collect();
+    let waits = |s: &Start| s.session.is_none() && s.native.is_none();
+    if let Some(start) = records.iter().find(|s| s.id == id && waits(s)) {
+        let mut mine = appeared(store, start, at)?;
+        mine.retain(|(native, session)| !records.iter().any(|s| s.agent == start.agent
+            && (s.native.as_ref() == Some(native) || s.session.as_ref() == Some(session))));
+        if let [(native, session)] = mine.as_slice() {
+            let mut of_others = false;
+            for other in records.iter().filter(|s| s.id != id && s.agent == start.agent && waits(s)) {
+                of_others |= appeared(store, other, at)?.iter().any(|(n, _)| n == native);
+            }
+            if !of_others {
+                store.conn.execute("UPDATE starts SET native_id=?2, session_id=?3 WHERE id=?1", params![id, native, session])?;
+            }
+        }
+    }
+    keep_answered(store)
+}
+
+/// The native sessions, with their sessions, that began in the folder of a start after it and until `until`, and that no
+/// link explains.
+fn appeared(store: &Store, start: &Start, until: i64) -> Result<Vec<(String, String)>> {
+    let mut query = store.conn.prepare(
+        "SELECT native_id, session_id FROM segments g
+         WHERE agent=?1 AND session_id IS NOT NULL AND COALESCE(started_at, last_activity_at, 0) BETWEEN ?2 AND ?3
+         AND NOT EXISTS (SELECT 1 FROM agent_links l WHERE l.agent=g.agent AND l.native_id=g.native_id)")?;
+    let rows = query.query_map(params![start.agent.as_str(), start.started_at - CLOCK_SLACK_MS, until], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut found: Vec<(String, String)> = rows.collect::<rusqlite::Result<_>>()?;
+    let here: HashSet<String> = natives_in(store, start.agent, &start.cwd)?.into_iter().collect();
+    found.retain(|(native, _)| here.contains(native) && !start.before.contains(native));
+    Ok(found)
 }
 
 /// A session the user opened from frag stays in the list, however little was said in it.
@@ -399,24 +438,10 @@ fn link(store: &Store, running: &mut [Running], mine: &[Option<&Start>], records
         .map(|s| (s, None));
     let mut found: Vec<(&Start, Option<usize>, String)> = Vec::new();
     for (start, entry) in entries.chain(others) {
-        let mut query = store.conn.prepare(
-            "SELECT native_id, session_id FROM segments g
-             WHERE agent=?1 AND session_id IS NOT NULL AND COALESCE(started_at, last_activity_at, 0) >= ?2
-             AND NOT EXISTS (SELECT 1 FROM agent_links l WHERE l.agent=g.agent AND l.native_id=g.native_id)")?;
-        let rows = query.query_map(params![start.agent.as_str(), start.started_at - CLOCK_SLACK_MS],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-        let here: HashSet<String> = natives_in(store, start.agent, &start.cwd)?.into_iter().collect();
-        let mut new = Vec::new();
-        for row in rows {
-            let (native, session) = row?;
-            if here.contains(&native) && !start.before.contains(&native) && !taken.contains(native.as_str())
-                && !owned.contains(&(start.agent, session.as_str()))
-            {
-                new.push(native);
-            }
-        }
+        let mut new = appeared(store, start, i64::MAX)?;
+        new.retain(|(native, session)| !taken.contains(native.as_str()) && !owned.contains(&(start.agent, session.as_str())));
         if new.len() == 1 {
-            found.extend(new.pop().map(|native| (start, entry, native)));
+            found.extend(new.pop().map(|(native, _)| (start, entry, native)));
         }
     }
     drop((taken, owned));
@@ -665,6 +690,47 @@ pub(crate) mod tests {
         assert_eq!([hidden(&ids[0]), hidden(&ids[1]), hidden(&ids[2])], [None, Some("subagent".into()), Some("no-reply".into())]);
         store.refresh_hidden(&ids[0]).unwrap();
         assert_eq!(hidden(&ids[0]), None);
+    }
+
+    #[test]
+    fn a_short_session_is_found_when_its_agent_has_ended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("hosts");
+        let short = |store: &Store, id: &str, at| {
+            let sid = native(store, AgentKind::Codex, id, tmp.path(), at);
+            store.conn.execute("UPDATE sessions SET hidden='no-reply' WHERE id=?1", [&sid]).unwrap();
+            sid
+        };
+        let start = |store: &Store, id: &str| recorded(store, &info(id, None, AgentKind::Codex, tmp.path()));
+        let shown = |store: &Store, sid: &str| store.session(sid).unwrap().hidden.is_none();
+
+        // Its host reads the files last. What came later, from the user's own terminal, is not it.
+        let store = Store::open_in_memory().unwrap();
+        start(&store, "h1");
+        let (mine, later) = (short(&store, "n1", 20_000), short(&store, "n2", 40_000));
+        ended(&store, "h1", 30_000).unwrap();
+        assert!(shown(&store, &mine) && !shown(&store, &later));
+
+        // Nobody looked before it was gone.
+        let store = Store::open_in_memory().unwrap();
+        start(&store, "h1");
+        store.conn.execute("UPDATE starts SET recorded_at=0", []).unwrap();
+        let mine = short(&store, "n1", 20_000);
+        collect(&store, Some(&dir), None).unwrap();
+        assert!(shown(&store, &mine) && starts(&store).unwrap().is_empty());
+
+        // Two sessions for one start, or two starts for one session, are no guess.
+        let store = Store::open_in_memory().unwrap();
+        start(&store, "h1");
+        let both = [short(&store, "n1", 20_000), short(&store, "n2", 21_000)];
+        ended(&store, "h1", 30_000).unwrap();
+        assert!(both.iter().all(|sid| !shown(&store, sid)));
+        let store = Store::open_in_memory().unwrap();
+        start(&store, "h1");
+        start(&store, "h2");
+        let one = short(&store, "n1", 20_000);
+        ended(&store, "h1", 30_000).unwrap();
+        assert!(!shown(&store, &one));
     }
 
     /// A herdr tab frag opened for a new session, without a native session yet.

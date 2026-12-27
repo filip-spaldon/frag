@@ -10,6 +10,7 @@ use crate::teammate::{self, Teammate};
 use crate::{launch, noise, private_start, running, setup, sync, workspace};
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -64,18 +65,29 @@ pub fn by_id(paths: &Paths, store: &Store, session: &str, agent: AgentKind, nati
 
 fn find(paths: &Paths, store: &Store, session: &str, agent: AgentKind, native: Option<&str>) -> Result<Option<Native>> {
     let sql = format!(
-        "SELECT g.transcript_path, g.native_id, g.cwd, g.turns, g.last_activity_at,
-                EXISTS (SELECT 1 FROM segments o WHERE o.session_id=g.session_id AND o.id<>g.id AND (o.agent<>g.agent OR {1}<>{0})
-                        AND COALESCE(o.last_activity_at, o.started_at, 0) > COALESCE(g.last_activity_at, g.started_at, 0))
-         FROM segments g WHERE g.session_id=?1 AND g.agent=?2 AND CASE WHEN ?3 IS NULL THEN NOT {0} ELSE g.native_id=?3 END
-         ORDER BY g.position DESC LIMIT 1", made_by_crew("g"), made_by_crew("o"));
+        "SELECT g.transcript_path, g.native_id, g.cwd, g.turns, g.last_activity_at
+         FROM segments g WHERE g.session_id=?1 AND g.agent=?2 AND CASE WHEN ?3 IS NULL THEN NOT {} ELSE g.native_id=?3 END
+         ORDER BY g.position DESC LIMIT 1", made_by_crew("g"));
     let row: Option<(String, Native)> = store.conn.query_row(&sql, params![session, agent.as_str(), native], |r| Ok((r.get(0)?, Native {
-        native_id: r.get(1)?, cwd: r.get(2)?, turns: r.get(3)?, last_activity_at: r.get(4)?, news: r.get(5)?, foreign: false,
+        native_id: r.get(1)?, cwd: r.get(2)?, turns: r.get(3)?, last_activity_at: r.get(4)?, news: false, foreign: false,
     }))).optional()?;
-    Ok(row.filter(|(file, _)| Path::new(file).exists()).map(|(file, mut native)| {
-        native.foreign = !crate::homes::in_account(paths, agent, Path::new(&file));
-        native
-    }))
+    let Some((file, mut native)) = row.filter(|(file, _)| Path::new(file).exists()) else { return Ok(None) };
+    native.foreign = !crate::homes::in_account(paths, agent, Path::new(&file));
+    // What a handoff takes as new (`handoff::read`); the time of a segment also counts records without a message.
+    let own = segment_id(agent, &native.native_id);
+    let (since, since_ts) = last_item(store, &own)?;
+    native.news = store.conn.query_row(&format!(
+        "SELECT EXISTS (SELECT 1 FROM segments g JOIN segments o ON o.session_id=g.session_id AND o.id<>g.id AND (o.agent<>g.agent OR {}<>{})
+             JOIN items i ON i.segment_id=o.id
+             WHERE g.id=?1 AND i.kind IN ('user','assistant','tool','compact_summary')
+               AND CASE WHEN i.ts IS NULL OR ?3 IS NULL THEN i.id>?2 ELSE i.ts>?3 END)", made_by_crew("o"), made_by_crew("g")),
+        params![own, since, since_ts], |r| r.get(0))?;
+    Ok(Some(native))
+}
+
+/// The last item of a segment: its id for what has no time, and its time.
+fn last_item(store: &Store, segment: &str) -> Result<(i64, Option<i64>)> {
+    Ok(store.conn.query_row("SELECT COALESCE(MAX(id), 0), MAX(ts) FROM items WHERE segment_id=?1", [segment], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
 /// Reads only: the link is stored by `run`, so a plan that is not run leaves nothing.
@@ -196,6 +208,11 @@ impl OpenPlan {
             OpenKind::New { .. } => None,
         }
     }
+
+    /// Whether the agent gets a first message, as `assemble` puts it into the arguments.
+    fn has_message(&self) -> bool {
+        self.args.iter().filter_map(|arg| arg.to_str()).any(|arg| arg == "--" || arg.starts_with("--prompt-interactive="))
+    }
 }
 
 /// What a start finds stored when its agent runs: the user's copy of a teammate's session, the
@@ -228,11 +245,9 @@ pub fn link_line(link: &str) -> String { noise::handoff_line(link) }
 fn new_link() -> String { uuid::Uuid::new_v4().simple().to_string()[..8].to_string() }
 
 fn add_link(store: &Store, link: &str, session: &str, agent: AgentKind, native: Option<&str>, resumed: bool) -> Result<()> {
-    // The receiving agent's last turn: its time, and its id for what has no time.
-    let (since, since_ts): (i64, Option<i64>) = match native.filter(|_| resumed) {
-        Some(native) => store.conn.query_row(
-            "SELECT COALESCE(MAX(id), 0), MAX(ts) FROM items WHERE segment_id=?1",
-            [segment_id(agent, native)], |r| Ok((r.get(0)?, r.get(1)?)))?,
+    // The receiving agent's last turn.
+    let (since, since_ts) = match native.filter(|_| resumed) {
+        Some(native) => last_item(store, &segment_id(agent, native))?,
         None => (0, None),
     };
     store.conn.execute(
@@ -277,6 +292,8 @@ pub struct TabRequest {
     label: String,
     /// Panes frag opened for this session and agent.
     panes: Vec<String>,
+    /// The agent's native sessions of other sessions: a pane that runs one of them left this session.
+    elsewhere: HashSet<String>,
 }
 
 pub enum Found {
@@ -290,7 +307,7 @@ impl TabRequest {
         let plan = &self.plan;
         let has_it = |a: &PaneAgent| {
             a.agent.is_none_or(|agent| agent == plan.agent)
-                && (self.panes.contains(&a.pane) || (plan.native_id().is_some() && a.native_id.as_deref() == plan.native_id()))
+                && (self.panes.contains(&a.pane) && !a.native_id.as_ref().is_some_and(|native| self.elsewhere.contains(native)) || (plan.native_id().is_some() && a.native_id.as_deref() == plan.native_id()))
         };
         // Asked first: without an answer nothing is started.
         if let Some(tab) = herdr.agents()?.into_iter().find(|a| has_it(a)) {
@@ -317,15 +334,19 @@ pub fn prepare(paths: &Paths, store: &Store, plan: &OpenPlan, herdr: bool) -> Re
     let (before, started_at) = (running::natives_in(store, plan.agent, &plan.cwd)?, now_ms());
     let mut private = None;
     let request = if herdr {
-        let panes = match &plan.session {
+        let panes: Vec<String> = match &plan.session {
             Some(sid) => running::tab_starts(store, sid, plan.agent)?.into_iter().map(|s| s.id).collect(),
             None => Vec::new(),
+        };
+        let elsewhere = if panes.is_empty() { HashSet::new() } else {
+            store.conn.prepare("SELECT native_id FROM segments WHERE agent=?1 AND session_id<>?2")?
+                .query_map(params![plan.agent.as_str(), plan.session], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         let id = plan.session.as_deref().or(plan.native_id()).map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_string);
         let label = crate::herdr::tab_label(&title(store, plan)?);
         // Stored first: the agent asks for its handoff as soon as it runs.
         private = store_start(paths, store, plan, &before, started_at)?;
-        Some(TabRequest { paths: paths.clone(), plan: plan.clone(), name: running::tab_name(&id, plan.agent), label, panes })
+        Some(TabRequest { paths: paths.clone(), plan: plan.clone(), name: running::tab_name(&id, plan.agent), label, panes, elsewhere })
     } else {
         None
     };
@@ -350,6 +371,9 @@ pub fn finish(paths: &Paths, store: &Store, cfg: &Config, prepared: Prepared, fo
         }
         Some(Ok(Found::Running(tab))) => {
             drop_start(store, plan, prepared.private.as_ref())?;
+            if plan.has_message() {
+                bail!("{} already runs this session in a herdr tab. Your message was not sent: write it there", plan.agent.name());
+            }
             return Ok(Launched::Tab(tab));
         }
         Some(Ok(Found::Started(Started::Tab(tab)))) => {
@@ -543,6 +567,7 @@ mod tests {
             let segment = self.store.upsert_segment(&SegmentUpsert {
                 agent, native_id: id, transcript_path: &file.to_string_lossy(), cwd: &self.folder(), meta: &meta,
             }).unwrap();
+            self.item(agent, id, at);
             match session {
                 Some(sid) => {
                     self.store.attach_segment(&segment, sid).unwrap();
@@ -554,6 +579,13 @@ mod tests {
 
         fn plan(&self, session: Option<&str>, agent: AgentKind, message: Option<&str>, news: bool) -> Result<OpenPlan> {
             plan(&self.paths, &self.store, session, agent, self.dir.path(), message, news)
+        }
+
+        /// Something the agent said at `at`.
+        fn item(&self, agent: AgentKind, id: &str, at: i64) {
+            self.store.insert_items(&segment_id(agent, id), &[crate::model::ParsedItem {
+                source_ref: format!("at {at}"), kind: crate::model::ItemKind::Assistant, text: Some(format!("said at {at}")), tool: None, ts: Some(at), starts_turn: false,
+            }]).unwrap();
         }
 
         fn links(&self) -> i64 {
@@ -794,6 +826,23 @@ mod tests {
     }
 
     #[test]
+    fn a_record_without_a_message_hides_no_news() {
+        let fx = Fx::new();
+        let sid = fx.native(None, AgentKind::Codex, OLD, 10);
+        fx.native(Some(&sid), AgentKind::Claude, NEW, 20);
+        let seen = |agent, id: &str, at| {
+            let meta = SegmentMeta { last_activity_at: Some(at), ..Default::default() };
+            fx.store.upsert_segment(&SegmentUpsert { agent, native_id: id, transcript_path: &fx.file(agent, id).to_string_lossy(), cwd: &fx.folder(), meta: &meta }).unwrap();
+        };
+        let news = |agent| current(&fx.paths, &fx.store, &sid, agent).unwrap().unwrap().news;
+        // Codex counted its tokens after Claude had worked, and Claude wrote down a title.
+        seen(AgentKind::Codex, OLD, 30);
+        assert!(news(AgentKind::Codex));
+        seen(AgentKind::Claude, NEW, 40);
+        assert!(!news(AgentKind::Claude), "no message, so nothing new either");
+    }
+
+    #[test]
     fn current_native_session_is_the_newest_segment_of_the_agent() {
         let fx = Fx::new();
         let sid = fx.native(None, AgentKind::Claude, OLD, 10);
@@ -970,6 +1019,38 @@ mod tests {
         let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
         assert!(matches!(launch_in(&fx, &stub, &p, &Default::default()).unwrap(),
             Launched::Tab(pane) if pane.pane == "w1:p2"));
+    }
+
+    #[test]
+    fn a_tab_that_went_on_with_another_session_is_not_this_one() {
+        for message in [None, Some("go")] {
+            let (fx, sid, stub, name) = herdr_fx();
+            let other = fx.native(None, AgentKind::Claude, NEW, 20);
+            running::record(&fx.store, &running::Start {
+                id: "w1:p7".into(), session: Some(sid.clone()), agent: AgentKind::Claude, native: Some(OLD.into()),
+                cwd: fx.dir.path().into(), tab: Some("w1:t7".into()), before: Vec::new(), workspace: "personal".into(),
+                started_at: 1, process: None,
+            }).unwrap();
+            // The user opened the other one in the agent itself.
+            stub.list(&[(7, &name, "idle", Some(NEW))]);
+            let p = fx.plan(Some(&sid), AgentKind::Claude, message, false).unwrap();
+            assert!(matches!(launch_in(&fx, &stub, &p, &Default::default()).unwrap(), Launched::Tab(pane) if pane.pane == "w1:p2"));
+            // Once frag has asked herdr, its record says so too.
+            let tabs = running::Tabs { list: stub.herdr().agents().unwrap(), asked_at: 0 };
+            running::collect(&fx.store, None, Some(&tabs)).unwrap();
+            let of = |session: &str| running::tab_starts(&fx.store, session, AgentKind::Claude).unwrap().iter().any(|s| s.id == "w1:p7");
+            assert!(of(&other) && !of(&sid));
+        }
+    }
+
+    #[test]
+    fn a_message_for_a_session_that_runs_already_is_not_dropped() {
+        let (fx, sid, stub, name) = herdr_fx();
+        stub.list(&[(7, &name, "idle", Some(OLD))]);
+        let p = fx.plan(Some(&sid), AgentKind::Claude, Some("go"), false).unwrap();
+        let err = launch_in(&fx, &stub, &p, &Default::default()).err().unwrap().to_string();
+        assert_eq!(err, "Claude already runs this session in a herdr tab. Your message was not sent: write it there");
+        assert_eq!((stub.calls().len(), fx.links()), (1, 0));
     }
 
     #[test]

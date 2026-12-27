@@ -422,10 +422,12 @@ fn show(host: &mut Host, screen: &mut Screen, chunk: &[u8], input: &mut WriteQue
     asked
 }
 
-/// Like `sync`, after the end of a private start is stored.
+/// Like `sync`, after the end of a private start is stored. Then the start is matched with what it wrote.
 fn sync_ended(paths: &Paths, id: &str, ended_at: i64) -> Result<()> {
-    crate::private_start::ended(&Store::open(&paths.db)?, id, ended_at)?;
-    sync(paths)
+    let store = Store::open(&paths.db)?;
+    crate::private_start::ended(&store, id, ended_at)?;
+    sync(paths)?;
+    crate::running::ended(&store, id, ended_at)
 }
 
 /// Brings the session the agent just ended into frag's index.
@@ -452,6 +454,27 @@ pub(crate) mod tests {
             assert!(Instant::now() < end, "still waiting for: {what}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_short_session_is_shown_when_only_its_host_saw_it() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        paths.ensure().unwrap();
+        let store = Store::open(&paths.db).unwrap();
+        store.set_index_since(0).unwrap();
+        crate::running::tests::recorded(&store, &crate::running::tests::info("h1", None, AgentKind::Codex, home.path()));
+        let id = "01a23683-9665-7993-8416-c6c3be934024";
+        let folder = crate::homes::transcript_folders(&paths, AgentKind::Codex)[0].join("2026/12/02");
+        std::fs::create_dir_all(&folder).unwrap();
+        let says = |n: i32, role: &str, kind: &str, text: &str| serde_json::json!({"timestamp": format!("2026-12-02T11:28:{n}.000Z"), "ordinal": n, "type": "response_item",
+            "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}});
+        let lines = [serde_json::json!({"timestamp": "2026-12-02T11:28:43.000Z", "ordinal": 0, "type": "session_meta", "payload": {"id": id, "cwd": home.path(), "source": "cli"}}),
+            says(44, "user", "input_text", "What is the capital?"), says(45, "assistant", "output_text", "Bratislava")];
+        std::fs::write(folder.join(format!("rollout-2026-12-02T12-28-43-{id}.jsonl")), lines.map(|line| format!("{line}\n")).concat()).unwrap();
+        sync_ended(&paths, "h1", crate::model::now_ms().max(1_800_000_000_000)).unwrap();
+        let hidden: Option<String> = store.conn.query_row("SELECT s.hidden FROM sessions s JOIN segments g ON g.session_id=s.id WHERE g.native_id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(hidden, None);
     }
 
     /// A host on a thread, in a home of its own. It is stopped when a test ends or fails.

@@ -5126,6 +5126,9 @@ fn sessions_a_crew_made_are_no_agents_own() {
         let meta = SegmentMeta { started_at: Some(at), last_activity_at: Some(at), ..Default::default() };
         let segment = f.app.ctx.store.upsert_segment(&SegmentUpsert { agent, native_id: id, transcript_path: &file.to_string_lossy(), cwd: &folder.to_string_lossy(), meta: &meta }).unwrap();
         f.app.ctx.store.attach_segment(&segment, &sid).unwrap();
+        f.app.ctx.store.insert_items(&segment, &[crate::model::ParsedItem {
+            source_ref: "1".into(), kind: crate::model::ItemKind::Assistant, text: Some(format!("said by {id}")), tool: None, ts: Some(at), starts_turn: false,
+        }]).unwrap();
         f.app.ctx.store.conn.execute("UPDATE segments SET turns=3 WHERE id=?1", [&segment]).unwrap();
         segment
     };

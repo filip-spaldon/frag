@@ -78,6 +78,27 @@ fn an_unknown_request_is_never_accepted() -> Result<()> {
     Ok(())
 }
 
+/// Codex asks a second time, with an id of its own, when its sandbox has stopped a command: for a write beside the project.
+#[test]
+fn a_second_try_outside_the_sandbox_is_the_command_and_leaves_it() -> Result<()> {
+    let mut driver = working()?;
+    let mut retry = command_request(4, "role-thread");
+    retry["params"]["approvalId"] = json!("sandbox-retry:1");
+    let mut told = retry.clone();
+    told["id"] = json!(5);
+    told["params"]["reason"] = json!("command failed; retry without sandbox?");
+    let mut more = retry.clone();
+    more["id"] = json!(6);
+    more["params"]["additionalPermissions"] = json!({"network":{"enabled":true}});
+    for (frame, known) in [(retry, true), (told, true), (more, false)] {
+        driver.events.clear();
+        driver.frame(frame)?;
+        let Some(DriverEvent::Request { request, escalated, .. }) = driver.events.pop_back() else { panic!("no request") };
+        assert_eq!((request.kind, escalated), if known { (OwnedKind::Command("git status".into()), true) } else { (OwnedKind::Unknown, false) });
+    }
+    Ok(())
+}
+
 #[test]
 fn a_request_without_a_thread_is_unknown() -> Result<()> {
     let mut driver = working()?;
@@ -406,8 +427,8 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
     }
     assert_eq!(requests(&driver), [
         (OwnedKind::Command("/usr/bin/bash -lc 'touch new.txt'".into()), Path::new("/project")),
-        // Leaving the sandbox is not the same command once more.
-        (OwnedKind::Unknown, Path::new("/project")),
+        // The second try, outside the sandbox.
+        (OwnedKind::Command("/usr/bin/bash -lc 'touch new.txt'".into()), Path::new("/project")),
         (OwnedKind::Edit(vec!["/project/p.txt".into()]), Path::new("/role")),
         (OwnedKind::Command("/usr/bin/bash -lc 'cat a.txt'".into()), Path::new("/project")),
     ]);
@@ -437,7 +458,7 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
     }
     assert!(saw_child);
     assert!(notes.iter().all(|note| note.contains("requested_exact")), "{notes:?}");
-    assert!(notes[1].contains("touch new.txt") && notes[1].contains("retry without sandbox"), "{notes:?}");
+    assert!(notes[1].contains("retry without sandbox"), "{notes:?}");
     assert_eq!(total, Tokens { new: 5107, cached: 38637, out: 152 });
     assert_eq!(child, Tokens { new: 5205, cached: 52177, out: 158 });
     assert_eq!(driver.native_id(), Some("role-thread"));
@@ -643,6 +664,20 @@ fn mode_change_applies_to_the_running_role() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn the_sandbox_gets_more_folders_with_a_turn_and_loses_them_again() -> Result<()> {
+    let mut driver = replay_role(Mode::Auto)?;
+    let policy = |roots: &[&str]| if roots.is_empty() { json!({"type":"workspaceWrite","networkAccess":false}) } else { json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":roots}) };
+    // Nothing goes out when nothing has changed.
+    for (writable, limits) in [(&[][..], Value::Null), (&["/work/wt"], policy(&["/work/wt"])), (&["/work/wt"], Value::Null), (&[], policy(&[]))] {
+        driver.turn = None;
+        driver.send(TurnInput { writable: writable.iter().map(PathBuf::from).collect(), .."go".into() })?;
+        assert_eq!(sent(&mut driver)["params"]["sandboxPolicy"], limits);
+    }
+    assert!(turn_mode(Mode::Plan, Access::Write, &["/work/wt".into()])["sandboxPolicy"].get("writableRoots").is_none());
+    Ok(())
+}
+
 /// The approval of its MCP tools stays with a thread, so a foreign tool would go on running without a request.
 #[test]
 fn a_thread_never_leaves_bypass() -> Result<()> {
@@ -765,8 +800,8 @@ fn a_turn_takes_the_images_of_the_user() -> Result<()> {
     std::fs::write(&image, b"GIF89a\x01\0\x01\0")?;
     std::fs::write(&text, "no image")?;
     let mut driver = replay()?;
-    assert!(driver.send(TurnInput { text: "What is this?".into(), images: vec![text] }).is_err());
-    driver.send(TurnInput { text: "What is this?".into(), images: vec![image.clone()] })?;
+    assert!(driver.send(TurnInput { images: vec![text], .."What is this?".into() }).is_err());
+    driver.send(TurnInput { images: vec![image.clone()], .."What is this?".into() })?;
     assert_eq!(sent(&mut driver)["params"]["input"], json!([{"type":"localImage","path":image},
         {"type":"text","text":"What is this?","text_elements":[]}]));
     Ok(())

@@ -848,6 +848,8 @@ fn tool_kind(name: &str, input: &Value, cwd: &Path) -> OwnedKind {
         "Skill" => input["skill"].as_str().filter(|name| !name.is_empty()).map(|name| {
             OwnedKind::Skill([name, input["args"].as_str().unwrap_or_default()].join(" ").trim_end().into())
         }),
+        // It reaches only what this session has started itself.
+        "TaskStop" => input.as_object().is_some_and(|input| input.keys().all(|key| matches!(key.as_str(), "task_id" | "shell_id"))).then(|| OwnedKind::Tool { server: String::new(), name: name.into() }),
         "ToolSearch" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" => Some(OwnedKind::Tool { server: String::new(), name: name.into() }),
         _ => name.strip_prefix("mcp__").and_then(|name| name.split_once("__")).and_then(|(server, name)|
             (!server.is_empty() && !name.is_empty()).then(|| OwnedKind::Tool { server: server.into(), name: name.into() })),

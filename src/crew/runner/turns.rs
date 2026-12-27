@@ -4,7 +4,7 @@ use super::*;
 use super::events::STOP_LIMIT;
 use crate::crew::calls::{self, Call, Caller};
 use crate::crew::db::{Card, Event, JobState, Seen};
-use crate::crew::def::Access;
+use crate::crew::def::{Access, Mode};
 use crate::crew::driver::{PlanStep, TurnInput};
 use crate::crew::flow::{self, Action, Input};
 use crate::crew::{images, mentions};
@@ -111,6 +111,8 @@ pub(super) struct Turn {
     pub denied: u32,
     pub denied_in_a_row: u32,
     pub denied_actions: BTreeMap<String, (String, Vec<String>)>,
+    /// The commands whose code the judge has read and let through: what it read, what the user had written, and the words for the log.
+    pub read_code: BTreeMap<String, (crate::crew::judge::Facts, Vec<String>, String)>,
     /// What the judge let through, with the words for the log, until the agent has its answer.
     pub let_through: BTreeMap<String, String>,
     /// What was refused or taken back, so that it never ran.
@@ -472,6 +474,7 @@ impl Runner {
     }
 
     fn send(&mut self, role: &str) -> Result<()> {
+        let writable = if self.agent(role) == AgentKind::Codex && self.def.mode == Mode::Auto && self.def.roles[role].access != Access::Read { self.own_trees() } else { Vec::new() };
         let Some(Live { process: Some(process), turn: Some(turn), task_wakeup, .. }) = self.roles.get_mut(role) else { bail!("the agent of {role} does not run") };
         *task_wakeup = None;
         process.unused = false;
@@ -485,7 +488,7 @@ impl Runner {
                 tools you called in a turn that was interrupted. This is what you were given:\n\n{}", todo.text)),
             None => todo.text.clone(),
         };
-        process.driver.send(TurnInput { text: prefaced(self.runtime.prefaces.get(role), text), images: todo.images.clone() })?;
+        process.driver.send(TurnInput { text: prefaced(self.runtime.prefaces.get(role), text), images: todo.images.clone(), writable })?;
         self.preface_sent(role)
     }
 

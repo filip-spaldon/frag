@@ -11,6 +11,7 @@ use crate::config::Paths;
 use crate::fs_safe::{private, private_places};
 use anyhow::{Context, Result, ensure};
 use frag_privacy::{Firewall, ScanOptions, ScanPolicy};
+pub(crate) use project::worktrees;
 use project::{Moment, Project};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;

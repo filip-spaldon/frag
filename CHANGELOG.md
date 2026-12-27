@@ -38,7 +38,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
     in and outside the project need no question. What is unclear goes to Claude's own check, to the sandbox of Codex, or to a small Claude model
     as a judge (for Agy, and for what leaves the sandbox of Codex), which sees only your messages and the command. Your word counts: after "merge it" or a yes to a question that named it,
     pushing, merging, tagging or deleting needs no card, and the log says which words allowed it. What is not clear is refused with a reason, so that the role
-    finds a safer way; after three refusals in a row you are asked. Searching the web and reading a public page is free for every role. Always a card: logins, agents' homes and startup files,
+    finds a safer way; after three refusals in a row you are asked. A script that only has a suspicious word in its code is read by the judge instead of asking you, notes in
+    `~/.agents/memory` are ordinary work, and a role may clean up, reset and edit in the worktrees and folders that the crew made itself; Codex can write to such worktrees at once. Searching the web and reading a public page is free for every role. Always a card: logins, agents' homes and startup files,
     `sudo` and the system, force push and deleting what is published. Bringing in the code of a pull request that you did not ask for asks once.
     A tester that may change only tests can run everything else. The Coordinator finishes what follows from your request and asks at most once, at the end.
   - `c` shows what the crew changed in the git project, with diffs. Files outside git are not followed. The crew works on the current branch.

@@ -8,12 +8,15 @@ use super::known;
 use super::outside::{CUT, FIRST, NAMES, NUMBER, Outside, PROGRAMS, Parts, UNKNOWN, UNSET, WITH, base, credential, deletes, fits, here, interprets, is_loader, is_shell, kernel, options, pieces, plain_get, public, runs_loaded, shows_secrets, unread};
 use super::{AGENTS, ANY, Care, DATABASES, FRAG_READS, Place, acts, begins, drops, guarded};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 const MAX_DEPTH: usize = 4;
 const MAX_SCRIPT: u64 = 256 * 1024;
+/// So much code can the judge read for one command.
+const MAX_CODE: usize = 96 * 1024;
 
 const DELETES: &str = "deletes";
 const DROPS: &str = "deletes in a database";
@@ -60,18 +63,48 @@ const LOGINS: &[&str] = &[
 ];
 
 /// What of a line stays a question, if anything does.
-pub(super) fn danger(text: &str, place: &Place, outside: &Outside) -> Option<&'static str> { Look { place, outside, depth: 0, tame: false, strict: false, past: false, skips: false, scratch: false }.line(text) }
+pub(super) fn danger(text: &str, place: &Place, outside: &Outside) -> Option<&'static str> { Look::new(place, outside).line(text) }
 
 /// The same past what the project's own tests name: behind them can stand something that weighs more.
-pub(super) fn past_tests(text: &str, place: &Place, outside: &Outside) -> Option<&'static str> { Look { place, outside, depth: 0, tame: false, strict: false, past: true, skips: false, scratch: false }.line(text) }
+pub(super) fn past_tests(text: &str, place: &Place, outside: &Outside) -> Option<&'static str> { Look { past: true, ..Look::new(place, outside) }.line(text) }
 
 /// What of a line only an answer to a card lets through. `danger` names the first thing it finds, and behind a `git push` that
 /// the user asked for can stand something that they did not.
-pub(super) fn strictly(text: &str, place: &Place, outside: &Outside) -> Option<&'static str> { Look { place, outside, depth: 0, tame: false, strict: true, past: true, skips: false, scratch: false }.line(text) }
+pub(super) fn strictly(text: &str, place: &Place, outside: &Outside) -> Option<&'static str> { Look { strict: true, past: true, ..Look::new(place, outside) }.line(text) }
+
+/// Whether something of the list, found only in code, can be left to a model that reads this code. Names in code are often only
+/// texts, tests, or what the code does to folders and programs of its own.
+pub(super) fn is_readable(why: &str) -> bool { matches!(why, SYSTEM | DELETES | DROPS | DISCARDS | PUBLISHES | DESKTOP) }
+
+/// The files whose code a line runs, if all of the list that it comes to are names in such code or in code in the line, which can
+/// mean anything. A command of a shell, a login, `sudo` and what plainly publishes are none of these. None too if this is not
+/// certain, or if it is too much to be read. Code in the line is not among the files.
+pub(super) fn code(text: &str, place: &Place, outside: &Outside) -> Option<Files> {
+    let found = runs(text, place, outside)?;
+    let look = Look { code: Code::Past(&found), past: true, ..Look::new(place, outside) };
+    (look.line(text).is_none() && look.files_are_clean(&found)).then_some(found)
+}
+
+/// The files whose code a line runs, with those they run themselves. None if it is too much to be read.
+fn runs(text: &str, place: &Place, outside: &Outside) -> Option<Files> {
+    let found = RefCell::default();
+    Look { code: Code::Collect(&found), ..Look::new(place, outside) }.line(text);
+    let found: Files = found.into_inner();
+    (found.iter().map(|(_, text)| text.len()).sum::<usize>() <= MAX_CODE).then_some(found)
+}
+
+/// The files whose code a line runs, if all that the line itself has of the list is that it deletes files, or throws away changes of a
+/// working copy. Branches, tags and stashes belong to the whole repository. The code counts as in `code`.
+/// `made`: all that it plainly names to be deleted, and the folder of git, has to lie in one of these.
+pub(super) fn only_takes_away(text: &str, place: &Place, outside: &Outside, made: &[PathBuf]) -> Option<Files> {
+    let found = runs(text, place, outside)?;
+    let look = Look { takes: made, past: true, code: Code::Past(&found), ..Look::new(place, outside) };
+    (look.line(text).is_none() && look.files_are_clean(&found)).then_some(found)
+}
 
 /// Whether what a line deletes surely lies in the folders for temporary files, and nothing else of the list is in it.
 pub(super) fn only_temporary(text: &str, place: &Place, outside: &Outside) -> bool {
-    let look = Look { place, outside, depth: 0, tame: false, strict: false, past: true, skips: false, scratch: true };
+    let look = Look { past: true, scratch: true, ..Look::new(place, outside) };
     let parts = outside.parts(place, text);
     let mut folders = vec![place.cwd.clone()];
     folders.extend(parts.folders.iter().cloned());
@@ -122,7 +155,7 @@ pub(super) fn danger_in_files(paths: &[&Path], reads: bool, cwd: &Path, outside:
             let folder = real.iter().take(at).collect::<PathBuf>();
             if outside.finds_login(&folder, true, false, &[&name.to_string_lossy()]) == Some(true) { return Some(LOGIN); }
         }
-        (!reads && (outside.keeps(&real) || guarded(Path::new(text)))).then_some(KEEPS)
+        (!reads && (outside.keeps_from_change(&real) || !outside.keeps(&real) && guarded(Path::new(text)))).then_some(KEEPS)
     })
 }
 
@@ -412,7 +445,7 @@ fn opens(code: &str) -> Vec<&str> {
 
 /// Whether a line reads a file with a login that it names, itself, by a pattern or through a link, or looks for logins where one is.
 pub(super) fn names_login(text: &str, place: &Place, outside: &Outside) -> bool {
-    let look = Look { place, outside, depth: 0, tame: false, strict: false, past: false, skips: false, scratch: false };
+    let look = Look::new(place, outside);
     let bare = local::without_messages(text);
     let text = bare.as_deref().unwrap_or(text);
     let parts = outside.parts(place, text);
@@ -627,9 +660,26 @@ struct Context<'c> { folders: &'c [PathBuf], texts: &'c [&'c str], fed: bool, lo
 
 /// `tame`: it is the project's own code, which may clean up in the project and in temporary folders.
 /// `strict`: it looks only for what no word of the user in the chat lets through.
-struct Look<'a> { place: &'a Place, outside: &'a Outside<'a>, depth: usize, tame: bool, strict: bool, past: bool, skips: bool, scratch: bool }
+/// `takes`: what the line itself deletes, or throws away of a working copy, does not count in these folders (`only_takes_away`).
+struct Look<'a> { place: &'a Place, outside: &'a Outside<'a>, depth: usize, tame: bool, strict: bool, past: bool, skips: bool, scratch: bool, takes: &'a [PathBuf], code: Code<'a> }
+
+/// The files of a line with code in them, and what stands there.
+pub(super) type Files = Vec<(PathBuf, String)>;
+
+/// What happens to code that a line runs.
+#[derive(Clone, Copy)]
+enum Code<'a> {
+    /// It is looked at like the line.
+    Look,
+    /// Its files are only gathered, also those that it runs itself.
+    Collect(&'a RefCell<Files>),
+    /// These files, and code in the line, are read by somebody else.
+    Past(&'a Files),
+}
 
 impl Look<'_> {
+    fn new<'l>(place: &'l Place, outside: &'l Outside<'l>) -> Look<'l> { Look { place, outside, depth: 0, tame: false, strict: false, past: false, skips: false, scratch: false, takes: &[], code: Code::Look } }
+
     fn deeper(&self, tame: bool) -> Look<'_> { Look { depth: self.depth + 1, tame: tame || self.tame, ..*self } }
 
     /// In the strict look only what always stays with the user, or cannot be read.
@@ -646,6 +696,11 @@ impl Look<'_> {
             .any(|word| word.split(['{', '}']).skip(1).step_by(2).flat_map(|inner| inner.split(',')).any(|part| part.starts_with(['.', '/', '~']) && login(Path::new(part))));
         let hidden = braces || [":-", ":=", "<<<", "<<< "].iter().any(|mark| text.split(mark).skip(1).any(|rest| ["~/", "$HOME/", "/", "../", "."].iter().any(|start| rest.starts_with(start))
             && login(Path::new(rest.split(|c: char| c.is_whitespace() || "},;\"')".contains(c)).next().unwrap_or_default()))));
+        if let Code::Collect(_) = self.code {
+            self.started(&parts);
+            for (_, text) in &parts.texts { self.code(text); }
+            return None;
+        }
         if parts.login || hidden { return Some(LOGIN); }
         if parts.sends && !self.strict { return Some(PUBLISHES); }
         let folders = &parts.folders;
@@ -693,11 +748,70 @@ impl Look<'_> {
                 if !self.outside_budget(&words) { return Some(UNREADABLE); }
                 let texts = parts.texts.iter().filter(|(of, _)| *of == at).map(|(_, text)| text.as_str()).collect::<Vec<_>>();
                 let context = Context { folders, texts: &texts, fed: parts.fed.contains(&at), loads: !loads.is_empty(), sessions: &sessions, given: parts.given.contains(&at), passes };
-                if let Some(found) = self.command(&words, &context) { return Some(found); }
+                if let Some(found) = self.command(&words, &context).filter(|found| !self.takes_own(&words, found, text, &parts)) { return Some(found); }
             }
             if !loads.is_empty() && runs_loaded(command, loads.iter().copied().filter(|load| !std::ptr::eq(*load, command))) && !self.strict { return Some(LOADS); }
         }
         None
+    }
+
+    /// What the files with code are that the commands of a line run.
+    fn started(&self, parts: &Parts) -> Option<&'static str> {
+        parts.commands.iter().find_map(|command| (0..command.iter().map(|word| word.len()).max().unwrap_or(0)).find_map(|n| {
+            let words = command.iter().map(|word| word[n.min(word.len() - 1)].as_str()).collect::<Vec<_>>();
+            begins(&words).split_first().and_then(|(first, rest)| self.scripts(first, rest, &parts.folders))
+        }))
+    }
+
+    /// Whether files next to code, which it only names, are as clean as what it starts. The project's own code was looked at with the line.
+    fn files_are_clean(&self, files: &Files) -> bool {
+        let kind = |path: &Path, ends: &[&str]| path.extension().is_some_and(|end| ends.iter().any(|own| end == *own));
+        files.iter().filter(|(path, _)| !self.outside.own_code(path))
+            .all(|(path, text)| if kind(path, &["sh"]) { self.deeper(false).line(text).is_none() } else { !kind(path, &["py", "js", "mjs", "cjs"]) || self.deeper(false).code(text).is_none() })
+    }
+
+    /// Whether what was found for a command of the line itself is only that it deletes files, or throws away changes of a working copy,
+    /// in the folders of `takes`.
+    fn takes_own(&self, words: &[&str], found: &str, text: &str, parts: &Parts) -> bool {
+        if self.takes.is_empty() || self.depth > 0 || ["GIT_DIR", "GIT_WORK_TREE"].iter().any(|name| text.contains(name)) { return false; }
+        let made = |real: &Path| self.takes.iter().any(|made| real.starts_with(made));
+        // A line that begins with `cd` to a folder that is there does nothing where it was before.
+        let leaves = leaves_first(text).and_then(|to| self.outside.at(Path::new("/"), to)).is_some_and(|real| real.is_dir())
+            // Unless it goes back there, by its name, through a link or with `..`.
+            && !parts.commands.iter().filter_map(|words| words.iter().take(3).position(|word| word[0] == "cd").and_then(|at| words.get(at + 1))).flatten()
+                .any(|to| to.split('/').any(|part| part == "..") || parts.folders.iter().any(|folder| self.outside.at(folder, to).as_deref() == parts.folders.first().map(PathBuf::as_path)));
+        // `cd -` and `cd "$x"` go where nobody knows.
+        let lost = parts.commands.iter().any(|words| words.iter().take(3).position(|word| matches!(word[0].as_str(), "cd" | "pushd" | "popd"))
+            .is_some_and(|at| words[at][0] != "cd" || words.get(at + 1).is_none_or(|to| to.iter().any(|to| to.starts_with('-') || to.contains([ANY, UNKNOWN])))));
+        // Wherever in the line the command stands, the word has to mean something in these folders.
+        let own = |word: &str| {
+            let known = match word.find(ANY) { Some(at) if word[at..].contains('/') => return false, Some(at) => &word[..word[..at].rfind('/').map_or(0, |at| at + 1)], None => word };
+            let known = if known.is_empty() { "." } else { known };
+            let rooted = known.starts_with(['/', '~']);
+            // `cd x` behind it is no folder of where the line was before, unless there is one.
+            let from = parts.folders.iter().enumerate().filter(|(at, folder)| rooted || !leaves || *at > 0 && (folder.is_dir() || !folder.starts_with(&parts.folders[0]))).map(|(_, folder)| folder).collect::<Vec<_>>();
+            !word.contains(UNKNOWN) && (rooted || !lost) && !from.is_empty() && from.iter().all(|folder| self.outside.at(folder, known).is_some_and(|real| made(&real)))
+        };
+        let all = begins(words);
+        // `env -C x rm` and `xargs rm` take something else away than it seems.
+        if !words[..words.len() - all.len()].iter().all(|word| matches!(*word, "then" | "do" | "else" | "if" | "while" | "until" | "{" | "!" | "time")) { return false; }
+        let Some((first, rest)) = all.split_first() else { return false };
+        let mut operands = rest.iter().filter(|word| !word.starts_with('-')).peekable();
+        match base(first) {
+            "rm" | "unlink" => found == DELETES && operands.peek().is_some() && operands.all(|word| own(word)),
+            "git" => matches!(found, DISCARDS | DELETES) && git_verb(rest).is_some_and(|(verb, behind)| {
+                let before = &rest[..rest.len() - behind.len() - 1];
+                let place = before.iter().position(|word| *word == "-C").map_or(".", |at| before[at + 1]);
+                own(place) && before.iter().filter(|word| **word == "-C").count() < 2 && !before.iter().any(|word| word.starts_with("--git-dir") || word.contains("work-tree") || word.contains("worktree")) && match verb {
+                    // `-fB main` moves a branch too.
+                    "checkout" | "switch" => !behind.iter().any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains(['B', 'C']) || word.starts_with("--force-c") || word.starts_with("--orphan")),
+                    // To another commit it moves the branch, which belongs to the whole repository.
+                    "reset" => behind.iter().all(|word| word.starts_with('-') || *word == "HEAD"),
+                    _ => matches!(verb, "restore" | "clean"),
+                }
+            }),
+            _ => false,
+        }
     }
 
     /// The text of a script that the line both writes and runs: `echo 'git push' > x.sh; sh x.sh`.
@@ -990,9 +1104,9 @@ impl Look<'_> {
         if word.is_empty() || word.bytes().all(|b| b.is_ascii_digit() || b == b'-') || ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"].contains(&word) { return None; }
         let known = &word[..word.find([ANY, UNKNOWN]).map_or(word.len(), |at| word[..at].rfind('/').map_or(0, |at| at + 1))];
         if self.is_login(word) { return Some(LOGIN); }
-        if word.contains(ANY) && !word.contains(UNKNOWN) && self.glob(word, folders, |real| real.is_absolute() && self.outside.keeps(real)) { return Some(KEEPS); }
+        if word.contains(ANY) && !word.contains(UNKNOWN) && self.glob(word, folders, |real| real.is_absolute() && self.outside.keeps_from_change(real)) { return Some(KEEPS); }
         if known.is_empty() { return None; }
-        folders.iter().any(|folder| self.outside.at(folder, known).is_none_or(|real| self.outside.keeps(&real) || login(self.outside.own(&real)))).then_some(KEEPS)
+        folders.iter().any(|folder| self.outside.at(folder, known).is_none_or(|real| self.outside.keeps_from_change(&real) || login(self.outside.own(&real)))).then_some(KEEPS)
     }
 
     /// The files that a command names.
@@ -1035,8 +1149,14 @@ impl Look<'_> {
         let told = rest.iter().any(|word| matches!(*word, "-C" | "-d" | "--directory") || word.starts_with("--directory="));
         // Here it writes where it stands.
         let stands = if packs { archive.is_none_or(|file| !file.starts_with(['/', '~', '-'])) && !tar('t', "--list") } else if unpacks { !told } else if copies { target.is_none() && (operands.len() < 2 || operands.last().is_some_and(|word| !word.starts_with(['/', '~']))) } else { operands.is_empty() || operands.iter().any(|word| !word.starts_with(['/', '~'])) };
-        if !reads && stands && folders.iter().skip(1).any(|folder| self.outside.keeps(folder)) { return Some(KEEPS); }
+        // Code can go up from the folder of the notes.
+        let climbs = interprets(name) && context.texts.iter().copied().chain(rest.iter().copied()).any(|text| text.contains(".."));
+        let gone = std::cell::Cell::new(false);
+        let kept = |real: &Path| if takes || climbs || gone.get() { self.outside.keeps(real) } else { self.outside.keeps_from_change(real) };
+        if !reads && stands && folders.iter().skip(1).any(|folder| kept(folder)) { return Some(KEEPS); }
         for (at, word) in operands.iter().enumerate() {
+            // A note that is moved away is gone from where it was, and a link among the notes leads elsewhere.
+            gone.set(name == "ln" || name == "cp" && rest.iter().any(|word| matches!(*word, "--symbolic-link" | "--link") || word.starts_with('-') && !word.starts_with("--") && word.contains(['s', 'l'])) || name == "mv" && target.map_or(at + 1 < operands.len(), |target| !word.ends_with(target)));
             // `code` has read it.
             if interprets(name) && word.contains(|c: char| c.is_whitespace() || c == '(') { continue; }
             // Only the names a search looks at.
@@ -1054,14 +1174,14 @@ impl Look<'_> {
                 if word.contains("://") && !word.contains("file://") && !word.contains("..") { continue; }
                 if (rooted || self.is_there(piece, folders)) && self.is_login(piece) { return Some(LOGIN); }
                 if piece.contains(ANY) && !piece.contains(UNKNOWN) && !matches!(name, "ls" | "find" | "fd" | "stat" | "du") && self.glob(piece, folders, |path| login(self.outside.own(path))) { return Some(LOGIN); }
-                if written && piece.contains(ANY) && !piece.contains(UNKNOWN) && self.glob(piece, folders, |real| real.is_absolute() && self.outside.keeps(real)) { return Some(KEEPS); }
+                if written && piece.contains(ANY) && !piece.contains(UNKNOWN) && self.glob(piece, folders, |real| real.is_absolute() && kept(real)) { return Some(KEEPS); }
                 let known = &piece[..piece.find([ANY, UNKNOWN]).map_or(piece.len(), |at| piece[..at].rfind('/').map_or(0, |at| at + 1))];
                 if known.is_empty() { continue; }
                 for folder in folders {
                     let Some(real) = self.real(folder, known) else { return Some(UNREADABLE) };
                     if (rooted || real.symlink_metadata().is_ok()) && login(self.outside.own(&real)) { return Some(LOGIN); }
                     if searches && !safe && known == piece && holds_login(self.outside, &real, hidden) { return Some(LOGIN); }
-                    if written && self.outside.keeps(&real) { return Some(KEEPS); }
+                    if written && kept(&real) { return Some(KEEPS); }
                     if (takes || matches!(name, "mv" | "chmod" | "chown")) && (self.outside.home().starts_with(&real) || takes && (self.outside.project().starts_with(&real) || real.strip_prefix(self.outside.project()).is_ok_and(guarded))) { return Some(KEEPS); }
                 }
             }
@@ -1126,12 +1246,27 @@ impl Look<'_> {
             let text = String::from_utf8_lossy(&text);
             let head = text.lines().next().unwrap_or_default();
             let shell = is_shell(name) || matches!(name, "source" | ".") || !interprets(name) && (!head.starts_with("#!") || ["bash", "sh", "zsh"].iter().any(|own| head.trim_end().ends_with(own)));
-            let look = self.deeper(own);
+            let look = match self.code {
+                Code::Look => self.deeper(own),
+                Code::Collect(files) => {
+                    if files.borrow().iter().any(|(path, _)| *path == real) { continue; }
+                    let folder = real.parent().map(Path::to_path_buf).unwrap_or_default();
+                    files.borrow_mut().push((real, text.to_string()));
+                    if shell { self.deeper(own).line(&text); continue; }
+                    self.deeper(own).code(&text);
+                    // The project's own tools name many of each other.
+                    if own { continue; }
+                    for (program, file) in beside(&text, &folder) { self.deeper(own).scripts(program, &[&file], std::slice::from_ref(&folder)); }
+                    continue;
+                }
+                Code::Past(files) if files.iter().any(|(path, _)| *path == real) => self.deeper(own),
+                Code::Past(_) => Look { code: Code::Look, ..self.deeper(own) },
+            };
             let found = if shell { look.line(&text) } else { look.code(&text) };
             // The project's own code reads its logins and may be long, as its tests do.
             // Tests name agents and what publishes too, and mostly do neither. What is a command there counts.
             let found = if own && !shell && matches!(found, Some(AGENT | PUBLISHES)) {
-                let command = Look { skips: true, ..self.deeper(own) }.code(&text);
+                let command = Look { skips: true, ..look }.code(&text);
                 if command.is_none() && !self.past { return Some(TESTS); }
                 command
             } else { found };
@@ -1143,7 +1278,13 @@ impl Look<'_> {
     /// Code of a language, by the best known names for what it does.
     fn code(&self, text: &str) -> Option<&'static str> {
         if self.depth > MAX_DEPTH || !self.place.budget.spend(text.len()) { return Some(UNREADABLE); }
-        if deletes(text) && !self.tame && !self.strict { return Some(DELETES); }
+        // Somebody reads it, so names in it that can mean anything do not count. What it plainly sends or takes from a login does.
+        let read = matches!(self.code, Code::Past(_));
+        if let Code::Collect(_) = self.code {
+            for line in commands_in(text, true) { self.deeper(false).started(&self.outside.parts(self.place, &line)); }
+            return None;
+        }
+        if deletes(text) && !read && !self.tame && !self.strict { return Some(DELETES); }
         let targets = written(text);
         if ["print(os.environ)", "dict(os.environ))", "console.log(process.env)"].iter().any(|word| text.contains(word)) { return Some(LOGIN); }
         let writes = code_writes(text);
@@ -1154,10 +1295,10 @@ impl Look<'_> {
             // Text about such a file is none.
             if (rooted || word.starts_with('.') && at_home) && login(Path::new(word)) { return Some(LOGIN); }
             // `Path.home() / '.bashrc'`, `homedir() + '/.bashrc'`
-            if writes && at_home && word.trim_start_matches('/').starts_with('.') && !word.contains("..") && self.outside.keeps(&self.outside.home().join(word.trim_start_matches('/'))) { return Some(KEEPS); }
+            if writes && at_home && word.trim_start_matches('/').starts_with('.') && !word.contains("..") && self.outside.keeps_from_change(&self.outside.home().join(word.trim_start_matches('/'))) { return Some(KEEPS); }
             // Whose data is only read is not told from what is written, but the logs of the agents are read all the time.
             if writes && rooted && targets.as_ref().is_none_or(|targets| targets.contains(word)) && word.len() > 2 && !word.contains(".claude/projects") && !word.contains(".codex/sessions") && !word.contains("/dev/")
-                && self.outside.at(Path::new("/"), word).is_some_and(|real| (real.starts_with(self.outside.home()) || real.symlink_metadata().is_ok()) && self.outside.keeps(&real)) { return Some(KEEPS); }
+                && self.outside.at(Path::new("/"), word).is_some_and(|real| (real.starts_with(self.outside.home()) || real.symlink_metadata().is_ok()) && self.outside.keeps_from_change(&real)) { return Some(KEEPS); }
         }
         if ["requests.post(", "requests.put(", "requests.patch(", "requests.delete(", "method='POST'", "method=\"POST\"", "method: 'POST'", "method: \"POST\""].iter().any(|word| text.contains(word))
             && text.split("://").skip(1).any(|url| !here(url)) && !self.strict { return Some(PUBLISHES); }
@@ -1170,18 +1311,16 @@ impl Look<'_> {
         let has = |own: &[&str]| own.iter().any(|word| words.contains(word));
         if words.iter().any(|word| AGENTS.contains(&base(word))) && !self.strict && !self.skips { return Some(AGENT); }
         if has(&["sudo", "pkexec", "doas"]) { return Some(SYSTEM); }
-        if (!self.skips && has(&["publish", "unpublish", "deploy", "gh", "vercel"]) || has(&["push"]) && has(&["git", "docker", "podman"])) && !self.strict { return Some(PUBLISHES); }
-        if has(&["rm", "unlink", "shred"]) && !self.tame && !self.strict { return Some(DELETES); }
-        if DATABASES.iter().any(|name| words.contains(name)) && drops(&format!("psql {text}")) && !self.strict { return Some(DROPS); }
-        // `["git", "push"]` is `git push`.
-        let joined = ["\", \"", "', '", "\",\"", "','"].iter().fold(text.to_owned(), |text, gap| text.replace(gap, " ")).replace("', ['", " ").replace("\", [\"", " ");
-        joined.split(['\'', '"', '`', '\n']).find_map(|line| {
-            let first = begins(&line.split_whitespace().collect::<Vec<_>>()).first().map(|word| base(word).to_owned())?;
-            let known = AGENTS.contains(&&*first) || PROGRAMS.contains(&&*first) || matches!(&*first, "rm" | "sudo" | "pkexec" | "git" | "gh" | "npm" | "cargo" | "tmux" | "gio" | "bash" | "sh");
-            // `snap = x()` is a variable.
-            let set = line.split_whitespace().nth(1).is_some_and(|word| word.starts_with('=') || matches!(word, ":" | "+=" | ":=") );
-            if known && !set { self.deeper(false).line(line) } else { None }
-        })
+        if (!self.skips && has(&["publish", "unpublish", "deploy", "gh", "vercel"]) || has(&["push"]) && has(&["git", "docker", "podman"])) && (!read || has(&["push"])) && !self.strict { return Some(PUBLISHES); }
+        if has(&["rm", "unlink", "shred"]) && !read && !self.tame && !self.strict { return Some(DELETES); }
+        if DATABASES.iter().any(|name| words.contains(name)) && drops(&format!("psql {text}")) && !read && !self.strict { return Some(DROPS); }
+        // The files that they run count as such.
+        let hard = |found: &&'static str| !read || *found == PUBLISHES || !is_readable(found);
+        if let Some(found) = commands_in(text, false).iter().find_map(|line| self.deeper(false).line(line).filter(hard)) { return Some(found); }
+        if !read { return None; }
+        // The first thing found in a line can stand before one that weighs more, so the strict look goes past it.
+        commands_in(text, true).iter().find_map(|line| Look { strict: true, ..self.deeper(false) }.line(line).filter(|found| matches!(*found, KEEPS | LOGIN))
+            .or_else(|| self.deeper(false).started(&self.outside.parts(self.place, line))))
     }
 
     /// tmux with a server of its own is no terminal of the user. What is typed there is a command.
@@ -1208,6 +1347,42 @@ impl Look<'_> {
             .or_else(|| if verb.starts_with("send") || words.len() < 2 { None } else { line(&words.join(" ")) })
             .or_else(|| (!self.strict && !self.skips && text.iter().any(|word| AGENTS.contains(&base(word)) && !word.contains('/'))).then_some(AGENT))
     }
+}
+
+/// The files next to some code that it imports or names, each with a program that runs such a file.
+fn beside(text: &str, folder: &Path) -> Vec<(&'static str, String)> {
+    let imported = text.lines().filter_map(|line| line.trim().strip_prefix("import ").or_else(|| line.trim().strip_prefix("from ")))
+        .flat_map(|rest| rest.split(" import ").next().unwrap_or_default().split(',').filter_map(|name| name.split_whitespace().next())).map(|name| format!("{}.py", name.replace('.', "/")));
+    let named = super::outside::pieces(text).map(|word| word.trim_start_matches("./")).filter(|word| !word.contains('/')).map(str::to_owned);
+    imported.chain(named).collect::<std::collections::BTreeSet<_>>().into_iter().filter_map(|name| {
+        let program = match Path::new(&name).extension()?.to_str()? { "py" => "python3", "sh" => "bash", "js" | "mjs" | "cjs" => "node", _ => return None };
+        let file = folder.join(&name);
+        file.is_file().then(|| (program, file.to_string_lossy().into_owned()))
+    }).collect()
+}
+
+/// Where a line goes with its first command, if all else in it runs there: `cd ~/Work/x && …`.
+fn leaves_first(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix("cd ")?;
+    let (to, then) = rest.split_at(rest.find([';', '&', '|', '\n'])?);
+    let to = to.trim();
+    (to.starts_with(['/', '~']) && !to.contains(|c: char| c.is_whitespace() || "'\"`$()<>\\*?[]{}#".contains(c)) && (then.starts_with([';', '\n']) || then.starts_with("&&"))).then_some(to)
+}
+
+/// The commands that code starts, as lines: `["git", "push"]` is `git push`. `files`: also those that run a file with code or write one.
+fn commands_in(text: &str, files: bool) -> Vec<String> {
+    let joined = ["\", \"", "', '", "\",\"", "','"].iter().fold(text.to_owned(), |text, gap| text.replace(gap, " ")).replace("', ['", " ").replace("\", [\"", " ");
+    joined.split(['\'', '"', '`', '\n']).filter(|line| {
+        let words = line.split_whitespace().collect::<Vec<_>>();
+        let Some(first) = begins(&words).first().map(|word| base(word)) else { return false };
+        let known = AGENTS.contains(&first) || PROGRAMS.contains(&first) || matches!(first, "rm" | "sudo" | "pkexec" | "git" | "gh" | "npm" | "cargo" | "tmux" | "gio" | "bash" | "sh") || files && (words.iter().any(|word| interprets(base(word)) || is_shell(word) || word.contains('>') || [".sh", ".py", ".js", ".mjs"].iter().any(|end| word.ends_with(end)))
+            || matches!(first, "tee" | "cp" | "mv" | "ln" | "install" | "rsync" | "sed" | "dd" | "touch" | "chmod"));
+        // `snap = x()` is a variable.
+        let set = words.get(1).is_some_and(|word| word.starts_with('=') || matches!(*word, ":" | "+=" | ":="));
+        // The bare name of one that changes nothing without `sudo`, which is looked for on its own.
+        let bare = matches!(line.trim(), "pacman" | "apt" | "apt-get" | "dnf" | "yum" | "apk");
+        known && !set && !bare
+    }).map(str::to_owned).collect()
 }
 
 fn begins_any(parts: &Parts, is: impl Fn(&[&str]) -> bool) -> bool {
@@ -1476,7 +1651,7 @@ pub(super) fn only_shows(text: &str, place: &Place, outside: &Outside) -> bool {
         if own.first().is_none_or(|word| word.len() != 1 && !(own.len() == 1 && word.iter().all(sets))) { return own.is_empty(); }
         (0..own.iter().map(|word| word.len()).max().unwrap_or(0)).all(|n| {
             let words = own.iter().map(|word| word[n.min(word.len() - 1)].as_str()).collect::<Vec<_>>();
-            let look = Look { place, outside, depth: 0, tame: false, strict: false, past: false, skips: false, scratch: false };
+            let look = Look::new(place, outside);
             // As the shell cuts it.
             let cut = || words.iter().flat_map(|word| word.split_whitespace()).collect::<Vec<_>>();
             shows(&words) && (!parts.splits.contains(&at) || shows(&cut())) && (words[0] != "git" || !parts.lost && shows_own(&words[1..], &parts.folders, place, outside)) && look.found(words[0], &words[1..], &parts.folders) == Some(false)
@@ -1706,7 +1881,7 @@ fn system(name: &str, rest: &[&str]) -> bool {
         "loginctl" => matches!(verb, "" | "list-sessions" | "show-session" | "session-status" | "show-user" | "user-status"),
         "docker" | "podman" => matches!(verb, "ps" | "images" | "logs" | "version" | "info" | "top" | "stats" | "inspect") || matches!(rest, ["compose", "ps" | "logs" | "images" | "version" | "ls" | "config", ..] | ["image" | "container" | "volume" | "network", "ls" | "inspect", ..]),
         "docker-compose" | "podman-compose" => matches!(verb, "ps" | "images" | "logs" | "version" | "top" | "config"),
-        "pacman" | "yay" | "paru" => rest.iter().filter(|word| word.starts_with('-') && !word.starts_with("--")).all(|word| word.starts_with("-Q") || word.starts_with("-F") && !word.contains('y')
+        "pacman" | "yay" | "paru" => rest.iter().filter(|word| word.starts_with('-') && !word.starts_with("--")).all(|word| word.starts_with("-Q") || *word == "-T" || word.starts_with("-F") && !word.contains('y')
             || word.starts_with("-S") && word.len() > 2 && word[2..].chars().all(|letter| "silgq".contains(letter))) && rest.first().is_some_and(|word| word.starts_with('-') && word.len() > 1) && !rest.iter().any(|word| word.starts_with("--") && *word != "--color=never"),
         "apt" | "apt-get" | "dnf" | "flatpak" | "snap" => matches!(verb, "list" | "search" | "show" | "info"),
         "gsettings" => matches!(verb, "get" | "list-keys" | "list-schemas" | "list-recursively" | "range" | "describe"),

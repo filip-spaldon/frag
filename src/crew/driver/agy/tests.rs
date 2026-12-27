@@ -495,7 +495,7 @@ fn a_turn_takes_the_images_of_the_user() -> Result<()> {
     let image = home.path().join("shot.gif");
     std::fs::write(&image, b"GIF89a\x01\0\x01\0")?;
     let mut driver = stub(None)?;
-    let turn = || TurnInput { text: "What is this?".into(), images: vec![image.clone()] };
+    let turn = || TurnInput { images: vec![image.clone()], .."What is this?".into() };
     driver.images = false;
     assert!(driver.send(turn()).is_err_and(|error| error.to_string().contains("images")));
     driver.images = true;

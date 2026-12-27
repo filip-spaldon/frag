@@ -271,7 +271,7 @@ fn codex_never_runs_without_asking() {
         for access in Access::ALL {
             let never = crate::adapters::codex::role_mode(mode, access)["approvalPolicy"] == "never";
             assert_eq!(never, mode == Mode::Bypass && access == Access::Write, "{mode:?} {access:?}");
-            assert_eq!(crate::adapters::codex::turn_mode(mode, access)["approvalPolicy"], "untrusted");
+            assert_eq!(crate::adapters::codex::turn_mode(mode, access, &[])["approvalPolicy"], "untrusted");
         }
     }
 }

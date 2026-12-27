@@ -106,10 +106,12 @@ pub struct TurnInput {
     pub text: String,
     /// Copies made by `images::keep`.
     pub images: Vec<PathBuf>,
+    /// Folders outside the project where the sandbox of Codex lets it write.
+    pub writable: Vec<PathBuf>,
 }
 
 impl<T: Into<String>> From<T> for TurnInput {
-    fn from(text: T) -> Self { Self { text: text.into(), images: Vec::new() } }
+    fn from(text: T) -> Self { Self { text: text.into(), images: Vec::new(), writable: Vec::new() } }
 }
 
 /// A turn's text behind what frag adds to it, marked so that the history shows only the text.

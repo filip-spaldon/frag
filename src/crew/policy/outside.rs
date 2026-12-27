@@ -616,6 +616,15 @@ impl<'a> Outside<'a> {
         self.closed.iter().any(|place| below(real, place)) || named(&real.to_string_lossy()) || starts || below(real, &self.home.join("bin")) || programs() || services || system
     }
 
+    /// The same for a file that is written: the notes that all agents share are there to be written. Not what git keeps there.
+    pub fn keeps_from_change(&self, real: &Path) -> bool { self.keeps(real) && !self.is_note(real) }
+
+    fn is_note(&self, real: &Path) -> bool {
+        let Some(notes) = resolve(Path::new(""), &self.home.join(".agents/memory")) else { return false };
+        real.strip_prefix(&notes).is_ok_and(|rest| !rest.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')))
+            && real.extension().is_none_or(|end| end == "md")
+    }
+
     fn expand_home(&self, text: &str) -> PathBuf {
         match text.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => self.home.join(rest.trim_start_matches('/')),

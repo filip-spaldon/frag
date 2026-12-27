@@ -39,6 +39,7 @@ fn words(name: &str, about: &str, cwd: &str) -> String {
         "Task" | "Agent" | "collabAgentToolCall" => "works with a subagent".into(),
         "Skill" => with("loads the skill", about.split(' ').next().unwrap_or_default().into(), "loads a skill"),
         "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" => "plans its work".into(),
+        "TaskStop" => "stops a background task".into(),
         "think" => "thinks".into(),
         _ => with("uses", if about.is_empty() { name.to_owned() } else { about.to_owned() }, "works"),
     }

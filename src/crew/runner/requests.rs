@@ -6,7 +6,7 @@ use crate::crew::db::{Card, Decision, Scope};
 use crate::crew::def::{Access, Mode};
 use crate::crew::driver::{self as agents, Decided};
 use crate::crew::flow::Input;
-use crate::crew::judge::{self, Ruling, Weighing};
+use crate::crew::judge::{self, Facts, Ruling, Weighing};
 use crate::crew::policy::{self, Auto, Care, OwnedKind, OwnedRequest, Verdict};
 use crate::crew::record::paths::{paths_in_command, resolved};
 use crate::crew::report::RefusedBy;
@@ -229,7 +229,7 @@ impl Runner {
     /// check can tell that, and later commands run it.
     fn verdict(&self, role: &str, request: &OwnedRequest, escalated: bool) -> Verdict {
         match self.permission(role, request, escalated) {
-            Verdict::Allow | Verdict::Agent | Verdict::Weigh(_, Care::Word | Care::Judge) if self.def.mode == Mode::Auto && !self.new_code(role, request).is_empty() => Verdict::Weigh(FOREIGN, Care::Ask),
+            Verdict::Allow | Verdict::Agent | Verdict::Weigh(_, Care::Word | Care::Judge | Care::Code) if self.def.mode == Mode::Auto && !self.new_code(role, request).is_empty() => Verdict::Weigh(FOREIGN, Care::Ask),
             verdict => verdict,
         }
     }
@@ -241,6 +241,7 @@ impl Runner {
         let runs = std::cell::OnceCell::new();
         match policy::in_auto(known, &|path| self.made(path, runs.get_or_init(|| self.runs()))) {
             Auto::Free => Verdict::Allow,
+            Auto::Ordinary if self.edits_own(role, request, known) => Verdict::Allow,
             // Claude's own check, or the sandbox of Codex, stands behind what is only unclear or outside the project.
             Auto::Listed(_, Care::Split) if verdict == Verdict::Agent && (agent == AgentKind::Claude && !escalated || sandboxed) => Verdict::Agent,
             // Claude's own check or the sandbox of Codex stands behind it. `request` gives an edit of the others to the judge.
@@ -273,6 +274,7 @@ impl Runner {
         match judge(known) {
             // A role that only reads may read what is nobody's secret, wherever it lies.
             Verdict::Refuse(_) if self.def.mode == Mode::Auto && def.access == Access::Read && policy::in_auto(&known, &|_| false) == Auto::Free => Verdict::Allow,
+            Verdict::Agent if escalated && auto && self.edits_own(role, request, &known) => Verdict::Allow,
             // The paths of an edit say all that it does, in the sandbox or not.
             Verdict::Agent if escalated && matches!(request.kind, OwnedKind::Edit(_)) => Verdict::Agent,
             // The sandbox hides processes and ports, so looking at them has to leave it.
@@ -311,6 +313,12 @@ impl Runner {
         }).collect()
     }
 
+    /// What only looks makes nothing, and the user may work beside it.
+    fn looks(&self, line: &str) -> bool {
+        matches!(policy::classify(&policy::Request { kind: policy::Kind::Command(line), cwd: self.recorder.cwd(), project: self.recorder.project(), closed: &self.closed }),
+            policy::Class::Read | policy::Class::Look | policy::Class::ReadOutside)
+    }
+
     /// Whether the crew made a file or folder, with all that is in it: it came to be, and was changed, only while commands of
     /// the crew ran that name it or the folder it lies in. What was moved there keeps the time of its last change.
     pub(super) fn made(&self, path: &Path, runs: &[Run]) -> bool {
@@ -318,10 +326,7 @@ impl Runner {
         let ms = |time: std::io::Result<std::time::SystemTime>| Some(time.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64);
         let times = |path: &Path| { let meta = path.symlink_metadata().ok()?; Some((ms(meta.created())?, ms(meta.modified())?)) };
         let Some((born, _)) = times(path) else { return false };
-        // What only looks makes nothing, and the user may work beside it.
-        let looks = |line: &str| matches!(policy::classify(&policy::Request { kind: policy::Kind::Command(line), cwd: self.recorder.cwd(), project: self.recorder.project(), closed: &self.closed }),
-            policy::Class::Read | policy::Class::Look | policy::Class::ReadOutside);
-        let runs: Vec<&Run> = runs.iter().filter(|run| run.to >= born && names_folder(&run.text, &name, &self.paths.home) && !*run.looks.get_or_init(|| looks(&run.text))).collect();
+        let runs: Vec<&Run> = runs.iter().filter(|run| run.to >= born && names_folder(&run.text, &name, &self.paths.home) && !*run.looks.get_or_init(|| self.looks(&run.text))).collect();
         let during = |time: i64| runs.iter().any(|run| (run.from..=run.to).contains(&time));
         let own = |path: &Path| times(path).is_some_and(|(born, changed)| during(born) && during(changed));
         if !own(path) { return false; }
@@ -337,6 +342,54 @@ impl Runner {
             }
         }
         true
+    }
+
+    /// The highest folder around a path that came to be while a command of the crew ran that names it, as a worktree or a folder
+    /// for drafts. What lies there is work of the crew, also if something else has changed it since. Never one of the project.
+    fn began(&self, path: &Path, runs: &[Run]) -> Option<PathBuf> {
+        let real = policy::resolve(Path::new("/"), path)?;
+        let project = self.recorder.project();
+        // What programs of the user keep is never a folder for work.
+        if real.strip_prefix(&self.paths.home).is_ok_and(|rest| rest.as_os_str().to_string_lossy().starts_with('.')) { return None; }
+        real.ancestors().take_while(|folder| own_folder(folder, &self.paths.home).is_some()).filter(|folder| {
+            let Some(name) = own_folder(folder, &self.paths.home) else { return false };
+            if folder.starts_with(project) || project.starts_with(folder) || !folder.is_dir() { return false; }
+            let born = folder.metadata().and_then(|meta| meta.created()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|time| time.as_millis() as i64);
+            born.is_some_and(|born| runs.iter().any(|run| (run.from..=run.to).contains(&born) && names_folder(&run.text, &name, &self.paths.home) && !*run.looks.get_or_init(|| self.looks(&run.text))))
+        }).last().map(Path::to_path_buf)
+    }
+
+    /// Whether an edit changes only files in such folders, and none that git or an agent reads as its own.
+    fn edits_own(&self, role: &str, request: &OwnedRequest, known: &policy::Request) -> bool {
+        let OwnedKind::Edit(paths) = &request.kind else { return false };
+        if paths.is_empty() || self.def.roles[role].access != Access::Write || policy::stays_a_question(known, &|_| false).is_some() { return false; }
+        let runs = self.runs();
+        paths.iter().map(|path| request.cwd.join(path)).all(|path| {
+            let Some(rest) = policy::resolve(Path::new("/"), &path).zip(self.began(&path, &runs)).and_then(|(real, folder)| real.strip_prefix(folder).map(Path::to_path_buf).ok()) else { return false };
+            !policy::guarded(&rest) && !rest.components().any(|part| part.as_os_str() == ".git")
+        })
+    }
+
+    /// The worktrees of the project's git that the crew has made. Codex may write there like in the project. It keeps the `.git` of
+    /// such a folder as it is, but not that of one below it, so it is these and not the folder around them.
+    pub(super) fn own_trees(&self) -> Vec<PathBuf> {
+        let trees = crate::crew::record::worktrees(self.recorder.project());
+        if trees.is_empty() { return trees; }
+        let runs = self.runs();
+        trees.into_iter().filter(|tree| self.began(tree, &runs).is_some()).collect()
+    }
+
+    /// What frag itself can tell the judge. None if the code it should read is not certain any more.
+    fn facts(&self, request: &OwnedRequest, care: Care) -> Option<Facts> {
+        let (known, OwnedKind::Command(line)) = (request.as_request(self.recorder.project(), &self.closed), &request.kind) else { return Some(Facts::default()) };
+        if !matches!(care, Care::Code | Care::Ask) { return Some(Facts::default()); }
+        let runs = self.runs();
+        let made = paths_in_command(line, &request.cwd, &self.paths.home).iter().chain([&request.cwd]).filter_map(|path| self.began(path, &runs)).collect::<BTreeSet<_>>();
+        let made: Vec<PathBuf> = made.into_iter().collect();
+        let code = if care == Care::Code { policy::code(&known, &|path| self.made(path, &runs))? } else {
+            match policy::only_takes_away(&known, &made).filter(|_| !made.is_empty()) { Some(code) => code, None => return Some(Facts::default()) }
+        };
+        Some(Facts { made, code: code.into_iter().map(|(path, text)| (path, self.scrubber.redact(&text).0)).collect() })
     }
 
     fn turn_id(&self, role: &str) -> i64 { self.roles.get(role).and_then(|live| live.turn.as_ref()).map_or(0, |turn| turn.id) }
@@ -394,6 +447,7 @@ impl Runner {
         let action = describe(&request);
         let place = format!("{}\n{action}", request.cwd.display());
         let words = judge::words(&db::events(&self.store.conn, &self.session, 0)?, &self.scrubber);
+        let facts = self.facts(&request, care);
         let Some(turn) = &self.live(role).turn else { return Ok(()) };
         let card = |this: &mut Self, id: String, request| {
             this.ask(role, &id, request, escalated)?;
@@ -403,11 +457,16 @@ impl Runner {
         // Until the user says something new the same action gets the same answer.
         if let Some((reason, said)) = turn.denied_actions.get(&place).cloned() && said == words.messages { return self.deny(role, &id, &request, &reason, said); }
         if care == Care::Split { return self.deny(role, &id, &request, &format!("{why}; use a plain command or a file tool, one step at a time"), words.messages); }
-        let Some(prompt) = judge::prompt(&words, &self.scrubber.redact(&action).0, &request.cwd, why, care) else {
-            if care == Care::Ask { return card(self, id, request); }
+        // The same code in the same command is read once.
+        if care == Care::Code && let Some(facts) = &facts && let Some((seen, said, text)) = turn.read_code.get(&place).cloned() && seen == *facts && said == words.messages {
+            if let Some(turn) = &mut self.live(role).turn { turn.let_through.insert(id.clone(), text); }
+            return self.release(role, id, request, agents::Decision::Allow, None);
+        }
+        let Some((facts, prompt)) = facts.and_then(|facts| judge::prompt(&words, &self.scrubber.redact(&action).0, &request.cwd, why, care, &facts).map(|prompt| (facts, prompt))) else {
+            if matches!(care, Care::Ask | Care::Code) { return card(self, id, request); }
             return self.deny(role, &id, &request, &format!("{why}, and it is too long to be checked; use smaller steps"), words.messages);
         };
-        let (weighing, think) = judge::weigh(&self.judge, prompt, words, why, care);
+        let (weighing, think) = judge::weigh(&self.judge, prompt, words, facts, why, care);
         if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.clone(), Open { request, escalated, card: None, grants: Vec::new(), told: None, weighing: Some(weighing) }); }
         self.after_commit(move |_| { aside(think); Ok(()) })?;
         if waits { self.answer_agent(role, id, agents::Decision::Ask) } else { Ok(()) }
@@ -447,14 +506,21 @@ impl Runner {
         if judge::words(&db::events(&self.store.conn, &self.session, 0)?, &self.scrubber).messages != weighing.words.messages {
             return self.weigh(role, id, request, escalated, (weighing.why, weighing.care), false);
         }
+        // What was read has to be what runs.
+        if weighing.facts != Facts::default() && self.facts(&request, weighing.care).as_ref() != Some(&weighing.facts) {
+            return self.weigh(role, id, request, escalated, (weighing.why, weighing.care), false);
+        }
         match ruling {
             Ok(Ruling::Allow { why, quote }) => {
                 let text = if quote.is_empty() { format!("allowed by frag's check: {why}") } else { format!("allowed: you asked for it (\"{quote}\")") };
-                if let Some(turn) = &mut self.live(role).turn { turn.let_through.insert(id.clone(), text); }
+                if let Some(turn) = &mut self.live(role).turn {
+                    if weighing.care == Care::Code { turn.read_code.insert(format!("{}\n{}", request.cwd.display(), describe(&request)), (weighing.facts.clone(), weighing.words.messages.clone(), text.clone())); }
+                    turn.let_through.insert(id.clone(), text);
+                }
                 self.release(role, id, request, agents::Decision::Allow, None)
             }
             // The user can still want it.
-            _ if weighing.care == Care::Ask => self.ask(role, &id, request, escalated),
+            _ if matches!(weighing.care, Care::Ask | Care::Code) => self.ask(role, &id, request, escalated),
             Ok(Ruling::Deny(said)) => self.deny(role, &id, &request, &format!("{}: {said}", weighing.why), weighing.words.messages.clone()),
             Err(error) => self.deny(role, &id, &request, &format!("{}, and the check of it failed: {error:#}", weighing.why), weighing.words.messages.clone()),
         }

@@ -250,9 +250,11 @@ pub(crate) fn role_mode(mode: Mode, access: Access) -> Value {
 
 /// The same limits for the next turns of a running thread. Its MCP servers keep their settings, and
 /// `never` would refuse their tools, so here Codex asks also in Bypass, where frag allows all.
-pub(crate) fn turn_mode(mode: Mode, access: Access) -> Value {
+/// `writable`: more folders where the sandbox of a role that writes lets it write.
+pub(crate) fn turn_mode(mode: Mode, access: Access, writable: &[PathBuf]) -> Value {
     let sandbox = match role_sandbox(mode, access) {
         "read-only" => json!({"type":"readOnly","networkAccess":false}),
+        "workspace-write" if !writable.is_empty() => json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":writable}),
         "workspace-write" => json!({"type":"workspaceWrite","networkAccess":false}),
         _ => json!({"type":"dangerFullAccess"}),
     };

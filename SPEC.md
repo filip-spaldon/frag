@@ -1419,7 +1419,8 @@ foreign servers, so Agy roles keep their native servers.
   decides, and what it gives back is a card, because a rule of the user can ask for that; for Agy the judge of frag decides (see the permission policy).
 - For the details in the window Claude runs with `--thinking-display summarized` (else its thinking comes empty) and Codex with
   `model_reasoning_summary = "auto"`, unless the user's own configuration sets that. Only a role's own thinking counts, not that of its subagents.
-- A Codex request with a reason is to run outside the sandbox. What frag's policy would allow by its text alone is
+- Codex may write in the worktrees of the project that the crew itself has made (`Runner::own_trees`), in `auto` only: they go with a turn as `writableRoots` of its sandbox, whenever they have changed.
+- A Codex request with a reason, or a second try after the sandbox stopped the command (`approvalId`), is to run outside the sandbox. What frag's policy would allow by its text alone is
   then judged as something unknown: a card, outside `bypass`; in `auto` the list and the judge of frag decide. Three exceptions in `auto`: commands that only look or read, with
   programs no file of the project can change; tests and builds of the project (`policy::only_builds`: cargo, npm, go, make, just,
   pytest; behind `--` of cargo only a short list of options), which then can reach the network and files elsewhere, as those of Claude can; and edits, whose paths say all that they do. An answer for the whole crew neither covers it nor
@@ -1825,9 +1826,19 @@ Every running item is one host process of its own (`src/host/`), detached from t
       | `Always` | logins and what shows them; the homes of agents and of frag, what starts by itself, deleting the home, the project or `.git`; `sudo`, the system and other machines; force push and deleting what is published | only a card |
       | `Ask` | deleting, deleting in a database, throwing away work in git, publishing or acting with an account, code of others, tools of another server, a skill that runs commands | the user's words, else a card |
       | `Word` | starting an agent, typing into another terminal, keys and windows of the desktop, code from the network | the user's words, else refused |
+      | `Code` | what is on the list only because of names in code that the command runs, not in the line itself (below) | the judge, which reads the code, else a card |
       | `Judge` | deleting only files in the folders for temporary files; a test of the project that names an agent or what publishes; what nobody knows | Claude's own check, for others the judge, else refused |
       | `Split` | a line that cannot be read to its end, an unknown request | Claude's own check or the sandbox of Codex, for others refused: use a plain command |
 
+    *Code* (`danger::code`): a script in Python or another language that names `rmtree`, `gh`, `pacman` or `swaymsg` may do this to folders and programs
+    of its own, or only have a text about it. So the judge gets the files that the line runs, with those they run themselves and, outside the project, those next to them that they import or name, at most 96 KiB and without secrets, and says what
+    they really do. It is not asked, and the old rule stays, if anything of the list stands in the line itself or as a command of a shell script, or if the code plainly publishes
+    (`git push`, `gh pr merge`, a `POST`), names a login, uses `sudo`, starts an agent or writes to a protected place. A script that the code starts counts in the same way. The same line with the same code is judged once in a turn; if the code
+    has changed when the answer comes, it is judged again.
+    *Folders of the crew* (`Runner::began`): a folder outside the project, below `~/Work/x` or `/tmp/x`, that came to be while a command of the crew ran that names it. Editing files there
+    needs no check for a role with the access `write`, but not in `.git` or what agents read as theirs. If all that a line itself has on the list is `rm`, or `git restore|clean|checkout|switch`, or `git reset` that stays
+    at its commit, and each path and the folder of git lies in such a folder wherever in the line the command stands, the judge hears of it and may allow it without words of the user. Branches, tags and stashes belong to the
+    repository and stay a question. Folders of the home that begin with a dot are never such folders.
     The gravest thing in a line counts, not the first (`danger::strictly`, `danger::past_tests`): a yes to `git push` does not cover the `sudo` behind it.
   - **The judge** (`src/crew/judge.rs`) is a small model without tools: `[memory] llm_command` if that is Claude, else `claude -p --model haiku`, 60 s, no
     other agent. It sees the last six messages of the user, the question that the last of them answers, the action, its folder and the reason, all
@@ -1852,7 +1863,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     which no file of a project can turn into something else.
   - **Syntax checks** (`node --check`, `bash -n`) of project files are project commands, also for a role that only runs tests.
   - **Notes of agents**: Markdown files in `~/.codex/memories` and `~/.agents/memory`, and the folders of the latter, count as an ordinary read,
-    because agents are told to search them before they work; also as one command of a longer line (`cat`, `head`, `tail`, `wc`, `ls`, piped only into a filter). Writing them, links out of there and all else in those homes stay closed.
+    because agents are told to search them before they work; also as one command of a longer line (`cat`, `head`, `tail`, `wc`, `ls`, piped only into a filter). Writing Markdown files in `~/.agents/memory` is ordinary work outside the project, as agents are told to keep notes there; deleting them or moving them away, making links there, the notes of Codex, links out of there and all else in those homes stay closed.
     The long outputs Claude stores for the sessions of the project (`~/.claude/projects/<project>/<session>/tool-results/*.txt|json`) are an ordinary read too.
   - **The list** (`src/crew/policy/danger.rs`): deleting files (but one file of the project with `rm`), deleting in a database, throwing away work in
     git (`reset --hard`, `checkout` and `restore` of files, `clean`, `stash drop`, `branch -D`), publishing or acting with an account (`git push`, writes with
@@ -1938,7 +1949,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     `frag-crew` are `OwnTool`. `memory_write` and every unknown name are `Protected`; a foreign tool
     whose name says that it only reads (`get_…`, `search_…`) is `Outside`.
     Claude's `Agent` is `Delegate` only with the fields `description`, `prompt`, `subagent_type`, `model`, `effort` and
-    `run_in_background`; another one, such as `isolation`, makes it an unknown request. `Glob` reads where its pattern begins.
+    `run_in_background`; another one, such as `isolation`, makes it an unknown request. Its `TaskStop` is `OwnTool`: it stops only what this agent has started. `Glob` reads where its pattern begins.
   - Unknown requests are never allowed by themselves; in `auto` they are refused. Loading a skill is a card that names the
     skill, and in `auto` Claude's own check decides about it, if the skill
     is the user's own or of a plugin, the project has none of that name, and it runs no command while it loads.

@@ -584,6 +584,89 @@ fn only_what_the_crew_made_is_taken_away_without_a_question() {
     }
 }
 
+/// Names in code can mean anything, so the judge reads it. Once for the same code, and what it does not let through is a card.
+#[test]
+fn the_judge_reads_the_code_that_a_command_runs() {
+    for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        let work = crew.paths.home.join("Work/check");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("clean.py"), "import shutil, tempfile\nd = tempfile.mkdtemp()\nshutil.rmtree(d)\n").unwrap();
+        let line = "python3 ~/Work/check/clean.py";
+        crew.agents.rules(true, "only its own folder");
+        crew.agents.turn(COORDINATOR, [Step::Ask(command(line), vec![]), Step::Ask(command(line), vec![]), done("ok")]);
+        assert_eq!(crew.say("go"), State::Idle, "{agent:?}");
+        let world = |crew: &Crew| { let world = crew.agents.world(); (world.judged.len(), world.decisions.iter().filter(|decision| **decision == agents::Decision::Allow).count()) };
+        assert_eq!(world(&crew), (1, 2), "{agent:?}");
+        assert!(crew.agents.world().judged[0].contains("tempfile.mkdtemp()"), "{agent:?}");
+        // Other code is another question, and a no of the judge is one for the user.
+        fs::write(work.join("clean.py"), "import shutil\nshutil.rmtree('/srv/data')\n").unwrap();
+        crew.agents.rules(false, "it deletes data");
+        assert!(asks(&mut crew, command(line)), "{agent:?}");
+        crew.deny("no");
+        // What stands in the line itself is asked as before.
+        assert!(asks(&mut crew, command("python3 ~/Work/check/clean.py; git push --force")), "{agent:?}");
+        crew.deny("no");
+    }
+}
+
+/// A folder that the crew made for its work is its own: edits there, and what the judge knows of it.
+#[test]
+fn a_work_folder_of_the_crew_is_its_own() {
+    let start = |id: &str, text: &str| Step::Event(DriverEvent::ToolStart { id: id.into(), name: "Bash".into(), summary: text.into() });
+    let end = |id: &str| Step::Event(DriverEvent::ToolEnd { id: id.into(), ok: true, summary: String::new() });
+    for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        let (work, project) = (crew.paths.home.join("Work"), crew.project.clone());
+        fs::create_dir_all(work.join("mine")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let tree = work.join("review/wt");
+        let (make, at) = (tree.clone(), project.clone());
+        crew.agents.turn(COORDINATOR, [start("a", "git worktree add ~/Work/review/wt"), Step::Do(Box::new(move || {
+            fs::create_dir_all(make.parent().unwrap()).unwrap();
+            assert!(Program::new("git").args(["worktree", "add", "-q", "--detach"]).arg(&make).current_dir(&at).status().unwrap().success());
+        })), end("a"), done("ok")]);
+        crew.say("go");
+        // Changed since, also by somebody else.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        fs::write(tree.join("lib.rs"), "fn two() {}\n").unwrap();
+
+        let edit = |path: &str| OwnedKind::Edit(vec![work.join(path)]);
+        assert!(!asks(&mut crew, edit("review/wt/lib.rs")), "{agent:?}");
+        assert_eq!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{agent:?}");
+        assert!(crew.agents.world().judged.is_empty(), "{agent:?}");
+        // Not what git runs, though.
+        crew.agents.rules(false, "leave it");
+        asks(&mut crew, edit("review/wt/.git/hooks/pre-commit"));
+        assert_ne!(crew.agents.world().decisions.last(), Some(&agents::Decision::Allow), "{agent:?}");
+        if !crew.cards().is_empty() { crew.deny("no"); }
+        crew.agents.world().rulings.clear();
+        crew.agents.rules(false, "leave it");
+        assert!(!asks(&mut crew, edit("mine/a.md")), "{agent:?}");
+        assert_ne!(crew.agents.world().decisions.pop(), Some(agents::Decision::Allow), "{agent:?}");
+        crew.agents.world().rulings.clear();
+
+        // The judge hears whose folder it is where only that is the question.
+        let hears = |crew: &mut Crew, line: &str| { assert!(asks(crew, command(line)), "{agent:?} {line}"); crew.deny("no"); crew.agents.world().judged.last().unwrap().contains("made_by_crew") };
+        assert!(hears(&mut crew, "cd ~/Work/review/wt; git checkout -- lib.rs"), "{agent:?}");
+        assert!(!hears(&mut crew, "cd ~/Work/review/wt; git checkout -- lib.rs; git push"), "{agent:?}");
+        assert!(!hears(&mut crew, "cd ~/Work/mine; git checkout -- lib.rs"), "{agent:?}");
+        assert!(!hears(&mut crew, "git checkout -- lib.rs"), "{agent:?}");
+
+        // Codex may write to its worktrees without leaving the sandbox, and only in `auto`.
+        let last = |crew: &Crew| crew.agents.world().sent.last().unwrap().1.writable.clone();
+        assert_eq!(last(&crew), if agent == AgentKind::Codex { vec![tree.clone()] } else { vec![] }, "{agent:?}");
+        crew.tell(Command::Mode(Mode::Ask));
+        crew.agents.turn(COORDINATOR, [done("ok")]);
+        crew.say("go");
+        assert!(last(&crew).is_empty(), "{agent:?}");
+    }
+}
+
 /// Others can write a pull request. Its code asks once in a turn, before anything can run it.
 #[test]
 fn code_of_a_pull_request_is_one_question() {

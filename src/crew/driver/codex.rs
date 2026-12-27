@@ -66,6 +66,9 @@ pub(super) struct CodexDriver {
     mode: Mode,
     /// The limits Codex has now. Those of a new mode go out with the next turn.
     limits: Value,
+    /// Folders outside the project where the sandbox lets it write now, and those for the next turn.
+    writable: Vec<PathBuf>,
+    next_writable: Vec<PathBuf>,
     subagents: bool,
     resume_usage: bool,
     totals: BTreeMap<String, Tokens>,
@@ -122,7 +125,7 @@ impl CodexDriver {
 
     fn new(rpc: Rpc, thread: String, cwd: PathBuf, role: &RoleStart<'_>) -> Self {
         Self { rpc, thread, cwd, children: BTreeMap::new(), access: role.def.access, mode: role.mode,
-            limits: role_mode(role.mode, role.def.access),
+            limits: role_mode(role.mode, role.def.access), writable: Vec::new(), next_writable: Vec::new(),
             subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
             quota: Value::Null, turn: None, control: BTreeSet::new(), events: VecDeque::new(), pending: BTreeMap::new(),
             passed: BTreeMap::new(), requests: VecDeque::new(), completed: VecDeque::new(), completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
@@ -525,10 +528,10 @@ impl CodexDriver {
         } else if matches!(kind, OwnedKind::Network(_)) {
             command.map(|line| reason.map_or_else(|| line.into(), |reason| format!("{line} — {reason}")))
         } else { reason.map(str::to_owned) };
-        // Codex gives a reason only for what is to run outside the sandbox, at once or in a second try.
+        // Codex gives a reason only for what is to run outside the sandbox, at once or in a second try. That one has an id of its own.
         let crew_tool = is_crew_tool(&kind)
             || (method == "mcpServer/elicitation/request" && nonempty(&params["serverName"]) == Some("frag-crew"));
-        let escalated = matches!(kind, OwnedKind::Command(_) | OwnedKind::Edit(_)) && !params["reason"].is_null();
+        let escalated = matches!(kind, OwnedKind::Command(_) | OwnedKind::Edit(_)) && (!params["reason"].is_null() || !params["approvalId"].is_null());
         let sandboxed = matches!(kind, OwnedKind::Command(_)) && !escalated;
         let item = nonempty(&params["itemId"]).map(str::to_owned);
         let turn = nonempty(&params["turnId"]).map(str::to_owned);
@@ -582,11 +585,12 @@ impl CodexDriver {
         let text = prefaced([&self.resume_prompt, ""], &text);
         input.push(json!({"type":"text","text":text,"text_elements":[]}));
         let limits = role_mode(self.mode, self.access);
-        let mut params = if limits == self.limits { json!({}) } else { turn_mode(self.mode, self.access) };
+        let writable = std::mem::take(&mut self.next_writable);
+        let mut params = if limits == self.limits && writable == self.writable { json!({}) } else { turn_mode(self.mode, self.access, &writable) };
         params["threadId"] = json!(self.thread);
         params["input"] = json!(input);
         let id = self.rpc.request("turn/start", params)?;
-        self.limits = limits;
+        (self.limits, self.writable) = (limits, writable);
         self.resume_prompt.clear();
         self.turn = Some(Turn::new(Some((id, Instant::now() + START_LIMIT)), None));
         self.events.push_back(DriverEvent::TurnStarted);
@@ -687,6 +691,7 @@ impl Driver for CodexDriver {
             images::data(image)?;
             Ok(json!({"type":"localImage","path":image}))
         }).collect::<Result<_>>()?;
+        self.next_writable = turn.writable;
         self.input(images, turn.text)
     }
 
@@ -912,7 +917,7 @@ fn command_kind(params: &Value, command: Option<&str>) -> OwnedKind {
     if !fields(params, &["threadId", "turnId", "itemId", "startedAtMs", "approvalId", "environmentId",
         "kind", "command", "cwd", "reason", "commandActions", "networkApprovalContext", "additionalPermissions",
         "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments", "availableDecisions"]) ||
-        !params["approvalId"].is_null() || !params["additionalPermissions"].is_null() {
+        !params["additionalPermissions"].is_null() {
         return OwnedKind::Unknown;
     }
     if !params["networkApprovalContext"].is_null() {

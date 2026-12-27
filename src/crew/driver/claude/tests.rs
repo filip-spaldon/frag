@@ -360,6 +360,13 @@ fn hook_decides_before_every_tool() {
 }
 
 #[test]
+fn claude_may_stop_its_own_task() {
+    let kind = |input: Value| tool_kind("TaskStop", &input, Path::new("/project"));
+    assert_eq!(kind(json!({"task_id":"b1"})), OwnedKind::Tool { server: String::new(), name: "TaskStop".into() });
+    assert_eq!(kind(json!({"task_id":"b1","new":true})), OwnedKind::Unknown);
+}
+
+#[test]
 fn only_a_known_input_starts_a_subagent() {
     let kind = |name: &str, input: Value| tool_kind(name, &input, Path::new("/project"));
     // As Claude sends it (spike S2).
@@ -751,7 +758,7 @@ fn a_turn_takes_the_images_of_the_user() {
     let image = home.path().join("shot.gif");
     std::fs::write(&image, b"GIF89a\x01\0\x01\0").unwrap();
     let mut driver = echo();
-    driver.send(TurnInput { text: "What is this?".into(), images: vec![image] }).unwrap();
+    driver.send(TurnInput { images: vec![image], .."What is this?".into() }).unwrap();
     let Some(Item::Json(frame)) = driver.child.read_until(Instant::now() + CONTROL_TIMEOUT) else { panic!("nothing was sent") };
     assert_eq!(frame["message"]["content"], json!([{"type":"text","text":"What is this?"},
         {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlhAQABAA=="}}]));

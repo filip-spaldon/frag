@@ -226,6 +226,13 @@ fn submodule(path: &Path) -> Option<Seen> {
     Some(seen)
 }
 
+/// The other working copies of the repository that a folder belongs to. None of a folder without git.
+pub(crate) fn worktrees(project: &Path) -> Vec<PathBuf> {
+    let list = git(project, &["worktree", "list", "--porcelain", "-z"], None).unwrap_or_default();
+    // The first one is the repository itself.
+    list.split(|byte| *byte == 0).filter_map(|line| std::str::from_utf8(line).ok()?.strip_prefix("worktree ")).skip(1).map(PathBuf::from).filter(|tree| tree != project && tree.is_dir()).collect()
+}
+
 /// Git in the user's repository, for reading only.
 pub(super) fn git(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");

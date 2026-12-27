@@ -132,6 +132,16 @@ sessions over. Update `frag-server` first, then join each workspace again.
   a "go on" after signing in reached it alone.
 - The tokens of a Claude role no longer count its earlier work again after its session was resumed.
 - One-off runs of Agy (`agy -p`) no longer stand in the list, like those of Claude and Codex, and neither do conversations of its subagents.
+- Moving the last part of a crew's session elsewhere (`m`, `frag attach`) no longer deletes the crew: it is refused, and so is moving a session whose agent runs.
+- A question of a role is answered only by a key or click that is meant for it: not by a text a phone pastes as keys, by a key pressed before the question was in sight, or
+  while a list or dialog covers it. Bypass goes on only with its own `enter`.
+- A refused `/schedule`, `/loop` or `/goal` stands in the line again. `x` on a timer, a click on a role, and `p` in the details act only on what was chosen.
+- `R` no longer holds the window up. The native delete shows all its files before it takes a `yes`.
+- Notes: two writers at once keep both notes, archiving by a path finds exactly that note, a model replaces only notes of its project that it was shown, and secrets in notes
+  no longer reach the index, embeddings or an agent.
+- A `config.toml`, token or state file that cannot be read is no longer replaced by an empty one, and changes keep a backup.
+- Trash: a session reopened meanwhile is not purged, a transcript written during its move is not lost, and a restore writes only into transcript folders of the agents.
+- `frag setup` refuses a config that is a link into `~/.agents` or another file of an agent, and `frag reset` finds links at any depth.
 - CI runs on pushes to `dev` and by hand, and a newer push cancels the older run.
 
 ## v0.10.0-beta.1 (2026-12-16)

@@ -582,7 +582,7 @@ shows a hidden session for good.
 | `a` / `r` | archive / reopen |
 | `d` | delete (confirmation) |
 | `m` | move a segment into another session |
-| `R` | re-index native transcripts (and sync active remote workspace) |
+| `R` | re-index native transcripts beside the window (`re-indexing…`), then sync the active remote workspace |
 | `?` / `q` | help / close the list (see below) |
 
 **Open dialog** (`enter` on a session, in the list, the search or Detail). The title and, on the
@@ -609,7 +609,8 @@ dialog comes back with the message and the reason.
 
 The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `←→` chooses the preset
 (a crew of `config.toml`), `shift+tab` the next mode. With more than one, the lines below the row show the presets with the chosen one marked, and which agent
-plays which role in it; on a short screen only the row names it. Bypass, and an agent that works in the session, take a second `enter`. A
+plays which role in it; on a short screen only the row names it. Bypass, and an agent that works or has to end in the session, take a second `enter`;
+it counts only for the same agent process and the same text, while the warning still stands there. A
 session that has a crew goes on with that one, and its row is preselected. When no crew could be made, the dialog opens
 again with what was typed and the reason, after any dialog that is open meanwhile. On a teammate's session the Crew row refuses
 with `"continue a teammate's session with an agent first, then start a crew in it"`.
@@ -690,14 +691,16 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   "may still run" until the user writes again.
 
 - `enter` sends; with an empty line it lets a paused or stopped crew go on, else shows the whole question, the turn
-  the crew works on, or unfolds how the last one went (without such a line: shows all of it). `shift+tab` changes the mode once the choice rests; Bypass takes an `enter`. `PgUp`/`PgDn` and the wheel scroll.
+  the crew works on, or unfolds how the last one went (without such a line: shows all of it). `shift+tab` changes the mode once the choice rests; Bypass takes an `enter` that came alone, and anything else (a click, a paste, another key) takes the choice back. `PgUp`/`PgDn` and the wheel scroll.
   `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
   or is on its way goes on in its order.
 - A question of a role is a card above the line: who wants what, then in one short English sentence what the command does, then dim at most two rows of the command and of the reason, then
   the keys as buttons, each part apart. The plain words come from the model of the judge (`judge::explain`), in every mode, a few seconds after the card, which does not wait for them.
   The model gets the command and the folder, without secrets, and decides nothing. Without an answer, or with Claude turned off, the card stands
   without them. In a small window they give way before the reason and the command. How many rows are hidden always shows; `enter` shows the whole question, which takes the same keys. It is answered with `1` once, `2` until the crew ends (not in Auto), `3`
-  no with a reason. A digit counts only on an empty line and from 300 ms after the card appeared; pasted text never does.
+  no with a reason. A digit or a click counts only on an empty line, when the card has been in sight for 300 ms and
+  when it came alone: other keys within 30 ms, or a text within 100 ms before it, make it text of the line. So a line pasted as keys, as a phone does it, answers nothing.
+  A card behind a list, a page, a menu or a dialog is not in sight; its time begins again when it is.
   A click on a card's key answers only the card it was pressed on. A reason belongs to its question: when that got its
   answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
   That message is text whatever it begins with: `/stop` in it is no command of frag, nor of the agent.
@@ -720,6 +723,7 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   room the long ones are `done` and `open`. Of two agents the one that asks, then the one that works, is named.
 - A running session is listed and counted under Active even when the curation rules hide it. Trash, both ways,
   is refused while an agent runs it (also `frag rm`), and archiving while an agent or a crew works, waits or needs the user.
+  A segment does not move (`m`, `frag attach`) while its agent runs, nor when it is the only one of a session with a crew: the crew would go with it.
 - What the user opens or comes back from is selected; when another view or the filter leaves it out, the list goes to
   Active, and to all agents and folders if need be. An open Detail shows what was written meanwhile.
 - A new Claude session is told by its id. A Codex or Agy one is the first native session of that
@@ -1007,8 +1011,9 @@ Setup registers frag once in the active home of each enabled agent. It adds only
   CRLF TOML with multi-line strings, read-only config files, and non-directory/unreadable skills
   folders are refused before any write. Each file gets a backup `<file>.bak.<time>`, then a new file
   beside it is renamed over it with the same mode and owner. A linked config is written at its
-  target. If any file changed since the plan was shown, nothing is written; the bytes are compared
-  again right before each rename.
+  target, which has to be a file of the user's (dotfiles) or the same file of another account of that agent. One that leads into
+  `~/.agents`, rules files, transcripts, frag's folders, keys or another file of an agent home is refused and named. If any file or link
+  changed since the plan was shown, nothing is written; the bytes are compared again right before each rename.
 - **Registration check**: `"disabled": true` (and `enabled = false`) counts as not registered. A
   registered `frag` binary at another path that exists and is a regular file counts as registered,
   and both `frag doctor` and `frag setup` note that it is another binary.
@@ -1093,7 +1098,12 @@ agent hooks (N1):
 - **Privacy scrubber (`src/memory/privacy.rs`)**: redacts provider keys (`sk-ant-`, `sk-`, `gh*`,
   `github_pat_`, `AIza`, `xox*`, `AKIA`), `Bearer`/`Basic` authorization headers, PEM private
   keys, credentialed URLs, env/config secrets, and custom `[memory] redact_patterns` before
-  indexing, writing via `memory_write`, or capturing episodes.
+  indexing, writing via `memory_write`, or capturing episodes. The index, the text sent for embeddings, `memory_query` and
+  `memory_read` hold the redacted text; the note itself is not changed. The hash of an indexed file covers the version of the
+  filter and the user's patterns, so a change of either reads every note again at the next sync.
+- **Writers do not overwrite each other**: a new note never replaces a file (the second writer gets another name), and a rewrite
+  replaces only the bytes it was made from, else it reads the note again. A merge compares each note when it replaces it. Notes are
+  regular files; anything else in their place is refused at once.
 - **Hookless automatic capture & maintenance**: deterministic zero-LLM episode capture runs
   from `frag memory capture` and after 5 minutes of session idle in `frag watch`. With
   `auto_capture = false`, or `llm_extract` other than `"auto"` (`"manual"`, `"off"`), a crew makes no
@@ -1103,9 +1113,10 @@ agent hooks (N1):
   `memory.llm_fallback_command` if it fails. An empty command is skipped. The runner uses the agents'
   active homes, bounded output and a timeout. By default it runs Claude and Codex
   without agent tools, user MCP servers or session persistence.
-  `frag memory consolidate` deduplicates or LLM-promotes active episodes into curated notes.
+  `frag memory consolidate` deduplicates or LLM-promotes active episodes into curated notes. Episodes go whole into as many prompts as
+  they need, and only those of an answered prompt are archived. The model may supersede only a note it was shown, by its id, in its own project or global.
   `frag memory sweep` evaluates decay/expiry in dry-run mode by default
-  (`--apply` executes archiving and local episode deletion).
+  (`--apply` executes archiving and local episode deletion). It stops when the episodes folder is a link or overlaps the shared memory or an agent's home.
 
 ### 16.4 Team Workspaces (`frag-server` & `frag-privacy`)
 
@@ -1592,7 +1603,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
     ends after 7 days. What could not come within an hour of its time is not done, and a notice says so; a loop comes once and goes on. An error stands in the conversation. Stop leaves
     timers, ending the crew does not. A paused crew takes no new one, and nothing comes while it is paused. They come from the crew's own process, which stays while there are some, with its agents closed after 30 minutes of rest. After a restart of the computer
     they go on when the crew is opened.
-  - `/goal`, `/loop` and `/schedule` without a text open one page (`src/tui/crew_later.rs`) with the goal and the timers; `x` removes one. The head of the window shows the round and the next time.
+  - `/goal`, `/loop` and `/schedule` without a text open one page (`src/tui/crew_later.rs`) with the goal and the timers; `x` removes one, by its number, so one with the same text stays. The head of the window shows the round and the next time.
 - **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
   to the Coordinator.
 - **A new process for a role** (another agent for one job, a new mode, after a turn that was cut) ends the old one first, and
@@ -1956,7 +1967,8 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
     `HOME` there; it names the program (Linux: `/proc`, macOS: `lsof` and `ps`). A process of the user that the system lets nobody look
     into is named, and refused when it is frag or an agent; one of another user is named when it is called so, else only counted. It also refuses when a listed path, or a folder on the way to it, is a
     link or on another file system, and when it is, holds or lies in an agent's home, `~/.agents`, the backup or the target
-    of a link in one of these (a skill of an agent may be a link into the old shared layer), however that is spelled.
+    of a link at any depth in one of these (a skill of an agent may be a link into the old shared layer), however that is spelled. A folder
+    of an agent's home that cannot be listed refuses the reset.
   - It asks for the word `reset`; there is no `--yes`, and what was typed before the question does not count. Then it takes the
     lock that keeps hosts from starting, repeats every check, and compares with the list that was shown.
   - **The database goes first**, with its WAL, as the files are, to `frag.db.v<version>.<epoch>`; SQLite reads only a private copy of it.
@@ -1977,13 +1989,16 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   regular (non-symlink) files whose canonical path stays inside a transcript folder of the active
   Claude (`projects/`) or Codex (`sessions/`, `archived_sessions/`) home may move (such a folder may
   itself be a link, as Omarchy makes them for added accounts), and only the files the user confirmed move: if the session's files changed
-  while the prompt was open, nothing moves and the user has to confirm the new list.
+  while the prompt was open (inode, size or time of one is another), nothing moves and the user has to confirm the new list.
+  Paths stand there escaped, and `yes` counts only once the end of the list was in sight (`↑↓`, `PgUp`/`PgDn`, wheel).
   When a move crosses filesystems or exclusive rename is unavailable, trash and restore copy
-  to a free name and sync the copy before removing the source.
+  to a free name, sync the copy and compare the source again before removing it. When the source changed or cannot go, both stay and the
+  manifest keeps the entry.
 - Restoring preserves any occupied directory entry (e.g. sync brought back an older copy):
   that file and its manifest entry stay in the trash, frag reports it, and the trash directory
   goes only once nothing is left in it. A file enters the manifest before it moves. A manifest that cannot be read
-  stops the restore, and a file it does not name stays in the trash and is reported.
+  stops the restore, and a file it does not name stays in the trash and is reported. A file goes back only from the session's own trash folder and
+  only into a transcript folder of an account that is known now.
 - A native session id must be a hyphenated UUID (as in the agents' file names). Ingest skips
   other transcripts.
 - `frag show` escapes control characters (newline and tab stay), so a
@@ -1991,7 +2006,11 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 - Codex native deletion leaves the thread's index row in `state_5.sqlite`, because frag never
   edits Codex databases. Codex then reports "no rollout found" for that thread (S8); the
   confirmation dialog says so.
-- Trash is purged after `trash.purge_after_days` (default 30). **Purging is irreversible.**
+- Trash is purged after `trash.purge_after_days` (default 30). **Purging is irreversible.** Purge and reopen hold the start locks of the session, and
+  purge looks at its state and age again in its transaction.
+- **frag's own settings** (`config.toml`, tokens, `workspaces-state.json`): only a missing file counts as empty. One that cannot be read or parsed stops the
+  change and is named. Every change of `config.toml` goes through one writer (`edit_config`): `config.lock` in the data folder, a backup beside it, a new file
+  renamed over it; its link and mode stay.
 - Every destructive TUI action requires an explicit confirmation.
 
 ## 19. Tech stack

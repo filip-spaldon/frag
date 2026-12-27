@@ -863,7 +863,7 @@ impl Open {
 }
 
 /// The length of a text up to the `close` that ends it.
-fn closed_by(text: &str, open: char, close: char) -> Option<usize> {
+pub(super) fn closed_by(text: &str, open: char, close: char) -> Option<usize> {
     let (mut depth, mut quote, mut escaped) = (0, None, false);
     for (at, c) in text.char_indices() {
         if escaped { escaped = false; continue; }

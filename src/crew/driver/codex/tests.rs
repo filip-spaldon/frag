@@ -15,7 +15,11 @@ fn replay_role(mode: Mode) -> Result<CodexDriver> {
 
 /// The same in its turn "turn".
 fn working() -> Result<CodexDriver> {
-    let mut driver = replay()?;
+    working_mode(Mode::Auto)
+}
+
+fn working_mode(mode: Mode) -> Result<CodexDriver> {
+    let mut driver = replay_role(mode)?;
     driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"turn"}}}))?;
     driver.events.clear();
     Ok(driver)
@@ -586,7 +590,7 @@ fn lean_role_starts_without_foreign_servers_and_plugins() -> Result<()> {
 
 #[test]
 fn the_sandbox_holds_what_frag_cannot_judge() -> Result<()> {
-    let mut driver = working()?;
+    let mut driver = working_mode(Mode::Ask)?;
     driver.frame(command_request(1, "role-thread"))?;
     assert_eq!(driver.decide(&"1".into(), Decision::Agent)?, Decided::Answered);
     assert_eq!(sent(&mut driver), json!({"id":1,"result":{"decision":"accept"}}));
@@ -647,9 +651,19 @@ fn mode_change_applies_to_the_running_role() -> Result<()> {
         assert!(params.remove("input").is_some() && params.remove("threadId").is_some());
         Ok(json!(params))
     };
-    assert_eq!(turn(&mut driver)?, json!({}));
-    // The same limits in Codex, so frag's policy is all that changes.
-    for mode in [Mode::Ask, Mode::Edits, Mode::Auto] { assert_eq!(driver.set_mode(mode)?, Applied::Now); }
+    let auto = json!({"sandboxPolicy":{"type":"workspaceWrite","networkAccess":false},"approvalPolicy":"on-request","approvalsReviewer":"auto_review"});
+    assert_eq!(turn(&mut driver)?, auto);
+    assert_eq!(driver.set_mode(Mode::Ask)?, Applied::NextTurn);
+    assert_eq!(turn(&mut driver)?, json!({"sandboxPolicy":auto["sandboxPolicy"],"approvalPolicy":"untrusted","approvalsReviewer":"user"}));
+    assert_eq!(driver.set_mode(Mode::Edits)?, Applied::Now);
+    assert_eq!(driver.set_mode(Mode::Auto)?, Applied::NextTurn);
+    assert_eq!(turn(&mut driver)?, auto);
+    driver.turn = None;
+    assert_eq!(driver.set_mode(Mode::Ask)?, Applied::Now);
+    assert_eq!(turn(&mut driver)?["approvalsReviewer"], "user");
+    driver.turn = None;
+    assert_eq!(driver.set_mode(Mode::Auto)?, Applied::Now);
+    assert_eq!(turn(&mut driver)?, auto);
     // The sandbox of a running turn stays.
     assert_eq!(driver.set_mode(Mode::Plan)?, Applied::NextTurn);
     assert_eq!(driver.set_mode(Mode::Auto)?, Applied::Now);
@@ -668,11 +682,10 @@ fn mode_change_applies_to_the_running_role() -> Result<()> {
 fn the_sandbox_gets_more_folders_with_a_turn_and_loses_them_again() -> Result<()> {
     let mut driver = replay_role(Mode::Auto)?;
     let policy = |roots: &[&str]| if roots.is_empty() { json!({"type":"workspaceWrite","networkAccess":false}) } else { json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":roots}) };
-    // Nothing goes out when nothing has changed.
-    for (writable, limits) in [(&[][..], Value::Null), (&["/work/wt"], policy(&["/work/wt"])), (&["/work/wt"], Value::Null), (&[], policy(&[]))] {
+    for writable in [&[][..], &["/work/wt"], &["/work/wt"], &[]] {
         driver.turn = None;
         driver.send(TurnInput { writable: writable.iter().map(PathBuf::from).collect(), .."go".into() })?;
-        assert_eq!(sent(&mut driver)["params"]["sandboxPolicy"], limits);
+        assert_eq!(sent(&mut driver)["params"]["sandboxPolicy"], policy(writable));
     }
     assert!(turn_mode(Mode::Plan, Access::Write, &["/work/wt".into()])["sandboxPolicy"].get("writableRoots").is_none());
     Ok(())
@@ -900,7 +913,7 @@ for raw in sys.stdin:
 /// Codex asks again for the same call, now without the sandbox. Only one of the two runs.
 #[test]
 fn a_second_try_uses_up_the_first_yes() -> Result<()> {
-    let mut driver = working()?;
+    let mut driver = working_mode(Mode::Ask)?;
     let ask = |id: u64| {
         let mut request = command_request(id, "role-thread");
         request["params"]["itemId"] = json!("item-1");
@@ -1042,5 +1055,383 @@ fn codex_makes_room_in_a_turn_of_its_own() -> Result<()> {
     driver.frame(json!({"id":asked["id"],"error":{"code":-32600,"message":"nothing to compact"}}))?;
     assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { text, cut: false, .. } if text == "nothing to compact")));
     assert!(driver.turn.is_none());
+    Ok(())
+}
+
+#[test]
+fn reviewer_limits_at_start_resume_and_each_turn() -> Result<()> {
+    for mode in [Mode::Ask, Mode::Edits, Mode::Auto, Mode::Plan, Mode::Bypass] {
+        for access in [Access::Read, Access::Write, Access::Tests] {
+            let def = role_def(access);
+            let auto = mode == Mode::Auto && access != Access::Read;
+            let policy = if auto { "on-request" } else { "untrusted" };
+            let reviewer = if auto { "auto_review" } else { "user" };
+            let (sandbox, kind) = match (mode, access) {
+                (Mode::Plan, _) | (_, Access::Read) => ("read-only", "readOnly"),
+                (Mode::Bypass, _) => ("danger-full-access", "dangerFullAccess"),
+                _ => ("workspace-write", "workspaceWrite"),
+            };
+            for resume in [None, Some("role-thread")] {
+                let role = RoleStart { role: "tester", def: &def, mode, cwd: Path::new("/w/project"), resume,
+                    prompt: "", driver_id: "driver", session: "session" };
+                let (method, params) = thread_start(&role, role.cwd, &RoleServers { program: "/stub/frag".into() }, &json!({}))?;
+                assert_eq!(method, if resume.is_some() { "thread/resume" } else { "thread/start" });
+                assert_eq!(params["approvalPolicy"], if mode == Mode::Bypass && access == Access::Write { "never" } else { policy });
+                assert_eq!(params["approvalsReviewer"], reviewer);
+                assert_eq!(params["sandbox"], sandbox);
+                if kind != "dangerFullAccess" { assert_eq!(params["config"]["sandbox_workspace_write.network_access"], false); }
+            }
+            let turn = turn_mode(mode, access, &["/w/tree".into()]);
+            assert_eq!(turn["approvalPolicy"], policy);
+            assert_eq!(turn["approvalsReviewer"], reviewer);
+            assert_eq!(turn["sandboxPolicy"]["type"], kind);
+            if kind != "dangerFullAccess" { assert_eq!(turn["sandboxPolicy"]["networkAccess"], false); }
+            if kind == "workspaceWrite" { assert_eq!(turn["sandboxPolicy"]["writableRoots"], json!(["/w/tree"])); }
+        }
+    }
+    Ok(())
+}
+
+fn guardian(id: &str, line: &str) -> Value {
+    json!({"method":"item/autoApprovalReview/completed","params":{"threadId":"role-thread","turnId":"turn",
+        "startedAtMs":10,"completedAtMs":20,"reviewId":id,"targetItemId":"item","decisionSource":"agent",
+        "review":{"status":"denied","riskLevel":"high","userAuthorization":"low","rationale":"Outside project"},
+        "action":{"type":"command","source":"unifiedExec","command":line,"cwd":"/w/project"}}})
+}
+
+fn card(driver: &mut CodexDriver) -> RequestId {
+    let Some(DriverEvent::Request { id, request, escalated: true }) = driver.events.pop_front() else { panic!("no card") };
+    assert_eq!(request.cwd, Path::new("/w/project"));
+    assert!(request.agent_note.unwrap().contains("Outside project"));
+    id
+}
+
+fn finish(driver: &mut CodexDriver, turn: &str, status: &str) -> Result<()> {
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":turn,"status":status}}}))
+}
+
+#[test]
+fn denial_is_a_card_and_a_live_yes_goes_only_to_codex() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(guardian("r1", "touch ../a"))?;
+    assert_eq!(requests(&driver), [(OwnedKind::Command("touch ../a".into()), Path::new("/w/project"))]);
+    let id = card(&mut driver);
+    for decision in [Decision::Ask, Decision::Agent] { assert_eq!(driver.decide(&id, decision)?, Decided::Card); }
+    assert_eq!(driver.decide(&id, Decision::Allow)?, Decided::Later);
+    let approve = sent(&mut driver);
+    assert_eq!(approve["method"], "thread/approveGuardianDeniedAction");
+    assert_eq!(approve["params"], json!({"threadId":"role-thread","event":{
+        "id":"r1","target_item_id":"item","turn_id":"turn","started_at_ms":10,"completed_at_ms":20,
+        "status":"denied","risk_level":"high","user_authorization":"low","rationale":"Outside project","decision_source":"agent",
+        "action":{"type":"command","source":"unified_exec","command":"touch ../a","cwd":"/w/project"}}}));
+    driver.frame(json!({"id":approve["id"],"result":{}}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Answered { id: got }) if got == id));
+    finish(&mut driver, "turn", "completed")?;
+    assert!(matches!(driver.events.front(), Some(DriverEvent::TurnDone { cut:false, refused:false, .. })));
+    Ok(())
+}
+
+#[test]
+fn root_review_interrupts_then_continues_as_one_turn() -> Result<()> {
+    let mut driver = working()?;
+    let line = "/usr/bin/bash -lc 'echo ok && env A=b timeout 5 sudo whoami'";
+    let mut start = guardian("r1", line);
+    start["method"] = json!("item/autoApprovalReview/started");
+    start["params"]["review"] = json!({"status":"inProgress"});
+    driver.frame(start)?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Refused { what, .. }) if what == line));
+    let stop = sent(&mut driver);
+    assert_eq!(stop["method"], "turn/interrupt");
+    assert_eq!(stop["params"], json!({"threadId":"role-thread","turnId":"turn"}));
+    driver.frame(guardian("r1", line))?;
+    finish(&mut driver, "turn", "interrupted")?;
+    driver.frame(json!({"id":stop["id"],"result":{}}))?;
+    let again = sent(&mut driver);
+    assert_eq!(again["method"], "turn/start");
+    let note = again["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(note.contains(line) && note.contains("root"));
+    assert!(!driver.events.iter().any(|e| matches!(e, DriverEvent::Request{..} | DriverEvent::TurnDone{..} | DriverEvent::ProtocolError(_))));
+    driver.frame(json!({"id":again["id"],"result":{"turn":{"id":"next"}}}))?;
+    finish(&mut driver, "next", "completed")?;
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::TurnDone { cut:false, refused:false, .. })));
+    Ok(())
+}
+
+fn done(driver: &CodexDriver) -> Vec<(&str, bool, bool)> {
+    driver.events.iter().filter_map(|event| match event {
+        DriverEvent::TurnDone { text, cut, refused } => Some((text.as_str(), *cut, *refused)),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn two_denials_wait_for_one_answer_each_then_retry_only_the_yes() -> Result<()> {
+    let mut driver = working()?;
+    driver.writable.push("/w/tree".into());
+    driver.frame(guardian("r1", "touch ../a"))?;
+    let yes = card(&mut driver);
+    driver.frame(guardian("r2", "touch ../a"))?;
+    let mut patch = guardian("r3", "");
+    patch["params"]["action"] = json!({"type":"applyPatch","files":["../b","../c"],"cwd":"/w/project"});
+    driver.frame(patch)?;
+    assert_eq!(requests(&driver), [(OwnedKind::Edit(vec!["../b".into(), "../c".into()]), Path::new("/w/project"))]);
+    let no = card(&mut driver);
+    driver.turn.as_mut().unwrap().text = "first answer".into();
+    finish(&mut driver, "turn", "completed")?;
+    assert!(done(&driver).is_empty() && driver.send("other".into()).is_err());
+    assert_eq!(driver.decide(&yes, Decision::Allow)?, Decided::Later);
+    let approve = sent(&mut driver);
+    assert_eq!(approve["params"]["event"]["id"], "r2");
+    driver.frame(json!({"id":approve["id"],"result":{}}))?;
+    assert!(driver.turn.is_none() && done(&driver).is_empty());
+    assert_eq!(driver.decide(&no, Decision::Deny { reason:String::new() })?, Decided::Answered);
+    let again = sent(&mut driver);
+    assert_eq!(again["method"], "turn/start");
+    assert_eq!(again["params"]["sandboxPolicy"]["writableRoots"], json!(["/w/tree"]));
+    assert_eq!(again["params"]["approvalsReviewer"], "auto_review");
+    let note = again["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(note.contains("touch ../a") && !note.contains("../b") && note.contains("finish"));
+    driver.frame(json!({"id":again["id"],"result":{"turn":{"id":"again"}}}))?;
+    driver.turn.as_mut().unwrap().text = "finished".into();
+    finish(&mut driver, "again", "completed")?;
+    assert_eq!(done(&driver), [("finished", false, false)]);
+    Ok(())
+}
+
+#[test]
+fn no_preserves_the_original_end_and_usage_while_waiting() -> Result<()> {
+    let mut driver = working()?;
+    driver.resume_usage = true;
+    driver.frame(guardian("r", "touch ../a"))?;
+    let id = card(&mut driver);
+    driver.turn.as_mut().unwrap().text = "original".into();
+    finish(&mut driver, "turn", "interrupted")?;
+    assert!(done(&driver).is_empty());
+    assert!(matches!(driver.events.front(), Some(DriverEvent::BackgroundChanged)));
+    driver.frame(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"role-thread","turnId":"turn",
+        "tokenUsage":{"total":{"inputTokens":100},"last":{"inputTokens":11}}}}))?;
+    assert!(matches!(driver.events.back(), Some(DriverEvent::Usage { new:11, .. })));
+    assert_eq!(driver.decide(&id, Decision::Deny { reason:"Keep it local".into() })?, Decided::Answered);
+    let steer = sent(&mut driver);
+    assert_eq!(steer["method"], "turn/steer");
+    assert_eq!(steer["params"]["expectedTurnId"], "turn");
+    assert!(steer["params"]["input"][0]["text"].as_str().unwrap().contains("Keep it local"));
+    driver.frame(json!({"id":steer["id"],"error":{"message":"turn over"}}))?;
+    assert_eq!(done(&driver), [("original", true, false)]);
+    Ok(())
+}
+
+#[test]
+fn interrupt_cancels_both_open_and_unconfirmed_reviews() -> Result<()> {
+    for ended in [true, false] {
+        let mut driver = working()?;
+        driver.frame(guardian("r1", "touch ../a"))?;
+        let first = card(&mut driver);
+        driver.frame(guardian("r2", "touch ../b"))?;
+        let second = card(&mut driver);
+        driver.decide(&second, Decision::Allow)?;
+        let approve = sent(&mut driver);
+        if ended { finish(&mut driver, "turn", "completed")?; }
+        driver.interrupt()?;
+        assert_eq!(cancelled(&driver), [first, second]);
+        if !ended {
+            assert_eq!(sent(&mut driver)["method"], "turn/interrupt");
+            finish(&mut driver, "turn", "interrupted")?;
+        }
+        driver.frame(json!({"id":approve["id"],"result":{}}))?;
+        assert_eq!(done(&driver), [("", !ended, false)]);
+        assert!(driver.turn.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn child_denial_survives_child_end_and_an_error_releases_the_parent() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(json!({"method":"item/started","params":{"threadId":"role-thread","item":{
+        "id":"spawn","type":"subAgentActivity","kind":"started","agentThreadId":"child","agentPath":"/test"}}}))?;
+    driver.events.clear();
+    let mut frame = guardian("r", "touch ../a");
+    frame["params"]["threadId"] = json!("child");
+    frame["params"]["turnId"] = json!("child-turn");
+    driver.frame(frame)?;
+    assert!(matches!(driver.events.front(), Some(DriverEvent::Request { request, .. })
+        if request.agent_note.as_deref().unwrap().contains("Subagent test")));
+    let id = card(&mut driver);
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"child-turn"}}}))?;
+    driver.decide(&id, Decision::Allow)?;
+    let approve = sent(&mut driver);
+    assert_eq!(approve["params"]["threadId"], "child");
+    assert_eq!(approve["params"]["event"]["turn_id"], "child-turn");
+    finish(&mut driver, "turn", "completed")?;
+    assert!(done(&driver).is_empty());
+    driver.frame(json!({"id":approve["id"],"error":{"message":"approval expired"}}))?;
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::ProtocolError(message) if message == "approval expired")));
+    assert_eq!(cancelled(&driver), [id]);
+    assert_eq!(done(&driver), [("", false, false)]);
+    Ok(())
+}
+
+#[test]
+fn review_failures_never_ask_and_do_not_break_the_turn() -> Result<()> {
+    let mut driver = working()?;
+    for status in ["approved", "aborted", "timedOut", "newStatus"] {
+        let mut frame = guardian(status, "touch ../a");
+        frame["params"]["review"]["status"] = json!(status);
+        driver.frame(frame)?;
+        if matches!(status, "timedOut" | "newStatus") {
+            assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Refused { what, reason })
+                if what == "touch ../a" && reason.contains("Outside project")));
+        }
+        assert!(driver.events.is_empty());
+    }
+    for (i, (key, value)) in [("/action/source", json!("newSource")), ("/turnId", Value::Null), ("/action/command", Value::Null),
+        ("/reviewId", Value::Null), ("/action/type", json!("future")), ("/review/status", Value::Null)].into_iter().enumerate() {
+        let mut frame = guardian(&i.to_string(), "touch ../a");
+        *frame["params"].pointer_mut(key).unwrap() = value;
+        driver.frame(frame)?;
+    }
+    let mut frame = guardian("extra", "touch ../a");
+    frame["params"]["action"]["moreRights"] = json!(true);
+    driver.frame(frame)?;
+    assert!(driver.events.iter().all(|e| matches!(e, DriverEvent::Refused { .. })));
+    finish(&mut driver, "turn", "completed")?;
+    assert_eq!(done(&driver), [("", false, false)]);
+    Ok(())
+}
+
+#[test]
+fn other_known_actions_stay_unknown_and_keep_their_values() -> Result<()> {
+    let mut driver = working()?;
+    let mut frame = guardian("r", "");
+    frame["params"]["action"] = json!({"type":"writeStdin","cwd":"/w/project","approvalId":"A","processId":"P","stdin":"unifiedExec"});
+    driver.frame(frame)?;
+    assert_eq!(requests(&driver), [(OwnedKind::Unknown, Path::new("/w/project"))]);
+    let id = card(&mut driver);
+    driver.decide(&id, Decision::Allow)?;
+    let approval = sent(&mut driver);
+    assert_eq!(approval["params"]["event"]["action"], json!({"type":"write_stdin","cwd":"/w/project","approval_id":"A","process_id":"P","stdin":"unifiedExec"}));
+    Ok(())
+}
+
+#[test]
+fn root_behind_shell_or_wrapper_is_never_a_card() -> Result<()> {
+    for line in ["sudo -n id", "/usr/bin/pkexec x", "env A=1 doas x", "timeout -k 2 3 su -", "bash -lc 'run0 x'",
+        "cd /w && sudo x", "cat x | /bin/su", "bash -lc 'echo ok | sudo tee /a'", "env timeout 3 bash -lc 'sudo x'"] {
+        assert!(starts_root(line), "{line}");
+    }
+    for line in ["echo sudo", "git show sudo", "bash -lc 'printf sudo'", "cat x | grep su", "sudoers"] {
+        assert!(!starts_root(line), "{line}");
+    }
+    let mut driver = working()?;
+    let mut frame = guardian("r", "");
+    frame["params"]["action"] = json!({"type":"execve","source":"shell","program":"/bin/sudo","argv":["sudo","id"],"cwd":"/w/project"});
+    driver.frame(frame)?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Refused { .. })));
+    assert!(requests(&driver).is_empty());
+    Ok(())
+}
+
+#[test]
+fn no_preserves_the_original_end_across_a_background_wakeup() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(guardian("r", "touch ../a"))?;
+    let id = card(&mut driver);
+    driver.turn.as_mut().unwrap().text = "original".into();
+    finish(&mut driver, "turn", "completed")?;
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"wake"}}}))?;
+    finish(&mut driver, "wake", "completed")?;
+    assert!(done(&driver).is_empty());
+    driver.decide(&id, Decision::Deny { reason:String::new() })?;
+    assert_eq!(done(&driver), [("original", false, false)]);
+    Ok(())
+}
+
+#[test]
+fn late_root_interrupt_reply_does_not_break_the_continuation() -> Result<()> {
+    let mut driver = working()?;
+    let mut start = guardian("r", "sudo id");
+    start["method"] = json!("item/autoApprovalReview/started");
+    driver.frame(start)?;
+    let stop = sent(&mut driver);
+    finish(&mut driver, "turn", "interrupted")?;
+    let again = sent(&mut driver);
+    driver.frame(json!({"id":stop["id"],"error":{"message":"turn already ended"}}))?;
+    driver.frame(json!({"id":again["id"],"result":{"turn":{"id":"again"}}}))?;
+    finish(&mut driver, "again", "completed")?;
+    while let Some(event) = driver.poll()? {
+        assert!(!matches!(event, DriverEvent::ProtocolError(_) | DriverEvent::Exited { .. }));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_approval_reply_cannot_hold_the_end_forever() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(guardian("r", "touch ../a"))?;
+    let id = card(&mut driver);
+    driver.decide(&id, Decision::Allow)?;
+    let call = sent(&mut driver);
+    finish(&mut driver, "turn", "completed")?;
+    driver.reviews.approving.values_mut().next().unwrap().2 = Instant::now();
+    assert!(matches!(driver.poll()?, Some(DriverEvent::BackgroundChanged)));
+    assert!(matches!(driver.poll()?, Some(DriverEvent::PermissionCancelled { .. })));
+    assert!(matches!(driver.poll()?, Some(DriverEvent::ProtocolError(_))));
+    assert!(matches!(driver.poll()?, Some(DriverEvent::TurnDone { cut:false, refused:false, .. })));
+    driver.frame(json!({"id":call["id"],"result":{}}))?;
+    assert!(driver.turn.is_none());
+    Ok(())
+}
+
+#[test]
+fn native_requests_still_ask_in_auto() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(command_request(1, "role-thread"))?;
+    driver.frame(json!({"id":2,"method":"mcpServer/elicitation/request","params":{"threadId":"role-thread","mode":"form",
+        "serverName":"notes","_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"write"}}}))?;
+    driver.frame(json!({"id":3,"method":"item/permissions/requestApproval","params":{"threadId":"role-thread","permissions":{"network":{"enabled":true}}}}))?;
+    for id in ["1", "2", "3"] {
+        assert_eq!(driver.decide(&id.into(), Decision::Ask)?, Decided::Card);
+        assert_eq!(driver.decide(&id.into(), Decision::Agent)?, Decided::Card);
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupt_during_a_background_wakeup_releases_the_held_end_once() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(guardian("r", "touch ../a"))?;
+    let id = card(&mut driver);
+    finish(&mut driver, "turn", "completed")?;
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"wake"}}}))?;
+    driver.interrupt()?;
+    assert_eq!(cancelled(&driver), [id]);
+    assert_eq!(done(&driver), [("", false, false)]);
+    assert_eq!(sent(&mut driver)["params"]["turnId"], "wake");
+    finish(&mut driver, "wake", "interrupted")?;
+    assert_eq!(done(&driver), [("", false, false)]);
+    Ok(())
+}
+
+#[test]
+fn root_in_a_background_wakeup_can_continue_while_a_card_waits() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(guardian("r", "touch ../a"))?;
+    let id = card(&mut driver);
+    finish(&mut driver, "turn", "completed")?;
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"wake"}}}))?;
+    let mut start = guardian("root", "sudo id");
+    start["method"] = json!("item/autoApprovalReview/started");
+    start["params"]["turnId"] = json!("wake");
+    driver.frame(start)?;
+    assert_eq!(sent(&mut driver)["method"], "turn/interrupt");
+    finish(&mut driver, "wake", "interrupted")?;
+    let again = sent(&mut driver);
+    assert_eq!(again["method"], "turn/start");
+    driver.frame(json!({"id":again["id"],"result":{"turn":{"id":"again"}}}))?;
+    finish(&mut driver, "again", "completed")?;
+    assert!(done(&driver).is_empty());
+    driver.decide(&id, Decision::Deny { reason:String::new() })?;
+    assert_eq!(done(&driver), [("", false, false)]);
     Ok(())
 }

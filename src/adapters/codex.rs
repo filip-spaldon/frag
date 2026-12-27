@@ -239,13 +239,18 @@ fn role_sandbox(mode: Mode, access: Access) -> &'static str {
     }
 }
 
-/// The limits of a role when its thread starts. Codex asks frag before each edit and command. With
+fn approvals(mode: Mode, access: Access) -> (&'static str, &'static str) {
+    if mode == Mode::Auto && access != Access::Read { ("on-request", "auto_review") } else { ("untrusted", "user") }
+}
+
+/// The limits of a role when its thread starts. With
 /// `never` nothing reaches frag, so only a role without limits gets it: not `tests` in Bypass.
 pub(crate) fn role_mode(mode: Mode, access: Access) -> Value {
     let sandbox = role_sandbox(mode, access);
+    let (policy, reviewer) = approvals(mode, access);
     let never = mode == Mode::Bypass && access == Access::Write;
     let config = if sandbox == "danger-full-access" { json!({}) } else { json!({"sandbox_workspace_write.network_access":false}) };
-    json!({"sandbox":sandbox,"approvalPolicy":if never { "never" } else { "untrusted" },"approvalsReviewer":"user","config":config})
+    json!({"sandbox":sandbox,"approvalPolicy":if never { "never" } else { policy },"approvalsReviewer":reviewer,"config":config})
 }
 
 /// The same limits for the next turns of a running thread. Its MCP servers keep their settings, and
@@ -258,7 +263,8 @@ pub(crate) fn turn_mode(mode: Mode, access: Access, writable: &[PathBuf]) -> Val
         "workspace-write" => json!({"type":"workspaceWrite","networkAccess":false}),
         _ => json!({"type":"dangerFullAccess"}),
     };
-    json!({"sandboxPolicy":sandbox,"approvalPolicy":"untrusted","approvalsReviewer":"user"})
+    let (policy, reviewer) = approvals(mode, access);
+    json!({"sandboxPolicy":sandbox,"approvalPolicy":policy,"approvalsReviewer":reviewer})
 }
 
 pub struct CodexAdapter {

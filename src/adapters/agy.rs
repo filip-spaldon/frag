@@ -473,7 +473,8 @@ pub(super) fn own_allow_rules(root: &Path) -> Vec<String> {
         .map(str::to_owned).collect()
 }
 
-/// The settings of a role's session. In `default` Agy asks before every action, so all modes are frag's.
+/// The settings of a role's session. In `default` Agy asks before every action, so frag decides. The driver changes
+/// the mode to Agy's `auto` where the crew is in `auto` and the role may change something.
 pub(crate) fn acp_options<'a>(model: &'a str, effort: &'a str) -> Vec<(&'static str, &'a str)> {
     let (model, variant) = catalog::split_variant(model).unwrap_or((model, ""));
     let effort = if effort.is_empty() { variant } else { effort };

@@ -2,9 +2,11 @@
 
 use super::*;
 use crate::adapters::agy::acp_options;
+use crate::crew::def::Access;
 use anyhow::bail;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 /// Bytes of an answer that are kept, from its end: there stands what came out of the work.
 const MAX_TEXT: usize = 64 * 1024;
@@ -18,6 +20,7 @@ struct Permission {
     native_permission: bool,
     /// Asked by a subagent. Its refusal does not end the turn of the role.
     subagent: bool,
+    tool: String,
 }
 
 #[derive(Default)]
@@ -27,6 +30,8 @@ struct Tool {
     running: bool,
     /// It ran, and then Agy asked whether it may.
     waits: bool,
+    /// Refused: it never runs, though Agy still says `in_progress` before it says that it failed.
+    denied: bool,
     ended: bool,
     exit_reported: bool,
 }
@@ -52,6 +57,15 @@ pub(super) struct AgyDriver {
     room: Room,
     /// The turn only makes room.
     makes_room: bool,
+    access: Access,
+    /// The crew asks for Agy's own mode `auto`: its mode is auto and the role may change something.
+    wants_auto: bool,
+    /// Agy's mode is `auto`. In `default` it asks frag about everything.
+    in_auto: bool,
+    /// Why this Agy did not take `auto`.
+    no_auto: Option<String>,
+    /// Session and role, to tell that only once.
+    who: (String, String),
     /// For its folders with skills, which its protocol does not list.
     paths: Paths,
     permissions: BTreeMap<RequestId, Permission>,
@@ -116,7 +130,10 @@ impl AgyDriver {
             text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), makes_room: false, paths: paths.clone(), permissions: BTreeMap::new(),
             seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
+            access: role.def.access, wants_auto: wants_auto(role.mode, role.def.access), in_auto: false, no_auto: None,
+            who: (role.session.into(), role.role.into()),
         };
+        driver.sync_mode()?;
         driver.drain_ready()?;
         Ok(driver)
     }
@@ -173,8 +190,12 @@ impl AgyDriver {
             || self.cwd.clone(), |cwd| self.cwd.join(cwd),
         );
         let bypass = input["BypassSandbox"] == true;
-        let note = if bypass {
-            // Escalations must reach the policy as unknown, with original command preserved.
+        // In `auto` the policy weighs the command itself, as one that leaves the sandbox. In the other modes, and for what
+        // is no command, it stays unknown, which is a card.
+        let escalated = bypass && self.wants_auto && matches!(kind, OwnedKind::Command(_));
+        let note = if escalated {
+            Some("Agy asks to run this outside its sandbox".to_owned())
+        } else if bypass {
             kind = OwnedKind::Unknown;
             command_line(tool).map(|line| format!("Agy requests bypassing its sandbox: {line}"))
         } else if native_permission {
@@ -199,10 +220,11 @@ impl AgyDriver {
             raw_id: answer_to.clone(),
             allow: option(&params["options"], "allow_once"), deny: option(&params["options"], "reject_once"),
             what: clipped_tail(what).to_owned(), native_permission, subagent: child.is_some(),
+            tool: strings(&tool["toolCallId"]).to_owned(),
         };
         self.permissions.insert(id.clone(), permission);
         let request = request(kind, &cwd, note.as_deref(), child.as_deref());
-        self.events.push_back(DriverEvent::Request { id, request, escalated: false });
+        self.events.push_back(DriverEvent::Request { id, request, escalated });
         Ok(())
     }
 
@@ -211,6 +233,25 @@ impl AgyDriver {
         if raw_id.is_null() { return Ok(()); }
         if native_permission { return self.rpc.reply(raw_id, cancelled()); }
         self.rpc.reject(raw_id, -32601, "ACP request cancelled")
+    }
+
+    /// Sets Agy's mode to the one the crew asks for. An Agy without `auto` stays in `default`.
+    fn sync_mode(&mut self) -> Result<()> {
+        let auto = self.wants_auto && self.no_auto.is_none();
+        if auto == self.in_auto { return Ok(()); }
+        if let Err(error) = self.set_agy_mode(if auto { "auto" } else { "default" }) {
+            if !auto { return Err(error); }
+            // It may have taken it after all, when only its reply was lost.
+            self.set_agy_mode("default")?;
+            self.no_auto = Some(format!("{error:#}"));
+            return Ok(());
+        }
+        self.in_auto = auto;
+        Ok(())
+    }
+
+    fn set_agy_mode(&mut self, value: &str) -> Result<()> {
+        apply_option(&mut self.rpc, &self.session, &mut Value::Null, "mode", value)
     }
 
     /// The text since the last tool, or its end with a word about the rest.
@@ -334,7 +375,7 @@ impl AgyDriver {
         if !completed {
             // Pending: the command waits for permission. Agy may have said before that it runs: it is the same task then.
             let running = match update["status"].as_str() {
-                Some("in_progress") => tool.line.is_some() && !tool.ended,
+                Some("in_progress") => tool.line.is_some() && !tool.ended && !tool.denied,
                 _ => tool.running,
             };
             match update["status"].as_str() {
@@ -430,6 +471,11 @@ impl AgyDriver {
         // For a room it was asked for Agy sends no news of its own.
         if std::mem::take(&mut self.makes_room) && !cut && !refused { self.events.push_back(self.room.made()); }
         self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
+        // After the turn, so that it does not count as one that broke.
+        if let Some(why) = &self.no_auto && TOLD_NO_AUTO.lock().unwrap_or_else(PoisonError::into_inner).insert(self.who.clone()) {
+            let text = format!("Antigravity did not take its mode auto and goes on in default, where it asks about everything: {why}");
+            self.events.push_back(DriverEvent::ProtocolError(clipped_tail(&text).into()));
+        }
     }
 
     /// Agy tells its commands soon after its start.
@@ -466,6 +512,7 @@ impl AgyDriver {
         ensure!(self.active.is_none(), "Antigravity turn is already active");
         ensure!(self.permissions.is_empty(), "Antigravity has pending permission requests");
         ensure!(images.is_empty() || self.images, "Antigravity takes no images");
+        self.sync_mode()?;
         let mut prompt = vec![json!({"type":"text","text":text})];
         for image in images {
             let (mime, data) = images::data(image)?;
@@ -518,7 +565,7 @@ impl Driver for AgyDriver {
         let denial = match decision {
             Decision::Allow => None,
             Decision::Deny { reason } => Some(reason),
-            // Antigravity has neither a sandbox nor a check of its own.
+            // Agy's sandbox and review have had their say: what it asks frag in the end, a person answers.
             Decision::Ask | Decision::Agent => return Ok(Decided::Card),
         };
         let impossible = denial.is_none() && (permission.raw_id.is_null() || !permission.native_permission || permission.allow.is_none());
@@ -541,8 +588,13 @@ impl Driver for AgyDriver {
         reply?;
         let what = permission.what.clone();
         let ends_turn = permission.native_permission && !permission.subagent;
+        let tool = permission.tool.clone();
         self.permissions.remove(id);
         if let Some(reason) = denial {
+            if let Some(tool) = self.tools.get_mut(&tool) {
+                tool.denied = true;
+                if std::mem::take(&mut tool.running) { self.events.push_back(DriverEvent::BackgroundChanged); }
+            }
             if ends_turn {
                 self.refused = true;
                 let previous = self.refusal_reason.get_or_insert_with(String::new);
@@ -555,7 +607,16 @@ impl Driver for AgyDriver {
         Ok(if impossible { Decided::Refused } else { Decided::Answered })
     }
 
-    fn set_mode(&mut self, _: Mode) -> Result<Applied> { Ok(Applied::Now) }
+    fn set_mode(&mut self, mode: Mode) -> Result<Applied> {
+        self.wants_auto = wants_auto(mode, self.access);
+        let looser = self.wants_auto && !self.in_auto && self.no_auto.is_none();
+        let stricter = !self.wants_auto && self.in_auto;
+        // A turn that runs gets more freedom only with the next one. What takes freedom away is sent at once, but nobody
+        // has seen whether Agy holds to it before the turn ends.
+        if self.active.is_some() && looser { return Ok(Applied::NextTurn); }
+        self.sync_mode()?;
+        Ok(if self.active.is_some() && stricter { Applied::NextTurn } else { Applied::Now })
+    }
 
     fn background(&mut self) -> Result<Vec<BackgroundTask>> {
         Ok(self.tools.iter().filter(|(id, tool)| tool.running || ending(&self.events, id)).filter_map(|(id, tool)| {
@@ -624,6 +685,11 @@ impl Driver for AgyDriver {
     }
 }
 
+
+fn wants_auto(mode: Mode, access: Access) -> bool { mode == Mode::Auto && access != Access::Read }
+
+/// The roles whose user has heard that Agy has no `auto`. Their processes start anew often.
+static TOLD_NO_AUTO: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 
 fn apply_option(rpc: &mut Rpc, session: &str, config: &mut Value, key: &str, value: &str) -> Result<()> {
     if !current_option(config, key, value) {

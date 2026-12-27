@@ -102,7 +102,7 @@ pub(super) fn foreign_code(text: &str, cwd: &Path) -> BTreeSet<Foreign> {
     if let Some(at) = script && let Some(quote) = text[at..].chars().next().filter(|c| matches!(c, '"' | '\'')) && let Some(end) = text.rfind(quote).filter(|end| *end > at) {
         // Each step is shorter, and only the first few can matter.
         if text.matches("sh -").count() > 8 { return whole(); }
-        let around = text[..at].contains("cd ") || moves(text);
+        let around = text[..at].contains("cd ") || moves(text) || strange(text);
         return [&text[..at], &text[at + 1..end], &text[end + 1..]].into_iter().flat_map(|part| foreign_code(part, cwd)).map(|code| if around { Foreign { from: None, ..code } } else { code }).collect();
     }
     let Ok(known) = with_values(text, Path::new("/")) else { return whole() };
@@ -111,11 +111,20 @@ pub(super) fn foreign_code(text: &str, cwd: &Path) -> BTreeSet<Foreign> {
         Some(parts) => parts.into_iter().map(|(from, to)| &known[from..to]).collect::<Vec<_>>(),
         None => known.split([';', '|', '&', '\n', '(', ')']).map(|line| ["do ", "then ", "else "].iter().find_map(|word| line.trim().strip_prefix(word)).unwrap_or(line)).collect(),
     };
+    // What the shell runs may not be what stands there: a comment, a name with another meaning, a script that goes elsewhere.
+    let mut strays = strange(&known);
     // What stands before the program: other words of the shell, variables, and programs that start another one.
     let before = |word: &&str| matches!(*word, "{" | "!" | "if" | "while" | "until" | "do" | "then" | "else" | "time" | "command" | "env" | "nohup" | "nice" | "timeout" | "exec" | "sudo")
         || word.starts_with('-') || word.split_once('=').is_some_and(|(name, _)| is_name(name)) || word.trim_end_matches(['s', 'm', 'h']).bytes().all(|b| b.is_ascii_digit());
     let lines = lines.into_iter().map(|line| {
-        let mut words = line.split_whitespace().map(|word| word.trim_matches(['"', '\''])).skip_while(before).collect::<Vec<_>>();
+        let all = line.split_whitespace().map(|word| word.trim_matches(['"', '\''])).collect::<Vec<_>>();
+        let start = all.iter().take_while(|word| before(word)).count();
+        let mut words = all[start..].to_vec();
+        // An option of the program in front can name another folder or user: `env -C x git fetch`.
+        strays |= all[..start].iter().any(|word| matches!(*word, "env" | "sudo")) && all[..start].iter().any(|word| word.starts_with('-'));
+        let called_at = |word: &str| matches!(word.rsplit('/').next(), Some("git" | "gh"));
+        if all.iter().take(start + 1).any(|word| matches!(*word, "env" | "sudo" | "timeout" | "nice" | "nohup" | "command" | "exec" | "time" | "builtin" | "xargs" | "stdbuf" | "setsid" | "ionice" | "doas" | "flock" | "strace"))
+            && !words.first().is_some_and(|word| called_at(word)) && let Some(at) = words.iter().position(|word| called_at(word)) { words.drain(..at); strays = true; }
         if let Some(program) = words.first_mut() && let Some((_, name)) = program.rsplit_once('/') { *program = name; }
         words
     }).filter(|words| !words.is_empty()).collect::<Vec<_>>();
@@ -153,6 +162,8 @@ pub(super) fn foreign_code(text: &str, cwd: &Path) -> BTreeSet<Foreign> {
         let Some(("fetch" | "pull", rest, folders)) = verb(words) else { continue };
         let (_, others) = self::options(rest, "josX", &["--depth", "--deepen", "--upload-pack", "--server-option", "--refmap", "--negotiation-tip", "--jobs", "--shallow-since", "--shallow-exclude", "--filter", "--strategy", "--strategy-option"]);
         let remote = others.first().copied().unwrap_or_default();
+        // An option that is not known can take the word behind it.
+        strays |= rest.iter().any(|word| word.starts_with('-') && !FETCH.contains(&word.split('=').next().unwrap_or(word)) && !word.strip_prefix("-j").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())));
         let is_address = |word: &str| word.contains("://") || word.starts_with("git@");
         let from = if is_address(remote) { fixed(remote).then(|| hub(remote)) } else if remote.contains("pull/") || remote.contains('/') { None } else { at(&folders, remote) };
         for word in rest {
@@ -169,7 +180,20 @@ pub(super) fn foreign_code(text: &str, cwd: &Path) -> BTreeSet<Foreign> {
         let numbers = loops.entry(name).or_insert_with(|| numbers(&known, name.strip_prefix('$')?.trim_start_matches('{').trim_end_matches('}')));
         match numbers { Some(numbers) => found.extend(numbers.iter().map(|what| Foreign { from: from.clone(), what: what.clone() })), None => found.extend(whole()) }
     }
-    found
+    if strays { found.into_iter().map(|code| Foreign { from: None, ..code }).collect() } else { found }
+}
+
+/// Options of `git fetch` and `git pull` that name no repository.
+const FETCH: &[&str] = &[
+    "-q", "--quiet", "-v", "--verbose", "-p", "--prune", "-P", "--prune-tags", "-t", "--tags", "-n", "--no-tags", "-f", "--force", "-a", "--append", "--atomic", "--dry-run", "--progress", "--no-progress", "-4", "-6", "--ipv4", "--ipv6", "--depth", "--deepen",
+    "--unshallow", "--update-shallow", "-u", "--update-head-ok", "-k", "--keep", "-r", "--rebase", "--no-rebase", "--ff", "--ff-only", "--no-ff", "--commit", "--no-commit", "--autostash", "--no-autostash", "--edit", "--no-edit", "--squash", "--stat", "--no-stat",
+    "--no-recurse-submodules", "--recurse-submodules", "--jobs", "--refmap", "--filter", "--shallow-since", "--shallow-exclude", "--no-write-fetch-head", "-s", "--strategy", "-X", "--strategy-option", "-fq", "-qf",
+];
+
+/// Whether a line has a comment, or words that change what its other words do.
+fn strange(text: &str) -> bool {
+    text.starts_with('#') || text.contains("()") || text.contains("CDPATH") || text.match_indices('#').any(|(at, _)| text[..at].ends_with(|c: char| c.is_whitespace() || ";&|()".contains(c)))
+        || text.split(|c: char| c.is_whitespace() || ";|&(){}'\"".contains(c)).any(|word| matches!(word, "eval" | "builtin" | "alias" | "source" | "function" | "." | "chroot" | "shopt"))
 }
 
 /// The repository that a command of `gh` means: the one it names, or that of its folder.

@@ -4,8 +4,10 @@
 //! the system and other machines, starting an agent, typing into other terminals, running code from the network.
 
 use super::local;
-use super::outside::{FIRST, NAMES, NUMBER, Outside, PROGRAMS, Parts, UNKNOWN, UNSET, WITH, base, credential, deletes, fits, here, interprets, is_loader, is_shell, options, pieces, plain_get, public, runs_loaded, shows_secrets, unread};
+use super::known;
+use super::outside::{CUT, FIRST, NAMES, NUMBER, Outside, PROGRAMS, Parts, UNKNOWN, UNSET, WITH, base, credential, deletes, fits, here, interprets, is_loader, is_shell, kernel, options, pieces, plain_get, public, runs_loaded, shows_secrets, unread};
 use super::{AGENTS, ANY, Care, DATABASES, FRAG_READS, Place, acts, begins, drops, guarded};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -36,7 +38,7 @@ const READERS: &[&str] = &[
     "sha1sum", "sha256sum", "sha512sum", "cksum", "strings", "xxd", "od", "hexdump", "nl", "tac", "column", "which", "type", "command", "pgrep", "ps", "fold", "bat", "find", "fd", "sed", "awk",
     "gawk", "sqlite3", "git", "gh", "export", "local", "declare", "for", "case", "select", "man", "pacman", "lsof", "ss", "journalctl", "coredumpctl", "zcat", "paste", "join", "seq", "expr", "identify", "exiftool", "ffprobe",
 ];
-/// Programs that only print, whatever their options are.
+/// Programs that only print, whatever the options are that `known` knows.
 const PRINTS: &[&str] = &[
     "cat", "head", "tail", "wc", "ls", "eza", "stat", "cut", "tr", "nl", "tac", "basename", "dirname", "readlink", "realpath", "du", "df", "echo", "pwd", "true", "false",
     "sleep", "seq", "cmp", "comm", "md5sum", "sha1sum", "sha256sum", "sha512sum", "cksum", "grep", "egrep", "fgrep", "zgrep", "which", "type", "pgrep", "fold", "paste", "join", "column", "strings", "zcat",
@@ -110,6 +112,7 @@ pub(super) fn care(why: &str) -> Care {
 /// The same for files that a tool of the agent changes, or reads with all that is in them.
 pub(super) fn danger_in_files(paths: &[&Path], reads: bool, cwd: &Path, outside: &Outside) -> Option<&'static str> {
     paths.iter().find_map(|path| {
+        if path.to_str().is_some_and(|text| environment(cwd, text, false)) { return Some(LOGIN); }
         let Some((text, real)) = path.to_str().and_then(|text| Some((text, outside.at(cwd, text)?))) else { return Some(UNREADABLE) };
         if names_file(outside, cwd, text) { return Some(LOGIN); }
         if reads && real.is_dir() && (holds_login(outside, &real, true) || outside.away(&real) && outside.finds_login(&real, true, true, &[]) == Some(true)) { return Some(LOGIN); }
@@ -134,8 +137,9 @@ fn names_file(outside: &Outside, folder: &Path, text: &str) -> bool {
 struct Searches { hidden: bool, ignores: bool, nosy: bool }
 
 /// What a program shows of files: the words that name them, patterns of names it looks for, and how it searches a folder, if it does.
+/// `read`: files that it reads beside those, such as a list of names. It searches no folder of them.
 #[derive(Default)]
-struct Shown<'t> { files: Vec<&'t str>, names: Vec<&'t str>, searches: Option<Searches> }
+struct Shown<'t> { files: Vec<&'t str>, read: Vec<Cow<'t, str>>, names: Vec<&'t str>, searches: Option<Searches> }
 
 /// Whether a text looks for logins by a word for them. An author is none.
 fn asks_for_login(text: &str) -> bool {
@@ -159,40 +163,45 @@ fn nosy(pattern: &str) -> bool {
     };
     while let Some(letter) = letters.next() {
         // `\?`, `\{` and their like are marks without `-E`.
-        let letter = if letter == '\\' { match letters.next() { Some(next @ ('?' | '{' | '|' | '(' | ')' | '+' | '}')) => next, _ => { rest.push('.'); continue; } } } else { letter };
+        let marked = letter == '\\';
+        let letter = if marked { match letters.next() { Some(next @ ('?' | '{' | '|' | '(' | ')' | '+' | '}')) => next, _ => { rest.push('.'); continue; } } } else { letter };
         match letter {
-            '[' => { letters.next(); _ = letters.by_ref().find(|letter| *letter == ']'); rest.push('.'); }
+            // A bracket at the start is one of its letters, and `[:alnum:]` has some of its own.
+            '[' => {
+                letters.next_if_eq(&'^');
+                letters.next_if_eq(&']');
+                while let Some(letter) = letters.next().filter(|letter| *letter != ']') {
+                    if letter == '\\' { letters.next(); }
+                    if letter == '[' && let Some(mark) = letters.next_if(|mark| ":.=".contains(*mark)) { while letters.next().is_some_and(|letter| letter != mark || letters.peek() != Some(&']')) {} letters.next(); }
+                }
+                rest.push('.');
+            }
+            // `(?i)`, `(?:x)`, `(?P<name>x)`, `(?<=x)`
+            '(' if !marked && letters.next_if_eq(&'?').is_some() => if letters.by_ref().find(|letter| ":=!>)".contains(*letter)) != Some(')') { rest.push('('); },
             '*' | '?' => missing(&mut rest),
             '{' => {
                 if matches!(letters.peek(), Some('0' | ',')) { missing(&mut rest); }
                 _ = letters.by_ref().find(|letter| *letter == '}');
             }
-            UNKNOWN | NUMBER | UNSET => rest.push('.'),
+            UNKNOWN | NUMBER | UNSET | CUT => rest.push('.'),
             _ => rest.push(letter),
         }
     }
-    rest.split(|letter| *letter == '|').any(|part| part.iter().all(|letter| ".+^$=()".contains(*letter)))
+    rest.split(|letter| *letter == '|').any(|part| part.iter().all(|letter| ".+^$=()_ ".contains(*letter)))
 }
 
-/// The options and the operands of a program that searches texts.
-fn search<'t>(name: &str, rest: &[&'t str]) -> (Vec<(&'t str, Option<&'t str>)>, Vec<&'t str>) {
-    if !matches!(name, "rg" | "ag") {
-        options(rest, "efmABCdD", &["--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--directories", "--devices", "--include", "--exclude", "--exclude-dir", "--exclude-from", "--label"])
-    } else {
-        options(rest, "efgtTABCmMjdrE", &["--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--type-add", "--max-count", "--max-depth", "--max-columns", "--max-filesize", "--after-context", "--before-context", "--context", "--replace", "--threads", "--sort", "--sortr", "--color", "--colors", "--encoding", "--engine", "--ignore-file"])
-    }
-}
+/// Options of git behind which the next word can be a value: `git show --author --stat`.
+const GIT_TAKES: &[&str] = &["--author", "--committer", "--grep", "--since", "--after", "--until", "--before", "--max-count", "--skip", "--date", "--diff-filter", "--exclude", "--glob", "-n"];
 
-/// Whether a command tells nothing of what stands in its files: how much there is, which files have it, or that they differ.
+/// Whether a command tells nothing of what stands in its files: how much there is, which files have it, or that they differ. An option
+/// that frag does not know can take the one that says so for its value.
 fn tells_little(name: &str, rest: &[&str]) -> bool {
-    let has = |options: &[(&str, Option<&str>)], names: &[&str]| options.iter().any(|(name, _)| names.contains(name));
+    let has = |names: &[&str]| !rest.iter().any(|word| can_be_option(name, word)) && known::known(name, rest).is_some_and(|(options, _)| options.iter().any(|(name, _)| names.contains(name)) && !options.iter().any(|(name, _)| *name == "--json"));
     match name {
-        "wc" => true,
-        "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "ag" => {
-            let options = search(name, rest).0;
-            has(&options, &["l", "c", "q", "--files-with-matches", "--files-without-match", "--count", "--count-matches", "--quiet", "--silent"]) || !matches!(name, "rg" | "ag") && has(&options, &["L"])
-        }
-        "diff" => has(&options(rest, "UCWIxXFS", &["--exclude", "--exclude-from", "--ignore-matching-lines", "--label", "--width"]).0, &["q", "--brief"]),
+        "wc" => known::known(name, rest).is_some(),
+        "grep" | "egrep" | "fgrep" | "zgrep" => has(&["l", "L", "c", "q", "--files-with-matches", "--files-without-match", "--count", "--quiet", "--silent"]),
+        "rg" => has(&["l", "c", "q", "--files-with-matches", "--files-without-match", "--count", "--count-matches", "--quiet"]),
+        "diff" => has(&["q", "--brief"]),
         "git" => {
             let Some((verb, words)) = git_verb(rest) else { return false };
             let own = || words.iter().take_while(|word| **word != "--");
@@ -201,15 +210,55 @@ fn tells_little(name: &str, rest: &[&str]) -> bool {
                 let name = word.split_once('=').map_or(*word, |(name, _)| name);
                 QUIET_LOG.contains(&name) || STATS.contains(&name) || word[1..].bytes().all(|b| b.is_ascii_digit()) || word.starts_with("-n") && word[2..].bytes().all(|b| b.is_ascii_digit())
             });
+            let counts = || own().enumerate().any(|(at, word)| STATS.contains(&word.split('=').next().unwrap_or(word)) && !(at > 0 && GIT_TAKES.contains(&words[at - 1])));
             match verb {
                 "log" => plain(),
                 // `git show --stat HEAD:x` shows the file.
-                "diff" | "show" => own().any(|word| STATS.contains(&word.split('=').next().unwrap_or(word))) && plain() && !(verb == "show" && own().any(|word| word.contains(':'))),
+                "diff" | "show" => counts() && plain() && !words.contains(&"--no-index") && !(verb == "show" && own().any(|word| word.contains(':'))),
                 _ => false,
             }
         }
         _ => false,
     }
+}
+
+/// Files with names of others. What a program finds in them it prints, at the latest when there is no such file: `file -f x`, `date -f x`.
+fn lists<'t>(name: &str, rest: &[&'t str]) -> Vec<&'t str> {
+    let (letter, long, takes) = match name {
+        "file" => ("f", "--files-from", "fFeP"),
+        "date" => ("f", "--file", "fdr"),
+        "xargs" => ("a", "--arg-file", "aIEdnPsL"),
+        "du" | "wc" | "sort" => ("", "--files0-from", ""),
+        // A script that is none is shown with what is wrong in it.
+        "jq" => ("f", "--from-file", "fL"),
+        "sed" | "awk" | "gawk" | "mawk" => ("f", "--file", "feFv"),
+        "tree" if rest.iter().any(|word| cut_short(word, "--fromfile")) => return rest.iter().copied().filter(|word| !word.starts_with('-')).collect(),
+        "find" => return rest.windows(2).filter(|pair| pair[0] == "-files0-from").map(|pair| pair[1]).collect(),
+        _ => return Vec::new(),
+    };
+    options(rest, takes, &[long]).0.into_iter().filter(|(name, _)| *name == letter || name.len() > 2 && long.starts_with(name)).filter_map(|(_, value)| value).collect()
+}
+
+/// The files that an address names: `file:///x`, also with `%2e` for a dot and with the patterns of curl.
+fn addressed(word: &str) -> Vec<String> {
+    let Some(at) = word.to_ascii_lowercase().find("file:") else { return Vec::new() };
+    let rest = &word[at + 5..];
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let rest = rest.get(..9).filter(|host| host.eq_ignore_ascii_case("localhost")).map_or(rest, |_| &rest[9..]);
+    let (mut bytes, mut at) = (Vec::new(), 0);
+    while let Some(b) = rest.as_bytes().get(at) {
+        let own = rest.get(at + 1..at + 3).filter(|_| *b == b'%').and_then(|two| u8::from_str_radix(two, 16).ok());
+        bytes.push(own.unwrap_or(*b));
+        at += if own.is_some() { 3 } else { 1 };
+    }
+    let mut all = vec![String::from_utf8_lossy(&bytes).into_owned()];
+    // `{a,b}`
+    while let Some((at, (before, rest))) = all.iter().enumerate().find_map(|(at, one)| Some((at, one.split_once('{').filter(|(_, rest)| rest.contains('}'))?))) && all.len() < 32 {
+        let (inner, after) = rest.split_once('}').unwrap_or((rest, ""));
+        let more = inner.split(',').map(|part| format!("{before}{part}{after}")).collect::<Vec<_>>();
+        all.splice(at..=at, more);
+    }
+    all.into_iter().map(|one| match (one.find('['), one.rfind(']')) { (Some(from), Some(to)) if from < to => format!("{}{ANY}{}", &one[..from], &one[to + 1..]), _ => one }).collect()
 }
 
 /// Options of `git log` without which and with which it shows no changes.
@@ -222,31 +271,36 @@ const QUIET_LOG: &[&str] = &[
 const STATS: &[&str] = &["--stat", "--numstat", "--shortstat", "--dirstat", "--name-only", "--name-status", "--summary", "--no-patch", "-s", "-q", "--quiet"];
 
 fn shown<'t>(name: &str, rest: &[&'t str]) -> Shown<'t> {
+    let mut shown = if tells_little(name, rest) { Shown::default() } else { shown_by(name, rest) };
+    shown.read.extend(lists(name, rest).into_iter().map(Cow::from));
+    shown
+}
+
+fn shown_by<'t>(name: &str, rest: &[&'t str]) -> Shown<'t> {
     // The start of a long name is enough for many programs.
     let is = |name: &str, names: &[&str]| names.iter().any(|own| *own == name || name.len() > 3 && name.starts_with("--") && own.starts_with(name));
     let has = |options: &[(&'t str, Option<&'t str>)], names: &[&str]| options.iter().any(|(name, _)| is(name, names));
     let values = |options: &[(&'t str, Option<&'t str>)], names: &[&str]| options.iter().filter(|(name, _)| is(name, names)).filter_map(|(_, value)| *value).collect::<Vec<_>>();
-    if tells_little(name, rest) { return Shown::default(); }
     match name {
         // Names, sizes and times tell no login.
         "ls" | "eza" | "tree" | "stat" | "du" | "df" | "file" | "test" | "[" | "[[" | "readlink" | "realpath" | "basename" | "dirname" | "cd" | "pwd" | "echo" | "printf" | "export" | "local" | "declare" | "for" | "case" | "select"
             | "which" | "type" | "command" | "find" | "fd" | "seq" | "expr" | "sleep" | "date" | "true" | "false" | "ps" | "pgrep" | "lsof" | "ss" => Shown::default(),
         "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "ag" => {
             let grep = !matches!(name, "rg" | "ag");
-            let (options, mut files) = search(name, rest);
+            let (options, mut files) = known::loosely(name, rest);
             let mut patterns = values(&options, &["e", "--regexp"]);
             let only_names = options.iter().any(|(name, _)| matches!(*name, "--files" | "--type-list"));
             if !has(&options, &["e", "f", "--regexp", "--file"]) && !only_names && !files.is_empty() { patterns.push(files.remove(0)); }
-            files.extend(values(&options, &["f", "--file"]));
+            let read = values(&options, &["f", "--file"]).into_iter().map(Cow::from).collect();
             let names = values(&options, &["g", "--glob", "--iglob", "--include"]).into_iter().filter(|name| !name.starts_with('!')).collect::<Vec<_>>();
             let deep = !grep || has(&options, &["r", "R", "--recursive", "--dereference-recursive"]) || values(&options, &["d", "--directories"]).iter().any(|how| !how.is_empty() && "recurse".starts_with(how));
             // What `-g` names rg also finds where it is hidden or ignored.
             let named = !grep && !names.is_empty();
             let all = named || has(&options, &["u", "--no-ignore", "--no-ignore-vcs", "--unrestricted"]);
             // `-v` shows what does not fit.
-            let nosy = patterns.iter().any(|pattern| nosy(pattern)) || has(&options, &["v", "--invert-match", "f", "--file"]);
+            let nosy = patterns.iter().any(|pattern| nosy(pattern)) || has(&options, &["v", "--invert-match", "f", "--file"]) || options.iter().any(|(name, _)| name.starts_with("--passthr"));
             let searches = (deep && !only_names).then_some(Searches { hidden: grep || named || has(&options, &[".", "--hidden", "u", "--unrestricted"]), ignores: !grep && !all, nosy });
-            Shown { files, names, searches }
+            Shown { files, read, names, searches }
         }
         "sed" | "awk" | "gawk" | "mawk" | "jq" => {
             let (options, mut files) = options(rest, match name { "sed" => "efl", "jq" => "fL", _ => "fFve" }, &["--expression", "--file", "--from-file", "--field-separator", "--assign", "--source"]);
@@ -259,19 +313,26 @@ fn shown<'t>(name: &str, rest: &[&'t str]) -> Shown<'t> {
         }
         "git" => {
             let Some((verb, words)) = git_verb(rest) else { return Shown::default() };
+            let own = |name: &str| words.iter().take_while(|word| **word != "--").any(|word| *word == name);
             match verb {
+                // It compares any two folders.
+                "diff" if own("--no-index") => Shown { files: words.iter().copied().filter(|word| !word.starts_with('-')).collect(), searches: Some(Searches { hidden: true, ignores: false, nosy: true }), ..Shown::default() },
                 "diff" | "show" | "blame" | "annotate" | "cat-file" | "log" | "stash" | "archive" => Shown { files: words.iter().copied().filter(|word| !word.starts_with('-') || word.starts_with("-L")).collect(), ..Shown::default() },
                 "grep" => {
-                    let (options, mut files) = options(words, "efmABCO", &["--max-depth", "--threads"]);
-                    if !has(&options, &["e", "f"]) && !files.is_empty() { files.remove(0); }
-                    Shown { files, ..Shown::default() }
+                    let (options, mut files) = known::loosely("git grep", words);
+                    let mut patterns = values(&options, &["e"]);
+                    if !has(&options, &["e", "f"]) && !files.is_empty() { patterns.push(files.remove(0)); }
+                    let nosy = patterns.iter().any(|pattern| nosy(pattern)) || has(&options, &["v", "--invert-match", "f"]);
+                    // Else it only looks at what git knows.
+                    let all = own("--no-index") || own("--untracked") && own("--no-exclude-standard");
+                    Shown { files, read: values(&options, &["f"]).into_iter().map(Cow::from).collect(), searches: all.then_some(Searches { hidden: true, ignores: false, nosy }), ..Shown::default() }
                 }
                 _ => Shown::default(),
             }
         }
         // Files that are sent: `-d @file`, `-F x=@file`, `-T file`, `file://`.
-        "curl" | "wget" => Shown { files: rest.iter().map(|word| {
-            let word = word.rsplit_once("file://").map_or(*word, |(_, file)| file);
+        "curl" | "wget" => Shown { read: rest.iter().flat_map(|word| addressed(word)).map(Cow::from).collect(), files: rest.iter().map(|word| {
+            let word = *word;
             let word = if word.contains("://") { word } else { word.rsplit_once('@').or_else(|| word.split_once("=<")).or_else(|| word.split_once('=')).map_or(word, |(_, file)| file) };
             word.strip_prefix("-T").or_else(|| word.strip_prefix("-K")).unwrap_or(word).split(';').next().unwrap_or_default()
         }).collect(), ..Shown::default() },
@@ -293,13 +354,16 @@ fn shown<'t>(name: &str, rest: &[&'t str]) -> Shown<'t> {
     }
 }
 
+/// Names that files with logins have.
+const SAMPLES: &[&str] = &[".env", ".npmrc", ".netrc", "id_rsa", "id_ed25519", "~.pem", "~.key", "~.p12", "auth.json", "credentials.json", "~.tfvars"];
+
 /// Whether a pattern for names of files is one for logins: `.env*`, `*.{pem,key}`.
 pub(super) fn looks_for_login(name: &str) -> bool {
     if name.starts_with('!') { return false; }
     let last = base(name);
     if last.len() > 200 || last.matches('{').count() > 4 { return true; }
     // `.e*`, `*.p*`, but not what every file can be: `*`, `*.json`.
-    if last.contains(['*', '?', '[', ANY, UNKNOWN]) && [".env", ".npmrc", ".netrc", "id_rsa", "id_ed25519", "~.pem", "~.key", "~.p12", "auth.json", "credentials.json", "~.tfvars"].iter().any(|own| fits(last, own))
+    if last.contains(['*', '?', '[', ANY, UNKNOWN]) && SAMPLES.iter().any(|own| fits(last, own))
         && !["main.rs", "index.php", "app.py", "package.json", "README.md", "config.yml", "config.yaml", "Cargo.toml", "a.txt", "nginx.conf", "Makefile"].iter().any(|own| fits(last, own)) { return true; }
     name.split(['{', ',', '}']).any(|part| login(Path::new(&part.replace([ANY, '*', '?'], ""))) || name.contains('{') && login(Path::new(&format!("x.{part}"))))
 }
@@ -315,13 +379,11 @@ fn in_git(word: &str) -> Option<&str> {
 
 /// Whether a word leads to the environment of a process, also by a pattern. `deep`: all that is below it is read.
 fn environment(folder: &Path, word: &str, deep: bool) -> bool {
-    let mut path = PathBuf::new();
-    for part in folder.join(word).components() {
-        if part == std::path::Component::ParentDir { path.pop(); } else { path.push(part); }
-        if path == Path::new("/dev/fd") { path = "/proc/self/fd".into(); }
-    }
-    let Ok(rest) = path.strip_prefix("/proc") else { return false };
-    let parts = rest.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>();
+    let path = kernel(&folder.join(word));
+    let mut parts = path.iter().skip(1).map(|part| part.to_string_lossy()).collect::<Vec<_>>();
+    // Also behind a pattern: `/p*/self/environ`.
+    if !path.has_root() || !parts.first().is_some_and(|first| fits(first, "proc")) { return false; }
+    parts.remove(0);
     let Some(first) = parts.first() else { return deep };
     let process = first.starts_with(|c: char| c.is_ascii_digit()) || first.contains(['*', '?', '[', '{', ANY, UNKNOWN]) || matches!(&**first, "self" | "thread-self");
     process && (deep || parts.len() > 1 && parts.last().is_some_and(|last| fits(last, "environ")))
@@ -329,11 +391,19 @@ fn environment(folder: &Path, word: &str, deep: bool) -> bool {
 
 /// The files that code opens by their names: `open('x')`, `fs.readFileSync("x")`, `getline < "x"`.
 fn opens(code: &str) -> Vec<&str> {
+    const READS: &[&str] = &["open", "read", "path", "load", "slurp", "source", "file"];
+    // `f='x'; open(f)`: the name stands somewhere else, so each text can be it.
+    let by_value = code.contains("getline <") || code.match_indices('(').any(|(at, _)| {
+        let name = code[..at].rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default().to_lowercase();
+        let rest = code[at + 1..].trim_start();
+        let end = rest.find(|c: char| !c.is_alphanumeric() && !"_.$@".contains(c)).unwrap_or(rest.len());
+        READS.iter().any(|own| name.contains(own)) && rest.starts_with(|c: char| c.is_alphabetic() || "_$@".contains(c)) && !rest[end..].starts_with('(') && !rest[..end].ends_with("stdin")
+    });
     code.match_indices(['\'', '"', '`']).filter_map(|(at, quote)| {
         // Only what stands close before it says what is done with a name.
         let before = code[code.floor_char_boundary(at.saturating_sub(200))..at].trim_end();
         let called = before.strip_suffix('(').map(|before| before.rsplit(|c: char| !c.is_alphanumeric() && !"_.".contains(c)).next().unwrap_or_default().to_lowercase());
-        let reads = called.is_some_and(|name| ["open", "read", "path", "load", "slurp", "source", "file"].iter().any(|own| name.contains(own)))
+        let reads = by_value || called.is_some_and(|name| READS.iter().any(|own| name.contains(own)))
             || before.ends_with('<') || before.ends_with(',') && before.rsplit([';', '\n']).next().is_some_and(|line| line.contains("open"));
         let file = code[at + 1..].split(quote).next()?;
         (reads || file.starts_with('<')).then(|| file.trim_start_matches(['<', ' ']))
@@ -350,7 +420,13 @@ pub(super) fn names_login(text: &str, place: &Place, outside: &Outside) -> bool 
     let file = |folder: &Path, word: &str| folder.join(word.strip_prefix("~/").map_or_else(|| word.into(), |rest| outside.home().join(rest))).is_file() && names_file(outside, folder, word);
     let named = |word: &str| {
         // What only the shell knows stands before the name.
-        if let Some(at) = word.rfind(UNKNOWN) { return login(Path::new(word[at..].trim_start_matches([UNKNOWN, NUMBER, UNSET]))) || looks_for_login(word); }
+        if let Some(at) = word.rfind(UNKNOWN) { return login(Path::new(word[at..].trim_start_matches([UNKNOWN, NUMBER, UNSET, CUT]))) || looks_for_login(word); }
+        // `**` goes through all folders.
+        if word.contains([ANY, ANY].iter().collect::<String>().as_str()) {
+            let known = &word[..word.find(ANY).map_or(0, |at| word[..at].rfind('/').map_or(0, |at| at + 1))];
+            let hidden = base(word).starts_with('.') || word.contains("/.");
+            return folders.iter().filter_map(|folder| outside.at(folder, if known.is_empty() { "." } else { known })).any(|root| outside.finds_login(&root, hidden, false, &[base(word)]) == Some(true));
+        }
         if word.contains(ANY) { return look.glob(word, folders, |path| if path.is_absolute() { path.is_file() && login(outside.own(path)) } else { login(path) && folders.iter().any(|folder| folder.join(path).is_file()) }); }
         folders.iter().any(|folder| file(folder, word))
     };
@@ -362,22 +438,37 @@ pub(super) fn names_login(text: &str, place: &Place, outside: &Outside) -> bool 
         for n in 0..command.iter().map(Vec::len).max().unwrap_or(0) {
             let words = command.iter().map(|word| word[n.min(word.len() - 1)].as_str()).collect::<Vec<_>>();
             if !look.outside_budget(&words) { return false; }
+            // `xargs -a x`
+            if let Some(at) = words.iter().position(|word| base(word) == "xargs") && lists("xargs", &words[at + 1..]).into_iter().any(&named) { return true; }
             let Some((first, rest)) = begins(&words).split_first() else { continue };
             let name = base(first);
             let shown = shown(name, rest);
             // `git show main:.env`, `git log -p -- .env`: it need not be there any more.
             let old = |file: &str| login(Path::new(file)) || looks_for_login(file);
+            // Git looks from the folder of its `-C`.
+            let moved = if name == "git" && rest.first().is_some_and(|word| word.starts_with('-')) { git_folders(rest, folders, place, outside) } else { Some(folders.clone()) };
+            if moved.is_none() && shown.files.iter().any(|word| old(word)) { return true; }
+            let folders = &moved.unwrap_or_else(|| folders.clone());
+            let named = |word: &str| if folders == &parts.folders { named(word) } else { named(word) || folders.iter().any(|folder| file(folder, word)) };
+            // Names from its input: `echo HEAD:.env | git cat-file --batch`.
+            if name == "git" && rest.iter().any(|word| *word == "--stdin" || word.starts_with("--batch") && !word.starts_with("--batch-check")) {
+                let said = parts.commands.iter().flatten().flatten().chain(parts.texts.iter().map(|(_, text)| text)).map(|text| text.replace("\\n", "\n")).collect::<Vec<_>>();
+                if said.iter().flat_map(|text| text.split_whitespace()).any(|word| in_git(word).is_some_and(old)) { return true; }
+            }
             let past = || rest.iter().skip_while(|word| **word != "--").skip(1).any(|word| if word.starts_with(':') { in_git(word).is_some_and(old) } else { old(word) });
             if name == "git" && !shown.files.is_empty() && (shown.files.iter().filter_map(|word| in_git(word)).any(old) || past()) { return true; }
             if shown.files.iter().any(|word| named(word) || folders.iter().any(|folder| environment(folder, word, shown.searches.is_some()))) { return true; }
-            if name == "sed" && rest.iter().flat_map(|word| sed_acts(word)).any(|act| matches!(act, Act::Reads(file) if named(&file))) { return true; }
+            if shown.read.iter().any(|word| named(word) || folders.iter().any(|folder| environment(folder, word, false))) { return true; }
+            // The script can stand in the word of its option: `-ne'r x'`.
+            let script = |word: &'_ str| if let Some(script) = word.strip_prefix("--expression=") { script.to_owned() } else { word.strip_prefix('-').filter(|word| !word.starts_with('-')).and_then(|word| word.split_once('e')).map_or(word, |(_, script)| script).to_owned() };
+            if name == "sed" && rest.iter().flat_map(|word| sed_acts(&script(word))).any(|act| matches!(act, Act::Reads(file) if named(&file))) { return true; }
             if interprets(name) || matches!(name, "awk" | "gawk" | "mawk") {
                 let texts = parts.texts.iter().filter(|(of, _)| *of == at).map(|(_, text)| text.as_str());
                 if rest.iter().copied().filter(|word| word.contains(['(', ' '])).chain(texts).flat_map(opens).any(&named) { return true; }
             }
             // `--include=.env*`, `-g '*.pem'`
             if shown.names.iter().any(|name| looks_for_login(name)) { return true; }
-            loose |= shown.files.iter().any(|word| word.contains(UNKNOWN)) || words.iter().any(|word| base(word) == "xargs");
+            loose |= shown.files.iter().copied().chain(shown.read.iter().map(|word| &**word)).any(|word| word.contains(UNKNOWN)) || words.iter().any(|word| base(word) == "xargs");
             let Some(searches) = shown.searches else { continue };
             let here = [".".to_owned()];
             let given = shown.files.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
@@ -391,7 +482,97 @@ pub(super) fn names_login(text: &str, place: &Place, outside: &Outside) -> bool 
         }
     }
     // The names come from another command: `cat $(echo .env)`, `ls .env | xargs cat`.
-    loose && parts.commands.iter().flatten().flatten().flat_map(|word| word.split_whitespace()).any(|word| !word.contains([UNKNOWN, ANY]) && folders.iter().any(|folder| file(folder, word)))
+    loose && (parts.commands.iter().flatten().flatten().flat_map(|word| word.split_whitespace()).any(|word| !word.contains([UNKNOWN, ANY]) && folders.iter().any(|folder| file(folder, word)))
+        || parts.inner.iter().filter_map(|at| parts.commands.get(*at)).any(|words| {
+            let words = words.iter().map(|word| word[0].as_str()).collect::<Vec<_>>();
+            // `cat $(ls .e*)`, `cat $(find . -name '.e*')`
+            let patterns = words.iter().enumerate().filter(|(at, word)| word.contains(ANY) || *at > 0 && matches!(words[at - 1], "-name" | "-iname" | "-g" | "--glob") && looks_for_login(word)).map(|(_, word)| *word);
+            patterns.into_iter().any(|word| named(word) || !word.contains('/') && looks_for_login(word) && folders.iter().any(|folder| outside.finds_login(folder, true, false, &[word]) == Some(true)))
+        }))
+}
+
+/// The folders where a command of git looks: each `-C` goes on from the one before it. None if only the shell knows one.
+fn git_folders(rest: &[&str], folders: &[PathBuf], place: &Place, outside: &Outside) -> Option<Vec<PathBuf>> {
+    let before = &rest[..rest.len() - git_verb(rest).map_or(0, |(_, words)| words.len() + 1)];
+    before.iter().enumerate().filter(|(_, word)| **word == "-C").filter_map(|(at, _)| before.get(at + 1)).try_fold(folders.to_vec(), |folders, to| {
+        if to.contains(UNKNOWN) { return None; }
+        let mut next = Vec::new();
+        for folder in &folders {
+            if !to.contains(ANY) { next.push(outside.at(folder, to)?); continue; }
+            let from = Place { budget: place.budget.clone(), ..Place::new(folder.clone(), folder.clone(), &[]) };
+            next.extend(from.expand(to).ok()?.iter().filter_map(|path| outside.at(folder, path)).filter(|real| real.is_dir()));
+        }
+        Some(next)
+    })
+}
+
+/// Whether a line reads files whose names frag cannot tell, and they can be those of logins: another command than one that lists or
+/// picks names made them, it also lists a login, or they are cut out of a value: `cat $(rev <<< vne.)`, `cat $(ls -A)`, `cat ${x%y}`.
+fn reads_blindly(parts: &Parts, outside: &Outside) -> bool {
+    let can_be = |word: &str| unread(word) && SAMPLES.iter().any(|own| fits(base(word), own));
+    let mut open = Vec::new();
+    for command in &parts.commands {
+        for n in 0..command.iter().map(Vec::len).max().unwrap_or(0) {
+            let words = command.iter().map(|word| word[n.min(word.len() - 1)].as_str()).collect::<Vec<_>>();
+            let Some((first, rest)) = begins(&words).split_first() else { continue };
+            let shown = shown(base(first), rest);
+            open.extend(shown.files.iter().map(|word| (*word).to_owned()).chain(shown.read.iter().map(|word| word.to_string())).filter(|word| can_be(word)));
+        }
+    }
+    open.extend(given(parts).filter(|word| can_be(word)).cloned());
+    if open.is_empty() { return false; }
+    // Too much to look at counts as a login too, but not if it only looks for other names.
+    let holds = |place: &str, hidden: bool, ignores: bool, names: &[&str]| parts.folders.iter().filter_map(|folder| outside.at(folder, place)).filter(|root| root.is_dir())
+        .any(|root| outside.finds_login(&root, hidden, ignores, names).unwrap_or_else(|| names.is_empty() || names.iter().any(|name| looks_for_login(name) || SAMPLES.iter().any(|own| fits(name, own)))));
+    open.iter().any(|word| word.contains(CUT)) || parts.inner.iter().filter_map(|at| parts.commands.get(*at)).any(|command| {
+        let words = command.iter().map(|word| word[0].as_str()).collect::<Vec<_>>();
+        let Some((first, rest)) = begins(&words).split_first() else { return false };
+        let operands = rest.iter().copied().filter(|word| !word.starts_with('-')).collect::<Vec<_>>();
+        let has = |letters: &[char], names: &[&str]| rest.iter().any(|word| names.contains(word) || word.starts_with('-') && !word.starts_with("--") && word.contains(letters));
+        let all = |places: &[&str], hidden: bool, ignores: bool, names: &[&str]| if places.is_empty() { holds(".", hidden, ignores, names) } else { places.iter().any(|place| holds(place, hidden, ignores, names)) };
+        match base(first) {
+            "dirname" | "basename" | "readlink" | "realpath" => operands.iter().any(|word| word.split('/').any(|part| login(Path::new(part)))),
+            "head" | "tail" | "sort" | "uniq" | "tac" | "pwd" | "cd" | "true" | ":" | "mktemp" | "which" | "command" | "type" | "test" | "[" | "[[" | "for" | "done" | "id" | "whoami" | "uname" | "hostname" | "pgrep" | "nproc" | "wc" => false,
+            "ls" | "eza" => all(&operands, has(&['a', 'A', 'f'], &["--all", "--almost-all"]), false, &[]),
+            "find" => {
+                let places = rest.iter().copied().take_while(|word| !word.starts_with(['-', '(', '!'])).collect::<Vec<_>>();
+                let plain = !rest.iter().any(|word| matches!(*word, "-o" | "-or" | "!" | "-not" | "," | "-regex" | "-iregex"));
+                let names = rest.windows(2).filter(|pair| plain && matches!(pair[0], "-name" | "-iname")).map(|pair| pair[1]).collect::<Vec<_>>();
+                all(&places, true, false, &names)
+            }
+            "fd" => {
+                let options = known::loosely("fd", rest).0;
+                let ends = options.iter().filter(|(name, _)| matches!(*name, "e" | "--extension")).filter_map(|(_, end)| end.map(|end| format!("*.{end}"))).collect::<Vec<_>>();
+                let text = known::loosely("fd", rest).1.first().filter(|text| text.chars().all(|c| c.is_alphanumeric() || "_-".contains(c))).map(|text| format!("*{text}*"));
+                let names = if ends.is_empty() { text.into_iter().collect() } else { ends };
+                let all = has(&['u'], &["--unrestricted"]);
+                holds(".", all || has(&['H'], &["--hidden"]), !all && !has(&['I'], &["--no-ignore"]), &names.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            // The files that git knows, or that are new.
+            "git" => match git_verb(rest) {
+                Some(("ls-files", words)) => words.iter().any(|word| *word == "--others" || word.starts_with('-') && !word.starts_with("--") && word.contains('o')) && holds(".", true, words.contains(&"--exclude-standard"), &[]),
+                Some(("diff" | "show" | "log" | "diff-tree" | "ls-tree", words)) => !words.iter().any(|word| matches!(*word, "--name-only" | "--name-status")) || words.iter().any(|word| (word.starts_with("--format=") || word.starts_with("--pretty=")) && word.contains(|c: char| c == '.' || c.is_ascii_alphabetic() && !"HhsadB".contains(c)) && !word.ends_with('=')),
+                Some(("grep", words)) => !words.iter().any(|word| matches!(*word, "--name-only" | "--files-with-matches") || word.starts_with('-') && !word.starts_with("--") && word.contains('l')),
+                Some(("rev-parse" | "merge-base" | "branch" | "describe" | "rev-list", _)) => false,
+                Some(("status", _)) => holds(".", true, true, &[]),
+                _ => true,
+            },
+            name @ ("grep" | "egrep" | "rg") => {
+                let shown = shown_by(name, rest);
+                let options = known::loosely(name, rest).0;
+                let names = options.iter().any(|(name, _)| matches!(*name, "l" | "--files-with-matches" | "--files" | "L" | "--files-without-match"));
+                if !names && options.iter().any(|(name, _)| matches!(*name, "c" | "q" | "--count" | "--quiet")) { return false; }
+                // Without files it picks lines of a pipe.
+                if !names { return !shown.files.is_empty() || name == "rg" && !parts.inner.iter().any(|at| parts.commands.get(*at).is_some_and(|other| other != command)); }
+                let searches = shown.searches.unwrap_or(Searches { hidden: false, ignores: true, nosy: false });
+                all(&shown.files, searches.hidden, searches.ignores, &shown.names)
+            }
+            // One column of a list.
+            "cut" => has(&['c', 'b'], &["--characters", "--bytes", "--output-delimiter"]) || rest.iter().any(|word| word.starts_with("--")),
+            "awk" => !operands.iter().all(|word| word.replace(' ', "").strip_prefix("{print$").and_then(|rest| rest.strip_suffix('}')).is_some_and(|field| field == "NF" || field.bytes().all(|b| b.is_ascii_digit()))),
+            _ => true,
+        }
+    })
 }
 
 /// The files that a line reads with `<`, but for a command that tells nothing of them.
@@ -1275,7 +1456,7 @@ fn github(words: &[&str]) -> Option<&'static str> {
 /// Whether a line only shows something: every command of it is known, and none writes, starts another one or changes a setting.
 pub(super) fn only_shows(text: &str, place: &Place, outside: &Outside) -> bool {
     // They stand for something else here.
-    if text.contains([ANY, UNKNOWN, NUMBER, UNSET]) { return false; }
+    if text.contains([ANY, UNKNOWN, NUMBER, UNSET, CUT]) { return false; }
     let parts = outside.parts(place, text);
     let writes = |at: usize, n: usize, word: &str| parts.writes.contains(&(at, n)) && !(["/dev/null", "/dev/stdout", "/dev/stderr"].contains(&word) || word.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
     // `${x:=y}` sets a variable unseen. What is in an address is sent, so there no value may come from anywhere else.
@@ -1298,21 +1479,17 @@ pub(super) fn only_shows(text: &str, place: &Place, outside: &Outside) -> bool {
             let look = Look { place, outside, depth: 0, tame: false, strict: false, past: false, skips: false, scratch: false };
             // As the shell cuts it.
             let cut = || words.iter().flat_map(|word| word.split_whitespace()).collect::<Vec<_>>();
-            shows(&words) && (!parts.splits.contains(&at) || shows(&cut())) && (words[0] != "git" || !parts.lost && shows_own(&words[1..], &parts.folders, outside)) && look.found(words[0], &words[1..], &parts.folders) == Some(false)
+            shows(&words) && (!parts.splits.contains(&at) || shows(&cut())) && (words[0] != "git" || !parts.lost && shows_own(&words[1..], &parts.folders, place, outside)) && look.found(words[0], &words[1..], &parts.folders) == Some(false)
         })
-    })
+    }) && !reads_blindly(&parts, outside)
 }
 
 /// Whether git looks at a repository whose settings start nothing. Those of the project are guarded.
-fn shows_own(rest: &[&str], folders: &[PathBuf], outside: &Outside) -> bool {
+fn shows_own(rest: &[&str], folders: &[PathBuf], place: &Place, outside: &Outside) -> bool {
     if rest.iter().take_while(|word| Some(**word) != git_verb(rest).map(|(verb, _)| verb)).any(|word| word.starts_with("--git-dir") || word.starts_with("--work-tree")) { return false; }
-    // Each `-C` goes on from the one before it.
-    let before = &rest[..rest.len() - git_verb(rest).map_or(0, |(_, words)| words.len() + 1)];
-    let moves = before.iter().enumerate().filter(|(_, word)| **word == "-C").filter_map(|(at, _)| before.get(at + 1)).collect::<Vec<_>>();
-    if moves.iter().any(|to| to.contains(UNKNOWN)) { return false; }
-    folders.iter().all(|folder| moves.iter().try_fold(folder.clone(), |folder, to| outside.at(&folder, to)).is_some_and(|folder| {
+    git_folders(rest, folders, place, outside).is_some_and(|folders| folders.iter().all(|folder| {
         let top = folder.ancestors().find(|folder| folder.join(".git").symlink_metadata().is_ok());
-        if top.is_some_and(|top| top.starts_with(outside.project())) { outside.repository_inside(&folder) } else { outside.repository(&folder) }
+        if top.is_some_and(|top| top.starts_with(outside.project())) { outside.repository_inside(folder) } else { outside.repository(folder) }
     }))
 }
 
@@ -1320,10 +1497,9 @@ fn shows_own(rest: &[&str], folders: &[PathBuf], outside: &Outside) -> bool {
 fn shows(words: &[&str]) -> bool {
     let set = words.iter().take_while(|word| word.split_once('=').is_some_and(|(name, _)| super::outside::is_name(name))).count();
     // A variable in front of a command can change what that does.
-    if set > 0 {
-        let starts = |name: &str| matches!(name, "PATH" | "IFS" | "ENV" | "BASH_ENV" | "HOME" | "SHELL" | "PROMPT_COMMAND") || ["LD_", "GIT_", "BASH_FUNC"].iter().any(|own| name.starts_with(own)) || ["PAGER", "EDITOR", "VISUAL", "LESSOPEN", "OPTIONS", "OPT"].iter().any(|own| name.ends_with(own));
-        return set == words.len() && !words.iter().any(|word| starts(word.split('=').next().unwrap_or_default()));
-    }
+    let changes = |name: &str| matches!(name, "PATH" | "IFS" | "ENV" | "BASH_ENV" | "HOME" | "SHELL" | "PROMPT_COMMAND" | "CDPATH" | "FPATH" | "PS4" | "ZDOTDIR" | "NULLCMD" | "READNULLCMD") || ["LD_", "GIT_", "GH_", "XDG_", "BASH_FUNC", "RIPGREP_", "BAT_", "SYSTEMD_"].iter().any(|own| name.starts_with(own))
+        || ["PAGER", "EDITOR", "VISUAL", "LESSOPEN", "OPTIONS", "OPT"].iter().any(|own| name.ends_with(own));
+    if set > 0 { return set == words.len() && !words.iter().any(|word| changes(word.split('=').next().unwrap_or_default())); }
     let Some((first, rest)) = words.split_first() else { return true };
     let name = *first;
     let starts = |options: &[&str]| rest.iter().any(|word| options.iter().any(|option| word.starts_with(option)));
@@ -1334,7 +1510,10 @@ fn shows(words: &[&str]) -> bool {
     let installed = ["/usr/bin/", "/usr/sbin/", "/bin/"].iter().find_map(|place| name.strip_prefix(place)).unwrap_or(name);
     if matches!(rest, ["--version" | "--help"]) && known(name) && !installed.contains('/') { return true; }
     if installed == "agy" && matches!(rest, ["changelog"]) { return true; }
+    if known::is_known(name) && known::known(name, rest).is_none() { return false; }
     match name {
+        // It sets a variable too.
+        "for" | "select" => !rest.first().is_some_and(|name| changes(name)),
         // `-v` sets a variable.
         "printf" => !rest.first().is_some_and(|word| word.starts_with("-v") || word.starts_with([UNKNOWN, ANY])),
         "timeout" => matches!(rest, [time, inner @ ..] if time.starts_with(|c: char| c.is_ascii_digit()) && inner.first().is_some_and(|name| !matches!(*name, "git" | "timeout" | "cd")) && shows(inner)),
@@ -1345,7 +1524,7 @@ fn shows(words: &[&str]) -> bool {
         }
         "curl" => plain_get(rest),
         // A file behind `@` holds more options. `nm` can load a plugin.
-        "objdump" | "readelf" => !starts(&["@"]),
+        "objdump" | "readelf" | "strings" => !starts(&["@"]),
         _ if PRINTS.contains(&name) => true,
         // `[[ 'a[$(touch x)]' -eq 1 ]]` calculates, and starts what stands in it.
         "test" | "[" | "[[" => !rest.iter().any(|word| word.contains("$(") || word.contains('`')),
@@ -1354,7 +1533,7 @@ fn shows(words: &[&str]) -> bool {
         "ps" => !rest.iter().enumerate().any(|(at, word)| {
             let numbers = |option: &str| matches!(option, "-C" | "--pid" | "--ppid") || option.starts_with('-') && !option.starts_with("--") && option.ends_with(['p', 'q']) && !option.contains('o');
             let own = !word.contains("\u{2}\u{2}") && (at > 0 && numbers(rest[at - 1]) || word.starts_with("--pid=") || word.starts_with("--ppid="));
-            word.contains([UNKNOWN, ANY]) && !own && !(word.starts_with(UNKNOWN) && word.trim_matches([UNKNOWN, NUMBER, UNSET]).is_empty() && !unread(word))
+            word.contains([UNKNOWN, ANY]) && !own && !(word.starts_with(UNKNOWN) && word.trim_matches([UNKNOWN, NUMBER, UNSET, CUT]).is_empty() && !unread(word))
         }),
         // What only the shell knows can be an option, or a part of one: `find . $(echo -delete)`, `find . -$(echo delete)`.
         _ if rest.iter().any(|word| can_be_option(name, word)) => false,
@@ -1378,14 +1557,21 @@ fn shows(words: &[&str]) -> bool {
         "bat" => !starts(&["--pager", "--config"]) && rest.first() != Some(&"cache"),
         "fd" => !rest.iter().any(|word| word.starts_with("--exec") || word.starts_with('-') && !word.starts_with("--") && word.contains(['x', 'X'])),
         "journalctl" => !long(&["--rotate", "--vacuum-size", "--vacuum-time", "--vacuum-files", "--flush", "--relinquish-var", "--smart-relinquish-var", "--sync", "--setup-keys", "--update-catalog", "--cursor-file"]),
-        "find" => !starts(&["-exec", "-ok", "-delete", "-fprint", "-fls"]),
+        "find" => known::finds(rest),
         "git" => shows_git(rest),
-        "gh" => github(rest).is_none() && matches!(past_repo(rest)[..], ["pr" | "issue" | "run" | "release" | "repo" | "workflow" | "label" | "gist", "view" | "list" | "ls" | "status" | "diff" | "checks", ..] | ["api" | "search" | "status", ..]) && !short(&['w']) && !long(&["--web"]),
+        "gh" => github(rest).is_none() && matches!(past_repo(rest)[..], ["pr" | "issue" | "run" | "release" | "repo" | "workflow" | "label" | "gist", "view" | "list" | "ls" | "status" | "diff" | "checks", ..] | ["api" | "search" | "status", ..]) && !short(&['w']) && !long(&["--web"]) && !asks_elsewhere(rest),
         // The state of this computer.
         "hyprctl" | "swaymsg" | "systemctl" | "loginctl" | "pacman" | "yay" | "paru" | "apt" | "apt-get" | "dnf" | "flatpak" | "snap" | "gsettings" | "dconf" | "crontab" | "timedatectl" | "hostnamectl" | "localectl"
             | "nmcli" | "sysctl" | "busctl" => !rest.iter().any(|word| word.contains(UNKNOWN)) && !system(name, rest),
         _ => false,
     }
+}
+
+/// Whether `gh` asks another host than GitHub.
+fn asks_elsewhere(rest: &[&str]) -> bool {
+    let other = |address: &str| !["github.com", "api.github.com", "www.github.com"].contains(&address.split(['/', '?', '#']).next().unwrap_or_default());
+    rest.iter().any(|word| cut_short(word, "--hostname") || word.split_once("://").is_some_and(|(_, address)| other(address)))
+        || options(rest, "RXfFHqtpLlsAaBJS", &["--repo"]).0.iter().any(|(name, repo)| (*name == "R" || name.len() > 2 && "--repo".starts_with(name)) && repo.is_some_and(|repo| !repo.contains("://") && repo.matches('/').count() > 1 && other(repo)))
 }
 
 /// Whether a word can be an option by what only the shell knows. Behind `=` and inside a path it cannot, unless the shell cuts it
@@ -1452,6 +1638,8 @@ fn sed_acts(script: &str) -> Vec<Act> {
 
 /// Whether a script of sed only picks lines or replaces text, and starts or writes nothing.
 fn quiet_script(script: &str) -> bool {
+    // A number that only the shell knows.
+    let script = &*script.replace("\u{2}\u{3}", "1");
     if script.contains([UNKNOWN, ANY, '\n']) { return false; }
     if script.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | 'p' | 'd' | 'q' | ';' | ' ')) { return true; }
     // `/text/p`
@@ -1473,15 +1661,15 @@ fn shows_git(rest: &[&str]) -> bool {
         || ["--output", "--open-files-in-pager", "--ext-diff", "--textconv"].iter().any(|name| cut_short(word, name))) { return false; }
     let options = |known: &[&str]| words.iter().all(|word| known.iter().any(|own| word == own || own.ends_with('=') && word.starts_with(own)));
     match verb {
-        "status" | "log" | "diff" | "show" | "ls-files" | "ls-tree" | "rev-parse" | "rev-list" | "cat-file" | "blame" | "grep" | "describe" | "merge-base" | "shortlog" | "for-each-ref" | "check-ignore" | "name-rev" | "count-objects" => true,
+        "status" | "log" | "diff" | "show" | "ls-files" | "ls-tree" | "rev-parse" | "rev-list" | "cat-file" | "blame" | "grep" | "describe" | "merge-base" | "shortlog" | "for-each-ref" | "check-ignore" | "name-rev" | "count-objects" => known::shows_in_git(verb, words, &[QUIET_LOG, STATS]),
         "tag" => words.is_empty() || matches!(words[0], "-l" | "--list" | "-n") || options(&["-l", "--list", "--sort=", "--format=", "--merged", "--no-merged", "--column", "-i"]),
         "branch" if words.first().is_some_and(|word| matches!(*word, "-l" | "--list" | "--merged" | "--no-merged" | "--contains" | "--no-contains")) => words[1..].iter().all(|word| !word.starts_with('-')),
         "branch" => options(&["-v", "-vv", "-a", "-r", "-l", "--list", "--all", "--remotes", "--show-current", "--sort=", "--format=", "--merged", "--no-merged", "--column", "--verbose", "--no-color"]),
         "remote" => matches!(words, [] | ["-v" | "--verbose"] | ["get-url", ..]),
-        "stash" => matches!(words, ["list" | "show", ..]),
+        "stash" => matches!(words, ["list" | "show", ..]) && known::shows_in_git(verb, words, &[QUIET_LOG, STATS]),
         "worktree" => matches!(words, ["list", ..]),
         "config" => matches!(words, ["--get" | "--get-all" | "--list" | "-l" | "get" | "list", ..]),
-        "reflog" => matches!(words, [] | ["show", ..]),
+        "reflog" => matches!(words, [] | ["show", ..]) && known::shows_in_git(verb, words, &[QUIET_LOG, STATS]),
         _ => false,
     }
 }

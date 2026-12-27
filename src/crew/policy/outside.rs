@@ -20,6 +20,8 @@ pub(super) const UNKNOWN: char = '\u{2}';
 /// cuts it into words.
 pub(super) const NUMBER: char = '\u{3}';
 pub(super) const UNSET: char = '\u{4}';
+/// The same for what the line cut out of a value or changed in it: `${x%y}`, `${x:1}`.
+pub(super) const CUT: char = '\u{5}';
 const MAX_DEPTH: usize = 6;
 /// Values of one word, folders a command may stand in, words of one line, and bytes of one word.
 const MAX_VALUES: usize = 32;
@@ -249,6 +251,9 @@ fn quiet_repository(folder: &Path, budget: &Budget) -> Option<PathBuf> {
     (folder.join(".gitmodules").symlink_metadata().is_err() && alone() && quiet_config(&common.join("config")) && common.join("hooks/post-index-change").symlink_metadata().is_err()).then_some(common)
 }
 
+/// Whether git takes a folder itself for a repository. One of a worktree has its objects elsewhere.
+fn bare(folder: &Path) -> bool { folder.join("HEAD").symlink_metadata().is_ok() && ["objects", "commondir"].iter().any(|name| folder.join(name).symlink_metadata().is_ok()) }
+
 /// Whether the settings of a repository name no program that git would start to show something.
 fn quiet_config(config: &Path) -> bool {
     let mut text = String::new();
@@ -450,7 +455,7 @@ impl<'a> Outside<'a> {
         for folder in folder.ancestors() {
             if folder.join(".git").symlink_metadata().is_err() {
                 // The folder itself can be a repository.
-                if folder.join("HEAD").symlink_metadata().is_ok() && folder.join("objects").exists() { return false; }
+                if bare(folder) { return false; }
                 continue;
             }
             let place = |folder: &Path| self.place(folder) == Reach::Ordinary;
@@ -464,7 +469,7 @@ impl<'a> Outside<'a> {
         for folder in folder.ancestors().take_while(|folder| folder.starts_with(self.project)) {
             if folder.join(".git").symlink_metadata().is_ok() { return starts_nothing_in(folder, self.project, &self.budget); }
             // The folder itself can be a repository. That of the project is the user's.
-            if folder.join("HEAD").symlink_metadata().is_ok() && folder.join("objects").exists() { return folder.starts_with(self.project.join(".git")); }
+            if bare(folder) { return folder.starts_with(self.project.join(".git")); }
         }
         true
     }
@@ -521,7 +526,7 @@ impl<'a> Outside<'a> {
         // The whole text without any grammar first, only for names that need no context.
         if self.text(text, &[], false) == Reach::Protected { return (Reach::Protected, false); }
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { marks: false, trusts: false, again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { marks: false, trusts: false, again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         // Twice, because a variable can be used above the place where it is set.
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
@@ -536,7 +541,7 @@ impl<'a> Outside<'a> {
     /// The commands of a line, also those in `$(…)` and of a shell that it starts, with the values of its variables.
     pub fn parts(&self, place: &Place, text: &str) -> Parts {
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { marks: true, trusts: !defines(text), again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { marks: true, trusts: !defines(text), again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
         shell.unfold();
@@ -548,7 +553,7 @@ impl<'a> Outside<'a> {
         // Only an address, not data, is what `curl -G` gives.
         let asks = |words: &Vec<Word>| words.iter().any(|word| base(&word[0]) == "curl") && words.iter().any(|word| matches!(&*word[0], "-G" | "--get")) && !words.iter().flatten().any(|word| word.contains('@'));
         let sends = shell.sends(&commands.iter().filter(|words| !asks(words)).cloned().collect::<Vec<_>>()) != Reach::Ordinary;
-        Parts { writes: shell.writes, reads: shell.reads, texts: shell.texts, fed: shell.fed, given: shell.given, folders, sends, login: shell.login, broken: shell.broken || self.budget.spent(), cut: shell.cut, again: shell.again, lost: shell.lost, splits: shell.splits, commands }
+        Parts { writes: shell.writes, reads: shell.reads, texts: shell.texts, fed: shell.fed, given: shell.given, folders, sends, inner: shell.inner, login: shell.login, broken: shell.broken || self.budget.spent(), cut: shell.cut, again: shell.again, lost: shell.lost, splits: shell.splits, commands }
     }
 
     /// The real place of a path as a command in `folder` names it.
@@ -659,51 +664,116 @@ impl<'a> Outside<'a> {
 pub(super) fn unread(text: &str) -> bool { text.match_indices(UNKNOWN).any(|(at, _)| !text[at + 1..].starts_with([NUMBER, UNSET])) }
 
 /// Whether a value has a command in it that a shell would start if it read the value again.
-fn holds_command(value: &str) -> bool { value.contains('`') || value.replace([UNKNOWN, NUMBER, UNSET], "").contains("$(") }
+fn holds_command(value: &str) -> bool { value.contains('`') || value.replace([UNKNOWN, NUMBER, UNSET, CUT], "").contains("$(") }
 
 /// Whether a line gives a name another meaning: `wc() { … }`.
 fn defines(text: &str) -> bool { text.contains("function ") || text.match_indices("()").any(|(at, _)| text[at + 2..].trim_start().starts_with(['{', '('])) }
 
-/// Whether a line prints one number, or numbers with nothing between them. Only plain forms count.
-fn prints_number(line: &str) -> bool {
-    #[derive(PartialEq)]
-    enum Prints { Number, First }
-    if line.is_empty() || line.replace("2>/dev/null", "").contains([';', '&', '\n', '`', '(']) { return false; }
-    let mut prints = None;
-    for (at, part) in line.replace("2>/dev/null", "").split('|').enumerate() {
-        let words = part.split_whitespace().collect::<Vec<_>>();
-        let bare = |word: &str| word.trim_matches(['"', '\'']).to_owned();
-        let whole = |word: &str| word.matches(['"', '\'']).count().is_multiple_of(2);
-        // What stands behind `<` is not named in the output.
-        let files = words.iter().take_while(|word| !word.starts_with('<')).skip(1).filter(|word| !word.starts_with('-')).count();
-        let letters = |known: &str| words.iter().filter(|word| word.starts_with('-')).all(|word| word[1..].chars().all(|c| known.contains(c)));
-        // `+%Y-%m-%d`, but no text.
-        let format = |word: &str| bare(word).strip_prefix("+%").is_some_and(|rest| rest.split('%').all(|part| {
-            let part = part.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-');
-            part.starts_with(['s', 'N', 'Y', 'm', 'd', 'H', 'M', 'S', 'j', 'u', 'F', 'y']) && !part[1..].contains(|c: char| !c.is_ascii_digit() && !"-_:".contains(c))
-        }));
-        let before = prints.take();
-        prints = match &words[..] {
-            ["nproc"] | ["id", "-u" | "-g"] => Some(Prints::Number),
-            ["date", format_] if format(format_) => Some(Prints::Number),
-            ["seq", rest @ ..] if rest.iter().all(|word| word.bytes().all(|b| b.is_ascii_digit())) => Some(Prints::Number),
-            ["wc", ..] if files == 0 && letters("lcwm") => Some(Prints::Number),
-            ["wc" | "du", ..] => Some(Prints::First),
-            ["stat", "-c" | "--format", format, rest @ ..] if whole(format) && !rest.iter().any(|word| word.starts_with('-')) && matches!(&*bare(format), "%s" | "%Y" | "%X" | "%Z" | "%W" | "%a" | "%h" | "%i" | "%u" | "%g" | "%z") => Some(Prints::Number),
-            ["ps", "-o", "pid=" | "ppid=" | "rss=" | "vsz=" | "etimes=", rest @ ..] if matches!(rest, [] | ["-p" | "-C" | "--ppid" | "-e", ..]) && !rest.iter().skip(1).any(|word| word.contains('o') && word.len() < 3 || word.starts_with('-')) => Some(Prints::Number),
-            ["pgrep", ..] => Some(if letters("fxnouv") { Prints::Number } else { Prints::First }),
-            ["grep", options, ..] if options.starts_with('-') && options.contains('c') && letters("ciEFwxv") && files <= 2 && !part.contains(['*', '?', '[', '{']) && !part.contains(" $") => Some(Prints::Number),
-            ["git", "rev-list", rest @ ..] if rest.contains(&"--count") => Some(Prints::Number),
-            // Filters.
-            ["head" | "tail"] | ["head" | "tail", "-n", _] if at > 0 => before,
-            ["head" | "tail", count] if at > 0 && count.strip_prefix('-').is_some_and(|count| count.trim_start_matches('n').bytes().all(|b| b.is_ascii_digit())) => before,
-            ["xargs"] if at > 0 => before,
-            ["tr", "-d", ..] if before == Some(Prints::Number) => before,
-            ["awk", "'{print", "$1}'"] | ["awk", "'{print$1}'"] | ["cut", "-f1"] | ["cut", "-d'", "'", "-f1"] | ["cut", "-d", "'", "'", "-f1"] if before.is_some() => Some(Prints::Number),
-            _ => None,
-        };
+/// A word of a plain line, and whether the shell can make others of it: a pattern, or a variable without quotes.
+type Plain = (String, bool);
+
+/// The words of a line whose commands stand one behind the other, each with its pipe: `a | b; c`. None if anything else is in it. A file
+/// behind `<` is left out.
+fn plain_words(text: &str) -> Option<Vec<Vec<Vec<Plain>>>> {
+    let (mut all, mut word, mut skips, mut left) = (vec![vec![Vec::new()]], None::<Plain>, false, text.chars().peekable());
+    loop {
+        let c = left.next();
+        if c.is_none_or(|c| c.is_whitespace() || ";|&<".contains(c)) {
+            if let Some(word) = word.take() && !std::mem::take(&mut skips) { all.last_mut()?.last_mut()?.push(word); }
+            match c {
+                None => return (!skips).then_some(all),
+                Some('<') => { if skips || left.next_if(|next| "<(&>".contains(*next)).is_some() { return None; } skips = true; }
+                Some(';' | '\n') => all.push(vec![Vec::new()]),
+                Some('&') => { left.next_if_eq(&'&')?; all.push(vec![Vec::new()]); }
+                Some('|') => if left.next_if_eq(&'|').is_some() { all.push(vec![Vec::new()]) } else { all.last_mut()?.push(Vec::new()) },
+                _ => {}
+            }
+            continue;
+        }
+        let own = word.get_or_insert_with(Plain::default);
+        match c? {
+            '\'' => loop { match left.next()? { '\'' => break, c => own.0.push(c) } },
+            '"' => loop { match left.next()? { '"' => break, '`' => return None, '$' if left.peek() == Some(&'(') => return None, '\\' => own.0.push(left.next()?), c => own.0.push(c) } },
+            '\\' => own.0.push(left.next()?),
+            '`' | '(' | ')' | '>' => return None,
+            '#' if own.0.is_empty() => return None,
+            c => { own.1 |= "$*?[{~".contains(c); own.0.push(c); }
+        }
     }
-    prints == Some(Prints::Number)
+}
+
+/// Whether a line prints one number, or numbers with nothing between them. Only plain forms count. `is_file`: whether a name is one.
+fn prints_number(line: &str, is_file: &dyn Fn(&str) -> bool) -> bool {
+    /// What stands behind the number: nothing, or its end and a text.
+    #[derive(PartialEq, Clone, Copy)]
+    enum Prints { Number, Tab, Space, Colon }
+    let Some(lines) = plain_words(&line.replace("2>/dev/null", "")) else { return false };
+    let lines = lines.into_iter().filter(|line| line.iter().any(|part| !part.is_empty())).collect::<Vec<_>>();
+    // `+%Y-%m-%d`, but no text.
+    let format = |word: &str| word.strip_prefix("+%").is_some_and(|rest| rest.split('%').all(|part| {
+        let part = part.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-');
+        part.starts_with(['s', 'N', 'Y', 'm', 'd', 'H', 'M', 'S', 'j', 'u', 'F', 'y']) && !part[1..].contains(|c: char| !c.is_ascii_digit() && !"-_:".contains(c))
+    }));
+    let digits = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+    let prints = |parts: &Vec<Vec<Plain>>| parts.iter().enumerate().fold(None, |before, (at, part)| {
+        let words = part.iter().map(|(word, _)| word.as_str()).collect::<Vec<_>>();
+        let dashed = || words.iter().skip(1).filter(|word| word.starts_with('-') && word.len() > 1);
+        let letters = |known: &str| dashed().all(|word| word[1..].chars().all(|c| known.contains(c)));
+        let has = |letter: char| dashed().any(|word| word.contains(letter));
+        // Another word can come out of a pattern, and that can be an option.
+        let fixed = part.iter().all(|(_, open)| !open);
+        let files = words.iter().skip(1).filter(|word| !word.starts_with('-') || word.len() == 1).count();
+        Some(match &words[..] {
+            ["nproc"] | ["id", "-u" | "-g"] => Prints::Number,
+            ["date", format_] if format(format_) => Prints::Number,
+            ["seq" | "echo", rest @ ..] if !rest.is_empty() && rest.iter().all(|word| digits(word)) => Prints::Number,
+            ["wc", ..] if letters("lcwmL") => if files == 0 { Prints::Number } else { Prints::Space },
+            ["du", ..] if letters("abcDHhkLlmSsxd0123456789") => Prints::Tab,
+            ["stat", "-c" | "--format", format, rest @ ..] if !rest.iter().any(|word| word.starts_with('-')) && matches!(*format, "%s" | "%Y" | "%X" | "%Z" | "%W" | "%a" | "%h" | "%i" | "%u" | "%g" | "%z") => Prints::Number,
+            ["ps", "-o", "pid=" | "ppid=" | "rss=" | "vsz=" | "etimes=", rest @ ..] if matches!(rest, [] | ["-p" | "-C" | "--ppid" | "-e", ..]) && !rest.iter().skip(1).any(|word| word.contains('o') && word.len() < 3 || word.starts_with('-')) => Prints::Number,
+            ["pgrep", ..] if fixed && letters("fxnouvialc") => if has('a') || has('l') { Prints::Space } else { Prints::Number },
+            ["grep", ..] if has('c') && letters("ciEFwxvsPh") && files <= 2 && part.iter().skip(1).filter(|(word, _)| !word.starts_with('-')).skip(1).all(|(_, open)| !open) => Prints::Number,
+            // `12:text`, if it reads one file.
+            [name @ ("grep" | "rg"), rest @ ..] if has('n') => {
+                let (mut others, mut rest) = (Vec::new(), rest.iter().zip(&part[1..]));
+                while let Some((word, (_, open))) = rest.next() {
+                    let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty()) else { others.push((*word, *open)); continue };
+                    let (letters, most) = letters.split_once('m').map_or((letters, None), |(letters, most)| (letters, Some(most)));
+                    if !letters.chars().all(|c| "nEFiwxPosh".contains(c)) || *name == "rg" && letters.contains('E') { return None; }
+                    if most.is_some_and(|most| !digits(most) && !(most.is_empty() && rest.next().is_some_and(|(count, _)| digits(count)))) { return None; }
+                }
+                match others[..] {
+                    [_] if *name == "grep" || at > 0 => Prints::Colon,
+                    [_, (file, false)] if *name == "grep" || is_file(file) => Prints::Colon,
+                    _ => return None,
+                }
+            }
+            ["git", "rev-list", rest @ ..] if fixed => {
+                let own = rest.iter().take_while(|word| **word != "--").filter(|word| word.starts_with('-')).collect::<Vec<_>>();
+                let known = |word: &str| matches!(word, "--count" | "--all" | "--no-merges" | "--merges" | "--first-parent" | "--branches" | "--remotes" | "--tags") || ["--since=", "--until=", "--after=", "--before=", "--author=", "--grep="].iter().any(|own| word.starts_with(own));
+                if !own.contains(&&"--count") || !own.iter().all(|word| known(word)) { return None; }
+                Prints::Number
+            }
+            // Filters.
+            ["head" | "tail"] if at > 0 => before?,
+            ["head" | "tail", "-n", count] if at > 0 && digits(count.trim_start_matches(['+', '-'])) => before?,
+            ["head" | "tail", count] if at > 0 && count.strip_prefix('-').is_some_and(|count| digits(count.trim_start_matches('n'))) => before?,
+            ["sort"] | ["sort", "-n" | "-u" | "-r" | "-nr" | "-rn" | "-nu" | "-un"] if at > 0 => before?,
+            ["xargs"] if at > 0 => before.filter(|before| matches!(before, Prints::Number | Prints::Space))?,
+            ["tr", "-d", _] => before.filter(|before| *before == Prints::Number)?,
+            ["awk", script] if script.replace(' ', "") == "{print$1}" => { before.filter(|before| *before != Prints::Colon)?; Prints::Number }
+            ["awk", "-F:", script] | ["awk", "-F", ":", script] if script.replace(' ', "") == "{print$1}" => { before.filter(|before| matches!(before, Prints::Colon | Prints::Number))?; Prints::Number }
+            ["cut", rest @ ..] => {
+                let (options, files) = options(rest, "fd", &[]);
+                let by = options.iter().find(|(name, _)| *name == "d").map_or(Some("\t"), |(_, by)| *by)?;
+                if !files.is_empty() || options.len() > 2 || !options.contains(&("f", Some("1"))) || !options.iter().all(|(name, _)| matches!(*name, "f" | "d")) { return None; }
+                before.filter(|before| *before == Prints::Number || *before == match by { "\t" => Prints::Tab, " " => Prints::Space, ":" => Prints::Colon, _ => Prints::Number })?;
+                Prints::Number
+            }
+            _ => return None,
+        })
+    }) == Some(Prints::Number);
+    !lines.is_empty() && lines.iter().all(prints)
 }
 
 /// Whether a name fits a pattern for names of files. What only the shell knows can be any part of it.
@@ -719,7 +789,7 @@ pub(super) fn fits(pattern: &str, name: &str) -> bool {
         at += 1;
         match c {
             '*' | ANY | UNKNOWN => { for n in 0..name.len() { taken[n + 1] |= taken[n]; } }
-            NUMBER | UNSET => {}
+            NUMBER | UNSET | CUT => {}
             _ => {
                 let set = if c == '[' { pattern[at..].iter().skip(1).position(|c| *c == ']') } else { None };
                 if let Some(end) = set { at += end + 2; }
@@ -821,6 +891,8 @@ struct Shell<'a> {
     reads: HashSet<(usize, usize)>,
     /// The commands that read a file with `<`.
     given: HashSet<usize>,
+    /// The commands in `$(…)`, whose output becomes words of the line.
+    inner: HashSet<usize>,
     /// It uses a login that stands in the environment, or its end cannot be told.
     login: bool,
     broken: bool,
@@ -837,6 +909,8 @@ pub(super) struct Parts {
     pub texts: Vec<(usize, String)>,
     pub fed: HashSet<usize>,
     pub given: HashSet<usize>,
+    /// The commands in `$(…)`, whose output becomes words of the line.
+    pub inner: HashSet<usize>,
     pub folders: Vec<PathBuf>,
     pub sends: bool,
     pub login: bool,
@@ -895,6 +969,9 @@ fn quote_end(text: &str) -> Option<usize> {
     }
     None
 }
+
+/// Whether a word of the shell stands before a command.
+fn begins_command(word: &str) -> bool { matches!(word, "do" | "then" | "else" | "while" | "until" | "if" | "elif" | "!") }
 
 pub(super) fn is_name(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -974,7 +1051,7 @@ impl Shell<'_> {
                 '$' => rest = self.dollar(rest, &mut open, depth, false),
                 '`' => {
                     let Some((body, after)) = rest.split_once('`') else { return self.torn() };
-                    self.read(body, depth + 1);
+                    self.within(body, &open.words, depth);
                     open.push(self.output(body, false));
                     rest = after;
                 }
@@ -1030,7 +1107,7 @@ impl Shell<'_> {
                 },
                 b'`' => {
                     let Some((body, after)) = rest.split_once('`') else { return self.torn() };
-                    self.read(body, depth + 1);
+                    self.within(body, &open.words, depth);
                     open.push(self.output(body, true));
                     rest = after;
                 }
@@ -1040,9 +1117,18 @@ impl Shell<'_> {
         open.push(rest);
     }
 
+    /// Reads the commands whose output becomes words of a command of the line. One that only prints or compares it makes no name of it.
+    fn within(&mut self, line: &str, command: &[Word], depth: usize) {
+        let prints = command.iter().find(|word| !begins_command(&word[0])).is_some_and(|name| matches!(name[0].as_str(), "echo" | "printf" | "test" | "[" | "[["));
+        let from = self.commands.len();
+        self.read(line, depth + 1);
+        if !prints { self.inner.extend(from..self.commands.len()); }
+    }
+
     /// What stands for the output of a command.
     fn output(&self, line: &str, quoted: bool) -> &'static str {
-        let number = self.marks && self.trusts && prints_number(line);
+        let is_file = |name: &str| self.outside.at(&self.place.cwd, name).is_some_and(|real| real.is_file());
+        let number = self.marks && self.trusts && prints_number(line, &is_file);
         if number { "\u{2}\u{3}" } else if !self.marks || quoted { "\u{2}" } else { "\u{2}\u{2}" }
     }
 
@@ -1078,7 +1164,7 @@ impl Shell<'_> {
         if let Some(inner) = rest.strip_prefix('(') {
             let Some(end) = closed_by(inner, '(', ')') else { self.torn(); return "" };
             let line = inner[..end].trim();
-            self.read(line, depth + 1);
+            self.within(line, &open.words, depth);
             let words = line.split_whitespace().collect::<Vec<_>>();
             match words[..] {
                 ["mktemp", ref options @ ..] if options.iter().all(|option| matches!(*option, "-d" | "-q" | "-u" | "--directory")) => open.push("/tmp/new"),
@@ -1098,7 +1184,11 @@ impl Shell<'_> {
             let (name, more) = named.split_at(named.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(named.len()));
             if self.marks && (more.starts_with('[') || more.strip_prefix(':').is_some_and(|more| !more.starts_with(['-', '=', '+', '?']))) { self.calculate(&more[1..], depth); }
             let zsh = || body.strip_prefix('(').and_then(|rest| rest.split_once(')')).is_some_and(|(flags, _)| flags.contains(['e', 'P']));
-            self.again |= more.contains("@P") || zsh() || body.starts_with('!') && self.vars.get(name).is_some_and(|values| values.iter().any(|value| unread(value)));
+            let from_elsewhere = |name: &str| self.vars.get(name).is_some_and(|values| values.iter().any(|value| unread(value)));
+            // `${~x}` and `${=x}` of zsh find files and cut words, `${!x}` is the variable that `x` names.
+            let marked = body.strip_prefix(['~', '=', '^']).map(|rest| rest.trim_start_matches(['~', '=', '^']));
+            self.again |= more.contains("@P") || zsh() || body.starts_with('!') && from_elsewhere(name) || marked.is_some_and(from_elsewhere);
+            self.login |= self.marks && body.starts_with('!') && self.vars.get(name).is_some_and(|values| values.iter().any(|value| secret(value) && !self.vars.contains_key(value)));
             if is_name(body) {
                 self.variable(body, open, quoted);
             } else if body.starts_with('#') {
@@ -1115,7 +1205,8 @@ impl Shell<'_> {
                 if body[..at].ends_with("HOME") || body.starts_with('!') { self.doubt(); }
                 self.login |= secret(&body[..at]) && !self.vars.contains_key(&body[..at]);
                 if secret(&body[..at]) && !self.vars.contains_key(&body[..at]) { self.worst = self.worst.max(Reach::Protected); }
-                open.push(&unknown);
+                let cut = self.marks && (body.starts_with('!') || at > 0) && (body.starts_with('!') || body[at..].starts_with(['#', '%', '/', ',', '^']) || body[at..].strip_prefix(':').is_some_and(|rest| !rest.starts_with(['-', '=', '+', '?'])));
+                open.push(if cut { "\u{2}\u{5}" } else { &unknown });
             }
             return &inner[end + 1..];
         }
@@ -1128,10 +1219,18 @@ impl Shell<'_> {
             Some('?' | '$' | '!' | '#') => { open.push("0"); &rest[1..] }
             Some(c) if c.is_ascii_digit() || matches!(c, '@' | '*' | '-') => { open.push(self.output("", quoted)); &rest[1..] }
             Some('\'') if !quoted => {
-                // `$'\x2e'`: escapes that frag does not read.
-                let Some(end) = rest[1..].find('\'') else { self.torn(); return "" };
-                if rest[1..=end].contains('\\') { self.doubt(); open.push(&unknown); } else { open.push(&rest[1..=end]); }
+                // `$'\x2e'`
+                let Some((text, end)) = escaped(&rest[1..]) else { self.torn(); return "" };
+                if rest[1..=end].contains('\\') { self.doubt(); }
+                match text { Some(text) if self.marks || !rest[1..=end].contains('\\') => open.push(&text), _ => open.push(&unknown) }
                 &rest[end + 2..]
+            }
+            // `$~x` of zsh.
+            Some(c @ ('~' | '=' | '^')) if self.marks && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => {
+                let end = rest[1..].find(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(rest.len(), |end| end + 1);
+                self.again |= self.vars.get(&rest[1..end]).is_some_and(|values| values.iter().any(|value| unread(value)));
+                open.push(&format!("${c}"));
+                &rest[1..]
             }
             // `$"x"` is `x` in bash, or its translation.
             Some('"') if !quoted => { self.doubt(); open.push(&unknown); rest }
@@ -1210,7 +1309,7 @@ impl Shell<'_> {
     fn end(&mut self, open: &mut Open) {
         self.close(open);
         let words = std::mem::take(&mut open.words);
-        let at = words.iter().position(|word| !matches!(word[0].as_str(), "do" | "then" | "else" | "while" | "until" | "if" | "elif" | "!"));
+        let at = words.iter().position(|word| !begins_command(&word[0]));
         let words = words.into_iter().skip(at.unwrap_or(0)).collect::<Vec<_>>();
         for word in std::mem::take(&mut open.writes) { if word >= at.unwrap_or(0) { self.writes.insert((self.commands.len(), word - at.unwrap_or(0))); } }
         for word in std::mem::take(&mut open.reads) { if word >= at.unwrap_or(0) { self.reads.insert((self.commands.len(), word - at.unwrap_or(0))); } }
@@ -1220,6 +1319,11 @@ impl Shell<'_> {
         let counts = |word: &String| matches!(word.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-v");
         if self.marks && words.first().is_some_and(|word| matches!(word[0].as_str(), "[" | "[[" | "test")) && words.iter().flatten().any(counts) {
             self.again |= words[1..].iter().flatten().any(|word| self.starts_again(word, 0));
+        }
+        // `printf %d` of zsh calculates.
+        if self.marks && let [name, format, values @ ..] = &words[..] && name[0] == "printf" {
+            let counts = format.iter().map(|format| conversions(format)).max_by_key(|all| all.iter().filter(|number| **number).count()).unwrap_or_default();
+            self.again |= !counts.is_empty() && values.iter().enumerate().any(|(at, word)| counts[at % counts.len()] && word.iter().any(|word| self.starts_again(word, 0)));
         }
         match words.first().map(|word| word[0].as_str()) {
             // `|` before a new line.
@@ -1373,8 +1477,8 @@ impl Shell<'_> {
                     let short = climbs.then(|| without_dots(&base.join(&path)));
                     for path in [Some(path), short].into_iter().flatten() {
                         // The kernel's own files are no real places, but `danger` has to know of them.
-                        let kernel = || Some(without_dots(&base.join(&path))).filter(|path| self.marks && path.starts_with("/proc"));
-                        let Some(real) = self.outside.real(&base, &path).or_else(kernel) else { self.doubt(); continue };
+                        let own = Some(kernel(&base.join(&path))).filter(|path| self.marks && path.starts_with("/proc"));
+                        let Some(real) = own.or_else(|| self.outside.real(&base, &path)) else { self.doubt(); continue };
                         if !folders.contains(&real) { folders.push(real); }
                     }
                 }
@@ -1582,6 +1686,61 @@ fn without_dots(path: &Path) -> PathBuf {
     out
 }
 
+/// A path without `..`, with the open files of a process where the kernel has them: `/dev/fd` is `/proc/self/fd`.
+pub(super) fn kernel(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir { out.pop(); } else { out.push(part); }
+        if out == Path::new("/dev/fd") { out = "/proc/self/fd".into(); }
+    }
+    out
+}
+
+/// The text of `$'…'` with its escapes read, and where it ends. No text if one of them cannot be read, or would stand for something else here.
+fn escaped(text: &str) -> Option<(Option<String>, usize)> {
+    let (mut out, mut good, mut at) = (String::new(), true, 0);
+    loop {
+        let c = text[at..].chars().next()?;
+        at += c.len_utf8();
+        if c == '\'' { return Some((Some(out).filter(|out| good && !out.chars().any(|c| ('\u{1}'..='\u{5}').contains(&c))), at - 1)); }
+        if c != '\\' { out.push(c); continue; }
+        let next = text[at..].chars().next()?;
+        at += next.len_utf8();
+        let number = |at: &mut usize, radix: u32, most: usize| {
+            let digits = text[*at..].chars().take(most).take_while(|c| c.is_digit(radix)).count();
+            let value = u32::from_str_radix(&text[*at..*at + digits], radix).ok().and_then(char::from_u32);
+            *at += digits;
+            value.filter(|c| *c != '\0' && (radix == 8 || most > 2 || c.is_ascii()))
+        };
+        let read = match next {
+            'n' => Some('\n'), 't' => Some('\t'), 'r' => Some('\r'), 'a' => Some('\u{7}'), 'b' => Some('\u{8}'), 'e' | 'E' => Some('\u{1b}'), 'f' => Some('\u{c}'), 'v' => Some('\u{b}'),
+            '\\' | '\'' | '"' | '?' => Some(next),
+            'x' => number(&mut at, 16, 2), 'u' => number(&mut at, 16, 4), 'U' => number(&mut at, 16, 8),
+            '0'..='7' => { at -= 1; number(&mut at, 8, 3).filter(char::is_ascii) }
+            _ => None,
+        };
+        match read { Some(c) => out.push(c), None => good = false }
+    }
+}
+
+/// The conversions of a format of `printf` in their order, and which of them take a number.
+fn conversions(format: &str) -> Vec<bool> {
+    if unread(format) { return vec![true]; }
+    let (mut all, mut left) = (Vec::new(), format.chars());
+    while let Some(c) = left.next() {
+        if c != '%' { continue; }
+        for c in left.by_ref() {
+            match c {
+                '*' => all.push(true),
+                _ if c.is_ascii_digit() || "-+ #'.hlLqjzt$".contains(c) && c != 'q' => {}
+                '%' => break,
+                _ => { all.push(!matches!(c, 's' | 'b' | 'q' | 'c')); break; }
+            }
+        }
+    }
+    all
+}
+
 /// The names of the words of a command behind its assignments.
 fn names(words: &[Word]) -> Vec<&str> {
     let set = |word: &&Word| word[0].split_once('=').is_some_and(|(name, _)| is_name(name));
@@ -1691,6 +1850,17 @@ pub(super) fn shows_secrets(words: &[&str]) -> bool {
         Some("printenv") => { let mut names = words.filter(|word| !word.starts_with('-')).peekable(); names.peek().is_none() || !names.all(plain) }
         Some("export" | "declare" | "typeset") => words.all(|word| word.starts_with('-')),
         Some("set") => words.next().is_none(),
+        // What the user's session gives to each program.
+        Some("systemctl") => {
+            let words = words.copied().collect::<Vec<_>>();
+            let (options, others) = options(&words, "pPtHMnos", &["--property", "--type", "--state", "--host", "--machine", "--lines", "--output", "--job-mode", "--root"]);
+            let shown = options.iter().filter(|(name, _)| matches!(*name, "p" | "P") || name.len() > 2 && "--property".starts_with(name)).filter_map(|(_, value)| *value).collect::<Vec<_>>();
+            others.first() == Some(&"show") && (shown.is_empty() && others.len() < 2 || shown.iter().any(|name| name.to_lowercase().contains("environ")))
+        }
+        Some("busctl") => {
+            let words = words.copied().collect::<Vec<_>>();
+            words.iter().any(|word| word.to_lowercase().contains("environ")) || words.contains(&"introspect") && words.iter().any(|word| word.contains("systemd1"))
+        }
         // `env` and `$ENV` of a filter, but not the field `.env`.
         Some("jq") => words.any(|word| word.match_indices("env").chain(word.match_indices("$ENV")).any(|(at, found)| {
             let end = word[at + found.len()..].chars().next();

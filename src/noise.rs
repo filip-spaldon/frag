@@ -72,8 +72,14 @@ const CODEX_INJECTED_PREFIXES: &[&str] = &[
 
 pub const COMPACT_PREFIX: &str = "This session is being continued from a previous conversation";
 
-/// Extracts `/name args` from a `<command-name>` wrapper.
+/// Extracts `/name args` from a `<command-name>` wrapper. A text that only speaks of one is none.
 pub fn command_text(text: &str) -> Option<String> {
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let (tag, _) = rest.strip_prefix("<command-")?.split_once('>')?;
+        let close = format!("</command-{tag}>");
+        rest = rest[rest.find(&close)? + close.len()..].trim_start();
+    }
     let name = between(text, "<command-name>", "</command-name>")?.trim();
     if name.is_empty() {
         return None;
@@ -90,7 +96,8 @@ fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
 
 fn classify_with(text: &str, prefixes: &[&str]) -> Class {
     let t = text.trim_start();
-    if t.contains("<command-name>") && command_text(t).is_some() {
+    // Whatever the message after frag's line says, the user sent it.
+    if split_link_line(t).is_some() || command_text(t).is_some() {
         return Class::User;
     }
     if t.starts_with(COMPACT_PREFIX) {
@@ -216,6 +223,12 @@ mod tests {
         let t2 = "<command-name>/clear</command-name><command-args></command-args>";
         assert_eq!(user_text(t2), "/clear");
         assert_eq!(user_text("plain"), "plain");
+        let t3 = "<command-message>review</command-message>\n<command-name>/review</command-name>";
+        assert_eq!((classify_claude(t3), user_text(t3).as_str()), (Class::User, "/review"));
+        // Words about a command are no command.
+        for said in ["Explain <command-name>/deploy</command-name>", "<command-name>/deploy</command-name> fails, why?"] {
+            assert_eq!((classify_claude(said), user_text(said).as_str()), (Class::User, said));
+        }
     }
 
     #[test]

@@ -138,7 +138,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - A question of a role is answered only by a key or click that is meant for it: not by a text a phone pastes as keys, by a key pressed before the question was in sight, or
   while a list or dialog covers it. Bypass goes on only with its own `enter`.
 - Auto and Ask no longer let through commands that hid what they do: outputs of `uniq` and the like, options made by the shell, `git` in a foreign repository that starts programs,
-  `gh api` with fields, a yes for a pull request of another repository. Reading a login (`.env`, keys, `secrets.json`) always asks, also in the project; `.env.example` does not.
+  `gh api` with fields, a yes for a pull request of another repository. Reading a login (`.env`, keys, `secrets.json`) always asks, also in the project; `.env.example` does not. An option of a command that frag does not know is left to the agent's own check.
 - A yes until the crew ends covers only the folder that stood on the card, and a request of Codex for more rights says which.
 - Agents of a crew no longer go on when its process is killed (Linux), and a message or job is no longer lost when that happens at the wrong moment.
 - Why something was refused reaches Codex at once, in the turn that asked, and never a later job. A refusal no longer makes it start another turn after it was done, cards of ended subagents go away, and progress shows tests as passed only when all did.

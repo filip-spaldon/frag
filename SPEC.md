@@ -1844,6 +1844,9 @@ Every running item is one host process of its own (`src/host/`), detached from t
     `.pub`, `.example`, `.sample`, `.template`, `.dist` and `.schema`, for names that only sound so in the project (`tokens.json`, `locales/en/password.json`), and for output
     that shows no contents (`wc`, `diff -q`, `grep -c`, `-l`). A search through the project asks only when it reads hidden or ignored files, looks for such words or shows nearly
     every line, and a login really lies there; `rg` and a search for ordinary words stay free. Known limit: `grep -rn DATABASE .` can show a line of `.env`.
+    A file with names (`wc --files0-from`, `file -f`, `xargs -a`) is a file that is read, and `systemctl show -p Environment` shows logins.
+  - **Only what frag knows is free** (`policy/known.rs`): each program that only reads has a list of its options; a line with another option, or with a file name from a `$(…)` that
+    does more than list names, goes to the agent's own check. So does git in a folder that is a bare repository, as its config may start programs.
   - **In the other modes** `Unclear`, `Outside`, `Protected` and `Sensitive` are cards. A role that only reads may look around in `bypass` as in `auto`:
     a `Look` or `ReadOutside` that is a file read, or a line of only the programs in `only_looks` (`ls`, `cat`, `grep`, `ps`, …),
     which no file of a project can turn into something else.

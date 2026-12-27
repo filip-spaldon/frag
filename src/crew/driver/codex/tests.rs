@@ -535,17 +535,20 @@ fn the_sandbox_holds_what_frag_cannot_judge() -> Result<()> {
 fn more_rights_for_a_turn_are_named_or_refused() -> Result<()> {
     let mut driver = working()?;
     let ask = |id: u64, permissions: &Value| json!({"id":id,"method":"item/permissions/requestApproval","params":{"threadId":"role-thread","permissions":permissions,"reason":"to fetch"}});
-    let known = json!({"network":{"enabled":true},"fileSystem":{"read":["/srv/data"],"write":["/etc/app","/var/x"],"entries":null}});
+    let known = json!({"network":{"enabled":true},"fileSystem":{"read":["/srv/data"],"write":["/etc/app"],"globScanMaxDepth":null,"entries":[
+        {"path":{"type":"path","path":"/etc/app"},"access":"write"},{"path":{"type":"path","path":"/var/x"},"access":"write"}]}});
     driver.events.clear();
     driver.frame(ask(1, &known))?;
     let DriverEvent::Request { request, escalated: false, .. } = driver.events[0].clone() else { panic!("{:?}", driver.events) };
     assert_eq!(request.kind, OwnedKind::Unknown);
     let note = request.agent_note.unwrap();
     for part in ["network", "/srv/data", "/etc/app", "/var/x", "rest of this turn", "to fetch"] { assert!(note.contains(part), "{part}: {note}"); }
+    assert_eq!(note.matches("/etc/app").count(), 1, "{note}");
     assert_eq!(driver.decide(&"1".into(), Decision::Allow)?, Decided::Answered);
     assert_eq!(sent(&mut driver)["result"], json!({"permissions":known,"scope":"turn"}));
     for (n, unknown) in [json!({"network":{"enabled":true,"domains":["x"]}}), json!({"network":true}), json!({"macos":{"automation":true}}), json!({"fileSystem":{"write":["relative"]}}), json!({"fileSystem":{"write":"/"}}),
-        json!({"fileSystem":{"entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"write"}]}}), json!("all"), Value::Null].iter().enumerate() {
+        json!({"fileSystem":{"entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"write"}]}}),
+        json!({"fileSystem":{"entries":[{"path":{"type":"glob_pattern","pattern":"/home/**"},"access":"read"}]}}), json!({"fileSystem":{"entries":[{"path":{"type":"path","path":"/srv"},"access":"none"}]}}), json!("all"), Value::Null].iter().enumerate() {
         driver.events.clear();
         driver.frame(ask(10 + n as u64, unknown))?;
         assert!(matches!(&driver.events.make_contiguous()[..], [DriverEvent::Refused { .. }]), "{unknown}: {:?}", driver.events);

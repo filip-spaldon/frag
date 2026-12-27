@@ -919,10 +919,18 @@ fn rights(asked: &Value) -> Option<String> {
         match &network["enabled"] { Value::Bool(true) => rights.push("connect to the network".to_owned()), Value::Bool(false) | Value::Null => {} _ => return None }
     }
     if !files.is_null() {
-        if !only(files, &["read", "write"]) { return None; }
+        if !only(files, &["read", "write", "entries"]) { return None; }
+        // The same paths can stand in both forms.
+        let entries = if files["entries"].is_null() { &[][..] } else { files["entries"].as_array()? };
+        if !entries.iter().all(|entry| fields(entry, &["path", "access"]) && fields(&entry["path"], &["type", "path"]) && entry["path"]["type"] == "path"
+            && matches!(entry["access"].as_str(), Some("read" | "write"))) { return None; }
         for (key, does) in [("write", "write in"), ("read", "read")] {
-            if files[key].is_null() { continue; }
-            let paths = files[key].as_array()?.iter().map(|path| path.as_str().filter(|path| Path::new(path).is_absolute())).collect::<Option<Vec<_>>>()?;
+            let listed = if files[key].is_null() { &[][..] } else { files[key].as_array()? };
+            let mut paths = Vec::new();
+            for path in listed.iter().chain(entries.iter().filter(|entry| entry["access"] == key).map(|entry| &entry["path"]["path"])) {
+                let path = path.as_str().filter(|path| Path::new(path).is_absolute())?;
+                if !paths.contains(&path) { paths.push(path); }
+            }
             if !paths.is_empty() { rights.push(format!("{does} {}", paths.join(", "))); }
         }
     }

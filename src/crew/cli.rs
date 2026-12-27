@@ -193,7 +193,10 @@ fn goes_on(state: State) -> bool { matches!(state, State::Works | State::Waits |
 
 /// Gives a crew a command and waits until it is done. One that a process had taken is never given to the next.
 pub(super) fn taken(store: &Store, crews: &Crews, session: &str, command: &Command) -> Result<()> {
-    let mut id = crews.tell(session, command)?;
+    let mut id = match crews.tell(session, command) {
+        Ok(id) => id,
+        Err(error) => return if crews.ended(session, command)? { Ok(()) } else { Err(error) },
+    };
     loop {
         let runs = crews.runs(session);
         match db::fate(&store.conn, id)? {
@@ -202,6 +205,10 @@ pub(super) fn taken(store: &Store, crews: &Crews, session: &str, command: &Comma
             Fate::UnknownOutcome => bail!("the crew's process ended while it did this; unknown outcome"),
             Fate::Cancelled => bail!(NOT_DONE),
             Fate::Taken => ensure!(runs, "the crew's process ended while it did this; unknown outcome"),
+            Fate::Waits if crews.ended(session, command)? => {
+                db::cancel(&store.conn, id)?;
+                return Ok(());
+            }
             Fate::Waits => id = crews.again(session, id, command)?,
         }
         std::thread::sleep(PAUSE);
@@ -291,4 +298,41 @@ pub fn line(session: &str, event: &Event) -> Option<String> {
         Kind::Error => format!("error: {role}: {text}\n"),
         Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Said | Kind::Thinking | Kind::Tool | Kind::ToolEnd | Kind::Command | Kind::File | Kind::Subagent => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::set_crew;
+    use crate::host::{HostInfo, HostKind};
+    use crate::model::AgentKind;
+
+    #[test]
+    fn a_crew_that_ended_meanwhile_is_stopped_while_crews_are_off() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(root.path());
+        paths.ensure().unwrap();
+        let open = || Store::open(&paths.db).unwrap();
+        let sid = Runner::create(open(), &paths, CrewDef::built_in(), "default", None, root.path()).unwrap().session().to_owned();
+        let (dir, store) = (root.path().join("hosts"), open());
+        set_crew(&paths, false).unwrap();
+        let crews = Crews::with_spawn(&store, &paths, &dir, Box::new(|_| panic!("no process")));
+        let stop = Command::StopWithTasks { stop_tasks: None };
+        // It ended before the command was sent.
+        taken(&store, &crews, &sid, &stop).unwrap();
+        // It ends after the command was sent, without taking it.
+        let info = HostInfo { kind: HostKind::Crew, ..crate::running::tests::info("c1", Some(&sid), AgentKind::Claude, root.path()) };
+        crate::running::tests::put(&dir, &info);
+        let ends = {
+            let record = dir.join("c1.json");
+            std::thread::spawn(move || {
+                std::thread::sleep(PAUSE * 3);
+                std::fs::remove_file(record).unwrap();
+            })
+        };
+        taken(&store, &crews, &sid, &stop).unwrap();
+        ends.join().unwrap();
+        // What would start something is still refused.
+        assert_eq!(taken(&store, &crews, &sid, &Command::Message("go".into())).unwrap_err().to_string(), CREWS_OFF);
+    }
 }

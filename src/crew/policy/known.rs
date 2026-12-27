@@ -161,7 +161,7 @@ pub(super) fn loosely<'t>(name: &str, rest: &[&'t str]) -> Words<'t> {
 /// Whether find only looks.
 pub(super) fn finds(rest: &[&str]) -> bool {
     let mut words = rest.iter().copied();
-    while let Some(word) = words.next().filter(|word| !word.is_empty()) {
+    while let Some(word) = words.next() {
         if FIND_VALUES.contains(&word) || word.starts_with("-newer") { if words.next().is_none() { return false; } }
         else if word.starts_with('-') && !FIND.contains(&word) && !word.strip_prefix("-O").is_some_and(|level| level.bytes().all(|b| b.is_ascii_digit())) { return false; }
     }

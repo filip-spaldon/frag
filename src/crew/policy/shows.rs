@@ -3,7 +3,7 @@
 
 use super::local;
 use super::known;
-use super::outside::{CUT, NAMES, NUMBER, Outside, Parts, UNKNOWN, UNSET, base, credential, fits, interprets, is_loader, is_shell, kernel, options, plain_get, public, shows_secrets, unread};
+use super::outside::{CUT, NAMES, NUMBER, Outside, Parts, Redirect, UNKNOWN, UNSET, base, credential, fits, interprets, is_loader, is_shell, kernel, options, plain_get, public, shows_secrets, unread};
 use super::{ANY, Place, begins};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -521,7 +521,7 @@ fn reads_blindly(parts: &Parts, outside: &Outside) -> bool {
 
 /// The files that a line reads with `<`, but for a command that tells nothing of them.
 fn given(parts: &Parts) -> impl Iterator<Item = &String> {
-    parts.reads.iter().filter_map(|(at, n)| {
+    parts.redirects.iter().filter(|(_, redirect)| **redirect == Redirect::From).filter_map(|((at, n), _)| {
         let words = parts.commands.get(*at)?;
         let first = words.iter().map(|word| word[0].as_str()).collect::<Vec<_>>();
         let little = words.iter().all(|word| word.len() == 1) && begins(&first).split_first().is_some_and(|(name, rest)| tells_little(base(name), rest));
@@ -744,7 +744,7 @@ pub(super) fn only_shows(text: &str, place: &Place, outside: &Outside) -> bool {
     // They stand for something else here.
     if text.contains([ANY, UNKNOWN, NUMBER, UNSET, CUT]) { return false; }
     let parts = outside.parts(place, text);
-    let writes = |at: usize, n: usize, word: &str| parts.writes.contains(&(at, n)) && !(["/dev/null", "/dev/stdout", "/dev/stderr"].contains(&word) || word.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+    let writes = |at: usize, n: usize, word: &str| parts.redirects.get(&(at, n)) == Some(&Redirect::Into) && !["/dev/null", "/dev/stdout", "/dev/stderr"].contains(&word);
     // `${x:=y}` sets a variable unseen. What is in an address is sent, so there no value may come from anywhere else.
     let sets = text.split("${").skip(1).any(|rest| rest.split('}').next().is_some_and(|inner| inner.contains('=')));
     let asks = parts.commands.iter().any(|words| words.iter().flatten().any(|word| is_loader(word)));
@@ -756,7 +756,7 @@ pub(super) fn only_shows(text: &str, place: &Place, outside: &Outside) -> bool {
     if parts.commands.iter().filter(|words| !harmless(words)).flatten().flatten().any(finds) && parts.folders.iter().any(dashes) { return false; }
     !parts.broken && !parts.sends && !parts.login && !parts.commands.is_empty() && parts.commands.iter().enumerate().all(|(at, words)| {
         if words.iter().enumerate().any(|(n, word)| word.iter().any(|word| writes(at, n, word))) { return false; }
-        let own = words.iter().enumerate().filter(|(n, _)| !parts.writes.contains(&(at, *n))).map(|(_, word)| word).collect::<Vec<_>>();
+        let own = words.iter().enumerate().filter(|(n, _)| !matches!(parts.redirects.get(&(at, *n)), Some(Redirect::Into | Redirect::Copy))).map(|(_, word)| word).collect::<Vec<_>>();
         // A name that is not fixed, or that is one of several. A variable may get one of several values.
         let sets = |word: &String| word.split_once('=').is_some_and(|(name, _)| super::outside::is_name(name));
         if own.first().is_none_or(|word| word.len() != 1 && !(own.len() == 1 && word.iter().all(sets))) { return own.is_empty(); }
@@ -1005,12 +1005,14 @@ fn starts_at(text: &str, programs: &[&str], place: &Place, outside: &Outside, de
     // Where its commands end is not certain, as with a quote that never ends.
     if parts.broken && text.split(['\n', ';', '|', '&', '(', '`']).any(|part| begins(&part.split_whitespace().collect::<Vec<_>>()).first().is_some_and(is)) { return true; }
     let mut said = None;
-    parts.commands.iter().any(|command| {
+    parts.commands.iter().enumerate().any(|(at, command)| {
+        // `2>x sudo ls`
+        let command = command.iter().enumerate().filter(|(n, _)| !parts.redirects.contains_key(&(at, *n))).map(|(_, word)| word).collect::<Vec<_>>();
         // `echo 'sudo ls' | sh`
         let words = command.iter().map(|word| word[0].as_str()).collect::<Vec<_>>();
         let before = std::mem::replace(&mut said, words.first().filter(|name| matches!(**name, "echo" | "printf")).map(|_| words[1..].join(" ").replace("\\n", "\n")));
         if words.first().is_some_and(|name| is_shell(name)) && words[1..].iter().all(|word| word.starts_with('-')) && before.is_some_and(|said| line(&said)) { return true; }
-        (0..command.iter().map(Vec::len).max().unwrap_or(0)).any(|n| {
+        (0..command.iter().map(|word| word.len()).max().unwrap_or(0)).any(|n| {
             let words = command.iter().map(|word| word[n.min(word.len() - 1)].as_str()).collect::<Vec<_>>();
             let own = |words: &[&str]| {
                 let all = begins(words);

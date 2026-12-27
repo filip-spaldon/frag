@@ -250,6 +250,7 @@ impl CrewWindow {
 
     /// Something in sight moves: somebody works.
     pub(super) fn moves(&self) -> bool {
+        if let Page::Changes(changes, _) = &self.page { return changes.diff.as_ref().is_some_and(|diff| diff.lines.is_empty()); }
         let task = matches!(self.page, Page::Detail(Some(Item::Task(at)), _) if self.view.tasks.get(at).is_some_and(|task| task.state == TaskState::Works));
         let shown = matches!(self.page, Page::Talk | Page::Detail(Some(_), _) | Page::Roles(Roles { form: None, .. }) | Page::Context(_));
         self.runs && (task || shown && self.view.state == State::Works)
@@ -904,6 +905,7 @@ impl App {
         self.look_after_posts();
         self.reopen_unmade();
         let Screen::Crew(window) = &mut self.screen else { return };
+        if let Page::Changes(changes, _) = &mut window.page { changes.poll(); }
         if let Some((mode, since)) = window.mode && mode != Mode::Bypass && since.elapsed() >= MODE_RESTS {
             window.mode = None;
             if mode != window.current_mode() { return self.send_crew(Some(Command::Mode(mode))); }
@@ -1633,6 +1635,7 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
             Some(diff) => {
                 let mut lines = vec![Line::styled(diff.title.clone(), bold())];
                 lines.push(Line::default());
+                if diff.lines.is_empty() { lines.push(Line::styled("Loading diff…", dim())); }
                 lines.extend(diff.lines.iter().flat_map(|line| code::wrap(line, usize::from(body.width).saturating_sub(2))));
                 draw_text(f, body, window, lines);
             }

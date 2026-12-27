@@ -7,13 +7,14 @@ use super::theme::{self, accent, bold, dim, warn};
 use super::ui::{plural, spread, truncate_left};
 use crate::cli::plain as printable;
 use crate::crew::db::{self, Kind};
-use crate::crew::record::{ChangedFile, Recorder, RefMove, listed};
+use crate::crew::record::{ChangedFile, DiffScan, Recorder, RefMove, listed};
 use crate::crew::view::View;
 use crate::store::Store;
 use anyhow::Result;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 
 /// Bytes of one diff.
 const DIFF: usize = 256 << 10;
@@ -38,10 +39,12 @@ fn hunk(line: &str) -> Option<(usize, usize)> {
 pub(super) struct Diff {
     pub title: String,
     pub lines: Vec<Line<'static>>,
+    pending: mpsc::Receiver<Result<Vec<Line<'static>>>>,
 }
 
 pub(super) struct Changes {
-    recorder: Recorder,
+    recorder: Arc<Recorder>,
+    scan: Arc<DiffScan>,
     files: Vec<File>,
     refs: Vec<RefMove>,
     pub sel: usize,
@@ -72,14 +75,14 @@ impl Changes {
             }
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(Self { recorder, files, refs, sel: 0, diff: None })
+        Ok(Self { recorder: Arc::new(recorder), scan: Arc::default(), files, refs, sel: 0, diff: None })
     }
 
     /// The same view after the crew went on.
     pub fn renewed(&mut self, store: &Store, session: &str, view: &View) -> Result<()> {
         let new = Self::open(store, session, view)?;
         let (sel, diff) = (self.sel, self.diff.take());
-        *self = Self { sel, diff, ..new };
+        *self = Self { sel, diff, scan: self.scan.clone(), ..new };
         Ok(())
     }
 
@@ -115,17 +118,36 @@ impl Changes {
     /// Shows the diff of the chosen file.
     pub fn enter(&mut self, shown: impl Fn(&Path) -> String) -> Result<()> {
         let Some(file) = self.chosen() else { return Ok(()) };
-        let mut lines = Vec::new();
-        for (turn, role, when, _) in &file.by {
-            lines.push(Line::styled(made(role, *when), bold()));
-            lines.extend(self.text(*turn, &file.path)?);
-        }
-        self.diff = Some(Diff { title: shown(&file.path), lines });
+        let (title, path) = (shown(&file.path), file.path.clone());
+        let turns: Vec<_> = file.by.iter().map(|(turn, role, when, _)| (*turn, role.clone(), *when)).collect();
+        let (recorder, scan) = (self.recorder.clone(), self.scan.clone());
+        let (send, pending) = mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            for (turn, role, when) in turns {
+                let part = recorder.diff_with_scan(&scan, Some(turn), Some(&path), 0, DIFF + 1).map(|text| {
+                    let mut lines = vec![Line::styled(made(&role, when), bold())];
+                    lines.extend(Self::text(&text, &path));
+                    lines
+                });
+                // Esc or another file drops the receiver.
+                if send.send(part).is_err() { break; }
+            }
+        })?;
+        self.diff = Some(Diff { title, lines: Vec::new(), pending });
         Ok(())
     }
 
-    fn text(&self, turn: i64, path: &Path) -> Result<Vec<Line<'static>>> {
-        let text = self.recorder.diff(Some(turn), Some(path), 0, DIFF + 1)?;
+    pub fn poll(&mut self) {
+        let Some(diff) = &mut self.diff else { return };
+        for part in diff.pending.try_iter() {
+            match part {
+                Ok(lines) => diff.lines.extend(lines),
+                Err(error) => diff.lines.push(Line::styled(format!("{error:#}"), warn())),
+            }
+        }
+    }
+
+    fn text(text: &str, path: &Path) -> Vec<Line<'static>> {
         // The title names the file.
         let names = |line: &&str| ["diff --git ", "index ", "--- ", "+++ "].iter().any(|start| line.starts_with(start));
         let first = text.lines().take_while(|line| !line.starts_with("@@")).count();
@@ -167,7 +189,7 @@ impl Changes {
         }
         if lines.is_empty() { lines.push(Line::styled("frag kept no content of this change", dim())); }
         if text.len() > DIFF { lines.push(Line::styled("… the rest is left out", warn())); }
-        Ok(lines)
+        lines
     }
 
     /// The list in rows, with the number of the choice each holds and the chosen row.

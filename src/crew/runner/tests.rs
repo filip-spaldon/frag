@@ -398,6 +398,41 @@ fn queued_images_and_replay_fit_separate_turns() {
 }
 
 #[test]
+fn failed_split_messages_pause_and_resume_in_order() {
+    for replay in [false, true] {
+        let mut crew = Crew::new();
+        let shot = crew.project.join("shot.gif");
+        fs::write(&shot, b"GIF89a\x01\0\x01\0").unwrap();
+        let images = |text: &str| Command::Images { text: text.into(), images: vec![shot.clone(); 6], numbers: Vec::new() };
+        let offline = || [Step::Event(DriverEvent::ProtocolError("offline".into())), cut("")];
+        if replay {
+            crew.agents.turn(COORDINATOR, offline());
+            crew.tell(images("first batch"));
+        } else {
+            db::send(&crew.store.conn, &crew.session, &images("first batch")).unwrap();
+        }
+        crew.agents.turn(COORDINATOR, offline());
+        crew.agents.turn(COORDINATOR, offline());
+        crew.agents.turn(COORDINATOR, [done("One.")]);
+        crew.agents.turn(COORDINATOR, [done("Two.")]);
+        assert_eq!(crew.tell(images("second batch")), State::Paused);
+        assert!(crew.texts(Kind::Notice).iter().any(|text| text.contains("paused") && text.contains("queued")));
+        crew.restore();
+        assert_eq!(crew.run(), State::Paused);
+        assert_eq!(crew.tell(Command::Pause(false)), State::Paused);
+        assert_eq!(crew.tell(Command::Pause(false)), State::Idle);
+        assert_eq!(crew.answers(), ["One.", "Two."]);
+        let sent = crew.agents.sent(COORDINATOR);
+        assert_eq!(sent.len(), 4 + usize::from(replay));
+        assert_eq!(sent[sent.len() - 3], sent[sent.len() - 2]);
+        assert!(sent[..sent.len() - 1].iter().all(|text| text.contains("first batch") && !text.contains("second batch")));
+        assert!(sent.last().unwrap().contains("second batch"));
+        assert!(crew.agents.world().sent.iter().all(|(_, turn)| turn.images.len() == 6));
+        assert!(db::waiting_messages(&crew.store.conn, &crew.session).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn task_words_do_not_consume_user_input() {
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [say("The build passed."), Step::Event(DriverEvent::TaskTurnOver),

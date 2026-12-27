@@ -72,6 +72,8 @@ pub(super) fn supervise(command: &mut Command, paths: &crate::config::Paths, ses
         let fd = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) as i32;
         if fd < 0 { return Err(io::Error::last_os_error().into()); }
         let host = OwnedFd::from_raw_fd(fd);
+        // Query the limit before fork. Older kernels have pidfds but no close_range.
+        let limit = i32::try_from(libc::sysconf(libc::_SC_OPEN_MAX)).ok().filter(|n| *n > 0).unwrap_or(1 << 20);
         command.pre_exec(move || {
             if libc::getpgrp() != libc::getpid() || host.as_raw_fd() < 3 || lock.as_raw_fd() < 3 {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -84,8 +86,10 @@ pub(super) fn supervise(command: &mut Command, paths: &crate::config::Paths, ses
             if watcher > 0 { libc::close(role); return Ok(()); }
 
             // Do not keep any protocol pipes, database handles or unrelated locks alive.
-            if libc::dup2(host.as_raw_fd(), 0) == 0 && libc::dup2(role, 1) == 1 && libc::dup2(lock.as_raw_fd(), 2) == 2
-                && libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0) == 0 {
+            if libc::dup2(host.as_raw_fd(), 0) == 0 && libc::dup2(role, 1) == 1 && libc::dup2(lock.as_raw_fd(), 2) == 2 {
+                if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0) < 0 {
+                    for fd in 3..limit { libc::close(fd); }
+                }
                 let mut watch = [0, 1].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
                 while libc::poll(watch.as_mut_ptr(), 2, -1) < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
             }

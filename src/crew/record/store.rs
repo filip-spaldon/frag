@@ -108,7 +108,13 @@ pub(super) struct Store { pub dir: PathBuf, pub root: PathBuf, pub objects: Path
 /// The folder of a file, if no link leads to it. `root` has none.
 fn real_folder(root: &Path, folder: &Path) -> std::io::Result<()> {
     let below = folder.strip_prefix(root).map_err(|_| std::io::ErrorKind::NotFound)?;
-    if folder.canonicalize()? == root.canonicalize()?.join(below) { Ok(()) } else { Err(std::io::ErrorKind::NotFound.into()) }
+    let mut prefix = root.to_owned();
+    for component in below.components() {
+        let std::path::Component::Normal(name) = component else { return Err(std::io::ErrorKind::NotFound.into()) };
+        prefix.push(name);
+        if prefix.symlink_metadata()?.is_symlink() { return Err(std::io::ErrorKind::NotFound.into()); }
+    }
+    Ok(())
 }
 
 /// Notes where the links with a secret name lead, of all that git knows or ignores: an ignored `.env` can name a tracked file.
@@ -121,10 +127,18 @@ pub(super) fn secret_targets(root: &Path, private: &mut Vec<PathBuf>) {
         let path = root.join(OsStr::from_bytes(name));
         if super::secret_name(&path, private) && let Ok(link) = fs::read_link(&path)
             && let Ok(target) = crate::fs_safe::resolve_ancestors(&path.parent().unwrap_or(root).join(link))
-            && target.starts_with(root) && target.to_str().is_some() && !private.contains(&target) {
+            && target.starts_with(root) && target != root && target.to_str().is_some() && !private.contains(&target) {
             private.push(target);
         }
     }
+}
+
+#[test]
+fn a_link_replaces_a_folder_even_when_its_target_cannot_resolve() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::os::unix::fs::symlink("src", root.join("src")).unwrap();
+    assert_eq!(real_folder(root, &root.join("src/sub")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
 
 impl Store {

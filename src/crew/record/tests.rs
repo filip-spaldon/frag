@@ -334,6 +334,33 @@ fn recorder_replaced_directory_is_a_deletion() {
 }
 
 #[test]
+fn a_secret_link_to_the_root_leaves_project_files_visible() {
+    let f = fixture();
+    let repo = f.repo();
+    let mut recorder = f.open(&repo);
+    std::os::unix::fs::symlink("..", repo.join("src/.env")).unwrap();
+    whole_job(&mut recorder, 1, || put(&repo.join("a.txt"), "public"));
+    assert!(!recorder.private.contains(&repo));
+    assert!(diff(&recorder, 1, &repo.join("a.txt")).contains("+public"));
+}
+
+#[test]
+fn a_hidden_file_needs_no_diff_base() {
+    let f = fixture();
+    let repo = f.repo();
+    let mut recorder = f.open(&repo);
+    whole_job(&mut recorder, 1, || {
+        put(&repo.join("a.txt"), "once public");
+        put(&repo.join("b.txt"), "still public");
+    });
+    std::os::unix::fs::symlink("a.txt", repo.join(".env")).unwrap();
+    let hidden = diff(&recorder, 1, &repo.join("a.txt"));
+    assert!(hidden.contains("secret") && !hidden.contains("once public"));
+    let store = recorder.store().unwrap();
+    assert!(git(&store.dir, &["for-each-ref", "refs/frag/s1/filtered-1"]).is_empty());
+}
+
+#[test]
 fn recorder_secret_alias_hides_both_sides() {
     let f = fixture();
     let repo = f.repo();

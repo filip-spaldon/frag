@@ -42,6 +42,12 @@ fn cancelled(driver: &CodexDriver) -> Vec<&str> {
     }).collect()
 }
 
+/// The answer to a refused request, after the reason that goes to its turn.
+fn declined(driver: &mut CodexDriver) -> Value {
+    assert_eq!(sent(driver)["method"], "turn/steer");
+    sent(driver)
+}
+
 fn command_request(id: u64, thread: &str) -> Value {
     json!({"id":id,"method":"item/commandExecution/requestApproval","params":{"threadId":thread,
         "command":"git status","cwd":"/project"}})
@@ -123,6 +129,26 @@ fn decline_is_not_terminal() -> Result<()> {
         assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Refused { .. })));
         assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::TurnDone { refused: false, cut: false, .. })));
     }
+    Ok(())
+}
+
+#[test]
+fn the_reason_of_a_decline_goes_to_its_own_turn_only() -> Result<()> {
+    let mut driver = working()?;
+    driver.frame(command_request(1, "role-thread"))?;
+    driver.decide(&"1".into(), Decision::Deny { reason: "use the staging host".into() })?;
+    let told = sent(&mut driver);
+    assert_eq!((&told["method"], &told["params"]["threadId"], &told["params"]["expectedTurnId"]), (&json!("turn/steer"), &json!("role-thread"), &json!("turn")));
+    let text = told["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(crate::noise::only_crew_notes(text) && text.contains("git status") && text.contains("use the staging host"), "{text}");
+    assert_eq!(sent(&mut driver)["result"]["decision"], "decline");
+    // A turn that takes no words goes on without them.
+    driver.events.clear();
+    driver.frame(json!({"id":told["id"],"error":{"code":-32600,"message":"no active turn to steer"}}))?;
+    assert!(driver.events.is_empty());
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"turn","status":"completed"}}}))?;
+    driver.input(Vec::new(), "another job".into())?;
+    assert_eq!(sent(&mut driver)["params"]["input"][0]["text"], "another job");
     Ok(())
 }
 
@@ -557,7 +583,7 @@ fn the_sandbox_holds_what_frag_cannot_judge() -> Result<()> {
         assert_eq!(driver.decide(&id.into(), Decision::Agent)?, Decided::Card);
         assert_eq!(driver.decide(&id.into(), Decision::Ask)?, Decided::Card);
         assert_eq!(driver.decide(&id.into(), Decision::Deny { reason: "no".into() })?, Decided::Answered);
-        assert_eq!(sent(&mut driver)["id"].to_string(), id);
+        assert_eq!(declined(&mut driver)["id"].to_string(), id);
     }
     Ok(())
 }
@@ -584,7 +610,7 @@ fn more_rights_for_a_turn_are_named_or_refused() -> Result<()> {
         driver.events.clear();
         driver.frame(ask(10 + n as u64, unknown))?;
         assert!(matches!(&driver.events.make_contiguous()[..], [DriverEvent::Refused { .. }]), "{unknown}: {:?}", driver.events);
-        assert_eq!(sent(&mut driver)["result"], json!({"permissions":{},"scope":"turn"}), "{unknown}");
+        assert_eq!(declined(&mut driver)["result"], json!({"permissions":{},"scope":"turn"}), "{unknown}");
     }
     Ok(())
 }
@@ -900,6 +926,21 @@ fn a_review_is_a_turn_with_another_one_inside() -> Result<()> {
     driver.run_command("review", "only lib.rs")?;
     let asked = std::iter::from_fn(|| Some(sent(&mut driver))).find(|frame| frame["method"] == "review/start").unwrap();
     assert_eq!(asked["params"]["target"], json!({"type":"custom","instructions":"only lib.rs"}));
+    Ok(())
+}
+
+#[test]
+fn a_request_without_a_turn_id_survives_the_inner_review() -> Result<()> {
+    let mut driver = replay()?;
+    driver.run_command("review", "")?;
+    let asked = sent(&mut driver);
+    driver.frame(json!({"id":asked["id"],"result":{"turn":{"id":"review"}}}))?;
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"inner","rootTurnId":"review"}}}))?;
+    driver.frame(command_request(9, "role-thread"))?;
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"inner","status":"completed"}}}))?;
+    assert!(cancelled(&driver).is_empty());
+    driver.decide(&"9".into(), Decision::Allow)?;
+    assert_eq!(sent(&mut driver), json!({"id":9,"result":{"decision":"accept"}}));
     Ok(())
 }
 

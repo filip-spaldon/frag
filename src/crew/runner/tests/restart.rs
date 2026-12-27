@@ -74,6 +74,7 @@ fn recorder_checkpoint_does_not_confirm_delivery() {
     crew.restore();
     crew.run();
     assert_eq!(crew.agents.sent("executor").len(), 1);
+    assert!(!crew.agents.sent("executor")[0].contains("You were interrupted."));
     assert_eq!(crew.job(1).state, JobState::Done);
 }
 

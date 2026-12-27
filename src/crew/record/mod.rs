@@ -23,6 +23,10 @@ use store::{Hidden, Pair, Seen, State, Store};
 
 const MAX_FILE: u64 = 5 * 1024 * 1024;
 
+/// One scan of current secret aliases, shared by the diffs of a single visit to Changes.
+#[derive(Default)]
+pub(crate) struct DiffScan(OnceLock<Vec<PathBuf>>);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedFile {
     pub path: PathBuf,
@@ -158,7 +162,11 @@ impl Recorder {
             store.check(changes.iter_mut().flat_map(|(path, change)|
                 change.before.iter_mut().chain(&mut change.after).map(|seen| (path.as_path(), seen))))?;
         }
-        let counts = self.save(&job.to_string(), &changes)?;
+        let base = self.reference(&job.to_string());
+        let counts = match self.save(&base, &changes)? {
+            Some(store) => store.counts(&base)?,
+            None => BTreeMap::new(),
+        };
         let files = changes.iter().map(|(path, change)| {
             let (added, removed) = counts.get(path).copied().unwrap_or_default();
             ChangedFile { path: path.clone(), status: change.status(), added, removed }
@@ -170,6 +178,10 @@ impl Recorder {
     /// The unified diff of one ended job, or of all of them together, of one file or of all: `limit` bytes from
     /// `offset`. Files without stored content are named.
     pub fn diff(&self, job: Option<JobId>, path: Option<&Path>, offset: usize, limit: usize) -> Result<String> {
+        self.diff_with_scan(&DiffScan::default(), job, path, offset, limit)
+    }
+
+    pub(crate) fn diff_with_scan(&self, scan: &DiffScan, job: Option<JobId>, path: Option<&Path>, offset: usize, limit: usize) -> Result<String> {
         let mut changes: BTreeMap<PathBuf, Change> = BTreeMap::new();
         let jobs: Vec<_> = match job {
             Some(job) => vec![self.jobs.get(&job).filter(|job| !job.running).with_context(|| format!("job {job} has not ended"))?],
@@ -179,28 +191,33 @@ impl Recorder {
             changes.entry(path.clone()).and_modify(|all| all.after = change.after.clone()).or_insert_with(|| change.clone());
         }
         // An alias may have appeared since the snapshot. Do not show its target in older diffs either.
-        let mut private = self.private.clone();
-        if let Some(project) = &self.project { store::secret_targets(&project.top, &mut private); }
+        let aliases = scan.0.get_or_init(|| {
+            let mut places = self.private.clone();
+            if let Some(project) = &self.project { store::secret_targets(&project.top, &mut places); }
+            places
+        });
+        let wanted = path.map(|path| self.changed_path(path));
         let mut filtered = false;
         for (path, change) in &mut changes {
-            if change.hidden().is_none() && secret_name(path, &private) {
+            // A renewed recorder may know additional private places since this visit began.
+            if change.hidden().is_none() && (secret_name(path, aliases) || private(path, &self.private)) {
                 for side in change.before.iter_mut().chain(&mut change.after) { side.hidden = Some(Hidden::Secret); }
-                filtered = true;
+                // A literal git pathspec also matches descendants if a file became a directory.
+                filtered |= wanted.as_ref().is_none_or(|wanted| path.starts_with(wanted));
             }
         }
-        let base = match job {
-            Some(job) if !filtered => job.to_string(),
-            Some(job) => format!("filtered-{job}"),
-            None => "all".into(),
-        };
-        if job.is_none() || filtered { self.save(&base, &changes)?; }
-        let wanted = path.map(|path| self.changed_path(path));
-        changes.retain(|path, _| wanted.as_ref().is_none_or(|wanted| wanted == path));
+        let selected = |path: &Path| wanted.as_ref().is_none_or(|wanted| wanted == path);
         let mut text = String::new();
-        if let Some(store) = self.store().filter(|_| changes.values().any(|change| change.hidden().is_none())) {
-            text.push_str(&store.diff(&self.reference(&base), wanted.as_deref())?);
+        if changes.iter().any(|(path, change)| selected(path) && change.hidden().is_none()) {
+            let base = self.reference(&match job {
+                Some(job) if !filtered => job.to_string(),
+                Some(job) => format!("filtered-{job}"),
+                None => "all".into(),
+            });
+            let store = if job.is_none() || filtered { self.save(&base, &changes)? } else { self.store() };
+            if let Some(store) = store { text.push_str(&store.diff(&base, wanted.as_deref())?); }
         }
-        for (path, change) in &changes {
+        for (path, change) in changes.iter().filter(|(path, _)| selected(path)) {
             if let Some(hidden) = change.hidden() { text.push_str(&format!("{} {}: {}\n", change.status(), path.display(), hidden.reason())); }
         }
         let start = text.ceil_char_boundary(offset);
@@ -232,13 +249,13 @@ impl Recorder {
         paths::resolved(&path).into_iter().find(known).unwrap_or(path)
     }
 
-    /// Saves both sides of the changes with stored content and counts their lines.
-    fn save(&self, name: &str, changes: &BTreeMap<PathBuf, Change>) -> Result<BTreeMap<PathBuf, (u32, u32)>> {
+    /// Saves both sides of the changes with stored content.
+    fn save(&self, base: &str, changes: &BTreeMap<PathBuf, Change>) -> Result<Option<Store>> {
         let pairs: Vec<Pair> = changes.iter().filter(|(_, change)| change.hidden().is_none())
             .map(|(path, change)| (path.as_path(), change.before.as_ref(), change.after.as_ref())).collect();
-        let Some(store) = self.store().filter(|_| !pairs.is_empty()) else { return Ok(BTreeMap::new()) };
-        store.save(&self.reference(name), &pairs)?;
-        store.counts(&self.reference(name))
+        let Some(store) = self.store().filter(|_| !pairs.is_empty()) else { return Ok(None) };
+        store.save(base, &pairs)?;
+        Ok(Some(store))
     }
 }
 

@@ -738,6 +738,37 @@ fn changes_view() {
 }
 
 #[test]
+fn changes_loads_diffs_in_the_background_and_scans_aliases_once_per_visit() {
+    let mut c = crew();
+    in_git(&c);
+    let notes = c.folder.join("notes.txt");
+    std::fs::write(&notes, "old\n").unwrap();
+    let turn = c.asks("change them");
+    changed(&c, turn, &notes);
+    c.answers(turn, "Changed.");
+    let link = c.folder.join(".env");
+    std::os::unix::fs::symlink("quota.rs", &link).unwrap();
+    c.see(100, 30);
+    c.key(KeyCode::Enter);
+    c.press('c');
+    c.key(KeyCode::Enter);
+    assert!(render(&mut c.f.app, 100, 30).contains("Loading diff"));
+    assert!(c.see(100, 30).contains("+new"));
+    c.key(KeyCode::Esc);
+    std::fs::remove_file(link).unwrap();
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 30);
+    assert!(out.contains("secret") && !out.contains("+fn quota"), "{out}");
+    c.key(KeyCode::Esc);
+    c.key(KeyCode::Esc);
+    c.press('c');
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    assert!(c.see(100, 30).contains("+fn quota"));
+}
+
+#[test]
 fn a_crew_outside_git_says_that_it_follows_no_changes() {
     let mut c = crew();
     let folder = c.f.dir.path().join("plain");

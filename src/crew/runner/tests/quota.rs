@@ -44,6 +44,35 @@ fn quota_precedes_a_report() {
 }
 
 #[test]
+fn a_failed_job_ignores_task_waits_and_keeps_quota_hits() {
+    let mut crew = with_limit(|_| None);
+    let report = Step::Call("crew_report", json!({"status":"done","did":"Started.","waits_for":["b1"]}));
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "build")]).into_iter()
+        .chain([report, Step::Event(DriverEvent::ProtocolError("offline".into())), cut("")]));
+    crew.agents.turn(COORDINATOR, [done("Partial.")]);
+    decide(&mut crew, Decision::Allow);
+    assert_eq!(crew.job(1).state, JobState::Partial);
+    assert_eq!(crew.job(1).seen.interrupted, "offline");
+    assert!(!crew.runner.as_mut().unwrap().live("executor").hits.is_empty());
+}
+
+#[test]
+fn a_successful_wait_retires_the_provisional_quota_report() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "build")]);
+    crew.agents.turn("executor", [report("done", "Provisional."), Step::Event(DriverEvent::RateLimited { resets_at: None }), cut("")]);
+    crew.say("go");
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "build")]).into_iter()
+        .chain([waits_for("b1"), done(""), finished("b1", "build", Some(true), Some(0), "Built")]));
+    ends_well(&crew, "executor");
+    decide(&mut crew, Decision::Allow);
+    let sent = crew.agents.sent("executor");
+    assert!(sent[1].contains("Provisional."));
+    assert!(sent[2].contains("Built") && !sent[2].contains("Provisional."), "{}", sent[2]);
+    assert_eq!(crew.job(1).state, JobState::Done);
+}
+
+#[test]
 fn giving_up_quota_preserves_partial_work() {
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [give("executor", "first")]);

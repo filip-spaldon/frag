@@ -87,7 +87,8 @@ pub(super) struct CodexDriver {
     ended: Vec<BackgroundTask>,
     next_terminal_check: Instant,
     stopped: BTreeSet<String>,
-    refusal: String,
+    /// Calls that gave a turn the reason of a refusal, until Codex answers them.
+    told: BTreeSet<u64>,
     resume_prompt: String,
     room: Room,
 }
@@ -125,7 +126,8 @@ impl CodexDriver {
             subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
             quota: Value::Null, turn: None, control: BTreeSet::new(), events: VecDeque::new(), pending: BTreeMap::new(),
             passed: BTreeMap::new(), requests: VecDeque::new(), completed: VecDeque::new(), completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
-            terminals: BTreeMap::new(), ended: Vec::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new(), room: Room::default() }
+            terminals: BTreeMap::new(), ended: Vec::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(),
+            told: BTreeSet::new(), resume_prompt: String::new(), room: Room::default() }
     }
 
     fn frame(&mut self, frame: Value) -> Result<()> {
@@ -268,6 +270,9 @@ impl CodexDriver {
                 }
                 None => self.set_turn_id(id),
             }
+        } else if self.told.remove(&id) {
+            // A review takes no words, and the turn may have ended. The refusal holds without them.
+            Ok(())
         } else if self.control.remove(&id) {
             // A review may have had no reviewer yet, or no longer one. Its end is waited for in any case.
             if !frame["error"].is_null() && !self.turn.as_ref().is_none_or(|turn| turn.review) {
@@ -298,7 +303,8 @@ impl CodexDriver {
         let (thread, turn) = &key;
         self.passed.retain(|(owner, _), _| owner != thread);
         self.pending.retain(|id, pending| {
-            let ended = &pending.thread == thread && pending.turn.as_ref().is_none_or(|id| id == turn);
+            // A request without a turn id may still belong to the outer review. complete_turn drains it.
+            let ended = &pending.thread == thread && pending.turn.as_ref() == Some(turn);
             if ended { self.events.push_back(DriverEvent::PermissionCancelled { id: id.clone() }); }
             !ended
         });
@@ -542,10 +548,9 @@ impl CodexDriver {
         }
         // The user cannot say yes to what frag cannot name.
         if rights == Some(None) && self.mode != Mode::Bypass {
-            self.answer(&pending, false)?;
             let reason = "frag does not know all the rights it asks for";
-            self.refusal.push_str(&format!("Permission refused for {}: {reason}\n", pending.what));
-            self.refusal = clipped_tail(&self.refusal).to_owned();
+            self.tell_reason(&pending, reason)?;
+            self.answer(&pending, false)?;
             self.events.push_back(DriverEvent::Refused { what: pending.what, reason: reason.into() });
             return Ok(());
         }
@@ -574,7 +579,7 @@ impl CodexDriver {
     fn input(&mut self, mut input: Vec<Value>, text: String) -> Result<()> {
         ensure!(self.turn.is_none(), "Codex turn is already active");
         ensure!(!self.leaves_bypass(), "Codex has to start again to leave the mode bypass");
-        let text = prefaced([&self.resume_prompt, self.refusal.trim()], &text);
+        let text = prefaced([&self.resume_prompt, ""], &text);
         input.push(json!({"type":"text","text":text,"text_elements":[]}));
         let limits = role_mode(self.mode, self.access);
         let mut params = if limits == self.limits { json!({}) } else { turn_mode(self.mode, self.access) };
@@ -582,10 +587,20 @@ impl CodexDriver {
         params["input"] = json!(input);
         let id = self.rpc.request("turn/start", params)?;
         self.limits = limits;
-        self.refusal.clear();
         self.resume_prompt.clear();
         self.turn = Some(Turn::new(Some((id, Instant::now() + START_LIMIT)), None));
         self.events.push_back(DriverEvent::TurnStarted);
+        Ok(())
+    }
+
+    /// A "decline" of Codex carries no reason, so the turn that asked gets it as a word of its own, before the answer.
+    fn tell_reason(&mut self, pending: &Pending, reason: &str) -> Result<()> {
+        let open = self.turn.as_ref().and_then(|turn| turn.id.clone()).filter(|_| pending.thread == self.thread);
+        let Some(turn) = pending.turn.clone().or(open) else { return Ok(()) };
+        if reason.trim().is_empty() || self.told.len() >= MAX_PENDING { return Ok(()); }
+        let text = crate::noise::crew_note(clipped_tail(&format!("Permission refused for {}: {reason}", pending.what)));
+        self.told.insert(self.rpc.request("turn/steer", json!({"threadId":pending.thread,"expectedTurnId":turn,
+            "input":[{"type":"text","text":text,"text_elements":[]}]}))?);
         Ok(())
     }
 
@@ -706,10 +721,9 @@ impl Driver for CodexDriver {
             self.pending.insert(id.clone(), pending);
             return Ok(Decided::Card);
         }
+        if let Decision::Deny { reason } = &decision { self.tell_reason(&pending, reason)?; }
         self.answer(&pending, !matches!(decision, Decision::Deny { .. }))?;
         if let Decision::Deny { reason } = decision {
-            self.refusal.push_str(&format!("Permission refused for {}: {reason}\n", pending.what));
-            self.refusal = clipped_tail(&self.refusal).to_owned();
             self.events.push_back(DriverEvent::Refused { what: pending.what, reason });
         } else if matches!(pending.response, Response::Question | Response::Unsupported) {
             self.events.push_back(DriverEvent::ProtocolError("Codex request has no supported allow reply".into()));

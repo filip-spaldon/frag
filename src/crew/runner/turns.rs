@@ -46,8 +46,8 @@ pub(super) struct Todo {
 
 impl Todo {
     pub fn again(event: &Event) -> Self {
-        Self { job: event.job, text: event.text.clone(), images: db::images(event), info: event.payload.clone(),
-            why: Some("You were interrupted.".into()) }
+        // Recovery supplies the reason through End::Later. An unsent turn has none.
+        Self { job: event.job, text: event.text.clone(), images: db::images(event), info: event.payload.clone(), why: None }
     }
 
     pub fn command(name: &str, args: &str, typed: &str, user_id: i64) -> Self {
@@ -177,6 +177,18 @@ fn prefaced(preface: Option<&String>, text: String) -> String {
     match preface { Some(preface) => format!("{preface}\n\n{text}"), None => text }
 }
 
+/// How many queued messages fit after a possible replay.
+fn batch_len(earlier: Option<&Todo>, messages: &[Event]) -> usize {
+    let (mut bytes, mut images) = earlier.map_or((0, 0), |todo| (images::message_bytes(&todo.text, &todo.images), todo.images.len()));
+    for (count, event) in messages.iter().enumerate() {
+        let files = db::images(event);
+        bytes = bytes.saturating_add(images::message_bytes(&event.text, &files));
+        images += files.len();
+        if (bytes > images::MESSAGE_BYTES || images > images::MAX_IMAGES) && (count > 0 || earlier.is_some()) { return count; }
+    }
+    messages.len()
+}
+
 impl Runner {
     /// Starts the next item of the flow, once no agent works.
     pub(super) fn go_on(&mut self) -> Result<bool> {
@@ -276,16 +288,7 @@ impl Runner {
                 let messages = db::waiting_messages(&self.store.conn, &self.session)?;
                 let mut notes = texts.into_iter().skip(messages.len()).collect::<Vec<_>>().join("\n");
                 // Flow took all the messages. Return the suffix before advancing "takes", also when replay fills a turn.
-                let mut count = 0;
-                let (mut bytes, mut images) = self.runtime.unheard.as_ref().map_or((0, 0), |todo|
-                    (images::message_bytes(&todo.text, &todo.images), todo.images.len()));
-                for event in &messages {
-                    let files = db::images(event);
-                    bytes = bytes.saturating_add(images::message_bytes(&event.text, &files));
-                    images += files.len();
-                    if (bytes > images::MESSAGE_BYTES || images > images::MAX_IMAGES) && (count > 0 || self.runtime.unheard.is_some()) { break; }
-                    count += 1;
-                }
+                let count = batch_len(self.runtime.unheard.as_ref(), &messages);
                 for event in &messages[count..] { self.flow.apply(Input::User(event.text.clone()))?; }
                 let messages = &messages[..count];
                 let message = messages.iter().map(|event| event.text.as_str()).collect::<Vec<_>>().join("\n\n");
@@ -825,7 +828,12 @@ impl Runner {
                 kind = Kind::Said;
             }
         }
-        if unheard {
+        let retry = unheard && db::waiting_messages(&self.store.conn, &self.session)?.first()
+            .is_some_and(|next| batch_len(Some(&turn.todo), std::slice::from_ref(next)) == 0);
+        if retry {
+            let text = "The crew paused because the Coordinator failed before starting. Resume to retry this turn before the queued messages.";
+            self.event(Entry::new(Kind::Notice, text).parent(turn.id))?;
+        } else if unheard {
             self.event(Entry::new(Kind::Notice, "The Coordinator did nothing in this turn. What it was given goes along with your next message.").parent(turn.id))?;
             self.flow.apply(Input::Notice(format!("Your last turn failed before you did anything: {failure}. What it was about comes first here, as you may not have got it. Do it now, unless a later message says otherwise.")))?;
             self.runtime.unheard = Some(turn.todo.clone());
@@ -842,7 +850,14 @@ impl Runner {
         } else if kind == Kind::Answer && turn.failure.is_empty() {
             self.event(Entry::new(Kind::Notice, "The Coordinator ended without an answer.").parent(turn.id))?;
         }
-        self.flow.apply(Input::CoordinatorDone)?;
+        if retry {
+            // Keep the flow slot and the exact input. Rebuilding it from the queued suffix would retry in a loop.
+            self.halted = Some(State::Paused);
+            turn.todo.why = None;
+            self.runtime.todo = Some(turn.todo);
+        } else {
+            self.flow.apply(Input::CoordinatorDone)?;
+        }
         Ok(())
     }
 
@@ -880,8 +895,10 @@ impl Runner {
                 return self.job_waits(id, vec![quota_name(id)], changed);
             }
             End::Broken(_) | End::Interrupted => return self.end_job(id, report, Vec::new(), changed, said),
+            End::Done if turn.cut || !turn.failure.is_empty() => return self.end_job(id, report, Vec::new(), changed, said),
             _ => {}
         }
+        if let Some(choice) = self.runtime.job_quota.get_mut(&id) { choice.provisional = None; }
         let agent = self.agent_for(role, Some(id));
         self.live(role).hits.remove(&agent);
         let waits = report.waits_for.iter().filter(|task| self.awaits_task(role, id, &turn, task))

@@ -100,6 +100,7 @@ fn a_call_without_a_reply_leaves_the_role_alone() -> anyhow::Result<()> {
 
 include!("../../test_process.rs");
 
+#[cfg(target_os = "linux")]
 #[test]
 fn role_group_ends_with_the_host() -> anyhow::Result<()> {
     use std::io::{BufRead, BufReader};

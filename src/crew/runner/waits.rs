@@ -39,7 +39,10 @@ impl Runner {
         for (role, live) in &mut self.roles {
             let Some(turn) = &mut live.turn else { continue };
             let agy_command = live.process.as_ref().is_some_and(|process| process.agent == AgentKind::Agy) && !live.tasks.is_empty();
-            turn.silent = if called || !turn.tools.is_empty() || !turn.requests.is_empty() || agy_command { 0 } else { turn.silent + passed };
+            // A yes that the agent has not fetched yet keeps nobody waiting for the user, and its tool does not run.
+            let untaken = turn.requests.values().filter(|open| open.is_answered()).count();
+            let waits = turn.requests.len() > untaken || turn.tools.len() > untaken;
+            turn.silent = if called || waits || agy_command { 0 } else { turn.silent + passed };
             if turn.silent >= SILENT { quiet = Some(role.clone()); }
         }
         let Some(role) = quiet else { return Ok(!due.is_empty()) };

@@ -89,6 +89,11 @@ pub(super) struct Open {
     told: Option<Told>,
 }
 
+impl Open {
+    /// The user or the policy said yes, and the agent has not got that.
+    pub fn is_answered(&self) -> bool { self.told.is_some() }
+}
+
 struct Told { answer: Option<Answer>, paths: Vec<PathBuf> }
 
 /// A request that the agent's own check decides, with the paths it names. Nothing of it counts before it runs.
@@ -165,10 +170,10 @@ impl Runner {
         if let Verdict::Refuse(reason) = verdict {
             return self.refuse(role, &id, &request, reason, policy_refusal(reason));
         }
-        let grants = if escalated { Vec::new() } else { self.grants(&request) };
-        let agent = self.agent(role);
         // What was allowed for the crew in a stricter mode is asked again in `auto`, which asks only what the agent's own check leaves to the user.
-        let granted = self.def.mode != Mode::Auto && !grants.is_empty() && self.runtime.grants.get(role).and_then(|agents| agents.get(&agent))
+        let grants = if escalated || self.def.mode == Mode::Auto { Vec::new() } else { self.grants(&request) };
+        let agent = self.agent(role);
+        let granted = !grants.is_empty() && self.runtime.grants.get(role).and_then(|agents| agents.get(&agent))
             .is_some_and(|allowed| grants.iter().all(|grant| allowed.contains(grant)));
         match verdict {
             // Claude's hook tells of every call. The other two ask only what their own check leaves to the user.
@@ -440,20 +445,49 @@ impl Runner {
             let Some(turn) = &live.turn else { continue };
             for (id, open) in &turn.requests {
                 if let Verdict::Refuse(reason) = self.permission(role, &open.request, open.escalated) {
-                    forbidden.push((role.clone(), id.clone(), reason));
+                    forbidden.push((role.clone(), id.clone(), reason, open.is_answered()));
                 }
             }
         }
-        for (role, id, reason) in forbidden {
-            if let Some(open) = self.take_request(&role, &id) {
+        for (role, id, reason, answered) in forbidden {
+            if answered {
+                self.after_commit(move |this| this.take_yes_back(&role, &id, reason))?;
+            } else if let Some(open) = self.take_request(&role, &id) {
                 self.withdraw_permission(&role, &id, &open, reason)?;
             }
         }
         Ok(())
     }
 
+    /// Takes back a yes that the agent has not got yet. If it has, that counts, and `listen` comes to it.
+    fn take_yes_back(&mut self, role: &str, id: &str, reason: &'static str) -> Result<()> {
+        let told = self.decide(role, id, agents::Decision::Deny { reason: reason.into() });
+        if told.is_err() {
+            self.live(role).read_all();
+            let has_it = |event: &DriverEvent| matches!(event, DriverEvent::Answered { id: given } if given == id);
+            if self.taken_back(role, id) || self.live(role).events.iter().any(has_it) { return Ok(()); }
+        }
+        self.atomic(|this| {
+            if let Err(error) = told { return this.not_told(role, id, None, &error); }
+            let Some(open) = this.take_request(role, id) else { return Ok(()) };
+            if let Some(turn) = &mut this.live(role).turn { turn.told.push(reason.into()); }
+            this.refused_request(role, &describe(&open.request), policy_refusal(reason), &open.request)?;
+            this.end_permission(&open, reason)
+        })
+    }
+
+    /// A yes for the crew that is still on its way was meant for a mode that lets through more.
+    pub(super) fn count_yes_once(&mut self) {
+        let turns = self.roles.values_mut().filter_map(|live| live.turn.as_mut());
+        for answer in turns.flat_map(|turn| turn.requests.values_mut()).filter_map(|open| open.told.as_mut()?.answer.as_mut()) { answer.scope = Scope::Once; }
+    }
+
     fn withdraw_permission(&mut self, role: &str, id: &str, open: &Open, reason: &str) -> Result<()> {
         self.refuse(role, id, &open.request, reason, policy_refusal(reason))?;
+        self.end_permission(open, reason)
+    }
+
+    fn end_permission(&self, open: &Open, reason: &str) -> Result<()> {
         if let Some(card) = open.card {
             self.settle(card, None, &format!("withdrawn: {reason}"))?;
         }

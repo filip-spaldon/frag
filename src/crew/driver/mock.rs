@@ -59,6 +59,10 @@ pub struct World {
     pub no_yes: bool,
     /// A yes waits for a request that follows. Then the agent has it (true), or the call was changed and it never gets it.
     pub later: Option<bool>,
+    /// The request that follows never comes, so such a yes stays on its way. A no takes it back.
+    pub untaken: bool,
+    /// Antigravity does not take a new mode in the middle of a turn.
+    pub keeps_mode: bool,
     /// What the tools of the crew answered.
     pub replies: Vec<Result<String, String>>,
     /// The roles whose process runs.
@@ -109,7 +113,7 @@ impl Agents {
         let caller = Caller { session: role.session.into(), role: role.role.into(), driver: role.driver_id.into() };
         Ok(Box::new(MockDriver { agents: self.clone(), agent: role.def.agent, caller, cwd: role.cwd.to_owned(),
             steps: [Step::Event(DriverEvent::Ready { native_id: native_id.clone() })].into(), native_id, active: false,
-            pending: None, asked: 0, installs: false }))
+            pending: None, yes: None, asked: 0, installs: false }))
     }
 }
 
@@ -122,6 +126,8 @@ struct MockDriver {
     steps: VecDeque<Step>,
     active: bool,
     pending: Option<(RequestId, Vec<Step>)>,
+    /// The request whose yes is on its way.
+    yes: Option<RequestId>,
     asked: usize,
     /// It asked to install something, which Claude's own check leaves to the user.
     installs: bool,
@@ -167,11 +173,16 @@ impl Driver for MockDriver {
     }
 
     fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
+        if let Decision::Deny { reason } = &decision && self.yes.take_if(|yes| yes == id).is_some() {
+            self.steps.push_front(Step::Event(DriverEvent::Refused { what: id.clone(), reason: reason.clone() }));
+            self.agents.world().decisions.push(decision);
+            return Ok(Decided::Answered);
+        }
         ensure!(self.pending.as_ref().is_some_and(|(pending, _)| pending == id), "no open request {id}");
-        let (agent_card, no_yes, later) = {
+        let (agent_card, no_yes, later, untaken) = {
             let mut world = self.agents.world();
             world.decisions.push(decision.clone());
-            (world.agent_card, world.no_yes, world.later)
+            (world.agent_card, world.no_yes, world.later, world.untaken)
         };
         if decision == Decision::Ask || decision == Decision::Agent && (agent_card || self.installs) { return Ok(Decided::Card); }
         let (_, then) = self.pending.take().context("mock request disappeared")?;
@@ -184,6 +195,10 @@ impl Driver for MockDriver {
             self.steps.push_front(Step::Event(DriverEvent::Refused { what: id.clone(), reason }));
         } else {
             for step in then.into_iter().rev() { self.steps.push_front(step); }
+            if later.is_some() && untaken {
+                self.yes = Some(id.clone());
+                return Ok(Decided::Later);
+            }
             if let Some(gets) = later {
                 self.steps.push_front(Step::Event(if gets { DriverEvent::Answered { id: id.clone() } } else { DriverEvent::PermissionCancelled { id: id.clone() } }));
                 return Ok(Decided::Later);
@@ -193,6 +208,7 @@ impl Driver for MockDriver {
     }
 
     fn set_mode(&mut self, _: Mode) -> Result<Applied> {
+        if self.agent == AgentKind::Agy && self.active && self.agents.world().keeps_mode { return Ok(Applied::Cut); }
         Ok(match self.agent { AgentKind::Claude => Applied::Now, AgentKind::Codex => Applied::NextTurn, AgentKind::Agy => Applied::Restart })
     }
 

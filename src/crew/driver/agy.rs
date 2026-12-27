@@ -471,10 +471,9 @@ impl AgyDriver {
         // For a room it was asked for Agy sends no news of its own.
         if std::mem::take(&mut self.makes_room) && !cut && !refused { self.events.push_back(self.room.made()); }
         self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
-        // After the turn, so that it does not count as one that broke.
         if let Some(why) = &self.no_auto && TOLD_NO_AUTO.lock().unwrap_or_else(PoisonError::into_inner).insert(self.who.clone()) {
             let text = format!("Antigravity did not take its mode auto and goes on in default, where it asks about everything: {why}");
-            self.events.push_back(DriverEvent::ProtocolError(clipped_tail(&text).into()));
+            self.events.push_back(DriverEvent::Notice(clipped_tail(&text).into()));
         }
     }
 
@@ -614,7 +613,8 @@ impl Driver for AgyDriver {
         // A turn that runs gets more freedom only with the next one. What takes freedom away is sent at once, but nobody
         // has seen whether Agy holds to it before the turn ends.
         if self.active.is_some() && looser { return Ok(Applied::NextTurn); }
-        self.sync_mode()?;
+        // In `auto` Agy asks frag only about a part of what it does, so a turn that stays there cannot go on.
+        if let Err(error) = self.sync_mode() { return if self.active.is_some() && stricter { Ok(Applied::Cut) } else { Err(error) }; }
         Ok(if self.active.is_some() && stricter { Applied::NextTurn } else { Applied::Now })
     }
 

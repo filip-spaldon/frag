@@ -6,7 +6,7 @@ const ROOT: &str = "11111111-1111-4111-8111-111111111111";
 const CHILD: &str = "22222222-2222-4222-8222-222222222222";
 
 const STUB: &str = r#"
-import json, sys
+import json, os, sys
 
 config = {"mode":"auto","model":"gemini-old","thought_level":"high"}
 
@@ -39,7 +39,7 @@ for line in sys.stdin:
         if params["configId"] == "mode" and len(sys.argv) > 2:
             with open(sys.argv[2], "a") as log:
                 log.write(params["value"] + "\n")
-            if params["value"] == "auto" and sys.argv[3] == "old":
+            if params["value"] == "auto" and sys.argv[3] == "old" or os.path.exists(sys.argv[2] + ".stuck"):
                 send(dict(id=frame["id"], error=dict(code=-32602, message="Invalid value for mode")))
                 continue
         config[params["configId"]] = params["value"]
@@ -692,9 +692,21 @@ fn in_a_turn_more_freedom_waits_for_the_next_one_and_less_does_not() -> Result<(
 }
 
 #[test]
+fn a_turn_that_does_not_leave_auto_has_to_end() -> Result<()> {
+    let mut role = in_mode(Mode::Auto, Access::Write, "session", false)?;
+    std::fs::write(role.log.with_file_name("modes.stuck"), "")?;
+    prompt(&mut role.driver)?;
+    assert_eq!(role.driver.set_mode(Mode::Plan)?, Applied::Cut);
+    // Without a turn nothing runs that would have to end: the next one gets a new process.
+    end_turn(&mut role.driver)?;
+    assert!(role.driver.set_mode(Mode::Plan).is_err());
+    Ok(())
+}
+
+#[test]
 fn an_agy_without_auto_stays_in_default_and_says_so_once() -> Result<()> {
     let told = |driver: &AgyDriver| driver.events.iter().filter(|event| matches!(event,
-        DriverEvent::ProtocolError(error) if error.contains("mode auto"))).count();
+        DriverEvent::Notice(text) if text.contains("mode auto"))).count();
     for (start, expected) in [(0, 1), (1, 0)] {
         let mut role = in_mode(Mode::Auto, Access::Write, "session-of-an-old-agy", true)?;
         assert_eq!(role.sent(), ["default", "auto", "default"], "start {start}");
@@ -707,7 +719,7 @@ fn an_agy_without_auto_stays_in_default_and_says_so_once() -> Result<()> {
         assert_eq!(told(&role.driver), expected, "start {start}");
         if expected == 1 {
             let events = role.driver.events.make_contiguous();
-            assert!(matches!(events, [.., DriverEvent::TurnDone { .. }, DriverEvent::ProtocolError(_)]));
+            assert!(matches!(events, [.., DriverEvent::TurnDone { .. }, DriverEvent::Notice(_)]));
         }
     }
     Ok(())

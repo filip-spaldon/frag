@@ -130,6 +130,8 @@ pub enum Applied {
     /// The process lacks tools the mode needs, or cannot give up what it has. Start the role again with
     /// `resume` for its next turn.
     Restart,
+    /// The running turn does by itself more than the mode allows, and the agent does not give that up. It has to end now.
+    Cut,
 }
 
 pub trait Driver: Send {
@@ -252,6 +254,8 @@ pub enum DriverEvent {
     TurnDone { text: String, refused: bool, cut: bool },
     Exited { code: Option<i32>, error: Option<String> },
     ProtocolError(String),
+    /// News for the user that is no failure of the turn.
+    Notice(String),
 }
 
 impl From<Tokens> for DriverEvent {

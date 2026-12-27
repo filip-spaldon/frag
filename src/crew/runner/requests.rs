@@ -277,9 +277,9 @@ impl Runner {
 
     /// The pull requests whose code a command brings here, and that the user did not let through in this turn. In the next one
     /// there can be new code in the same.
-    fn new_code(&self, role: &str, request: &OwnedRequest) -> BTreeSet<String> {
+    fn new_code(&self, role: &str, request: &OwnedRequest) -> BTreeSet<policy::Foreign> {
         let known = self.roles.get(role).and_then(|live| live.turn.as_ref()).map(|turn| &turn.foreign);
-        policy::foreign_code(request).into_iter().filter(|code| known.is_none_or(|known| !known.contains(code))).collect()
+        policy::foreign_code(request).into_iter().filter(|code| known.is_none_or(|known| !code.is_among(known))).collect()
     }
 
     /// What the tools of the crew did, and from when to when they ran. The time a question waited for the user does not count.
@@ -337,7 +337,7 @@ impl Runner {
         // In `auto` only what may never pass by itself is a question, so a yes counts once.
         let lasting = !escalated && self.def.mode != Mode::Auto && !self.grants(&request).is_empty();
         let mut shown = request.clone();
-        let code: Vec<String> = self.new_code(role, &request).into_iter().map(|code| if code.bytes().all(|b| b.is_ascii_digit()) { format!("#{code}") } else if code == what { "a number only the shell knows".into() } else { code }).collect();
+        let code: Vec<String> = self.new_code(role, &request).into_iter().map(|code| code.name(&what)).collect();
         if !code.is_empty() {
             let note = format!("This brings in code from a pull request or another address ({}). Others may have written it, and later commands can run it.", code.join(", "));
             shown.agent_note = Some(match shown.agent_note { Some(said) if !said.trim().is_empty() => format!("{said}\n{note}"), _ => note });

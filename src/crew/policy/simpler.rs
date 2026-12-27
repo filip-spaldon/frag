@@ -3,7 +3,7 @@
 //! ever left to Claude's own check, never allowed, and that check sees the line as it is. What is not certain stays.
 
 use super::local::{Mark, marks};
-use super::outside::is_name;
+use super::outside::{is_name, options};
 use super::resolve;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -54,23 +54,58 @@ pub(super) fn stored_output(path: &Path, home: &Path, project: &Path) -> bool {
         && resolve(Path::new(""), path).as_deref() == Some(path) && path.is_file()
 }
 
-/// Pull requests whose code a line brings here, by their numbers, or an address it is loaded from. The whole line, if that is
-/// not certain. Others can have written that code, and later commands may run it. A patch that is saved first and applied by
+/// Code of others that a line brings here: a pull request, or what lies at an address. The same number is another pull request in
+/// another repository.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Foreign {
+    /// The repository, or a folder and the name that its git has for one. None if that is not certain.
+    from: Option<String>,
+    /// The number, the address, or the whole line if neither is certain.
+    what: String,
+}
+
+impl Foreign {
+    /// Whether the user has let through the same. What is not certain is asked again each time.
+    pub fn is_among(&self, known: &BTreeSet<Self>) -> bool { self.from.is_some() && known.contains(self) }
+
+    /// How a card names it, next to the line itself.
+    pub fn name(&self, line: &str) -> String {
+        if self.what == line { return "a number only the shell knows".into(); }
+        if !self.what.bytes().all(|b| b.is_ascii_digit()) { return self.what.clone(); }
+        format!("{}#{}", self.from.as_deref().filter(|from| !from.contains('\n')).unwrap_or_default(), self.what)
+    }
+
+    #[cfg(test)]
+    pub fn what(&self) -> &str { &self.what }
+}
+
+/// A repository on GitHub as `-R` or an address names it.
+fn hub(text: &str) -> String {
+    let text = text.split_once("://").map_or(text, |(_, rest)| rest).to_ascii_lowercase();
+    text.trim_start_matches("www.").trim_start_matches("github.com/").trim_end_matches('/').trim_end_matches(".git").to_owned()
+}
+
+/// Pull requests whose code a line brings here, by their repositories and numbers, or an address it is loaded from. The whole line, if
+/// that is not certain. Others can have written that code, and later commands may run it. A patch that is saved first and applied by
 /// a later command is not seen.
-pub(super) fn foreign_code(text: &str) -> BTreeSet<String> {
-    if !["pull/", "gh ", "://", "git@"].iter().any(|part| text.contains(part)) || !["fetch", "pull", "checkout", "gh co ", "diff"].iter().any(|part| text.contains(part)) { return BTreeSet::new(); }
+pub(super) fn foreign_code(text: &str, cwd: &Path) -> BTreeSet<Foreign> {
+    let whole = || BTreeSet::from([Foreign { from: None, what: text.to_owned() }]);
+    if !["pull/", "gh ", "://", "git@"].iter().any(|part| text.contains(part)) || !["fetch", "pull", "checkout", " co ", "diff"].iter().any(|part| text.contains(part)) { return BTreeSet::new(); }
     if text.len() > MAX_TEXT {
         let brings = text.contains("fetch") && text.contains("pull/") || text.contains("pr checkout");
-        return brings.then(|| text.to_owned()).into_iter().collect();
+        return if brings { whole() } else { BTreeSet::new() };
     }
+    // What sets another repository for the commands behind it.
+    let moves = |text: &str| ["GH_REPO", "GH_HOST", "GH_CONFIG", "GIT_DIR", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_SSH", "GIT_PROXY", "set-default", "set-url", "insteadOf", "insteadof", "pushd", "popd"].iter().any(|part| text.contains(part));
     // A script of a shell, as Codex sends each command: with the text around it, each judged on its own.
     let script = ["sh -lc ", "sh -c "].iter().filter_map(|start| text.match_indices(start).map(|(at, _)| at + start.len()).next()).min();
     if let Some(at) = script && let Some(quote) = text[at..].chars().next().filter(|c| matches!(c, '"' | '\'')) && let Some(end) = text.rfind(quote).filter(|end| *end > at) {
         // Each step is shorter, and only the first few can matter.
-        if text.matches("sh -").count() > 8 { return BTreeSet::from([text.to_owned()]); }
-        return [&text[..at], &text[at + 1..end], &text[end + 1..]].into_iter().flat_map(foreign_code).collect();
+        if text.matches("sh -").count() > 8 { return whole(); }
+        let around = text[..at].contains("cd ") || moves(text);
+        return [&text[..at], &text[at + 1..end], &text[end + 1..]].into_iter().flat_map(|part| foreign_code(part, cwd)).map(|code| if around { Foreign { from: None, ..code } } else { code }).collect();
     }
-    let Ok(known) = with_values(text, Path::new("/")) else { return BTreeSet::from([text.to_owned()]) };
+    let Ok(known) = with_values(text, Path::new("/")) else { return whole() };
     let known = known.unwrap_or_else(|| text.to_owned());
     let lines = match commands(&known) {
         Some(parts) => parts.into_iter().map(|(from, to)| &known[from..to]).collect::<Vec<_>>(),
@@ -83,37 +118,64 @@ pub(super) fn foreign_code(text: &str) -> BTreeSet<String> {
         let mut words = line.split_whitespace().map(|word| word.trim_matches(['"', '\''])).skip_while(before).collect::<Vec<_>>();
         if let Some(program) = words.first_mut() && let Some((_, name)) = program.rsplit_once('/') { *program = name; }
         words
-    }).collect::<Vec<_>>();
-    // The command of git, behind its own options.
-    fn verb<'w, 't>(words: &'w [&'t str]) -> Option<(&'t str, &'w [&'t str])> {
+    }).filter(|words| !words.is_empty()).collect::<Vec<_>>();
+    // The command of git behind its own options, and the folders these name.
+    fn verb<'w, 't>(words: &'w [&'t str]) -> Option<(&'t str, &'w [&'t str], Vec<&'t str>)> {
         let mut rest = words.strip_prefix(&["git"])?;
-        while let Some((option, more)) = rest.split_first().filter(|(word, _)| word.starts_with('-')) { rest = if matches!(*option, "-C" | "-c") { more.get(1..)? } else { more }; }
-        rest.split_first().map(|(verb, rest)| (*verb, rest))
+        let mut folders = Vec::new();
+        while let Some((option, more)) = rest.split_first().filter(|(word, _)| word.starts_with('-')) {
+            let takes = matches!(*option, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" | "--attr-source");
+            // Another option can name another repository.
+            if *option == "-C" { folders.push(*more.first()?); } else if takes || option.contains('=') { folders.push("$"); }
+            rest = if takes { more.get(1..)? } else { more };
+        }
+        rest.split_first().map(|(verb, rest)| (*verb, rest, folders))
     }
-    let applies = lines.iter().any(|words| words.first() == Some(&"patch") || matches!(verb(words), Some(("apply" | "am", _))));
+    // The folder that relative names count from. A `cd` is followed only where the line begins with it.
+    let fixed = |text: &str| !text.is_empty() && !text.contains(['$', '`', '*', '?', '[', '{', '\\', '~']) && !text.starts_with('-');
+    let inner = |folder: PathBuf, to: &str| fixed(to).then(|| resolve(&folder, Path::new(to)).unwrap_or_else(|| folder.join(to)));
+    let place = match &lines[..] {
+        _ if moves(&known) => None,
+        [first, rest @ ..] if !rest.iter().any(|words| words[0] == "cd") => match first[..] { ["cd", to] => inner(cwd.to_owned(), to), ["cd", ..] => None, _ => Some(cwd.to_owned()) },
+        _ => None,
+    };
+    let at = |folders: &[&str], name: &str| folders.iter().try_fold(place.clone()?, |folder, to| inner(folder, to)).filter(|_| name.is_empty() || fixed(name)).map(|folder| format!("{}\n{name}", folder.display()));
+    let applies = lines.iter().any(|words| words.first() == Some(&"patch") || matches!(verb(words), Some(("apply" | "am", ..))));
     let (mut found, mut names) = (BTreeSet::new(), Vec::new());
     for words in &lines {
-        match words[..] {
-            ["gh", "pr", "checkout", ref rest @ ..] | ["gh", "co", ref rest @ ..] => names.push(rest.iter().find(|word| !word.starts_with('-')).copied().unwrap_or_default()),
-            ["gh", "pr", "diff", name, ..] if applies => names.push(name),
-            ["curl" | "wget", ref rest @ ..] if applies => names.extend(rest.iter().filter_map(|word| word.split_once("/pull/")?.1.split(['.', '/']).next())),
+        let (options, others) = options(&words[1..], "Rb", &["--repo", "--branch", "--color"]);
+        match (words[0], &others[..]) {
+            ("gh", ["pr", verb @ ("checkout" | "co" | "diff"), rest @ ..]) if *verb != "diff" || applies => names.push((rest.first().copied().unwrap_or_default(), hub_of(&options, rest.first(), &at))),
+            ("gh", ["co", rest @ ..]) => names.push((rest.first().copied().unwrap_or_default(), hub_of(&options, rest.first(), &at))),
+            ("curl" | "wget", _) if applies => names.extend(words.iter().filter_map(|word| { let (repo, rest) = word.split_once("/pull/")?; Some((rest.split(['.', '/']).next()?, fixed(repo).then(|| hub(repo)))) })),
             _ => {}
         }
-        let Some(("fetch" | "pull", rest)) = verb(words) else { continue };
+        let Some(("fetch" | "pull", rest, folders)) = verb(words) else { continue };
+        let (_, others) = self::options(rest, "josX", &["--depth", "--deepen", "--upload-pack", "--server-option", "--refmap", "--negotiation-tip", "--jobs", "--shallow-since", "--shallow-exclude", "--filter", "--strategy", "--strategy-option"]);
+        let remote = others.first().copied().unwrap_or_default();
+        let is_address = |word: &str| word.contains("://") || word.starts_with("git@");
+        let from = if is_address(remote) { fixed(remote).then(|| hub(remote)) } else if remote.contains("pull/") || remote.contains('/') { None } else { at(&folders, remote) };
         for word in rest {
-            if word.contains("://") || word.starts_with("git@") { found.insert((*word).to_owned()); }
+            if is_address(word) { found.insert(Foreign { from: fixed(word).then(|| hub(word)), what: (*word).to_owned() }); }
             let name = word.split_once("pull/").and_then(|(_, after)| after.split_once('/')).filter(|(_, end)| end.starts_with("head") || end.starts_with("merge"));
-            names.extend(name.map(|(name, _)| name));
+            names.extend(name.map(|(name, _)| (name, from.clone())));
         }
     }
     let mut loops = BTreeMap::new();
-    for name in names {
-        let name = name.trim_start_matches('#');
-        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) { found.insert(name.to_owned()); continue; }
+    for (name, from) in names {
+        // `https://github.com/a/b/pull/7`
+        let name = name.split_once("/pull/").map_or(name, |(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default()).trim_start_matches('#');
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) { found.insert(Foreign { from, what: name.to_owned() }); continue; }
         let numbers = loops.entry(name).or_insert_with(|| numbers(&known, name.strip_prefix('$')?.trim_start_matches('{').trim_end_matches('}')));
-        found.extend(numbers.clone().unwrap_or_else(|| vec![text.to_owned()]));
+        match numbers { Some(numbers) => found.extend(numbers.iter().map(|what| Foreign { from: from.clone(), what: what.clone() })), None => found.extend(whole()) }
     }
     found
+}
+
+/// The repository that a command of `gh` means: the one it names, or that of its folder.
+fn hub_of(options: &[(&str, Option<&str>)], pull: Option<&&str>, at: &dyn Fn(&[&str], &str) -> Option<String>) -> Option<String> {
+    let named = pull.and_then(|pull| pull.split_once("/pull/")).map(|(repo, _)| repo).or_else(|| options.iter().rfind(|(name, _)| *name == "R" || "--repo".starts_with(name) && name.len() > 2).map(|(_, repo)| repo.unwrap_or("$")));
+    match named { Some(repo) => (!repo.contains(['$', '`'])).then(|| hub(repo.trim_start_matches('='))), None => at(&[], "") }
 }
 
 /// The numbers that `for n in 19 20` gives a variable, if nothing else in the line sets it.

@@ -556,6 +556,20 @@ fn code_of_a_pull_request_is_one_question() {
     assert_eq!(crew.say("only look"), State::Idle);
 }
 
+/// The same number in another repository is the work of others.
+#[test]
+fn a_yes_to_a_pull_request_holds_for_its_repository() {
+    let mut crew = Crew::new();
+    let checkout = |repo: &str| Step::Ask(command(&format!("gh pr checkout 7 -R {repo}")), vec![]);
+    crew.agents.turn(COORDINATOR, [checkout("owner/first"), checkout("owner/first"), checkout("owner/second"), done("ok")]);
+    let note = |crew: &Crew| match crew.cards().pop().unwrap().2 { db::Card::Permission { request, .. } => request.agent_note.unwrap(), other => panic!("{other:?}") };
+    assert_eq!(crew.say("review them"), State::NeedsYou);
+    assert!(note(&crew).contains("(owner/first#7)"), "{}", note(&crew));
+    assert_eq!(crew.allow(Scope::Once), State::NeedsYou);
+    assert!(note(&crew).contains("(owner/second#7)"), "{}", note(&crew));
+    assert_eq!(crew.allow(Scope::Once), State::Idle);
+}
+
 /// The folders of a build come back with the next one, but only Claude looks at what it deletes.
 #[test]
 fn deleting_a_build_folder_is_no_question() {

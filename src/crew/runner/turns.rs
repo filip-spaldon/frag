@@ -8,6 +8,7 @@ use crate::crew::def::Access;
 use crate::crew::driver::{PlanStep, TurnInput};
 use crate::crew::flow::{self, Action, Input};
 use crate::crew::mentions;
+use crate::crew::policy;
 use crate::crew::prompts;
 use crate::crew::record::{ChangedFile, RefMove};
 use crate::crew::report::{self, Report};
@@ -103,7 +104,7 @@ pub(super) struct Turn {
     /// The requests its agent decides itself, until the call runs or comes back.
     pub left: BTreeMap<String, Left>,
     /// The pull requests whose code the user let it bring here.
-    pub foreign: BTreeSet<String>,
+    pub foreign: BTreeSet<policy::Foreign>,
     /// How often the judge refused something, one after another and since the user looked at a card, and what with which reason.
     pub denied: u32,
     pub denied_in_a_row: u32,

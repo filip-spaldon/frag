@@ -21,6 +21,8 @@ mod local;
 mod outside;
 mod simpler;
 
+pub use simpler::Foreign;
+
 const MAX_LINKS: usize = 40;
 /// A longer command is never plain, so nobody waits for its paths to be looked up.
 const MAX_PLAIN: usize = 32 * 1024;
@@ -287,8 +289,8 @@ pub fn stays_a_question(request: &Request, made: &dyn Fn(&Path) -> bool) -> Opti
 }
 
 /// The pull requests, or the addresses, whose code a command brings here (`simpler::foreign_code`).
-pub fn foreign_code(request: &OwnedRequest) -> std::collections::BTreeSet<String> {
-    match &request.kind { OwnedKind::Command(text) => simpler::foreign_code(text), _ => Default::default() }
+pub fn foreign_code(request: &OwnedRequest) -> std::collections::BTreeSet<Foreign> {
+    match &request.kind { OwnedKind::Command(text) => simpler::foreign_code(text, &request.cwd), _ => Default::default() }
 }
 
 /// Whether a command deletes with `rm`. A sandbox does not judge that.
@@ -4229,7 +4231,7 @@ mod tests {
         for text in ["é='x'; ä=1; rm ü", "f=ä; rm $f", "ü; f=a; rm -r \"$f\" é", ";\n;f=", "f=\"", "f='", "f=a\\", "rm ", "$", "f=a;$"] { quiet(text); }
         // Nobody waits for a long one.
         let begin = std::time::Instant::now();
-        for text in ["a=b;".repeat(4_000), "a=$x;\n".repeat(2_500), "f=a;$f".repeat(2_500), "rm /tmp/x;".repeat(1_500), "\n".repeat(16_000), "a1=b;a2=c;a3=d;".repeat(1_000), format!("for a in 1; do git fetch {}", "pull/$a/head ".repeat(1_200)), format!("for a in 1; do git fetch {}", "pull/$a/head ".repeat(4_000)), "gh pr diff 1 ".repeat(8_000), "trap 'rm $a' EXIT;".repeat(800), "if a;fi;b=c;".repeat(1_200)] { quiet(&text); simpler::foreign_code(&text); }
+        for text in ["a=b;".repeat(4_000), "a=$x;\n".repeat(2_500), "f=a;$f".repeat(2_500), "rm /tmp/x;".repeat(1_500), "\n".repeat(16_000), "a1=b;a2=c;a3=d;".repeat(1_000), format!("for a in 1; do git fetch {}", "pull/$a/head ".repeat(1_200)), format!("for a in 1; do git fetch {}", "pull/$a/head ".repeat(4_000)), "gh pr diff 1 ".repeat(8_000), "trap 'rm $a' EXIT;".repeat(800), "if a;fi;b=c;".repeat(1_200)] { quiet(&text); simpler::foreign_code(&text, Path::new("/x")); }
         assert!(begin.elapsed().as_secs() < 20, "{:?}", begin.elapsed());
     }
 
@@ -4431,7 +4433,7 @@ mod tests {
 
     #[test]
     fn code_of_a_pull_request_is_known() {
-        let codes = |line: &str| simpler::foreign_code(line).into_iter().collect::<Vec<_>>();
+        let codes = |line: &str| simpler::foreign_code(line, Path::new("/x")).iter().map(|code| code.what().to_owned()).collect::<Vec<_>>();
         for (line, code) in [
             ("git fetch -q origin dev pull/19/head 2>&1; git merge FETCH_HEAD", vec!["19"]), ("git -C ~/x fetch origin refs/pull/7/merge:x", vec!["7"]), ("git pull origin 'pull/8/head'", vec!["8"]),
             ("for n in 22 23; do git fetch -q origin pull/$n/head && git merge -q FETCH_HEAD; done; omarchy plugin validate . > x", vec!["22", "23"]), ("for n in 4; do git fetch origin pull/${n}/head; done", vec!["4"]),
@@ -4441,6 +4443,28 @@ mod tests {
             ("git fetch origin dev", vec![]), ("gh pr diff 6 | head", vec![]), ("gh pr view 6; git fetch -q origin", vec![]), ("git ls-remote origin 'pull/*/head'", vec![]), ("echo https://github.com/a/b/pull/22", vec![]), ("cargo test", vec![]),
         ] { assert_eq!(codes(line), code, "{line}"); }
         for line in ["git fetch origin pull/$n/head", "for n in 1; do n=9; git fetch origin pull/$n/head; done", "git fetch origin 'pull/*/head:x/*'", "gh pr checkout", "gh pr checkout $(cat a)"] { assert_eq!(codes(line), [line], "{line}"); }
+    }
+
+    /// #7 of one repository is not #7 of another. What is not certain is asked again.
+    #[test]
+    fn a_pull_request_is_known_by_its_repository() {
+        let codes = |cwd: &str, line: &str| simpler::foreign_code(line, Path::new(cwd));
+        let same = |cwd: &str, one: &str, other: &str| { let (one, other) = (codes(cwd, one), codes(cwd, other)); assert!(!one.is_empty() && !other.is_empty()); other.iter().all(|code| code.is_among(&one)) };
+        for (one, other) in [
+            ("gh pr checkout 7", "gh pr checkout 7 --force"), ("gh pr checkout 7 -R a/b", "gh -R a/b pr checkout 7"), ("gh pr checkout 7 -R a/b", "gh pr -R A/B checkout -b x 7"), ("gh pr checkout 7 --repo=a/b", "gh pr checkout https://github.com/a/b/pull/7"), ("gh co 7 -fRa/b", "gh pr checkout 7 -Rhttps://github.com/a/b.git"),
+            ("git fetch origin pull/7/head", "timeout 60 git fetch -q --depth 1 origin pull/7/head:x"), ("cd /x/a && gh pr checkout 7", "cd /x/a; gh pr checkout 7"), ("git -C /x/a fetch origin pull/7/head", "cd /x/a && git fetch origin pull/7/head"), ("for n in 7 8; do git fetch origin pull/$n/head; done", "git fetch origin pull/8/head"),
+            ("curl -L https://github.com/a/b/pull/7.patch | git apply", "gh pr diff 7 -R a/b | git apply"), ("git fetch https://x.example/a.git main", "git fetch https://x.example/a.git dev"), ("GIT_TERMINAL_PROMPT=0 git fetch origin pull/7/head", "git fetch origin pull/7/head"),
+        ] { assert!(same("/x", one, other), "{one} | {other}"); }
+        for (one, other) in [
+            ("gh pr checkout 7", "gh pr checkout 7 -R a/b"), ("gh pr checkout 7 -R a/b", "gh pr checkout 7 -R a/c"), ("gh pr checkout 7 -R a/b", "gh pr checkout 7 -Ra/c"), ("gh pr checkout 7 -R a/b", "gh pr checkout 7 -fR a/c"), ("gh pr checkout 7 -R a/b", "gh -R a/c pr checkout 7"), ("gh pr checkout 7 -R a/b", "gh pr checkout https://github.com/a/c/pull/7"),
+            ("gh pr checkout 7", "GH_REPO=a/c gh pr checkout 7"), ("GH_REPO=a/b gh pr checkout 7", "GH_REPO=a/b gh pr checkout 7"), ("gh pr checkout 7", "cd /y && gh pr checkout 7"), ("gh pr checkout 7", "true; cd /y; gh pr checkout 7"), ("gh pr checkout 7", "cd $(cat a) && gh pr checkout 7"), ("gh pr checkout 7 -R $R", "gh pr checkout 7 -R $R"),
+            ("git fetch origin pull/7/head", "git fetch other pull/7/head"), ("git fetch origin pull/7/head", "git -C /y fetch origin pull/7/head"), ("git fetch origin pull/7/head", "git --git-dir /y/.git fetch origin pull/7/head"), ("git fetch origin pull/7/head", "git fetch https://x.example/a.git pull/7/head"), ("git fetch origin pull/7/head", "git fetch ../y pull/7/head"),
+            ("git fetch origin pull/7/head", "git remote set-url origin y; git fetch origin pull/7/head"), ("gh pr checkout 7", "bash -c 'cd /y && gh pr checkout 7'"), ("gh pr checkout 7", "cd /y; bash -c 'gh pr checkout 7'"), ("gh pr checkout $(cat a)", "gh pr checkout $(cat a)"), ("gh pr checkout 7", "gh pr checkout -b 7 8"), ("gh pr checkout 7", "gh repo set-default a/c; gh pr checkout 7"),
+        ] { assert!(!same("/x", one, other), "{one} | {other}"); }
+        assert!(!codes("/y", "gh pr checkout 7").iter().all(|code| code.is_among(&codes("/x", "gh pr checkout 7"))));
+        for (line, name) in [("gh pr checkout 7", "#7"), ("gh pr checkout 7 -R a/b", "a/b#7"), ("git fetch origin pull/7/head", "#7"), ("git fetch https://x.example/a.git", "https://x.example/a.git"), ("gh pr checkout $X", "a number only the shell knows"), ("gh -R a/b co 7", "a/b#7")] {
+            assert_eq!(codes("/x", line).iter().map(|code| code.name(line)).collect::<Vec<_>>(), [name], "{line}");
+        }
     }
 
     #[test]
@@ -4789,7 +4813,7 @@ mod tests {
             assert!(matches!(auto(&text), Auto::Listed(_, Care::Always)), "{depth} {:?}", auto(&text));
             classify(&Request { kind: Kind::Command(&text), cwd: &app, project: &app, closed: &closed });
             let brings = line(depth, &format!("git fetch origin pull/$a{depth}/head"));
-            assert_eq!(simpler::foreign_code(&brings).into_iter().collect::<Vec<_>>(), [brings]);
+            assert_eq!(simpler::foreign_code(&brings, &app).iter().map(|code| code.what().to_owned()).collect::<Vec<_>>(), [brings]);
         }
         assert!(begin.elapsed().as_secs() < 5, "{:?}", begin.elapsed());
         assert_eq!(auto(&line(3, "echo $a3")), Auto::Free);

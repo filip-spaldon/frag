@@ -813,10 +813,11 @@ fn is_code_like(val: &str) -> bool {
         || val.starts_with("cfg.")
 }
 
-fn is_credential_key(key: &str) -> bool {
+/// Whether the name of a field alone tells that its value is a secret.
+pub fn is_credential_key(key: &str) -> bool {
     static KEY: OnceLock<Regex> = OnceLock::new();
     KEY.get_or_init(|| {
-        Regex::new(r"(?i)(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)$")
+        Regex::new(r"(?i)(?:password|passwd|passphrase|secret|token|credentials?|authorization|api[_-]?key|private[_-]?key|access[_-]?key)$")
             .expect("valid credential key regex")
     })
     .is_match(key)

@@ -524,7 +524,13 @@ fn redact_json(val: &mut Value, scrubber: &Scrubber) {
     match val {
         Value::String(s) => *s = scrubber.redact(s).0,
         Value::Array(a) => a.iter_mut().for_each(|v| redact_json(v, scrubber)),
-        Value::Object(m) => m.values_mut().for_each(|v| redact_json(v, scrubber)),
+        Value::Object(m) => m.iter_mut().for_each(|(key, v)| {
+            if frag_privacy::is_credential_key(key) && !v.is_null() && !v.is_boolean() {
+                *v = "[REDACTED]".into();
+            } else {
+                redact_json(v, scrubber);
+            }
+        }),
         _ => {}
     }
 }
@@ -1527,6 +1533,26 @@ mod tests {
         assert!(!text.contains("super_secret") && !text.contains("DB_PASSWORD=\"sup"), "leaked escaped secret: {text}");
         assert!(!text.contains("my_secret_token"), "leaked bearer token: {text}");
         assert!(text.contains("curl -H") && text.contains("https://example.com"), "marker corrupted to bare tool: {text}");
+    }
+
+    #[test]
+    fn a_secret_is_known_by_its_key() {
+        let past = Past::new("Keys");
+        for (agent, native, name) in [(AgentKind::Claude, "c", "mcp__vault__login"), (AgentKind::Claude, "d", "Login"), (AgentKind::Codex, "x", "login")] {
+            let seg = past.segment(agent, native);
+            past.turn(&seg, "log in", &[Says("ok")]);
+            for (n, input) in [json!({"password": "hunter2"}), json!({"user": "ann", "auth": {"api_key": ["hunter2"], "pass_token": 4711}}), json!({"credentials": {"name": "hunter2"}})].into_iter().enumerate() {
+                let marker = if agent == AgentKind::Claude { markers::claude_marker(name, &input) } else { markers::codex_marker(name, &input.to_string()) };
+                let tool = ToolCall { call_id: format!("k{n}"), name: name.into(), input: input.to_string(), marker, output: Some("denied".into()), is_error: Some(true) };
+                past.clock.set(past.clock.get() + MINUTE);
+                let at = past.clock.get();
+                past.store.insert_items(&seg, &[ParsedItem { source_ref: at.to_string(), kind: ItemKind::Tool, text: None, tool: Some(tool), ts: Some(at), starts_turn: false }]).unwrap();
+            }
+            past.store.refresh_segment_stats(&seg).unwrap();
+        }
+        let text = past.handoff(BUDGET);
+        assert!(text.contains("vault") || text.contains("ogin"), "{text}");
+        assert!(!text.contains("hunter2") && !text.contains("4711"), "{text}");
     }
 
     #[test]

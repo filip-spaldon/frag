@@ -43,7 +43,7 @@ pub fn claude_marker(name: &str, input: &Value) -> String {
         "TodoWrite" => None,
         n if n.starts_with("mcp__") => input
             .as_object()
-            .and_then(|o| o.values().find_map(|v| v.as_str().filter(|x| !x.is_empty())))
+            .and_then(|o| o.iter().filter(|(key, _)| !frag_privacy::is_credential_key(key)).find_map(|(_, v)| v.as_str().filter(|x| !x.is_empty())))
             .map(first_line)
             .map(str::to_string),
         _ => {
@@ -418,6 +418,9 @@ mod tests {
         assert_eq!(claude_marker("Read", &json!({"file_path":"/a/b.rs"})), "Read /a/b.rs");
         assert_eq!(claude_marker("Edit", &json!({"file_path":"/a/b.rs","old_string":"x"})), "Edit /a/b.rs");
         assert_eq!(claude_marker("Grep", &json!({"pattern":"foo","path":"src"})), "Grep foo src");
+        // Without its key nobody could tell that this is a secret.
+        assert_eq!(claude_marker("mcp__vault__login", &json!({"password":"hunter2","user":"ann"})), "mcp__vault__login ann");
+        assert_eq!(claude_marker("mcp__vault__login", &json!({"password":"hunter2"})), "mcp__vault__login");
         assert_eq!(claude_marker("Glob", &json!({"pattern":"**/*.rs"})), "Glob **/*.rs");
         assert_eq!(claude_marker("Agent", &json!({"description":"find it","prompt":"x"})), "Agent find it");
         assert_eq!(claude_marker("Skill", &json!({"skill":"omarchy"})), "Skill omarchy");

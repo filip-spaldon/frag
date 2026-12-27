@@ -4920,7 +4920,8 @@ mod tests {
         let (_dir, home, app, closed) = work();
         let free = ["design/tokens.json", "tokens.json", "special_tokens_map.json", "vocab/tokens.txt", "locales/en/password.json", "id_rsa.pub", "public.key", "ansible/hosts.yml", ".github/workflows/token.yml", "secrets/README.md", "terraform.tfvars.example", ".env.dist", ".env.schema",
             ".env.local.sample", "deploy.pem.example", "server.key.template", "docs/password-reset.md", ".env.example"];
-        let asks = [".env", ".env.test", ".envrc", ".npmrc", ".netrc", "auth.json", "api.key", "id_rsa", "server.pem", "credentials.json", "client_secret.json", ".secrets.json", ".tokens.yml", "gh/hosts.yml", "secrets/prod.txt", "terraform.tfvars", "token"];
+        let asks = [".env", ".env.test", ".envrc", ".npmrc", ".netrc", "auth.json", "api.key", "id_rsa", "server.pem", "credentials.json", "client_secret.json", ".secrets.json", ".tokens.yml", "gh/hosts.yml", "secrets/prod.txt", "terraform.tfvars", "token",
+            "secrets.json", "config/secrets.yml", "secrets.tfvars", "passwords.txt", "passwords.json", "api-token.txt", "secret-token.json"];
         for file in free.iter().chain(&asks).chain(&["a.txt", "src/author.rs"]) { let file = app.join(file); fs::create_dir_all(file.parent().unwrap()).unwrap(); fs::write(file, "x\n").unwrap(); }
         for folder in ["old/a", "new/a"] { fs::create_dir_all(home.join("Work").join(folder)).unwrap(); fs::write(home.join("Work").join(folder).join(".env"), "x\n").unwrap(); }
         fs::create_dir_all(home.join(".claude/projects/-home-x")).unwrap();

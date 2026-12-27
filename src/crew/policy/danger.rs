@@ -418,8 +418,8 @@ pub(super) fn login(path: &Path) -> bool {
     let end = path.extension().and_then(|end| end.to_str()).unwrap_or_default();
     let last = path.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
     if matches!(&*last, "hosts.yml" | "hosts.yaml") && path.parent().is_some_and(|folder| folder.ends_with("gh")) { return true; }
-    let said = !path.has_root() && !last.starts_with(['.', '~']) && matches!(end, "json" | "yml" | "yaml" | "txt" | "md" | "tfvars")
-        && last.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word, "token" | "tokens" | "password" | "passwords" | "secrets"));
+    let said = !path.has_root() && !last.starts_with(['.', '~']) && matches!(end, "json" | "yml" | "yaml" | "txt" | "md") && !last.contains("secret")
+        && last.split(|c: char| !c.is_alphanumeric()).any(|word| word == "tokens" || end != "txt" && matches!(word, "token" | "password"));
     // Such a name tells nothing, only the folders do.
     let path = if public(&last) || said { path.parent().unwrap_or(path) } else { path };
     let code = CODE.contains(&end) && !matches!(end, "md" | "html" | "jsonl") || end == "md" && !path.has_root() || public(&last);

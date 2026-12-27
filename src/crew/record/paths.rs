@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 const MAX_PATHS: usize = 200;
 const MAX_TEXT: usize = 64 * 1024;
 const MAX_PATTERNS: usize = 20;
+/// Bytes of a word that holds a variable. No path is longer.
+const MAX_VALUE: usize = 4096;
 const SYSTEM: [&str; 4] = ["/proc", "/sys", "/dev", "/usr/lib"];
 
 /// The files and folders `line` names, with symlinks in their folders resolved. A symlink that is named itself
@@ -244,14 +246,16 @@ impl<'a> Found<'a> {
         })
     }
 
-    /// The word with its variables. None if one is not known.
+    /// The word with its variables. None if one is not known, or if it gets too long: `b=$a$a; c=$b$b` doubles each time.
     fn expanded(&self, word: &str) -> Option<String> {
         let mut parts = word.split('$');
         let mut out = parts.next()?.to_owned();
         for part in parts {
             let (name, rest) = part.strip_prefix('{').and_then(|part| part.split_once('}'))
                 .unwrap_or_else(|| part.split_at(part.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(part.len())));
-            out.push_str(self.variables.get(name)?);
+            let value = self.variables.get(name)?;
+            if out.len() + value.len() + rest.len() > MAX_VALUE { return None; }
+            out.push_str(value);
             out.push_str(rest);
         }
         Some(out)
@@ -415,6 +419,12 @@ mod tests {
         for line in ["", "'", "\"a", "cp 'a ~/.bashrc", "\\", "${", "$", "~", "<<<>>>&&||;;", "a\0b/c", "*/*/*/*", "\u{1F600}/\u{e9}"] {
             f.command(line);
         }
+        // Each variable is twice as long as the one before.
+        let doubles = (0..60).map(|n| format!("v{}=$v{n}$v{n}; ", n + 1)).collect::<String>();
+        f.names(&format!("v0=xx; {doubles} cp $v60 ~/.bashrc; rm a"), &[f.home.join(".bashrc"), f.cwd.join("a")]);
+        let mut found = Found::new(&f.cwd, &f.home);
+        found.read(&format!("v0=xx; {doubles}"), false);
+        assert!(found.variables.values().all(|value| value.len() <= MAX_VALUE));
         f.names("cat <<EOF > ~/.a\ndon't\nEOF\ncp a ~/.b", &[f.home.join(".a"), f.home.join(".b")]);
         let start = std::time::Instant::now();
         let long = format!("cp a ~/.bashrc {}", "word/ '\"* ".repeat(100_000));

@@ -3844,7 +3844,7 @@ fn a_delete_needs_its_whole_list_in_sight() {
         f.app.on_key(ch('d'));
         f.app.on_key(code(KeyCode::Tab));
         let Some(Dialog::Delete(form)) = &mut f.app.dialog else { panic!("no delete dialog") };
-        let files: Vec<_> = form.files.iter().map(|(_, file)| file.clone()).collect();
+        let files: Vec<_> = form.files.iter().map(|file| file.path.clone()).collect();
         // As with many transcripts.
         for n in 0..30 { form.warning.insert(1, format!("  [codex] /sessions/rollout-{n}.jsonl")); }
         type_str(&mut f.app, "yes");
@@ -4780,7 +4780,7 @@ fn a_delete_in_herdr_asks_it_again_before_anything_moves() {
         f.app.on_key(ch(c));
     }
     let Some(Dialog::Delete(form)) = &f.app.dialog else { panic!("no delete dialog") };
-    let files: Vec<_> = form.files.iter().map(|(_, file)| file.clone()).collect();
+    let files: Vec<_> = form.files.iter().map(|file| file.path.clone()).collect();
     // A tab took the session while the question was open; the list frag holds does not show it.
     stub.list(&[(7, "", "working", Some("019f0000-0000-7000-8000-0000000000c1"))]);
     f.app.on_key(code(KeyCode::Enter));

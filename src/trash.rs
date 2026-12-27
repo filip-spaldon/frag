@@ -20,6 +20,38 @@ pub struct Manifest {
     pub entries: Vec<Entry>,
 }
 
+/// A transcript as it was when it was looked at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeFile {
+    pub agent: AgentKind,
+    pub path: PathBuf,
+    native: String,
+    /// None: there is no such file.
+    seen: Option<(PathBuf, Stamp)>,
+}
+
+impl NativeFile {
+    fn new(agent: AgentKind, native: &str, path: PathBuf) -> Self {
+        NativeFile { agent, native: native.into(), seen: look(&path), path }
+    }
+}
+
+fn look(path: &Path) -> Option<(PathBuf, Stamp)> {
+    let found = Stamp::of(&fs::symlink_metadata(path).ok()?);
+    Some((path.parent().and_then(|folder| folder.canonicalize().ok()).unwrap_or_default(), found))
+}
+
+/// Which file it is, and whether anybody wrote to it since.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stamp { id: (u64, u64), len: u64, modified: (i64, i64), changed: (i64, i64) }
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Stamp { id: (meta.dev(), meta.ino()), len: meta.len(), modified: (meta.mtime(), meta.mtime_nsec()), changed: (meta.ctime(), meta.ctime_nsec()) }
+    }
+}
+
 pub fn session_dir(paths: &Paths, session_id: &str) -> PathBuf {
     paths.trash.join(session_id)
 }
@@ -42,22 +74,43 @@ fn inside_agent_roots(paths: &Paths, agent: AgentKind, p: &Path) -> Result<()> {
     Ok(())
 }
 
-fn move_file(from: &Path, to: &Path) -> Result<()> {
+/// What a move left at the old place.
+#[derive(Debug)]
+enum Moved {
+    Whole,
+    /// The new place has a complete copy, and the file is still at the old one.
+    Both(anyhow::Error),
+}
+
+fn move_file(from: &Path, to: &Path) -> Result<Moved> {
     finish_move(from, to, crate::fs_safe::rename_exclusive(from, to))
 }
 
-fn finish_move(from: &Path, to: &Path, renamed: std::io::Result<()>) -> Result<()> {
+/// An error means that nothing is at `to`.
+fn finish_move(from: &Path, to: &Path, renamed: std::io::Result<()>) -> Result<Moved> {
     match renamed {
         Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {}
-        result => return result.with_context(|| format!("moving {} to {}", from.display(), to.display())),
+        result => return result.map(|()| Moved::Whole).with_context(|| format!("moving {} to {}", from.display(), to.display())),
     }
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let mut input = fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let input = fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
     let source = input.metadata()?;
     anyhow::ensure!(source.is_file(), "expected a regular file at {}", from.display());
-    let mut tmp = tempfile::NamedTempFile::new_in(to.parent().context("missing destination folder")?)?;
-    std::io::copy(&mut input, &mut tmp)?;
+    copy_and_remove(from, to, input, Stamp::of(&source))
+}
+
+fn copy_and_remove(from: &Path, to: &Path, mut input: impl std::io::Read, source: Stamp) -> Result<Moved> {
+    // An agent may go on writing meanwhile; what it wrote is only in the source then.
+    let unchanged = || {
+        anyhow::ensure!(Stamp::of(&fs::symlink_metadata(from)?) == source, "{} changed while it was copied; it stays there", from.display());
+        anyhow::Ok(())
+    };
+    let folder = to.parent().context("missing destination folder")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
+    let copied = std::io::copy(&mut input, &mut tmp)?;
     tmp.as_file().sync_all()?;
+    unchanged()?;
+    anyhow::ensure!(copied == source.len, "{} was not read to its end; it stays there", from.display());
     // The destination may also lack exclusive rename. Publish the completed copy
     // with an exclusive link, or create a fresh file on volumes without links.
     match fs::hard_link(tmp.path(), to) {
@@ -68,11 +121,9 @@ fn finish_move(from: &Path, to: &Path, renamed: std::io::Result<()>) -> Result<(
         }
         result => result?,
     }
-    let current = fs::symlink_metadata(from)?;
-    anyhow::ensure!((current.dev(), current.ino()) == (source.dev(), source.ino()),
-        "source changed during copy at {}", from.display());
-    fs::remove_file(from).with_context(|| format!("removing {}", from.display()))?;
-    Ok(())
+    let removed = fs::File::open(folder).and_then(|folder| folder.sync_all()).map_err(Into::into).and_then(|()| unchanged())
+        .and_then(|()| fs::remove_file(from).with_context(|| format!("removing {}", from.display())));
+    Ok(removed.map_or_else(Moved::Both, |()| Moved::Whole))
 }
 
 fn copy_without_links(input: &mut impl std::io::Read, to: &Path) -> Result<()> {
@@ -90,25 +141,38 @@ fn copy_without_links(input: &mut impl std::io::Read, to: &Path) -> Result<()> {
 
 /// Moves files into `dir` and records the originals in `dir/manifest.json`, each before it moves: a move
 /// that is cut short leaves an entry without a file, never a file without an entry.
-/// An existing manifest is extended.
-pub fn move_files(files: &[PathBuf], dir: &Path) -> Result<Manifest> {
+/// An existing manifest is extended. A file that is no longer the one that was looked at stops it.
+pub fn move_files(files: &[NativeFile], dir: &Path) -> Result<Manifest> {
+    move_files_by(files, dir, move_file)
+}
+
+fn move_files_by(files: &[NativeFile], dir: &Path, move_file: impl Fn(&Path, &Path) -> Result<Moved>) -> Result<Manifest> {
     fs::create_dir_all(dir)?;
     let mut m = read_manifest(dir)?.unwrap_or_default();
-    for (i, f) in files.iter().enumerate() {
-        if !f.exists() {
+    for (i, NativeFile { path: f, seen, .. }) in files.iter().enumerate() {
+        if seen.is_none() {
             continue;
         }
         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
         let stored = dir.join(format!("{}-{}", m.entries.len() + i, name));
         m.entries.push(Entry { original: f.clone(), stored: stored.clone() });
         write_manifest(dir, &m)?;
-        if let Err(e) = move_file(f, &stored) {
-            m.entries.pop();
-            write_manifest(dir, &m)?;
-            return Err(e);
+        let same = if look(f) == *seen { Ok(()) } else { Err(changed()) };
+        match same.and_then(|()| move_file(f, &stored)) {
+            Ok(Moved::Whole) => {}
+            Ok(Moved::Both(e)) => return Err(e.context(format!("the file is still there, with a copy at {}", stored.display()))),
+            Err(e) => {
+                m.entries.pop();
+                write_manifest(dir, &m)?;
+                return Err(e);
+            }
         }
     }
     Ok(m)
+}
+
+fn changed() -> anyhow::Error {
+    anyhow::anyhow!("the session's transcript files changed since you confirmed; delete again to see the new list")
 }
 
 fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
@@ -134,27 +198,36 @@ pub struct Restored {
     pub kept: Vec<PathBuf>,
     /// Files in the trash that no entry names: frag does not know where they were.
     pub unknown: Vec<PathBuf>,
+    /// Entries that name a file outside this trash folder, or a place that is in no transcript folder of an agent.
+    pub refused: Vec<Entry>,
 }
 
 /// Moves the files of a manifest back. A file whose original path is taken stays in the trash,
-/// and so does the directory until nothing is left in it.
-pub fn restore_dir(dir: &Path) -> Result<Restored> {
+/// and so does the directory until nothing is left in it. The manifest is a file anybody may have
+/// changed: files move only from this directory, and only into the agents' transcript folders.
+pub fn restore_dir(paths: &Paths, dir: &Path) -> Result<Restored> {
     let Some(m) = read_manifest(dir)? else { return Ok(Restored::default()) };
     let mut r = Restored::default();
     let mut left = Vec::new();
     for e in m.entries {
-        if !e.stored.exists() {
+        let Ok(stored) = fs::symlink_metadata(&e.stored) else { continue };
+        let ours = e.stored.parent() == Some(dir) && stored.is_file();
+        if ours && fs::symlink_metadata(&e.original).is_ok() {
+            r.kept.push(e.original.clone());
+            left.push(e);
             continue;
         }
-        if fs::symlink_metadata(&e.original).is_ok() {
-            r.kept.push(e.original.clone());
+        if !ours || !crate::homes::takes_transcript(paths, &e.original) {
+            r.refused.push(Entry { original: e.original.clone(), stored: e.stored.clone() });
             left.push(e);
             continue;
         }
         if let Some(p) = e.original.parent() {
             fs::create_dir_all(p)?;
         }
-        move_file(&e.stored, &e.original)?;
+        if let Moved::Both(e) = move_file(&e.stored, &e.original)? {
+            return Err(e.context("restored, but a copy is still in the trash"));
+        }
         r.moved += 1;
     }
     let named = |path: &Path| path.file_name() == Some("manifest.json".as_ref()) || left.iter().any(|e| e.stored.file_name() == path.file_name());
@@ -169,67 +242,76 @@ pub fn restore_dir(dir: &Path) -> Result<Restored> {
 }
 
 /// Native transcript files of a session, per segment.
-pub fn native_files(store: &Store, sid: &str) -> Result<Vec<(AgentKind, PathBuf)>> {
+pub fn native_files(store: &Store, sid: &str) -> Result<Vec<NativeFile>> {
     Ok(store.session_segments(sid)?.into_iter()
         .filter(|s| !s.transcript_path.is_empty())
-        .map(|s| (s.agent, PathBuf::from(s.transcript_path)))
+        .map(|s| NativeFile::new(s.agent, s.id.split_once(':').map_or("", |(_, native)| native), s.transcript_path.into()))
         .collect())
 }
 
 /// Confirmation text for native deletion (SPEC §18): every file, restore and purge info, Codex note.
-pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKind, PathBuf)]) -> Vec<String> {
+pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[NativeFile]) -> Vec<String> {
     let mut l = vec![format!("Transcripts of session {}:", sid.chars().take(8).collect::<String>())];
-    for (a, f) in files {
-        l.push(format!("  [{a}] {}{}", crate::cli::exact_path(f), if f.exists() { "" } else { "  (already missing)" }));
+    for f in files {
+        l.push(format!("  [{}] {}{}", f.agent, crate::cli::exact_path(&f.path), if f.seen.is_some() { "" } else { "  (already missing)" }));
     }
-    if files.iter().any(|(agent, _)| *agent == AgentKind::Agy) {
+    if files.iter().any(|f| f.agent == AgentKind::Agy) {
         l.push("This session has an Antigravity database. Only frag-only trash is available.".into());
         return l;
     }
     l.push(format!("They move to {} and can be restored with `frag reopen` until the trash is purged", crate::cli::exact_path(&session_dir(paths, sid))));
     l.push(format!("after {} days. Purging is irreversible.", cfg.trash.purge_after_days));
-    if files.iter().any(|(a, _)| *a == AgentKind::Codex) {
+    if files.iter().any(|f| f.agent == AgentKind::Codex) {
         l.push("Codex keeps its index row (state_5.sqlite, which frag never edits): resuming that thread reports \"no rollout found\".".into());
     }
     l
 }
 
 /// Moves the native files of a session to the trash and marks the session trashed.
-/// `approved` is the list the user confirmed; if the session's files changed since, nothing is
-/// moved and the user has to confirm again. Nothing moves while an agent has the session: the locks
+/// `approved` is what the user confirmed; if the session's files or what is in them changed since,
+/// nothing is moved and the user has to confirm again. Nothing moves while an agent has the session: the locks
 /// of a start are held from the check, which asks `running` again, to the end of the move.
 /// Returns the files moved.
-pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)],
+pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[NativeFile],
                     running: impl FnOnce() -> Result<Vec<Running>>) -> Result<usize> {
     safe_session_id(sid)?;
-    let _starts = AgentKind::ALL.into_iter()
-        .map(|agent| crate::launch::ActiveSessionLock::try_acquire_start(paths, sid, agent))
-        .collect::<Result<Vec<_>>>().context("an agent is starting in this session")?;
+    let _starts = hold(paths, sid).context("an agent is starting in this session")?;
     if let Some(agent) = crate::launch::running_agents(paths, sid).first() {
         bail!("{} still runs this session; stop it first", agent.name());
     }
-    running::refuse(&running()?, sid)?;
-    if native_files(store, sid)? != approved {
-        bail!("the session's transcript files changed since you confirmed; nothing was moved, delete again to see the new list");
+    let running = running()?;
+    running::refuse(&running, sid)?;
+    for f in approved {
+        running::refuse_native(store, &running, f.agent, &f.native)?;
     }
-    if approved.iter().any(|(agent, _)| *agent == AgentKind::Agy) {
+    if native_files(store, sid)? != approved {
+        return Err(changed());
+    }
+    if approved.iter().any(|f| f.agent == AgentKind::Agy) {
         bail!("Antigravity manages its own SQLite conversations; use frag-only trash or agy conversations clean");
     }
-    for (agent, f) in approved {
-        if fs::symlink_metadata(f).is_ok() {
-            inside_agent_roots(paths, *agent, f)?;
-        }
+    for f in approved.iter().filter(|f| f.seen.is_some()) {
+        inside_agent_roots(paths, f.agent, &f.path)?;
     }
-    let files: Vec<PathBuf> = approved.iter().map(|(_, f)| f.clone()).collect();
-    let m = move_files(&files, &session_dir(paths, sid))?;
+    let m = move_files(approved, &session_dir(paths, sid))?;
     store.set_status(sid, "trashed")?;
     Ok(m.entries.len())
 }
 
+/// The locks of a start, for each agent: nothing starts in the session, and only one at a time moves or
+/// deletes its files.
+fn hold(paths: &Paths, sid: &str) -> Result<Vec<crate::launch::ActiveSessionLock>> {
+    AgentKind::ALL.into_iter().map(|agent| crate::launch::ActiveSessionLock::try_acquire_start(paths, sid, agent)).collect()
+}
+
 /// Moves native files back (if trashed) and marks the session active.
 pub fn reopen(store: &Store, paths: &Paths, sid: &str) -> Result<Restored> {
+    safe_session_id(sid)?;
+    let _held = hold(paths, sid).context("an agent is starting in this session, or its files are moving; try again")?;
+    // It may have been purged while this waited.
+    store.session(sid)?;
     let dir = session_dir(paths, sid);
-    let n = if dir.join("manifest.json").exists() { restore_dir(&dir)? } else { Restored::default() };
+    let n = restore_dir(paths, &dir)?;
     store.set_status(sid, "active")?;
     // Reopening also shows a session that the curation rules hid, for good.
     store.set_keep(sid)?;
@@ -245,21 +327,168 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
             .prepare("SELECT id FROM sessions WHERE status='trashed' AND trashed_at IS NOT NULL AND trashed_at < ?1")?;
         st.query_map([cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
+    let mut purged = 0;
     for id in &ids {
-        safe_session_id(id)?;
-        let d = session_dir(paths, id);
-        if d.exists() {
-            fs::remove_dir_all(&d)?;
-        }
-        crate::crew::images::remove(paths, id)?;
-        store.purge_session(id)?;
+        purged += usize::from(purge(store, paths, id, cutoff)?);
     }
-    Ok(ids.len())
+    Ok(purged)
+}
+
+/// False for a session that was reopened since it was found, or that somebody reopens now.
+fn purge(store: &Store, paths: &Paths, id: &str, cutoff: i64) -> Result<bool> {
+    safe_session_id(id)?;
+    let Ok(_held) = hold(paths, id) else { return Ok(false) };
+    let tx = store.immediate_tx()?;
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND status='trashed' AND trashed_at < ?2)",
+        rusqlite::params![id, cutoff], |r| r.get(0))? {
+        return Ok(false);
+    }
+    let d = session_dir(paths, id);
+    if d.exists() {
+        fs::remove_dir_all(&d)?;
+    }
+    crate::crew::images::remove(paths, id)?;
+    store.purge_rows(id)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A home, its Claude transcript folder and a trash folder of a session.
+    fn places() -> (tempfile::TempDir, Paths, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let (projects, trash) = (paths.agent_root(AgentKind::Claude).join("projects/p"), session_dir(&paths, "s1"));
+        fs::create_dir_all(&projects).unwrap();
+        (d, paths, projects, trash)
+    }
+
+    fn seen(files: &[&PathBuf]) -> Vec<NativeFile> {
+        files.iter().map(|f| NativeFile::new(AgentKind::Claude, "n", (*f).clone())).collect()
+    }
+
+    #[test]
+    fn a_source_written_during_its_copy_stays() {
+        use std::io::{Read, Write};
+        let (_d, _, projects, trash) = places();
+        fs::create_dir_all(&trash).unwrap();
+        let file = projects.join("a.jsonl");
+        fs::write(&file, "first\n").unwrap();
+        // The agent writes once the copy has read all there was.
+        struct Agent<'a>(fs::File, &'a Path, bool);
+        impl Read for Agent<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                if n == 0 && !std::mem::replace(&mut self.2, true) {
+                    fs::File::options().append(true).open(self.1)?.write_all(b"second\n")?;
+                }
+                Ok(n)
+            }
+        }
+        let input = Agent(fs::File::open(&file).unwrap(), &file, false);
+        let to = trash.join("0-a.jsonl");
+        let err = copy_and_remove(&file, &to, input, Stamp::of(&fs::metadata(&file).unwrap())).unwrap_err();
+        assert!(err.to_string().contains("changed while it was copied"), "{err:#}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first\nsecond\n");
+        assert!(!to.exists(), "half a transcript is no copy");
+    }
+
+    #[test]
+    fn a_copy_whose_source_cannot_go_keeps_its_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, _, projects, trash) = places();
+        let file = projects.join("a.jsonl");
+        fs::write(&file, "data").unwrap();
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o555)).unwrap();
+        let moved = move_files_by(&seen(&[&file]), &trash, |from, to| finish_move(from, to, Err(std::io::Error::from_raw_os_error(libc::EXDEV))));
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(moved.unwrap_err().to_string().contains("with a copy at"));
+        let entries = read_manifest(&trash).unwrap().unwrap().entries;
+        assert_eq!((entries.len(), fs::read_to_string(&entries[0].stored).unwrap()), (1, "data".into()));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "data");
+    }
+
+    #[test]
+    fn a_manifest_moves_nothing_from_or_to_elsewhere() {
+        let (d, paths, projects, trash) = places();
+        fs::create_dir_all(&trash).unwrap();
+        let (mine, link) = (d.path().join("diary.txt"), projects.parent().unwrap().join("linked"));
+        fs::write(&mine, "mine").unwrap();
+        fs::create_dir_all(d.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("elsewhere"), &link).unwrap();
+        std::os::unix::fs::symlink(&mine, trash.join("4-e")).unwrap();
+        for n in 1..=3 { fs::write(trash.join(format!("{n}-x")), "session").unwrap(); }
+        let entry = |original: PathBuf, stored: PathBuf| Entry { original, stored };
+        let bad = || vec![
+            entry(projects.join("a.jsonl"), mine.clone()),
+            entry(projects.join("b.jsonl"), trash.join("../../../../../diary.txt")),
+            entry(d.path().join("b.jsonl"), trash.join("1-x")),
+            entry(link.join("deep/c.jsonl"), trash.join("2-x")),
+            entry(projects.join("../../settings.json"), trash.join("3-x")),
+            entry(projects.join("e.jsonl"), trash.join("4-e")),
+        ];
+        let present = |entries: Vec<Entry>| entries.into_iter().filter(|e| fs::symlink_metadata(&e.stored).is_ok()).collect::<Vec<_>>();
+        write_manifest(&trash, &Manifest { entries: bad() }).unwrap();
+        let r = restore_dir(&paths, &trash).unwrap();
+        assert_eq!((r.moved, r.refused), (0, present(bad())));
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+        assert!((1..=3).all(|n| trash.join(format!("{n}-x")).exists()) && trash.join("manifest.json").exists());
+        assert!(!d.path().join("elsewhere/deep").exists() && !projects.join("a.jsonl").exists());
+    }
+
+    #[test]
+    fn a_file_that_changed_during_the_question_stays() {
+        use crate::model::SegmentMeta;
+        use crate::store::SegmentUpsert;
+        let (_d, paths, projects, _) = places();
+        let store = Store::open_in_memory().unwrap();
+        let file = projects.join("a.jsonl");
+        let segment = store.upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Claude, native_id: "n1", transcript_path: &file.to_string_lossy(), cwd: "/w", meta: &SegmentMeta::default() }).unwrap();
+        let sid = store.ensure_session_for_segment(&segment).unwrap();
+        // Shown as missing, there now; then another file of the same length; then one that grew.
+        let mut shown = native_files(&store, &sid).unwrap();
+        let other = projects.join("other");
+        for step in 0..3 {
+            match step {
+                0 => fs::write(&file, "one").unwrap(),
+                1 => { fs::write(&other, "two").unwrap(); fs::rename(&other, &file).unwrap(); }
+                _ => fs::write(&file, "longer").unwrap(),
+            }
+            let err = trash_native(&store, &paths, &sid, &shown, || Ok(Vec::new())).unwrap_err();
+            assert!(err.to_string().contains("changed since you confirmed") && file.exists(), "{step}: {err:#}");
+            assert!(move_files(&shown, &session_dir(&paths, &sid)).is_err() == shown[0].seen.is_some() && file.exists(), "{step}");
+            shown = native_files(&store, &sid).unwrap();
+        }
+        assert_eq!(trash_native(&store, &paths, &sid, &shown, || Ok(Vec::new())).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_session_reopened_meanwhile_is_not_purged() {
+        let (_d, paths, projects, _) = places();
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("old", "/w", "frag").unwrap();
+        let (file, dir) = (projects.join("a.jsonl"), session_dir(&paths, &sid));
+        fs::write(&file, "data").unwrap();
+        move_files(&seen(&[&file]), &dir).unwrap();
+        store.set_status(&sid, "trashed").unwrap();
+        let later = now_ms() + 1000;
+        // Somebody reopens it now.
+        let held = hold(&paths, &sid).unwrap();
+        assert!(!purge(&store, &paths, &sid, later).unwrap() && dir.exists());
+        assert!(reopen(&store, &paths, &sid).unwrap_err().to_string().contains("files are moving"));
+        drop(held);
+        // It was reopened after the purge had listed it.
+        reopen(&store, &paths, &sid).unwrap();
+        assert!(!purge(&store, &paths, &sid, later).unwrap());
+        assert!(file.exists() && store.session(&sid).is_ok());
+        store.set_status(&sid, "trashed").unwrap();
+        assert!(purge(&store, &paths, &sid, later).unwrap() && reopen(&store, &paths, &sid).is_err());
+    }
 
     #[test]
     fn move_copies_exclusively_when_rename_is_unavailable() -> Result<()> {
@@ -342,13 +571,12 @@ mod tests {
 
     #[test]
     fn restore_keeps_an_occupied_directory_entry() -> Result<()> {
-        let d = tempfile::tempdir()?;
-        let file = d.path().join("session.jsonl");
-        let trash = d.path().join("trash");
+        let (_d, paths, projects, trash) = places();
+        let file = projects.join("session.jsonl");
         fs::write(&file, "session")?;
-        let manifest = move_files(std::slice::from_ref(&file), &trash)?;
+        let manifest = move_files(&seen(&[&file]), &trash)?;
         std::os::unix::fs::symlink("pending", &file)?;
-        let result = restore_dir(&trash)?;
+        let result = restore_dir(&paths, &trash)?;
         assert_eq!(result.kept, vec![file.clone()]);
         assert_eq!(fs::read_link(file)?, Path::new("pending"));
         assert_eq!(read_manifest(&trash)?, Some(manifest));
@@ -357,35 +585,33 @@ mod tests {
 
     #[test]
     fn move_and_restore() {
-        let d = tempfile::tempdir().unwrap();
-        let a = d.path().join("proj/a.jsonl");
-        fs::create_dir_all(a.parent().unwrap()).unwrap();
+        let (_d, paths, projects, tdir) = places();
+        let a = projects.join("a.jsonl");
         fs::write(&a, "data").unwrap();
-        let missing = d.path().join("proj/gone.jsonl");
-        let tdir = d.path().join("trash/s1");
-        let m = move_files(&[a.clone(), missing], &tdir).unwrap();
+        let missing = projects.join("gone.jsonl");
+        let m = move_files(&seen(&[&a, &missing]), &tdir).unwrap();
+        // The project's folder went with its last transcript.
+        fs::remove_dir(&projects).unwrap();
         assert_eq!(m.entries.len(), 1);
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(&m.entries[0].stored).unwrap(), "data");
         assert_eq!(read_manifest(&tdir).unwrap(), Some(m));
-        assert_eq!(restore_dir(&tdir).unwrap(), Restored { moved: 1, kept: vec![], unknown: vec![] });
+        assert_eq!(restore_dir(&paths, &tdir).unwrap(), Restored { moved: 1, ..Default::default() });
         assert_eq!(fs::read_to_string(&a).unwrap(), "data");
         assert!(!tdir.exists());
     }
 
     #[test]
     fn restore_keeps_a_file_whose_path_is_taken() {
-        let d = tempfile::tempdir().unwrap();
-        let (a, b) = (d.path().join("proj/a.jsonl"), d.path().join("proj/b.jsonl"));
-        fs::create_dir_all(a.parent().unwrap()).unwrap();
+        let (_d, paths, projects, tdir) = places();
+        let (a, b) = (projects.join("a.jsonl"), projects.join("b.jsonl"));
         fs::write(&a, "newer").unwrap();
         fs::write(&b, "b").unwrap();
-        let tdir = d.path().join("trash/s1");
-        move_files(&[a.clone(), b.clone()], &tdir).unwrap();
+        move_files(&seen(&[&a, &b]), &tdir).unwrap();
         // Sync brought back an older copy of a.
         fs::write(&a, "older").unwrap();
-        let r = restore_dir(&tdir).unwrap();
-        assert_eq!(r, Restored { moved: 1, kept: vec![a.clone()], unknown: vec![] });
+        let r = restore_dir(&paths, &tdir).unwrap();
+        assert_eq!(r, Restored { moved: 1, kept: vec![a.clone()], ..Default::default() });
         assert_eq!(fs::read_to_string(&a).unwrap(), "older");
         assert_eq!(fs::read_to_string(&b).unwrap(), "b");
         // The newer copy is still in the trash, and only it is listed.
@@ -394,38 +620,38 @@ mod tests {
         assert_eq!(fs::read_to_string(&m.entries[0].stored).unwrap(), "newer");
         // Once the path is free, it comes back.
         fs::remove_file(&a).unwrap();
-        assert_eq!(restore_dir(&tdir).unwrap().moved, 1);
+        assert_eq!(restore_dir(&paths, &tdir).unwrap().moved, 1);
         assert_eq!(fs::read_to_string(&a).unwrap(), "newer");
         assert!(!tdir.exists());
     }
 
     #[test]
     fn a_file_is_named_before_it_moves() {
-        let d = tempfile::tempdir().unwrap();
-        let (a, tdir) = (d.path().join("a.jsonl"), d.path().join("trash/s1"));
+        let (_d, paths, projects, tdir) = places();
+        let a = projects.join("a.jsonl");
         fs::write(&a, "data").unwrap();
         fs::create_dir_all(&tdir).unwrap();
         // The move fails: its place is taken. Nothing is left of its entry.
         fs::write(tdir.join("0-a.jsonl"), "taken").unwrap();
-        assert!(move_files(std::slice::from_ref(&a), &tdir).is_err());
+        assert!(move_files(&seen(&[&a]), &tdir).is_err());
         assert_eq!(read_manifest(&tdir).unwrap(), Some(Manifest::default()));
         // Cut short between the entry and the move: a restore finds nothing to do.
         write_manifest(&tdir, &Manifest { entries: vec![Entry { original: a.clone(), stored: tdir.join("2-a.jsonl") }] }).unwrap();
         fs::remove_file(tdir.join("0-a.jsonl")).unwrap();
-        assert_eq!(restore_dir(&tdir).unwrap(), Restored::default());
+        assert_eq!(restore_dir(&paths, &tdir).unwrap(), Restored::default());
         assert_eq!(fs::read_to_string(&a).unwrap(), "data");
         assert!(!tdir.exists());
     }
 
     #[test]
     fn restore_never_deletes_a_file_no_entry_names() {
-        let d = tempfile::tempdir().unwrap();
-        let (a, tdir) = (d.path().join("a.jsonl"), d.path().join("trash/s1"));
+        let (_d, paths, projects, tdir) = places();
+        let a = projects.join("a.jsonl");
         fs::write(&a, "data").unwrap();
-        move_files(std::slice::from_ref(&a), &tdir).unwrap();
+        move_files(&seen(&[&a]), &tdir).unwrap();
         let stray = tdir.join("2-b.jsonl");
         fs::write(&stray, "other").unwrap();
-        assert_eq!(restore_dir(&tdir).unwrap(), Restored { moved: 1, kept: vec![], unknown: vec![stray.clone()] });
+        assert_eq!(restore_dir(&paths, &tdir).unwrap(), Restored { moved: 1, unknown: vec![stray.clone()], ..Default::default() });
         assert_eq!(fs::read_to_string(&stray).unwrap(), "other");
     }
 
@@ -439,20 +665,20 @@ mod tests {
         store.set_status(&sid, "trashed").unwrap();
         let (a, tdir) = (d.path().join("a.jsonl"), session_dir(&paths, &sid));
         fs::write(&a, "data").unwrap();
-        move_files(std::slice::from_ref(&a), &tdir).unwrap();
+        move_files(&seen(&[&a]), &tdir).unwrap();
         fs::write(tdir.join("manifest.json"), "{\"entries\": [").unwrap();
         assert!(reopen(&store, &paths, &sid).unwrap_err().to_string().contains("manifest.json is damaged"));
         assert_eq!(store.session(&sid).unwrap().status, "trashed");
         assert_eq!(fs::read_to_string(tdir.join("0-a.jsonl")).unwrap(), "data");
         fs::write(&a, "newer").unwrap();
-        assert!(move_files(std::slice::from_ref(&a), &tdir).is_err(), "the names in it are not overwritten");
+        assert!(move_files(&seen(&[&a]), &tdir).is_err(), "the names in it are not overwritten");
     }
 
     #[test]
     fn a_folder_name_cannot_hide_a_line_of_the_warning() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
-        let files = [(AgentKind::Claude, PathBuf::from("/p/a\u{1b}[2K\u{1b}[1A\n  [claude] /safe\tx\u{202e}y/a.jsonl"))];
+        let files = seen(&[&PathBuf::from("/p/a\u{1b}[2K\u{1b}[1A\n  [claude] /safe\tx\u{202e}y/a.jsonl")]);
         let warning = native_warning(&paths, &Config::default(), "019f0000", &files);
         assert_eq!(warning[1], "  [claude] /p/a\\u{1b}[2K\\u{1b}[1A\\n  [claude] /safe\\tx\\u{202e}y/a.jsonl  (already missing)");
         assert!(warning.iter().all(|line| !line.chars().any(char::is_control)));

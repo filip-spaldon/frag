@@ -109,6 +109,16 @@ pub(crate) fn in_account(paths: &Paths, agent: AgentKind, transcript: &Path) -> 
     transcript_folders(paths, agent).iter().filter_map(|folder| folder.canonicalize().ok()).any(|folder| file.starts_with(folder))
 }
 
+/// Whether a file may be put at `transcript`, which does not exist: inside a transcript folder of any agent, by the
+/// place its folders really lead to.
+pub(crate) fn takes_transcript(paths: &Paths, transcript: &Path) -> bool {
+    use std::path::Component;
+    let plain = transcript.is_absolute() && transcript.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+    let Some(Ok(real)) = plain.then(|| crate::fs_safe::resolve_ancestors(transcript)) else { return false };
+    AgentKind::ALL.into_iter().flat_map(|agent| transcript_folders(paths, agent))
+        .filter_map(|folder| crate::fs_safe::resolve_ancestors(&folder).ok()).any(|folder| real != folder && real.starts_with(folder))
+}
+
 fn query_account_home(helper: &str, agent: &str, limit: Duration) -> Option<String> {
     let output = QueryChild::output(Command::new(helper).arg(agent), &[], Instant::now() + limit).ok()?;
     if !output.status.success() {

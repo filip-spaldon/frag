@@ -498,7 +498,9 @@ pub fn attach(segment: String, session: String) -> Result<()> {
         1 => ids.into_iter().next().unwrap(),
         _ => bail!("'{segment}' is ambiguous; use agent:native-id"),
     };
-    ctx.store.attach_segment(&seg, &sid)?;
+    let hosts = host::dir_of(&ctx.paths.data_dir)?;
+    running::move_segment(&ctx.store, &ctx.paths, &seg, &sid,
+        |from| running::before_move(&ctx.store, from, Some(&hosts), Herdr::current().as_ref(), crate::model::now_ms()))?;
     println!("attached {seg} to {}", short(&sid));
     Ok(())
 }
@@ -518,6 +520,9 @@ pub fn reopen(session: String) -> Result<()> {
     }
     for f in &r.unknown {
         eprintln!("frag: kept in the trash, frag does not know where it was: {}", exact_path(f));
+    }
+    for e in &r.refused {
+        eprintln!("frag: left at {}: {} is not in a transcript folder of the accounts in use now", exact_path(&e.stored), exact_path(&e.original));
     }
     println!("{} -> active", short(&sid));
     Ok(())

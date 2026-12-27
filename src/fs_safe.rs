@@ -56,6 +56,28 @@ pub fn private_name(path: &Path) -> bool {
         || path.ancestors().any(|p| [".config/frag", ".local/share/frag", ".local/state/frag"].iter().any(|suffix| p.ends_with(suffix)))
 }
 
+/// Where `target` really is, also when it or its last folders do not exist yet. A link into nowhere is an error.
+pub fn resolve_ancestors(target: &Path) -> Result<PathBuf> {
+    let mut tail = Vec::new();
+    let mut cur = target;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let mut real = fs::canonicalize(cur).with_context(|| format!("resolving {}", cur.display()))?;
+                for part in tail.into_iter().rev() {
+                    real.push(part);
+                }
+                return Ok(real);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                tail.push(cur.file_name().context("path has no parent")?.to_os_string());
+                cur = cur.parent().context("path has no parent")?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 /// The only way into `~/.agents`: refuses `path` unless it lies inside the shared memory folder
 /// `root`, without `..`, `.git` or a link below it. `root` itself may be a link (dotfiles), but not
 /// into the rest of `~/.agents` or another protected place.
@@ -66,29 +88,8 @@ pub fn memory_file_allowed(root: &Path, path: &Path) -> Result<()> {
     ensure!(!rest.as_os_str().is_empty() && rest.components().all(|c| matches!(c, Component::Normal(name) if name != ".git")), refused());
     let parent = root.parent().context("memory folder has no parent")?;
     let name = root.file_name().context("memory folder has no name")?;
-    // Resolve the deepest existing ancestor even when `root` does not exist yet.
-    let resolve_ancestors = |target: &Path| -> Result<PathBuf> {
-        let mut tail = Vec::new();
-        let mut cur = target;
-        loop {
-            match fs::symlink_metadata(cur) {
-                Ok(_) => {
-                    let mut real = fs::canonicalize(cur).with_context(refused)?;
-                    for part in tail.into_iter().rev() {
-                        real.push(part);
-                    }
-                    return Ok(real);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    tail.push(cur.file_name().context("memory folder has no parent")?.to_os_string());
-                    cur = cur.parent().context("memory folder has no parent")?;
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-    };
-    let real = resolve_ancestors(root)?;
-    let real_parent = resolve_ancestors(parent)?;
+    let real = resolve_ancestors(root).with_context(refused)?;
+    let real_parent = resolve_ancestors(parent).with_context(refused)?;
     ensure!(!private_name(&real) && !private_name(&real_parent), refused());
     ensure!(real == real_parent.join(name) || !real.starts_with(&real_parent), refused());
     let mut prefix = root.to_path_buf();

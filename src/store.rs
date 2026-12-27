@@ -1126,6 +1126,7 @@ impl Store {
         let (mut there, free): (bool, bool) = tx.query_row(
             "SELECT g.session_id IS ?2, g.session_id IS NULL OR EXISTS (
                 SELECT 1 FROM sessions s WHERE s.id=g.session_id AND s.origin='external' AND s.named=0
+                    AND NOT EXISTS (SELECT 1 FROM crews WHERE session_id=s.id)
                     AND (SELECT COUNT(*) FROM segments o WHERE o.session_id=s.id)=1)
              FROM segments g WHERE g.id=?1",
             params![segment, session], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1138,13 +1139,21 @@ impl Store {
         Ok(there.then_some(session))
     }
 
-    /// Moves a segment to the end of a session. An external session left empty is deleted.
+    /// Moves a segment to the end of a session. An external session left empty is deleted, so the last
+    /// segment of a crew stays: all the crew did would go with its session.
     pub fn attach_segment(&self, segment_id: &str, session_id: &str) -> Result<()> {
         let prev: Option<String> = self
             .conn
             .query_row("SELECT session_id FROM segments WHERE id=?1", [segment_id], |r| r.get(0))
             .optional()?
             .flatten();
+        let last_of_crew: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM crews WHERE session_id=?1 AND session_id!=?2)
+                AND (SELECT COUNT(*) FROM segments WHERE session_id=?1)=1",
+            [prev.as_deref(), Some(session_id)], |r| r.get(0))?;
+        if last_of_crew {
+            bail!("this is the only part of a crew's session; it stays there, else the crew would be lost");
+        }
         let pos: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM segments WHERE session_id=?1",
             [session_id],
@@ -1158,7 +1167,8 @@ impl Store {
         if let Some(prev) = prev.filter(|p| p != session_id) {
             self.conn.execute(
                 "DELETE FROM sessions WHERE id=?1 AND origin='external'
-                   AND NOT EXISTS (SELECT 1 FROM segments WHERE session_id=?1)",
+                   AND NOT EXISTS (SELECT 1 FROM segments WHERE session_id=?1)
+                   AND NOT EXISTS (SELECT 1 FROM crews WHERE session_id=?1)",
                 [prev],
             )?;
         }
@@ -1464,13 +1474,19 @@ impl Store {
     /// Deletes a session and all its segments and items from the store (not native files).
     pub fn purge_session(&self, session_id: &str) -> Result<()> {
         let tx = self.immediate_tx()?;
-        tx.execute(
+        self.purge_rows(session_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// [`Self::purge_session`] inside a transaction of the caller.
+    pub(crate) fn purge_rows(&self, session_id: &str) -> Result<()> {
+        self.conn.execute(
             "DELETE FROM ingest_state WHERE path IN (SELECT transcript_path FROM segments WHERE session_id=?1)",
             [session_id],
         )?;
-        tx.execute("DELETE FROM segments WHERE session_id=?1", [session_id])?;
-        tx.execute("DELETE FROM sessions WHERE id=?1", [session_id])?;
-        tx.commit()?;
+        self.conn.execute("DELETE FROM segments WHERE session_id=?1", [session_id])?;
+        self.conn.execute("DELETE FROM sessions WHERE id=?1", [session_id])?;
         Ok(())
     }
 
@@ -2336,6 +2352,27 @@ mod tests {
         assert_eq!(s.chain, vec![AgentKind::Claude, AgentKind::Codex]);
         let turns: Vec<i64> = st.session_items(&sa, false).unwrap().iter().map(|r| r.turn).collect();
         assert_eq!(turns, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_crew_never_goes_with_its_last_segment() {
+        let st = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let put = |native: &str| st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: native, transcript_path: native, cwd: "/w", meta: &meta }).unwrap();
+        let (a, b) = (put("a"), put("b"));
+        let (crew, other) = (st.ensure_session_for_segment(&a).unwrap(), st.create_session("other", "/w", "frag").unwrap());
+        st.conn.execute("INSERT INTO crews(session_id, name, def_json, mode, status, flow_json, recorder_json, created_at, updated_at)
+            VALUES(?1, 'default', '{}', 'ask', 'idle', '{}', '{}', 0, 0)", [&crew]).unwrap();
+        assert!(st.attach_segment(&a, &other).unwrap_err().to_string().contains("only part of a crew"));
+        // A link that is claimed later takes it neither.
+        st.conn.execute("INSERT INTO agent_links(link, session_id, agent, native_id, created_at) VALUES('l1', ?1, 'claude', 'a', 0)", [&other]).unwrap();
+        assert_eq!(st.attach_agent_link(AgentKind::Claude, "a", None, &a).unwrap(), None);
+        assert_eq!(st.segment(&a).unwrap().unwrap().session_id.as_deref(), Some(crew.as_str()));
+        st.attach_segment(&a, &crew).unwrap();
+        // With another segment in the crew the first may go.
+        st.attach_segment(&b, &crew).unwrap();
+        st.attach_segment(&a, &other).unwrap();
+        assert!(st.is_crew_session(&crew).unwrap() && st.attach_segment(&b, &other).is_err());
     }
 
     fn at(r: &str, kind: ItemKind, text: &str, starts: bool, ts: i64) -> ParsedItem {

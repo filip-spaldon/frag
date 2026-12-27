@@ -612,7 +612,7 @@ pub struct RenameForm {
 pub struct DeleteForm {
     pub sid: String,
     pub title: String,
-    pub files: Vec<(AgentKind, PathBuf)>,
+    pub files: Vec<trash::NativeFile>,
     pub warning: Vec<String>,
     pub native: bool,
     pub typed: Input,
@@ -2708,6 +2708,10 @@ impl App {
             Ok(r) if !r.unknown.is_empty() => self.error(format!(
                 "{name} is active, {} restored; frag does not know where this was: {}", r.moved, r.unknown[0].display()
             )),
+            Ok(r) if !r.refused.is_empty() => self.error(format!(
+                "{name} is active, {} restored; {} kept in the trash, not from a transcript folder of the accounts in use now: {}",
+                r.moved, r.refused.len(), r.refused[0].original.display()
+            )),
             Ok(r) if r.moved > 0 => self.info(format!("{name} is active, {} restored", super::ui::plural(r.moved, "transcript file", "transcript files"))),
             Ok(_) => self.info(format!("{name} is active")),
             Err(e) => self.error(format!("{e:#}")),
@@ -3291,7 +3295,9 @@ impl App {
             Dialog::Pick(f) => {
                 let seg = &f.segs[f.seg_sel.min(f.segs.len() - 1)];
                 let target = &f.targets[f.sel.min(f.targets.len() - 1)];
-                match self.ctx.store.attach_segment(&seg.id, &target.id) {
+                let moved = self.ask_running().and_then(|_| running::move_segment(&self.ctx.store, &self.ctx.paths, &seg.id, &target.id, |from|
+                    running::before_move(&self.ctx.store, from, self.hosts.as_deref(), self.herdr.as_ref(), self.calls.tabs.asked_at)));
+                match moved {
                     Ok(()) => self.info(format!("attached {} to {}", seg.id, cli::short(&target.id))),
                     Err(e) => self.error(format!("{e:#}")),
                 }

@@ -1,12 +1,14 @@
 //! What runs in the background, and which frag session it belongs to (SPEC §16.6).
 
 use crate::crew::{self, db::State};
+use crate::config::Paths;
 use crate::herdr::{Herdr, PaneAgent};
 use crate::host::{self, HostInfo, HostKind, RunState};
+use crate::launch::{self, ActiveSessionLock};
 use crate::model::{AgentKind, now_ms};
 use crate::private_start;
 use crate::store::Store;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -448,6 +450,42 @@ pub fn refuse(running: &[Running], session: &str) -> Result<()> {
     }
 }
 
+/// Refuses while an agent has this native session open, also under another session of frag.
+pub fn refuse_native(store: &Store, running: &[Running], agent: AgentKind, native: &str) -> Result<()> {
+    for r in running.iter().filter(|r| r.agent == agent) {
+        // A session begun in a host is known by its link only.
+        let linked = match &r.place {
+            Place::Host(HostInfo { link: Some(link), .. }) => store.conn.query_row(
+                "SELECT native_id FROM agent_links WHERE link=?1", [link], |row| row.get::<_, Option<String>>(0)).optional()?.flatten(),
+            _ => None,
+        };
+        if r.native.as_deref() == Some(native) || linked.as_deref() == Some(native) {
+            bail!("{} still runs this session; stop it first", agent.name());
+        }
+    }
+    Ok(())
+}
+
+/// Moves a segment to another session, unless its agent runs it: a host keeps the session it was started
+/// with, so everything that asks for the new one would miss it. `running` is asked under the start locks.
+pub fn move_segment(store: &Store, paths: &Paths, segment: &str, target: &str, running: impl FnOnce(&str) -> Result<Vec<Running>>) -> Result<()> {
+    let found = store.segment(segment)?.context("unknown segment")?;
+    let native = segment.split_once(':').map_or("", |(_, native)| native);
+    let from = found.session_id.filter(|from| from != target);
+    let _starts = from.as_deref().into_iter().chain([target])
+        .map(|sid| ActiveSessionLock::try_acquire_start(paths, sid, found.agent))
+        .collect::<Result<Vec<_>>>().context("an agent is starting in one of these sessions")?;
+    if let Some(from) = from {
+        let running = running(&from)?;
+        refuse_native(store, &running, found.agent, native)?;
+        if launch::running_agents(paths, &from).contains(&found.agent) {
+            bail!("{} still runs this session; stop it first", found.agent.name());
+        }
+        refuse(&running.into_iter().filter(|r| r.crew.is_some() || r.agent == found.agent).collect::<Vec<_>>(), &from)?;
+    }
+    store.attach_segment(segment, target)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -491,6 +529,41 @@ pub(crate) mod tests {
         let (store, dir) = (Store::open_in_memory().unwrap(), root.path().join("hosts"));
         put(&dir, &HostInfo { kind: HostKind::Crew, ..info("c1", Some("elsewhere"), AgentKind::Claude, root.path()) });
         assert!(collect(&store, Some(&dir), None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_segment_its_agent_runs_does_not_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, hosts) = (Paths::with_home(tmp.path()), tmp.path().join("hosts"));
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let from = native(&store, AgentKind::Claude, "live", tmp.path(), 100);
+        let target = store.create_session("target", "/w", "frag").unwrap();
+        let go = || move_segment(&store, &paths, "claude:live", &target, |sid| before_move(&store, sid, Some(&hosts), None, 0));
+        put(&hosts, &info("h1", Some(&from), AgentKind::Claude, tmp.path()));
+        assert_eq!(go().unwrap_err().to_string(), "Claude still runs this session; stop it first");
+        std::fs::remove_file(hosts.join("h1.json")).unwrap();
+        let held = ActiveSessionLock::try_acquire_agent(&paths, &from, AgentKind::Claude).unwrap();
+        assert!(go().is_err());
+        drop(held);
+        // Another agent of the session holds nothing of it, and a start in the target does.
+        put(&hosts, &info("h2", Some(&from), AgentKind::Codex, tmp.path()));
+        let start = ActiveSessionLock::try_acquire_start(&paths, &target, AgentKind::Claude).unwrap();
+        assert_eq!(go().unwrap_err().to_string(), "an agent is starting in one of these sessions");
+        drop(start);
+        go().unwrap();
+        assert_eq!(store.segment("claude:live").unwrap().unwrap().session_id, Some(target.clone()));
+        // Moved before frag looked at that: the files stay while the agent has them, by its native session or its link.
+        store.conn.execute("INSERT INTO agent_links(link, session_id, agent, native_id, created_at) VALUES('l1', ?1, 'claude', 'live', 0)", [&target]).unwrap();
+        for host in [HostInfo { native: Some("live".into()), ..info("h3", Some("gone"), AgentKind::Claude, tmp.path()) },
+            HostInfo { link: Some("l1".into()), ..info("h3", Some("gone"), AgentKind::Claude, tmp.path()) }] {
+            put(&hosts, &host);
+            let running = collect(&store, Some(&hosts), None).unwrap();
+            refuse(&running, &target).unwrap();
+            let shown = crate::trash::native_files(&store, &target).unwrap();
+            let err = crate::trash::trash_native(&store, &paths, &target, &shown, || Ok(running)).unwrap_err();
+            assert_eq!(err.to_string(), "Claude still runs this session; stop it first");
+        }
     }
 
     fn sessions(store: &Store, dir: &Path) -> Vec<Option<String>> {

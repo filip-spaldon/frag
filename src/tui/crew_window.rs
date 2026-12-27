@@ -60,8 +60,6 @@ const RULED: usize = 12;
 const AIR: u16 = 16;
 /// The mode is chosen by going through the list: only one that rests this long is meant.
 const MODE_RESTS: Duration = Duration::from_millis(700);
-/// A card is in sight this long before an answer counts.
-const CARD_RESTS: Duration = Duration::from_millis(300);
 /// Between two looks at the branch.
 const GIT: Duration = Duration::from_secs(2);
 
@@ -113,9 +111,7 @@ pub struct CrewWindow {
     items: Vec<(Item, Range<usize>)>,
     rows: usize,
     height: usize,
-    /// The card in sight, and since when.
     card: crew_card::Seen,
-    card_since: Instant,
     rows_made: crew_talk::Cache,
     /// The turns whose line "How it went" is unfolded, by their id.
     unfolded: BTreeSet<i64>,
@@ -287,7 +283,6 @@ impl CrewWindow {
 
     /// Notes the card that is in sight now. None: nothing shows it, or something covers it.
     fn shows(&mut self, card: Option<i64>) {
-        if self.card.id() != card { self.card_since = Instant::now(); }
         self.card.shows(card);
     }
 
@@ -309,11 +304,10 @@ impl CrewWindow {
     /// What a digit says to the card with this number. Only the one the user has seen for a moment gets an answer.
     fn answer(&self, id: i64, digit: char, press: Press) -> Option<Answer> {
         // A digit of a text that is pasted as keys, or one that was pressed before the user could read the card, says nothing.
-        let read = press.since.unwrap_or_else(Instant::now).saturating_duration_since(self.card_since) >= CARD_RESTS;
-        if !press.alone || !read { return None; }
+        if !press.alone { return None; }
         if self.refusing.is_some() || self.mode.is_some() || self.mode_picker.is_some() { return None; }
         let (_, _, card) = self.asks().filter(|(asks, ..)| *asks == id)?;
-        crew_card::answer(&self.card, id, card, digit)
+        crew_card::answer(&self.card, id, card, digit, press.since.unwrap_or_else(Instant::now))
     }
 
     /// The commands and skills the Coordinator's agent tells of, while it runs.
@@ -686,7 +680,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), card_since: Instant::now(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: Default::default(), _shown: shown,
             };
             window.read(store, self.hosts.as_deref())?;

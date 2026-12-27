@@ -135,6 +135,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - Moving the last part of a crew's session elsewhere (`m`, `frag attach`) no longer deletes the crew: it is refused, and so is moving a session whose agent runs.
 - A question of a role is answered only by a key or click that is meant for it: not by a text a phone pastes as keys, by a key pressed before the question was in sight, or
   while a list or dialog covers it. Bypass goes on only with its own `enter`.
+- Auto and Ask no longer let through commands that hid what they do: outputs of `uniq` and the like, options made by the shell, `git` in a foreign repository that starts programs,
+  `gh api` with fields, a yes for a pull request of another repository. Reading a login (`.env`, keys, `secrets.json`) always asks, also in the project; `.env.example` does not.
+- A yes until the crew ends covers only the folder that stood on the card, and a request of Codex for more rights says which.
 - A refused `/schedule`, `/loop` or `/goal` stands in the line again. `x` on a timer, a click on a role, and `p` in the details act only on what was chosen.
 - `R` no longer holds the window up. The native delete shows all its files before it takes a `yes`.
 - Notes: two writers at once keep both notes, archiving by a path finds exactly that note, a model replaces only notes of its project that it was shown, and secrets in notes

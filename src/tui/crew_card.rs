@@ -40,7 +40,8 @@ impl Seen {
         class
     }
 
-    fn ready(&self, id: i64) -> bool { self.card.is_some_and(|(shown, since)| shown == id && since.elapsed() >= TOO_SOON) }
+    /// Whether the user could read the card when the key came, at `pressed`.
+    fn ready(&self, id: i64, pressed: Instant) -> bool { self.card.is_some_and(|(shown, since)| shown == id && pressed.saturating_duration_since(since) >= TOO_SOON) }
 }
 
 pub(super) enum Answer {
@@ -50,8 +51,8 @@ pub(super) enum Answer {
 }
 
 /// What a key says to a card. None: it is text.
-pub(super) fn answer(seen: &Seen, id: i64, card: &Card, c: char) -> Option<Answer> {
-    if !seen.ready(id) { return None; }
+pub(super) fn answer(seen: &Seen, id: i64, card: &Card, c: char, pressed: Instant) -> Option<Answer> {
+    if !seen.ready(id, pressed) { return None; }
     let allow = |scope| Some(Answer::Send(Command::Decide { request: id, decision: Decision::Allow, scope }));
     let choose = |decision| Some(Answer::Send(Command::Decide { request: id, decision, scope: Scope::Once }));
     match (c, card) {

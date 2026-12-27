@@ -1792,9 +1792,10 @@ Every running item is one host process of its own (`src/host/`), detached from t
   - **`auto` asks as little as it can** (`policy::in_auto`, `runner/requests.rs`). The same rules hold for every agent and for the roles that write and
     that test. What the table allows runs. Each other request gets one of these:
     - *Free*: it only reads or shows (`only_shows`: a list of programs and options that change nothing, files that are no login, wherever they
-      lie). It runs, for a role that only reads too. So do a search on the web and a request that only names a public page (`outside::only_asks`,
+      lie). It runs, for a role that only reads too. Options are read as the program reads them (`-if` of `gh api` holds `-f`), an operand that a reader writes to
+      (`uniq a b`) is a write, and so do a value that the shell would run again (`$((x))`, `${x@P}`) and a repository that is not the project's own and starts programs. So do a search on the web and a request that only names a public page (`outside::only_asks`,
       `plain_get` for `curl`): `https`, a public name of a host, no port, login, query or data, no variable in the line, no file written, and no word in it that is long and
-      mixed enough to be a key. Known limit: `curl -L` goes where the page sends it. A word that only the shell knows (`$(…)`) can be an option, so a
+      mixed enough to be a key. Known limit: `curl -L` goes where the page sends it. A word that only the shell knows (`$(…)`, in any part of a word that can begin with `-`) can be an option, so a
       program with options that write is not free with one. The name of a host alone, as the sandbox of Codex gives it, is none of these. Also free: `--help` and `--version` of
       installed programs, `agy changelog`, `objdump` and `readelf`. The skills and notes of the user are among it, with every spelling of their paths.
     - *Ordinary*: nothing of the list below is in it. Claude's own check decides, or the sandbox of Codex. For Agy, and for a Codex command that
@@ -1820,6 +1821,11 @@ Every running item is one host process of its own (`src/host/`), detached from t
   - **Refused, not asked**: the role gets the reason and is told to find a safer way or to go on without it. The same action is not judged twice in a turn.
     After 3 refusals in a row, or 20 in a turn, the user gets the card; their answer starts the count again and forgets what was refused.
     Known limit: a script of the project that reads a login or writes to a protected place counts as code of the project. A role that only reads never makes a card.
+  - **A login that is named is a card in every mode but bypass** (`danger::login`), also in the project, in the history of git (`git show :.env`) and through a link or a
+    pattern, each time and without a lasting yes: `.env` and its kinds, private keys, `credentials.json`, `secrets.*`, `.npmrc`, `.netrc`, `/proc/*/environ` and the like. Not for
+    `.pub`, `.example`, `.sample`, `.template`, `.dist` and `.schema`, for names that only sound so in the project (`tokens.json`, `locales/en/password.json`), and for output
+    that shows no contents (`wc`, `diff -q`, `grep -c`, `-l`). A search through the project asks only when it reads hidden or ignored files, looks for such words or shows nearly
+    every line, and a login really lies there; `rg` and a search for ordinary words stay free. Known limit: `grep -rn DATABASE .` can show a line of `.env`.
   - **In the other modes** `Unclear`, `Outside`, `Protected` and `Sensitive` are cards. A role that only reads may look around in `bypass` as in `auto`:
     a `Look` or `ReadOutside` that is a file read, or a line of only the programs in `only_looks` (`ls`, `cat`, `grep`, `ps`, …),
     which no file of a project can turn into something else.
@@ -1839,18 +1845,24 @@ Every running item is one host process of its own (`src/host/`), detached from t
     it or its folder. The time a question waits does not count, nor a command that only looks, a subagent, or one of more than 15 minutes. Every other
     `rm -r` is on the list.
   - **Code of others**: in `auto` a line that brings the code of a pull request here (`git fetch … pull/N/head`, `gh pr checkout`, `gh pr diff | git apply`), or
-    fetches from an address instead of a remote, needs the user's words or a card that says so, for every agent, once for each pull request in a turn. Later commands may run that code, and
+    fetches from an address instead of a remote, needs the user's words or a card that says so, for every agent, once for each pull request in a turn: the same number of the same repository or remote. Where
+    the line does not say for sure which that is, it is asked again. Later commands may run that code, and
     no check can tell who wrote it. Reading a pull request (`gh pr diff`, `view`) asks nothing.
   - **Reading outside**: a search counts with all it can find (at most 20,000 entries are looked at); one that could reach a login file is
-    a card. Git shows another repository without a question only if its settings, hooks and inner repositories start nothing.
+    a card. Git shows another repository, also one inside the project, without a question only if its settings, hooks and inner repositories start nothing.
   - **Local work** (`Local`, `src/crew/policy/local.rs`), allowed only in `auto`: a new branch from where the project stands, `chmod +x` of project files, a look
     beside project work. Changing the branch, `git stash`, reading with `gh` (`view`, `list`, `diff`, `search`, `api` without a method or fields; with known options only, also in a loop over numbers or in `$(…)`, but not in a script), and `rm -r` of a folder that `.gitignore` names and git
     does not track go to Claude's own check, with Agy to the judge. Messages of `git commit|tag|merge`
     are no commands, if the whole line is plain git work that cannot run them.
-  - **Budget**: a request has one budget of steps, bytes and folder entries. Once it is spent, or nested too deep, it is `Protected`.
+  - **Budget**: a request has one budget of steps, bytes and folder entries. Once it is spent, or nested too deep, it is `Protected`. Variables put in their place count
+    before they take memory.
   - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git`, `.claude`, `.codex`,
     `.gemini`, `.agents` and `.mcp.json` inside the project are `Protected`: a card for each, without a lasting grant for
     the folder or for a command that names such a file. The rule holds where a stored grant is used as well. Reading them stays free.
+  - **A yes for the crew** (`Grant`) is made when the card opens, for the real folder, which the card names when the path leads elsewhere; when it is another at the
+    answer, that yes is refused. It counts, and the card closes, once the agent has the answer: for Claude that is its `can_use_tool` after the hook.
+  - **More rights for Codex** (`item/permissions/requestApproval`): the card names the network and every folder, and that they hold for the rest of the turn. A request
+    with something frag cannot name is refused without a card.
   - **Closed places** (`fs_safe::closed_places`) count as outside whatever the project is, for reads, edits and
     commands: the private places and `~/.agents`, and files that start programs by themselves (`.bashrc`,
     `.bash_profile`, `.profile`, `.zshrc`, `.zshenv`, `~/.config/fish`, `~/.config/autostart`, `~/.config/systemd`,

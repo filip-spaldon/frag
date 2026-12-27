@@ -114,6 +114,10 @@ pub(super) struct ClaudeDriver {
     active: bool,
     /// The turn belongs to a text of frag, whose result is still to come.
     asked: bool,
+    /// What the running turn got besides, by the ids Claude repeats once it has read it.
+    added: VecDeque<String>,
+    /// The answer of a turn that ended before it had read all of that.
+    first: String,
     /// A turn Claude had begun itself came first. Until then the one for frag's text has to begin.
     begins: Option<Instant>,
     interrupting: bool,
@@ -182,7 +186,7 @@ impl ClaudeDriver {
             child, _files: Vec::new(), cwd: role.cwd.to_owned(), native_id,
             access: role.def.access, native_mode: role_mode(role.mode, role.def.access), planned: role.mode == Mode::Plan,
             resume_prompt: role.resume.filter(|_| !role.prompt.is_empty()).map(|_| role.prompt.to_owned()),
-            active: false, asked: false, begins: None, interrupting: false, usage: role.resume.is_none().then(Tokens::default), helpers: BTreeMap::new(), limit: None, events: VecDeque::new(),
+            active: false, asked: false, added: VecDeque::new(), first: String::new(), begins: None, interrupting: false, usage: role.resume.is_none().then(Tokens::default), helpers: BTreeMap::new(), limit: None, events: VecDeque::new(),
             pending: BTreeMap::new(), seen_requests: VecDeque::new(), seen_responses: VecDeque::new(),
             unanswered: VecDeque::new(),
             hooks: BTreeMap::new(), tools: BTreeMap::new(), passed: BTreeMap::new(), refused: VecDeque::new(),
@@ -295,6 +299,11 @@ impl ClaudeDriver {
                 if self.unanswered.iter().any(|given_up| given_up == id) { return Ok(()); }
                 let why = if self.seen_responses.iter().any(|previous| previous == id) { "duplicate" } else { "unexpected" };
                 self.protocol(format!("{why} Claude control response"));
+            }
+            Some("user") if frame["isReplay"] == true => {
+                let Some(at) = self.added.iter().position(|id| frame["uuid"] == id.as_str()) else { return Ok(()) };
+                self.added.remove(at);
+                self.events.push_back(DriverEvent::Added(true));
             }
             Some("assistant" | "user") => self.message(frame),
             Some("rate_limit_event") => {
@@ -762,6 +771,14 @@ impl ClaudeDriver {
                 return;
             }
         }
+        // It came too late for this turn, so Claude goes on with one for it.
+        if !self.added.is_empty() && !self.interrupting && frame["is_error"] != true {
+            self.begins = Some(Instant::now() + OWN_TURN);
+            self.first.push_str(strings(&frame["result"]));
+            self.first.push_str("\n\n");
+            return;
+        }
+        self.events.extend(std::mem::take(&mut self.added).into_iter().map(|_| DriverEvent::Added(false)));
         self.active = false;
         if by_task && !self.asked { self.events.push_back(DriverEvent::WokenByTask); }
         self.asked = false;
@@ -771,6 +788,7 @@ impl ClaudeDriver {
             rows(&frame["errors"]).filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
         });
         let limit = self.limit.take();
+        let first = std::mem::take(&mut self.first);
         if frame["is_error"] == true && !self.interrupting {
             if limit.is_some() || limits::limited(&text) {
                 self.events.push_back(DriverEvent::RateLimited { resets_at: limit.flatten() });
@@ -780,8 +798,20 @@ impl ClaudeDriver {
             }
         }
         let cut = std::mem::take(&mut self.interrupting) || frame["is_error"] == true;
+        let text = if cut { text } else { format!("{first}{text}").trim().to_owned() };
         self.events.push_back(DriverEvent::TurnDone { text, refused: false, cut });
     }
+}
+
+/// A text with its images, as Claude takes them.
+fn content(text: &str, images: &[PathBuf]) -> Result<Value> {
+    if images.is_empty() { return Ok(json!(text)); }
+    let mut blocks = vec![json!({"type":"text","text":text})];
+    for image in images {
+        let (mime, data) = images::data(image)?;
+        blocks.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
+    }
+    Ok(json!(blocks))
 }
 
 fn remember(ids: &mut VecDeque<String>, id: &str) -> bool {
@@ -858,19 +888,19 @@ fn tool_kind(name: &str, input: &Value, cwd: &Path) -> OwnedKind {
 
 impl Driver for ClaudeDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
-        let text = prefaced([self.resume_prompt.as_deref().unwrap_or_default(), ""], &turn.text);
-        let mut content = json!(text);
-        if !turn.images.is_empty() {
-            let mut blocks = vec![json!({"type":"text","text":text})];
-            for image in &turn.images {
-                let (mime, data) = images::data(image)?;
-                blocks.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
-            }
-            content = json!(blocks);
-        }
-        self.write_turn(content)?;
+        self.write_turn(content(&prefaced([self.resume_prompt.as_deref().unwrap_or_default(), ""], &turn.text), &turn.images)?)?;
         self.resume_prompt = None;
         Ok(())
+    }
+
+    fn add(&mut self, more: &TurnInput) -> Result<bool> {
+        // Between two turns it would begin one of its own.
+        if !self.active || self.interrupting || self.begins.is_some() || self.added.len() >= MAX_PENDING { return Ok(false); }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.child.send(&json!({"type":"user","message":{"role":"user","content":content(&more.text, &more.images)?},
+            "session_id":"","parent_tool_use_id":null,"uuid":id}))?;
+        self.added.push_back(id);
+        Ok(true)
     }
 
     fn interrupt(&mut self) -> Result<()> {
@@ -1004,9 +1034,11 @@ impl Driver for ClaudeDriver {
         }
         if self.begins.take_if(|until| *until <= now).is_some() {
             self.child.set_deadline(None);
+            self.first.clear();
             self.active = false;
             self.asked = false;
             self.interrupting = false;
+            self.events.extend(std::mem::take(&mut self.added).into_iter().map(|_| DriverEvent::Added(false)));
             self.events.push_back(DriverEvent::ProtocolError("Claude ended a turn of its own and did not begin the one it was given".into()));
             self.events.push_back(DriverEvent::TurnDone { text: String::new(), refused: false, cut: true });
         }

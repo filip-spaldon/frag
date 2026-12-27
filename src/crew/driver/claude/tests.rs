@@ -212,6 +212,53 @@ fn a_result_ends_a_turn_once() {
         [DriverEvent::TurnStarted, DriverEvent::TurnDone { .. }, DriverEvent::ProtocolError(_)]));
 }
 
+/// The driver's own words for what `add` gave, as Claude repeats them.
+fn replayed(driver: &mut ClaudeDriver) -> Value {
+    match driver.child.read_until(Instant::now() + CONTROL_TIMEOUT) {
+        Some(Item::Json(mut frame)) => { frame["isReplay"] = json!(true); frame }
+        _ => panic!("nothing was sent"),
+    }
+}
+
+#[test]
+fn more_for_a_turn_is_read_in_it_or_in_one_right_after() {
+    let result = |text: &str| json!({"type":"result","subtype":"success","result":text});
+    let ends = |driver: &ClaudeDriver| driver.events.iter().filter_map(|event| match event {
+        DriverEvent::TurnDone { text, .. } => Some(format!("done {text}")),
+        DriverEvent::Added(has) => Some(format!("added {has}")),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let mut driver = echo();
+    assert!(!driver.add(&"no turn".into()).unwrap());
+    driver.send("go".into()).unwrap();
+    replayed(&mut driver);
+    assert!(driver.add(&"in green".into()).unwrap());
+    let more = replayed(&mut driver);
+    assert_eq!((&more["type"], &more["message"]["content"]), (&json!("user"), &json!("in green")));
+    driver.frame(&more).unwrap();
+    driver.frame(&result("Green.")).unwrap();
+    assert_eq!(ends(&driver), ["added true", "done Green."]);
+    // Too late for the turn: Claude ends it and begins one for what it got.
+    driver.events.clear();
+    driver.send("go".into()).unwrap();
+    replayed(&mut driver);
+    driver.add(&"in red".into()).unwrap();
+    let more = replayed(&mut driver);
+    driver.frame(&result("Green.")).unwrap();
+    assert!(ends(&driver).is_empty() && !driver.add(&"again".into()).unwrap());
+    driver.frame(&more).unwrap();
+    driver.frame(&json!({"type":"assistant","message":{"content":[{"type":"text","text":"Red."}]}})).unwrap();
+    driver.frame(&result("Red.")).unwrap();
+    assert_eq!(ends(&driver), ["added true", "done Green.\n\nRed."]);
+    // A turn that breaks takes it along.
+    driver.events.clear();
+    driver.send("go".into()).unwrap();
+    driver.add(&"in blue".into()).unwrap();
+    driver.frame(&json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"broken"})).unwrap();
+    assert_eq!(ends(&driver)[0], "added false");
+    assert!(!driver.active);
+}
+
 #[test]
 fn a_role_never_follows_another_session() {
     let mut driver = parser();
@@ -244,7 +291,7 @@ fn lean_role_starts_without_foreign_servers_and_plugins() {
         let files = role_files(&mut command, &role, &servers, &paths).unwrap();
         let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
         let mut expected = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--permission-prompts", "host", "--permission-prompt-tool", "stdio", "--thinking-display", "summarized", "--permission-mode", "manual"];
+            "--permission-prompts", "host", "--permission-prompt-tool", "stdio", "--replay-user-messages", "--thinking-display", "summarized", "--permission-mode", "manual"];
         expected.extend(resume.iter().flat_map(|id| ["--resume", id]));
         expected.extend(["--strict-mcp-config", "--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Task,Agent"]);
         // Other users can read arguments: what is private stands in files only.

@@ -69,7 +69,8 @@ pub fn drop_unused(conn: &rusqlite::Connection, session: &str, copies: impl Into
     for copy in copies {
         let Some(name) = copy.file_name().and_then(|name| name.to_str()) else { continue };
         let used = conn.query_row("SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND instr(payload_json,?2))
-            OR EXISTS(SELECT 1 FROM crew_inbox WHERE session_id=?1 AND instr(payload_json,?2))", [session, name], |row| row.get(0));
+            OR EXISTS(SELECT 1 FROM crew_inbox WHERE session_id=?1 AND instr(payload_json,?2))
+            OR EXISTS(SELECT 1 FROM crews WHERE session_id=?1 AND instr(runtime_json,?2))", [session, name], |row| row.get(0));
         if used.is_ok_and(|used: bool| !used) { let _ = fs::remove_file(copy); }
     }
 }

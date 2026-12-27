@@ -12,7 +12,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 /// Characters of the Coordinator's prompt; the jobs of the roles are cut to fit.
-const LEAD: usize = 1_950;
+const LEAD: usize = 2_040;
 /// Files outside git that a check is told, the newest ones.
 const FILES: usize = 20;
 /// Characters of the user's message in a job.
@@ -58,7 +58,8 @@ fn coordinator(crew: &CrewDef, role: &RoleDef) -> String {
         }
         text.push_str("\nA role sees the user's message and your instruction, not this conversation. Jobs run after your turn, one after \
             another, so give no answer yet: all results come to you in one message. Do not retell them: say what came out of it.\n\
-            When the user writes while jobs wait, they go on only after crew_run or crew_continue.\n");
+            When the user writes while jobs wait, they go on only after crew_run or crew_continue.\n\
+            Put a part of a message that has nothing to do with the rest behind it with crew_later.\n");
         if role.subagents {
             let _ = writeln!(text, "{SUBAGENTS}");
         }
@@ -198,7 +199,7 @@ mod tests {
         for crew in [CrewDef::built_in(), largest()] {
             for (name, def) in &crew.roles {
                 let text = prompt(&crew, name, def);
-                let (most, sentences) = if name == COORDINATOR { (1_950, LEADS.to_vec()) } else { (1_020, vec![HONEST]) };
+                let (most, sentences) = if name == COORDINATOR { (2_040, LEADS.to_vec()) } else { (1_020, vec![HONEST]) };
                 assert!(text.chars().count() <= most, "{name}: {} characters", text.chars().count());
                 assert_eq!(text.matches("Never run sudo").count(), 1, "{name}: {text}");
                 for sentence in [ALL, NOTES, DELEGATES].into_iter().chain(sentences) {

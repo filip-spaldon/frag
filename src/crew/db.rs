@@ -423,9 +423,20 @@ pub fn open_turns(conn: &Connection, session: &str) -> Result<Vec<Event>> {
     Ok(query.query_map([session], read_event)?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Writes down that a turn, and what comes of it, is also about this message: the text of the turn for whoever has to go on
+/// with it, the message for its job and for the jobs the Coordinator still gives.
+pub(super) fn add_message(conn: &Connection, session: &str, turn: i64, job: Option<JobId>, text: &str) -> Result<()> {
+    conn.execute("UPDATE crew_events SET text=text||char(10,10)||?2 WHERE id=?1", params![turn, text])?;
+    conn.execute("UPDATE crew_events SET payload_json=json_set(payload_json,'$.message',json_extract(payload_json,'$.message')||char(10,10)||?4)
+        WHERE session_id=?1 AND json_type(payload_json,'$.message')='text' AND (id=?2 OR kind='job' AND task_id=?3
+            OR id=(SELECT MAX(id) FROM crew_events WHERE session_id=?1 AND kind='turn' AND json_extract(payload_json,'$.takes')))",
+        params![session, turn, job, text])?;
+    Ok(())
+}
+
 /// The user's messages that no turn has taken and Stop has not dropped.
 pub fn waiting_messages(conn: &Connection, session: &str) -> Result<Vec<Event>> {
-    let mut query = conn.prepare_cached(&format!("{EVENT} e WHERE session_id=?1 AND kind='user'
+    let mut query = conn.prepare_cached(&format!("{EVENT} e WHERE session_id=?1 AND kind='user' AND json_extract(payload_json,'$.added') IS NULL
         AND id > COALESCE((SELECT MAX(json_extract(e.payload_json,'$.takes')) FROM crew_events e WHERE session_id=?1 AND kind='turn' AND {SENT}), 0)
         AND NOT EXISTS (SELECT 1 FROM crew_events d WHERE d.session_id=?1 AND d.kind='not_sent' AND d.parent_id=e.id) ORDER BY id"))?;
     Ok(query.query_map([session], read_event)?.collect::<rusqlite::Result<_>>()?)
@@ -755,11 +766,27 @@ pub enum Command {
     Goal(Option<String>),
     /// Sends a message or runs a command at its time.
     Later(Box<super::later::Timer>),
+    /// Puts a message behind the work and all that waits.
+    Next { text: String, #[serde(default)] images: Vec<PathBuf>, #[serde(default)] numbers: Vec<usize> },
+    /// Changes what waits.
+    Queue(Queued),
     /// Takes back the timer with this number.
     DropLater { made: i64 },
     /// Changes a role, or turns it off.
     SetRole { name: String, role: Option<RoleDef> },
     Finish,
+}
+
+/// What the user does with a task of the queue, by its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Queued {
+    /// It belongs to the present work after all.
+    Add(i64),
+    Drop(i64),
+    Shift { id: i64, up: bool },
+    /// The queue goes on after a stop or a failure.
+    Go,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -839,15 +866,20 @@ pub fn last_call(conn: &Connection, session: &str) -> Result<i64> {
 }
 
 /// The images of a message with the numbers it gives them.
-pub fn numbered_images(event: &Event) -> Vec<(usize, PathBuf)> {
-    super::images::numbered(&event.text, &images(event), &image_numbers(event))
-}
+pub fn numbered_images(event: &Event) -> Vec<(usize, PathBuf)> { images_of(&event.payload, &event.text) }
 
-pub fn image_numbers(event: &Event) -> Vec<usize> {
-    event.payload["numbers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|n| n.try_into().ok()).collect()
+/// The images `info` names for a message, with the numbers its text gives them.
+pub fn images_of(info: &Value, text: &str) -> Vec<(usize, PathBuf)> { super::images::numbered(text, &paths_in(info), &numbers_in(info)) }
+
+pub fn image_numbers(event: &Event) -> Vec<usize> { numbers_in(&event.payload) }
+
+pub fn numbers_in(info: &Value) -> Vec<usize> {
+    info["numbers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|n| n.try_into().ok()).collect()
 }
 
 /// Where the images of a message lie.
-pub fn images(event: &Event) -> Vec<PathBuf> {
-    event.payload["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|path| Path::new(path).to_owned()).collect()
+pub fn images(event: &Event) -> Vec<PathBuf> { paths_in(&event.payload) }
+
+pub fn paths_in(info: &Value) -> Vec<PathBuf> {
+    info["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|path| Path::new(path).to_owned()).collect()
 }

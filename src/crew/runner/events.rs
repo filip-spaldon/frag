@@ -232,6 +232,7 @@ impl Runner {
                     self.event(Entry::new(Kind::Notice, &text))?;
                 }
             }
+            DriverEvent::Added(has) => self.added(role, has)?,
             DriverEvent::Ready { .. } | DriverEvent::TurnStarted => {}
         }
         if let Some(turn) = &mut self.live(role).turn { turn.silent = 0; }

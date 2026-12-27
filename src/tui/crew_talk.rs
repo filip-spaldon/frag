@@ -39,6 +39,8 @@ pub(super) enum Item {
     Open(JobId),
     /// Something in the background, by its place among the crew's tasks.
     Task(usize),
+    /// A task of the queue, by its number.
+    Next(i64),
 }
 
 #[derive(Clone)]
@@ -220,6 +222,12 @@ impl Rows<'_> {
             self.add(Some(Item::Message(message.id)), rest);
             self.images(None, &message.images);
             if let Some(comes) = &message.comes { self.add(None, [Line::styled(format!("  came at its time: {comes}"), dim())]); }
+            if let Some(role) = &message.added {
+                let who = if role == crate::crew::def::COORDINATOR { String::new() } else { format!(": {}", role_name(role)) };
+                self.add(None, [Line::styled(format!("  └ added to the current work{who}"), dim())]);
+            }
+            if message.split { self.add(None, [Line::styled("  └ a part of an earlier message", dim())]); }
+            if let Some(at) = message.written { self.add(None, [Line::styled(format!("  └ waited since {}", time_of(at)), dim())]); }
             if message.dropped { self.add(None, [Line::styled("  not sent: the crew was stopped", dim())]); }
         }
         let skills = turn.skills().into_iter().map(|(name, role)| {
@@ -470,7 +478,10 @@ pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl I
         rows.rows.extend(made);
     }
     let last = view.turns.last().and_then(|turn| turn.messages.last()).map(|message| message.text.as_str());
-    for (text, images) in waiting.filter(|(text, _)| Some(*text) != last) {
+    // The crew has it, but the window does not know yet that the command is done.
+    let known = |text: &str| view.queue.arrived.iter().any(|arrived| arrived.task.text == text) || view.queue.tasks.iter().any(|task| task.text == text);
+    rows.arrived();
+    for (text, images) in waiting.filter(|(text, _)| Some(*text) != last && !known(text)) {
         rows.gap();
         rows.add(None, yours(text, dim(), width, MESSAGE, ""));
         rows.images(None, &images);
@@ -482,5 +493,6 @@ pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl I
     }
     rows.tasks(alive);
     rows.state(word);
+    rows.next_tasks();
     rows.rows
 }

@@ -16,7 +16,7 @@ use serde_json::json;
 const STOPPED: &str = "the user stopped the crew";
 
 /// Lets a model think in a thread of its own. The agents are read on meanwhile.
-fn aside(think: impl FnOnce() + Send + 'static) {
+pub(super) fn aside(think: impl FnOnce() + Send + 'static) {
     #[cfg(test)]
     think();
     #[cfg(not(test))]

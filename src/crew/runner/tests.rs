@@ -18,6 +18,7 @@ mod cli;
 mod host;
 mod later;
 mod permissions;
+mod queue;
 mod quota;
 mod restart;
 mod roles;

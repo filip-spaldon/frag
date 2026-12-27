@@ -22,10 +22,13 @@ pub(super) struct Draft {
 impl Draft {
     /// What the user typed of a command, if anything. `typed`: the line of a slash command.
     fn of(command: Command, typed: Option<String>) -> Option<Self> {
+        // The images are in the command alone.
+        let typed = typed.filter(|_| !matches!(&command, Command::Next { images, .. } if !images.is_empty()));
         if let Some(text) = typed { return Some(Self { text, ..Self::default() }); }
         match command {
             Command::Message(text) => Some(Self { literal: text.starts_with('/'), text, ..Self::default() }),
             Command::Images { text, images, numbers } => Some(Self { literal: text.starts_with('/'), images: numbered(&text, &images, &numbers).into_iter().collect(), text, ..Self::default() }),
+            Command::Next { text, images, numbers } => Some(Self { images: numbered(&text, &images, &numbers).into_iter().collect(), text: format!("/next {text}"), ..Self::default() }),
             Command::RunCommand { typed: Some(text), .. } => Some(Self { text, ..Self::default() }),
             Command::Decide { request, decision: Decision::Deny { reason }, .. } if !reason.is_empty() => Some(Self { text: reason, refuses: Some(request), ..Self::default() }),
             _ => None,

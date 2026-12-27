@@ -43,6 +43,8 @@ pub enum Call {
     },
     #[serde(rename = "crew_goal")]
     Goal { status: GoalStatus, why: String },
+    #[serde(rename = "crew_later")]
+    Later { task: String },
     #[serde(rename = "crew_report")]
     Report(Report),
     #[serde(rename = "crew_diff")]
@@ -102,6 +104,9 @@ pub fn tools(role: &str) -> Value {
                 "job": {"type": "integer", "description": "Its number in the list of waiting jobs"},
             })),
             ask("Ask the user what only they can decide, once, then end your turn. The answer is their next message."),
+            tool("crew_later", "Put a part of the user's message that has nothing to do with the rest behind this work. You get it later as a message of its own.", &["task"], json!({
+                "task": {"type": "string", "description": "That part in the user's words, with all it needs to be understood alone"},
+            })),
             tool("crew_goal", "Only for a goal the user has set: it is met, or it cannot go on without them.", &["status", "why"], json!({
                 "status": {"type": "string", "enum": ["met", "blocked"]},
                 "why": {"type": "string", "description": "What shows it, or what the user has to do", "maxLength": QUESTION},
@@ -247,6 +252,16 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<
                 GoalStatus::Blocked => "The goal waits for the user. End your turn, and say what they have to do.",
             }
         }
+        Call::Later { task } => {
+            filled("task", task)?;
+            // Else a task could put itself behind for ever.
+            let (takes, split): (bool, bool) = tx.query_row("SELECT json_extract(payload_json,'$.takes') IS NOT NULL, COALESCE(json_extract(payload_json,'$.split'),0)
+                FROM crew_events WHERE session_id=?1 AND id=?2", params![caller.session, turn.parse::<i64>().unwrap_or_default()], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?.unwrap_or_default();
+            ensure!(takes, "only a message the user has just sent can be divided");
+            ensure!(!split, "this is such a part already: do it now");
+            "It comes after this work. Do the rest now, and say in your answer in a few words that this part follows."
+        }
         Call::Report(report) => {
             filled("did", &report.did)?;
             if report.status != Outcome::Done {
@@ -354,7 +369,7 @@ mod tests {
         let names = |role: &str| -> Vec<String> {
             tools(role).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
         };
-        assert_eq!(names(COORDINATOR), ["crew_run", "crew_continue", "crew_cancel", "crew_ask", "crew_goal"]);
+        assert_eq!(names(COORDINATOR), ["crew_run", "crew_continue", "crew_cancel", "crew_ask", "crew_later", "crew_goal"]);
         for role in ["planner", "executor", "tester", "reviewer", "anything"] {
             assert_eq!(names(role), ["crew_report", "crew_ask", "crew_diff"]);
         }

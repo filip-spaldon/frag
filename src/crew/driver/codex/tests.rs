@@ -178,6 +178,26 @@ fn the_reason_of_a_decline_goes_to_its_own_turn_only() -> Result<()> {
 }
 
 #[test]
+fn more_for_a_turn_steers_it() -> Result<()> {
+    let mut idle = replay()?;
+    assert!(!idle.add(&"no turn".into())?);
+    let mut driver = working()?;
+    for (reply, has) in [(json!({"result":{"turnId":"turn"}}), true), (json!({"error":{"code":-32600,"message":"no active turn to steer"}}), false)] {
+        assert!(driver.add(&"in green".into())?);
+        let told = sent(&mut driver);
+        assert_eq!((&told["method"], &told["params"]["expectedTurnId"], &told["params"]["input"][0]["text"]), (&json!("turn/steer"), &json!("turn"), &json!("in green")));
+        let mut reply = reply;
+        reply["id"] = told["id"].clone();
+        driver.frame(reply)?;
+        assert!(matches!(driver.events.pop_back(), Some(DriverEvent::Added(taken)) if taken == has));
+        assert!(driver.events.is_empty());
+    }
+    driver.interrupt()?;
+    assert!(!driver.add(&"too late".into())?);
+    Ok(())
+}
+
+#[test]
 fn child_end_withdraws_only_its_cards() -> Result<()> {
     let mut driver = working()?;
     driver.children.insert("child".into(), "helper".into());

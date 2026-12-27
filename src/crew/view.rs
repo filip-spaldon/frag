@@ -17,6 +17,12 @@ pub struct Message {
     pub dropped: bool,
     /// It came at its time: how often.
     pub comes: Option<String>,
+    /// It came in the middle of the work, and this role got it.
+    pub added: Option<String>,
+    /// When it was written, if it waited in the queue.
+    pub written: Option<i64>,
+    /// The Coordinator took it out of an earlier message.
+    pub split: bool,
 }
 
 /// What the crew did for one or more messages of the user, or by itself.
@@ -101,6 +107,8 @@ pub struct View {
     /// What the crew goes on with by itself.
     pub goal: Option<super::later::Goal>,
     pub timers: Vec<super::later::Timer>,
+    /// The tasks behind the work, and the messages whose place is not known yet.
+    pub queue: super::queue::Queue,
     /// The roles that only make room in their session now, by the event it began with.
     pub rooms: BTreeMap<i64, String>,
     /// The events of commands that ran tests.
@@ -113,7 +121,7 @@ pub struct View {
 impl View {
     pub fn open(store: &Store, session: &str) -> Result<Self> {
         let mut view = Self { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), queue: Default::default(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
         view.update(store, session)?;
         Ok(view)
     }
@@ -137,6 +145,7 @@ impl View {
         self.contexts = runtime.get("contexts").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
         self.goal = runtime.get("goal").and_then(|value| serde_json::from_value(value.clone()).ok());
         self.timers = runtime.get("timers").and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
+        self.queue = runtime.get("queue").and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
         self.off_roles = runtime.get("off_roles").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
         let seen = self.last;
         for event in db::events(conn, session, self.last)? {
@@ -217,8 +226,13 @@ impl View {
         }
         if event.kind == Kind::User {
             let comes = event.payload["comes"].as_str().map(str::to_owned);
-            let messages = vec![Message { id: event.id, at: event.at, images: db::numbered_images(&event), text: event.text, dropped: false, comes }];
-            return self.turns.push(Turn { messages, ..Turn::default() });
+            let added = event.payload["added"].as_str().map(str::to_owned);
+            // The model that finds the place of a message takes a moment, too.
+            let written = event.payload["written"].as_i64().filter(|at| event.at - at >= 60_000 && added.is_none());
+            let split = event.payload["split"] == true;
+            let message = Message { id: event.id, at: event.at, images: db::numbered_images(&event), text: event.text, dropped: false, comes, added, written, split };
+            if message.added.is_some() && let Some(turn) = self.turns.get_mut(self.now) { return turn.messages.push(message); }
+            return self.turns.push(Turn { messages: vec![message], ..Turn::default() });
         }
         if event.kind == Kind::NotSent {
             let dropped = self.turns.iter_mut().find(|turn| turn.messages.iter().any(|message| Some(message.id) == event.parent));
@@ -233,7 +247,7 @@ impl View {
                 self.take(last);
             } else if event.payload["own"] == true || event.payload["command"].is_object() {
                 let command = event.payload["command"].is_object();
-                let messages = command.then(|| Message { id: event.id, at: event.at, text: event.text.clone(), images: Vec::new(), dropped: false, comes: None }).into_iter().collect();
+                let messages = command.then(|| Message { id: event.id, at: event.at, text: event.text.clone(), images: Vec::new(), dropped: false, comes: None, added: None, written: None, split: false }).into_iter().collect();
                 self.now = self.turns.len();
                 self.turns.push(Turn { messages, taken: true, ..Turn::default() });
             }
@@ -271,7 +285,7 @@ mod tests {
 
     fn view(events: &[(i64, Kind, &str, Value)]) -> View {
         let mut view = View { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), queue: Default::default(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
         for (id, kind, text, payload) in events {
             let parent = payload["parent"].as_i64();
             view.add(Event { id: *id, at: 0, kind: *kind, role: Some(COORDINATOR.into()), job: payload["job"].as_i64(), parent,

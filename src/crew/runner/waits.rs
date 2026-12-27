@@ -216,6 +216,7 @@ impl Runner {
         }
         // The previous host cannot answer these requests.
         self.runtime.coordinator_commands = None;
+        for role in self.def.roles.keys().cloned().collect::<Vec<_>>() { self.not_added(&role); }
         self.recover_tasks()?;
         for (id, task) in self.flow.waits() {
             if task != quota_name(id) { self.flow.apply(Input::TaskEnded { task })?; }
@@ -270,6 +271,7 @@ impl Runner {
             self.flow.apply(Input::Notice(format!("The user stopped the crew. These jobs did not end:\n- {jobs}")))?;
         }
         self.halted = None;
+        self.runtime.queue.stop();
         self.stop_further()?;
         self.end_requests()
     }

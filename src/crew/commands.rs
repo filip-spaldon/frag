@@ -22,13 +22,14 @@ const MAX_DESCRIPTION: usize = 240;
 const MAX_WARNING: usize = 160;
 
 /// Frag's own crew commands (design §6.5).
-pub const FRAG_COMMANDS: [(&str, &str); 14] = [
+pub const FRAG_COMMANDS: [(&str, &str); 15] = [
     ("mode", "Change the crew's permission mode"),
     ("roles", "Show the crew's roles"),
     ("changes", "Show files changed by the crew"),
     ("usage", "Show the limits and the usage of every agent"),
     ("context", "Show how full the context of every role is, and make room"),
     ("compact", "Free the context of the Coordinator, of a ROLE or of all, by summing up what is in it"),
+    ("next", "Put TEXT behind the work as a task of its own"),
     ("goal", "Work until TEXT is done; without a text show the goal"),
     ("loop", "Repeat a message or a command: /loop 30m TEXT"),
     ("schedule", "Send a message or a command later: /schedule 18:00 TEXT"),
@@ -258,6 +259,10 @@ pub fn resolve(line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> {
                 _ => bail!("'{text}' cannot come later: only a message, a goal, /compact and the commands of the agent can"),
             };
             Ok(Resolved::Runner(Command::Later(Box::new(Timer { text: text.to_owned(), command, at, every, made: now }))))
+        }
+        "next" => {
+            ensure!(!args.is_empty(), "what is to come next? /next TEXT");
+            Ok(Resolved::Runner(Command::Next { text: args.to_owned(), images: Vec::new(), numbers: Vec::new() }))
         }
         "rename" => Ok(Resolved::Rename((!args.is_empty()).then(|| args.to_owned()))),
         "stop" => {
@@ -519,7 +524,7 @@ mod tests {
     fn slash_lists_frags_commands_and_those_of_the_agent() {
         let live = [command("grill-me", "Interview\n me"), skill("omarchy", "The desktop"), command("usage", "Agy's own"), command("team:lint", ""), command("review", "Agy's own")];
         let names = |prefix: &str, live: &[AgentCommand]| entries(prefix, live).into_iter().map(|entry| entry.name).collect::<Vec<_>>();
-        let frag = ["mode", "roles", "changes", "usage", "context", "compact", "goal", "loop", "schedule", "plan", "review", "init", "rename", "stop"];
+        let frag = ["mode", "roles", "changes", "usage", "context", "compact", "next", "goal", "loop", "schedule", "plan", "review", "init", "rename", "stop"];
         assert_eq!(names("/", &[]), frag);
         // A skill is not in it, and of two with one name frag's stays.
         assert_eq!(names("/", &live), [&frag[..], &["grill-me", "team:lint"]].concat());

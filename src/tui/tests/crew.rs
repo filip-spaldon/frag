@@ -2,11 +2,12 @@
 
 use super::*;
 use crate::crew::Tokens;
-use crate::crew::db::{Card, Command, Decision, Entry, JobState, Scope, Seen};
+use crate::crew::db::{Card, Command, Decision, Entry, JobState, Queued, Scope, Seen};
 use crate::crew::flow::NewJob;
 use crate::crew::policy::{OwnedKind, OwnedRequest};
 use crate::crew::record::{Recorder, RefMove};
 use crate::crew::report::{Outcome, Report};
+use crate::model::now_ms;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -1979,6 +1980,73 @@ fn usage_of_every_agent_opens_over_the_crew() {
     assert!(c.f.app.dialog.is_none() && matches!(c.f.app.screen, Screen::Crew(_)) && line(&c).is_empty());
 }
 
+fn queue(tasks: &[(i64, &str)], held: Value, arrived: Value) -> Value {
+    let task = |(id, text): &(i64, &str)| json!({"id": id, "text": text, "at": now_ms(), "info": {"images": []}});
+    json!({"queue": {"tasks": tasks.iter().map(task).collect::<Vec<_>>(), "held": held, "arrived": arrived, "last": 9}})
+}
+
+#[test]
+fn the_tasks_behind_the_work_stand_below_it() {
+    let mut c = crew();
+    c.asks("build it all");
+    crew_does(&mut c.f.app, &c.sid.clone(), db::State::Works);
+    let tasks = [(1, "write the docs"), (2, "tidy the tests")];
+    let arrived = json!([{"task": {"id": 3, "text": "in green please", "at": now_ms()}, "place": "unknown"}, {"task": {"id": 4, "text": "and round", "at": now_ms()}, "place": {"given": "executor"}}]);
+    save(&c, None, queue(&tasks, Value::Null, arrived));
+    for (w, h) in [(120, 30), (60, 26), (50, 30)] {
+        let out = c.see(w, h);
+        let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("{w}x{h}: no {text}: {out}"));
+        assert!(at("in green please") < at("looks whether it belongs") && at("goes to this work: Executor") < at("Next ─"), "{out}");
+        assert!(at("2 tasks") < at("1  write the docs") && at("1  write the docs") < at("2  tidy the tests"), "{out}");
+    }
+    c.see(160, 8);
+    // The keys mean the chosen one, whatever its place.
+    c.key(KeyCode::Up);
+    assert!(c.see(120, 30).contains("a Add to the work   x Cancel"));
+    c.f.app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+    assert_eq!(c.told(), Command::Queue(Queued::Shift { id: 2, up: true }));
+    save(&c, None, queue(&[tasks[1], tasks[0]], Value::Null, json!([])));
+    c.see(120, 30);
+    c.press('a');
+    assert_eq!(c.told(), Command::Queue(Queued::Add(2)));
+    c.press('x');
+    assert_eq!(c.told(), Command::Queue(Queued::Drop(1)));
+    save(&c, None, queue(&tasks[1..], Value::Null, json!([])));
+    c.see(120, 30);
+    c.key(KeyCode::Enter);
+    assert!(c.see(120, 30).contains("❯ tidy the tests"), "{}", c.see(120, 30));
+}
+
+#[test]
+fn enter_starts_a_queue_that_is_held() {
+    let mut c = crew();
+    let turn = c.asks("build it all");
+    c.answers(turn, "Built.");
+    save(&c, None, queue(&[(1, "write the docs")], json!("stopped"), json!([])));
+    crew_does(&mut c.f.app, &c.sid.clone(), db::State::Idle);
+    let out = c.see(120, 30);
+    assert!(out.contains("wait since the stop · enter starts them") && out.contains("enter Start next"), "{out}");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Queue(Queued::Go));
+    type_str(&mut c.f.app, "/next tidy up");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Next { text: "tidy up".into(), images: Vec::new(), numbers: Vec::new() });
+}
+
+#[test]
+fn a_message_that_was_added_stands_with_the_work() {
+    let mut c = crew();
+    let turn = c.asks("build it all");
+    c.write(Entry::new(Kind::User, "in green please").with(json!({"images": [], "added": "executor"})));
+    c.answers(turn, "Built in green.");
+    let since = now_ms() - 600_000;
+    c.write(Entry::new(Kind::User, "write the docs").with(json!({"images": [], "written": since, "split": true})));
+    let out = c.see(120, 40);
+    let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
+    assert!(at("in green please") < at("added to the current work: Executor") && at("added to") < at("Built in green."), "{out}");
+    assert!(at("write the docs") < at("a part of an earlier message") && at("a part of") < at("waited since"), "{out}");
+}
+
 #[test]
 fn rename_takes_a_text_or_a_name_made_of_the_content() {
     let mut c = crew();
@@ -2162,7 +2230,7 @@ fn the_first_slash_loads_the_commands_of_the_agent() {
     save(&c, None, json!({"coordinator_commands": [{"name": "grill", "about": "Ask it first"}]}));
     look(&mut c.f.app);
     let out = c.see(120, 40);
-    assert!(out.contains("of 15 · ↑↓") && !out.contains("loading") && !out.contains("once it runs"), "{out}");
+    assert!(out.contains("of 16 · ↑↓") && !out.contains("loading") && !out.contains("once it runs"), "{out}");
     type_str(&mut c.f.app, "gr");
     assert!(c.see(120, 40).contains("/grill"));
     for _ in 0..3 { c.key(KeyCode::Backspace); }
@@ -2204,8 +2272,8 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     let out = c.see(80, 24);
     let pos = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("missing {needle}: {out}"));
     assert!(pos("/mode") < pos("/roles") && pos("/roles") < pos("/changes") && pos("/changes") < pos("/goal"), "{out}");
-    assert!(!out.contains("/stop") && out.contains("1–9 of 14 · loading Claude's own… · ↑↓ or type on"), "{out}");
-    for _ in 0..13 { c.key(KeyCode::Down); }
+    assert!(!out.contains("/stop") && out.contains("1–9 of 15 · loading Claude's own… · ↑↓ or type on"), "{out}");
+    for _ in 0..14 { c.key(KeyCode::Down); }
     let out = c.see(80, 24);
     assert!(out.contains("❯ /stop") && out.matches("/review").count() == 1, "{out}");
     type_str(&mut c.f.app, "re");
@@ -2412,8 +2480,8 @@ fn the_commands_of_the_agent_stand_behind_those_of_frag() {
     c.see(80, 24);
     c.press('/');
     let out = c.see(120, 30);
-    assert!(out.matches("/mode").count() == 1 && out.contains("of 15") && !out.contains("once it runs"), "{out}");
-    for _ in 0..14 { c.key(KeyCode::Down); }
+    assert!(out.matches("/mode").count() == 1 && out.contains("of 16") && !out.contains("once it runs"), "{out}");
+    for _ in 0..15 { c.key(KeyCode::Down); }
     for (w, h) in [(120, 30), (80, 24), (50, 30)] {
         let out = c.see(w, h);
         let at = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("{w}x{h}: missing {needle}: {out}"));

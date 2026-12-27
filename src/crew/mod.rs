@@ -16,6 +16,7 @@ pub mod notify;
 pub mod policy;
 pub mod progress;
 pub mod prompts;
+pub mod queue;
 pub mod record;
 pub mod report;
 pub mod runner;

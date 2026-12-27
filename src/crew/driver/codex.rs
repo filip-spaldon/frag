@@ -120,6 +120,8 @@ pub(super) struct CodexDriver {
     stopped: BTreeSet<String>,
     /// Calls that gave a turn the reason of a refusal, until Codex answers them.
     told: BTreeSet<u64>,
+    /// Calls that gave the running turn more to read.
+    added: BTreeSet<u64>,
     resume_prompt: String,
     room: Room,
 }
@@ -159,7 +161,7 @@ impl CodexDriver {
             reviews: Reviews::default(), passed: BTreeMap::new(), requests: VecDeque::new(), completed: VecDeque::new(),
             completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
             terminals: BTreeMap::new(), ended: Vec::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(),
-            told: BTreeSet::new(), resume_prompt: String::new(), room: Room::default() }
+            told: BTreeSet::new(), added: BTreeSet::new(), resume_prompt: String::new(), room: Room::default() }
     }
 
     fn frame(&mut self, frame: Value) -> Result<()> {
@@ -306,6 +308,10 @@ impl CodexDriver {
             }
         } else if self.reviews.approving.contains_key(&id) {
             self.approval_reply(id, frame)
+        } else if self.added.remove(&id) {
+            // The turn may have ended meanwhile.
+            self.events.push_back(DriverEvent::Added(frame["error"].is_null()));
+            Ok(())
         } else if self.told.remove(&id) || self.reviews.ignored.contains(&id) {
             // A review takes no words, and the turn may have ended. The refusal holds without them.
             Ok(())
@@ -906,15 +912,28 @@ impl CodexDriver {
     }
 }
 
+fn local_images(images: &[PathBuf]) -> Result<Vec<Value>> {
+    images.iter().map(|image| {
+        images::data(image)?;
+        Ok(json!({"type":"localImage","path":image}))
+    }).collect()
+}
+
 impl Driver for CodexDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
         ensure!(self.reviews.done.is_none(), "Codex turn is already active");
-        let images = turn.images.iter().map(|image| {
-            images::data(image)?;
-            Ok(json!({"type":"localImage","path":image}))
-        }).collect::<Result<_>>()?;
+        let images = local_images(&turn.images)?;
         self.next_writable = turn.writable;
         self.input(images, turn.text)
+    }
+
+    fn add(&mut self, more: &TurnInput) -> Result<bool> {
+        let open = self.turn.as_ref().filter(|turn| turn.start.is_none() && !turn.interrupt && turn.root.is_none() && !turn.room && !turn.review);
+        let Some(id) = open.and_then(|turn| turn.id.clone()).filter(|_| self.reviews.done.is_none() && self.added.len() < MAX_PENDING) else { return Ok(false) };
+        let mut input = local_images(&more.images)?;
+        input.push(json!({"type":"text","text":more.text,"text_elements":[]}));
+        self.added.insert(self.rpc.request("turn/steer", json!({"threadId":self.thread,"expectedTurnId":id,"input":input}))?);
+        Ok(true)
     }
 
     fn interrupt(&mut self) -> Result<()> {

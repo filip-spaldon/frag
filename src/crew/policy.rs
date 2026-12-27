@@ -415,7 +415,7 @@ fn classify_tool(server: &str, name: &str) -> Class {
         // Claude's own list of steps.
         ("", "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TaskStop") => Class::OwnTool,
         ("frag", name) if READS_OF_FRAG.contains(&name) => Class::OwnTool,
-        ("frag-crew", "crew_run" | "crew_continue" | "crew_cancel" | "crew_ask" | "crew_goal" | "crew_report" | "crew_diff") => {
+        ("frag-crew", "crew_run" | "crew_continue" | "crew_cancel" | "crew_ask" | "crew_later" | "crew_goal" | "crew_report" | "crew_diff") => {
             Class::OwnTool
         }
         // Of a foreign tool frag knows only the name. One that seems to read is left to a check of the agent.
@@ -3693,7 +3693,7 @@ mod tests {
             assert_eq!(class("frag", name), Class::OwnTool, "{name}");
             assert_eq!(class("frag-crew", name), Class::Protected, "{name}");
         }
-        for name in ["crew_run", "crew_continue", "crew_cancel", "crew_ask", "crew_goal", "crew_report", "crew_diff"] {
+        for name in ["crew_run", "crew_continue", "crew_cancel", "crew_ask", "crew_later", "crew_goal", "crew_report", "crew_diff"] {
             assert_eq!(class("frag-crew", name), Class::OwnTool, "{name}");
             assert_eq!(class("frag", name), Class::Protected, "{name}");
         }

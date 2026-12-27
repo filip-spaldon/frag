@@ -136,6 +136,8 @@ pub enum Applied {
 
 pub trait Driver: Send {
     fn send(&mut self, turn: TurnInput) -> Result<()>;
+    /// Gives the running turn more to read. `Added` tells later what came of it. False: it takes nothing now.
+    fn add(&mut self, _more: &TurnInput) -> Result<bool> { Ok(false) }
     fn interrupt(&mut self) -> Result<()>;
     fn decide(&mut self, request: &RequestId, decision: Decision) -> Result<Decided>;
     fn set_mode(&mut self, mode: Mode) -> Result<Applied>;
@@ -222,6 +224,8 @@ pub enum DriverEvent {
     Request { id: RequestId, request: OwnedRequest, escalated: bool },
     /// Nobody waits for an answer, or the yes the request got let nothing run.
     PermissionCancelled { id: RequestId },
+    /// The running turn has got what `Driver::add` gave it, or never will.
+    Added(bool),
     /// The agent has now got the yes that had to wait for it (`Decided::Later`).
     Answered { id: RequestId },
     /// The agent's own check let the call run that was left to it.

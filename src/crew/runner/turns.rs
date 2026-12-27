@@ -9,6 +9,7 @@ use crate::crew::driver::{PlanStep, TurnInput};
 use crate::crew::flow::{self, Action, Input};
 use crate::crew::{images, mentions};
 use crate::crew::prompts;
+use crate::crew::queue::Held;
 use crate::crew::record::{ChangedFile, RefMove};
 use crate::crew::report::{self, Report};
 use crate::crew::transcript;
@@ -313,7 +314,8 @@ impl Runner {
                 }
                 let text = if notes.trim().is_empty() { message.clone() } else { format!("{message}\n\n{}", noise::crew_note(&notes)) };
                 Todo { text, images: messages.iter().flat_map(db::images).collect(),
-                    info: json!({"takes": messages.last().map(|event| event.id), "message": message}), ..Todo::default() }
+                    info: json!({"takes": messages.last().map(|event| event.id), "message": message,
+                        "split": messages.iter().any(|event| event.payload["split"] == true)}), ..Todo::default() }
             }
             flow::Turn::Results(jobs) => {
                 let message = db::message(&self.store.conn, &self.session, None)?;
@@ -658,6 +660,7 @@ impl Runner {
 
     fn finish_turn(&mut self, role: &str, end: End, recorded: Result<(Changes, Option<anyhow::Error>)>) -> Result<()> {
         let Some(mut turn) = self.live(role).turn.take() else { return Ok(()) };
+        self.not_added(role);
         if self.runtime.unsent_job == Some(turn.id) { self.runtime.unsent_job = None; }
         let item = turn.item.unwrap_or(Item::Own);
         // A call of the crew's tools can still be on its way. It names only the process, so the next turn gets another one.
@@ -814,6 +817,12 @@ impl Runner {
                         self.judged_goal(status, &why)?;
                         continue;
                     }
+                    Call::Later { task } => {
+                        if let Err(error) = self.comes_next(&task, json!({"images": [], "split": true})) {
+                            self.notice(&format!("A part of your message was not put into the queue, because {error:#}: {task}"))?;
+                        }
+                        continue;
+                    }
                     Call::Report(_) | Call::Diff { .. } => continue,
                 }
                 // The answer comes with the results, or after the user's.
@@ -835,7 +844,12 @@ impl Runner {
             let acted = gave || db::acted(&self.store.conn, &self.session, turn.id)?;
             self.goal_after(!failure.is_empty(), acted)?;
         }
-        // An answer makes up for a turn that failed before.
+        // What waits may need what this turn was to do. An answer makes up for one that failed before.
+        if !stopped && (failed || !failure.is_empty()) {
+            self.runtime.queue.hold(Held::Failed);
+        } else if kind == Kind::Answer && self.runtime.queue.held == Some(Held::Failed) {
+            self.runtime.queue.held = None;
+        }
         if kind == Kind::Answer && turn.failure.is_empty() && !turn.last_words().trim().is_empty() { self.runtime.coordinator.interrupted.clear(); }
         if turn.last_words() != turn.failure {
             self.say(COORDINATOR, &turn, kind)?;

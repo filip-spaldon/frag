@@ -127,6 +127,33 @@ fn end_turn(driver: &mut AgyDriver) -> Result<bool> {
 fn deny(reason: &str) -> Decision { Decision::Deny { reason: reason.into() } }
 
 #[test]
+fn more_for_a_turn_goes_on_with_it() -> Result<()> {
+    let mut driver = stub(None)?;
+    assert!(!driver.add(&"no turn".into())?);
+    prompt(&mut driver)?;
+    driver.events.clear();
+    // Agy ends the first prompt as soon as it goes on with the second.
+    let first = driver.active;
+    assert!(driver.add(&"in green".into())?);
+    assert_eq!(echo(&mut driver)["text"], "in green");
+    assert!(driver.active != first && !driver.add(&"one at a time".into())?);
+    driver.frame(json!({"id":first,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}))?;
+    assert!(matches!(driver.events.pop_back(), Some(DriverEvent::Added(true))));
+    assert!(!driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { .. })) && !driver.events.is_empty());
+    // It refuses one while the turn goes on as it was.
+    let now = driver.active;
+    driver.add(&"in red".into())?;
+    driver.frame(json!({"id":driver.active,"error":{"code":-32603,"message":"answer it first"}}))?;
+    assert!(matches!(driver.events.pop_back(), Some(DriverEvent::Added(false))));
+    assert_eq!(driver.active, now);
+    ask(&mut driver, "p", "t")?;
+    assert!(!driver.add(&"a permission is open".into())?);
+    driver.permissions.clear();
+    end_turn(&mut driver)?;
+    Ok(())
+}
+
+#[test]
 fn unknown_request_method_becomes_a_request_of_kind_unknown() -> Result<()> {
     let mut driver = stub(None)?;
     prompt(&mut driver)?;

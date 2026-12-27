@@ -69,19 +69,27 @@ impl Runner {
 
     /// `rhythm`: it is no command of the user now, but one that comes at its time.
     pub(super) fn carry_out(&mut self, command: Command, rhythm: Option<&str>) -> Result<()> {
+        let says = |this: &mut Self, text: &str, mut info: serde_json::Value| match rhythm {
+            Some(rhythm) => { info["comes"] = json!(rhythm); this.message(text, info) }
+            None => this.arrives(text, info),
+        };
         match command {
             Command::Message(text) => {
                 ensure!(!text.trim().is_empty(), "the message is empty");
                 ensure!(images::message_bytes(&text, &[]) <= images::MESSAGE_BYTES, "message too large for the agent. Send it in parts.");
-                self.message(&text, rhythm.map_or_else(|| json!({"images": []}), |rhythm| json!({"images": [], "comes": rhythm})))
+                says(self, &text, json!({"images": []}))
             }
             Command::Images { text, images: files, numbers } => {
                 ensure!(!files.is_empty(), "no images");
-                ensure!(files.len() <= images::MAX_IMAGES, "a message has at most {} images", images::MAX_IMAGES);
-                ensure!(images::message_bytes(&text, &files) <= images::MESSAGE_BYTES, "message too large for the agent. Send text and images separately.");
-                let copies = files.iter().map(|file| images::keep(&self.paths, &self.session, file)).collect::<Result<Vec<_>>>()?;
-                self.message(&text, json!({"images": copies, "numbers": numbers}))
+                let info = self.keep_images(&text, &files, &numbers)?;
+                says(self, &text, info)
             }
+            Command::Next { text, images: files, numbers } => {
+                ensure!(!text.trim().is_empty() || !files.is_empty(), "what is to come next? /next TEXT");
+                let info = self.keep_images(&text, &files, &numbers)?;
+                self.comes_next(&text, info)
+            }
+            Command::Queue(change) => self.change_queue(change),
             Command::Stop => {
                 self.stop()?;
                 self.after_commit(Self::interrupt)
@@ -170,6 +178,14 @@ impl Runner {
                 })
             }
         }
+    }
+
+    /// What the event of a message has to have of its images.
+    fn keep_images(&self, text: &str, files: &[PathBuf], numbers: &[usize]) -> Result<serde_json::Value> {
+        ensure!(files.len() <= images::MAX_IMAGES, "a message has at most {} images", images::MAX_IMAGES);
+        ensure!(images::message_bytes(text, files) <= images::MESSAGE_BYTES, "message too large for the agent. Send text and images separately.");
+        let copies = files.iter().map(|file| images::keep(&self.paths, &self.session, file)).collect::<Result<Vec<_>>>()?;
+        Ok(json!({"images": copies, "numbers": numbers}))
     }
 
     /// A slash command is a turn of its own. Unlike a message it does not wait.

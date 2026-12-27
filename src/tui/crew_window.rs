@@ -18,13 +18,13 @@ use super::paste::{self, Clip};
 use super::role_form::{Field, NameForm, NewName, RoleForm};
 use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, dim, key, warn};
-use super::{code, crew_detail, crew_motion, pictures, ui};
+use super::{code, crew_detail, crew_motion, crew_next, pictures, ui};
 use crate::cli::home_rel;
 use crate::config::{CREWS_OFF, Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
 use crate::crew::driver::AgentCommand;
 use crate::crew::commands::{self, Resolved, Skills, SlashEntry, WindowCommand};
-use crate::crew::db::{self, Card, Command, Fate, State, TaskState};
+use crate::crew::db::{self, Card, Command, Fate, Queued, State, TaskState};
 use crate::crew::def::{COORDINATOR, CrewDef, Mode};
 use crate::crew::images;
 use crate::crew::mentions::{self, Listing};
@@ -638,6 +638,11 @@ impl CrewWindow {
                 match self.selected {
                     Some(Item::Open(_)) => keys.insert(0, hint("x", "Dismiss", 0)),
                     Some(Item::Task(at)) if self.stoppable(at).is_some() => keys.insert(0, hint("x", "Stop it", 0)),
+                    Some(Item::Next(_)) => {
+                        keys.retain(|(key, ..)| key != "c");
+                        keys.splice(0..0, [hint("a", "Add to the work", 0), hint("x", "Cancel", 0)]);
+                        keys.insert(3, hint("shift+↑↓", "Order", 1));
+                    }
                     _ => {}
                 }
                 keys
@@ -647,6 +652,7 @@ impl CrewWindow {
                     (false, ..) => "Send",
                     (_, true, _) => "Go on",
                     (_, _, true) => "Whole question",
+                    _ if crew_next::is_held(&self.view) => "Start next",
                     _ => "Open",
                 };
                 vec![hint("enter", enter, 0), hint("/", "Commands", 1), hint("@", "Skill, file", 2), hint("ctrl+v", "Image", 5), hint("↑", "Select", 3), hint("shift+tab", "Mode", 4), hint(detach, list, 0)]
@@ -1133,7 +1139,8 @@ impl App {
 
     fn run_slash_line(&mut self, text: String) {
         let Screen::Crew(window) = &mut self.screen else { return };
-        if !window.attached(&text).is_empty() { return self.error("a command takes no image: send it with a message".to_owned()); }
+        let attached = window.attached(&text);
+        if !attached.is_empty() && !text.starts_with("/next ") { return self.error("a command takes no image: send it with a message".to_owned()); }
         let whole = window.whole(&text);
         match commands::resolve(&whole, window.live()) {
             Ok(Resolved::Window(WindowCommand::Mode)) => {
@@ -1173,7 +1180,12 @@ impl App {
                 window.clear_line();
                 window.ask_bypass();
             }
-            Ok(Resolved::Runner(command)) => {
+            Ok(Resolved::Runner(mut command)) => {
+                if let Command::Next { images, numbers, .. } = &mut command {
+                    let left = window.left_images(&attached);
+                    images::drop_unused(&self.ctx.store.conn, &window.session, left);
+                    (*numbers, *images) = attached.into_iter().unzip();
+                }
                 window.clear_line();
                 window.top = None;
                 self.send_typed(Some(command), Some(whole));
@@ -1451,6 +1463,10 @@ impl App {
             KeyCode::Esc if window.refusing.is_some() => { window.refusing = None; window.input.clear(); }
             KeyCode::Esc if window.selected.is_some() => (window.selected, window.top) = (None, None),
             KeyCode::Esc => self.leave_crew(),
+            KeyCode::Up | KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) && let Some(Item::Next(id)) = window.selected => {
+                let key = if k.code == KeyCode::Up { crew_next::Key::Up } else { crew_next::Key::Down };
+                self.send_crew(Some(crew_next::change(id, key)));
+            }
             KeyCode::Up | KeyCode::Down => window.step(k.code == KeyCode::Down),
             KeyCode::Enter if k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
                 window.leave_mark(false);
@@ -1458,6 +1474,12 @@ impl App {
                 self.sync_line();
             }
             KeyCode::Enter => self.crew_enter(),
+            KeyCode::Char(key @ ('a' | 'x')) if plain && let Some(Item::Next(id)) = window.selected => {
+                let tasks: Vec<i64> = window.view.queue.tasks.iter().map(|task| task.id).collect();
+                let at = tasks.iter().position(|task| *task == id).unwrap_or(0);
+                window.selected = tasks.get(at + 1).or_else(|| tasks.get(at.checked_sub(1)?)).map(|id| Item::Next(*id));
+                self.send_crew(Some(crew_next::change(id, if key == 'a' { crew_next::Key::Add } else { crew_next::Key::Drop })));
+            }
             KeyCode::Char('c') if plain && window.selected.is_some() => self.show_changes(),
             KeyCode::Char('x') if plain && let Some(Item::Open(job)) = window.selected => {
                 // The next one, so that several go one after the other.
@@ -1501,6 +1523,8 @@ impl App {
         } else if window.asks().is_some() {
             window.page = Page::Detail(None, Some(0));
             return;
+        } else if crew_next::is_held(&window.view) {
+            Some(Command::Queue(Queued::Go))
         } else {
             let Some(item) = window.main_item() else { return };
             // Its rows are next with the arrows. One that is unfolded already is only chosen.
@@ -1553,7 +1577,7 @@ impl App {
         match &mut window.page {
             Page::Talk => {
                 let Some((item, _)) = window.items.get(at).cloned() else { return };
-                if !matches!(item, Item::Task(_)) {
+                if !matches!(item, Item::Task(_) | Item::Next(_)) {
                     // `x` can dismiss what was left open.
                     window.selected = Some(item).filter(|item| matches!(item, Item::Open(_)));
                     if !double { window.open_item(item); }

@@ -43,6 +43,8 @@ pub(super) struct AgyDriver {
     images: bool,
     preamble: String,
     active: Option<u64>,
+    /// The prompt that `active` was added to. Agy ends it as soon as it goes on with the new one.
+    before: Option<u64>,
     /// The user stopped the turn, and Agy has not ended it yet.
     cancelling: bool,
     latest_usage: Option<Tokens>,
@@ -126,7 +128,7 @@ impl AgyDriver {
         let mut driver = Self {
             rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
             preamble: role.prompt.into(),
-            active: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
+            active: None, before: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
             text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), makes_room: false, paths: paths.clone(), permissions: BTreeMap::new(),
             seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
@@ -146,6 +148,18 @@ impl AgyDriver {
             }
             Some(method) if method == "session/update" && params["sessionId"] == self.session => {
                 self.update(&params["update"]);
+                Ok(())
+            }
+            None if self.before.is_some_and(|id| frame["id"] == id) => {
+                self.before = None;
+                self.events.extend(usage(&frame["result"]["usage"]).map(DriverEvent::from));
+                self.events.push_back(DriverEvent::Added(true));
+                Ok(())
+            }
+            // Not taken: the turn goes on as it was.
+            None if self.before.is_some() && !frame["error"].is_null() && self.active.is_some_and(|id| frame["id"] == id) => {
+                self.active = self.before.take();
+                self.events.push_back(DriverEvent::Added(false));
                 Ok(())
             }
             None if self.active.is_some_and(|id| frame["id"] == id) => {
@@ -427,7 +441,7 @@ impl AgyDriver {
     }
 
     fn finish(&mut self, frame: &Value) {
-        self.active = None;
+        (self.active, self.before) = (None, None);
         self.rpc.child.set_deadline(None);
         self.events.extend(std::mem::take(&mut self.permissions).into_keys()
             .map(|id| DriverEvent::PermissionCancelled { id }));
@@ -512,12 +526,7 @@ impl AgyDriver {
         ensure!(self.permissions.is_empty(), "Antigravity has pending permission requests");
         ensure!(images.is_empty() || self.images, "Antigravity takes no images");
         self.sync_mode()?;
-        let mut prompt = vec![json!({"type":"text","text":text})];
-        for image in images {
-            let (mime, data) = images::data(image)?;
-            prompt.push(json!({"type":"image","mimeType":mime,"data":data}));
-        }
-        self.active = Some(self.rpc.request("session/prompt", json!({"sessionId":self.session, "prompt":prompt}))?);
+        self.active = Some(self.request_prompt(text, images)?);
         self.seen_requests.clear();
         self.invocation = None;
         self.overlapping_children = false;
@@ -526,6 +535,15 @@ impl AgyDriver {
         self.makes_room = false;
         self.events.push_back(DriverEvent::TurnStarted);
         Ok(())
+    }
+
+    fn request_prompt(&mut self, text: &str, images: &[PathBuf]) -> Result<u64> {
+        let mut prompt = vec![json!({"type":"text","text":text})];
+        for image in images {
+            let (mime, data) = images::data(image)?;
+            prompt.push(json!({"type":"image","mimeType":mime,"data":data}));
+        }
+        self.rpc.request("session/prompt", json!({"sessionId":self.session, "prompt":prompt}))
     }
 }
 
@@ -537,6 +555,15 @@ impl Driver for AgyDriver {
         self.preamble.clear();
         self.refusal_reason = None;
         Ok(())
+    }
+
+    fn add(&mut self, more: &TurnInput) -> Result<bool> {
+        // Agy refuses it while a permission is open, and one at a time is told apart from the prompt before.
+        if self.active.is_none() || self.before.is_some() || self.cancelling || self.makes_room || !self.permissions.is_empty()
+            || !more.images.is_empty() && !self.images { return Ok(false); }
+        let new = self.request_prompt(&more.text, &more.images)?;
+        self.before = self.active.replace(new);
+        Ok(true)
     }
 
     fn interrupt(&mut self) -> Result<()> {

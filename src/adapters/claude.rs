@@ -18,6 +18,8 @@ use std::process::Command;
 pub(crate) fn role_command(command: &mut Command, role: &RoleStart<'_>) -> Result<()> {
     command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--permission-prompts", "host", "--permission-prompt-tool", "stdio",
+        // It says so when it has read a message that came in the middle of a turn.
+        "--replay-user-messages",
         // Without it the thinking comes empty. The window of the crew shows it.
         "--thinking-display", "summarized"]);
     let mode = role_mode(role.mode, role.def.access);

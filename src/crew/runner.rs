@@ -7,6 +7,7 @@ mod commands;
 mod events;
 mod later;
 mod memory;
+mod queue;
 mod quota;
 mod requests;
 mod turns;
@@ -95,6 +96,8 @@ struct Runtime {
     goal: Option<super::later::Goal>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     timers: Vec<super::later::Timer>,
+    #[serde(skip_serializing_if = "super::queue::Queue::is_empty")]
+    queue: super::queue::Queue,
     /// The segments of the native sessions that the Coordinator made (`store::made_by_crew` reads this).
     #[serde(skip_serializing_if = "Option::is_none")]
     natives: Option<BTreeSet<String>>,
@@ -138,6 +141,8 @@ pub struct Runner {
     explain: super::explain::Ask,
     /// What the commands of open cards do, while the model writes it.
     explaining: Vec<super::explain::Explaining>,
+    /// The messages a model finds the place of.
+    judging: Vec<super::queue::Judging>,
     clock: Box<dyn Fn() -> i64 + Send>,
     /// Of the session, and of the Coordinator's agent in it.
     locks: [ActiveSessionLock; 2],
@@ -315,7 +320,7 @@ impl Runner {
             quota_check: None,
             limits: BTreeMap::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, unasked: BTreeSet::new(), looked: 0, last_call: 0,
             scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start),
-            explain: super::explain::asks_claude(paths), explaining: Vec::new(), clock: Box::new(now_ms), locks })
+            explain: super::explain::asks_claude(paths), explaining: Vec::new(), judging: Vec::new(), clock: Box::new(now_ms), locks })
     }
 
     pub fn session(&self) -> &str { &self.session }
@@ -324,6 +329,7 @@ impl Runner {
     pub fn step(&mut self) -> Result<Progress> {
         let mut moved = self.obey()?;
         moved |= self.atomic(Self::take_summaries)?;
+        moved |= self.atomic(Self::sort_arrived)?;
         moved |= self.listen()?;
         moved |= self.atomic(Self::watch)?;
         // All of them before the next turn starts.
@@ -380,6 +386,8 @@ impl Runner {
             State::Works
         } else if self.flow.open().next().is_some() || self.runtime.goal.is_some() {
             State::NeedsYou
+        } else if !self.runtime.queue.arrived.is_empty() || self.next_is_due()? {
+            State::Works
         } else {
             State::Idle
         })

@@ -96,6 +96,7 @@ pub(super) fn details(view: &View, item: Item, (word, alive): (&'static str, boo
         }
         // It unfolds in the conversation.
         Item::Open(_) => {}
+        Item::Next(id) => page.lines = super::crew_next::whole(view, id, width),
         Item::Job(id) => page.job(id),
         Item::Task(at) => page.task(at),
     }

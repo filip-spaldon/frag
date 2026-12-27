@@ -63,6 +63,12 @@ pub struct World {
     pub untaken: bool,
     /// Antigravity does not take a new mode in the middle of a turn.
     pub keeps_mode: bool,
+    /// Whether an agent takes more in the middle of a turn. None: it says at once that it does not.
+    pub adds: Option<bool>,
+    /// The agent takes it and never says so.
+    pub adds_silently: bool,
+    /// What roles were given so.
+    pub added: Vec<(String, TurnInput)>,
     /// How many decisions each running role had got when it was told a new mode.
     pub modes: Vec<(String, usize)>,
     /// What the tools of the crew answered.
@@ -165,6 +171,14 @@ impl MockDriver {
 
 impl Driver for MockDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> { self.begin(turn) }
+
+    fn add(&mut self, more: &TurnInput) -> Result<bool> {
+        let mut world = self.agents.world();
+        let Some(takes) = world.adds.filter(|_| self.active) else { return Ok(false) };
+        world.added.push((self.caller.role.clone(), more.clone()));
+        if !world.adds_silently { self.steps.push_front(Step::Event(DriverEvent::Added(takes))); }
+        Ok(true)
+    }
 
     fn interrupt(&mut self) -> Result<()> {
         if !self.active { return Ok(()); }

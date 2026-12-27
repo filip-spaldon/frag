@@ -669,11 +669,17 @@ impl ClaudeDriver {
         let content = &block["content"];
         let summary = content.as_str().map_or_else(|| content.to_string(), str::to_owned);
         let tail = clipped_tail(&summary);
+        let meta = rows(&frame["tool_result_meta"]).find(|meta| meta["id"] == id);
+        // It ran without asking for the yes that was on its way, so the yes counted.
+        let had = |pending: &Pending| pending.call.id == id && matches!(pending.reply, Reply::Decided(None));
+        if !id.is_empty() && (ok || meta.is_some()) && meta.is_none_or(|meta| meta["non_execution_kind"].is_null()) && let Some(card) = self.pending_of(|_, pending| had(pending)) {
+            self.pending.remove(&card);
+            self.events.push_back(DriverEvent::Answered { id: card });
+        }
         self.events.push_back(DriverEvent::ToolEnd { id: id.into(), ok, summary: tail.into() });
         let kind = self.tools.remove(id);
         self.hooks.remove(id);
         if !id.is_empty() && let Some(open) = self.pending_of(|_, pending| pending.call.id == id) { self.withdraw(&open); }
-        let meta = rows(&frame["tool_result_meta"]).find(|meta| meta["id"] == id);
         let known_refusal = self.refused.iter().position(|tool| tool == id)
             .and_then(|pos| self.refused.remove(pos)).is_some();
         // A call that an interrupt ended may not have begun.

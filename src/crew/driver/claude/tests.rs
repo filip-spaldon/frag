@@ -77,7 +77,7 @@ fn permission_request(id: &str, hook: &Value) -> Value {
 #[test]
 fn a_search_for_the_names_of_logins_reads_them() {
     let kind = |input: Value| tool_kind("Grep", &input, Path::new("/project"));
-    for (input, path) in [(json!({"pattern":"x","glob":".env*"}), "/project/.env*"), (json!({"pattern":"x","glob":"*.pem","path":"/project/a"}), "/project/a/*.pem"), (json!({"pattern":"x","glob":"!.env"}), "/project"), (json!({"pattern":"x","glob":"*.rs"}), "/project"), (json!({"pattern":"token"}), "/project")] {
+    for (input, path) in [(json!({"pattern":"x","glob":".env*"}), "/project/.env*"), (json!({"pattern":"x","glob":"*.pem","path":"/project/a"}), "/project/a/*.pem"), (json!({"pattern":"x","glob":".e*"}), "/project/.e*"), (json!({"pattern":"x","glob":"**/[.]en?"}), "/project/**/[.]en?"), (json!({"pattern":"x","glob":"!.env"}), "/project"), (json!({"pattern":"x","glob":"*.json"}), "/project"), (json!({"pattern":"x","glob":"*.rs"}), "/project"), (json!({"pattern":"token"}), "/project")] {
         assert_eq!(kind(input), OwnedKind::Read(path.into()));
     }
 }
@@ -525,6 +525,17 @@ fn an_early_yes_counts_once_claude_has_it() {
     let call = hook["request"]["input"]["tool_use_id"].clone();
     driver.frame(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":call,"is_error":true,"content":"no"}]}})).unwrap();
     assert!(gone(&driver) && !has(&driver), "{:?}", driver.events);
+    // Claude ran the call without a request: the yes counted, also if the command failed then.
+    for meta in [json!(null), json!([{"id":call, "non_execution_kind":null}])] {
+        let (mut driver, _) = early(Decision::Allow);
+        driver.frame(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":call,"is_error":!meta.is_null(),"content":"ok"}]},"tool_result_meta":meta})).unwrap();
+        assert!(has(&driver) && !gone(&driver), "{:?}", driver.events);
+        assert!(matches!(driver.events.front(), Some(DriverEvent::Answered { .. })), "{:?}", driver.events);
+    }
+    // A no is no yes, whatever Claude does.
+    let (mut driver, _) = early(Decision::Deny { reason: "plan".into() });
+    driver.frame(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":call,"content":"ok"}]}})).unwrap();
+    assert!(!has(&driver), "{:?}", driver.events);
     // A no takes back a yes that is still on its way, but not the other way round.
     let (mut driver, _) = early(Decision::Allow);
     assert_eq!(driver.decide(&"hook-4".into(), Decision::Deny { reason: "plan".into() }).unwrap(), Decided::Answered);

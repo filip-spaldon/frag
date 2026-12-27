@@ -344,10 +344,14 @@ fn hook_decides_before_every_tool() {
         assert_eq!(decided == Decided::Card, answer == "ask");
         answers.push((strings(&frame["request"]["input"]["tool_name"]).to_owned(), answer));
     }
-    // "ask" stands above the user's allow rules, so `Bash(git:*)` does not let the push through (spike S2).
-    let expected = [("Bash", "ask"), ("Edit", "allow"), ("WebFetch", ""), ("mcp__notes__write_thing", "ask"),
-        ("Bash", "ask"), ("ToolSearch", "allow")];
+    // In `auto` nothing is said, so Claude's own check decides.
+    let expected = [("Bash", ""), ("Edit", ""), ("WebFetch", ""), ("mcp__notes__write_thing", ""), ("Bash", ""), ("ToolSearch", "allow")];
     assert_eq!(answers, expected.map(|(tool, answer)| (tool.to_owned(), answer.to_owned())));
+    // "ask" stands above the user's allow rules, so `Bash(git:*)` does not let the push through (spike S2).
+    let mut driver = echo();
+    driver.frame(&frames(HOOKS).next().unwrap()).unwrap();
+    assert_eq!(decide(&mut driver, Mode::Edits), Decided::Card);
+    assert_eq!(hook_answer(&mut driver, "hook-1"), "ask");
 
     // The card of the push is answered in the request that follows, and is not a second one.
     let push = frames(HOOKS).next().unwrap();
@@ -419,7 +423,7 @@ fn hook_error_asks() {
         ("null", json!("Edit"), Value::Null), ("nameless", Value::Null, json!({"command":"ls"}))]
     {
         driver.frame(&hook(id, name, input)).unwrap();
-        assert_eq!(decide(&mut driver, Mode::Auto), Decided::Card, "{id}");
+        assert_eq!(decide(&mut driver, Mode::Edits), Decided::Card, "{id}");
         assert_eq!(hook_answer(&mut driver, id), "ask", "{id}");
     }
 

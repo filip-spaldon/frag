@@ -386,8 +386,7 @@ impl Runner {
         // Antigravity ends at a refusal; the reason goes with its next message.
         if refused && whole && turn.item != Some(Item::Own) && turn.refusals < REFUSALS && !stopped {
             turn.refusals += 1;
-            let text = noise::crew_note(if turn.denied_in_a_row > 0 { "Go on: do what was refused in a safer way that needs no permission, or go on without it. If that is not possible, end and say what you could not do." }
-                else { "Go on without what was refused. If that is not possible, end and say what you could not do." });
+            let text = noise::crew_note("Go on without what was refused. If that is not possible, end and say what you could not do.");
             let (id, role) = (turn.id, role.to_owned());
             return self.after_commit(move |this| {
                 let Err(error) = this.send_more(&role, id, text) else { return Ok(()) };
@@ -551,6 +550,7 @@ impl Runner {
                 .collect::<Vec<_>>().join("\n");
             this.event(Entry::new(Kind::Changes, &text).role(&role).job(job).parent(turn).with(json!({"files": files, "snapshot": id})))?;
             let no_tests = this.no_tests(&role, &files);
+            this.tell_no_tests(&role, &no_tests)?;
             this.update_seen(&role, job, |seen| {
                 seen.facts.no_tests.extend(no_tests);
                 seen.facts.no_tests.sort();
@@ -564,6 +564,13 @@ impl Runner {
     pub(super) fn no_tests(&self, role: &str, files: &[ChangedFile]) -> Vec<PathBuf> {
         if self.def.roles.get(role).is_none_or(|role| role.access != Access::Tests) { return Vec::new(); }
         files.iter().map(|file| &file.path).filter(|path| path.strip_prefix(self.recorder.project()).is_ok_and(|path| !policy::test_file(path))).cloned().collect()
+    }
+
+    /// Tells the user of such files at once. The Coordinator reads of them in the result.
+    pub(super) fn tell_no_tests(&self, role: &str, files: &[PathBuf]) -> Result<()> {
+        if files.is_empty() { return Ok(()); }
+        let names = files.iter().map(|path| path.strip_prefix(self.recorder.project()).unwrap_or(path).display().to_string()).collect::<Vec<_>>().join(", ");
+        self.event(Entry::new(Kind::Notice, &format!("{} may only change tests, but changed {names}.", self.speaker(role))).role(role)).map(drop)
     }
 
     /// Whether a file outside the project is only a help for the work: one in a folder for temporary files, or in an agent's

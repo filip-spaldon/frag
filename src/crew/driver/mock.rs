@@ -74,9 +74,6 @@ pub struct World {
     /// The slash commands of every agent. Without one it takes any.
     pub commands: Vec<String>,
     sessions: usize,
-    /// What the judge of `auto` answers next, and what it was asked. Without an answer its check fails.
-    pub rulings: VecDeque<String>,
-    pub judged: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -89,18 +86,6 @@ impl Agents {
     pub fn new(db: &Path) -> Self { Self { world: Arc::default(), db: db.to_owned() } }
 
     pub fn world(&self) -> MutexGuard<'_, World> { self.world.lock().unwrap() }
-
-    pub fn judge(&self, prompt: &str) -> Result<String> {
-        let mut world = self.world();
-        world.judged.push(prompt.into());
-        world.rulings.pop_front().context("no judge")
-    }
-
-    /// The next answers of the judge: a yes with the words of the user, or a no with its reason.
-    pub fn rules(&self, yes: bool, words: &str) {
-        let ruling = if yes { json!({"decision":"allow","why":"asked","quote":words}) } else { json!({"decision":"deny","why":words}) };
-        self.world().rulings.push_back(ruling.to_string());
-    }
 
     /// What a role does in its next turn that has no script yet.
     pub fn turn(&self, role: &str, steps: impl IntoIterator<Item = Step>) {
@@ -124,7 +109,7 @@ impl Agents {
         let caller = Caller { session: role.session.into(), role: role.role.into(), driver: role.driver_id.into() };
         Ok(Box::new(MockDriver { agents: self.clone(), agent: role.def.agent, caller, cwd: role.cwd.to_owned(),
             steps: [Step::Event(DriverEvent::Ready { native_id: native_id.clone() })].into(), native_id, active: false,
-            pending: None, asked: 0 }))
+            pending: None, asked: 0, installs: false }))
     }
 }
 
@@ -138,6 +123,8 @@ struct MockDriver {
     active: bool,
     pending: Option<(RequestId, Vec<Step>)>,
     asked: usize,
+    /// It asked to install something, which Claude's own check leaves to the user.
+    installs: bool,
 }
 
 impl MockDriver {
@@ -156,6 +143,7 @@ impl MockDriver {
     fn ask(&mut self, kind: OwnedKind, then: Vec<Step>, escalated: bool) -> DriverEvent {
         self.asked += 1;
         let id = format!("request {}", self.asked);
+        self.installs = matches!(&kind, OwnedKind::Command(line) if line.starts_with("cargo install"));
         self.pending = Some((id.clone(), then));
         DriverEvent::Request { id, request: OwnedRequest { kind, cwd: self.cwd.clone(), agent_note: None }, escalated }
     }
@@ -185,7 +173,7 @@ impl Driver for MockDriver {
             world.decisions.push(decision.clone());
             (world.agent_card, world.no_yes, world.later)
         };
-        if decision == Decision::Ask || decision == Decision::Agent && (self.agent == AgentKind::Agy || agent_card) { return Ok(Decided::Card); }
+        if decision == Decision::Ask || decision == Decision::Agent && (agent_card || self.installs) { return Ok(Decided::Card); }
         let (_, then) = self.pending.take().context("mock request disappeared")?;
         if decision == Decision::Allow && no_yes { return Ok(Decided::Refused); }
         if let Decision::Deny { reason } = decision {
@@ -274,7 +262,8 @@ impl Driver for MockDriver {
 
 impl Drop for MockDriver {
     fn drop(&mut self) {
-        let mut world = self.agents.world();
+        // A test that fails while it holds the world must not fail twice.
+        let Ok(mut world) = self.agents.world.lock() else { return };
         if let Some(at) = world.alive.iter().position(|role| *role == self.caller.role) { world.alive.remove(at); }
     }
 }

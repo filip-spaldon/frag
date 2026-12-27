@@ -95,16 +95,18 @@ pub(super) fn state_style(word: &str) -> Style {
     }
 }
 
-/// A state as it stands behind a title, and the same for little room. Empty when nothing runs.
-fn states(word: &str) -> [String; 2] {
-    let short = match word {
-        "done in the background" => "done",
-        "open in another window" => "open",
-        word => word,
-    };
-    let mark = if word == "works" { format!("{} ", crew_motion::mark(crew_motion::step())) } else { String::new() };
-    [word, short].map(|word| if word.is_empty() { String::new() } else { format!("  {mark}{word}") })
+/// A state as the list shows it. Empty when nothing runs.
+fn state(word: &str) -> String {
+    match word {
+        "done in the background" => "done".into(),
+        "open in another window" => "open".into(),
+        "works" => format!("{} works", crew_motion::mark(crew_motion::step())),
+        word => word.into(),
+    }
 }
+
+/// The column of the list that says what runs. It sorts nothing.
+const STATE: Option<SortCol> = None;
 
 /// A rounded pane with its title on the top border.
 pub(super) fn pane(title: &str, focus: bool) -> Block<'static> {
@@ -459,47 +461,56 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
     // Keep room for each header's sort arrow, and drop optional columns on narrow screens.
     let min_title = 21;
     let min_folder = 8;
-    let mut cols: Vec<SortCol> = [SortCol::Hidden, SortCol::Agent, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive]
+    let mut cols: Vec<Option<SortCol>> = [STATE, Some(SortCol::Hidden), Some(SortCol::Agent), Some(SortCol::Folder), Some(SortCol::Prompts), Some(SortCol::Size), Some(SortCol::LastActive)]
         .into_iter()
-        .filter(|c| *c != SortCol::Hidden || hidden)
+        .filter(|c| *c != Some(SortCol::Hidden) || hidden)
         .collect();
-    let fixed = |c: SortCol| match c {
-        SortCol::Hidden => 16,
-        SortCol::Agent => 8,
-        SortCol::Prompts => 7,
-        SortCol::Size => 8,
-        SortCol::LastActive => 13,
+    let fixed = |c: Option<SortCol>| match c {
+        // `stop failed`
+        STATE => 11,
+        Some(SortCol::Hidden) => 16,
+        Some(SortCol::Agent) => 8,
+        Some(SortCol::Prompts) => 7,
+        Some(SortCol::Size) => 8,
+        Some(SortCol::LastActive) => 13,
         _ => 0,
     };
-    let want = app.sessions.iter()
-        .map(|s| Line::raw(s.title.as_str()).width() + 2 + Line::raw(&states(app.state_word(&s.id))[0]).width())
+    // Without its column a state stands behind the title.
+    let behind = |cols: &[Option<SortCol>], id: &str| if cols.contains(&STATE) { String::new() } else {
+        let state = state(app.state_word(id));
+        if state.is_empty() { state } else { format!("  {state}") }
+    };
+    let want = |cols: &[Option<SortCol>]| app.sessions.iter()
+        .map(|s| Line::raw(s.title.as_str()).width() + 2 + Line::raw(behind(cols, &s.id)).width())
         .max().unwrap_or(0).min(52);
-    let layout = |cols: &[SortCol]| {
+    let layout = |cols: &[Option<SortCol>]| {
         let rest = w.saturating_sub(cols.iter().map(|c| fixed(*c) + 2).sum());
-        let folder_w = if cols.contains(&SortCol::Folder) {
+        let folder_w = if cols.contains(&Some(SortCol::Folder)) {
             (rest * 65 / 100).min(48).min(rest.saturating_sub(min_title))
         } else {
             0
         };
-        // Titles and what runs come before the folder.
-        let folder_w = folder_w.min(rest.saturating_sub(want).max(min_folder));
+        // Titles come before the folder, which keeps a third where they are still long enough to read.
+        let third = (rest / 3).min(rest.saturating_sub(26));
+        let folder_w = folder_w.min(rest.saturating_sub(want(cols)).max(min_folder).max(third));
         (rest - folder_w, folder_w)
     };
-    for drop in [SortCol::Size, SortCol::Prompts, SortCol::Folder, SortCol::Hidden, SortCol::Agent, SortCol::LastActive] {
-        if drop == app.sort.col && (drop != SortCol::LastActive || w >= 58) {
+    for drop in [Some(SortCol::Size), Some(SortCol::Prompts), Some(SortCol::Folder), STATE, Some(SortCol::Hidden), Some(SortCol::Agent), Some(SortCol::LastActive)] {
+        if drop == Some(app.sort.col) && (drop != Some(SortCol::LastActive) || w >= 58) {
             continue;
         }
         let (session_w, folder_w) = layout(&cols);
-        // A few letters of a folder are worth less than a title with its state.
-        let least = if cols.contains(&SortCol::Folder) { min_title.max(want.min(26)) } else { min_title };
-        if session_w >= least && (folder_w >= min_folder || !cols.contains(&SortCol::Folder)) {
+        // A few letters of a folder are worth less than a title.
+        let folder = cols.contains(&Some(SortCol::Folder));
+        let least = if folder { min_title.max(want(&cols).min(26)) } else { min_title };
+        if session_w >= least && (folder_w >= min_folder || !folder) {
             break;
         }
         cols.retain(|c| *c != drop);
     }
     let (session_w, folder_w) = layout(&cols);
     let mut widths = vec![session_w];
-    widths.extend(cols.iter().map(|c| if *c == SortCol::Folder { folder_w } else { fixed(*c) }));
+    widths.extend(cols.iter().map(|c| if *c == Some(SortCol::Folder) { folder_w } else { fixed(*c) }));
 
     // The sorted column carries an arrow. Every column keeps the arrow's place, so no name moves:
     // after the name, or before it in the right-aligned number columns.
@@ -518,7 +529,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         })
     };
     let mut head = vec![title(SortCol::Session)];
-    head.extend(cols.iter().map(|c| title(*c)));
+    head.extend(cols.iter().map(|c| c.map_or_else(|| Cell::from("State"), title)));
     let header = Row::new(head).style(bold()).bottom_margin(u16::from(!tight));
 
     let now = now_ms();
@@ -533,21 +544,25 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
             let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
             let room = session_w.saturating_sub(2);
             let word = app.state_word(&s.id);
-            // The whole state, or a short one where the title would get too short.
-            let state = states(word).into_iter().zip([14, 8])
-                .find(|(state, least)| room.saturating_sub(Line::raw(state.as_str()).width()) >= Line::raw(s.title.as_str()).width().min(*least))
-                .map(|(state, _)| state).unwrap_or_default();
-            let taken = Line::raw(state.as_str()).width();
+            // The colors of the selected row are the ones to read on it.
+            let style = if on { Style::new() } else { state_style(word) };
+            // Not where the title would get too short.
+            let mut told = behind(&cols, &s.id);
+            if room.saturating_sub(Line::raw(told.as_str()).width()) < Line::raw(s.title.as_str()).width().min(8) { told.clear(); }
+            let taken = Line::raw(told.as_str()).width();
             let mut title_spans = vec![
                 if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
                 // In cells: a wide title would else push the state off the row.
                 Span::styled(head_fit(&truncate(&s.title, usize::MAX), room - taken), if placeholder { theme::italic() } else { plain() }),
             ];
             titles.push(2, &title_spans[1].content, false);
-            // The colors of the selected row are the ones to read on it.
-            if !state.is_empty() { title_spans.push(Span::styled(state, if on { Style::new() } else { state_style(word) })); }
+            if !told.is_empty() { title_spans.push(Span::styled(told, style)); }
             let mut cells = vec![Cell::from(Line::from(title_spans))];
             for c in &cols {
+                let Some(c) = c else {
+                    cells.push(Cell::from(Span::styled(state(word), style)));
+                    continue;
+                };
                 cells.push(match c {
                     SortCol::Hidden => {
                         let reason = theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_string();

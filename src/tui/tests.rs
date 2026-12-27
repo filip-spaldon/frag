@@ -128,7 +128,7 @@ fn list_renders_columns() {
     let out = render(&mut f.app, 120, 14);
     assert!(out.contains("Session") && out.contains("Tokens") && out.contains("Last active"), "{out}");
     assert!(out.contains("Fix the pelican bug") && out.contains("Write docs"), "{out}");
-    assert!(out.contains("Agents") && !out.contains("State") && !out.contains("native"), "{out}");
+    assert!(out.contains("Agents") && out.contains("State") && !out.contains("native"), "{out}");
     // One letter for each agent, in a place of its own.
     let row = |title: &str| out.lines().find(|line| line.contains(title)).unwrap().to_owned();
     assert!(row("Fix the pelican bug").contains("bug  ") && row("Fix the pelican bug").contains(" C      "), "{out}");
@@ -2303,7 +2303,7 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
     f.app.sel = f.app.sessions.iter().position(|s| s.id == p_sid).unwrap();
 
     let personal_out = render(&mut f.app, 120, 20);
-    assert!(personal_out.contains("open in another window"), "{personal_out}");
+    assert!(personal_out.lines().any(|line| line.contains("Fix the pelican bug  open ")), "{personal_out}");
 
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none(), "must not open already-open Personal session");
@@ -4106,10 +4106,9 @@ fn the_list_says_what_runs_in_plain_words() {
     let row = |app: &mut App, w: u16| render(app, w, 16).lines().find(|l| l.contains("login flow")).unwrap().to_string();
     assert!(!render(&mut f.app, 120, 16).contains("native"));
     for (state, word) in [(RunState::Works, "works"), (RunState::NeedsYou, "needs you"), (RunState::Idle, "idle"),
-                          (RunState::Done, "done in the background")] {
+                          (RunState::Done, "done")] {
         hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, state);
         for w in [120, 60] {
-            let word = if w == 60 { word.split(" in the").next().unwrap() } else { word };
             assert!(row(&mut f.app, w).contains(word), "{w}: {}", row(&mut f.app, w));
         }
     }
@@ -4118,11 +4117,11 @@ fn the_list_says_what_runs_in_plain_words() {
     assert!(row(&mut f.app, 120).contains("needs you"));
     std::fs::remove_dir_all(f.dir.path().join("hosts")).unwrap();
     f.app.follow_running();
-    assert!(row(&mut f.app, 120).contains("done in the background"), "it ended while nobody looked");
+    assert!(row(&mut f.app, 120).contains("  done "), "it ended while nobody looked");
     let lock = crate::launch::ActiveSessionLock::try_acquire(&f.app.ctx.paths, &sid).unwrap();
     f.app.finished.clear();
     f.app.reload();
-    assert!(row(&mut f.app, 120).contains("open in another window"));
+    assert!(row(&mut f.app, 120).contains("  open "));
     drop(lock);
 }
 
@@ -4260,13 +4259,22 @@ fn an_agent_beside_one_that_works_asks_again_once_the_warning_is_gone() {
     assert_eq!(planned(&f.app).agent, AgentKind::Codex);
 }
 
-/// The state stands behind the title, which keeps the most of the room.
+/// The state has a column. A narrow list has no room for one: there it stands behind the title.
 #[test]
-fn the_state_stands_beside_the_title() {
+fn the_state_has_a_column() {
     let (mut f, sid, folder) = login_flow();
     f.app.finished.insert(sid.clone(), true);
     let row = |app: &mut App, w: u16| render(app, w, 30).lines().find(|line| line.contains("login fl")).unwrap().to_owned();
-    assert!(row(&mut f.app, 120).contains("login flow  done in the background  "), "{}", row(&mut f.app, 120));
+    let place = |app: &mut App, w: u16| {
+        let out = render(app, w, 30);
+        let at = |line: &str, what: &str| line.find(what).map(|at| line[..at].chars().count());
+        let head = out.lines().find(|line| line.contains("Session ") && line.contains("Agents")).unwrap().to_owned();
+        (at(&head, "State"), at(&row(app, w), "done"))
+    };
+    for w in [80, 100, 120, 160] {
+        let (head, state) = place(&mut f.app, w);
+        assert!(head.is_some() && head == state, "{w}: {}", render(&mut f.app, w, 30));
+    }
     assert!(row(&mut f.app, 46).contains("login flow  done "), "{}", row(&mut f.app, 46));
     hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Works);
     let wide = row(&mut f.app, 120);
@@ -4280,6 +4288,21 @@ fn the_state_stands_beside_the_title() {
         assert!(out.lines().any(|line| line.contains('\u{6f22}') && line.contains(" works")), "{w}: {out}");
         assert!(out.contains("Agents"), "{w}: {out}");
     }
+}
+
+/// The cursor stands where the keys go: nowhere while an agent is chosen.
+#[test]
+fn the_new_session_dialog_shows_a_cursor_only_in_a_field() {
+    let mut f = fx();
+    f.app.on_key(ch('n'));
+    let cursor = |app: &App| { let Some(Dialog::Open(form)) = &app.dialog else { panic!("no dialog") }; super::open_dialog::view(app, form, 100, 30).2 };
+    assert_eq!(cursor(&f.app), None);
+    f.app.on_key(code(KeyCode::Up));
+    assert_eq!(cursor(&f.app).map(|(row, _)| row), Some(0));
+    f.app.on_key(code(KeyCode::Down));
+    assert_eq!(cursor(&f.app), None);
+    f.app.on_key(code(KeyCode::Tab));
+    assert!(cursor(&f.app).is_some_and(|(row, _)| row > 0));
 }
 
 #[test]
@@ -4376,7 +4399,7 @@ fn an_agent_without_a_session_has_a_row_until_it_is_indexed() {
     assert_eq!(f.app.sessions.len(), before + 1);
     select(&mut f.app, "new:h9");
     let out = render(&mut f.app, 120, 30);
-    assert!(out.lines().any(|l| l.contains("stub  ⣾ works") && l.contains("   X     ")), "{out}");
+    assert!(out.lines().any(|l| l.contains("▌ stub ") && l.contains("  ⣾ works ") && l.contains("   X     ")), "{out}");
     for key in ['d', 'e', 'v', 'a', 'm'] {
         f.app.on_key(ch(key));
         assert!(f.app.dialog.is_none() && matches!(f.app.screen, Screen::List), "{key}");

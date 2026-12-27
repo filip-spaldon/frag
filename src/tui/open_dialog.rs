@@ -736,7 +736,8 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
     if f.session.is_none() {
         let state = folder_state(&app.ctx.paths.home, &f.folder);
         let (line, column) = ui::folder_field(&f.folder, state, f.focus == Focus::Folder, iw);
-        cursor = column.map(|column| (0, column));
+        // The field tells its column also when another row is chosen.
+        cursor = column.filter(|_| f.focus == Focus::Folder).map(|column| (0, column));
         lines.push(line);
         // Its place stays when the user goes on, so no row moves under the mouse.
         lines.extend(f.names.line(iw).map(|names| if f.focus == Focus::Folder { names } else { Line::raw("") }));

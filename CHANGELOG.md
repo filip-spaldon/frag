@@ -14,8 +14,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   completes its folder.
   `frag open [session] --agent claude|codex|agy` does the same from the shell.
 - **Agents keep working after frag closes.** `ctrl+]` (`[keys] detach`) returns to the list, `enter` switches back, `x`
-  stops an agent, `q` closes only the list and says what goes on. The list says beside the title `works`, `needs you`, `idle`,
-  `done in the background` or `open in another window`. An agent that only rests starts again when it has to get news or a
+  stops an agent, `q` closes only the list and says what goes on. The column State of the list says `works`, `needs you`, `idle`,
+  `done` or `open` (in another window). The New session dialog shows the cursor only in the field that takes the keys. An agent that only rests starts again when it has to get news or a
   message, after a second `enter`.
 - The list shows with one letter each who has a session: `C` Claude, `X` Codex, `A` Agy, `W` a crew. What a crew's Coordinator wrote counts as the crew's:
   its agent has no letter for it and starts anew with a handoff, while the crew goes on.

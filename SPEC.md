@@ -558,8 +558,7 @@ and Delete removes the next grapheme. Bracketed paste inserts at the cursor. Sin
 fields scroll horizontally. Screen actions take precedence over editing keys.
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
-Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title, then what runs there, see State below; a long state gets shorter when the title
-needs the room), Agents (who has a native session of its own in it, one letter each in a place of its own: `C` Claude, `X` Codex, `A` Agy,
+Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title), State (what runs there, see below; a list too narrow for the column has it behind the title), Agents (who has a native session of its own in it, one letter each in a place of its own: `C` Claude, `X` Codex, `A` Agy,
 `W` a crew; the sessions a crew's Coordinator made are the crew's and give their agent no letter), Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
 markers, shown as `22k` or `<1k`), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
@@ -733,11 +732,9 @@ the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where
 `enter` switches back; with two agents in one session, and from Detail, the dialog asks which.
 When the agent ends, frag indexes its transcript and says so if it failed.
 
-- The state, behind the title, says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
-  not show it), `stopped` (its host went without reporting an end, or a crew that should go on or asked for a permission
+- The State column says `works`, `needs you`, `idle`, `done` (it ended while this frag did not show it), `stopped` (its host went without reporting an end, or a crew that should go on or asked for a permission
   has no process: nobody waits for that answer, so its card is not shown, and opening the crew goes on), `waits` and `paused` (crews; their state comes from the database),
-  `starting` (the host is there, the agent not yet), `stopping`, `stop failed` or `open in another window` (it rests there; in herdr-app, where that is a tab, `idle`), and is empty when nothing runs. With little
-  room the long ones are `done` and `open`. Of two agents the one that asks, then the one that works, is named.
+  `starting` (the host is there, the agent not yet), `stopping`, `stop failed` or `open` (it rests in another window; in herdr-app, where that is a tab, `idle`), and is empty when nothing runs. Of two agents the one that asks, then the one that works, is named.
 - A running session is listed and counted under Active even when the curation rules hide it. Trash, both ways,
   is refused while an agent runs it (also `frag rm`), and archiving while an agent or a crew works, waits or needs the user.
   A segment does not move (`m`, `frag attach`) while its agent runs, nor when it is the only one of a session with a crew: the crew would go with it.

@@ -2942,8 +2942,6 @@ fn open_crew_tab(app: &mut App) {
     while !matches!(&app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Crew) {
         app.on_key(code(KeyCode::Right));
     }
-    // The first row turns crews off; the first crew stands below it.
-    app.on_key(code(KeyCode::Down));
 }
 
 fn select_row(app: &mut App, name: &str) {

@@ -3512,12 +3512,12 @@ impl App {
             }
             KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
                 f.tab = tab_at(1);
-                f.sel = 0;
+                f.sel = self.first_row(f.tab);
                 f.reload(&self.ctx);
             }
             KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') => {
                 f.tab = tab_at(-1);
-                f.sel = 0;
+                f.sel = self.first_row(f.tab);
                 f.reload(&self.ctx);
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -3713,6 +3713,9 @@ impl App {
         }
         self.dialog = Some(Dialog::Settings(f));
     }
+
+    /// Where the cursor starts on a tab. One enter too many must not turn crews off, so there it starts below the switch.
+    fn first_row(&self, tab: Tab) -> usize { usize::from(tab == Tab::Crew && self.ctx.cfg.frag.crew) }
 
     /// Whether crews are on, as config.toml says now: another frag may have changed it.
     pub(super) fn crews_on(&mut self) -> bool {

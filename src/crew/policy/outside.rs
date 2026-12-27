@@ -16,6 +16,10 @@ use std::rc::Rc;
 
 /// Text that only the running shell knows. No control character stands in a word otherwise.
 pub(super) const UNKNOWN: char = '\u{2}';
+/// Behind `UNKNOWN`, only in `parts`: it is a number, or a variable that the line does not set. With another `UNKNOWN` behind it the shell
+/// cuts it into words.
+pub(super) const NUMBER: char = '\u{3}';
+pub(super) const UNSET: char = '\u{4}';
 const MAX_DEPTH: usize = 6;
 /// Values of one word, folders a command may stand in, words of one line, and bytes of one word.
 const MAX_VALUES: usize = 32;
@@ -153,17 +157,22 @@ fn named(path: &str) -> bool {
     parts().any(own) || guarded(Path::new(&path)) || PAIRS.iter().any(|pair| joined.contains(&format!("/{pair}/")))
 }
 
+/// Whether a file is the public half of a key, or shows how one with a login looks: `.env.local.example` holds names without values.
+pub(super) fn public(name: &str) -> bool {
+    matches!(name.rsplit_once('.').map_or("", |(_, end)| end), "pub" | "example" | "sample" | "template" | "dist" | "schema")
+        || matches!(name, "public.key" | "public.pem" | "pubkey.pem" | "public_key.pem" | "public-key.pem")
+}
+
 /// Names of keys and logins in any folder.
 pub(super) fn credential(name: &str) -> bool {
     let name = name.to_lowercase();
     let end = name.rsplit_once('.').map_or("", |(_, end)| end);
-    // `.env.local.example` holds names without values.
-    if name.starts_with(".env.") && matches!(end, "example" | "sample" | "template") { return false; }
+    if public(&name) { return false; }
     NAMES.contains(&&*name) || [".env", ".claude.json", "id_rsa", "id_ed25519", "id_ecdsa"].iter().any(|start| name.starts_with(start)) && !HARMLESS.contains(&&*name)
         || matches!(end, "pem" | "key" | "p12" | "pfx" | "kdbx" | "keystore" | "jks" | "gpg" | "env" | "tfvars" | "tfstate" | "ovpn" | "ppk" | "age")
         || name.contains(".tfstate.") || name.contains(".tfvars.") || name.starts_with("wg") && end == "conf"
         || !matches!(end, "md") && !CODE.contains(&end) && ["service-account", "service_account", "serviceaccount"].iter().any(|start| name.starts_with(start))
-        || matches!(&*name, "auth.json" | "hosts.yml" | "rclone.conf" | ".npmrc" | "credentials" | "credentials.json" | "credentials.toml" | "keyrings" | "secrets"
+        || matches!(&*name, "auth.json" | "rclone.conf" | ".npmrc" | "credentials" | "credentials.json" | "credentials.toml" | "keyrings" | "secrets"
             | "secrets.json" | "secrets.toml" | "secrets.yml" | "secrets.yaml" | "cookies" | "cookies.sqlite")
 }
 
@@ -452,8 +461,12 @@ impl<'a> Outside<'a> {
 
     /// The same for one in the project. Git finds the settings of the nearest repository, and that need not be the project's own.
     pub fn repository_inside(&self, folder: &Path) -> bool {
-        folder.ancestors().take_while(|folder| folder.starts_with(self.project)).find(|folder| folder.join(".git").symlink_metadata().is_ok())
-            .is_none_or(|top| starts_nothing_in(top, self.project, &self.budget))
+        for folder in folder.ancestors().take_while(|folder| folder.starts_with(self.project)) {
+            if folder.join(".git").symlink_metadata().is_ok() { return starts_nothing_in(folder, self.project, &self.budget); }
+            // The folder itself can be a repository. That of the project is the user's.
+            if folder.join("HEAD").symlink_metadata().is_ok() && folder.join("objects").exists() { return folder.starts_with(self.project.join(".git")); }
+        }
+        true
     }
 
     /// The project may lie in a folder with such a name, and everything in it would have it too.
@@ -508,7 +521,7 @@ impl<'a> Outside<'a> {
         // The whole text without any grammar first, only for names that need no context.
         if self.text(text, &[], false) == Reach::Protected { return (Reach::Protected, false); }
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { marks: false, trusts: false, again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         // Twice, because a variable can be used above the place where it is set.
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
@@ -523,7 +536,7 @@ impl<'a> Outside<'a> {
     /// The commands of a line, also those in `$(…)` and of a shell that it starts, with the values of its variables.
     pub fn parts(&self, place: &Place, text: &str) -> Parts {
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { marks: true, trusts: !defines(text), again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
         shell.unfold();
@@ -535,7 +548,7 @@ impl<'a> Outside<'a> {
         // Only an address, not data, is what `curl -G` gives.
         let asks = |words: &Vec<Word>| words.iter().any(|word| base(&word[0]) == "curl") && words.iter().any(|word| matches!(&*word[0], "-G" | "--get")) && !words.iter().flatten().any(|word| word.contains('@'));
         let sends = shell.sends(&commands.iter().filter(|words| !asks(words)).cloned().collect::<Vec<_>>()) != Reach::Ordinary;
-        Parts { writes: shell.writes, reads: shell.reads, texts: shell.texts, fed: shell.fed, given: shell.given, folders, sends, login: shell.login, broken: shell.broken || self.budget.spent(), cut: shell.cut, commands }
+        Parts { writes: shell.writes, reads: shell.reads, texts: shell.texts, fed: shell.fed, given: shell.given, folders, sends, login: shell.login, broken: shell.broken || self.budget.spent(), cut: shell.cut, again: shell.again, lost: shell.lost, splits: shell.splits, commands }
     }
 
     /// The real place of a path as a command in `folder` names it.
@@ -552,9 +565,12 @@ impl<'a> Outside<'a> {
     pub fn away(&self, real: &Path) -> bool { !self.own_code(real) && (!self.is_temporary(real) || real.starts_with(&self.home)) }
 
     /// Whether a search through a folder comes to a file with a login, by the names of the files. `ignores`: it leaves out what git
-    /// ignores. None: there is too much to look at.
-    pub fn finds_login(&self, root: &Path, hidden: bool, ignores: bool) -> Option<bool> {
+    /// ignores. `names`: it only looks at files with such a name. None: there is too much to look at.
+    pub fn finds_login(&self, root: &Path, hidden: bool, ignores: bool, names: &[&str]) -> Option<bool> {
         let (mut left, mut folders) = (MAX_ENTRIES, vec![root.to_path_buf()]);
+        let looks = |name: &str| names.is_empty() || names.iter().any(|pattern| fits(base(pattern), name));
+        // Names of the project are read more kindly.
+        let place = Path::new(if self.away(root) { "/" } else { "" });
         while let Some(folder) = folders.pop() {
             for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
                 if left == 0 || !self.budget.enter() || !self.budget.spend(100) { return None; }
@@ -563,10 +579,10 @@ impl<'a> Outside<'a> {
                 let name = name.to_string_lossy();
                 // A key in published code belongs to nobody.
                 if name.starts_with('.') && !hidden || matches!(&*name, ".git" | "node_modules" | "target" | ".venv" | "venv" | "site-packages") { continue; }
-                let private = super::danger::login(Path::new(&*name)) && (name.starts_with('.') || credential(&name)) && !(ignores && ignored(&folder, &name));
+                let private = super::danger::login(&place.join(&*name)) && (name.starts_with('.') || credential(&name)) && !(ignores && ignored(&folder, &name));
                 match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => if private && name.starts_with('.') { return Some(true) } else { folders.push(entry.path()) },
-                    Ok(kind) if kind.is_file() && private => return Some(true),
+                    Ok(kind) if kind.is_dir() => if private && name.starts_with('.') && looks("x") { return Some(true) } else { folders.push(entry.path()) },
+                    Ok(kind) if kind.is_file() && private && looks(&name) => return Some(true),
                     _ => {}
                 }
             }
@@ -639,6 +655,82 @@ impl<'a> Outside<'a> {
     }
 }
 
+/// Whether something in a text comes from elsewhere, and can be any text.
+pub(super) fn unread(text: &str) -> bool { text.match_indices(UNKNOWN).any(|(at, _)| !text[at + 1..].starts_with([NUMBER, UNSET])) }
+
+/// Whether a value has a command in it that a shell would start if it read the value again.
+fn holds_command(value: &str) -> bool { value.contains('`') || value.replace([UNKNOWN, NUMBER, UNSET], "").contains("$(") }
+
+/// Whether a line gives a name another meaning: `wc() { … }`.
+fn defines(text: &str) -> bool { text.contains("function ") || text.match_indices("()").any(|(at, _)| text[at + 2..].trim_start().starts_with(['{', '('])) }
+
+/// Whether a line prints one number, or numbers with nothing between them. Only plain forms count.
+fn prints_number(line: &str) -> bool {
+    #[derive(PartialEq)]
+    enum Prints { Number, First }
+    if line.is_empty() || line.replace("2>/dev/null", "").contains([';', '&', '\n', '`', '(']) { return false; }
+    let mut prints = None;
+    for (at, part) in line.replace("2>/dev/null", "").split('|').enumerate() {
+        let words = part.split_whitespace().collect::<Vec<_>>();
+        let bare = |word: &str| word.trim_matches(['"', '\'']).to_owned();
+        let whole = |word: &str| word.matches(['"', '\'']).count().is_multiple_of(2);
+        // What stands behind `<` is not named in the output.
+        let files = words.iter().take_while(|word| !word.starts_with('<')).skip(1).filter(|word| !word.starts_with('-')).count();
+        let letters = |known: &str| words.iter().filter(|word| word.starts_with('-')).all(|word| word[1..].chars().all(|c| known.contains(c)));
+        // `+%Y-%m-%d`, but no text.
+        let format = |word: &str| bare(word).strip_prefix("+%").is_some_and(|rest| rest.split('%').all(|part| {
+            let part = part.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-');
+            part.starts_with(['s', 'N', 'Y', 'm', 'd', 'H', 'M', 'S', 'j', 'u', 'F', 'y']) && !part[1..].contains(|c: char| !c.is_ascii_digit() && !"-_:".contains(c))
+        }));
+        let before = prints.take();
+        prints = match &words[..] {
+            ["nproc"] | ["id", "-u" | "-g"] => Some(Prints::Number),
+            ["date", format_] if format(format_) => Some(Prints::Number),
+            ["seq", rest @ ..] if rest.iter().all(|word| word.bytes().all(|b| b.is_ascii_digit())) => Some(Prints::Number),
+            ["wc", ..] if files == 0 && letters("lcwm") => Some(Prints::Number),
+            ["wc" | "du", ..] => Some(Prints::First),
+            ["stat", "-c" | "--format", format, rest @ ..] if whole(format) && !rest.iter().any(|word| word.starts_with('-')) && matches!(&*bare(format), "%s" | "%Y" | "%X" | "%Z" | "%W" | "%a" | "%h" | "%i" | "%u" | "%g" | "%z") => Some(Prints::Number),
+            ["ps", "-o", "pid=" | "ppid=" | "rss=" | "vsz=" | "etimes=", rest @ ..] if matches!(rest, [] | ["-p" | "-C" | "--ppid" | "-e", ..]) && !rest.iter().skip(1).any(|word| word.contains('o') && word.len() < 3 || word.starts_with('-')) => Some(Prints::Number),
+            ["pgrep", ..] => Some(if letters("fxnouv") { Prints::Number } else { Prints::First }),
+            ["grep", options, ..] if options.starts_with('-') && options.contains('c') && letters("ciEFwxv") && files <= 2 && !part.contains(['*', '?', '[', '{']) && !part.contains(" $") => Some(Prints::Number),
+            ["git", "rev-list", rest @ ..] if rest.contains(&"--count") => Some(Prints::Number),
+            // Filters.
+            ["head" | "tail"] | ["head" | "tail", "-n", _] if at > 0 => before,
+            ["head" | "tail", count] if at > 0 && count.strip_prefix('-').is_some_and(|count| count.trim_start_matches('n').bytes().all(|b| b.is_ascii_digit())) => before,
+            ["xargs"] if at > 0 => before,
+            ["tr", "-d", ..] if before == Some(Prints::Number) => before,
+            ["awk", "'{print", "$1}'"] | ["awk", "'{print$1}'"] | ["cut", "-f1"] | ["cut", "-d'", "'", "-f1"] | ["cut", "-d", "'", "'", "-f1"] if before.is_some() => Some(Prints::Number),
+            _ => None,
+        };
+    }
+    prints == Some(Prints::Number)
+}
+
+/// Whether a name fits a pattern for names of files. What only the shell knows can be any part of it.
+pub(super) fn fits(pattern: &str, name: &str) -> bool {
+    if pattern.len() > 200 || pattern.matches('{').count() > 4 { return true; }
+    if let Some((before, rest)) = pattern.split_once('{') && let Some((inner, after)) = rest.split_once('}') { return inner.split(',').any(|part| fits(&format!("{before}{part}{after}"), name)); }
+    let (pattern, name) = (pattern.to_lowercase().chars().collect::<Vec<_>>(), name.to_lowercase().chars().collect::<Vec<_>>());
+    // The lengths of the start of the name that the pattern can have taken so far.
+    let mut taken = vec![false; name.len() + 1];
+    taken[0] = true;
+    let mut at = 0;
+    while let Some(&c) = pattern.get(at) {
+        at += 1;
+        match c {
+            '*' | ANY | UNKNOWN => { for n in 0..name.len() { taken[n + 1] |= taken[n]; } }
+            NUMBER | UNSET => {}
+            _ => {
+                let set = if c == '[' { pattern[at..].iter().skip(1).position(|c| *c == ']') } else { None };
+                if let Some(end) = set { at += end + 2; }
+                for n in (0..name.len()).rev() { taken[n + 1] = taken[n] && (set.is_some() || c == '?' || c == name[n]); }
+                taken[0] = false;
+            }
+        }
+    }
+    taken[name.len()]
+}
+
 /// Whether a text is surely a sum, as in `$(($(date +%s)-start))`: what the shell runs in it stands in `$(…)`.
 fn sum(text: &str) -> bool {
     let (mut rest, mut last, mut gap) = (text, ' ', false);
@@ -702,6 +794,12 @@ fn without_urls(text: &str) -> String {
 pub(super) type Word = Vec<String>;
 
 struct Shell<'a> {
+    /// Tells apart what it does not know (`NUMBER`, `UNSET`).
+    marks: bool,
+    /// A program is what its name says.
+    trusts: bool,
+    again: bool,
+    splits: HashSet<usize>,
     outside: &'a Outside<'a>,
     place: &'a Place,
     vars: HashMap<String, Vec<String>>,
@@ -745,11 +843,17 @@ pub(super) struct Parts {
     pub broken: bool,
     /// Its words do not say all that they can be: a variable has too many values.
     pub cut: bool,
+    /// The shell looks for a command in a value that comes from elsewhere, or a value holds one: `x='a[$(ls)]'; echo $((x))`.
+    pub again: bool,
+    /// It goes to a folder that is not known.
+    pub lost: bool,
+    /// The commands with a variable that the shell cuts into words.
+    pub splits: HashSet<usize>,
 }
 
 /// The words of the command that is being read.
 #[derive(Default)]
-struct Open { words: Vec<Word>, word: Option<Word>, heres: Vec<Here>, into: bool, writes: Vec<usize>, from: bool, reads: Vec<usize> }
+struct Open { splits: bool, words: Vec<Word>, word: Option<Word>, heres: Vec<Here>, into: bool, writes: Vec<usize>, from: bool, reads: Vec<usize> }
 
 /// What ends the text of a here-document, whether that is quoted, whether tabs before it count, and its command.
 type Here = (String, bool, bool, usize);
@@ -871,7 +975,7 @@ impl Shell<'_> {
                 '`' => {
                     let Some((body, after)) = rest.split_once('`') else { return self.torn() };
                     self.read(body, depth + 1);
-                    open.push(&UNKNOWN.to_string());
+                    open.push(self.output(body, false));
                     rest = after;
                 }
                 '*' | '?' => open.push(&ANY.to_string()),
@@ -881,6 +985,12 @@ impl Shell<'_> {
                     self.outside.budget.spend(end.unwrap_or(rest.len()) / 4);
                     let end = end.filter(|end| *end > 0 && rest[*end..].starts_with(close));
                     match end {
+                        // Each kind of files is a filter of its own: `--include=*.{rs,toml}`.
+                        Some(end) if self.marks && c == '{' && rest[..end].contains(',') && !rest[..end].contains(['$', '`', '\'', '"', '\\']) && open.word.as_ref().is_some_and(|word| word.len() == 1 && word[0].starts_with("--include=")) => {
+                            let start = open.word.take().unwrap_or_default().concat();
+                            open.word = Some(rest[..end].split(',').take(MAX_VALUES).map(|kind| format!("{start}{kind}")).collect());
+                            rest = &rest[end + 1..];
+                        }
                         Some(end) if c == '[' || rest[..end].contains(',') || rest[..end].contains("..") => {
                             // Every part of `{a,b}` may hold more than a name.
                             if rest[..end].contains(['/', '$', '`']) || c == '{' && rest[..end].split(',').any(|part| part.starts_with('.')) { self.doubt(); }
@@ -921,7 +1031,7 @@ impl Shell<'_> {
                 b'`' => {
                     let Some((body, after)) = rest.split_once('`') else { return self.torn() };
                     self.read(body, depth + 1);
-                    open.push(&UNKNOWN.to_string());
+                    open.push(self.output(body, true));
                     rest = after;
                 }
                 _ => rest = self.dollar(rest, open, depth, true),
@@ -930,15 +1040,40 @@ impl Shell<'_> {
         open.push(rest);
     }
 
+    /// What stands for the output of a command.
+    fn output(&self, line: &str, quoted: bool) -> &'static str {
+        let number = self.marks && self.trusts && prints_number(line);
+        if number { "\u{2}\u{3}" } else if !self.marks || quoted { "\u{2}" } else { "\u{2}\u{2}" }
+    }
+
+    /// Reads a sum, a subscript or the like. The shell calculates the values of the names in it too, and starts a command in them.
+    fn calculate(&mut self, text: &str, depth: usize) {
+        let mut open = Open::default();
+        self.expanded(text, &mut open, depth + 1);
+        self.again |= self.marks && open.word.iter().flatten().any(|text| self.starts_again(text, 0));
+    }
+
+    fn starts_again(&self, text: &str, depth: usize) -> bool {
+        if unread(text) || holds_command(text) || !self.outside.budget.spend(10 + text.len()) { return true; }
+        depth < 4 && text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter_map(|name| self.vars.get(name)).flatten().any(|value| self.starts_again(value, depth + 1))
+    }
+
     /// What follows a `$`. Gives the text behind it.
     fn dollar<'t>(&mut self, rest: &'t str, open: &mut Open, depth: usize, quoted: bool) -> &'t str {
         let unknown = UNKNOWN.to_string();
         if let Some(inner) = rest.strip_prefix("((") {
             let Some(end) = inner.find("))") else { self.torn(); return "" };
             // It can be commands in brackets as well.
-            if sum(&inner[..end]) { self.expanded(&inner[..end], &mut Open::default(), depth + 1); } else { self.read(&inner[..end], depth + 1); }
+            self.calculate(&inner[..end], depth);
+            if !sum(&inner[..end]) { self.read(&inner[..end], depth + 1); }
             open.push("0");
             return &inner[end + 2..];
+        }
+        // An old form of a sum.
+        if self.marks && let Some(inner) = rest.strip_prefix('[') && let Some(end) = closed_by(inner, '[', ']') {
+            self.calculate(&inner[..end], depth);
+            open.push("0");
+            return &inner[end + 1..];
         }
         if let Some(inner) = rest.strip_prefix('(') {
             let Some(end) = closed_by(inner, '(', ')') else { self.torn(); return "" };
@@ -951,15 +1086,21 @@ impl Shell<'_> {
                 ["id", "-u"] => open.push(&user()),
                 ["git", "rev-parse", "--show-toplevel"] => open.push(&self.outside.project.to_string_lossy()),
                 ["command", "-v", name] | ["type", "-P" | "-p", name] | ["which", name] => open.push(&system_program(name).unwrap_or_else(|| format!("{unknown}{}", if is_name(name) { name } else { "" }))),
-                _ => open.push(&unknown),
+                _ => open.push(self.output(line, quoted)),
             }
             return &inner[end + 1..];
         }
         if let Some(inner) = rest.strip_prefix('{') {
             let Some(end) = closed_by(inner, '{', '}') else { self.torn(); return "" };
             let body = &inner[..end];
+            // `${a[x]}` and `${a:x}` calculate, `${x@P}` and `${(e)x}` of zsh start what stands in the value.
+            let named = body.trim_start_matches(['#', '!']);
+            let (name, more) = named.split_at(named.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(named.len()));
+            if self.marks && (more.starts_with('[') || more.strip_prefix(':').is_some_and(|more| !more.starts_with(['-', '=', '+', '?']))) { self.calculate(&more[1..], depth); }
+            let zsh = || body.strip_prefix('(').and_then(|rest| rest.split_once(')')).is_some_and(|(flags, _)| flags.contains(['e', 'P']));
+            self.again |= more.contains("@P") || zsh() || body.starts_with('!') && self.vars.get(name).is_some_and(|values| values.iter().any(|value| unread(value)));
             if is_name(body) {
-                self.variable(body, open);
+                self.variable(body, open, quoted);
             } else if body.starts_with('#') {
                 open.push("0");
             } else {
@@ -981,22 +1122,24 @@ impl Shell<'_> {
         match rest.chars().next() {
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
-                self.variable(&rest[..end], open);
+                self.variable(&rest[..end], open, quoted);
                 &rest[end..]
             }
             Some('?' | '$' | '!' | '#') => { open.push("0"); &rest[1..] }
-            Some(c) if c.is_ascii_digit() || matches!(c, '@' | '*' | '-') => { open.push(&unknown); &rest[1..] }
+            Some(c) if c.is_ascii_digit() || matches!(c, '@' | '*' | '-') => { open.push(self.output("", quoted)); &rest[1..] }
             Some('\'') if !quoted => {
                 // `$'\x2e'`: escapes that frag does not read.
                 let Some(end) = rest[1..].find('\'') else { self.torn(); return "" };
                 if rest[1..=end].contains('\\') { self.doubt(); open.push(&unknown); } else { open.push(&rest[1..=end]); }
                 &rest[end + 2..]
             }
+            // `$"x"` is `x` in bash, or its translation.
+            Some('"') if !quoted => { self.doubt(); open.push(&unknown); rest }
             _ => { open.push("$"); rest }
         }
     }
 
-    fn variable(&mut self, name: &str, open: &mut Open) {
+    fn variable(&mut self, name: &str, open: &mut Open, quoted: bool) {
         let own = |text: &str| vec![text.to_owned()];
         let mut values = match name {
             "HOME" => own("~"),
@@ -1022,7 +1165,15 @@ impl Shell<'_> {
         self.login |= set.is_none() && self::secret(name);
         if set.is_none() && secret { self.worst = self.worst.max(if self::secret(name) { Reach::Protected } else { Reach::Doubt }); }
         values.extend(set.into_iter().flatten().filter(|value| !values.contains(value)).cloned().collect::<Vec<_>>());
-        if values.is_empty() { values.push(UNKNOWN.to_string()); }
+        if values.is_empty() { values.push(if self.marks { [UNKNOWN, UNSET].iter().collect() } else { UNKNOWN.to_string() }); }
+        if self.marks {
+            // Without quotes the shell cuts the value into words, and only there.
+            for value in values.iter_mut().filter(|value| unread(value)) {
+                while value.contains("\u{2}\u{2}") { *value = value.replace("\u{2}\u{2}", "\u{2}"); }
+                if !quoted { *value = value.replace(UNKNOWN, "\u{2}\u{2}").replace("\u{2}\u{2}\u{3}", "\u{2}\u{3}").replace("\u{2}\u{2}\u{4}", "\u{2}\u{4}"); }
+            }
+            open.splits |= !quoted && values.iter().any(|value| value.contains(char::is_whitespace));
+        }
         let word = open.word.take().unwrap_or_else(|| vec![String::new()]);
         if word.len() * values.len() > MAX_VALUES || word.iter().map(String::len).max().unwrap_or(0) + values.iter().map(String::len).max().unwrap_or(0) > MAX_WORD {
             self.doubt();
@@ -1049,6 +1200,7 @@ impl Shell<'_> {
     }
 
     fn set(&mut self, name: &str, value: String) {
+        self.again |= self.marks && holds_command(&value);
         let values = self.vars.entry(name.into()).or_default();
         self.outside.budget.spend(values.len() * (2 + value.len() / 32));
         if !values.contains(&value) { values.push(value); }
@@ -1063,6 +1215,12 @@ impl Shell<'_> {
         for word in std::mem::take(&mut open.writes) { if word >= at.unwrap_or(0) { self.writes.insert((self.commands.len(), word - at.unwrap_or(0))); } }
         for word in std::mem::take(&mut open.reads) { if word >= at.unwrap_or(0) { self.reads.insert((self.commands.len(), word - at.unwrap_or(0))); } }
         let fed = std::mem::take(&mut self.pipe);
+        if std::mem::take(&mut open.splits) { self.splits.insert(self.commands.len()); }
+        // A test of numbers calculates its words, and `-v` a subscript.
+        let counts = |word: &String| matches!(word.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-v");
+        if self.marks && words.first().is_some_and(|word| matches!(word[0].as_str(), "[" | "[[" | "test")) && words.iter().flatten().any(counts) {
+            self.again |= words[1..].iter().flatten().any(|word| self.starts_again(word, 0));
+        }
         match words.first().map(|word| word[0].as_str()) {
             // `|` before a new line.
             None => { self.pipe = fed; return }
@@ -1214,7 +1372,9 @@ impl Shell<'_> {
                     // The shell drops the name of a link for `..`, the file system goes to where it leads.
                     let short = climbs.then(|| without_dots(&base.join(&path)));
                     for path in [Some(path), short].into_iter().flatten() {
-                        let Some(real) = self.outside.real(&base, &path) else { self.doubt(); continue };
+                        // The kernel's own files are no real places, but `danger` has to know of them.
+                        let kernel = || Some(without_dots(&base.join(&path))).filter(|path| self.marks && path.starts_with("/proc"));
+                        let Some(real) = self.outside.real(&base, &path).or_else(kernel) else { self.doubt(); continue };
                         if !folders.contains(&real) { folders.push(real); }
                     }
                 }

@@ -88,6 +88,15 @@ fn default_root(home: &Path, agent: AgentKind) -> PathBuf {
     }
 }
 
+/// The homes of all accounts of an agent: the present one, the default one and those named after it (`~/.claude-work`).
+pub(crate) fn of_accounts(paths: &Paths, agent: AgentKind) -> Vec<PathBuf> {
+    let first = default_root(&paths.home, agent);
+    let name = first.file_name().and_then(OsStr::to_str).unwrap_or_default().to_owned() + "-";
+    let named = std::fs::read_dir(&paths.home).into_iter().flatten().flatten().map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.file_name().and_then(OsStr::to_str).is_some_and(|other| other.starts_with(&name)));
+    [paths.agent_root(agent).to_path_buf(), first].into_iter().chain(named).collect()
+}
+
 /// Where an agent keeps the transcripts of the present account.
 pub(crate) fn transcript_folders(paths: &Paths, agent: AgentKind) -> Vec<PathBuf> {
     transcripts_in(paths.agent_root(agent), agent)

@@ -9,7 +9,7 @@ mod edit;
 mod tests;
 
 use crate::cli::{home_rel, plain};
-use crate::config::{Config, Paths, backup_text};
+use crate::config::{Config, Paths, backup_text, read_text as read};
 use crate::model::AgentKind;
 use anyhow::{Context, Result, bail, ensure};
 use edit::{Format, Holder};
@@ -40,6 +40,8 @@ const RULES: &str = ".agents/AGENTS.md";
 #[derive(Debug)]
 pub struct Change {
     pub path: PathBuf,
+    /// Where it really is: the plan holds only for this place.
+    real: PathBuf,
     pub before: Option<String>,
     pub after: String,
     pub why: &'static str,
@@ -278,9 +280,9 @@ pub fn plan(paths: &Paths, agents: &[AgentKind], undo: bool) -> Result<SetupPlan
         for target in targets(paths, agent)? {
             let shown = home_rel(paths, &target.path.to_string_lossy());
             let change = if undo {
-                plan_undo(&target, &mut record, &mut plan.stays, &shown)
+                plan_undo(paths, &target, &mut record, &mut plan.stays, &shown)
             } else {
-                plan_add(&target, &mut record)
+                plan_add(paths, &target, &mut record)
             };
             let change = change.with_context(|| format!("frag cannot edit {shown}"))?;
             if !undo && change.as_ref().is_some_and(|c| c.before.is_none()) {
@@ -311,7 +313,7 @@ pub fn plan(paths: &Paths, agents: &[AgentKind], undo: bool) -> Result<SetupPlan
     let after = if empty { String::new() } else { serde_json::to_string_pretty(&record)? + "\n" };
     if kept.as_deref().unwrap_or_default() != after {
         plan.changes.push(Change {
-            path: file, before: kept, after, why: "what frag setup --undo takes back", remove: empty, edits: Vec::new(),
+            real: destination(paths, &file)?, path: file, before: kept, after, why: "what frag setup --undo takes back", remove: empty, edits: Vec::new(),
         });
     }
     Ok(plan)
@@ -382,7 +384,7 @@ fn missing_dirs(path: &Path) -> impl Iterator<Item = PathBuf> {
     path.ancestors().skip(1).take_while(|dir| !dir.exists()).map(Path::to_path_buf)
 }
 
-fn plan_add(target: &Target, record: &mut Record) -> Result<Option<Change>> {
+fn plan_add(paths: &Paths, target: &Target, record: &mut Record) -> Result<Option<Change>> {
     let before = read(&target.path)?;
     let mut added = match &before {
         Some(_) => record.files.get(&target.path).cloned().unwrap_or_default(),
@@ -430,12 +432,13 @@ fn plan_add(target: &Target, record: &mut Record) -> Result<Option<Change>> {
     if before.as_ref() == Some(&text) {
         return Ok(None);
     }
+    let real = destination(paths, &target.path)?;
     ensure_writable(&target.path)?;
     record.files.insert(target.path.clone(), added);
-    Ok(Some(Change { path: target.path.clone(), before, after: text, why: target.why, remove: false, edits }))
+    Ok(Some(Change { path: target.path.clone(), real, before, after: text, why: target.why, remove: false, edits }))
 }
 
-fn plan_undo(target: &Target, record: &mut Record, stays: &mut Vec<String>, shown: &str) -> Result<Option<Change>> {
+fn plan_undo(paths: &Paths, target: &Target, record: &mut Record, stays: &mut Vec<String>, shown: &str) -> Result<Option<Change>> {
     let Some(mut added) = record.files.remove(&target.path) else { return Ok(None) };
     let Some(before) = read(&target.path)? else { return Ok(None) };
     let mut text = before.clone();
@@ -471,9 +474,10 @@ fn plan_undo(target: &Target, record: &mut Record, stays: &mut Vec<String>, show
     if text == before && !remove {
         return Ok(None);
     }
+    let real = destination(paths, &target.path)?;
     ensure_writable(&target.path)?;
     let after = if remove { String::new() } else { text };
-    Ok(Some(Change { path: target.path.clone(), before: Some(before), after, why: target.why, remove, edits }))
+    Ok(Some(Change { path: target.path.clone(), real, before: Some(before), after, why: target.why, remove, edits }))
 }
 
 fn plan_links(paths: &Paths, record: &mut Record, plan: &mut SetupPlan) -> Result<()> {
@@ -515,16 +519,40 @@ fn plan_links(paths: &Paths, record: &mut Record, plan: &mut SetupPlan) -> Resul
     Ok(())
 }
 
-/// The text of a config, `None` if there is none.
-fn read(path: &Path) -> Result<Option<String>> {
-    match fs::read(path) {
-        Ok(bytes) => String::from_utf8(bytes).map(Some).with_context(|| format!("{} is not UTF-8", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            ensure!(!path.is_symlink(), "{} is a link to a missing file", path.display());
-            Ok(None)
-        }
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+/// Where a file of setup really is. A link to dotfiles or to the same file of another account is followed; one that
+/// leads to something else that must stay (rules, transcripts, other files of agents, frag's own, keys) is an error.
+fn destination(paths: &Paths, file: &Path) -> Result<PathBuf> {
+    let resolve = crate::fs_safe::resolve_ancestors;
+    let real = resolve(file)?;
+    let homes = AgentKind::ALL.map(|agent| (agent, crate::homes::of_accounts(paths, agent)));
+    let mut same: Vec<PathBuf> = Vec::new();
+    if file == record_file(paths) {
+        same.extend(resolve(&paths.state_dir).ok().zip(file.file_name()).map(|(dir, name)| dir.join(name)));
     }
+    for (agent, homes) in &homes {
+        let mut roots: Vec<PathBuf> = homes.iter().filter_map(|home| resolve(home).ok()).collect();
+        if *agent == AgentKind::Claude && file == paths.claude_json() {
+            roots.extend(resolve(&paths.home).ok());
+            same.extend(roots.iter().map(|root| root.join(".claude.json")));
+        } else if let Ok(rel) = file.strip_prefix(paths.agent_root(*agent)) {
+            same.extend(roots.iter().map(|root| root.join(rel)));
+        }
+    }
+    let mut kept = vec![paths.home.join(".agents"), paths.home.join(RULES), paths.home.join(MEMORY), paths.home.join(SKILLS)];
+    kept.extend([&paths.config_dir, &paths.data_dir, &paths.state_dir].map(PathBuf::clone));
+    kept.extend(Some(paths.home.join(".claude.json")).filter(|config| config != file));
+    for (agent, homes) in homes {
+        for home in homes {
+            kept.extend(["CLAUDE.md", "AGENTS.md", "GEMINI.md", "config/AGENTS.md", "config/GEMINI.md"].map(|rules| home.join(rules)));
+            kept.extend(crate::homes::transcripts_in(&home, agent));
+            kept.push(home);
+        }
+    }
+    let private = real.components().filter_map(|c| c.as_os_str().to_str())
+        .any(|name| [".ssh", ".aws", ".gnupg", ".git", ".env"].contains(&name));
+    let elsewhere = private || kept.iter().filter_map(|place| resolve(place).ok()).any(|place| real.starts_with(place));
+    ensure!(same.contains(&real) || !elsewhere, "{} leads to {}, which setup does not write", file.display(), real.display());
+    Ok(real)
 }
 
 // ---------- apply ----------
@@ -545,17 +573,17 @@ pub fn apply(paths: &Paths, plan: &SetupPlan) -> Result<()> {
         ensure!(link.parent() == Some(&claude_skills(paths)) && *target == paths.home.join(SKILLS).join(name), refuse(link));
     }
     for change in &plan.changes {
-        unchanged(change)?;
+        unchanged(paths, change)?;
         ensure_writable(&change.path)?;
     }
 
     // The record is written first and removed last, so after an error in between undo knows all of it.
     let (own, configs): (Vec<&Change>, Vec<&Change>) = plan.changes.iter().partition(|change| change.path == record);
     if !plan.undo {
-        own.iter().try_for_each(|change| write(change))?;
+        own.iter().try_for_each(|change| write(paths, change))?;
     }
     for (done, change) in configs.iter().enumerate() {
-        write(change).with_context(|| format!("{done} of {} configs were written", configs.len()))?;
+        write(paths, change).with_context(|| format!("{done} of {} configs were written", configs.len()))?;
     }
     for (link, target) in plan.links_to_do() {
         if !plan.undo {
@@ -570,21 +598,20 @@ pub fn apply(paths: &Paths, plan: &SetupPlan) -> Result<()> {
             // One that is in use by now stays.
             let _ = fs::remove_dir(dir);
         }
-        own.iter().try_for_each(|change| write(change))?;
+        own.iter().try_for_each(|change| write(paths, change))?;
     }
     Ok(())
 }
 
-fn unchanged(change: &Change) -> Result<()> {
-    ensure!(read(&change.path)? == change.before, "{} changed meanwhile", change.path.display());
+fn unchanged(paths: &Paths, change: &Change) -> Result<()> {
+    ensure!(read(&change.path)? == change.before && destination(paths, &change.path)? == change.real, "{} changed meanwhile", change.path.display());
     Ok(())
 }
 
 /// The door into the agents' configs: a backup, a new file beside the old one, a last look, a rename.
-fn write(change: &Change) -> Result<()> {
-    let path = &change.path;
+fn write(paths: &Paths, change: &Change) -> Result<()> {
     // A linked config (dotfiles) is written where it really is, and the link stays.
-    let real = if path.is_symlink() { path.canonicalize()? } else { path.clone() };
+    let Change { path, real, .. } = change;
     let dir = real.parent().context("a file without a folder")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let new = dir.join(format!(".frag-setup-{}", uuid::Uuid::new_v4()));
@@ -592,7 +619,7 @@ fn write(change: &Change) -> Result<()> {
         if !change.remove {
             let mut file = crate::adapters::create_private(&new)?;
             file.write_all(change.after.as_bytes())?;
-            if let Some(old) = change.before.as_ref().map(|_| fs::metadata(&real)).transpose()? {
+            if let Some(old) = change.before.as_ref().map(|_| fs::metadata(real)).transpose()? {
                 let mine = file.metadata()?;
                 if (old.uid(), old.gid()) != (mine.uid(), mine.gid()) {
                     fchown(&file, Some(old.uid()), Some(old.gid())).context("keeping the owner")?;
@@ -601,15 +628,15 @@ fn write(change: &Change) -> Result<()> {
             }
             file.sync_all()?;
         }
-        unchanged(change)?;
+        unchanged(paths, change)?;
         ensure_writable(path)?;
         let Some(before) = &change.before else {
-            return Ok(crate::fs_safe::rename_exclusive(&new, &real)?);
+            return Ok(crate::fs_safe::rename_exclusive(&new, real)?);
         };
         backup_text(path, before)?;
-        unchanged(change)?;
+        unchanged(paths, change)?;
         ensure_writable(path)?;
-        if change.remove { fs::remove_file(&real)? } else { fs::rename(&new, &real)? }
+        if change.remove { fs::remove_file(real)? } else { fs::rename(&new, real)? }
         Ok(())
     })();
     if result.is_err() {

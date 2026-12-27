@@ -336,7 +336,7 @@ fn a_file_changed_between_plan_and_apply_is_refused() {
 
     // The last look comes right before the rename: the first one alone would miss a later change.
     let change = plan.changes.iter().find(|c| c.path.ends_with(".claude.json")).unwrap();
-    assert!(write(change).is_err());
+    assert!(write(&home.paths, change).is_err());
     assert_eq!(home.text(".claude.json"), changed);
     assert_eq!(home.kept().len(), before.keys().filter(|p| !p.to_string_lossy().contains(".bak.")).count(), "no file is left beside it");
 
@@ -525,6 +525,73 @@ fn a_config_behind_a_link_is_written_through() {
     fs::remove_file(home.at("dotfiles/codex.toml")).unwrap();
     let error = format!("{:#}", plan(&home.paths, &AgentKind::ALL, false).unwrap_err());
     assert!(error.contains("config.toml is a link to a missing file"), "{error}");
+}
+
+#[test]
+fn a_config_that_leads_into_a_protected_place_is_refused() {
+    for (file, target, text) in [
+        (".claude/settings.json", ".claude/projects/p/one.jsonl", "{\"type\":\"user\"}\n"),
+        (".claude/settings.json", ".claude-work/projects/p/one.jsonl", "{\"type\":\"user\"}\n"),
+        (".codex/config.toml", ".agents/AGENTS.md", "# Rules\n"),
+        (".codex/config.toml", "dotfiles/rules.md", "# Rules\n"),
+        (".codex/config.toml", ".config/frag/config.toml", "# mine\n"),
+        (".gemini/config/skills.json", ".claude/settings.json", CLAUDE_SETTINGS),
+        (".claude.json", ".ssh/hosts.json", "{}\n"),
+        (".gemini/config/skills.json", ".claude.json", CLAUDE_JSON),
+    ] {
+        let home = Home::new();
+        home.put(target, text);
+        if target.starts_with("dotfiles") {
+            fs::remove_file(home.at(RULES)).unwrap();
+            symlink(home.at(target), home.at(RULES)).unwrap();
+        }
+        fs::remove_file(home.at(file)).unwrap();
+        symlink(home.at(target), home.at(file)).unwrap();
+        let before = home.tree();
+        let error = format!("{:#}", plan(&home.paths, &AgentKind::ALL, false).unwrap_err());
+        assert!(error.contains("which setup does not write") && error.contains(target), "{file} -> {target}: {error}");
+        assert_eq!(home.tree(), before);
+    }
+}
+
+#[test]
+fn configs_shared_by_accounts_or_kept_in_dotfiles_are_written() {
+    let home = Home::new();
+    for (file, target) in [
+        (".claude/settings.json", ".claude-work/settings.json"),
+        (".claude.json", "dotfiles/.claude.json"),
+        (".codex/config.toml", "dotfiles/.codex/config.toml"),
+    ] {
+        fs::create_dir_all(home.at(target).parent().unwrap()).unwrap();
+        fs::rename(home.at(file), home.at(target)).unwrap();
+        symlink(home.at(target), home.at(file)).unwrap();
+    }
+    // A home and a folder in one that are links themselves.
+    fs::rename(home.at(".gemini"), home.at("agy")).unwrap();
+    symlink("agy", home.at(".gemini")).unwrap();
+    fs::rename(home.at("agy/config"), home.at("dotfiles/agy")).unwrap();
+    symlink(home.at("dotfiles/agy"), home.at("agy/config")).unwrap();
+    home.setup();
+    assert!(home.text(".claude-work/settings.json").contains("mcp__frag__"));
+    assert!(home.text("dotfiles/.codex/config.toml").contains("[mcp_servers.frag]"));
+    assert!(home.text("dotfiles/agy/mcp_config.json").contains("frag"));
+    assert!(home.at(".claude/settings.json").is_symlink() && home.at(".codex/config.toml").is_symlink());
+}
+
+#[test]
+fn a_link_moved_after_the_question_is_refused() {
+    let home = Home::new();
+    let file = home.at(".codex/config.toml");
+    fs::remove_file(&file).unwrap();
+    for name in ["dotfiles/one.toml", "dotfiles/two.toml"] { home.put(name, CODEX_CONFIG); }
+    symlink(home.at("dotfiles/one.toml"), &file).unwrap();
+    let plan = home.plan();
+    fs::remove_file(&file).unwrap();
+    symlink(home.at("dotfiles/two.toml"), &file).unwrap();
+    let before = home.tree();
+    let error = format!("{:#}", apply(&home.paths, &plan).unwrap_err());
+    assert!(error.contains("changed meanwhile"), "{error}");
+    assert_eq!(home.tree(), before);
 }
 
 #[test]

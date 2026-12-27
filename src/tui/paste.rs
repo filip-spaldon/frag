@@ -14,6 +14,8 @@ const WAIT: Duration = Duration::from_secs(5);
 /// before the next drawing.
 const FAST: usize = 8;
 const PART: Duration = Duration::from_millis(100);
+/// How long a key that could answer a question waits for one that shows it is a part of a text.
+const LONELY: Duration = Duration::from_millis(30);
 const TOGETHER: Duration = Duration::from_secs(1);
 const MOST: usize = 1 << 16;
 /// Characters of a pasted text that still stands in the line itself.
@@ -69,13 +71,26 @@ pub(super) enum Typed { Key(KeyEvent), Text(String) }
 /// A phone's keyboard, for one, types what it has in its clipboard: nobody types that fast, so an enter in it is a line break.
 /// Over a slow connection a typed line can come at once too: an enter that only ends it sends.
 #[derive(Default)]
-pub(super) struct Bursts { last: Option<Instant> }
+pub(super) struct Bursts {
+    /// The last text.
+    last: Option<Instant>,
+    /// The last key that writes something.
+    wrote: Option<Instant>,
+}
 
 impl Bursts {
-    /// How long to wait for the key after these, if they can go on. `began`: when the first was read.
-    pub fn gap(keys: &[KeyEvent], began: Instant) -> Option<Duration> {
+    /// How long to wait for the key after these, if they can go on. `began`: when the first was read. `asks`: one key can answer a question.
+    pub fn gap(keys: &[KeyEvent], began: Instant, asks: bool) -> Option<Duration> {
         let last = keys.last().and_then(typed).filter(|_| keys.len() < MOST && began.elapsed() < TOGETHER)?;
+        if asks && keys.len() < 2 { return Some(LONELY); }
         Some(Duration::from_millis(match keys.len() { ..2 => 4, 2..FAST => 20, _ if last == '\r' => 150, _ => 60 }))
+    }
+
+    /// Whether this is one key that somebody pressed for itself: nothing came with it, and no text ended right before it.
+    pub fn alone(&mut self, keys: &[KeyEvent], began: Instant) -> bool {
+        let new = self.wrote.is_none_or(|at| began.saturating_duration_since(at) >= PART);
+        if keys.iter().any(|key| typed(key).is_some()) { self.wrote = Some(Instant::now()); }
+        new && keys.len() == 1
     }
 
     /// `began`: when the first of the keys was read.
@@ -140,8 +155,23 @@ mod tests {
         // Other keys stay what they are.
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(Bursts::default().split([vec![up], keys("one line\rtwo")].concat(), now), [Typed::Key(up), Typed::Text("one line\ntwo".into())]);
-        assert!(Bursts::gap(&[up], now).is_none() && Bursts::gap(&keys("a"), now).unwrap() < Duration::from_millis(5));
-        assert!(now.checked_sub(TOGETHER).is_none_or(|began| Bursts::gap(&keys("a"), began).is_none()));
+        assert!(Bursts::gap(&[up], now, true).is_none() && Bursts::gap(&keys("a"), now, false).unwrap() < Duration::from_millis(5));
+        assert!(now.checked_sub(TOGETHER).is_none_or(|began| Bursts::gap(&keys("a"), began, true).is_none()));
+    }
+
+    #[test]
+    fn a_key_with_others_or_right_behind_a_text_is_not_alone() {
+        let now = Instant::now();
+        for text in ["12", "1. do it", "a\r1"] { assert!(!Bursts::default().alone(&keys(text), now), "{text}"); }
+        let mut bursts = Bursts::default();
+        assert!(bursts.alone(&keys("1"), now));
+        // The next part of a paste.
+        assert!(!bursts.alone(&keys("2"), Instant::now()));
+        bursts.wrote = Instant::now().checked_sub(PART);
+        assert!(bursts.alone(&keys("2"), Instant::now()));
+        // An arrow writes nothing.
+        let mut bursts = Bursts::default();
+        assert!(bursts.alone(&[KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)], now) && bursts.alone(&keys("1"), Instant::now()));
     }
 
     #[test]

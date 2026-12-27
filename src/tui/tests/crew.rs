@@ -384,6 +384,134 @@ fn a_whole_question_that_changes_takes_no_digit_at_once() {
     assert_eq!(c.told(), Command::Decide { request: second, decision: Decision::Allow, scope: Scope::Once });
 }
 
+/// Keys the terminal sends at once, and since when they can have waited.
+fn burst(c: &mut Crew, text: &str, since: Instant) {
+    let keys = text.chars().map(|c| if c == '\r' { code(KeyCode::Enter) } else { ch(c) }).collect();
+    super::super::type_keys(&mut c.f.app, keys, &mut Default::default(), Instant::now(), since);
+}
+
+#[test]
+fn a_covered_card_takes_no_digit_until_it_is_seen_again() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    c.see(100, 30);
+    // The question comes while something stands in its place, or over it.
+    type Cover = fn(&mut Crew);
+    let covers: [(Cover, &str); 5] = [
+        (|c| { type_str(&mut c.f.app, "/mode"); c.key(KeyCode::Enter); }, "ask before every edit"),
+        (|c| type_str(&mut c.f.app, "/"), "enter Run"),
+        (|c| { type_str(&mut c.f.app, "/roles"); c.key(KeyCode::Enter); }, " · roles"),
+        (|c| c.f.app.dialog = Some(Dialog::Help), " Keys "),
+        (|c| for _ in 0..2 { c.key(KeyCode::BackTab); }, "the agents ask for nothing"),
+    ];
+    for (cover, shown) in covers {
+        cover(&mut c);
+        let id = c.asks_for("executor", "rm old", true);
+        let out = c.see(100, 30);
+        assert!(out.contains(shown), "{shown}: {out}");
+        std::thread::sleep(Duration::from_millis(310));
+        render(&mut c.f.app, 100, 30);
+        c.key(KeyCode::Esc);
+        // The list of commands leaves its text behind.
+        if shown == "enter Run" { c.key(KeyCode::Backspace); }
+        assert!(render(&mut c.f.app, 100, 30).contains("until the crew ends"), "{shown}");
+        c.press('1');
+        c.told_nothing();
+        c.key(KeyCode::Backspace);
+        render(&mut c.f.app, 100, 30);
+        std::thread::sleep(Duration::from_millis(310));
+        c.press('1');
+        assert_eq!(c.told(), Command::Decide { request: id, decision: Decision::Allow, scope: Scope::Once }, "{shown}");
+        db::settle(&c.runner.conn, id, None).unwrap();
+        c.see(100, 30);
+    }
+}
+
+#[test]
+fn a_digit_of_a_text_or_from_before_the_card_is_no_answer() {
+    for whole in [false, true] {
+        let mut c = crew();
+        let id = c.asks_for("executor", "rm old", true);
+        c.see(100, 30);
+        if whole { c.key(KeyCode::Enter); }
+        assert!(render(&mut c.f.app, 100, 30).contains("until the crew ends"));
+        let drawn = Instant::now();
+        std::thread::sleep(Duration::from_millis(400));
+        let line = |c: &mut Crew, text: &str| {
+            let Screen::Crew(window) = &mut c.f.app.screen else { panic!("no window") };
+            // The page of the whole question has no line.
+            assert_eq!(window.input.text(), if whole { "" } else { text });
+            window.input.clear();
+        };
+        // One line a phone pastes as keys (Termux).
+        burst(&mut c, "1. do it", Instant::now());
+        line(&mut c, "1. do it");
+        burst(&mut c, "12", Instant::now());
+        line(&mut c, "12");
+        // It waited while frag did something else.
+        burst(&mut c, "1", drawn + Duration::from_millis(200));
+        line(&mut c, "1");
+        c.told_nothing();
+        render(&mut c.f.app, 100, 30);
+        burst(&mut c, "1", Instant::now());
+        assert_eq!(c.told(), Command::Decide { request: id, decision: Decision::Allow, scope: Scope::Once });
+    }
+}
+
+#[test]
+fn a_click_that_waited_is_no_answer() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    let id = c.asks_for("executor", "rm old", true);
+    c.see(120, 30);
+    let at = locate(&mut c.f.app, "1  once");
+    let drawn = Instant::now();
+    std::thread::sleep(Duration::from_millis(400));
+    c.f.app.press.since = Some(drawn);
+    click(&mut c.f.app, at);
+    c.told_nothing();
+    std::thread::sleep(Duration::from_millis(460));
+    c.f.app.press.since = None;
+    click(&mut c.f.app, at);
+    assert_eq!(c.told(), Command::Decide { request: id, decision: Decision::Allow, scope: Scope::Once });
+}
+
+#[test]
+fn only_a_yes_turns_bypass_on() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    let turn = c.asks("start the server");
+    serves(&c);
+    c.answers(turn, "It runs.");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    c.see(120, 30);
+    let bypass = |c: &mut Crew| {
+        while !render(&mut c.f.app, 120, 30).contains("the agents ask for nothing") { c.key(KeyCode::BackTab); }
+    };
+    // A click opens what it is on.
+    let row = locate(&mut c.f.app, "npm run dev");
+    click(&mut c.f.app, row);
+    std::thread::sleep(Duration::from_millis(700));
+    bypass(&mut c);
+    let row = locate(&mut c.f.app, "npm run dev");
+    click(&mut c.f.app, row);
+    assert!(c.see(120, 30).contains("listening on"));
+    c.told_nothing();
+    c.key(KeyCode::Esc);
+    c.key(KeyCode::Esc);
+    // Nor is an enter that belongs to a text one, or one behind a paste.
+    bypass(&mut c);
+    burst(&mut c, "\rno", Instant::now());
+    c.told_nothing();
+    c.key(KeyCode::Esc);
+    let Screen::Crew(window) = &mut c.f.app.screen else { panic!("no window") };
+    window.input.clear();
+    bypass(&mut c);
+    c.f.app.on_paste("do it");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Message("do it".into()));
+}
+
 #[test]
 fn esc_drops_a_refusal_whose_question_is_gone() {
     let mut c = crew();

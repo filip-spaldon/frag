@@ -151,12 +151,50 @@ fn should_suspend(app: &App, key: event::KeyEvent) -> bool {
         && !crate::config::KeyAction::ALL.iter().any(|&a| app.ctx.cfg.keys.matches(a, key))
 }
 
+/// Reads what the terminal sends, and knows how long it can have waited for that.
+struct Events {
+    held: Option<Event>,
+    /// The last moment nothing waited. What was read since came after it.
+    quiet: Instant,
+}
+
+impl Events {
+    fn wait(&mut self, time: Duration) -> Result<bool> {
+        if self.held.is_some() || event::poll(Duration::ZERO)? { return Ok(true); }
+        self.quiet = Instant::now();
+        let came = event::poll(time)?;
+        if came { self.quiet = Instant::now(); }
+        Ok(came)
+    }
+
+    fn next(&mut self) -> Result<Event> { Ok(match self.held.take() { Some(event) => event, None => event::read()? }) }
+}
+
+/// Does what keys that came together say. `began`: when the first was read. `since`: they are no older.
+fn type_keys(app: &mut App, keys: Vec<event::KeyEvent>, bursts: &mut paste::Bursts, began: Instant, since: Instant) {
+    app.press = app::Press { alone: bursts.alone(&keys, began), since: Some(since) };
+    for typed in if app.takes_text() { bursts.split(keys, began) } else { keys.into_iter().map(paste::Typed::Key).collect() } {
+        app.mouse.cancel_press();
+        let key = match typed {
+            paste::Typed::Key(key) => key,
+            paste::Typed::Text(text) => { app.on_paste(&text); continue; }
+        };
+        if should_suspend(app, key) {
+            SUSPEND.store(true, Ordering::Relaxed);
+            continue;
+        }
+        app.on_key(key);
+        if app.quit { break; }
+    }
+}
+
 fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous: libc::sighandler_t) -> Result<()> {
     let colors::Startup { mut keys, mut late } = startup;
     // Start the window after indexing, since replies may already be queued on stdin.
     let expires = Instant::now() + Duration::from_secs(2);
     let mut captured = false;
-    let (mut bursts, mut held, mut began) = (paste::Bursts::default(), None, Instant::now());
+    let (mut bursts, mut began) = (paste::Bursts::default(), Instant::now());
+    let mut events = Events { held: None, quiet: began };
     while !app.quit {
         if SUSPEND.swap(false, Ordering::Relaxed) {
             app.mouse.reset();
@@ -233,12 +271,12 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
             wait = wait.min(expires.saturating_duration_since(Instant::now()));
         }
         let tick = Instant::now() + wait;
-        if keys.is_empty() && (held.is_some() || event::poll(wait)?) {
+        if keys.is_empty() && events.wait(wait)? {
             // Process a burst of drag reports before drawing, without delaying a release.
             let until = Instant::now() + Duration::from_millis(8);
             let mut moved = false;
             loop {
-                match match held.take() { Some(event) => event, None => event::read()? } {
+                match events.next()? {
                     Event::Key(key) => {
                         began = Instant::now();
                         if let Some(filter) = &mut late {
@@ -247,25 +285,26 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
                             }
                         } else {
                             keys.push(key);
-                            while app.takes_text() && let Some(gap) = paste::Bursts::gap(&keys, began) && event::poll(gap)? {
-                                match event::read()? {
+                            while (app.takes_text() || app.asks()) && let Some(gap) = paste::Bursts::gap(&keys, began, app.asks()) && events.wait(gap)? {
+                                match events.next()? {
                                     Event::Key(key) => keys.push(key),
-                                    other => { held = Some(other); break; }
+                                    other => { events.held = Some(other); break; }
                                 }
                             }
                         }
                         // The parts of a late reply come in one burst.
-                        if late.is_none() || !keys.is_empty() || !event::poll(Duration::ZERO)? { break; }
+                        if late.is_none() || !keys.is_empty() || !events.wait(Duration::ZERO)? { break; }
                     }
                     Event::Mouse(mouse) if captured && matches!(mouse.kind,
                         event::MouseEventKind::Moved | event::MouseEventKind::Drag(_)) => {
                         moved |= app.drag_mouse(mouse);
                         let deadline = if moved { until } else { tick };
                         let left = deadline.saturating_duration_since(Instant::now());
-                        if !left.is_zero() && event::poll(left)? { continue; }
+                        if !left.is_zero() && events.wait(left)? { continue; }
                         break;
                     }
                     Event::Mouse(mouse) if captured => {
+                        app.press = app::Press { alone: true, since: Some(events.quiet) };
                         app.on_mouse(mouse);
                         break;
                     }
@@ -275,20 +314,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
                 }
             }
         }
-        let typed = std::mem::take(&mut keys);
-        for typed in if app.takes_text() { bursts.split(typed, began) } else { typed.into_iter().map(paste::Typed::Key).collect() } {
-            app.mouse.cancel_press();
-            let key = match typed {
-                paste::Typed::Key(key) => key,
-                paste::Typed::Text(text) => { app.on_paste(&text); continue; }
-            };
-            if should_suspend(app, key) {
-                SUSPEND.store(true, Ordering::Relaxed);
-                continue;
-            }
-            app.on_key(key);
-            if app.quit { break; }
-        }
+        if !keys.is_empty() { type_keys(app, std::mem::take(&mut keys), &mut bursts, began, events.quiet); }
     }
     Ok(())
 }

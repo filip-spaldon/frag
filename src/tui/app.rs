@@ -1110,8 +1110,18 @@ impl Drop for PublishCall {
     }
 }
 
+/// How the key or click that is handled now came.
+#[derive(Clone, Copy)]
+pub(super) struct Press {
+    /// No other key came with it: it is no part of a text.
+    pub alone: bool,
+    /// It is no older than this. None: it has just come.
+    pub since: Option<Instant>,
+}
+
 pub struct App {
     pub(super) mouse: super::mouse::Mouse,
+    pub(super) press: Press,
     pub ctx: Ctx,
     /// Process-local active workspace (`"personal"` or a configured remote workspace name).
     pub workspace: String,
@@ -1191,6 +1201,7 @@ impl App {
         let msg = ctx.cfg.crew_notice().map(|text| Msg { text: text.into(), err: false });
         let mut a = App {
             mouse: Default::default(),
+            press: Press { alone: true, since: None },
             ctx,
             workspace: "personal".into(),
             view: View::Active,
@@ -1689,7 +1700,10 @@ impl App {
     }
 
     /// Another program had the terminal: it knows nothing any more.
-    pub(super) fn terminal_was_away(&mut self) { self.told = None; }
+    pub(super) fn terminal_was_away(&mut self) {
+        self.told = None;
+        self.hide_card();
+    }
 
     /// Asks herdr what its panes hold.
     pub(super) fn list_tabs(&mut self) {

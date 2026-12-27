@@ -1,7 +1,7 @@
 //! The crew window: one conversation, a line to write, and what is behind `enter` and `c`.
 //! What reaches the crew's process goes out on a thread of its own, so nothing here waits.
 
-use super::app::{App, Dialog, HerdrNews, Msg, Screen, UsageForm};
+use super::app::{App, Dialog, HerdrNews, Msg, Press, Screen, UsageForm};
 use super::crew_card::{self, Answer};
 use super::crew_changes::Changes;
 use super::crew_context::{self, Contexts};
@@ -59,6 +59,8 @@ const RULED: usize = 12;
 const AIR: u16 = 16;
 /// The mode is chosen by going through the list: only one that rests this long is meant.
 const MODE_RESTS: Duration = Duration::from_millis(700);
+/// A card is in sight this long before an answer counts.
+const CARD_RESTS: Duration = Duration::from_millis(300);
 /// Between two looks at the branch.
 const GIT: Duration = Duration::from_secs(2);
 
@@ -110,7 +112,9 @@ pub struct CrewWindow {
     items: Vec<(Item, Range<usize>)>,
     rows: usize,
     height: usize,
+    /// The card in sight, and since when.
     card: crew_card::Seen,
+    card_since: Instant,
     rows_made: crew_talk::Cache,
     /// The turns whose line "How it went" is unfolded, by their id.
     unfolded: BTreeSet<i64>,
@@ -280,8 +284,32 @@ impl CrewWindow {
     /// The question the line says no to got its answer elsewhere. The text is no message until the user says so.
     fn refusal_gone(&self) -> bool { self.refusing.is_some_and(|id| !self.cards().any(|(card, ..)| *card == id)) }
 
+    /// Notes the card that is in sight now. None: nothing shows it, or something covers it.
+    fn shows(&mut self, card: Option<i64>) {
+        if self.card.id() != card { self.card_since = Instant::now(); }
+        self.card.shows(card);
+    }
+
+    /// Whether nothing has the place of the card.
+    fn shows_cards(&self) -> bool {
+        match self.page {
+            Page::Talk => self.mode_picker.is_none() && !self.slash_visible() && !self.names_visible() && !self.confirms() && !self.refusal_gone(),
+            Page::Detail(None, _) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether enter turns bypass on.
+    fn confirms(&self) -> bool { matches!(self.mode, Some((Mode::Bypass, _))) }
+
+    /// Bypass is only taken with a yes: whatever else the user does is a no.
+    fn no_bypass(&mut self) { if self.confirms() { self.mode = None; } }
+
     /// What a digit says to the card with this number. Only the one the user has seen for a moment gets an answer.
-    fn answer(&self, id: i64, digit: char) -> Option<Answer> {
+    fn answer(&self, id: i64, digit: char, press: Press) -> Option<Answer> {
+        // A digit of a text that is pasted as keys, or one that was pressed before the user could read the card, says nothing.
+        let read = press.since.unwrap_or_else(Instant::now).saturating_duration_since(self.card_since) >= CARD_RESTS;
+        if !press.alone || !read { return None; }
         if self.refusing.is_some() || self.mode.is_some() || self.mode_picker.is_some() { return None; }
         let (_, _, card) = self.asks().filter(|(asks, ..)| *asks == id)?;
         crew_card::answer(&self.card, id, card, digit)
@@ -378,6 +406,7 @@ impl CrewWindow {
 
     /// Puts a pasted text in the line, a long one as a mark.
     fn paste(&mut self, text: &str) {
+        self.no_bypass();
         self.selected = None;
         self.leave_mark(false);
         let mut clean = Input::whole();
@@ -584,7 +613,7 @@ impl CrewWindow {
                 let enter = if self.names.as_ref().is_some_and(Names::takes) { "Take" } else { "Send" };
                 vec![hint("enter", enter, 0), hint("tab", "Complete", 0), hint("↑↓", "Select", 1), hint("esc", "Close", 0)]
             }
-            Page::Talk if matches!(self.mode, Some((Mode::Bypass, _))) =>
+            Page::Talk if self.confirms() =>
                 vec![hint("enter", "Turn bypass on", 0), hint("shift+tab", "Next mode", 1), hint("esc", "Leave it", 0)],
             Page::Talk if self.refusal_gone() => vec![hint("tab", "Make it a message", 0), hint("esc", "Drop it", 0)],
             Page::Talk if self.refusing.is_some() => vec![hint("enter", "Refuse", 0), hint("esc", "Back", 0)],
@@ -655,7 +684,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), card_since: Instant::now(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: Default::default(), _shown: shown,
             };
             window.read(store, self.hosts.as_deref())?;
@@ -956,6 +985,12 @@ impl App {
         self.dialog.is_none() && matches!(&self.screen, Screen::Crew(window) if matches!(window.page, Page::Talk) && window.mode_picker.is_none())
     }
 
+    /// Whether one key can answer a question now.
+    pub(super) fn asks(&self) -> bool { self.dialog.is_none() && matches!(&self.screen, Screen::Crew(window) if window.card.id().is_some()) }
+
+    /// The screen shows something else: no card is in sight.
+    pub(super) fn hide_card(&mut self) { if let Screen::Crew(window) = &mut self.screen { window.shows(None); } }
+
     pub(super) fn crew_paste(&mut self, text: &str) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if let Page::Roles(Roles { form: Some(form), .. }) = &mut window.page && form.field == Field::Job { return form.paste(text); }
@@ -997,6 +1032,7 @@ impl App {
                 } else {
                     let n = window.next_image();
                     window.images.insert(n, path);
+                    window.no_bypass();
                     window.selected = None;
                     window.leave_mark(false);
                     window.input.paste(&format!("{} ", images::mark(n)));
@@ -1159,7 +1195,7 @@ impl App {
         let Screen::Crew(window) = &mut self.screen else { return };
         if leaves(&self.ctx.cfg.keys.detach, k) { return self.leave_crew(); }
         if let KeyCode::Char(c @ '1'..='3') = k.code && k.modifiers.is_empty() && matches!(window.page, Page::Talk | Page::Detail(None, _))
-            && window.input.text().is_empty() && let Some(id) = window.card.id() && let Some(said) = window.answer(id, c)
+            && window.input.text().is_empty() && let Some(id) = window.card.id() && let Some(said) = window.answer(id, c, self.press)
         {
             return self.decide(id, said);
         }
@@ -1270,7 +1306,7 @@ impl App {
     /// A click on what a card offers. It counts only for the card it was drawn for.
     pub(super) fn click_card(&mut self, id: i64, digit: char) {
         let Screen::Crew(window) = &self.screen else { return };
-        if let Some(said) = window.answer(id, digit) { self.decide(id, said); }
+        if let Some(said) = window.answer(id, digit, self.press) { self.decide(id, said); }
     }
 
     fn decide(&mut self, id: i64, said: Answer) {
@@ -1321,12 +1357,12 @@ impl App {
         }
         if let Some((mode, _)) = window.mode {
             match k.code {
-                KeyCode::Enter => {
+                // An enter of a text is no yes.
+                KeyCode::Enter if mode != Mode::Bypass || self.press.alone => {
                     window.mode = None;
                     return self.send_crew(Some(Command::Mode(mode)));
                 }
                 KeyCode::Esc => { window.mode = None; return; }
-                // Bypass is only taken with a yes.
                 _ if mode == Mode::Bypass => window.mode = None,
                 _ => {}
             }
@@ -1468,8 +1504,11 @@ impl App {
     /// for a task, which `x` can stop. `double`: the second of two quick ones.
     pub(super) fn click_crew(&mut self, at: usize, double: bool) {
         let Screen::Crew(window) = &mut self.screen else { return };
+        window.no_bypass();
         let end = window.end();
-        let chosen = match &mut window.page {
+        // It opens what was clicked and nothing else: an enter would mean what waits for one.
+        let enter = KeyEvent::from(KeyCode::Enter);
+        match &mut window.page {
             Page::Talk => {
                 let Some((item, _)) = window.items.get(at).cloned() else { return };
                 if !matches!(item, Item::Task(_)) {
@@ -1478,26 +1517,21 @@ impl App {
                     if !double { window.open_item(item); }
                     return;
                 }
-                window.selected.replace(item) == Some(item)
+                if window.selected.replace(item) == Some(item) { window.open_item(item); }
             }
-            Page::Changes(changes, _) => std::mem::replace(&mut changes.sel, at) == at,
-            Page::Roles(roles) if roles.form.is_none() && roles.name.is_none() => std::mem::replace(&mut roles.sel, at) == at,
-            Page::Context(context) => std::mem::replace(&mut context.sel, at) == at,
+            Page::Changes(changes, _) => if std::mem::replace(&mut changes.sel, at) == at { self.changes_key(enter); },
+            Page::Roles(roles) if roles.form.is_none() && roles.name.is_none() => if std::mem::replace(&mut roles.sel, at) == at { self.roles_key(enter); },
+            Page::Context(context) => if std::mem::replace(&mut context.sel, at) == at { self.context_key(enter); },
             // A click only chooses.
-            Page::Later(later) => {
-                later.sel = at;
-                return;
-            }
+            Page::Later(later) => later.sel = at,
             Page::Detail(_, top) => {
                 let Some(id) = window.long.get(at).copied().filter(|_| !double) else { return };
                 if !window.thoughts.remove(&id) { window.thoughts.insert(id); }
                 // Its head stays where it was clicked, also at the end.
                 *top = Some(top.unwrap_or(end));
-                return;
             }
-            Page::Roles(_) => return,
-        };
-        if chosen { self.on_key(KeyCode::Enter.into()); }
+            Page::Roles(_) => {}
+        }
     }
 
     pub(super) fn scroll_crew(&mut self, down: bool, by: usize) {
@@ -1539,10 +1573,8 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     if matches!(window.page, Page::Detail(None, _)) && window.asks().is_none() { window.page = Page::Talk; }
     f.render_widget(Paragraph::new(head(window, paths, usize::from(top.width))), top);
     mouse::hit(body, Target::Wheel);
-    if matches!(window.page, Page::Talk | Page::Detail(None, _)) {
-        let shown = window.asks().map(|(id, ..)| *id).filter(|_| !window.refusal_gone());
-        window.card.shows(shown);
-    }
+    let card = window.asks().map(|(id, ..)| *id).filter(|_| free && window.shows_cards());
+    window.shows(card);
     // Some air above the keys.
     let body = if matches!(window.page, Page::Talk) || body.height < AIR { body } else { Rect { height: body.height - 1, ..body } };
     match &window.page {
@@ -1702,7 +1734,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         lines
     } else {
         match (window.mode, window.asks()) {
-            (Some((Mode::Bypass, _)), _) => crew_talk::marked(" ! ", "bypass: the agents ask for nothing, outside the project too", warn(), width, 2),
+            _ if window.confirms() => crew_talk::marked(" ! ", "bypass: the agents ask for nothing, outside the project too", warn(), width, 2),
             _ if gone => crew_talk::marked(" ! ", "the question is gone: this was not sent", warn(), width, 2),
             (_, Some((id, role, card))) => {
                 let more = window.cards().count() - 1;
@@ -1727,8 +1759,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     }
     let [talk, card, line, _] = Layout::vertical([Constraint::Min(1), Constraint::Length(below.len() as u16), Constraint::Length(input_rows as u16), Constraint::Length(air as u16)]).areas(area);
     // The buttons of a card.
-    if let Some(id) = window.card.id() && window.refusing.is_none() && window.mode.is_none() && window.mode_picker.is_none() && !window.slash_visible() && !window.names_visible()
-    {
+    if let Some(id) = window.card.id() && window.refusing.is_none() && window.mode.is_none() {
         for (at, line) in below[..below.len() - keys_ruled].iter().enumerate().filter(|(_, line)| line.spans.iter().any(|span| span.style == theme::pill())) {
             mouse::card_hints(mouse::row(card, at), line, id);
         }

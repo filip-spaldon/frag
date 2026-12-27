@@ -66,8 +66,8 @@ pub struct CrewRow {
     roles: Vec<String>,
     /// The session has a crew: its state. `names` is then the one name.
     pub state: Option<&'static str>,
-    /// The user was told what bypass means.
-    warned: bool,
+    /// What the user was told, for example what bypass means. Another enter takes only this.
+    warned: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,10 +98,10 @@ pub struct OpenForm {
     /// Continue with what other agents did since.
     pub news: bool,
     pub error: Option<String>,
-    /// The agent the user was warned about and may now open with another enter.
-    warned: Option<AgentKind>,
-    /// The row whose `enter` ends a resting agent first, once the user was told.
-    ends: Option<usize>,
+    /// The agent the user was warned about, and of what. Another enter opens it.
+    warned: Option<(AgentKind, &'static str)>,
+    /// The process that rests and ends first, and what the user was told about it. Another enter ends only this one, for this.
+    ends: Option<(String, String)>,
     /// The screen is too short for every row: only the chosen one shows.
     pub compact: std::cell::Cell<bool>,
     /// Lines above the rows.
@@ -119,7 +119,7 @@ impl CrewRow {
             Ok(def) => (def.mode, roles_by_agent(&def)),
             Err(error) => (Mode::default(), vec![format!("{error:#}")]),
         };
-        self.warned = false;
+        self.warned = None;
     }
 
     /// The presets with the chosen one marked, and its roles. What has no room on the left or on the right is an `…`.
@@ -242,10 +242,11 @@ impl OpenForm {
     /// It did not open: the dialog shows why, and asks again before it ends anything.
     pub(super) fn comes_back(&mut self, why: String) { (self.ends, self.error) = (None, Some(why)); }
 
-    /// Says once what ending a resting agent means. True when the user has read it and goes on.
-    fn may_end(&mut self, why: String) -> bool {
-        if self.ends == Some(self.sel) { return true; }
-        (self.ends, self.error) = (Some(self.sel), Some(why));
+    /// Says once what ending this resting agent means. True when the user has read it, still sees it and goes on.
+    fn may_end(&mut self, r: &Running, why: String) -> bool {
+        let asked = Some((r.id().to_owned(), why.clone()));
+        if self.ends == asked && self.error.as_ref() == Some(&why) { return true; }
+        (self.ends, self.error) = (asked, Some(why));
         false
     }
 
@@ -380,7 +381,7 @@ impl App {
         };
         let mut crew = CrewRow {
             names: session.and_then(|sid| self.crew_names.get(sid)).map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: Mode::default(),
-            roles: Vec::new(), state: session.and_then(|sid| self.crew_word(sid)), warned: false,
+            roles: Vec::new(), state: session.and_then(|sid| self.crew_word(sid)), warned: None,
         };
         crew.take(&self.ctx.cfg);
         let sel = if crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
@@ -467,7 +468,7 @@ impl App {
                     KeyCode::Tab => f.focus = Focus::Message,
                     KeyCode::BackTab if f.on_crew() && f.crew.state.is_none() => {
                         let at = Mode::ALL.iter().position(|&mode| mode == f.crew.mode).unwrap_or(0);
-                        (f.crew.mode, f.crew.warned, f.error) = (Mode::ALL[(at + 1) % Mode::ALL.len()], false, None);
+                        (f.crew.mode, f.crew.warned, f.error) = (Mode::ALL[(at + 1) % Mode::ALL.len()], None, None);
                     }
                     KeyCode::Char('x') if f.has_news() => (f.news, f.error) = (!f.news, None),
                     KeyCode::Char(_) => f.error = Some(NO_TEXT_HERE.into()),
@@ -503,7 +504,7 @@ impl App {
                 let (why, how) = if f.message.text().trim().is_empty() {
                     ("to get what changed since", " · x opens it as it is")
                 } else { ("with your message", "") };
-                !f.may_end(format!("{} starts again {why}; text it was not sent is lost · enter again{how}", r.agent.name()))
+                !f.may_end(r, format!("{} starts again {why}; text it was not sent is lost · enter again{how}", r.agent.name()))
             }) => self.dialog = Some(Dialog::Open(f)),
             Ok(Some(plan)) => {
                 // The crew's process holds the whole session.
@@ -558,7 +559,7 @@ impl App {
                 return;
             }
             Ok(Some(r)) => {
-                if f.may_end(format!("{} rests in this session and ends first; text it was not sent is lost · enter again", r.agent.name())) {
+                if f.may_end(&r, format!("{} rests in this session and ends first; text it was not sent is lost · enter again", r.agent.name())) {
                     self.open_after(&[r], None, f);
                 } else { self.dialog = Some(Dialog::Open(f)); }
                 return;
@@ -582,13 +583,14 @@ impl App {
             self.dialog = Some(Dialog::Open(f));
             return;
         }
+        let bypass = if f.crew.mode == Mode::Bypass { "bypass: the agents ask for nothing · " } else { "" };
         let warning = match f.rows.iter().find(|row| row.working) {
-            Some(row) => Some(format!("{} is working in this session · enter again to start a crew too", row.agent.name())),
-            None if f.crew.mode == Mode::Bypass => Some("bypass: the agents ask for nothing · enter again to start".to_string()),
+            Some(row) => Some(format!("{bypass}{} is working in this session · enter again to start a crew too", row.agent.name())),
+            None if !bypass.is_empty() => Some(format!("{bypass}enter again to start")),
             None => None,
         };
-        if warning.is_some() && !f.crew.warned {
-            (f.crew.warned, f.error) = (true, warning);
+        if warning.is_some() && f.crew.warned != warning {
+            (f.crew.warned, f.error) = (warning.clone(), warning);
         } else {
             match self.open_folder(&f) {
                 Ok(cwd) => {
@@ -634,20 +636,19 @@ impl App {
         let tasks = crew.map(|sid| crate::crew::db::tasks(&self.ctx.store.conn, sid)).transpose()?.into_iter().flatten()
             .filter(|task| task.state == crate::crew::db::TaskState::Works).count();
         let mut warning = f.rows.iter().find(|r| r.working)
-            .map(|other| format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name()));
+            .map(|other| (other.agent.name(), format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name())));
         if tasks > 0 {
-            warning = Some(format!("the crew pauses, and {} of it in the background {} · enter again to open {}",
-                ui::plural(tasks, "task", "tasks"), if tasks == 1 { "ends" } else { "end" }, agent.name()));
+            warning = Some(("tasks", format!("the crew pauses, and {} of it in the background {} · enter again to open {}",
+                ui::plural(tasks, "task", "tasks"), if tasks == 1 { "ends" } else { "end" }, agent.name())));
         }
         // Outside herdr nobody can ask it whether its tab is still there.
         if warning.is_none() && self.herdr.is_none() && let Some(sid) = &f.session {
-            warning = running::tab_warning(&self.ctx.store, sid, agent)?.map(|w| format!("{w} · enter again to open it here"));
+            warning = running::tab_warning(&self.ctx.store, sid, agent)?.map(|w| ("tab", format!("{w} · enter again to open it here")));
         }
-        if let Some(warning) = warning
-            && f.warned != Some(agent)
+        if let Some((what, warning)) = warning
+            && f.warned != Some((agent, what))
         {
-            f.warned = Some(agent);
-            f.error = Some(warning);
+            (f.warned, f.error) = (Some((agent, what)), Some(warning));
             return Ok(None);
         }
         Ok(Some(plan))

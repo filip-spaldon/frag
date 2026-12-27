@@ -3984,6 +3984,52 @@ fn a_resting_agent_starts_again_with_the_news_or_a_message() {
     assert!(plan.agent == AgentKind::Agy && matches!(plan.kind, crate::open::OpenKind::Continue { news: true, .. }), "{plan:?}");
 }
 
+/// What was said about one agent is no yes to the end of another one.
+#[test]
+fn another_preset_asks_again_before_an_agent_ends() {
+    let (mut f, sid, folder) = login_flow();
+    let mut children = Vec::new();
+    for (id, agent) in [("h1", AgentKind::Claude), ("h2", AgentKind::Codex)] { children.push(sleeper(&mut f, id, &sid, agent, &folder)); }
+    for (name, agent) in [("one", "claude"), ("two", "codex")] {
+        f.app.ctx.cfg.crews.insert(name.into(), toml::toml! {
+            mode = "ask"
+            [roles.coordinator]
+            agent = agent
+        }.into());
+    }
+    f.app.open_dialog(Some(&sid));
+    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    let choose = |f: &mut Fx, name: &str| for _ in 0..3 {
+        if render(&mut f.app, 120, 30).contains(&format!("new · {name} ·")) { return; }
+        f.app.on_key(code(KeyCode::Right));
+    };
+    choose(&mut f, "one");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut f.app, 120, 30).contains("Claude rests in this session and ends first"));
+    choose(&mut f, "two");
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Codex rests in this session and ends first"), "{out}");
+    // Nor what was said before and does not stand there any more.
+    choose(&mut f, "one");
+    choose(&mut f, "two");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut f.app, 120, 30).contains("Codex rests in this session and ends first"));
+    for child in &mut children { assert!(child.try_wait().unwrap().is_none()); child.kill().unwrap(); child.wait().unwrap(); }
+}
+
+#[test]
+fn a_crew_beside_an_agent_that_works_still_says_what_bypass_means() {
+    let (mut f, sid, folder) = login_flow();
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Agy, &folder, RunState::Works);
+    f.app.open_dialog(Some(&sid));
+    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    for _ in 0..5 { if !render(&mut f.app, 120, 30).contains(" · bypass") { f.app.on_key(code(KeyCode::BackTab)); } }
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("bypass: the agents ask for nothing · Agy is working"), "{out}");
+}
+
 /// The state stands behind the title, which keeps the most of the room.
 #[test]
 fn the_state_stands_beside_the_title() {

@@ -12,7 +12,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 /// Characters of the Coordinator's prompt; the jobs of the roles are cut to fit.
-const LEAD: usize = 1_700;
+const LEAD: usize = 1_800;
 /// Files outside git that a check is told, the newest ones.
 const FILES: usize = 20;
 /// Characters of the user's message in a job.
@@ -59,7 +59,7 @@ fn coordinator(crew: &CrewDef, role: &RoleDef) -> String {
         if role.subagents {
             let _ = writeln!(text, "{SUBAGENTS}");
         }
-        text + "Say plainly what was not done and why."
+        text + "Never run sudo or the like: give the user the exact command and what it is for, also one that a role reports.\nSay plainly what was not done and why."
     };
     let mut job = LEAD;
     while job > 0 && text(job).chars().count() > LEAD {
@@ -71,13 +71,14 @@ fn coordinator(crew: &CrewDef, role: &RoleDef) -> String {
 fn member(name: &str, role: &RoleDef) -> String {
     let access = match role.access {
         Access::Read => "You only read: change no files.",
-        Access::Tests => "You run checks, and of the files you change only tests.",
+        Access::Tests => "You run checks. Edit only tests, no other file, also not with a command.",
         Access::Write => "You may change the project.",
     };
     let mut text = format!("You are the role {name} in a crew of agents. The Coordinator gives you jobs.\n{ONCE}\n\
         End every job with crew_report, in the same language. The Coordinator reads it and answers the user, \
         so your message is one sentence that does not repeat it.\n\
-        If you cannot do something, report blocked and the reason. Never report done for work you did not do.\n{access}");
+        If you cannot do something, report blocked and the reason. Never report done for work you did not do.\n\
+        Never run sudo or anything like it: write the exact command and what it is for into your report, and the user will run it.\n{access}");
     if role.subagents {
         let _ = write!(text, "\n{SUBAGENTS}");
     }
@@ -193,8 +194,9 @@ mod tests {
         for crew in [CrewDef::built_in(), largest()] {
             for (name, def) in &crew.roles {
                 let text = prompt(&crew, name, def);
-                let (most, sentences) = if name == COORDINATOR { (1_700, LEADS.to_vec()) } else { (900, vec![HONEST]) };
+                let (most, sentences) = if name == COORDINATOR { (1_800, LEADS.to_vec()) } else { (900, vec![HONEST]) };
                 assert!(text.chars().count() <= most, "{name}: {} characters", text.chars().count());
+                assert_eq!(text.matches("Never run sudo").count(), 1, "{name}: {text}");
                 for sentence in [ALL, DELEGATES].into_iter().chain(sentences) {
                     assert_eq!(text.matches(sentence).count(), 1, "{name}: {sentence}\n{text}");
                 }

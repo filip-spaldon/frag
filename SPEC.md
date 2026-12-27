@@ -1601,7 +1601,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   reason, the report if there is one and the changes. What a turn that was cut said last stays progress, it is no answer. A turn that a used up quota ended goes on instead, also after a
   report, which comes with it. A Coordinator that
   ends is shown as an error, and the next message goes on. An agent without a sign of life for 10 minutes, no tool running and no question
-  open, pauses the crew. There is no limit of tokens or time.
+  open, pauses the crew. So does one that does not fetch the user's yes for 10 minutes. There is no limit of tokens or time.
 - **After a kill** the next runner ends the job that ran as partial, with its changes, and tells the Coordinator; a
   Coordinator turn goes on with the same text, and so does a job that was paused or had not got its text yet. What was stopped
   or given up does not run again. Permission cards and waiting commands of the earlier runner no longer count; one it had taken

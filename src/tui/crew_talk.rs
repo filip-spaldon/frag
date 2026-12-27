@@ -15,6 +15,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
@@ -47,6 +48,8 @@ pub(super) struct Row {
     pub item: Option<Item>,
     /// Its text changes by itself or is none, so it is not part of a selection.
     pub live: bool,
+    /// The names of files in the line, by their columns: a click shows the file.
+    pub files: Vec<(Range<usize>, PathBuf)>,
 }
 
 pub(super) use crate::crew::def::role_name;
@@ -163,7 +166,7 @@ pub(super) struct Rows<'a> {
 
 impl Rows<'_> {
     pub(super) fn add(&mut self, item: Option<Item>, lines: impl IntoIterator<Item = Line<'static>>) {
-        self.rows.extend(lines.into_iter().map(|line| Row { line, item, live: false }));
+        self.rows.extend(lines.into_iter().map(|line| Row { line, item, live: false, files: Vec::new() }));
     }
 
     /// An empty row before something else, once.
@@ -322,7 +325,7 @@ impl Rows<'_> {
     }
 
     fn images(&mut self, item: Option<Item>, of: &[(usize, PathBuf)]) {
-        self.rows.extend(images(of, self.width).into_iter().map(|(line, live)| Row { line, item, live }));
+        self.rows.extend(images(of, self.width).into_iter().map(|(line, live)| Row { line, item, live, files: Vec::new() }));
     }
 
     /// What still runs in the background, whichever message it was started for.
@@ -338,7 +341,7 @@ impl Rows<'_> {
             let line = head_fit(&line, self.width.saturating_sub(4 + about.width()).max(8));
             let about = head_fit(&about, self.width.saturating_sub(4 + line.width()));
             let line = Line::from(vec![Span::styled("  ↻ ", accent()), Span::raw(line), Span::styled(about, dim())]);
-            self.rows.push(Row { line, item: Some(Item::Task(at)), live: true });
+            self.rows.push(Row { line, item: Some(Item::Task(at)), live: true, files: Vec::new() });
         }
     }
 
@@ -361,7 +364,7 @@ impl Rows<'_> {
                 let mut spans = vec![Span::styled(head, accent())];
                 spans.extend(crew_motion::lit(&words, self.step));
                 let item = item.filter(|_| room.is_none());
-                self.rows.push(Row { line: Line::from(spans), item, live: true });
+                self.rows.push(Row { line: Line::from(spans), item, live: true, files: Vec::new() });
                 return;
             }
             // The question stands below; this leads to what was done before it.

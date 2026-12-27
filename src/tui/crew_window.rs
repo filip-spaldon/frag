@@ -36,6 +36,7 @@ use crate::git;
 use crate::host::crew::{self as hosts, Crews, Start};
 use crate::ingest;
 use crate::live::{self, Live, shown_spec};
+use crate::reveal::{self, Shown};
 use crate::model::now_ms;
 use crate::store::Store;
 use anyhow::{Context, Result};
@@ -169,12 +170,15 @@ enum CrewNews {
     Pasted(String, Result<Pasted>),
     /// A name a model made for a session that had the title `before`.
     Titled { session: String, before: String, made: Result<String> },
+    /// A file that was to be shown in the file manager.
+    Shown(PathBuf, Result<Shown>),
 }
 
 /// What ctrl+v brought. An image is a private copy already.
 enum Pasted { Image(PathBuf), Text(String) }
 
 type Clipboard = std::sync::Arc<dyn Fn() -> Result<Clip> + Send + Sync>;
+type Reveal = std::sync::Arc<dyn Fn(&Path) -> Result<Shown> + Send + Sync>;
 
 /// The calls that reach a crew's process.
 pub(super) struct CrewCalls {
@@ -190,12 +194,13 @@ pub(super) struct CrewCalls {
     /// Starts the host of a crew.
     pub start: Start,
     pub clipboard: Clipboard,
+    pub reveal: Reveal,
 }
 
 impl Default for CrewCalls {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { tx, rx, under_way: 0, posts: HashMap::new(), unmade: VecDeque::new(), looked: Instant::now(), start: hosts::start(), clipboard: std::sync::Arc::new(paste::read) }
+        Self { tx, rx, under_way: 0, posts: HashMap::new(), unmade: VecDeque::new(), looked: Instant::now(), start: hosts::start(), clipboard: std::sync::Arc::new(paste::read), reveal: std::sync::Arc::new(reveal::reveal) }
     }
 }
 
@@ -612,9 +617,9 @@ impl CrewWindow {
                 keys
             }
             Page::Changes(changes, _) => match &changes.diff {
-                Some(_) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
+                Some(_) => vec![hint("o", "Show in folder", 0), hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
                 None if changes.is_empty() => vec![hint("esc", "Back", 0)],
-                None => vec![hint("enter", "Diff", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
+                None => vec![hint("enter", "Diff", 0), hint("o", "Show in folder", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
             },
             Page::Talk if self.mode_picker.is_some() =>
                 vec![hint("enter", "Choose", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)],
@@ -862,6 +867,12 @@ impl App {
             CrewNews::Named(session, epoch, skills) => if let Some(names) = self.names_of(&session, epoch) { names.skills(skills) },
             CrewNews::Folder(session, epoch, listing) => if let Some(names) = self.names_of(&session, epoch) { names.listed(listing) },
             CrewNews::Pasted(session, pasted) => self.pasted(&session, pasted),
+            CrewNews::Shown(path, shown) => match shown {
+                Ok(Shown::File) => self.info("shown in the file manager"),
+                Ok(Shown::Folder(folder)) => self.info(format!("the file is gone: opened {}", home_rel(&self.ctx.paths, &folder.to_string_lossy()))),
+                Ok(Shown::NoDesktop) => self.mouse.clipboard.copy_saying(path.to_string_lossy().into_owned(), "no desktop here: path copied"),
+                Err(e) => self.error(format!("{e:#}")),
+            },
             CrewNews::Titled { session, before, made } => {
                 if let Screen::Crew(window) = &mut self.screen && window.session == session { window.naming = false; }
                 match made {
@@ -891,6 +902,12 @@ impl App {
                 self.pump_crew(session);
             }
         }
+    }
+
+    /// Shows a file in the file manager. The programs that are asked can take their time.
+    pub(super) fn show_file(&mut self, path: PathBuf) {
+        let reveal = self.crew_calls.reveal.clone();
+        self.crew_thread(move || { let shown = reveal(&path); CrewNews::Shown(path, shown) });
     }
 
     /// Looks what became of the commands whose window was left. One that waits is left alone: the user may have
@@ -1537,6 +1554,10 @@ impl App {
             (KeyCode::Esc, true) => { changes.diff = None; Ok(()) }
             (KeyCode::Esc, false) => { window.page = Page::Talk; Ok(()) }
             (KeyCode::Enter, false) => { *top = 0; changes.enter(shown) }
+            (KeyCode::Char('o'), _) if k.modifiers.is_empty() => {
+                if let Some(path) = changes.path() { self.show_file(path); }
+                return;
+            }
             _ => Ok(()),
         };
         if let Err(e) = done { self.error(format!("{e:#}")); }
@@ -1847,6 +1868,8 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         if let Some(at) = row.item.and_then(|item| window.items.iter().position(|(known, _)| *known == item)).filter(|at| folds(&window.items[*at])) {
             mouse::hit(area, Target::Row(at, format!("{:?}", row.item)));
         }
+        // Painted later, so the name of a file wins over its row. The mark of the choice stands before the line.
+        for (at, path) in row.files { mouse::hit(mouse::part(area, 1 + at.start, at.len()), Target::File(path)); }
         let chosen = row.item.is_some() && row.item == window.selected;
         let mut line = row.line;
         line.spans.insert(0, if chosen { Span::styled("▌", accent()) } else { Span::raw(" ") });

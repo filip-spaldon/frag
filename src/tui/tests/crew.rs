@@ -7,6 +7,7 @@ use crate::crew::flow::NewJob;
 use crate::crew::policy::{OwnedKind, OwnedRequest};
 use crate::crew::record::{Recorder, RefMove};
 use crate::crew::report::{Outcome, Report};
+use crate::reveal::Shown;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -3102,4 +3103,104 @@ fn screens() {
     click(&mut c.f.app, at);
     models(&mut c);
     shoot(&mut c, "settings", 100, 30);
+}
+
+/// Takes the place of the file manager: what was to be shown, and what it says.
+fn file_manager(c: &mut Crew, says: fn() -> Shown) -> std::sync::mpsc::Receiver<PathBuf> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    c.f.app.crew_calls.reveal = std::sync::Arc::new(move |path: &Path| { tx.lock().unwrap().send(path.to_owned()).unwrap(); Ok(says()) });
+    c.f.app.ctx.cfg.frag.mouse = true;
+    rx
+}
+
+/// What the line says once the file manager answered.
+fn said(c: &mut Crew) -> String {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let out = c.see(120, 30);
+        if let Some(msg) = &c.f.app.msg { return msg.text.clone(); }
+        if c.f.app.mouse.clipboard.status().is_some() { return out; }
+        assert!(Instant::now() < end, "no answer: {out}");
+    }
+}
+
+const SIZES: [(u16, u16); 4] = [(160, 8), (120, 30), (60, 16), (50, 30)];
+
+#[test]
+fn o_shows_the_chosen_file_of_the_changes() {
+    let mut c = crew();
+    in_git(&c);
+    let notes = c.folder.join("notes.txt");
+    std::fs::write(&notes, "old\n").unwrap();
+    let turn = c.asks("change them");
+    changed(&c, turn, &notes);
+    c.answers(turn, "Changed.");
+    let shown = file_manager(&mut c, || Shown::File);
+    let got = || shown.recv_timeout(Duration::from_secs(10)).unwrap();
+    c.see(100, 30);
+    c.key(KeyCode::Enter);
+    c.press('c');
+    for (w, h) in SIZES { let out = c.see(w, h); assert!(out.contains("o Show in folder"), "{w}x{h}: {out}"); }
+    c.see(100, 30);
+    c.key(KeyCode::Down);
+    c.press('o');
+    assert_eq!(got(), c.folder.join("quota.rs"));
+    assert_eq!(said(&mut c), "shown in the file manager");
+    c.key(KeyCode::Enter);
+    for (w, h) in SIZES { let out = c.see(w, h); assert!(out.contains("o Show in folder"), "{w}x{h}: {out}"); }
+    let at = locate(&mut c.f.app, "Show in folder");
+    click(&mut c.f.app, at);
+    assert_eq!(got(), c.folder.join("quota.rs"));
+}
+
+#[test]
+fn a_click_on_a_name_shows_the_file_and_the_rest_of_the_row_does_not() {
+    let mut c = crew();
+    whole_course(&c, "add the quotas");
+    let shown = file_manager(&mut c, || Shown::Folder("/gone".into()));
+    for (w, h) in SIZES {
+        c.see(w, h);
+        assert!(shown.try_recv().is_err());
+    }
+    c.see(120, 30);
+    let (x, y) = locate(&mut c.f.app, "server.js");
+    for at in [(x, y), (x + 8, y)] {
+        std::thread::sleep(Duration::from_millis(460));
+        render(&mut c.f.app, 120, 30);
+        click(&mut c.f.app, at);
+        assert_eq!(shown.recv_timeout(Duration::from_secs(10)).unwrap(), c.folder.join("server.js"));
+    }
+    assert_eq!(said(&mut c), "the file is gone: opened /gone");
+    // Behind the name, at its lines, and on the dot before it.
+    for at in [(x + 9, y), (x - 2, y)] {
+        std::thread::sleep(Duration::from_millis(460));
+        render(&mut c.f.app, 120, 30);
+        click(&mut c.f.app, at);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(shown.try_recv().is_err());
+    // Only the name stands out under the mouse.
+    render(&mut c.f.app, 120, 30);
+    c.f.app.drag_mouse(MouseEvent { kind: MouseEventKind::Moved, column: x, row: y, modifiers: KeyModifiers::NONE });
+    let buf = render_buffer(&mut c.f.app, 120, 30);
+    let lit: String = (0..120).filter(|&at| buf[(at, y)].modifier.contains(ratatui::style::Modifier::UNDERLINED))
+        .map(|at| buf[(at, y)].symbol()).collect();
+    assert_eq!(lit, "server.js");
+}
+
+#[test]
+fn without_a_desktop_the_path_is_copied() {
+    let mut c = crew();
+    whole_course(&c, "add the quotas");
+    let shown = file_manager(&mut c, || Shown::NoDesktop);
+    c.see(120, 30);
+    let at = locate(&mut c.f.app, "store.js +");
+    click(&mut c.f.app, at);
+    assert_eq!(shown.recv_timeout(Duration::from_secs(10)).unwrap(), c.folder.join("store.js"));
+    let end = Instant::now() + Duration::from_secs(10);
+    while !c.see(120, 30).contains("no desktop here: path copied") {
+        c.f.app.mouse.clipboard.poll();
+        assert!(Instant::now() < end);
+    }
 }

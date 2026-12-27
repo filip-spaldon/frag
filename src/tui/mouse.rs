@@ -11,6 +11,8 @@ pub(super) enum Target {
     Card(i64, char),
     /// An entry of the list of slash commands.
     Slash(String),
+    /// The name of a file: a click shows it in the file manager.
+    File(std::path::PathBuf),
     Help,
     Status,
     Row(usize, String),
@@ -307,6 +309,7 @@ impl App {
             Target::Key(key) => self.on_key(key),
             Target::Card(id, digit) => self.click_card(id, digit),
             Target::Slash(name) => self.click_slash(name),
+            Target::File(path) => self.show_file(path),
             Target::Wheel if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) => self.scroll_crew(direction == KeyCode::Down, 3),
             Target::Wheel => self.on_key(direction.into()),
             Target::Cycle(at, n) => {

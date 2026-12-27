@@ -206,6 +206,40 @@ fn takes_back(rules: &Path) -> bool {
     String::from_utf8_lossy(&text).lines().filter_map(|rule| rule.strip_prefix('!')).any(|rule| rule.trim_end().split('/').any(hidden))
 }
 
+/// Whether two folders have the same repository, or the first has a worktree or a submodule of the second. Only the user changes
+/// the settings of the project's repository.
+pub(super) fn same_repository(top: &Path, project: &Path) -> bool {
+    let git = |folder: &Path| super::local::git_folder(folder).and_then(|git| resolve(Path::new(""), &git));
+    top == project || matches!((git(top), git(project)), (Some(inner), Some(own)) if inner.starts_with(&own))
+}
+
+/// Whether git starts no program of others in a repository of the project: it is the project's own, or its settings and hooks start
+/// nothing. The same for the repositories in it that its index knows, for git asks them too.
+pub(super) fn starts_nothing_in(top: &Path, project: &Path, budget: &Budget) -> bool {
+    let quiet = |folder: &Path| same_repository(folder, project) || quiet_repository(folder, budget).is_some();
+    if !same_repository(top, project) { return quiet(top); }
+    let Some(git) = super::local::git_folder(top) else { return true };
+    budget.spend(git.join("index").metadata().map_or(0, |meta| meta.len() as usize / 8)) && super::local::index(&git).unwrap_or_default().iter().filter(|(mode, _)| *mode == 0o160_000)
+        .map(|(_, name)| top.join(std::ffi::OsStr::from_bytes(name))).all(|inner| inner.join(".git").symlink_metadata().is_err() || quiet(&inner))
+}
+
+/// Where the settings of a repository are, if they, its hooks and the repositories in it start nothing.
+fn quiet_repository(folder: &Path, budget: &Budget) -> Option<PathBuf> {
+    let git = folder.join(".git");
+    let meta = git.symlink_metadata().ok()?;
+    let (own, common) = if meta.is_dir() && !git.join("commondir").exists() { (git.clone(), git) } else if meta.is_file() {
+        // A worktree names its folder in the repository.
+        let own = fs::read_to_string(&git).ok().and_then(|text| resolve(folder, Path::new(text.trim().strip_prefix("gitdir:")?.trim())))
+            .filter(|own| fs::read_to_string(own.join("commondir")).is_ok_and(|text| text.trim() == "../.."))?;
+        let common = own.ancestors().nth(2).filter(|common| common.ends_with(".git") && own.starts_with(common.join("worktrees")))?.to_path_buf();
+        (own, common)
+    } else { return None };
+    // Git also asks the repositories in it, each with settings of its own. Its index knows them.
+    let alone = || budget.spend(own.join("index").metadata().map_or(0, |meta| meta.len() as usize / 8))
+        && super::local::index(&own).is_some_and(|files| files.iter().all(|(mode, _)| *mode != 0o160_000));
+    (folder.join(".gitmodules").symlink_metadata().is_err() && alone() && quiet_config(&common.join("config")) && common.join("hooks/post-index-change").symlink_metadata().is_err()).then_some(common)
+}
+
 /// Whether the settings of a repository name no program that git would start to show something.
 fn quiet_config(config: &Path) -> bool {
     let mut text = String::new();
@@ -357,7 +391,7 @@ impl<'a> Outside<'a> {
         }
         if worst >= Reach::Protected { return Some(Class::Protected); }
         let repositories = places.repositories.borrow().iter().cloned().collect::<HashSet<_>>();
-        let quiet = worst == Reach::Ordinary && repositories.iter().all(|folder| own(folder) || self.repository(folder)) && !self.budget.spent();
+        let quiet = worst == Reach::Ordinary && repositories.iter().all(|folder| if own(folder) { self.repository_inside(folder) } else { self.repository(folder) }) && !self.budget.spent();
         quiet.then_some(if away { Class::ReadOutside } else { Class::Look })
     }
 
@@ -405,28 +439,21 @@ impl<'a> Outside<'a> {
     /// Whether git may show something of the repository around a folder: its settings and hooks can start programs.
     pub fn repository(&self, folder: &Path) -> bool {
         for folder in folder.ancestors() {
-            let git = folder.join(".git");
-            let Ok(meta) = git.symlink_metadata() else {
+            if folder.join(".git").symlink_metadata().is_err() {
                 // The folder itself can be a repository.
                 if folder.join("HEAD").symlink_metadata().is_ok() && folder.join("objects").exists() { return false; }
                 continue;
-            };
-            let (own, common) = if meta.is_dir() && !git.join("commondir").exists() { (git.clone(), git) } else if meta.is_file() {
-                // A worktree names its folder in the repository.
-                let own = fs::read_to_string(&git).ok().and_then(|text| resolve(folder, Path::new(text.trim().strip_prefix("gitdir:")?.trim())));
-                let Some(own) = own.filter(|own| fs::read_to_string(own.join("commondir")).is_ok_and(|text| text.trim() == "../..")) else { return false };
-                let Some(common) = own.ancestors().nth(2).filter(|common| common.ends_with(".git") && own.starts_with(common.join("worktrees"))) else { return false };
-                let common = common.to_path_buf();
-                (own, common)
-            } else { return false };
+            }
             let place = |folder: &Path| self.place(folder) == Reach::Ordinary;
-            // Git also asks the repositories in it, each with settings of its own. Its index knows them.
-            let alone = || self.budget.spend(own.join("index").metadata().map_or(0, |meta| meta.len() as usize / 8))
-                && super::local::index(&own).is_some_and(|files| files.iter().all(|(mode, _)| *mode != 0o160_000));
-            return folder.join(".gitmodules").symlink_metadata().is_err() && alone() && place(folder) && common.parent().is_some_and(place) && quiet_config(&common.join("config"))
-                && common.join("hooks/post-index-change").symlink_metadata().is_err();
+            return quiet_repository(folder, &self.budget).is_some_and(|common| place(folder) && common.parent().is_some_and(place));
         }
         true
+    }
+
+    /// The same for one in the project. Git finds the settings of the nearest repository, and that need not be the project's own.
+    pub fn repository_inside(&self, folder: &Path) -> bool {
+        folder.ancestors().take_while(|folder| folder.starts_with(self.project)).find(|folder| folder.join(".git").symlink_metadata().is_ok())
+            .is_none_or(|top| starts_nothing_in(top, self.project, &self.budget))
     }
 
     /// The project may lie in a folder with such a name, and everything in it would have it too.

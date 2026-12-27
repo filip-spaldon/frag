@@ -1144,7 +1144,7 @@ fn shows_own(rest: &[&str], folders: &[PathBuf], outside: &Outside) -> bool {
     let moves = before.iter().enumerate().filter(|(_, word)| **word == "-C").filter_map(|(at, _)| before.get(at + 1)).collect::<Vec<_>>();
     folders.iter().all(|folder| moves.iter().try_fold(folder.clone(), |folder, to| outside.at(&folder, to)).is_some_and(|folder| {
         let top = folder.ancestors().find(|folder| folder.join(".git").symlink_metadata().is_ok());
-        top.is_some_and(|top| top == outside.project()) || outside.repository(&folder)
+        if top.is_some_and(|top| top.starts_with(outside.project())) { outside.repository_inside(&folder) } else { outside.repository(&folder) }
     }))
 }
 

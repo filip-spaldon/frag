@@ -1860,6 +1860,11 @@ impl Place {
             refuse_if(self.in_planted_repository())?;
             self.depends.set(true);
         }
+        // One of another repository in the project can start programs. Where the whole disk counts as the project `Outside::read` looks.
+        if is_git && self.project != Path::new("/") {
+            let top = self.cwd.ancestors().take_while(|folder| folder.starts_with(&self.project)).find(|folder| folder.join(".git").symlink_metadata().is_ok());
+            refuse_if(top.is_some_and(|top| !outside::starts_nothing_in(top, &self.project, &self.budget)))?;
+        }
         if is_git { self.repositories.borrow_mut().push(self.cwd.clone()); }
 
         let mut class = rule.class;
@@ -4884,6 +4889,54 @@ mod tests {
             if asks != matches!(found, Auto::Listed(_, Care::Always)) || !asks && found != Auto::Free { wrong.push(format!("read: {found:?} {folder}")); }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Git starts what the settings and hooks of the nearest repository say, and in the project an agent can write them.
+    #[test]
+    fn another_repository_in_the_project_may_start_programs() {
+        let (_dir, _home, app, closed) = work();
+        let (quiet, evil) = ("[core]\n\tbare = false\n", "[core]\n\tfsmonitor = ./x\n");
+        // The project's own settings are the user's.
+        repository(&app, evil);
+        for (name, config) in [("vendor", evil), ("plain", quiet), ("hook", quiet), ("deep/er/repo", evil)] { repository(&app.join(name), config); }
+        fs::create_dir_all(app.join("vendor/src")).unwrap();
+        fs::create_dir_all(app.join("hook/.git/hooks")).unwrap();
+        fs::write(app.join("hook/.git/hooks/post-index-change"), "x\n").unwrap();
+        // Its own worktree and its own submodule.
+        for (git, folder) in [(".git/worktrees/tree", "trees/tree"), (".git/modules/sub", "sub")] {
+            fs::create_dir_all(app.join(git)).unwrap();
+            fs::create_dir_all(app.join(folder).join("src")).unwrap();
+            fs::write(app.join(folder).join(".git"), format!("gitdir: {}\n", app.join(git).display())).unwrap();
+            fs::write(app.join(git).join("config"), evil).unwrap();
+        }
+        // A pointer to another place.
+        fs::create_dir_all(app.join("points")).unwrap();
+        fs::write(app.join("points/.git"), "gitdir: ../vendor/.git\n").unwrap();
+        let class = |line: &str| classify(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let mut wrong = Vec::new();
+        for line in ["cd vendor && git status", "cd vendor/src && git status --short", "cd vendor && git diff", "cd vendor && git log -3", "cd vendor && git add a", "cd hook && git status", "cd points && git status", "cd deep/er/repo && git status", "git -C vendor status", "git -C vendor/src diff", "cd vendor && git checkout -b x", "cd plain && git checkout -b x", "cd vendor; git status"] {
+            if class(line) < Class::Unclear { wrong.push(format!("{:?} {line}", class(line))); }
+            if auto(line) == Auto::Free { wrong.push(format!("free: {line}")); }
+        }
+        for line in ["git status", "cd plain && git status", "cd plain && git diff", "cd sub && git status", "cd sub/src && git log -3", "cd trees/tree && git status", "cd deep && git status", "git add a", "git checkout -b x", "cd sub && git checkout -b x"] { if class(line) > Class::Local { wrong.push(format!("{:?} {line}", class(line))); } }
+        for line in ["git -C plain status", "git -C sub status", "git -C trees/tree log -3", "git -C deep status"] { if auto(line) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(line))); } }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // Once its index knows the other one, git asks that too.
+        let mut index = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+        index.extend([0; 24]);
+        index.extend(0o160_000_u32.to_be_bytes());
+        index.extend([0; 12]);
+        index.extend([0; 20]);
+        index.extend(6_u16.to_be_bytes());
+        index.extend(b"vendor\0\0\0\0");
+        index.extend([0; 20]);
+        fs::write(app.join(".git/index"), &index).unwrap();
+        assert_eq!(local::index(&app.join(".git")).map(|files| files.len()), Some(1));
+        assert_eq!(class("git status"), Class::Unclear);
+        assert_ne!(auto("git status"), Auto::Free);
+        fs::write(app.join("vendor/.git/config"), quiet).unwrap();
+        assert_eq!(class("git status"), Class::Read);
     }
 
     /// There nearly every file is in the "project", so nothing gets looser.

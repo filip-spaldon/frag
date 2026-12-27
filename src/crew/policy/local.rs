@@ -29,7 +29,8 @@ impl Place {
         let texts = words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>();
         match texts[..] {
             ["git", verb @ ("checkout" | "switch" | "stash"), ref rest @ ..] => {
-                self.repository()?;
+                // Its hooks run then, and those of another repository in the project are not the user's.
+                self.repository().filter(|top| super::outside::same_repository(top, &self.project))?;
                 self.git(verb, &rest.iter().copied().filter(|word| !matches!(*word, "-q" | "--quiet")).collect::<Vec<_>>())
             }
             ["chmod", "+x" | "u+x" | "a+x" | "ug+x", _, ..] => {

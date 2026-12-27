@@ -493,7 +493,9 @@ impl CodexDriver {
         // Without a thread frag cannot tell whose request it is.
         let kind = if nonempty(&params["threadId"]).is_some() { kind } else { OwnedKind::Unknown };
         let reason = nonempty(&params["reason"]).or_else(|| nonempty(&params["message"]));
+        let rights = (method == "item/permissions/requestApproval").then(|| rights(&params["permissions"]));
         let what = match &kind {
+            _ if let Some(Some(rights)) = &rights => format!("{rights}, for the rest of this turn"),
             OwnedKind::Command(line) => line.clone(),
             OwnedKind::Tool { server, name } => format!("{server}/{name}"),
             OwnedKind::Edit(paths) => paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join(", "),
@@ -525,6 +527,15 @@ impl CodexDriver {
         if thread != self.thread && crew_tool {
             self.answer(&pending, false)?;
             self.events.push_back(DriverEvent::Refused { what: pending.what, reason: SUBAGENT_CREW_TOOL.into() });
+            return Ok(());
+        }
+        // The user cannot say yes to what frag cannot name.
+        if rights == Some(None) && self.mode != Mode::Bypass {
+            self.answer(&pending, false)?;
+            let reason = "frag does not know all the rights it asks for";
+            self.refusal.push_str(&format!("Permission refused for {}: {reason}\n", pending.what));
+            self.refusal = clipped_tail(&self.refusal).to_owned();
+            self.events.push_back(DriverEvent::Refused { what: pending.what, reason: reason.into() });
             return Ok(());
         }
         // A second try of the same call. The yes to the first is used up.
@@ -894,6 +905,28 @@ fn limited(error: &Value) -> bool {
 
 fn fields(value: &Value, known: &[&str]) -> bool {
     value.as_object().is_some_and(|object| object.keys().all(|key| known.contains(&key.as_str())))
+}
+
+/// All the rights that Codex asks for with `item/permissions/requestApproval`. None if there is one that frag does not know.
+fn rights(asked: &Value) -> Option<String> {
+    // An empty field asks for nothing, whatever its name.
+    let only = |value: &Value, known: &[&str]| value.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| value.is_null() || known.contains(&key.as_str())));
+    if !only(asked, &["network", "fileSystem"]) { return None; }
+    let (network, files) = (&asked["network"], &asked["fileSystem"]);
+    let mut rights = Vec::new();
+    if !network.is_null() {
+        if !only(network, &["enabled"]) { return None; }
+        match &network["enabled"] { Value::Bool(true) => rights.push("connect to the network".to_owned()), Value::Bool(false) | Value::Null => {} _ => return None }
+    }
+    if !files.is_null() {
+        if !only(files, &["read", "write"]) { return None; }
+        for (key, does) in [("write", "write in"), ("read", "read")] {
+            if files[key].is_null() { continue; }
+            let paths = files[key].as_array()?.iter().map(|path| path.as_str().filter(|path| Path::new(path).is_absolute())).collect::<Option<Vec<_>>>()?;
+            if !paths.is_empty() { rights.push(format!("{does} {}", paths.join(", "))); }
+        }
+    }
+    Some(if rights.is_empty() { "no more rights".into() } else { rights.join("; ") })
 }
 
 fn nonempty(value: &Value) -> Option<&str> { value.as_str().filter(|s| !s.trim().is_empty()) }

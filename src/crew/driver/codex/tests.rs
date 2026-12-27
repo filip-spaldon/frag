@@ -530,6 +530,30 @@ fn the_sandbox_holds_what_frag_cannot_judge() -> Result<()> {
     Ok(())
 }
 
+/// A yes to it holds for the rest of the turn, so the card says all of it. What frag cannot say is no question.
+#[test]
+fn more_rights_for_a_turn_are_named_or_refused() -> Result<()> {
+    let mut driver = working()?;
+    let ask = |id: u64, permissions: &Value| json!({"id":id,"method":"item/permissions/requestApproval","params":{"threadId":"role-thread","permissions":permissions,"reason":"to fetch"}});
+    let known = json!({"network":{"enabled":true},"fileSystem":{"read":["/srv/data"],"write":["/etc/app","/var/x"],"entries":null}});
+    driver.events.clear();
+    driver.frame(ask(1, &known))?;
+    let DriverEvent::Request { request, escalated: false, .. } = driver.events[0].clone() else { panic!("{:?}", driver.events) };
+    assert_eq!(request.kind, OwnedKind::Unknown);
+    let note = request.agent_note.unwrap();
+    for part in ["network", "/srv/data", "/etc/app", "/var/x", "rest of this turn", "to fetch"] { assert!(note.contains(part), "{part}: {note}"); }
+    assert_eq!(driver.decide(&"1".into(), Decision::Allow)?, Decided::Answered);
+    assert_eq!(sent(&mut driver)["result"], json!({"permissions":known,"scope":"turn"}));
+    for (n, unknown) in [json!({"network":{"enabled":true,"domains":["x"]}}), json!({"network":true}), json!({"macos":{"automation":true}}), json!({"fileSystem":{"write":["relative"]}}), json!({"fileSystem":{"write":"/"}}),
+        json!({"fileSystem":{"entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"write"}]}}), json!("all"), Value::Null].iter().enumerate() {
+        driver.events.clear();
+        driver.frame(ask(10 + n as u64, unknown))?;
+        assert!(matches!(&driver.events.make_contiguous()[..], [DriverEvent::Refused { .. }]), "{unknown}: {:?}", driver.events);
+        assert_eq!(sent(&mut driver)["result"], json!({"permissions":{},"scope":"turn"}), "{unknown}");
+    }
+    Ok(())
+}
+
 #[test]
 fn mode_change_applies_to_the_running_role() -> Result<()> {
     let mut driver = replay()?;

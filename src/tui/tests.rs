@@ -6058,6 +6058,63 @@ fn settings_turn_crews_off_and_on() {
     assert!(crate::config::crews_on(&f.app.ctx.paths).unwrap() && f.app.ctx.cfg.frag.crew);
 }
 
+#[test]
+fn the_crew_tab_and_its_switch_read_the_file_first() {
+    let mut f = fx();
+    let paths = f.app.ctx.paths.clone();
+    f.app.on_key(ch(','));
+    // Another frag turns crews off while the settings stand.
+    crate::config::set_crew(&paths, false).unwrap();
+    while !matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Crew) { f.app.on_key(code(KeyCode::Right)); }
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.sel == 0));
+    assert_eq!(switch_word(&f.app), "off");
+    // And on again while the tab stands: enter only shows how it is now.
+    crate::config::set_crew(&paths, true).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(switch_word(&f.app), "on");
+    assert!(crate::config::crews_on(&paths).unwrap());
+    // The other way round it turns nothing on.
+    crate::config::set_crew(&paths, false).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(switch_word(&f.app), "off");
+    assert!(!crate::config::crews_on(&paths).unwrap());
+}
+
+#[test]
+fn a_click_on_the_crew_tab_starts_where_the_keys_start() {
+    for on in [true, false] {
+        let mut f = fx();
+        f.app.ctx.cfg.frag.crew = !on;
+        crate::config::set_crew(&f.app.ctx.paths, on).unwrap();
+        f.app.on_key(ch(','));
+        let at = locate(&mut f.app, " Crew ");
+        click(&mut f.app, at);
+        let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!("expected settings") };
+        assert_eq!((st.tab, st.sel), (crate::settings::Tab::Crew, usize::from(on)));
+        assert_eq!(switch_word(&f.app), if on { "on" } else { "off" });
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_switch_offers_nothing_while_crews_stop() {
+    let (mut f, sid, folder) = crewed();
+    let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    crew_child(&mut f, &sid, &folder, &child);
+    switch_row(&mut f.app);
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('y'));
+    for (w, h) in SIZES {
+        let out = render(&mut f.app, w, h);
+        assert!(out.lines().any(|line| line.contains("Crew ") && line.contains("stopping…")) && !out.contains("Turn on"), "{w}x{h}:\n{out}");
+    }
+    let reaper = std::thread::spawn(move || child.wait());
+    f.app.settle_stops();
+    reaper.join().unwrap().unwrap();
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Turn on") && !out.contains("stopping…"), "{out}");
+}
+
 /// A crew of this frag whose process is the given child of the test.
 fn crew_child(f: &mut Fx, sid: &str, folder: &std::path::Path, child: &std::process::Child) {
     let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();

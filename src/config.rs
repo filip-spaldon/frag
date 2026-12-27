@@ -1016,7 +1016,7 @@ pub fn set_mouse(paths: &Paths, enabled: bool) -> Result<()> {
 pub fn set_crew(paths: &Paths, enabled: bool) -> Result<()> {
     edit_config(paths, |doc| {
         let frag = doc.entry("frag").or_insert(toml_edit::table());
-        frag.as_table_like_mut().context("invalid frag table")?.insert("crew", toml_edit::value(enabled));
+        set_value(frag.as_table_like_mut().context("invalid frag table")?, "crew", Some(enabled.into()));
         Ok(())
     })
 }
@@ -1546,6 +1546,17 @@ mod tests {
         assert!(!crews_on(&paths).unwrap() && text.contains("crew = false") && text.contains("# mine") && text.contains("mouse = false"), "{text}");
         set_crew(&paths, true).unwrap();
         assert!(crews_on(&paths).unwrap());
+    }
+
+    #[test]
+    fn the_crew_switch_keeps_the_comment_of_its_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("config.toml");
+        fs::write(&file, "[frag]\ncrew = true # off on the laptop\n").unwrap();
+        set_crew(&paths, false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[frag]\ncrew = false # off on the laptop\n");
     }
 
     #[test]

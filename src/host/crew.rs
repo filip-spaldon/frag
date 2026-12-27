@@ -50,6 +50,12 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, session: &str) -> Result<()> {
     }
     // Holds the lock of the session: a second host of a crew fails here.
     let runner = Runner::restore(Store::open(&paths.db)?, paths, session)?;
+    // And again: restoring can take a while.
+    if !crews_on(paths)? {
+        drop(runner);
+        host.close();
+        bail!(CREWS_OFF);
+    }
     serve_on(host, info, paths, dir, runner, IDLE, Notifier::default())
 }
 
@@ -103,6 +109,11 @@ fn work(host: &mut Host, mut info: HostInfo, store: &Store, runner: &mut Runner,
     let mut rested = Instant::now();
     let mut previous = None;
     told(runner.now())?;
+    // Whoever stopped a host that was starting is heard before anything begins: the first look only lets them in.
+    for _ in 0..2 {
+        if host.poll(&mut [], true, 0)?.contains(&ClientMsg::Stop) { return runner.leave(); }
+    }
+    if agent::stop_requested() { return runner.leave(); }
     loop {
         // Read before the step, so that no command is missed.
         let seen = version()?;
@@ -183,7 +194,8 @@ pub fn start() -> Start { Arc::new(|paths, dir, args| super::spawn_within(dir, a
 type Spawn<'a> = Box<dyn Fn(&[OsString]) -> Result<HostInfo> + 'a>;
 
 fn only_stops(command: &Command) -> bool {
-    matches!(command, Command::Stop | Command::StopWithTasks { .. } | Command::Pause(true) | Command::StopTask { .. } | Command::DropLater { .. })
+    matches!(command, Command::Stop | Command::StopWithTasks { .. } | Command::Pause(true) | Command::StopTask { .. } | Command::DropLater { .. }
+        | Command::Goal(None))
 }
 
 /// How windows and the command line reach the crews.
@@ -220,6 +232,11 @@ impl<'a> Crews<'a> {
             std::thread::sleep(LOOK);
         }
         Err(error)
+    }
+
+    /// Whether a stop of the whole crew has nothing left to do: its process is gone, and none may start.
+    pub fn ended(&self, session: &str, command: &Command) -> Result<bool> {
+        Ok(matches!(command, Command::Stop | Command::StopWithTasks { .. }) && !self.runs(session) && !crews_on(self.paths)?)
     }
 
     /// Gives a crew a command, and first a host if it has none: a new host drops the commands from before its start.
@@ -269,16 +286,66 @@ mod tests {
     }
 
     #[test]
+    fn crews_turned_off_while_the_crew_is_read_start_nothing() {
+        let (_root, paths, dir, _store, sid) = a_crew();
+        // As the watcher of an earlier agent does: restoring the crew waits for it.
+        std::fs::create_dir_all(paths.active_sessions_dir()).unwrap();
+        let group = File::create(paths.active_sessions_dir().join(format!("{sid}.roles"))).unwrap();
+        group.lock_shared().unwrap();
+        let host = {
+            let (paths, dir, sid) = (paths.clone(), dir.clone(), sid.clone());
+            std::thread::spawn(move || run(&paths, &dir, "c1", &sid))
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < end, "the host went on");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(&|| !crate::host::list(&dir).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        set_crew(&paths, false).unwrap();
+        group.unlock().unwrap();
+        wait(&|| host.is_finished());
+        assert_eq!(host.join().unwrap().unwrap_err().to_string(), CREWS_OFF);
+        assert!(crate::host::list(&dir).is_empty());
+    }
+
+    #[test]
+    fn a_stop_that_came_while_the_crew_was_read_comes_before_its_first_step() {
+        let (_root, paths, dir, store, sid) = a_crew();
+        let (host, info) = bind(&paths, &dir, "c1", &sid).unwrap();
+        let mut stream = crate::host::connect(&dir, &info).unwrap();
+        let mut frame = Vec::new();
+        ClientMsg::Stop.encode(&mut frame);
+        std::io::Write::write_all(&mut stream, &frame).unwrap();
+        let runner = Runner::restore(Store::open(&paths.db).unwrap(), &paths, &sid).unwrap();
+        let waiting = db::send(&store.conn, &sid, &Command::Pause(true)).unwrap();
+        serve_on(host, info, &paths, &dir, runner, IDLE, Notifier::default()).unwrap();
+        assert_eq!(db::fate(&store.conn, waiting).unwrap(), Fate::Waits);
+    }
+
+    #[test]
+    fn no_crew_is_made_while_crews_are_off() {
+        let (root, paths, _dir, store, _sid) = a_crew();
+        set_crew(&paths, false).unwrap();
+        let made = Runner::create(Store::open(&paths.db).unwrap(), &paths, CrewDef::built_in(), "default", None, root.path());
+        assert_eq!(made.err().unwrap().to_string(), CREWS_OFF);
+        assert_eq!(db::crews(&store.conn).unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_process_that_still_runs_takes_only_what_stops_it() {
         let (root, paths, dir, store, sid) = a_crew();
         let info = HostInfo { kind: HostKind::Crew, ..crate::running::tests::info("c1", Some(&sid), AgentKind::Claude, root.path()) };
         crate::running::tests::put(&dir, &info);
         set_crew(&paths, false).unwrap();
         let crews = Crews::with_spawn(&store, &paths, &dir, Box::new(|_| panic!("no process")));
-        for command in [Command::Stop, Command::StopWithTasks { stop_tasks: None }, Command::Pause(true)] {
+        for command in [Command::Stop, Command::StopWithTasks { stop_tasks: None }, Command::Pause(true), Command::Goal(None)] {
             crews.tell(&sid, &command).unwrap();
         }
-        for command in [Command::Message("go".into()), Command::Pause(false), Command::Wake] {
+        for command in [Command::Message("go".into()), Command::Pause(false), Command::Wake, Command::Goal(Some("done".into()))] {
             assert_eq!(crews.tell(&sid, &command).unwrap_err().to_string(), CREWS_OFF, "{command:?}");
         }
         assert_eq!(crews.wake(&sid).unwrap_err().to_string(), CREWS_OFF);

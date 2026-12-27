@@ -1794,6 +1794,7 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
 /// look at the chosen file.
 /// What stands beside a row. Of a role also its agent, model and effort, as `/roles` names them.
 fn told(app: &App, entry: &settings::Entry) -> String {
+    if entry.kind == settings::Kind::CrewSwitch && !app.crews_off.is_empty() { return "stopping…".into(); }
     let settings::Kind::CrewRole { agent, model, effort, .. } = &entry.kind else { return entry.detail.clone() };
     // Nobody asks an agent that is turned off for its models.
     let off = model.is_empty() && !app.ctx.cfg.enabled_agents().contains(agent);
@@ -2118,7 +2119,8 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 keys = vec![("y", "Yes", 0), ("esc", "No", 0)];
             } else {
                 match sel.map(|e| &e.kind) {
-                    Some(settings::Kind::CrewSwitch) => keys.push(("enter", if app.ctx.cfg.frag.crew { "Turn off" } else { "Turn on" }, 0)),
+                    // Nothing to press while crews still stop.
+                    Some(settings::Kind::CrewSwitch) if app.crews_off.is_empty() => keys.push(("enter", if app.ctx.cfg.frag.crew { "Turn off" } else { "Turn on" }, 0)),
                     Some(settings::Kind::Crew { crew }) => {
                         keys.push(("m", "Mode", 0));
                         keys.push(("n", "Role", 0));

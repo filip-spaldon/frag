@@ -243,17 +243,18 @@ fn mode_table() {
     const NO_EDITS: [&str; 2] = ["--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit"];
     let limits = |sandbox: &str, approval: &str| {
         let config = if sandbox == "danger-full-access" { json!({}) } else { json!({"sandbox_workspace_write.network_access":false}) };
-        json!({"sandbox":sandbox,"approvalPolicy":approval,"approvalsReviewer":"user","config":config})
+        let reviewer = if approval == "on-request" { "auto_review" } else { "user" };
+        json!({"sandbox":sandbox,"approvalPolicy":approval,"approvalsReviewer":reviewer,"config":config})
     };
     let full = ["bypassPermissions", "--allow-dangerously-skip-permissions"];
     for (mode, access, claude, codex) in [
         (Mode::Ask, Access::Write, vec!["manual"], limits("workspace-write", "untrusted")),
         (Mode::Edits, Access::Write, vec!["manual"], limits("workspace-write", "untrusted")),
-        (Mode::Auto, Access::Write, vec!["auto"], limits("workspace-write", "untrusted")),
+        (Mode::Auto, Access::Write, vec!["auto"], limits("workspace-write", "on-request")),
         (Mode::Plan, Access::Write, [&["manual"][..], &NO_EDITS].concat(), limits("read-only", "untrusted")),
         (Mode::Bypass, Access::Write, full.to_vec(), limits("danger-full-access", "never")),
         // Tests may write only tests, also in Bypass, so Codex has to go on asking.
-        (Mode::Auto, Access::Tests, vec!["auto"], limits("workspace-write", "untrusted")),
+        (Mode::Auto, Access::Tests, vec!["auto"], limits("workspace-write", "on-request")),
         (Mode::Bypass, Access::Tests, full.to_vec(), limits("danger-full-access", "untrusted")),
     ].into_iter().chain(Mode::ALL.map(|mode| // Reading is all a `read` role ever gets.
         (mode, Access::Read, [&["manual"][..], &NO_EDITS].concat(), limits("read-only", "untrusted"))))
@@ -266,12 +267,13 @@ fn mode_table() {
 }
 
 #[test]
-fn codex_never_runs_without_asking() {
+fn codex_uses_never_only_to_start_unrestricted_roles() {
     for mode in Mode::ALL {
         for access in Access::ALL {
             let never = crate::adapters::codex::role_mode(mode, access)["approvalPolicy"] == "never";
             assert_eq!(never, mode == Mode::Bypass && access == Access::Write, "{mode:?} {access:?}");
-            assert_eq!(crate::adapters::codex::turn_mode(mode, access, &[])["approvalPolicy"], "untrusted");
+            let policy = if mode == Mode::Auto && access != Access::Read { "on-request" } else { "untrusted" };
+            assert_eq!(crate::adapters::codex::turn_mode(mode, access, &[])["approvalPolicy"], policy);
         }
     }
 }

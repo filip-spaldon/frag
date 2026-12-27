@@ -22,11 +22,30 @@ struct Pending {
     turn: Option<String>,
     item: Option<String>,
     what: String,
-    /// A command that runs in the sandbox.
+    /// A command whose decision can still be left to the sandbox.
     sandboxed: bool,
 }
 
 enum Response { Approval, Permissions(Value), Elicitation, Question, Unsupported }
+
+/// A denied action is already over. Unlike a server request, its card can outlive its turn.
+struct Denial {
+    thread: String,
+    event: Value,
+    what: String,
+}
+
+#[derive(Default)]
+struct Reviews {
+    next: u64,
+    seen: VecDeque<(String, String)>,
+    cards: BTreeMap<RequestId, Denial>,
+    approving: BTreeMap<u64, (RequestId, Denial, Instant)>,
+    ignored: VecDeque<u64>,
+    done: Option<(Option<String>, DriverEvent)>,
+    /// Steps approved after their turn ended, to retry together once the last card closes.
+    retry: Vec<Value>,
+}
 
 struct Turn {
     /// The call that started it, until Codex confirms it, and how long that may take.
@@ -35,6 +54,10 @@ struct Turn {
     /// Early completions before the confirmation, keyed by turn id.
     early_ends: BTreeMap<String, Value>,
     interrupt: bool,
+    /// An internal interrupt continues the same role turn.
+    root: Option<String>,
+    /// A stop released the role's answer while a background wakeup was still running.
+    end_sent: bool,
     text: String,
     /// It only makes room. Codex names its id not in the reply but in the events.
     room: bool,
@@ -45,7 +68,8 @@ struct Turn {
 
 impl Turn {
     fn new(start: Option<(u64, Instant)>, id: Option<String>) -> Self {
-        Self { start, id, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), room: false, review: false, inner: None }
+        Self { start, id, early_ends: BTreeMap::new(), interrupt: false, root: None, end_sent: false,
+            text: String::new(), room: false, review: false, inner: None }
     }
 }
 
@@ -78,6 +102,7 @@ pub(super) struct CodexDriver {
     control: BTreeSet<u64>,
     events: VecDeque<DriverEvent>,
     pending: BTreeMap<String, Pending>,
+    reviews: Reviews,
     /// The requests that got a yes, by thread and item, until the item ends.
     passed: BTreeMap<(String, String), String>,
     requests: VecDeque<String>,
@@ -128,7 +153,8 @@ impl CodexDriver {
             limits: role_mode(role.mode, role.def.access), writable: Vec::new(), next_writable: Vec::new(),
             subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
             quota: Value::Null, turn: None, control: BTreeSet::new(), events: VecDeque::new(), pending: BTreeMap::new(),
-            passed: BTreeMap::new(), requests: VecDeque::new(), completed: VecDeque::new(), completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
+            reviews: Reviews::default(), passed: BTreeMap::new(), requests: VecDeque::new(), completed: VecDeque::new(),
+            completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
             terminals: BTreeMap::new(), ended: Vec::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(),
             told: BTreeSet::new(), resume_prompt: String::new(), room: Room::default() }
     }
@@ -160,6 +186,9 @@ impl CodexDriver {
         let thread = thread.unwrap_or(&self.thread).to_owned();
         let own_turn = thread == self.thread;
         match method {
+            "item/autoApprovalReview/started" | "item/autoApprovalReview/completed" if self.limits["approvalsReviewer"] == "auto_review" => {
+                self.auto_review(params, method.ends_with("/started"))?;
+            }
             "turn/started" if own_turn => {
                 let Some(id) = nonempty(&params["turn"]["id"]) else {
                     return self.protocol_error("Codex omitted the turn id");
@@ -273,7 +302,9 @@ impl CodexDriver {
                 }
                 None => self.set_turn_id(id),
             }
-        } else if self.told.remove(&id) {
+        } else if self.reviews.approving.contains_key(&id) {
+            self.approval_reply(id, frame)
+        } else if self.told.remove(&id) || self.reviews.ignored.contains(&id) {
             // A review takes no words, and the turn may have ended. The refusal holds without them.
             Ok(())
         } else if self.control.remove(&id) {
@@ -294,7 +325,7 @@ impl CodexDriver {
             }
             turn.early_ends.retain(|ended, _| ended == id);
             let first = turn.id.replace(id.into()).is_none();
-            if first && turn.interrupt && !turn.early_ends.contains_key(id) { self.interrupt()?; }
+            if first && turn.interrupt && !turn.early_ends.contains_key(id) { self.stop_turn()?; }
         }
         Ok(())
     }
@@ -332,11 +363,17 @@ impl CodexDriver {
         }
         let Some(turn) = self.turn.take() else { return Ok(()); };
         if let Some(id) = &turn.id { self.remember_turn(thread.clone(), id.clone())?; }
+        // An interrupt reply can arrive after its turn, even after the continuation starts.
+        for id in std::mem::take(&mut self.control) { remember(&mut self.reviews.ignored, id); }
         self.rpc.child.set_deadline(None);
         for (id, pending) in std::mem::take(&mut self.pending) {
             // Nobody will answer the subagent any more.
             if pending.thread != thread { self.answer(&pending, false)?; }
             self.events.push_back(DriverEvent::PermissionCancelled { id });
+        }
+        if turn.end_sent {
+            self.events.push_back(DriverEvent::BackgroundChanged);
+            return Ok(());
         }
         if frame["status"] == "failed" && limited(&frame["error"]) {
             let now = chrono::Utc::now().timestamp();
@@ -346,8 +383,15 @@ impl CodexDriver {
             let error = nonempty(&frame["error"]["message"]).unwrap_or("Codex turn failed");
             self.events.push_back(DriverEvent::ProtocolError(error.into()));
         }
-        let cut = turn.interrupt || matches!(frame["status"].as_str(), Some("failed" | "interrupted"));
-        self.events.push_back(DriverEvent::TurnDone { text: turn.text, refused: false, cut });
+        if let Some(line) = turn.root && frame["status"] != "failed" {
+            self.continue_turn(format!("Running as root is never allowed here. Do not try another way. Write the exact command in your result. \
+                The user will run it. Continue with the rest of the task. Command:\n{line}"))?;
+        } else {
+            let cut = turn.interrupt || matches!(frame["status"].as_str(), Some("failed" | "interrupted"));
+            // A background wakeup while the user is deciding must not replace the original answer.
+            self.reviews.done.get_or_insert((turn.id, DriverEvent::TurnDone { text: turn.text, refused: false, cut }));
+            self.finish_reviews()?;
+        }
         self.events.push_back(DriverEvent::BackgroundChanged);
         Ok(())
     }
@@ -361,7 +405,7 @@ impl CodexDriver {
         } else if thread == self.thread && self.resume_usage {
             let current = self.turn.as_ref().is_some_and(|turn| {
                 turn.id.as_deref().is_none_or(|id| params["turnId"] == id)
-            });
+            }) || self.reviews.done.as_ref().is_some_and(|(id, _)| id.as_deref() == nonempty(&params["turnId"]));
             if current {
                 subtract(total, tokens(&usage["last"]).unwrap_or_default())
             } else { total }
@@ -475,6 +519,149 @@ impl CodexDriver {
         self.events.push_back(DriverEvent::ToolEnd { id: id.into(), ok, summary });
     }
 
+    fn auto_review(&mut self, params: &Value, started: bool) -> Result<()> {
+        let Some(thread) = nonempty(&params["threadId"]) else { return Ok(()) };
+        let turn = nonempty(&params["turnId"]);
+        if !self.is_open(thread, turn) { return Ok(()); }
+        let action = &params["action"];
+        let line = review_command(action);
+        let status = strings(&params["review"]["status"]);
+        if !started && matches!(status, "approved" | "aborted") { return Ok(()); }
+        if let Some(line) = &line && starts_root(line) {
+            self.events.push_back(DriverEvent::Refused { what: line.clone(), reason: "Running as root is never allowed here".into() });
+            if started {
+                if thread != self.thread && let Some(id) = turn {
+                    let call = self.rpc.request("turn/interrupt", json!({"threadId":thread,"turnId":id}))?;
+                    remember(&mut self.reviews.ignored, call);
+                }
+                if let Some(open) = &mut self.turn {
+                    open.root = Some(line.clone());
+                    if open.id.is_none() && thread == self.thread { open.id = turn.map(str::to_owned); }
+                }
+                self.stop_turn()?;
+            }
+            return Ok(());
+        }
+        if started { return Ok(()); }
+        if let Some(id) = nonempty(&params["reviewId"]) && !remember(&mut self.reviews.seen, (thread.into(), id.into())) {
+            return Ok(());
+        }
+        let rationale = nonempty(&params["review"]["rationale"]);
+        let Some((kind, event)) = denied_event(params, line.as_deref()) else {
+            let why = if status == "timedOut" { "Codex review timed out" } else { "Codex review failed or is unsupported" };
+            let reason = rationale.map_or_else(|| why.into(), |text| format!("{why}: {text}"));
+            self.events.push_back(DriverEvent::Refused { what: line.unwrap_or_else(|| strings(&action["type"]).into()), reason });
+            return Ok(());
+        };
+        let cwd = nonempty(&action["cwd"]).map(Path::new).unwrap_or(&self.cwd);
+        let what = match &kind {
+            OwnedKind::Command(line) => line.clone(),
+            OwnedKind::Edit(paths) => paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(", "),
+            _ => action.to_string(),
+        };
+        if thread != self.thread && action["server"] == "frag-crew" {
+            self.events.push_back(DriverEvent::Refused { what, reason: SUBAGENT_CREW_TOOL.into() });
+            return Ok(());
+        }
+        // Keep one card for a repeated action, with the most recent event to send back.
+        if let Some(card) = self.reviews.cards.values_mut().find(|card| card.thread == thread && card.event["action"] == event["action"]) {
+            card.event = event;
+            return Ok(());
+        }
+        if self.reviews.cards.len() + self.reviews.approving.len() >= MAX_PENDING {
+            self.events.push_back(DriverEvent::Refused { what, reason: "Too many pending Codex reviews".into() });
+            return Ok(());
+        }
+        let mut note = format!("Codex refused this: {}", rationale.unwrap_or("no reason given"));
+        if kind == OwnedKind::Unknown { note.push_str(&format!(" — {what}")); }
+        let request = request(kind, cwd, Some(&note), self.children.get(thread).map(String::as_str));
+        self.reviews.next += 1;
+        // Server request keys are JSON strings or numbers.
+        let id = format!("guardian:{}", self.reviews.next);
+        self.reviews.cards.insert(id.clone(), Denial { thread: thread.into(), event, what });
+        self.events.push_back(DriverEvent::Request { id, request, escalated: true });
+        Ok(())
+    }
+
+    fn decide_review(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
+        if matches!(decision, Decision::Ask | Decision::Agent) { return Ok(Decided::Card); }
+        let card = self.reviews.cards.remove(id).context("Codex review was withdrawn")?;
+        if let Decision::Deny { reason } = decision {
+            self.tell_reason(&card.thread, nonempty(&card.event["turn_id"]), &card.what, &reason)?;
+            self.events.push_back(DriverEvent::Refused { what: card.what, reason });
+            self.finish_reviews()?;
+            return Ok(Decided::Answered);
+        }
+        let call = self.rpc.request("thread/approveGuardianDeniedAction", json!({"threadId":card.thread,"event":card.event}))?;
+        self.reviews.approving.insert(call, (id.clone(), card, Instant::now() + CONTROL_TIMEOUT));
+        Ok(Decided::Later)
+    }
+
+    fn approval_reply(&mut self, call: u64, frame: &Value) -> Result<()> {
+        let Some((id, card, _)) = self.reviews.approving.remove(&call) else { return Ok(()) };
+        if !frame["error"].is_null() || !frame["result"].is_object() {
+            let message = nonempty(&frame["error"]["message"]).unwrap_or("Codex did not accept the approval");
+            self.events.push_back(DriverEvent::PermissionCancelled { id });
+            self.events.push_back(DriverEvent::ProtocolError(message.into()));
+        } else {
+            self.events.push_back(DriverEvent::Answered { id });
+            if !self.is_open(&card.thread, nonempty(&card.event["turn_id"])) {
+                self.reviews.retry.push(json!({"threadId":card.thread,"action":card.event["action"]}));
+            }
+        }
+        self.finish_reviews()
+    }
+
+    fn finish_reviews(&mut self) -> Result<()> {
+        if !self.reviews.cards.is_empty() || !self.reviews.approving.is_empty() || self.turn.is_some() { return Ok(()); }
+        let Some((_, done)) = self.reviews.done.take() else { return Ok(()) };
+        let retry = std::mem::take(&mut self.reviews.retry);
+        if retry.is_empty() {
+            self.events.push_back(done);
+        } else {
+            self.continue_turn(format!("The user allowed exactly the following steps once. Complete them and finish your answer. Steps: {}", json!(retry)))?;
+        }
+        Ok(())
+    }
+
+    fn continue_turn(&mut self, note: String) -> Result<()> {
+        if self.mode == Mode::Auto { self.next_writable.clone_from(&self.writable); }
+        self.input(Vec::new(), crate::noise::crew_note(&note))
+    }
+
+    fn cancel_reviews(&mut self) {
+        for id in std::mem::take(&mut self.reviews.cards).into_keys() {
+            self.events.push_back(DriverEvent::PermissionCancelled { id });
+        }
+        for (call, (id, _, _)) in std::mem::take(&mut self.reviews.approving) {
+            remember(&mut self.reviews.ignored, call);
+            self.events.push_back(DriverEvent::PermissionCancelled { id });
+        }
+        self.reviews.retry.clear();
+        if let Some((_, done)) = self.reviews.done.take() {
+            if let Some(turn) = &mut self.turn { turn.end_sent = true; }
+            self.events.push_back(done);
+        }
+    }
+
+    fn stop_turn(&mut self) -> Result<()> {
+        if self.turn.is_none() { return Ok(()); }
+        // Codex ends the turn only after its requests are answered.
+        for (id, pending) in std::mem::take(&mut self.pending) {
+            self.answer(&pending, false)?;
+            self.events.push_back(DriverEvent::PermissionCancelled { id });
+        }
+        let Some(turn) = &mut self.turn else { return Ok(()); };
+        if let Some(id) = turn.inner.as_ref().or(turn.id.as_ref()) {
+            if turn.interrupt && !self.control.is_empty() { return Ok(()); }
+            ensure!(self.control.len() < MAX_PENDING, "Codex exceeded the pending interrupt limit");
+            self.control.insert(self.rpc.request("turn/interrupt", json!({"threadId":self.thread,"turnId":id}))?);
+        }
+        self.rpc.child.set_deadline(Some(Instant::now() + CONTROL_TIMEOUT));
+        turn.interrupt = true;
+        Ok(())
+    }
+
     fn server_request(&mut self, method: &str, id: &Value, params: &Value) -> Result<()> {
         let key = id.to_string();
         if self.pending.contains_key(&key) || !remember(&mut self.requests, key.clone()) {
@@ -532,7 +719,8 @@ impl CodexDriver {
         let crew_tool = is_crew_tool(&kind)
             || (method == "mcpServer/elicitation/request" && nonempty(&params["serverName"]) == Some("frag-crew"));
         let escalated = matches!(kind, OwnedKind::Command(_) | OwnedKind::Edit(_)) && (!params["reason"].is_null() || !params["approvalId"].is_null());
-        let sandboxed = matches!(kind, OwnedKind::Command(_)) && !escalated;
+        // When Codex is already reviewing, a question that still reaches us needs a person.
+        let sandboxed = matches!(kind, OwnedKind::Command(_)) && !escalated && self.limits["approvalsReviewer"] != "auto_review";
         let item = nonempty(&params["itemId"]).map(str::to_owned);
         let turn = nonempty(&params["turnId"]).map(str::to_owned);
         let pending = Pending { id: id.clone(), response, thread: thread.into(), turn, item: item.clone(), what, sandboxed };
@@ -552,7 +740,7 @@ impl CodexDriver {
         // The user cannot say yes to what frag cannot name.
         if rights == Some(None) && self.mode != Mode::Bypass {
             let reason = "frag does not know all the rights it asks for";
-            self.tell_reason(&pending, reason)?;
+            self.tell_reason(&pending.thread, pending.turn.as_deref(), &pending.what, reason)?;
             self.answer(&pending, false)?;
             self.events.push_back(DriverEvent::Refused { what: pending.what, reason: reason.into() });
             return Ok(());
@@ -586,7 +774,9 @@ impl CodexDriver {
         input.push(json!({"type":"text","text":text,"text_elements":[]}));
         let limits = role_mode(self.mode, self.access);
         let writable = std::mem::take(&mut self.next_writable);
-        let mut params = if limits == self.limits && writable == self.writable { json!({}) } else { turn_mode(self.mode, self.access, &writable) };
+        let mut params = if limits["approvalsReviewer"] == "auto_review" || limits != self.limits || writable != self.writable {
+            turn_mode(self.mode, self.access, &writable)
+        } else { json!({}) };
         params["threadId"] = json!(self.thread);
         params["input"] = json!(input);
         let id = self.rpc.request("turn/start", params)?;
@@ -598,12 +788,12 @@ impl CodexDriver {
     }
 
     /// A "decline" of Codex carries no reason, so the turn that asked gets it as a word of its own, before the answer.
-    fn tell_reason(&mut self, pending: &Pending, reason: &str) -> Result<()> {
-        let open = self.turn.as_ref().and_then(|turn| turn.id.clone()).filter(|_| pending.thread == self.thread);
-        let Some(turn) = pending.turn.clone().or(open) else { return Ok(()) };
+    fn tell_reason(&mut self, thread: &str, turn: Option<&str>, what: &str, reason: &str) -> Result<()> {
+        let open = self.turn.as_ref().and_then(|turn| turn.id.as_deref()).filter(|_| thread == self.thread);
+        let Some(turn) = turn.or(open) else { return Ok(()) };
         if reason.trim().is_empty() || self.told.len() >= MAX_PENDING { return Ok(()); }
-        let text = crate::noise::crew_note(clipped_tail(&format!("Permission refused for {}: {reason}", pending.what)));
-        self.told.insert(self.rpc.request("turn/steer", json!({"threadId":pending.thread,"expectedTurnId":turn,
+        let text = crate::noise::crew_note(clipped_tail(&format!("Permission refused for {what}: {reason}")));
+        self.told.insert(self.rpc.request("turn/steer", json!({"threadId":thread,"expectedTurnId":turn,
             "input":[{"type":"text","text":text,"text_elements":[]}]}))?);
         Ok(())
     }
@@ -687,6 +877,7 @@ impl CodexDriver {
 
 impl Driver for CodexDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
+        ensure!(self.reviews.done.is_none(), "Codex turn is already active");
         let images = turn.images.iter().map(|image| {
             images::data(image)?;
             Ok(json!({"type":"localImage","path":image}))
@@ -696,25 +887,14 @@ impl Driver for CodexDriver {
     }
 
     fn interrupt(&mut self) -> Result<()> {
-        if self.turn.is_none() { return Ok(()); }
-        // Codex ends the turn only after its requests are answered.
-        for (id, pending) in std::mem::take(&mut self.pending) {
-            self.answer(&pending, false)?;
-            self.events.push_back(DriverEvent::PermissionCancelled { id });
-        }
-        let Some(turn) = &mut self.turn else { return Ok(()); };
-        if let Some(id) = turn.inner.as_ref().or(turn.id.as_ref()) {
-            if turn.interrupt && !self.control.is_empty() { return Ok(()); }
-            ensure!(self.control.len() < MAX_PENDING, "Codex exceeded the pending interrupt limit");
-            self.control.insert(self.rpc.request("turn/interrupt", json!({"threadId":self.thread,"turnId":id}))?);
-        }
-        self.rpc.child.set_deadline(Some(Instant::now() + CONTROL_TIMEOUT));
-        turn.interrupt = true;
-        Ok(())
+        self.cancel_reviews();
+        if let Some(turn) = &mut self.turn { turn.root = None; }
+        self.stop_turn()
     }
 
     fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
         self.drain_ready()?;
+        if self.reviews.cards.contains_key(id) { return self.decide_review(id, decision); }
         let Some(pending) = self.pending.remove(id) else {
             bail!("Codex request was answered or withdrawn");
         };
@@ -726,7 +906,7 @@ impl Driver for CodexDriver {
             self.pending.insert(id.clone(), pending);
             return Ok(Decided::Card);
         }
-        if let Decision::Deny { reason } = &decision { self.tell_reason(&pending, reason)?; }
+        if let Decision::Deny { reason } = &decision { self.tell_reason(&pending.thread, pending.turn.as_deref(), &pending.what, reason)?; }
         self.answer(&pending, !matches!(decision, Decision::Deny { .. }))?;
         if let Decision::Deny { reason } = decision {
             self.events.push_back(DriverEvent::Refused { what: pending.what, reason });
@@ -742,7 +922,7 @@ impl Driver for CodexDriver {
     fn set_mode(&mut self, mode: Mode) -> Result<Applied> {
         self.mode = mode;
         if self.leaves_bypass() { return Ok(Applied::Restart); }
-        let waits = self.turn.is_some() && role_mode(mode, self.access) != self.limits;
+        let waits = (self.turn.is_some() || self.reviews.done.is_some()) && role_mode(mode, self.access) != self.limits;
         Ok(if waits { Applied::NextTurn } else { Applied::Now })
     }
 
@@ -785,7 +965,7 @@ impl Driver for CodexDriver {
 
     fn run_command(&mut self, name: &str, args: &str) -> Result<()> {
         self.check_command(name)?;
-        ensure!(self.turn.is_none(), "Codex turn is already active");
+        ensure!(self.turn.is_none() && self.reviews.done.is_none(), "Codex turn is already active");
         let target = if args.is_empty() { json!({"type":"uncommittedChanges"}) } else { json!({"type":"custom","instructions":args}) };
         let id = self.rpc.request("review/start", json!({"threadId":self.thread,"target":target}))?;
         self.turn = Some(Turn { review: true, ..Turn::new(Some((id, Instant::now() + START_LIMIT)), None) });
@@ -794,7 +974,7 @@ impl Driver for CodexDriver {
     }
 
     fn make_room(&mut self) -> Result<()> {
-        ensure!(self.turn.is_none(), "Codex turn is already active");
+        ensure!(self.turn.is_none() && self.reviews.done.is_none(), "Codex turn is already active");
         let id = self.rpc.request("thread/compact/start", json!({"threadId":self.thread}))?;
         self.turn = Some(Turn { room: true, ..Turn::new(Some((id, Instant::now() + START_LIMIT)), None) });
         self.events.push_back(DriverEvent::TurnStarted);
@@ -812,6 +992,11 @@ impl Driver for CodexDriver {
                 None => break,
             }
         }
+        let expired: Vec<_> = self.reviews.approving.iter().filter_map(|(&id, (_, _, end))| (*end <= Instant::now()).then_some(id)).collect();
+        for id in expired {
+            remember(&mut self.reviews.ignored, id);
+            self.approval_reply(id, &json!({"error":{"message":"Codex did not confirm the approval in time"}}))?;
+        }
         let late = self.turn.as_mut().and_then(|turn| turn.start.take_if(|(_, limit)| *limit <= Instant::now()));
         if late.is_some() {
             self.protocol_error(&format!("Codex did not confirm the start of the turn within {} seconds", START_LIMIT.as_secs()))?;
@@ -823,7 +1008,122 @@ impl Driver for CodexDriver {
         Ok(self.events.pop_front())
     }
 
-    fn shutdown(mut self: Box<Self>) -> Result<()> { self.rpc.child.shutdown() }
+    fn shutdown(mut self: Box<Self>) -> Result<()> {
+        self.cancel_reviews();
+        self.rpc.child.shutdown()
+    }
+}
+
+// replaced at the merge
+fn starts_root(line: &str) -> bool {
+    fn check(line: &str, depth: usize) -> bool {
+        if depth > 12 { return true; }
+        // Keep the shell wrapper as words so a compound script can be checked in turn.
+        let parsed = crate::crew::policy::program_words(&format!("check {line}"));
+        if parsed.is_none() && line.contains(['&', '|', ';', '\n']) {
+            return line.split(['&', '|', ';', '\n']).any(|part| check(part, depth + 1));
+        }
+        let mut words = match &parsed {
+            Some(words) => words.iter().skip(1).map(String::as_str).collect::<Vec<_>>(),
+            None => line.split_whitespace().map(|word| word.trim_matches(['\'', '"', '(', ')'])).collect(),
+        }.into_iter().peekable();
+        while let Some(word) = words.next() {
+            match word.rsplit('/').next().unwrap_or(word) {
+                "sudo" | "pkexec" | "doas" | "su" | "run0" => return true,
+                "env" | "timeout" | "command" | "exec" => {
+                    while let Some(flag) = words.next_if(|word| word.starts_with('-')) {
+                        if matches!(flag, "-u" | "--unset" | "-C" | "--chdir" | "-k" | "--kill-after" | "-s" | "--signal") { words.next(); }
+                    }
+                    if word.ends_with("timeout") { words.next(); }
+                }
+                "sh" | "bash" | "zsh" | "dash" | "ksh" => {
+                    while let Some(flag) = words.next_if(|word| word.starts_with('-')) {
+                        if flag.contains('c') { return words.next().is_some_and(|script| check(script, depth + 1)); }
+                    }
+                    return false;
+                }
+                _ if word.contains('=') || word == "!" => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+    check(line, 0)
+}
+
+fn review_command(action: &Value) -> Option<String> {
+    if action["type"] != "execve" { return nonempty(&action["command"]).map(str::to_owned); }
+    let program = nonempty(&action["program"])?;
+    let args = action["argv"].as_array()?;
+    let skip = args.first().and_then(Value::as_str).is_some_and(|arg| Path::new(arg).file_name() == Path::new(program).file_name());
+    std::iter::once(Some(program)).chain(args.iter().skip(usize::from(skip)).map(Value::as_str)).map(|arg| {
+        let arg = arg?;
+        Some(if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) {
+            arg.to_owned()
+        } else { format!("'{}'", arg.replace('\'', "'\\''")) })
+    }).collect::<Option<Vec<_>>>().map(|args| args.join(" "))
+}
+
+/// Only translate known denied actions. The event is the protocol's snake_case representation,
+/// not the app-server notification. Command text, paths and other user values stay verbatim.
+fn denied_event(params: &Value, line: Option<&str>) -> Option<(OwnedKind, Value)> {
+    let review = &params["review"];
+    if review["status"] != "denied" || params["decisionSource"] != "agent"
+        || !fields(params, &["threadId", "turnId", "startedAtMs", "completedAtMs", "reviewId", "targetItemId", "decisionSource", "review", "action"])
+        || !fields(review, &["status", "riskLevel", "userAuthorization", "rationale"])
+        || !(review["rationale"].is_null() || review["rationale"].is_string())
+        || !(review["riskLevel"].is_null() || matches!(strings(&review["riskLevel"]), "low" | "medium" | "high" | "critical"))
+        || !(review["userAuthorization"].is_null() || matches!(strings(&review["userAuthorization"]), "unknown" | "low" | "medium" | "high"))
+        || !(params["targetItemId"].is_null() || nonempty(&params["targetItemId"]).is_some()) { return None; }
+    let a = &params["action"];
+    let mut kind = OwnedKind::Unknown;
+    let cwd = || nonempty(&a["cwd"]).filter(|s| Path::new(s).is_absolute());
+    let action = match strings(&a["type"]) {
+        "command" | "execve" => {
+            let source = match strings(&a["source"]) { "shell" => "shell", "unifiedExec" => "unified_exec", _ => return None };
+            cwd()?;
+            if a["type"] == "command" && !fields(a, &["type", "command", "source", "cwd"])
+                || a["type"] == "execve" && !fields(a, &["type", "program", "argv", "source", "cwd"]) { return None; }
+            kind = OwnedKind::Command(line?.into());
+            let mut action = a.clone();
+            action["source"] = json!(source);
+            action
+        }
+        "applyPatch" if fields(a, &["type", "cwd", "files"]) => {
+            let files = a["files"].as_array()?.iter().map(|file| nonempty(file).map(PathBuf::from)).collect::<Option<Vec<_>>>()?;
+            if files.is_empty() { return None; }
+            kind = OwnedKind::Edit(files);
+            json!({"type":"apply_patch","cwd":cwd()?,"files":a["files"]})
+        }
+        "writeStdin" if fields(a, &["type", "approvalId", "cwd", "processId", "stdin"]) => {
+            json!({"type":"write_stdin","approval_id":nonempty(&a["approvalId"])?,"cwd":cwd()?,
+                "process_id":nonempty(&a["processId"])?,"stdin":a["stdin"].as_str()?})
+        }
+        "networkAccess" if fields(a, &["type", "host", "port", "protocol", "target"]) => {
+            let protocol = match strings(&a["protocol"]) {
+                p @ ("http" | "https") => p, "socks5Tcp" => "socks5_tcp", "socks5Udp" => "socks5_udp", _ => return None,
+            };
+            json!({"type":"network_access","host":nonempty(&a["host"])?,"port":u16::try_from(a["port"].as_u64()?).ok()?,
+                "protocol":protocol,"target":nonempty(&a["target"])?})
+        }
+        "mcpToolCall" if fields(a, &["type", "server", "toolName", "toolTitle", "connectorId", "connectorName"]) => {
+            if ["connectorId", "connectorName", "toolTitle"].iter().any(|key| !a[key].is_null() && !a[key].is_string()) { return None; }
+            json!({"type":"mcp_tool_call","server":nonempty(&a["server"])?,"tool_name":nonempty(&a["toolName"])?,
+                "tool_title":a["toolTitle"],"connector_id":a["connectorId"],"connector_name":a["connectorName"]})
+        }
+        "requestPermissions" if fields(a, &["type", "permissions", "reason"]) => {
+            rights(&a["permissions"])?;
+            if !a["reason"].is_null() && !a["reason"].is_string() { return None; }
+            let mut permissions = a["permissions"].clone();
+            if let Some(files) = permissions.as_object_mut()?.remove("fileSystem") { permissions["file_system"] = files; }
+            json!({"type":"request_permissions","permissions":permissions,"reason":a["reason"]})
+        }
+        _ => return None,
+    };
+    Some((kind, json!({"id":nonempty(&params["reviewId"])?,"target_item_id":params["targetItemId"],"turn_id":nonempty(&params["turnId"])?,
+        "started_at_ms":params["startedAtMs"].as_i64()?,"completed_at_ms":params["completedAtMs"].as_i64()?,
+        "status":"denied","risk_level":review["riskLevel"],"user_authorization":review["userAuthorization"],
+        "rationale":review["rationale"],"decision_source":"agent","action":action})))
 }
 
 /// What this role can do in its folder without a request, whatever frag's policy says.

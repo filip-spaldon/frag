@@ -1293,18 +1293,6 @@ fn input_field(label: &str, value: &Input, active: bool, width: usize, style: St
     value.layout_line(Line::from(prefix), width, if active { theme::selected().patch(style) } else { style }, active)
 }
 
-pub(super) fn folder_field(value: &Input, state: FolderState, active: bool, width: usize) -> (Line<'static>, Option<usize>) {
-    let (color, note) = match state {
-        FolderState::Exists => (theme::ok(), "✓"),
-        FolderState::Missing => (theme::err(), "✗ does not exist"),
-        FolderState::NotDir => (theme::err(), "✗ not a folder"),
-        FolderState::Empty => (theme::err(), "✗ enter a folder"),
-    };
-    let (mut line, cursor) = input_field("Folder", value, active, width.saturating_sub(Line::raw(note).width() + 1), color);
-    line.spans.push(Span::styled(format!(" {note}"), color));
-    (line, cursor)
-}
-
 fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
     Line::from(hints(pairs))
 }
@@ -1674,7 +1662,8 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     let text_height = body.len() as u16;
     body.extend(pinned);
     let cursor = body.iter().enumerate().find_map(|(row, (_, column, _))| column.map(|column| (row, column)));
-    let r = centered(area, w, (body.len() + tail.len()) as u16 + 2 + pad);
+    let mut r = centered(area, w, (body.len() + tail.len()) as u16 + 2 + pad);
+    if matches!(dialog, Dialog::Open(_)) { r.y = r.y.min(centered(area, w, open_dialog::TALL).y); }
     let mut block = frame(title, danger).padding(Padding::new(2, 2, pad, 0));
     if let Some(place) = place { block = block.title_bottom(edge(place)); }
     let inner = block.inner(r);
@@ -1685,18 +1674,17 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     } else {
         selection::register(Region::Dialog, text_area, top, doc.into());
     }
-    if matches!(dialog, Dialog::Pick(_)) || native.is_some() { mouse::hit(inner, Target::Wheel); }
+    if matches!(dialog, Dialog::Pick(_)) || matches!(dialog, Dialog::Open(d) if d.focus == open_dialog::Focus::Folder) || native.is_some() { mouse::hit(inner, Target::Wheel); }
     for (y, (_, col, source)) in body.iter().enumerate() {
         let area = mouse::row(inner, y);
         let select = |i| mouse::hit(area, Target::Row(i, title.to_string()));
         match dialog {
             Dialog::Open(d) => {
-                let first = d.first.get();
-                // On a short screen only the chosen row shows: nothing else to click on.
-                let (row, crew, presets) = (source.saturating_sub(first), d.rows.len(), d.presets.get());
-                // The message, behind the agents and the row of the crew.
-                let message = crew + presets + usize::from(d.crews);
-                if !d.compact.get() && *source >= first && row <= message { select(if row == message { crew + usize::from(d.crews) } else { row.min(crew) }); }
+                let hits = d.hits.borrow();
+                let before = hits.iter().take(*source).map(Vec::len).sum::<usize>();
+                for (n, (x, len, _)) in hits.get(*source).into_iter().flatten().enumerate() {
+                    mouse::hit(mouse::part(area, *x, *len), Target::Row(before + n, title.to_string()));
+                }
                 if let Some(col) = col && let Some(input) = d.focused() { input.mouse_line(area, *col); }
             }
             Dialog::Rename(d) => if let Some(col) = col { d.title.mouse_line(area, *col); },
@@ -2126,9 +2114,8 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         } else if sel.is_some_and(|e| e.kind == settings::Kind::Setup) {
             keys.push(("enter", "Show", 0));
         } else if st.tab == settings::Tab::Crew {
-            if let Some(form) = &st.name {
-                let notes = matches!(form.what, super::role_form::NewName::Notes);
-                keys = vec![("enter", if notes { "Save" } else { "Create" }, 0), ("esc", "Cancel", 0)];
+            if st.name.is_some() {
+                keys = vec![("enter", "Create", 0), ("esc", "Cancel", 0)];
             } else if matches!(st.ask, Some(Ask::Bypass(_))) {
                 keys = vec![("y", "Set", 0), ("n", "Next", 0), ("esc", "Stay", 0)];
             } else if st.ask.is_some() {
@@ -2137,7 +2124,6 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 match sel.map(|e| &e.kind) {
                     // Nothing to press while crews still stop.
                     Some(settings::Kind::CrewSwitch) if app.crews_off.is_empty() => keys.push(("enter", if app.ctx.cfg.frag.crew { "Turn off" } else { "Turn on" }, 0)),
-                    Some(settings::Kind::CrewNotes) => keys.push(("enter", "Change", 0)),
                     Some(settings::Kind::Crew { crew }) => {
                         keys.push(("m", "Mode", 0));
                         keys.push(("n", "Role", 0));

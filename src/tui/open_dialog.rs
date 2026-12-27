@@ -1,38 +1,55 @@
 //! `enter` on a session and `n`: which agent opens it (design §4).
 
+use super::crew_motion;
 use super::crew_window::NewCrew;
 use super::app::{App, Dialog, FolderState, Pending, folder_path, folder_state};
-use super::folder_names::FolderNames;
+use super::folder_names::{FolderList, Found, Recent, What};
 use super::input::Input;
-use super::theme::{self, accent, plain};
+use super::theme::{self, accent, bold, dim, plain};
 use super::ui;
 use crate::crew::db::Command as CrewCommand;
 use crate::crew::def::{COORDINATOR, CrewDef, Mode};
 use crate::model::{AgentKind, now_ms};
 use crate::running::{self, Place, Running};
 use crate::cli::Ctx;
-use crate::config::{CREWS_OFF, KeyAction};
-use crate::store::SharedSessionCacheRow;
+use crate::config::CREWS_OFF;
+use crate::store::{SessionFilter, SharedSessionCacheRow};
 use crate::sync::{self, SavedShare};
+use anyhow::Context as _;
 use crate::{git, ingest, launch, open, teammate, workspace};
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use std::fmt::Write as _;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
-/// For what is typed on a row, which takes no text.
-pub(super) const NO_TEXT_HERE: &str = "tab goes to the message; write it there";
-
+/// The fields, from the top down. Some show only for what they are about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
     Folder,
     Agent,
+    Preset,
+    Mode,
+    /// Whether the agent gets what changed since.
+    Changes,
+    /// Whether the team reads the session.
+    Team,
     Message,
 }
+
+/// What a click chooses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Spot {
+    Field(Focus),
+    /// The nth choice of a field.
+    Choice(Focus, usize),
+}
+/// What a click in a line chooses, from a column up to another.
+type Hits = Vec<(usize, usize, Spot)>;
 
 #[derive(Clone, Debug)]
 pub struct AgentRow {
@@ -77,9 +94,10 @@ pub struct OpenForm {
     pub name: String,
     /// The session's folder and branch; who wrote a teammate's.
     pub place: String,
-    pub folder: Input,
-    /// What `tab` offers there.
-    names: FolderNames,
+    pub folder: String,
+    /// What is typed to find another one, and what it finds.
+    pub search: Input,
+    pub folders: FolderList,
     /// The team that reads a new session in that folder, unless it is `private`.
     pub team: Option<String>,
     /// The team that has the session already, or gets it again with another account. A crew can go on with it in private.
@@ -102,51 +120,18 @@ pub struct OpenForm {
     warned: Option<(AgentKind, String, String)>,
     /// The process that rests and ends first, and what the user was told about it. Another enter ends only this one, for this.
     ends: Option<(String, String)>,
-    /// The screen is too short for every row: only the chosen one shows.
-    pub compact: std::cell::Cell<bool>,
-    /// Lines above the rows.
-    pub first: std::cell::Cell<usize>,
-    /// Lines with the presets below the row of the crew.
-    pub presets: std::cell::Cell<usize>,
+    /// What stands in each line for the mouse: the column, the width and what a click there chooses.
+    pub hits: RefCell<Vec<Hits>>,
+    /// What the last click chose. Only a second one on the same opens the dialog's agent.
+    clicked: Option<Spot>,
 }
 
 impl CrewRow {
-    /// Several presets to choose from: they stand below the row.
-    fn chooses(&self) -> bool { self.state.is_none() && self.names.len() > 1 }
-
     fn take(&mut self, cfg: &crate::config::Config) {
         (self.mode, self.roles) = match CrewDef::load(cfg, &self.names[self.at]) {
             Ok(def) => (def.mode, roles_by_agent(&def)),
             Err(error) => (Mode::default(), vec![format!("{error:#}")]),
         };
-    }
-
-    /// The presets with the chosen one marked, and its roles. What has no room on the left or on the right is an `…`.
-    fn lines(&self, width: usize) -> Vec<Line<'static>> {
-        if !self.chooses() { return Vec::new(); }
-        let indent = " ".repeat(11);
-        let room = width.saturating_sub(indent.len() + 4);
-        let wide = |from: usize, to: usize| self.names[from..to].iter().map(|name| name.width() + 3).sum::<usize>().saturating_sub(3);
-        let (mut from, mut to) = (self.at, self.at + 1);
-        while to < self.names.len() && wide(from, to + 1) <= room { to += 1; }
-        while from > 0 && wide(from - 1, to) <= room { from -= 1; }
-        let mut spans = vec![Span::raw(indent.clone())];
-        if from > 0 { spans.push(Span::styled("… ", theme::dim())); }
-        for at in from..to {
-            if at > from { spans.push(Span::styled(" · ", theme::dim())); }
-            spans.push(Span::styled(self.names[at].clone(), if at == self.at { accent().add_modifier(ratatui::style::Modifier::BOLD) } else { theme::dim() }));
-        }
-        if to < self.names.len() { spans.push(Span::styled(" …", theme::dim())); }
-        let room = width.saturating_sub(indent.len()).max(1);
-        let mut rows: Vec<String> = Vec::new();
-        for agent in &self.roles {
-            match rows.last_mut() {
-                Some(row) if row.width() + 3 + agent.width() <= room => _ = write!(row, " · {agent}"),
-                _ => rows.push(agent.clone()),
-            }
-        }
-        let rows = rows.into_iter().map(|row| Line::styled(format!("{indent}{}", ui::head_fit(&row, room)), theme::dim()));
-        std::iter::once(Line::from(spans)).chain(rows).collect()
     }
 }
 
@@ -164,12 +149,12 @@ fn roles_by_agent(def: &CrewDef) -> Vec<String> {
 }
 
 impl OpenForm {
-    pub fn focus_row(&mut self, at: usize) {
-        match self.rows.len() + usize::from(self.crews) {
-            n if at < n => (self.sel, self.focus) = (at, Focus::Agent),
-            _ => self.focus = Focus::Message,
-        }
-    }
+    /// Chooses an agent, or the crew behind them.
+    #[cfg(test)]
+    pub fn focus_row(&mut self, at: usize) { (self.sel, self.focus) = (at.min(self.choices() - 1), Focus::Agent); }
+
+    /// The agents and the crew.
+    fn choices(&self) -> usize { self.rows.len() + usize::from(self.crews) }
 
     fn on_crew(&self) -> bool { self.crews && self.sel == self.rows.len() }
 
@@ -178,60 +163,105 @@ impl OpenForm {
         self.team.as_ref().or_else(|| self.shared.as_ref().filter(|_| self.on_crew() && self.crew.state.is_none()).map(|share| &share.team))
     }
 
+    /// The fields that show now.
+    fn fields(&self) -> Vec<Focus> {
+        let new_crew = self.on_crew() && self.crew.state.is_none();
+        [(Focus::Folder, self.session.is_none()), (Focus::Agent, true), (Focus::Preset, new_crew), (Focus::Mode, new_crew),
+            (Focus::Changes, self.gets_news()), (Focus::Team, self.reader().is_some()), (Focus::Message, true)]
+            .into_iter().filter(|(_, shown)| *shown).map(|(field, _)| field).collect()
+    }
+
     fn step(&mut self, down: bool) {
-        let last = (self.rows.len() + usize::from(self.crews)).saturating_sub(1);
-        self.focus = match (self.focus, down) {
-            (Focus::Folder, true) => Focus::Agent,
-            (Focus::Folder, false) => Focus::Folder,
-            (Focus::Agent, true) if self.sel < last => {
-                self.sel += 1;
-                Focus::Agent
-            }
-            (Focus::Agent, false) if self.sel > 0 => {
-                self.sel -= 1;
-                Focus::Agent
-            }
-            (Focus::Agent, false) if self.session.is_none() => Focus::Folder,
-            (Focus::Agent, false) => Focus::Agent,
-            (Focus::Agent, true) => Focus::Message,
-            (Focus::Message, false) => Focus::Agent,
-            (Focus::Message, true) => Focus::Message,
+        let fields = self.fields();
+        let at = fields.iter().position(|field| *field == self.focus).unwrap_or(0);
+        self.focus = fields[if down { (at + 1).min(fields.len() - 1) } else { at.saturating_sub(1) }];
+    }
+
+    /// `←→` on a field with choices.
+    fn turn(&mut self, right: bool, cfg: &crate::config::Config) {
+        let next = |at: usize, len: usize| (at + if right { 1 } else { len - 1 }) % len;
+        let at = match self.focus {
+            Focus::Agent => next(self.sel, self.choices()),
+            Focus::Preset => next(self.crew.at, self.crew.names.len()),
+            Focus::Mode => next(Mode::ALL.iter().position(|mode| *mode == self.crew.mode).unwrap_or(0), Mode::ALL.len()),
+            Focus::Changes => usize::from(self.news),
+            Focus::Team => usize::from(!self.private),
+            Focus::Folder | Focus::Message => return,
         };
+        self.choose(self.focus, at, cfg);
+    }
+
+    /// Takes the nth choice of a field.
+    fn choose(&mut self, field: Focus, at: usize, cfg: &crate::config::Config) {
+        // The same choice once more, as in a double click, changes nothing: a warning that stands there still counts.
+        let same = match field {
+            Focus::Agent => self.sel == at,
+            Focus::Preset => self.crew.at == at,
+            Focus::Mode => self.crew.mode == Mode::ALL[at],
+            Focus::Changes => self.news == (at == 0),
+            Focus::Team => self.private == (at == 1),
+            Focus::Folder | Focus::Message => false,
+        };
+        if same {
+            self.focus = field;
+            return;
+        }
+        self.error = None;
+        match field {
+            Focus::Agent => self.sel = at,
+            Focus::Preset => {
+                self.crew.at = at;
+                self.crew.take(cfg);
+            }
+            Focus::Mode => self.crew.mode = Mode::ALL[at],
+            Focus::Changes => self.news = at == 0,
+            Focus::Team => self.private = at == 1,
+            Focus::Folder => {
+                self.folders.at = at;
+                return self.take_folder();
+            }
+            Focus::Message => {}
+        }
+        self.focus = field;
+    }
+
+    /// The folder's list opens with what was chosen before.
+    fn find_folder(&mut self, cwd: &Path, paths: &crate::config::Paths) {
+        self.folders.search(self.search.text(), &self.folder, cwd, paths);
+    }
+
+    /// The chosen row of the list becomes the folder.
+    fn take_folder(&mut self) {
+        let Some(found) = self.folders.chosen() else {
+            self.error = Some(if self.folders.is_file { "that is a file, not a folder" } else { "no such folder" }.into());
+            return;
+        };
+        (self.folder, self.error, self.focus) = (found.path.clone(), None, Focus::Agent);
+        self.search.clear();
     }
 
     pub fn input(&mut self) -> Option<&mut Input> {
         match self.focus {
-            Focus::Folder => Some(&mut self.folder),
+            Focus::Folder => Some(&mut self.search),
             Focus::Message => Some(&mut self.message),
-            Focus::Agent => None,
+            _ => None,
         }
     }
 
     pub fn focused(&self) -> Option<&Input> {
         match self.focus {
-            Focus::Folder => Some(&self.folder),
+            Focus::Folder => Some(&self.search),
             Focus::Message => Some(&self.message),
-            Focus::Agent => None,
+            _ => None,
         }
-    }
-
-    /// Reads the names `tab` offers when they are for another text.
-    pub(super) fn read_names(&mut self, home: &Path) {
-        if self.focus == Focus::Folder && !self.names.is_for(self.folder.text()) { self.names = FolderNames::read(self.folder.text(), home); }
-    }
-
-    /// `tab` in the folder.
-    fn complete(&mut self, back: bool) {
-        let Some(text) = self.names.next(back) else { return };
-        self.folder.replace(0..self.folder.text().len(), &text);
-        self.error = None;
     }
 
     /// Looks up the team again after the folder changed.
     pub fn set_team(&mut self, ctx: &Ctx) {
         let paths = &ctx.paths;
         let team = folder_path(&paths.home, &self.folder)
-            .filter(|folder| self.session.is_none() && folder.is_dir())
+            .filter(|_| self.session.is_none())
+            // One that is still missing counts as it will: by its own name, or the repository it is made in.
             .and_then(|folder| workspace::workspace_of_new_session(&ctx.cfg, paths, &folder, now_ms()))
             // What a teammate wrote for one team is not for another.
             .filter(|team| self.from.as_ref().is_none_or(|from| from.workspace == *team));
@@ -249,8 +279,9 @@ impl OpenForm {
         false
     }
 
-    fn has_news(&self) -> bool {
-        self.rows.iter().any(|row| row.native.as_ref().is_some_and(|n| n.news))
+    /// The chosen agent has not seen what others did since, and can be told.
+    fn gets_news(&self) -> bool {
+        self.rows.get(self.sel).is_some_and(|row| row.native.as_ref().is_some_and(|n| n.news && !n.foreign))
     }
 }
 
@@ -267,6 +298,9 @@ const READ_LIMIT: Duration = Duration::from_secs(2);
 const READS: &str = "reading the newest turns…";
 /// Within this time a dialog just opens.
 const AT_ONCE: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 40 });
+
+/// Of how many folders the list shows the branch.
+const BRANCHES: usize = 12;
 
 /// The branch in the folder of a dialog. git can take long there, so the dialog is there first.
 pub(super) struct BranchOf {
@@ -294,6 +328,7 @@ impl App {
             Ok(form) => {
                 let place = form.place.clone();
                 self.dialog = Some(Dialog::Open(Box::new(form)));
+                if session.is_none() { self.ask_recents(); }
                 if let Some(session) = session {
                     self.ask_folder_branch(session, place);
                     self.read_session(session, None);
@@ -312,6 +347,47 @@ impl App {
         while self.branch.is_some() && Instant::now() < soon {
             std::thread::sleep(Duration::from_millis(2));
             self.take_branch();
+        }
+    }
+
+    /// The folders the user has worked in, the newest first. A disk can take long to say which of them are left.
+    fn ask_recents(&mut self) {
+        let filter = SessionFilter { statuses: vec!["active".into(), "archived".into()], ..SessionFilter::default() };
+        let mut rows = self.ctx.store.list_sessions(&filter).unwrap_or_default();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.last_activity_at.unwrap_or(row.updated_at)));
+        let mut folders: Vec<(String, Option<i64>)> = vec![(self.cwd.clone(), None)];
+        for row in rows {
+            if !row.cwd.is_empty() && folders.iter().all(|(folder, _)| *folder != row.cwd) { folders.push((row.cwd, Some(row.last_activity_at.unwrap_or(row.updated_at)))); }
+        }
+        let paths = self.ctx.paths.clone();
+        let (tx, recents) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            folders.retain(|(folder, _)| Path::new(folder).is_dir());
+            let mut found: Vec<Recent> = folders.iter().map(|(folder, at)| Recent { path: crate::cli::home_rel(&paths, folder), branch: String::new(), at: *at }).collect();
+            if tx.send(found.clone()).is_err() { return; }
+            for (recent, (folder, _)) in found.iter_mut().zip(&folders).take(BRANCHES) { recent.branch = branch(folder).unwrap_or_default(); }
+            let _ = tx.send(found);
+        });
+        self.recents = Some(recents);
+        let soon = Instant::now() + AT_ONCE;
+        while self.recents.is_some() && Instant::now() < soon {
+            std::thread::sleep(Duration::from_millis(2));
+            self.take_recents();
+        }
+    }
+
+    pub(super) fn take_recents(&mut self) {
+        let Some(recents) = &self.recents else { return };
+        let (found, ended) = match recents.try_recv() {
+            Ok(found) => (found, false),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => (Vec::new(), true),
+        };
+        if ended { self.recents = None; }
+        else if let Some(Dialog::Open(form)) = &mut self.dialog && form.session.is_none() {
+            form.folders.recents = found;
+            // The list does not change under the user's hand.
+            if form.focus != Focus::Folder || !form.folders.moved { form.find_folder(Path::new(&self.cwd), &self.ctx.paths); }
         }
     }
 
@@ -411,7 +487,10 @@ impl App {
             Ok(form)
         });
         match form {
-            Ok(form) => self.dialog = Some(Dialog::Open(Box::new(form))),
+            Ok(form) => {
+                self.dialog = Some(Dialog::Open(Box::new(form)));
+                self.ask_recents();
+            }
             Err(e) => self.error(format!("{e:#}")),
         }
     }
@@ -448,8 +527,9 @@ impl App {
             from: None,
             name: row.as_ref().map_or(String::new(), |s| s.title.clone()),
             place,
-            folder: if session.is_none() { crate::cli::home_rel(&self.ctx.paths, &self.cwd).into() } else { Input::default() },
-            names: FolderNames::default(),
+            folder: if session.is_none() { crate::cli::home_rel(&self.ctx.paths, &self.cwd) } else { String::new() },
+            search: Input::default(),
+            folders: FolderList::default(),
             team: None,
             shared: session.map(|sid| sync::saved_share(&self.ctx.store, sid)).transpose()?.flatten(),
             private: false,
@@ -464,9 +544,8 @@ impl App {
             error: None,
             warned: None,
             ends: None,
-            compact: Default::default(),
-            first: Default::default(),
-            presets: Default::default(),
+            hits: Default::default(),
+            clicked: None,
         };
         form.set_team(&self.ctx);
         Ok(form)
@@ -483,56 +562,85 @@ impl App {
     }
 
     pub(super) fn open_key(&mut self, mut f: Box<OpenForm>, k: KeyEvent) {
-        let share = f.reader().is_some() && self.ctx.cfg.keys.matches(KeyAction::Share, k);
+        let typed = matches!(k.code, KeyCode::Char(_)) && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match k.code {
+            KeyCode::Esc if f.focus == Focus::Folder => {
+                (f.focus, f.error) = (Focus::Agent, None);
+                f.search.clear();
+            }
             KeyCode::Esc => {
                 self.reading = None;
                 return;
             }
             // It opens in a moment, as it is.
             _ if self.reading.as_ref().is_some_and(|reading| reading.opens.is_some()) => {}
-            KeyCode::Enter => return self.read_and_open(f),
-            KeyCode::Up => f.step(false),
-            KeyCode::Down => f.step(true),
-            KeyCode::Tab | KeyCode::BackTab if f.focus == Focus::Folder => {
-                f.complete(k.code == KeyCode::BackTab);
+            KeyCode::Enter if f.focus == Focus::Folder => {
+                f.take_folder();
                 f.set_team(&self.ctx);
             }
-            // Behind a folder `tab` went to, it goes into that one.
-            KeyCode::Char('/') if f.focus == Focus::Folder && f.folder.before_cursor().ends_with('/') => f.names = FolderNames::read(f.folder.text(), &self.ctx.paths.home),
-            code => match f.input() {
-                Some(input) => {
-                    if input.key_line(k) {
-                        f.error = None;
-                    }
-                    if f.focus == Focus::Folder {
-                        f.set_team(&self.ctx);
-                    }
+            KeyCode::Enter => return self.read_and_open(f),
+            KeyCode::Down | KeyCode::Tab | KeyCode::Up | KeyCode::BackTab if f.focus == Focus::Folder => f.folders.step(matches!(k.code, KeyCode::Down | KeyCode::Tab)),
+            KeyCode::Down | KeyCode::Tab => f.step(true),
+            KeyCode::Up | KeyCode::BackTab => {
+                f.step(false);
+                if f.focus == Focus::Folder { f.find_folder(Path::new(&self.cwd), &self.ctx.paths); }
+            }
+            KeyCode::Left | KeyCode::Right if f.focused().is_none() => f.turn(k.code == KeyCode::Right, &self.ctx.cfg),
+            _ if f.focus == Focus::Folder => {
+                let into = if k.code == KeyCode::Char('/') { f.folders.inside_chosen(f.search.text(), &self.ctx.paths.home) } else { None };
+                let changed = match into {
+                    Some(folder) => f.search.replace(0..f.search.text().len(), &folder),
+                    None => f.search.key_line(k),
+                };
+                if changed {
+                    f.error = None;
+                    f.find_folder(Path::new(&self.cwd), &self.ctx.paths);
                 }
-                None if share => f.private = !f.private,
-                None => match code {
-                    KeyCode::Char('k') => f.step(false),
-                    KeyCode::Char('j') => f.step(true),
-                    KeyCode::Left | KeyCode::Right if f.on_crew() && f.crew.chooses() => {
-                        let n = f.crew.names.len();
-                        f.crew.at = (f.crew.at + if code == KeyCode::Right { 1 } else { n - 1 }) % n;
-                        f.crew.take(&self.ctx.cfg);
-                        f.error = None;
-                    }
-                    // Every row has it: a message to an agent would else lead over the crew.
-                    KeyCode::Tab => f.focus = Focus::Message,
-                    KeyCode::BackTab if f.on_crew() && f.crew.state.is_none() => {
-                        let at = Mode::ALL.iter().position(|&mode| mode == f.crew.mode).unwrap_or(0);
-                        (f.crew.mode, f.error) = (Mode::ALL[(at + 1) % Mode::ALL.len()], None);
-                    }
-                    KeyCode::Char('x') if f.has_news() => (f.news, f.error) = (!f.news, None),
-                    KeyCode::Char(_) => f.error = Some(NO_TEXT_HERE.into()),
-                    _ => {}
-                },
-            },
+            }
+            _ => {
+                // A letter on a field with choices begins the message.
+                if typed { f.focus = Focus::Message; }
+                if f.focus == Focus::Message && f.message.key_line(k) { f.error = None; }
+            }
         }
-        f.read_names(&self.ctx.paths.home);
         self.dialog = Some(Dialog::Open(f));
+    }
+
+    /// Text from the clipboard goes where letters would.
+    pub(super) fn paste_open(&mut self, text: &str) {
+        let Some(Dialog::Open(f)) = &mut self.dialog else { return };
+        if f.focus == Focus::Folder {
+            if f.search.paste(text.trim()) {
+                f.error = None;
+                f.find_folder(Path::new(&self.cwd), &self.ctx.paths);
+            }
+            return;
+        }
+        f.focus = Focus::Message;
+        if f.message.paste(text) { f.error = None; }
+    }
+
+    /// A click on what the dialog drew there. A second one on the same agent opens it.
+    pub(super) fn click_open(&mut self, at: usize, double: bool) {
+        let Some(Dialog::Open(f)) = &mut self.dialog else { return };
+        let Some(spot) = f.hits.borrow().iter().flatten().nth(at).map(|(_, _, spot)| *spot) else { return };
+        let again = f.clicked.replace(spot) == Some(spot) && double;
+        let field = match spot { Spot::Field(field) | Spot::Choice(field, _) => field };
+        // Who leaves the list by a click means the folder that was found.
+        if f.focus == Focus::Folder && field != Focus::Folder && (f.folders.moved || !f.search.text().trim().is_empty()) {
+            f.take_folder();
+            if f.focus == Focus::Folder { return; }
+        }
+        match spot {
+            Spot::Field(Focus::Folder) if f.focus != Focus::Folder => {
+                f.focus = Focus::Folder;
+                f.find_folder(Path::new(&self.cwd), &self.ctx.paths);
+            }
+            Spot::Field(field) => f.focus = field,
+            Spot::Choice(field, at) => f.choose(field, at, &self.ctx.cfg),
+        }
+        f.set_team(&self.ctx);
+        if again && matches!(spot, Spot::Choice(Focus::Agent, _)) { self.on_key(KeyCode::Enter.into()); }
     }
 
     fn open_chosen(&mut self, mut f: Box<OpenForm>) {
@@ -557,7 +665,7 @@ impl App {
         match self.open_plan(&mut f) {
             Ok(Some(_)) if resting.as_ref().is_some_and(|r| {
                 let (why, how) = if f.message.text().trim().is_empty() {
-                    ("to get what changed since", " · x opens it as it is")
+                    ("to get what changed since", ", or leave the changes out")
                 } else { ("with your message", "") };
                 !f.may_end(r, format!("{} starts again {why}; text it was not sent is lost · enter again{how}", r.agent.name()))
             }) => self.dialog = Some(Dialog::Open(f)),
@@ -567,6 +675,9 @@ impl App {
                 let resting: Vec<Running> = resting.into_iter().chain(crew).collect();
                 if self.is_starting() {
                     f.error = Some("another agent is still starting; try again in a moment".into());
+                    self.dialog = Some(Dialog::Open(f));
+                } else if let Err(e) = self.make_folder(&f) {
+                    f.error = Some(format!("{e:#}"));
                     self.dialog = Some(Dialog::Open(f));
                 } else if resting.is_empty() {
                     (self.pending, self.opened_from) = (Some(Pending::Open(plan)), Some(f));
@@ -654,7 +765,7 @@ impl App {
         if warning.is_some() && f.error != warning {
             f.error = warning;
         } else {
-            match self.open_folder(&f) {
+            match self.open_folder(&f).and_then(|cwd| self.make_folder(&f).map(|()| cwd)) {
                 Ok(cwd) => {
                     let name = f.crew.names[f.crew.at].clone();
                     let private = f.private && f.reader().is_some();
@@ -671,12 +782,18 @@ impl App {
     fn open_folder(&self, f: &OpenForm) -> anyhow::Result<PathBuf> {
         if f.session.is_some() { return Ok(PathBuf::from(&self.cwd)); }
         let home = &self.ctx.paths.home;
+        let folder = folder_path(home, &f.folder).context("choose a folder")?;
         match folder_state(home, &f.folder) {
-            FolderState::Exists => {}
-            FolderState::Empty => anyhow::bail!("enter a folder"),
-            _ => anyhow::bail!("folder does not exist: {}", f.folder.text()),
+            FolderState::Exists | FolderState::Missing => Ok(folder),
+            FolderState::Empty | FolderState::NotDir => anyhow::bail!("not a folder: {}", f.folder),
         }
-        Ok(folder_path(home, &f.folder).unwrap_or_else(|| Path::new(f.folder.text()).to_path_buf()))
+    }
+
+    /// Makes the folder the dialog offered as a new one, last of all: nothing else holds the session back.
+    fn make_folder(&self, f: &OpenForm) -> anyhow::Result<()> {
+        let folder = self.open_folder(f)?;
+        if f.session.is_some() || folder.is_dir() { return Ok(()); }
+        std::fs::create_dir_all(&folder).with_context(|| format!("cannot create {}", f.folder))
     }
 
     /// `None` when the user has to say yes once more.
@@ -691,6 +808,7 @@ impl App {
         let message = Some(f.message.text());
         let mut plan = match &f.from {
             Some(from) => open::plan_teammate(&self.ctx.paths, &self.ctx.cfg, from, agent, &cwd, message)?,
+            None if f.session.is_none() => open::plan_new(&self.ctx.paths, agent, &cwd, message)?,
             None => open::plan(&self.ctx.paths, &self.ctx.store, f.session.as_deref(), agent, &cwd, message, f.news)?,
         };
         plan.workspace = self.workspace.clone();
@@ -718,6 +836,123 @@ impl App {
     }
 }
 
+/// Where the fields begin, behind their names.
+const LABEL: usize = 11;
+/// So many folders show at once.
+const FOLDERS: usize = 8;
+
+/// The lines of the dialog.
+#[derive(Default)]
+struct Rows {
+    /// Each with what a click in it chooses, and how soon it goes when the screen is too short: 0 never does.
+    lines: Vec<(Line<'static>, Hits, u8)>,
+    /// The line and the column.
+    cursor: Option<(usize, usize)>,
+}
+
+impl Rows {
+    fn gap(&mut self) { if !self.lines.is_empty() { self.lines.push((Line::default(), Vec::new(), u8::MAX)); } }
+
+    /// Text below a field, in as many lines as it needs.
+    fn below(&mut self, text: &str, style: Style, width: usize, field: Focus, goes: u8) {
+        for line in ui::wrap_line(&Line::styled(text.to_owned(), style), width.saturating_sub(LABEL + 1).max(1)) {
+            let line = Line::from([vec![Span::raw(" ".repeat(LABEL + 1))], line.spans].concat());
+            self.lines.push((line, vec![(0, width, Spot::Field(field))], goes));
+        }
+    }
+
+    /// The choices of a field in one line, else only the chosen one between two arrows.
+    fn choices(&mut self, field: Focus, on: bool, names: &[(String, Style)], at: usize, width: usize, goes: u8) {
+        let mut spans = label(field, on);
+        let mut hits = vec![(0, width, Spot::Field(field))];
+        let chosen = if on { theme::pill() } else { theme::selected() };
+        let room = width.saturating_sub(LABEL);
+        let mut x = LABEL;
+        if names.iter().map(|(name, _)| name.width() + 3).sum::<usize>() <= room + 1 {
+            for (n, (name, style)) in names.iter().enumerate() {
+                let name = format!(" {name} ");
+                hits.push((x, name.width(), Spot::Choice(field, n)));
+                x += name.width() + 1;
+                spans.extend([Span::styled(name, if n == at { chosen } else { *style }), Span::raw(" ")]);
+            }
+        } else {
+            let name = format!(" {} ", ui::head_fit(&names[at].0, room.saturating_sub(6).max(1)));
+            let (len, all) = (name.width(), names.len());
+            hits.extend([(x, 2, Spot::Choice(field, (at + all - 1) % all)), (x + 2 + len, 2, Spot::Choice(field, (at + 1) % all))]);
+            spans.extend([Span::styled("‹ ", dim()), Span::styled(name, chosen), Span::styled(" ›", dim())]);
+        }
+        self.lines.push((Line::from(spans), hits, goes));
+    }
+
+    /// Leaves out what goes first until the rest has room in `height` lines. Empty ones go by themselves.
+    fn fit(&mut self, height: usize) {
+        while self.lines.iter().filter(|(line, ..)| line.width() > 0).count() > height {
+            let Some(goes) = self.lines.iter().map(|(.., goes)| *goes).filter(|goes| (1..u8::MAX).contains(goes)).max() else { return };
+            let kept: Vec<usize> = (0..self.lines.len()).filter(|at| self.lines[*at].2 != goes).collect();
+            self.cursor = self.cursor.and_then(|(row, column)| kept.iter().position(|at| *at == row).map(|row| (row, column)));
+            self.lines.retain(|(.., own)| *own != goes);
+        }
+    }
+}
+
+fn label(field: Focus, on: bool) -> Vec<Span<'static>> {
+    let name = match field {
+        Focus::Folder => "Folder",
+        Focus::Agent => "Open in",
+        Focus::Preset => "Preset",
+        Focus::Mode => "Mode",
+        Focus::Changes => "Changes",
+        Focus::Team => "Team",
+        Focus::Message => "Message",
+    };
+    vec![if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") }, Span::styled(format!("{name:<9}"), if on { theme::key() } else { dim() })]
+}
+
+/// What opening the row does.
+fn told(f: &OpenForm, row: &AgentRow) -> String {
+    let mut text = match &row.native {
+        Some(n) if n.foreign => "belongs to another account".to_string(),
+        Some(n) => format!("continue · {} · {}", ui::plural(n.turns as usize, "turn", "turns"), theme::last_active(n.last_activity_at, now_ms())),
+        None if f.handoff => "new · gets a handoff".to_string(),
+        None => "new session".to_string(),
+    };
+    if f.news && row.native.as_ref().is_some_and(|n| n.news && !n.foreign) {
+        text.push_str(if row.running.is_none() || row.starts_again(f) { " · gets what changed since" } else { " · does not know what changed since" });
+    }
+    match &row.running {
+        Some(r) => text.extend([" · ", r.word()]),
+        None if row.working => text.push_str(" · working"),
+        None => {}
+    }
+    text
+}
+
+/// A found folder, with the typed letters marked and what is known of it on the right.
+fn folder_row(f: &OpenForm, found: &Found, on: bool, width: usize) -> Line<'static> {
+    let (right, new) = match found.what {
+        What::Recent(n) => f.folders.recents.get(n).map_or(Default::default(), |recent| {
+            let when = recent.at.map_or("here".into(), |at| theme::last_active(Some(at), now_ms()));
+            (if recent.branch.is_empty() { vec![when] } else { vec![format!("{} · {when}", recent.branch), when] }, false)
+        }),
+        What::Folder => (Vec::new(), false),
+        What::New => (vec!["new folder".into()], true),
+    };
+    let first = if new { "+ Create " } else { "" };
+    let room = width.saturating_sub(4 + first.width());
+    // The path before what is known of it.
+    let right = right.into_iter().find(|text| found.path.width() + text.width() + 2 <= room).unwrap_or_default();
+    let own = room.saturating_sub(if right.is_empty() { 0 } else { right.width() + 2 });
+    let path = ui::truncate_left(&found.path, own);
+    let gone = found.path.chars().count() - path.chars().count();
+    let style = if on { bold() } else { plain() };
+    let mut spans = vec![Span::raw("  "), if on { Span::styled("❯ ", accent()) } else { Span::raw("  ") }, Span::styled(first, theme::ok())];
+    for (at, letter) in path.chars().enumerate() {
+        let hit = found.hits.contains(&(at + gone)) && !(gone > 0 && at == 0);
+        spans.push(Span::styled(letter.to_string(), if hit { theme::key() } else { style }));
+    }
+    ui::spread(spans, vec![Span::styled(right, dim())], width)
+}
+
 /// Title, body and cursor of the dialog, for a screen `width` columns wide.
 pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String, Vec<Line<'static>>, Option<(usize, usize)>) {
     let w = width.min(WIDTH);
@@ -732,130 +967,107 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         let fill = room.saturating_sub(left.width() + place.width() + 2);
         format!("{left} {} {place}", "─".repeat(fill))
     };
-    let (mut lines, mut cursor) = (Vec::new(), None);
-    if f.session.is_none() {
-        let state = folder_state(&app.ctx.paths.home, &f.folder);
-        let (line, column) = ui::folder_field(&f.folder, state, f.focus == Focus::Folder, iw);
-        // The field tells its column also when another row is chosen.
-        cursor = column.filter(|_| f.focus == Focus::Folder).map(|column| (0, column));
-        lines.push(line);
-        // Its place stays when the user goes on, so no row moves under the mouse.
-        lines.extend(f.names.line(iw).map(|names| if f.focus == Focus::Folder { names } else { Line::raw("") }));
-    }
-    let mut above = lines.len();
-    let now = now_ms();
-    for (i, row) in f.rows.iter().enumerate() {
-        let on = i == f.sel;
-        let mut text = match &row.native {
-            Some(n) if n.foreign => "belongs to another account".to_string(),
-            Some(n) => format!(
-                "continue · {} · {}",
-                ui::plural(n.turns as usize, "turn", "turns"),
-                theme::last_active(n.last_activity_at, now),
-            ),
-            None if f.handoff => "new · gets a handoff".to_string(),
-            None => "new".to_string(),
-        };
-        if f.news && row.native.as_ref().is_some_and(|n| n.news && !n.foreign) {
-            text.push_str(if row.running.is_none() || row.starts_again(f) { " · gets what changed since" } else { " · does not know what changed since" });
-        }
-        match &row.running {
-            Some(r) => text.extend([" · ", r.word()]),
-            None if row.working => text.push_str(" · working"),
-            None => {}
-        }
-        let chosen = if on && f.focus == Focus::Agent { theme::selected() } else { plain() };
-        lines.push(Line::from(vec![
-            Span::styled(if on { "❯ " } else { "  " }, accent()),
-            Span::styled(format!("{:<9}", row.agent.name()), theme::agent(row.agent)),
-            Span::styled(text, chosen),
-        ]));
-    }
-    let crew = match f.crew.state {
-        Some("") => format!("continue · {}", f.crew.names[0]),
-        Some(state) => format!("continue · {} · {state}", f.crew.names[0]),
-        None => format!("new · {} · {}", f.crew.names[f.crew.at], f.crew.mode.as_str()),
+    let on = |field: Focus| f.focus == field;
+    let input = |rows: &mut Rows, field: Focus, value: &Input, hint: &str, room: usize| {
+        let (mut line, column) = value.layout_line(Line::from([label(field, on(field)), vec![Span::raw(" ")]].concat()), room, plain(), on(field));
+        if value.text().is_empty() { line.spans.push(Span::styled(ui::head_fit(hint, room.saturating_sub(LABEL + 1)), dim())); }
+        if let Some(column) = column.filter(|_| on(field)) { rows.cursor = Some((rows.lines.len(), column)); }
+        rows.lines.push((line, vec![(0, iw, Spot::Field(field))], 0));
     };
-    if f.crews {
-        lines.push(Line::from(vec![
-            Span::styled(if f.on_crew() { "❯ " } else { "  " }, accent()),
-            Span::styled(format!("{:<9}", "Crew"), theme::bold()),
-            Span::styled(crew, if f.on_crew() && f.focus == Focus::Agent { theme::selected() } else { plain() }),
-        ]));
+    let mut rows = Rows::default();
+    if on(Focus::Folder) {
+        let count = format!("  {}/{}", f.folders.at + usize::from(f.folders.chosen().is_some()), f.folders.found.len());
+        input(&mut rows, Focus::Folder, &f.search, "search or write a path", iw.saturating_sub(count.width()));
+        let (line, ..) = &mut rows.lines[0];
+        *line = ui::spread(std::mem::take(&mut line.spans), vec![Span::styled(count, dim())], iw);
+        rows.gap();
+        // The field, the agents, the message, the keys and the borders stay.
+        let errors = f.error.as_ref().map_or(0, |e| ui::wrap_line(&Line::raw(e.clone()), iw.max(1)).len());
+        let shown = f.folders.window(usize::from(height).saturating_sub(6 + errors).clamp(1, FOLDERS));
+        for at in shown {
+            rows.lines.push((folder_row(f, &f.folders.found[at], at == f.folders.at, iw), vec![(0, iw, Spot::Choice(Focus::Folder, at))], 0));
+        }
+        if f.folders.found.is_empty() { rows.lines.push((Line::styled(if f.folders.is_file { "    a file, not a folder" } else { "    no such folder" }, theme::err()), Vec::new(), 0)); }
+    } else if f.session.is_none() {
+        let branch = f.folders.recents.iter().find(|recent| recent.path == f.folder).map_or("", |recent| &recent.branch);
+        let (note, style) = match folder_state(&app.ctx.paths.home, &f.folder) {
+            FolderState::Exists => (branch, dim()),
+            FolderState::Missing => ("new folder", theme::ok()),
+            FolderState::NotDir | FolderState::Empty => ("not a folder", theme::err()),
+        };
+        let room = iw.saturating_sub(LABEL + 1);
+        let path = ui::truncate_left(&f.folder, room.saturating_sub(if note.is_empty() { 0 } else { (note.width() + 2).min(room / 2) }).max(1));
+        let note = ui::head_fit(note, room.saturating_sub(path.width() + 2));
+        let mut spans = label(Focus::Folder, false);
+        spans.extend([Span::raw(format!(" {path}  ")), Span::styled(note, style)]);
+        rows.lines.push((Line::from(spans), vec![(0, iw, Spot::Field(Focus::Folder))], 2));
     }
-    // Their place stays on the other rows too, so the message does not move.
-    let presets = if f.crews { f.crew.lines(iw) } else { Vec::new() };
-    f.presets.set(presets.len());
-    lines.extend(presets);
-    let active = f.focus == Focus::Message;
-    let (line, column) = f.message.line(Line::raw("Message (optional) "), iw, if active { theme::selected() } else { plain() }, active);
-    if active {
-        cursor = column.map(|column| (lines.len(), column));
+    rows.gap();
+    // A dot marks who has a session of its own in this one, and the mark of work who is busy in it.
+    let mut names: Vec<(String, Style)> = f.rows.iter().map(|row| {
+        let mark = if row.working { format!(" {}", crew_motion::mark(crew_motion::step())) } else if row.native.is_some() { "•".into() } else { String::new() };
+        (format!("{}{mark}", row.agent.name()), theme::agent(row.agent))
+    }).collect();
+    if f.crews { names.push((if f.crew.state.is_some() { "Crew•" } else { "Crew" }.into(), bold())); }
+    rows.choices(Focus::Agent, on(Focus::Agent), &names, f.sel, iw, 0);
+    let text = match (f.rows.get(f.sel), f.crew.state) {
+        (Some(row), _) => told(f, row),
+        (None, None) => "new crew".into(),
+        (None, Some("")) => format!("continue · {}", f.crew.names[0]),
+        (None, Some(state)) => format!("continue · {} · {state}", f.crew.names[0]),
+    };
+    rows.below(&text, dim(), iw, Focus::Agent, 1);
+    let fields = f.fields();
+    if fields.contains(&Focus::Preset) {
+        rows.gap();
+        let names: Vec<_> = f.crew.names.iter().map(|name| (name.clone(), plain())).collect();
+        rows.choices(Focus::Preset, on(Focus::Preset), &names, f.crew.at, iw, if on(Focus::Preset) { 0 } else { 3 });
+        rows.below(&f.crew.roles.join(" · "), dim(), iw, Focus::Preset, 6);
+        rows.gap();
+        let names: Vec<_> = Mode::ALL.iter().map(|mode| (mode.as_str().to_string(), plain())).collect();
+        let at = Mode::ALL.iter().position(|mode| *mode == f.crew.mode).unwrap_or(0);
+        rows.choices(Focus::Mode, on(Focus::Mode), &names, at, iw, if on(Focus::Mode) { 0 } else { 4 });
     }
-    lines.push(line);
+    if fields.contains(&Focus::Changes) {
+        rows.gap();
+        rows.choices(Focus::Changes, on(Focus::Changes), &[("send".into(), plain()), ("leave out".into(), plain())], usize::from(!f.news), iw, if on(Focus::Changes) { 0 } else { 5 });
+    }
     if let Some(team) = f.reader() {
-        lines.push(if f.private && f.team.is_none() {
-            Line::raw(format!("Private: frag withdraws the session from {team}"))
+        rows.gap();
+        rows.choices(Focus::Team, on(Focus::Team), &[("shared".into(), plain()), ("private".into(), plain())], usize::from(f.private), iw, 0);
+        let (text, style) = if f.private && f.team.is_none() {
+            (format!("Private: frag withdraws the session from {team}"), plain())
         } else if f.private {
-            Line::raw("Private: stays on this machine")
+            ("Private: stays on this machine".into(), plain())
         } else if f.team.is_none() && f.shared.as_ref().is_some_and(|share| !share.here) {
-            Line::styled(format!("Shared with {team} as another account or on another server"), theme::warn())
+            (format!("Shared with {team} as another account or on another server"), theme::warn())
         } else {
-            Line::styled(format!("The team {team} reads this session"), theme::ok())
-        });
+            (format!("The team {team} reads this session"), theme::ok())
+        };
+        rows.below(&text, style, iw, Focus::Team, 0);
     }
+    rows.gap();
+    input(&mut rows, Focus::Message, &f.message, if on(Focus::Message) { "optional" } else { "optional, just type" }, iw);
     if let Some(e) = &f.error {
-        lines.extend(ui::wrap_line(&Line::styled(e.clone(), theme::warn()), iw.max(1)));
-    }
-    let mut keys = vec![("enter", "open", 0u8), ("esc", "back", 0)];
-    match f.focus {
-        Focus::Agent => keys.push(("tab", "message", 1)),
-        Focus::Folder => keys.push(("tab", "complete", 1)),
-        Focus::Message => {}
-    }
-    if f.focus == Focus::Agent && f.on_crew() && f.crew.state.is_none() {
-        keys.push(("shift+tab", "mode", 1));
-        if f.crew.chooses() { keys.push(("←→", "preset", 1)); }
-    }
-    if f.has_news() && f.focus == Focus::Agent && !f.on_crew() {
-        keys.push(("x", if f.news { "leave out changes" } else { "add changes" }, 1));
-    }
-    let share = app.ctx.cfg.keys.get(KeyAction::Share);
-    if f.reader().is_some() && f.focus == Focus::Agent {
-        keys.push((share, if f.private { "share" } else { "private" }, 0));
+        rows.gap();
+        rows.lines.extend(ui::wrap_line(&Line::styled(e.clone(), theme::warn()), iw.max(1)).into_iter().map(|line| (line, Vec::new(), 0)));
     }
     let detach = app.ctx.cfg.keys.detach.clone();
-    if app.herdr.is_none() && !f.on_crew() {
-        keys.push((&detach, "in the agent returns", 2));
-    }
+    let mut keys = match f.focus {
+        Focus::Folder => vec![("enter", "Choose", 0u8), ("esc", "Back", 0), ("tab", "Next", 1), ("/", "Go into", 1)],
+        Focus::Message => vec![("enter", "Open", 0), ("esc", "Close", 0), ("↑", "Fields", 1)],
+        _ => vec![("enter", "Open", 0), ("esc", "Close", 0), ("←→", "Choose", 1), ("↑↓", "Field", 1)],
+    };
+    if app.herdr.is_none() && !f.on_crew() && f.focus == Focus::Agent { keys.push((&detach, "Back from the agent", 2)); }
+    rows.fit(usize::from(height).saturating_sub(3));
+    rows.gap();
+    let (mut lines, hits): (Vec<_>, Vec<_>) = rows.lines.into_iter().map(|(line, hits, _)| (line, hits)).unzip();
+    f.hits.replace(hits);
     lines.push(Line::from(ui::fit_hints(&keys, iw)));
-    // Too short: the chosen row, the message and the error stay together.
-    let too_long = |lines: &[Line<'static>]| lines.iter().map(|line| ui::wrap_line(line, iw.max(1)).len()).sum::<usize>() + 2 > usize::from(height);
-    // The names below the folder give way first.
-    if above > 1 && too_long(&lines) {
-        lines.remove(1);
-        above = 1;
-        cursor = cursor.map(|(row, column)| (if row > 0 { row - 1 } else { row }, column));
-    }
-    // Then the presets: the row names the chosen one.
-    if f.presets.get() > 0 && too_long(&lines) {
-        let (from, gone) = (above + f.rows.len() + 1, f.presets.take());
-        lines.drain(from..from + gone);
-        cursor = cursor.map(|(row, column)| (if row >= from { row - gone } else { row }, column));
-    }
-    f.first.set(above);
-    f.compact.set(too_long(&lines));
-    if f.compact.get() {
-        // The first line behind the agents and the crew.
-        let end = above + f.rows.len() + usize::from(f.crews);
-        let others = end - above - 1;
-        lines = lines.into_iter().enumerate()
-            .filter(|&(i, _)| i < above || i == above + f.sel || i >= end)
-            .map(|(_, line)| line).collect();
-        cursor = cursor.map(|(row, column)| (if row >= end { row - others } else { row }, column));
-    }
-    (title, lines, cursor)
+    (title, lines, rows.cursor)
 }
 
 /// The widest the dialog gets.
 pub(super) const WIDTH: u16 = 80;
+/// Its top stands as for so many lines, so it stays when a field comes or goes.
+pub(super) const TALL: u16 = 20;

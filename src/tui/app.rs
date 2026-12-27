@@ -1181,6 +1181,8 @@ pub struct App {
     /// What the open dialog waits for.
     pub(super) reading: Option<super::open_dialog::Reading>,
     pub(super) branch: Option<super::open_dialog::BranchOf>,
+    /// The folders for the list of a new session, first without their branches.
+    pub(super) recents: Option<std::sync::mpsc::Receiver<Vec<super::folder_names::Recent>>>,
     pub(super) indexing: Option<Indexing>,
     /// The agents that run now.
     pub running: Vec<Running>,
@@ -1250,6 +1252,7 @@ impl App {
             host_start: None,
             reading: None,
             branch: None,
+            recents: None,
             indexing: None,
             running: Vec::new(),
             crews: HashMap::new(),
@@ -2299,14 +2302,7 @@ impl App {
     pub(super) fn on_paste(&mut self, text: &str) {
         if self.is_opening() { return; }
         match &mut self.dialog {
-            Some(Dialog::Open(form)) => {
-                match form.input() {
-                    Some(input) => if input.paste(text) { form.error = None; },
-                    None => form.error = Some(super::open_dialog::NO_TEXT_HERE.into()),
-                }
-                form.set_team(&self.ctx);
-                form.read_names(&self.ctx.paths.home);
-            }
+            Some(Dialog::Open(_)) => self.paste_open(text),
             Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) if form.field == Field::Job => form.paste(text),
             Some(Dialog::Settings(SettingsForm { name: Some(form), .. })) => _ = form.input.paste(text.trim()),
             Some(Dialog::Publish(form)) if form.field == 1 => {
@@ -3499,9 +3495,6 @@ impl App {
                 else if shown { self.turn_crews_off(&mut f, false) }
                 else { self.turn_crews_on(&mut f) }
             }
-            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewNotes)) => {
-                f.name = Some(NameForm::new(NewName::Notes, Vec::new()));
-            }
             KeyCode::Char('m') if f.tab == Tab::Crew => self.next_mode(&mut f),
             KeyCode::Char('n') if f.tab == Tab::Crew => self.name_role(&mut f),
             KeyCode::Char('c') if f.tab == Tab::Crew => self.name_copy(&mut f),
@@ -3724,7 +3717,7 @@ impl App {
     }
 
     /// Where the cursor starts on a tab. One enter too many must not turn crews off, so there it starts below the switch.
-    pub(super) fn first_row(&self, tab: Tab) -> usize { if tab == Tab::Crew && self.ctx.cfg.frag.crew { 2 } else { 0 } }
+    pub(super) fn first_row(&self, tab: Tab) -> usize { usize::from(tab == Tab::Crew && self.ctx.cfg.frag.crew) }
 
     /// Whether crews are on, as config.toml says now: another frag may have changed it.
     pub(super) fn crews_on(&mut self) -> bool {
@@ -3854,7 +3847,6 @@ impl App {
                         f.role = Some(RoleForm::added(crew, name));
                     }
                     NewName::Copy(from) => self.copy_crew(f, &from, &name),
-                    NewName::Notes => self.set_notes(f, name.trim()),
                     NewName::Preset => {}
                 }
                 return;
@@ -3862,18 +3854,6 @@ impl App {
             _ => _ = form.input.key_line(k),
         }
         f.name = Some(form);
-    }
-
-    /// Roles that run already keep the old one until they start again.
-    fn set_notes(&mut self, f: &mut SettingsForm, language: &str) {
-        match crate::config::set_crew_notes(&self.ctx.paths, language) {
-            Ok(()) => {
-                self.ctx.cfg.frag.crew_notes = language.into();
-                f.reload(&self.ctx);
-                self.info(format!("the roles write their notes in {language} from their next start"));
-            }
-            Err(error) => self.error(format!("{error:#}")),
-        }
     }
 
     fn copy_crew(&mut self, f: &mut SettingsForm, from: &str, name: &str) {
@@ -4149,6 +4129,7 @@ impl App {
         self.take_stops();
         self.take_reading();
         self.take_branch();
+        self.take_recents();
         // herdr is asked through a program of its own: less often.
         if self.calls.asked.elapsed() >= Duration::from_secs(2) {
             self.list_tabs();

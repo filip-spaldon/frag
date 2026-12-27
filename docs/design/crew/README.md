@@ -88,6 +88,7 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | Screen | Shows |
 |---|---|
 | `list` | Session list |
+| `start-folder` | New session: the search for its folder, and the offer to create it |
 | `start` | New session with a crew, and the presets to choose from |
 | `start-preset` | Another preset is chosen |
 | `quit` | Closing frag |

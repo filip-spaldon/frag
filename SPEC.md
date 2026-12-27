@@ -522,7 +522,7 @@ borders. Palette 0, 7 and 15 are never a text color on the default background (l
 set them to the background color); palette 8 and 15 only appear together (selection).
 `NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░. With color, fill and track use separate theme styles.
 
-**Mouse.** Click, drag and wheel reporting is on by default. SGR mode 1006 reports button events (1002) and all motion (1003), so what the mouse is on stands out. In Settings → Config, `m`
+**Mouse.** Click, drag and wheel reporting is on by default. SGR mode 1006 reports button events (1002) and all motion (1003), so what the mouse is on stands out: its letters get a color that no key and no text has (yellow, bold) and a line below, on their own background. In Settings → Config, `m`
 changes `[frag] mouse` immediately. Help explains Shift-drag for text selection on
 terminals that support it.
 
@@ -587,34 +587,41 @@ shows a hidden session for good.
 | `R` | re-index native transcripts beside the window (`re-indexing…`), then sync the active remote workspace |
 | `?` / `q` | help / close the list (see below) |
 
-**Open dialog** (`enter` on a session, in the list, the search or Detail). The title and, on the
-right, the folder and branch; one row per enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
-`· gets what changed since`, and the state of an agent that runs it); a row for a crew; an optional message. A session that the crew's Coordinator made is no session of that
+**Open dialog** (`src/tui/open_dialog.rs`; `enter` on a session, in the list, the search or Detail). The title and, on the
+right, the folder and branch; below them one field to a row, each with its name: **Folder** (new session only, with its branch), **Open in** (the enabled agents
+and Crew side by side), what belongs to the choice (**Preset** and **Mode** of a new crew, **Changes** `send · leave out` when the agent missed something, **Team** `shared · private`),
+and an optional **Message**. The chosen one of a field has the color of a button, a bar at the left marks the field that has the keys, and a cursor stands only in one that takes text.
+A dot marks an agent that has a session of its own in this one, and the mark of work one that is busy; the line below says what the chosen one would do
+(`continue · 42 turns · yesterday` or `new · gets a handoff`, `· gets what changed since`, and the state of an agent that runs it). A session that the crew's Coordinator made is no session of that
 agent here (`store::made_by_crew`): the Crew row goes on with it, and the agent starts a new one with a handoff. The user's own session, from
 before the crew or beside it, stays the agent's, and gets as news what the crew did since. The runner notes which sessions its Coordinator
 made (`natives` in its saved state); in a crew of an earlier version it is each one that began during a turn of the Coordinator. The agent used last is
-preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on a
-row goes to the message (other letters or a paste there say so). In the folder, `tab` completes the name: as much as all that fit share,
-then one after the other (`shift+tab` back), and `/` goes into the chosen one; the names stand below the field, without hidden ones
-until a `.` is typed. `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
+preselected. `↑↓` and `tab` move between the fields, `←→` chooses in one. Letters or a paste on a field with choices begin the message. A click chooses what it is
+on, a second one on the same agent opens. `enter` opens (§9.1), `esc` leaves nothing behind.
+
+The folder (`src/tui/folder_names.rs`) works as with fzf-tab. In its field every letter searches at once: first the folders of earlier sessions, the newest first, then those inside
+the typed one. Letters need to be there only in their order (`~/work/fg` finds `~/work/frag`); a match at the start of a word and in one piece comes first. `tab` and `↓` choose the next, `shift+tab` and
+`↑` the one before, `/` goes into the chosen one, `enter` takes it and goes on to the next field, and `esc` goes back to the one from before. Hidden folders show once a `.` is typed. A path that is not there stands last as
+`+ Create ~/path`; taken, it says `new folder`, and frag makes it, with those above it, only when nothing else holds the session back. A file is refused.
+
+When a message is
 needed the cursor goes to it. `enter` first indexes what the session's agents have written since the last index run, off the
 drawing thread and for at most 2 seconds; the dialog says so, takes no other key meanwhile, and `esc` cancels. So the
 handoff or the news has every turn that is complete then. For a new session in a folder bound to a team, a line says that the
-team reads it; `p` on an agent or the Crew row makes it private before it starts (§16.4). The Crew row offers `p` also
+team reads it, and the field Team makes it private before it starts (§16.4); a folder still to be made counts as it will: by its own name, or with the repository it is in. For a crew the field is there also
 on an own shared session: the crew goes on in private and the team loses the session. An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`. An agent whose process only rests can take neither
 news nor a message, so with either of them it ends and starts again in the same native session after a second `enter`;
-`x` leaves the news out and opens it as it is. A resting crew and the Coordinator's agent cannot both hold the session: the
+without the news (Changes, `leave out`) it opens as it is. A resting crew and the Coordinator's agent cannot both hold the session: the
 one that rests ends first. For an agent, and for a crew whose background tasks would end, a second `enter` says yes; else a crew
 loses nothing by it. When something does not end, the agent does not start, or the user opened something else meanwhile, the
 dialog comes back with the message and the reason.
 
-The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `←→` chooses the preset
-(a crew of `config.toml`), `shift+tab` the next mode. With more than one, the lines below the row show the presets with the chosen one marked, and which agent
-plays which role in it; on a short screen only the row names it. Bypass, and an agent that works or has to end in the session, take a second `enter`;
+**Crew** starts a crew in the folder, or on top of the session, with the chosen preset (a crew of `config.toml`; the line below says which agent plays which role in it) and in the chosen mode, which is
+the preset's until another one is chosen. On a short screen the explanations go first, then the fields that do not have the keys, never Open in and Message. Bypass, and an agent that works or has to end in the session, take a second `enter`;
 it counts only for the same agent process and the same text, while the warning still stands there. A
-session that has a crew goes on with that one, and its row is preselected. When no crew could be made, the dialog opens
-again with what was typed and the reason, after any dialog that is open meanwhile. On a teammate's session the Crew row refuses
+session that has a crew goes on with that one, and Crew is preselected. When no crew could be made, the dialog opens
+again with what was typed and the reason, after any dialog that is open meanwhile. On a teammate's session Crew refuses
 with `"continue a teammate's session with an agent first, then start a crew in it"`.
 
 **Crew window** (`src/tui/crew_window.rs`, screens in `docs/design/crew/`). A conversation: the user's messages, below each the way to its
@@ -628,9 +635,8 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   each speaker, and in the changes each group, has a head with a rule. An empty crew says how to begin.
 - **Times.** The user's message has its time at the right, a note at the left, the answer in its rule: `21:04`, with the date when it was not today.
 - **Notes** (`src/tui/crew_work.rs`). What a role writes on its way, whole, with its time and name, in the color of its agent. The roles are told to
-  write one short sentence after a finished part or when the plan changes, not before each command. The language is that of `[frag] crew_notes`
-  (Settings, Crew, `Notes`), English without the key; it counts from the next start of a role. The value goes into the prompt, so only letters, spaces,
-  `-` and brackets are taken, 40 characters at most, and anything else counts as English. The answer stays in the language of the user's message.
+  write one short sentence after a finished part or when the plan changes, not before each command. They are in the language of the
+  user's message, like the answer; there is no setting for it.
   Texts without a letter or digit, status words of the agent's program (`[ede_diagnostic] …`) and a copy of the answer are left out. More than
   six: the older ones are behind `▸ 9 earlier notes`.
 - **Work.** Below the notes, under a rule: a row for each role with its mark and agent. While it works: what it does now, its time and tokens, its step, and the
@@ -982,7 +988,7 @@ outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an a
 `memory_access_log`. Remote notes (`team` filter) show `[ws:<workspace>]` (plus `[RULE]` and
 `★` badges) and are read-only locally (`path: None`).
 
-The first row of the **Crew** tab, `Crew on/off`, turns crews off and on (`[frag] crew`, on without the key), the second, `Notes`, names the language of the roles' notes; the cursor starts below both. If crews run, frag asks whether to stop them (`y`); without a yes, or
+The first row of the **Crew** tab, `Crew on/off`, turns crews off and on (`[frag] crew`, on without the key); the cursor starts below it. If crews run, frag asks whether to stop them (`y`); without a yes, or
 when one does not stop, crews stay on. While they are off no session is made as a crew, and none that is one goes on as one: not from the open dialog, `enter`, herdr or `frag crew new|open|say|answer`.
 The process of a crew refuses to start (`host/crew.rs`, `run` and `Crews::wake`, which read the file each time, so that it holds for every open window), and one that still runs takes only what stops it. Nothing is
 deleted: such a session stays in the list, can be read and searched, and goes on in an ordinary agent. `frag crew ls|log|stop` work, and so does dropping a goal. Its timers (`/later`) wait until crews are on again.
@@ -1293,11 +1299,11 @@ the non-invasive model:
   `frag session pull` makes such a copy without opening it.
   Shared crews (format 2) appear in team listings and read-only Detail views and are continued as an
   ordinary own session with a handoff; legacy format-1 crew snapshots are skipped/refused.
-- **Private before the start** (`src/private_start.rs`): `p` in the open dialog (for agents and for
-  the Crew row), `frag open --agent <agent> --private`, or `frag crew new --private`. For a new crew
+- **Private before the start** (`src/private_start.rs`): `private` in the field Team of the open dialog (for agents and for
+  a crew), `frag open --agent <agent> --private`, or `frag crew new --private`. For a new crew
   started private in a team folder, `sessions.share_mode='private'` is written before the crew's
-  process starts and nothing is queued in `outbox`. A crew on an own shared session (`p`, or `--session S --private`)
-  stores the withdrawal, at every destination, and the private state in the transaction that creates it. The row offers `p` also
+  process starts and nothing is queued in `outbox`. A crew on an own shared session (the same field, or `--session S --private`)
+  stores the withdrawal, at every destination, and the private state in the transaction that creates it. The field is there also
   when the session is shared only with another account or server. For single agents, the start stores the wish in `private_starts` (under a
   short-lived lock until its host or tab is recorded) before the agent runs, and the session is
   private from its first index run. Claude gets its id from frag, and any further Claude session
@@ -1524,7 +1530,7 @@ Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
 Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,950 characters for the Coordinator, which
 is told to do only small things itself and to hand new code, conflicts, changes in several files and long checks to a role, with the
 roles, their agents, access and jobs (cut to fit), and 1,020 for a role. Both answer once, at the end, in the
-language of the user's message, and write short notes on their way in the language of the settings (see Notes, above). In a team-bound folder the Coordinator's first turn also receives the team brief for the
+language of the user's message, and write short notes on their way in the same language (see Notes, above). In a team-bound folder the Coordinator's first turn also receives the team brief for the
 user's message, subject to the same goal privacy check. The brief is quoted as teammate data
 and capped at 6,000 characters. It waits at most 2 s and can use an eligible stored copy with
 its age. Unbound folders, later turns and other roles do not receive the team brief. A job's message holds the role's job, the user's message word for word (2,000 characters,
@@ -2042,7 +2048,6 @@ binary, installed with `cargo install --path .` first and a PKGBUILD later.
 # [frag]
 # agents = ["claude", "codex", "agy"]   # without this key: every one whose program is installed
 # crew = true                           # false: no crews
-# crew_notes = "English"                # the language of what the roles write while they work
 
 [agents.claude]
 default_model = "opus"

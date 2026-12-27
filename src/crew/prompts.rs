@@ -24,14 +24,12 @@ const ONCE: &str = "Answer the user once, at the end, in the language of the use
 const SUBAGENTS: &str = "You may use your own subagents when it helps: independent searches, separate parts of a larger job, \
     a second look. Choose their model by difficulty. Not for small jobs. You answer for their result.";
 
-/// What a role writes on its way. The window shows it above the answer.
-fn notes(language: &str) -> String {
-    format!("As you work, write notes of one short sentence in {language}: after a finished part, or when the plan changes. None before each command.")
-}
+/// What a role writes on its way. The window shows it above the answer. An agent's own rules may name another language for it.
+const NOTES: &str = "As you work, write notes of one short sentence, in that same language: after a finished part, or when the plan changes. None before each command.";
 
-/// The text a role starts with, from the definition of its crew. `language`: that of its notes.
-pub fn prompt(crew: &CrewDef, name: &str, role: &RoleDef, language: &str) -> String {
-    let mut text = if name == COORDINATOR { coordinator(crew, role, language) } else { member(name, role, language) };
+/// The text a role starts with, from the definition of its crew.
+pub fn prompt(crew: &CrewDef, name: &str, role: &RoleDef) -> String {
+    let mut text = if name == COORDINATOR { coordinator(crew, role) } else { member(name, role) };
     if role.agent == crate::model::AgentKind::Agy {
         text.push_str("\nDo not leave programs running. Stop commands and servers before you finish the turn.");
     }
@@ -41,10 +39,9 @@ pub fn prompt(crew: &CrewDef, name: &str, role: &RoleDef, language: &str) -> Str
     text
 }
 
-fn coordinator(crew: &CrewDef, role: &RoleDef, language: &str) -> String {
-    let notes = notes(language);
+fn coordinator(crew: &CrewDef, role: &RoleDef) -> String {
     let text = |job: usize| {
-        let mut text = format!("You are the Coordinator of a crew of agents: the user writes to you.\n{ONCE}\n{notes}\n{ACTS}\n\n\
+        let mut text = format!("You are the Coordinator of a crew of agents: the user writes to you.\n{ONCE}\n{NOTES}\n{ACTS}\n\n\
             Do only small things yourself: a lookup, a few commands, an edit of a few lines. \
             All else goes to a role with crew_run, then end your turn: new code, merge conflicts, changes in several files, long checks. \
             If a small thing grows, hand the rest over with what you found.\n");
@@ -74,8 +71,7 @@ fn coordinator(crew: &CrewDef, role: &RoleDef, language: &str) -> String {
     text(job)
 }
 
-fn member(name: &str, role: &RoleDef, language: &str) -> String {
-    let notes = notes(language);
+fn member(name: &str, role: &RoleDef) -> String {
     let access = match role.access {
         Access::Read => "You only read: change no files.",
         Access::Tests => "You run checks. Edit only tests, no other file, also not with a command.",
@@ -83,7 +79,7 @@ fn member(name: &str, role: &RoleDef, language: &str) -> String {
     };
     let mut text = format!("You are the role {name} in a crew of agents. The Coordinator gives you jobs.\n{ONCE}\n\
         End every job with crew_report, in the same language. The Coordinator reads it and answers the user, \
-        so your last message is one sentence that does not repeat it.\n{notes}\n\
+        so your last message is one sentence that does not repeat it.\n{NOTES}\n\
         If you cannot do something, report blocked and the reason. Never report done for work you did not do.\n\
         Never run sudo or anything like it: write the exact command and what it is for into your report, and the user will run it.\n{access}");
     if role.subagents {
@@ -173,7 +169,7 @@ mod tests {
     use crate::model::AgentKind;
 
     const ALL: &str = "Answer the user once, at the end, in the language of the user's message.";
-    const NOTES: &str = "As you work, write notes of one short sentence in English: after a finished part, or when the plan changes. None before each command.";
+    const NOTES: &str = "As you work, write notes of one short sentence, in that same language: after a finished part, or when the plan changes. None before each command.";
     const LEADS: [&str; 2] = [
         "Do only small things yourself: a lookup, a few commands, an edit of a few lines. All else goes to a role with crew_run, then end your turn: new code, merge conflicts, changes in several files, long checks. If a small thing grows, hand the rest over with what you found.",
         "Say plainly what was not done and why.",
@@ -201,7 +197,7 @@ mod tests {
     fn prompt_sizes_and_sentences() {
         for crew in [CrewDef::built_in(), largest()] {
             for (name, def) in &crew.roles {
-                let text = prompt(&crew, name, def, "English");
+                let text = prompt(&crew, name, def);
                 let (most, sentences) = if name == COORDINATOR { (1_950, LEADS.to_vec()) } else { (1_020, vec![HONEST]) };
                 assert!(text.chars().count() <= most, "{name}: {} characters", text.chars().count());
                 assert_eq!(text.matches("Never run sudo").count(), 1, "{name}: {text}");
@@ -214,7 +210,7 @@ mod tests {
         for access in Access::ALL {
             for subagents in [true, false] {
                 let name = "r".repeat(24);
-                let text = prompt(&crew, &name, &role(access, subagents, &"Checks. ".repeat(300)), "English");
+                let text = prompt(&crew, &name, &role(access, subagents, &"Checks. ".repeat(300)));
                 assert!(text.chars().count() <= 1_020 && text.contains(HONEST) && text.contains(ALL), "{text}");
                 assert_eq!(text.contains("subagents"), subagents, "{text}");
             }
@@ -224,7 +220,7 @@ mod tests {
     #[test]
     fn prompt_lists_roles_with_their_jobs() {
         let crew = CrewDef::built_in();
-        let text = prompt(&crew, COORDINATOR, &crew.roles[COORDINATOR], "English");
+        let text = prompt(&crew, COORDINATOR, &crew.roles[COORDINATOR]);
         for line in [
             "- executor (Codex, write): Implements a change and verifies it.",
             "- planner (Claude, read): Plans larger work: what to change, in which order, and what could go wrong.",
@@ -237,17 +233,17 @@ mod tests {
         assert!(!text.contains("- coordinator"), "{text}");
         // A cut job says so, and stays one line; every role is there.
         let crew = largest();
-        let text = prompt(&crew, COORDINATOR, &crew.roles[COORDINATOR], "English");
+        let text = prompt(&crew, COORDINATOR, &crew.roles[COORDINATOR]);
         let listed: Vec<&str> = text.lines().filter(|l| l.starts_with("- r")).collect();
         assert!(listed.len() == MAX_ROLES - 1 && listed.iter().all(|l| l.contains(": Checks čo sa dá.") && l.ends_with('…')), "{text}");
         // A crew of the Coordinator alone.
         let mut crew = CrewDef::built_in();
         crew.roles.retain(|name, _| name == COORDINATOR);
-        let text = prompt(&crew, COORDINATOR, &crew.roles[COORDINATOR], "English");
+        let text = prompt(&crew, COORDINATOR, &crew.roles[COORDINATOR]);
         assert!(text.contains("This crew has no other roles") && !text.contains("Roles with *"), "{text}");
         // The others learn neither the crew nor their job here: the job comes with each message.
         let crew = CrewDef::built_in();
-        let text = prompt(&crew, "tester", &crew.roles["tester"], "English");
+        let text = prompt(&crew, "tester", &crew.roles["tester"]);
         assert!(!text.contains("executor") && !text.contains("Runs the checks"), "{text}");
     }
 
@@ -391,7 +387,7 @@ Files:
         assert!(coordinator_brief(&store, &paths, &sid, &app, "second message", now + 60_000).is_none());
 
         // 4. Other roles never receive the brief in their prompt or job input.
-        let role_prompt = prompt(&def, "executor", &def.roles["executor"], "English");
+        let role_prompt = prompt(&def, "executor", &def.roles["executor"]);
         let role_input = job_input(
             &def.roles["executor"],
             "fix auth",

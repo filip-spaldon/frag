@@ -10,8 +10,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
 ### Added
 - **Sessions open in the agents' own homes and windows.** `enter` on a session asks which agent opens it: its own
   session goes on, another agent starts with a handoff (what was asked, done and left open, at most 24 KiB, without
-  secrets) and gets what changed when it returns later. `n` starts a new session, with an optional first message; `tab`
-  completes its folder.
+  secrets) and gets what changed when it returns later. `n` starts a new session, with an optional first message.
+  The dialog has a field to a row and choices side by side, for keys and the mouse. Its folder is searched as with fzf-tab: a few letters find
+  a folder of an earlier session or one below the typed path, and a folder that is not there is offered as a new one.
   `frag open [session] --agent claude|codex|agy` does the same from the shell.
 - **Agents keep working after frag closes.** `ctrl+]` (`[keys] detach`) returns to the list, `enter` switches back, `x`
   stops an agent, `q` closes only the list and says what goes on. The column State of the list says `works`, `needs you`, `idle`,
@@ -40,7 +41,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
     The Coordinator finishes what follows from your request and asks at most once, at the end.
   - The conversation shows how the work goes: short notes of the roles with their times, and a row for each role with what it does now, its files with the lines added and
     removed, tests and commits. A rule sets the answer apart from them, and your messages have their time. When you write again, the notes and the work of the earlier message fold to one line.
-    The notes are in English; Settings, Crew, `Notes` takes another language (or `crew_notes` under `[frag]`). The answer stays in the language of your message.
+    Notes and answer are in the language of your message.
   - Crews can be turned off in Settings, Crew (or `crew = false` under `[frag]`). Their sessions stay in the list and go on in an ordinary agent.
   - `c` shows what the crew changed in the git project, with diffs. Files outside git are not followed. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
@@ -64,7 +65,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
   - Models show with their whole name, also in Settings → Crew, and a default effort says which one it is.
   - `/roles` shows what each role does and may do, changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
     A role that works changes once its work has ended.
-  - **Presets of roles**: `s` in `/roles` saves the roles of a crew under a name, and `←→` on the Crew row of a new session chooses one; the dialog shows
+  - **Presets of roles**: `s` in `/roles` saves the roles of a crew under a name, and the dialog of a new session offers them; it shows
     which agent plays which role. Settings → Crew copies, changes and removes them.
   - Programs a role leaves running are listed with their output and can be stopped; their results go back to the role.
   - A role whose session is large and has rested for more than 30 minutes starts its next job in a new one, with a short text of what it did,

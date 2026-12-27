@@ -1,21 +1,21 @@
 ◆ frag   Active 1   Archived 0   Hidden 0   Trash 0                   Filter: all sessions    ? Keys
 
 ╭─ Sessions ───────────────────────────────────────────────────────────────────────────────────────╮
-│   Session              State        Agents    Folder              Turns    Tokens  Last active ▼ │
-│ ──────────────────────────────────────────────────────────────────────────────────────────────── │
-│ ▌ todo stranka         ⣾ works            W   ~/app                   0       <1k  just now      │
-│                                                                                                  │
-│         ╭─ New session ────────────────────────────────────────────────────────────────╮         │
+│   Sessio╭─ New session ────────────────────────────────────────────────────────────────╮active ▼ │
+│ ────────│                                                                              │──────── │
+│ ▌ todo s│    Folder    ~/work/todos                                                    │now      │
 │         │                                                                              │         │
-│         │    Folder     /work/alpha ✗ does not exist                                   │         │
-│         │    Claude   new                                                              │         │
-│         │    Codex    new                                                              │         │
-│         │    Agy      new                                                              │         │
-│         │  ❯ Crew     new · two-claudes · auto                                         │         │
-│         │             default · two-claudes                                            │         │
-│         │             Claude coordinator, executor (sonnet) · Agy reviewer             │         │
-│         │  Message (optional)                                                          │         │
-│         │  enter open   esc back   tab message   shift+tab mode   ←→ preset            │         │
+│         │    Open in   Claude   Codex   Agy   Crew                                     │         │
+│         │              new crew                                                        │         │
+│         │                                                                              │         │
+│         │  ▌ Preset    default   two-claudes                                           │         │
+│         │              Claude coordinator, executor (sonnet) · Agy reviewer            │         │
+│         │                                                                              │         │
+│         │    Mode      ask   edits   auto   plan   bypass                              │         │
+│         │                                                                              │         │
+│         │    Message   optional, just type                                             │         │
+│         │                                                                              │         │
+│         │  enter Open   esc Close   ←→ Choose   ↑↓ Field                               │         │
 │         ╰──────────────────────────────────────────────────────────────────────────────╯         │
 │                                                                                                  │
 │                                                                                                  │

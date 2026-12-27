@@ -1398,7 +1398,7 @@ fn what_the_mouse_is_on_stands_out() {
         let now = render_buffer(&mut c.f.app, 120, 30);
         let changed: Vec<_> = now.content.iter().zip(&still.content).filter(|(now, still)| now.style() != still.style()).collect();
         assert!(changed.iter().all(|(now, still)| now.bg == still.bg && now.symbol() == still.symbol()), "only the letters change");
-        assert!(changed.iter().all(|(now, _)| now.fg == ratatui::style::Color::Blue && now.modifier.contains(ratatui::style::Modifier::BOLD)
+        assert!(changed.iter().all(|(now, _)| now.fg == ratatui::style::Color::Yellow && now.modifier.contains(ratatui::style::Modifier::UNDERLINED)
             || now.fg == ratatui::style::Color::Reset && now.modifier.contains(ratatui::style::Modifier::REVERSED)));
         changed.iter().map(|(now, _)| now.symbol().to_owned()).collect::<String>()
     };
@@ -2656,24 +2656,24 @@ fn roles_are_saved_as_a_preset() {
     c.f.app.screen = Screen::List;
     c.f.app.dialog = None;
     c.f.app.on_key(super::ch('n'));
-    let on_crew = |c: &mut Crew| for _ in 0..6 { if c.see(120, 30).contains("❯ Crew") { break; } c.key(KeyCode::Down); };
-    on_crew(&mut c);
+    super::open_in(&mut c.f.app, "Crew");
     let out = c.see(120, 30);
-    assert!(out.contains("new · default · auto") && out.contains("default · two-claudes") && out.contains("Claude coordinator, planner, tester · Codex executor") && out.contains("  Agy reviewer  "), "{out}");
-    c.key(KeyCode::Right);
+    assert!(out.contains("Preset    default   two-claudes") && out.contains("Claude coordinator, planner, tester · Codex executor · Agy"), "{out}");
+    let at = locate(&mut c.f.app, "two-claudes ");
+    click(&mut c.f.app, at);
     let out = c.see(120, 30);
-    assert!(out.contains("new · two-claudes · auto") && out.contains("Claude coordinator, executor (sonnet), planner · Agy reviewer"), "{out}");
-    // A click below the row means the row, and one on the message the message.
-    let at = locate(&mut c.f.app, "Message (optional)");
+    assert!(out.contains("Claude coordinator, executor (sonnet), planner · Agy reviewer"), "{out}");
+    let at = locate(&mut c.f.app, "optional, just type");
     click(&mut c.f.app, at);
     type_str(&mut c.f.app, "go");
-    assert!(c.see(120, 30).contains("(optional) go"));
+    assert!(c.see(120, 30).contains("Message   go"));
+    // The text below a field belongs to it.
     let at = locate(&mut c.f.app, "Claude coordinator, executor");
     click(&mut c.f.app, at);
-    assert!(c.see(120, 30).contains("❯ Crew") && c.see(120, 30).contains("←→ preset"));
+    assert!(c.see(120, 30).contains("▌ Preset"));
     for (w, h) in [(60, 16), (50, 30), (160, 8)] {
         let out = c.see(w, h);
-        assert!(out.contains("❯ Crew     new · two-claudes · auto") && out.contains("go"), "{w}x{h}: {out}");
+        assert!(out.contains("two-claudes") && out.contains("Crew") && out.contains("go"), "{w}x{h}: {out}");
     }
 }
 
@@ -3082,9 +3082,17 @@ fn screens() {
         agent = "agy"
         run = "after_changes"
     }.into());
+    let home = c.f.app.ctx.paths.home.clone();
+    for name in ["work/todos", "work/todos-old", "work/shop"] { std::fs::create_dir_all(home.join(name)).unwrap(); }
+    c.f.app.cwd = home.join("work/shop").to_string_lossy().into_owned();
     c.press('n');
-    for _ in 0..3 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Up);
+    type_str(&mut c.f.app, "~/work/tod");
+    shoot(&mut c, "start-folder", 100, 26);
+    c.key(KeyCode::Enter);
+    super::open_in(&mut c.f.app, "Crew");
     shoot(&mut c, "start", 100, 26);
+    super::to_field(&mut c.f.app, crate::tui::open_dialog::Focus::Preset);
     c.key(KeyCode::Right);
     shoot(&mut c, "start-preset", 100, 26);
     c.f.app.ctx.cfg.crews = crews;

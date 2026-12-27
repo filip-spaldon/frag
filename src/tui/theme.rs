@@ -136,9 +136,11 @@ pub fn code(code: Code) -> Style {
     }
 }
 
-/// The letters the mouse is on, where a click would do something. Their background stays as it is.
+/// The letters the mouse is on, where a click would do something. Their background stays as it is. Keys have the accent and
+/// some themes have it close to the text, so neither would show: these get a color of their own and a line below.
 pub fn hover() -> Style {
-    if colored() { accent().add_modifier(Modifier::BOLD).remove_modifier(Modifier::DIM) } else { Style::new().add_modifier(Modifier::UNDERLINED) }
+    let line = Style::new().add_modifier(Modifier::UNDERLINED);
+    if colored() { line.fg(Color::Yellow).add_modifier(Modifier::BOLD).remove_modifier(Modifier::DIM) } else { line }
 }
 /// The same for a key drawn as a button: it is filled with the color of the text instead of the accent. A line below its
 /// letter would have the color of the background, which hardly shows on some themes.

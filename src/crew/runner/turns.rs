@@ -539,9 +539,7 @@ impl Runner {
             def.model.clear();
             def.effort.clear();
         }
-        // As the settings say now; a config that does not load changes nothing.
-        let settings = crate::config::Config::load(&self.paths).map(|cfg| cfg.frag).unwrap_or_default();
-        let prompt = prompts::prompt(&self.def, role, &def, settings.notes_language());
+        let prompt = prompts::prompt(&self.def, role, &def);
         let start = |resume: Option<&str>| (self.start)(RoleStart { role, def: &def, mode: self.def.mode, cwd: self.recorder.cwd(), resume,
             prompt: &prompt, driver_id: &id, session: &self.session });
         let old = match alternate_job {

@@ -72,6 +72,10 @@ fn place(name: &str, cwd: &Path, home: &Path) -> PathBuf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listing { pub folder: String, names: Vec<(String, bool)> }
 
+impl Listing {
+    pub fn folders(&self) -> impl Iterator<Item = &str> { self.names.iter().filter(|(_, is_dir)| *is_dir).map(|(name, _)| name.as_str()) }
+}
+
 pub fn list(folder: &str, cwd: &Path, home: &Path) -> Listing {
     let entries = fs::read_dir(place(folder, cwd, home)).into_iter().flatten().take(MAX_NAMES).flatten();
     let mut names: Vec<_> = entries.filter_map(|entry| {

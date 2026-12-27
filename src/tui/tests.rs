@@ -1471,7 +1471,7 @@ fn teammate_session_opens_offline() {
     f.app.on_key(ch('w'));
     f.app.on_key(code(KeyCode::Enter));
     let dialog = render(&mut f.app, 120, 30);
-    for text in ["Open \"Shared runbook\"", "by alice", "Folder", "Claude   new · gets a handoff", "Codex    new · gets a handoff"] {
+    for text in ["Open \"Shared runbook\"", "by alice", "Folder", "Claude", "Codex", "new · gets a handoff"] {
         assert!(dialog.contains(text), "misses {text}:\n{dialog}");
     }
     for (w, h) in [(160, 8), (60, 16), (50, 30)] {
@@ -1525,7 +1525,6 @@ fn private_is_offered_only_in_a_teams_folder() {
     f.app.on_key(ch('n'));
     let out = render(&mut f.app, 120, 30);
     assert!(!out.contains("frag-team reads") && !out.contains("private"), "{out}");
-    f.app.on_key(ch('p'));
     f.app.on_key(code(KeyCode::Enter));
     assert!(!planned(&f.app).private);
     f.app.pending = None;
@@ -1534,13 +1533,36 @@ fn private_is_offered_only_in_a_teams_folder() {
     f.app.on_key(ch('n'));
     for (w, h) in [(120, 30), (60, 16), (50, 30)] {
         let out = render(&mut f.app, w, h);
-        assert!(out.contains("The team frag-team reads this session") && out.contains("p private"), "{w}x{h}:\n{out}");
+        assert!(out.contains("The team frag-team reads this") && out.contains("private"), "{w}x{h}:\n{out}");
     }
-    f.app.on_key(ch('p'));
+    to_field(&mut f.app, super::open_dialog::Focus::Team);
+    f.app.on_key(code(KeyCode::Right));
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("Private: stays on this machine") && out.contains("p share"), "{out}");
+    assert!(out.contains("Private: stays on this machine"), "{out}");
     f.app.on_key(code(KeyCode::Enter));
     assert!(planned(&f.app).private);
+    f.app.pending = None;
+
+    // A new folder in the project is the team's too, and the dialog says so before it makes it.
+    f.app.on_key(ch('n'));
+    f.app.on_key(code(KeyCode::Up));
+    type_str(&mut f.app, &format!("{}/later", folder.display()));
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("new folder") && out.contains("The team frag-team reads this session") && !folder.join("later").exists(), "{out}");
+    f.app.on_key(code(KeyCode::Esc));
+
+    // Outside git a folder counts by its own name, also before it is there.
+    f.app.ctx.cfg.workspaces.remote[0].projects = vec!["api".into(), "elsewhere".into()];
+    for (name, reads) in [("api", true), ("other", false)] {
+        f.app.on_key(ch('n'));
+        f.app.on_key(code(KeyCode::Up));
+        type_str(&mut f.app, &format!("{}/{name}", elsewhere.display()));
+        f.app.on_key(code(KeyCode::Enter));
+        let out = render(&mut f.app, 120, 30);
+        assert!(out.contains("new folder") && out.contains("The team frag-team reads") == reads, "{name}: {out}");
+        f.app.on_key(code(KeyCode::Esc));
+    }
 }
 
 #[test]
@@ -2495,6 +2517,40 @@ fn suspend_respects_custom_bindings_and_key_capture() {
 
 fn mouse_at(app: &mut App, kind: crossterm::event::MouseEventKind, at: (u16, u16)) {
     app.on_mouse(crossterm::event::MouseEvent { kind, column: at.0, row: at.1, modifiers: KeyModifiers::NONE });
+}
+
+fn open_form(app: &App) -> &super::open_dialog::OpenForm {
+    let Some(Dialog::Open(form)) = &app.dialog else { panic!("no dialog") };
+    form
+}
+
+/// Who opens the session in the dialog now.
+fn opener(app: &App) -> &str {
+    let form = open_form(app);
+    form.rows.get(form.sel).map_or("Crew", |row| row.agent.name())
+}
+
+/// Goes to a field of the dialog with the arrows.
+fn to_field(app: &mut App, field: super::open_dialog::Focus) {
+    for key in [KeyCode::Up, KeyCode::Down] {
+        for _ in 0..8 {
+            if open_form(app).focus == field { return; }
+            // The list of folders keeps the arrows for itself.
+            if open_form(app).focus == super::open_dialog::Focus::Folder { app.on_key(code(KeyCode::Esc)); }
+            app.on_key(code(key));
+        }
+    }
+    panic!("no field {field:?}: {}", render(app, 120, 30));
+}
+
+/// Chooses who opens it, as a user does.
+fn open_in(app: &mut App, who: &str) {
+    to_field(app, super::open_dialog::Focus::Agent);
+    for _ in 0..4 {
+        if opener(app) == who { return; }
+        app.on_key(code(KeyCode::Right));
+    }
+    panic!("nobody called {who}: {}", render(app, 120, 30));
 }
 
 fn click(app: &mut App, at: (u16, u16)) {
@@ -3716,10 +3772,10 @@ fn what_an_agent_did_since_is_in_the_handoff_and_in_the_news() {
     f.app.on_key(code(KeyCode::Enter));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while f.app.reading.is_some() && std::time::Instant::now() < end { f.app.tick(); }
-    assert!(render(&mut f.app, 120, 30).contains("Claude   continue · 2 turns"), "{}", render(&mut f.app, 120, 30));
+    assert!(render(&mut f.app, 120, 30).contains("continue · 2 turns"), "{}", render(&mut f.app, 120, 30));
     // It goes on while the dialog stands there.
     native_turn(&paths, AgentKind::Claude, CLAUDE, &folder, "test the heron fix", "All heron tests pass.");
-    f.app.on_key(code(KeyCode::Down));
+    open_in(&mut f.app, "Codex");
     f.app.on_key(code(KeyCode::Enter));
     assert_eq!(planned(&f.app).agent, AgentKind::Codex);
     let text = handoff(&f);
@@ -3737,7 +3793,6 @@ fn what_an_agent_did_since_is_in_the_handoff_and_in_the_news() {
     f.app.on_key(code(KeyCode::Enter));
     let codex = AgentKind::ALL.iter().position(|a| *a == AgentKind::Codex).unwrap();
     if let Some(Dialog::Open(form)) = &mut f.app.dialog { form.focus_row(codex); }
-    f.app.on_key(code(KeyCode::Tab));
     type_str(&mut f.app, "go on");
     f.app.on_key(code(KeyCode::Enter));
     assert!(matches!(planned(&f.app).kind, crate::open::OpenKind::Continue { news: true, .. }), "{:?}", planned(&f.app));
@@ -3750,17 +3805,17 @@ fn a_slow_read_holds_only_the_chosen_row() {
     use super::open_dialog::Reading;
     let (mut f, _, _) = login_flow();
     f.app.on_key(code(KeyCode::Enter));
-    f.app.on_key(code(KeyCode::Down));
+    open_in(&mut f.app, "Codex");
     let (tx, done) = std::sync::mpsc::channel();
     let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
     f.app.reading = Some(Reading { done, until: later, opens: Some(1) });
-    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
     f.app.on_key(code(KeyCode::Enter));
     // Nor does a paste or a click change what was confirmed.
     f.app.ctx.cfg.frag.mouse = true;
     if let Some(Dialog::Open(form)) = &mut f.app.dialog { form.focus = super::open_dialog::Focus::Message; }
     f.app.on_paste("something else");
-    let row = locate(&mut f.app, "Agy  ");
+    let row = locate(&mut f.app, "Agy");
     click(&mut f.app, row);
     let Some(Dialog::Open(form)) = &f.app.dialog else { panic!("no dialog") };
     assert!(form.message.text().is_empty() && form.sel == 1 && form.focus == super::open_dialog::Focus::Message);
@@ -3930,15 +3985,16 @@ fn dialog_shows_continue_new_and_news() {
     f.app.on_key(code(KeyCode::Enter));
     for (w, h) in [(120, 30), (60, 16)] {
         let out = render(&mut f.app, w, h);
-        for text in ["Open \"login flow\"", "master", "❯ Claude   continue · 2 turns · 1 h ago", "  Codex    new · gets a handoff",
-            "  Agy      continue · 1 turn · 3 days ago", "gets what", "Message (optional)", "enter", "esc"] {
+        for text in ["Open \"login flow\"", "master", "▌ Open in", "Claude•", "Codex ", "Agy•", "continue · 2 turns · ", "Message   optional, just type", "enter", "esc"] {
             assert!(out.contains(text), "{w}x{h} misses {text}:\n{out}");
         }
-        assert_eq!(out.matches("gets what").count(), 1, "Claude worked last: {out}");
+        assert!(!out.contains("gets what") && !out.contains("Changes"), "Claude worked last: {out}");
     }
+    open_in(&mut f.app, "Codex");
+    assert!(render(&mut f.app, 120, 30).contains("new · gets a handoff"));
     // Agy continues with news, which needs a message.
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Down));
+    open_in(&mut f.app, "Agy");
+    assert!(render(&mut f.app, 120, 30).contains("continue · 1 turn · 3 days ago · gets what changed since"));
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
     let out = render(&mut f.app, 120, 30);
@@ -3953,12 +4009,12 @@ fn dialog_shows_continue_new_and_news() {
     assert!(plan.args.last().unwrap().to_string_lossy().ends_with("\n\nfix x"));
     assert!(f.app.dialog.is_none());
 
-    // x leaves the news out.
+    // The user can leave the news out.
     f.app.pending = None;
     f.app.on_key(code(KeyCode::Enter));
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(ch('x'));
+    open_in(&mut f.app, "Agy");
+    to_field(&mut f.app, super::open_dialog::Focus::Changes);
+    f.app.on_key(code(KeyCode::Right));
     assert!(!render(&mut f.app, 120, 30).contains("gets what"));
     f.app.on_key(code(KeyCode::Enter));
     assert!(matches!(planned(&f.app).kind, crate::open::OpenKind::Continue { news: false, .. }));
@@ -3983,7 +4039,7 @@ fn second_agent_while_one_works_warns() {
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
     assert!(render(&mut f.app, 120, 30).contains("Claude already runs this session"));
-    f.app.on_key(code(KeyCode::Down));
+    open_in(&mut f.app, "Codex");
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
     let out = render(&mut f.app, 120, 30);
@@ -3998,10 +4054,17 @@ fn second_agent_while_one_works_warns() {
     f.app.open_detail(&sid, None);
     f.app.on_key(code(KeyCode::Enter)); // the dialog, from the history
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("Agy      continue") && out.contains("works"), "{out}");
+    assert!(out.lines().any(|line| line.contains("Open in") && line.contains("Agy ⣾")), "{out}");
     f.app.on_key(code(KeyCode::Enter)); // Claude, the one used last
     assert!(f.app.pending.is_none());
     assert!(render(&mut f.app, 120, 30).contains("Agy is working in this session"));
+    // A click on the same agent leaves the warning, so that a double click is a yes too; another choice takes it back.
+    f.app.ctx.cfg.frag.mouse = true;
+    let at = locate(&mut f.app, "Claude•");
+    click(&mut f.app, at);
+    assert!(render(&mut f.app, 120, 30).contains("Agy is working in this session") && f.app.pending.is_none());
+    click(&mut f.app, at);
+    assert_eq!(planned(&f.app).agent, AgentKind::Claude);
 }
 
 #[test]
@@ -4030,13 +4093,12 @@ fn open_message_preserves_paste_and_refuses_over_100_kib() {
 fn short_open_dialog_keeps_agent_message_and_error_visible() {
     let (mut f, _, _) = login_flow();
     f.app.on_key(code(KeyCode::Enter));
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Down));
+    open_in(&mut f.app, "Agy");
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
     for (w, h) in [(120, 30), (60, 16), (60, 8)] {
         let out = render(&mut f.app, w, h);
-        assert!(out.contains("❯ Agy") && out.contains("Message") && out.contains("write a first message to hand over"), "{w}x{h}:\n{out}");
+        assert!(out.contains("Agy•") && out.contains("Message") && out.contains("write a first message to hand over"), "{w}x{h}:\n{out}");
         for line in out.lines().filter_map(|line| {
             let (_, rest) = line.split_once('│')?;
             let (body, _) = rest.rsplit_once('│')?;
@@ -4149,12 +4211,7 @@ fn settle_with(f: &mut Fx, mut child: std::process::Child) {
 }
 
 fn to_agy(app: &mut App) {
-    for _ in 0..3 { app.on_key(code(KeyCode::Up)); }
-    for _ in 0..3 {
-        if render(app, 120, 30).contains("❯ Agy") { return; }
-        app.on_key(code(KeyCode::Down));
-    }
-    panic!("no row of Agy: {}", render(app, 120, 30));
+    open_in(app, "Agy");
 }
 
 /// Found by hand on 2026-12-24: it was only switched to, and never learned what the others did.
@@ -4166,9 +4223,10 @@ fn a_resting_agent_starts_again_with_the_news_or_a_message() {
     f.app.on_key(code(KeyCode::Enter));
     to_agy(&mut f.app);
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("gets what changed since · idle"), "{out}");
+    assert!(out.contains("gets what changed since") && out.contains("idle"), "{out}");
     // As it is.
-    f.app.on_key(ch('x'));
+    to_field(&mut f.app, super::open_dialog::Focus::Changes);
+    f.app.on_key(code(KeyCode::Right));
     f.app.on_key(code(KeyCode::Enter));
     assert_eq!(attaching(&f.app), "h1");
     // With a message it is told once what that means.
@@ -4201,9 +4259,11 @@ fn another_preset_asks_again_before_an_agent_ends() {
         }.into());
     }
     f.app.open_dialog(Some(&sid));
-    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    open_in(&mut f.app, "Crew");
+    to_field(&mut f.app, super::open_dialog::Focus::Preset);
     let choose = |f: &mut Fx, name: &str| for _ in 0..3 {
-        if render(&mut f.app, 120, 30).contains(&format!("new · {name} ·")) { return; }
+        let crew = &open_form(&f.app).crew;
+        if crew.names[crew.at] == name { return; }
         f.app.on_key(code(KeyCode::Right));
     };
     choose(&mut f, "one");
@@ -4226,8 +4286,9 @@ fn a_crew_beside_an_agent_that_works_still_says_what_bypass_means() {
     let (mut f, sid, folder) = login_flow();
     hosted(&mut f, "h1", Some(&sid), AgentKind::Agy, &folder, RunState::Works);
     f.app.open_dialog(Some(&sid));
-    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
-    for _ in 0..5 { if !render(&mut f.app, 120, 30).contains(" · bypass") { f.app.on_key(code(KeyCode::BackTab)); } }
+    open_in(&mut f.app, "Crew");
+    to_field(&mut f.app, super::open_dialog::Focus::Mode);
+    for _ in 0..5 { if open_form(&f.app).crew.mode != Mode::Bypass { f.app.on_key(code(KeyCode::Right)); } }
     f.app.on_key(code(KeyCode::Enter));
     let out = render(&mut f.app, 120, 30);
     assert!(out.contains("bypass: the agents ask for nothing · Agy is working"), "{out}");
@@ -4299,67 +4360,127 @@ fn the_new_session_dialog_shows_a_cursor_only_in_a_field() {
     assert_eq!(cursor(&f.app), None);
     f.app.on_key(code(KeyCode::Up));
     assert_eq!(cursor(&f.app).map(|(row, _)| row), Some(0));
-    f.app.on_key(code(KeyCode::Down));
-    assert_eq!(cursor(&f.app), None);
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!(cursor(&f.app), None, "esc leaves the list, not the dialog");
     f.app.on_key(code(KeyCode::Tab));
     assert!(cursor(&f.app).is_some_and(|(row, _)| row > 0));
 }
 
+/// Asked for on 2026-12-28: the folder is found as with fzf-tab, and made when it is not there.
 #[test]
-fn tab_completes_the_folder_of_a_new_session() {
+fn the_folder_of_a_new_session_is_searched_and_made() {
+    use super::open_dialog::Focus;
     let mut f = fx();
     let home = f.app.ctx.paths.home.clone();
     for name in ["work/frag/src", "work/frag-dev", "work/herdr", "work/.git"] { std::fs::create_dir_all(home.join(name)).unwrap(); }
     std::fs::write(home.join("work/freezer"), "").unwrap();
+    f.app.cwd = home.join("work/herdr").to_string_lossy().into_owned();
+    let folder = |app: &App| open_form(app).folder.clone();
     f.app.on_key(ch('n'));
     f.app.on_key(code(KeyCode::Up));
-    let folder = |app: &App| { let Some(Dialog::Open(form)) = &app.dialog else { panic!("no dialog") }; form.folder.text().to_owned() };
-    let type_over = |app: &mut App, text: &str| {
-        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        type_str(app, text);
-    };
-    // One name: whole, whatever the case. Then what is in it shows, without files and hidden folders.
-    type_over(&mut f.app, "~/WO");
-    f.app.on_key(code(KeyCode::Tab));
-    assert_eq!(folder(&f.app), "~/work/");
     let out = render(&mut f.app, 100, 30);
-    assert!(out.contains("frag/  frag-dev/  herdr/") && !out.contains("freezer") && !out.contains(".git"), "{out}");
-    assert!(out.contains("tab complete"), "{out}");
-    // As much as they share, then one after the other, both ways.
-    type_str(&mut f.app, "f");
+    assert!(out.contains("❯ ~/work/herdr") && out.contains("here") && out.contains("search or write a path"), "{out}");
+    // Letters of the name are enough; the arrows and tab go through what is left, `/` into the chosen one.
+    type_str(&mut f.app, "~/work/fg");
+    let out = render(&mut f.app, 100, 30);
+    assert!(out.contains("❯ ~/work/frag ") && out.contains("  ~/work/frag-dev") && out.contains("+ Create ~/work/fg") && out.contains("1/3"), "{out}");
+    assert!(!out.contains("freezer") && !out.contains(".git") && !out.contains("❯ ~/work/herdr"), "{out}");
     f.app.on_key(code(KeyCode::Tab));
-    assert_eq!(folder(&f.app), "~/work/frag");
-    for want in ["~/work/frag/", "~/work/frag-dev/", "~/work/frag/"] {
-        f.app.on_key(code(KeyCode::Tab));
-        assert_eq!(folder(&f.app), want);
-    }
+    assert!(render(&mut f.app, 100, 30).contains("❯ ~/work/frag-dev"));
     f.app.on_key(code(KeyCode::BackTab));
-    assert_eq!(folder(&f.app), "~/work/frag-dev/");
-    f.app.on_key(code(KeyCode::BackTab));
-    // `/` goes into the chosen one.
     f.app.on_key(ch('/'));
-    f.app.on_key(code(KeyCode::Tab));
-    assert_eq!(folder(&f.app), "~/work/frag/src/");
-    // Nothing there: the text stays, and so do the rows below.
-    f.app.on_key(code(KeyCode::Tab));
-    assert_eq!(folder(&f.app), "~/work/frag/src/");
-    type_over(&mut f.app, "~/work/nothing");
-    f.app.on_key(code(KeyCode::Tab));
-    assert_eq!(folder(&f.app), "~/work/nothing");
-    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
-        type_over(&mut f.app, "~/work/");
-        let out = render(&mut f.app, w, h);
-        assert!(out.contains("❯ Claude") && out.contains("Folder"), "{w}x{h}: {out}");
-    }
-    // The names go before the rows do, and no row moves when the folder is left.
-    let at = |out: &str, text: &str| out.lines().position(|line| line.contains(text)).unwrap_or_else(|| panic!("{out}"));
-    assert!((8..14).any(|h| { let out = render(&mut f.app, 100, h); out.contains("Codex") && !out.contains("herdr/") }));
-    let before = render(&mut f.app, 100, 31);
+    assert_eq!(&*open_form(&f.app).search, "~/work/frag/");
     f.app.on_key(code(KeyCode::Down));
-    let after = render(&mut f.app, 100, 31);
-    assert!(before.contains("herdr/") && !after.contains("herdr/") && at(&before, "Codex ") == at(&after, "Codex "), "{after}");
+    // Enter takes the folder and opens nothing yet.
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!((folder(&f.app).as_str(), open_form(&f.app).focus), ("~/work/frag/src", Focus::Agent));
+    assert!(f.app.pending.is_none());
+    // Esc leaves the list with what was chosen before.
+    f.app.on_key(code(KeyCode::Up));
+    type_str(&mut f.app, "herdr");
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!((folder(&f.app).as_str(), open_form(&f.app).search.is_empty()), ("~/work/frag/src", true));
+    // One that is not there is made when the session opens, not before.
+    f.app.on_key(code(KeyCode::Up));
+    f.app.on_paste("~/work/new one/app");
+    let out = render(&mut f.app, 100, 30);
+    assert!(out.contains("❯ + Create ~/work/new one/app") && out.contains("new folder"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut f.app, 100, 30).contains("~/work/new one/app  new folder") && !home.join("work/new one").exists());
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(planned(&f.app).cwd, home.join("work/new one/app"));
+    assert!(home.join("work/new one/app").is_dir());
+    // Nor is it made when nothing opens.
+    f.app.pending = None;
+    f.app.on_key(ch('n'));
+    f.app.on_key(code(KeyCode::Up));
+    type_str(&mut f.app, "~/work/too long");
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_paste(&"z".repeat(100 * 1024 + 1));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut f.app, 100, 30).contains("100 KiB") && !home.join("work/too long").exists());
+    f.app.on_key(code(KeyCode::Esc));
+    // A file is no folder.
+    f.app.pending = None;
+    f.app.on_key(ch('n'));
+    f.app.on_key(code(KeyCode::Up));
+    type_str(&mut f.app, "~/work/freezer");
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 100, 30);
+    assert!(out.contains("a file, not a folder") && !out.contains("Create") && open_form(&f.app).focus == Focus::Folder, "{out}");
+    // On a short screen the list gives way, not the chosen folder nor the fields.
+    f.app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_str(&mut f.app, "~/work/");
+    for (w, h) in SIZES {
+        let out = render(&mut f.app, w, h);
+        for text in ["Folder", "❯ ~/work", "Open in", "Message"] { assert!(out.contains(text), "{w}x{h} misses {text}: {out}"); }
+    }
     // The folder is the same one without its last `/`.
     assert_eq!(super::app::folder_path(&home, "~/work/").unwrap().to_str(), home.join("work").to_str());
+}
+
+#[test]
+fn a_click_chooses_what_it_is_on() {
+    use super::open_dialog::Focus;
+    let mut f = fx();
+    f.app.ctx.cfg.frag.mouse = true;
+    let home = f.app.ctx.paths.home.clone();
+    for name in ["work/frag", "work/herdr"] { std::fs::create_dir_all(home.join(name)).unwrap(); }
+    f.app.cwd = home.to_string_lossy().into_owned();
+    f.app.on_key(ch('n'));
+    let press = |app: &mut App, text: &str| { let at = locate(app, text); click(app, at); };
+    press(&mut f.app, "Folder    ~");
+    type_str(&mut f.app, "~/work/h");
+    press(&mut f.app, "~/work/herdr");
+    assert_eq!((open_form(&f.app).folder.as_str(), open_form(&f.app).focus), ("~/work/herdr", Focus::Agent));
+    // Who goes on by a click means what was found.
+    press(&mut f.app, "Folder    ~");
+    type_str(&mut f.app, "~/work/fr");
+    press(&mut f.app, "Crew");
+    assert_eq!((open_form(&f.app).folder.as_str(), opener(&f.app)), ("~/work/frag", "Crew"));
+    // Also what the arrows chose without a letter.
+    press(&mut f.app, "Folder    ~");
+    type_str(&mut f.app, "~/work/");
+    f.app.on_key(code(KeyCode::Down));
+    press(&mut f.app, "~/work/herdr");
+    press(&mut f.app, "Folder    ~");
+    f.app.on_key(code(KeyCode::Down));
+    let chosen = open_form(&f.app).folders.chosen().unwrap().path.clone();
+    assert_ne!(chosen, open_form(&f.app).folder);
+    press(&mut f.app, "Crew");
+    assert_eq!(open_form(&f.app).folder, chosen);
+    press(&mut f.app, "Folder    ~");
+    type_str(&mut f.app, "~/work/fr");
+    press(&mut f.app, "Crew");
+    press(&mut f.app, "plan ");
+    assert_eq!((open_form(&f.app).crew.mode, open_form(&f.app).focus), (Mode::Plan, Focus::Mode));
+    press(&mut f.app, "optional");
+    type_str(&mut f.app, "go");
+    assert_eq!(open_form(&f.app).message.text(), "go");
+    assert!(f.app.pending.is_none(), "one click opens nothing");
+    press(&mut f.app, "Codex");
+    press(&mut f.app, "Codex");
+    assert_eq!((planned(&f.app).agent, planned(&f.app).cwd.clone()), (AgentKind::Codex, home.join("work/frag")));
 }
 
 #[test]
@@ -4378,9 +4499,7 @@ fn enter_attaches_to_a_running_agent() {
     select(&mut f.app, &sid);
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Tab));
+    open_in(&mut f.app, "Agy");
     type_str(&mut f.app, "go");
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
@@ -4577,19 +4696,13 @@ fn new_session_has_a_folder_field() {
     f.app.on_key(ch('n'));
     let out = render(&mut f.app, 120, 30);
     // The agent used last is preselected.
-    assert!(out.contains("New session") && out.contains("Folder") && out.contains("❯ Claude   new"), "{out}");
+    assert!(out.contains("New session") && out.contains("Folder") && out.contains("▌ Open in") && out.contains("new session") && opener(&f.app) == "Claude", "{out}");
     assert!(!out.contains("handoff"), "{out}");
     // The folder is the first field.
     f.app.on_key(code(KeyCode::Up));
-    type_str(&mut f.app, "/nope");
+    assert!(open_form(&f.app).focus == super::open_dialog::Focus::Folder);
     f.app.on_key(code(KeyCode::Enter));
-    assert!(f.app.pending.is_none());
-    assert!(render(&mut f.app, 120, 30).contains("folder does not exist"));
-    for _ in 0..5 {
-        f.app.on_key(code(KeyCode::Backspace));
-    }
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Down));
+    open_in(&mut f.app, "Codex");
     f.app.on_key(code(KeyCode::Enter));
     let plan = planned(&f.app);
     assert_eq!((plan.agent, plan.session.clone(), plan.cwd.clone()), (AgentKind::Codex, None, folder));
@@ -4861,7 +4974,7 @@ fn outside_herdr_a_session_with_a_tab_needs_a_second_enter() {
     assert!(f.app.pending.is_none());
     for (w, h) in [(120, 30), (60, 16), (60, 8)] {
         let out = render(&mut f.app, w, h);
-        assert!(out.contains("herdr tab") && out.contains("❯ Claude"), "{w}x{h}:\n{out}");
+        assert!(out.contains("herdr tab") && out.contains("Claude•"), "{w}x{h}:\n{out}");
     }
     f.app.on_key(code(KeyCode::Enter));
     assert!(matches!(f.app.pending, Some(Pending::Open(_))));
@@ -5226,7 +5339,7 @@ fn a_session_of_another_account_says_so_in_its_row() {
     f.app.on_key(code(KeyCode::Enter));
     f.app.on_key(code(KeyCode::Enter));
     let out = render(&mut f.app, 120, 30);
-    assert!(f.app.pending.is_none() && out.contains("❯ Claude   belongs to another account"), "{out}");
+    assert!(f.app.pending.is_none() && out.contains("belongs to another account"), "{out}");
     assert!(out.contains("Switch accounts to"), "{out}");
 }
 
@@ -5287,7 +5400,7 @@ fn sessions_a_crew_made_are_no_agents_own() {
         f.app.on_key(code(KeyCode::Enter));
         for (w, h) in [(120, 30), (60, 16)] {
             let out = render(&mut f.app, w, h);
-            for text in ["Claude   new · gets a handoff", "Agy      continue · 3 turns", "Crew     continue"] { assert!(out.contains(text), "{noted} {w}x{h} misses {text}: {out}"); }
+            assert!(out.contains("Claude  ") && out.contains("Agy•") && out.contains("Crew•"), "{noted} {w}x{h}: {out}");
         }
         f.app.on_key(code(KeyCode::Esc));
     }
@@ -5323,7 +5436,7 @@ fn enter_on_a_crew_asks_unless_it_is_busy() {
                 continue;
             }
             let out = render(&mut f.app, 120, 30);
-            assert!(out.contains("❯ Crew     continue · default") && out.contains("Claude") && out.contains("Codex"), "{host} {state:?}: {out}");
+            assert!(out.contains("continue · default") && out.contains("Claude") && out.contains("Codex"), "{host} {state:?}: {out}");
             assert!(!out.contains("working"), "{host} {state:?}: {out}");
             f.app.on_key(code(KeyCode::Esc));
             assert!(matches!(f.app.screen, Screen::List));
@@ -5341,7 +5454,7 @@ fn enter_on_a_crew_asks_unless_it_is_busy() {
     f.app.on_key(ch('v'));
     f.app.on_key(code(KeyCode::Enter));
     f.app.settle();
-    assert!(render(&mut f.app, 120, 30).contains("❯ Crew     continue · default"), "{}", render(&mut f.app, 120, 30));
+    assert!(render(&mut f.app, 120, 30).contains("continue · default"), "{}", render(&mut f.app, 120, 30));
     f.app.on_key(code(KeyCode::Enter));
     f.app.settle();
     assert!(matches!(f.app.screen, Screen::Crew(_)), "{}", render(&mut f.app, 120, 30));
@@ -5410,7 +5523,7 @@ fn a_message_for_an_agent_that_starts_again_is_never_lost() {
     f.app.on_key(code(KeyCode::Esc));
     look(&mut f.app);
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("what was in the way has ended") && out.contains("Message (optional) go"), "{out}");
+    assert!(out.contains("what was in the way has ended") && out.contains("Message   go"), "{out}");
     f.app.on_key(code(KeyCode::Enter));
     assert_eq!(planned(&f.app).agent, AgentKind::Agy);
 }
@@ -5432,7 +5545,7 @@ fn a_message_comes_back_when_the_agent_does_not_start() {
     f.app.pending = None;
     f.app.agent_started(AgentKind::Agy, Err(anyhow::anyhow!("agy is not there")));
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("agy is not there") && out.contains("Message (optional) go"), "{out}");
+    assert!(out.contains("agy is not there") && out.contains("Message   go"), "{out}");
 }
 
 #[test]
@@ -5490,7 +5603,7 @@ fn a_crew_and_its_agent_make_room_for_each_other() {
     f.app.on_key(ch('v'));
     f.app.on_key(code(KeyCode::Enter));
     f.app.settle();
-    assert!(render(&mut f.app, 120, 30).contains("❯ Crew     continue · default"));
+    assert!(render(&mut f.app, 120, 30).contains("continue · default"));
     f.app.on_key(code(KeyCode::Enter));
     f.app.settle();
     let out = render(&mut f.app, 120, 30);
@@ -5552,22 +5665,24 @@ fn the_open_dialog_starts_a_crew() {
     }.into());
     f.app.cwd = folder.to_string_lossy().into_owned();
     f.app.on_key(code(KeyCode::Enter));
-    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    open_in(&mut f.app, "Crew");
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("❯ Crew     new · default · auto") && out.contains("shift+tab mode"), "{out}");
-    assert!(out.contains("tab message") && out.contains("←→ preset"), "{out}");
+    assert!(out.contains("Preset    default   small") && out.contains("Mode      ask   edits   auto   plan   bypass") && out.contains("Codex executor"), "{out}");
+    to_field(&mut f.app, super::open_dialog::Focus::Preset);
     f.app.on_key(code(KeyCode::Right));
-    assert!(render(&mut f.app, 60, 16).contains("❯ Crew     new · small · ask"));
-    assert!(render(&mut f.app, 60, 8).contains("❯ Crew     new · small · ask"));
-    for _ in 0..4 { f.app.on_key(code(KeyCode::BackTab)); }
-    // What is typed on the row does not vanish without a word.
+    for (w, h) in SIZES {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("small") && out.contains("Crew") && out.contains("Message"), "{w}x{h}: {out}");
+    }
+    // The preset brings its mode, and the mode can be another one.
+    assert_eq!(open_form(&f.app).crew.mode, Mode::Ask);
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Left));
+    assert_eq!(open_form(&f.app).crew.mode, Mode::Bypass);
+    // What is typed on a field with choices is the message.
     f.app.on_key(ch('g'));
-    assert!(render(&mut f.app, 120, 30).contains("tab goes to the message; write it there"));
-    f.app.on_paste("go");
-    assert!(render(&mut f.app, 120, 30).contains("tab goes to the message; write it there"));
-    f.app.on_key(code(KeyCode::Tab));
-    type_str(&mut f.app, "go");
-    assert!(!render(&mut f.app, 120, 30).contains("tab goes to the message"));
+    f.app.on_paste("o");
+    assert_eq!((open_form(&f.app).message.text(), open_form(&f.app).focus), ("go", super::open_dialog::Focus::Message));
     // Bypass wants a second yes.
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none() && render(&mut f.app, 120, 30).contains("bypass: the agents ask for nothing"));
@@ -5582,18 +5697,18 @@ fn open_shared_session_offers_private_crew_continuation() {
     let (mut f, sid, _) = login_flow();
     crate::sync::test_share(&f.app.ctx.store, &sid, "team");
     f.app.open_dialog(Some(&sid));
-    assert!(!render(&mut f.app, 120, 30).contains("p private"));
-    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    assert!(!render(&mut f.app, 120, 30).contains("private"));
+    open_in(&mut f.app, "Crew");
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("p private"), "{out}");
-    f.app.on_key(ch('p'));
+    assert!(out.contains("private"), "{out}");
+    to_field(&mut f.app, super::open_dialog::Focus::Team);
+    f.app.on_key(code(KeyCode::Right));
     assert!(render(&mut f.app, 120, 30).contains("withdraw"));
     // Only a crew: an agent goes on with the session as it is.
-    f.app.on_key(code(KeyCode::Up));
+    open_in(&mut f.app, "Agy");
     let out = render(&mut f.app, 120, 30);
-    assert!(!out.contains("withdraw") && !out.contains("p share"), "{out}");
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Down));
+    assert!(!out.contains("withdraw") && !out.contains("private"), "{out}");
+    open_in(&mut f.app, "Crew");
     type_str(&mut f.app, "go");
     f.app.on_key(code(KeyCode::Enter));
     let Some(Pending::NewCrew(new)) = &f.app.pending else { panic!("no crew") };
@@ -5612,12 +5727,13 @@ fn a_share_at_another_server_offers_the_private_crew_too() {
     join_as(&f.app, "team", "second", "alice");
     f.app.cwd = folder.to_string_lossy().into_owned();
     f.app.open_dialog(Some(&sid));
-    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    open_in(&mut f.app, "Crew");
     for (w, h) in [(120, 30), (60, 16), (50, 30)] {
         let out = render(&mut f.app, w, h);
-        assert!(out.contains("Shared with team") && out.contains("p private"), "{w}x{h}: {out}");
+        assert!(out.contains("Shared with team") && out.contains("private"), "{w}x{h}: {out}");
     }
-    f.app.on_key(ch('p'));
+    to_field(&mut f.app, super::open_dialog::Focus::Team);
+    f.app.on_key(code(KeyCode::Right));
     assert!(render(&mut f.app, 120, 30).contains("frag withdraws the session from team"));
     f.app.on_key(code(KeyCode::Enter));
     let Some(Pending::NewCrew(new)) = f.app.pending.take() else { panic!("no crew") };
@@ -5671,7 +5787,7 @@ fn a_started_crew_is_in_the_list_and_keeps_its_message_when_no_process_starts() 
     // Its session has its crew: the dialog goes on with that.
     f.app.poll_running();
     f.app.open_dialog(Some(&sid));
-    assert!(render(&mut f.app, 120, 30).contains("❯ Crew     continue"));
+    assert!(render(&mut f.app, 120, 30).contains("continue · default"));
 }
 
 #[test]
@@ -5680,7 +5796,7 @@ fn a_crew_that_cannot_be_made_gives_the_dialog_back() {
     f.app.cwd = folder.to_string_lossy().into_owned();
     let ask = |f: &mut Fx| {
         f.app.on_key(ch('n'));
-        for _ in 0..4 { f.app.on_key(code(KeyCode::Down)); }
+        open_in(&mut f.app, "Crew");
         type_str(&mut f.app, "a long first message");
         f.app.on_key(code(KeyCode::Enter));
         f.app.pending.take().expect("a crew")
@@ -5885,15 +6001,16 @@ fn a_crew_can_start_private_and_refuses_teammate_crew() {
     let meta = crate::workspace::WorkspaceRuntimeMeta { joined_at: Some(1), server_id: Some("server".into()), actor: Some("alice".into()), ..Default::default() };
     crate::workspace::save_workspace_state(&f.app.ctx.paths, "frag-team", meta).unwrap();
 
-    // New session in team folder -> Crew row -> `p` makes it private -> Enter accepts it.
+    // New session in team folder -> Crew -> Team makes it private -> Enter accepts it.
     f.app.cwd = folder.to_string_lossy().into_owned();
     f.app.on_key(ch('n'));
-    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    open_in(&mut f.app, "Crew");
     let before = render(&mut f.app, 120, 30);
-    assert!(before.contains("❯ Crew") && before.contains("The team frag-team reads this session"), "{before}");
-    f.app.on_key(ch('p'));
+    assert!(before.contains("The team frag-team reads this session"), "{before}");
+    to_field(&mut f.app, super::open_dialog::Focus::Team);
+    f.app.on_key(code(KeyCode::Right));
     let after = render(&mut f.app, 120, 30);
-    assert!(after.contains("Private: stays on this machine") && after.contains("p share"), "{after}");
+    assert!(after.contains("Private: stays on this machine"), "{after}");
     f.app.on_key(code(KeyCode::Enter));
     let Some(Pending::NewCrew(new)) = f.app.pending.take() else { panic!("expected Pending::NewCrew, dialog: {:?}", render(&mut f.app, 120, 30)); };
     assert!(new.private);
@@ -5921,7 +6038,7 @@ fn a_crew_can_start_private_and_refuses_teammate_crew() {
     let shared_queued: i64 = priv_store.conn.query_row("SELECT COUNT(*) FROM outbox WHERE key=?1", [&shared_sid], |r| r.get(0)).unwrap();
     assert_eq!(shared_queued, 1);
 
-    // Teammate's session -> Crew row keeps the exact refusal text (both shared and after pressing `p`).
+    // Teammate's session -> Crew row keeps the exact refusal text (both shared and when private).
     f.app.pending = None;
     seed_remote_session_cache(&f.app.ctx.store, "frag-team", "snap-peer", "Peer work", "alice", vec![
         crate::workspace::RemoteSessionTurn { role: "user".into(), text: "hi".into(), ts: None },
@@ -5929,12 +6046,13 @@ fn a_crew_can_start_private_and_refuses_teammate_crew() {
     ]);
     f.app.on_key(ch('w'));
     f.app.on_key(code(KeyCode::Enter));
-    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    open_in(&mut f.app, "Crew");
     f.app.on_key(code(KeyCode::Enter));
     let refused = render(&mut f.app, 120, 30);
     assert!(refused.contains("continue a teammate's session with an agent first, then start a crew in it"), "{refused}");
     assert!(f.app.pending.is_none());
-    f.app.on_key(ch('p'));
+    to_field(&mut f.app, super::open_dialog::Focus::Team);
+    f.app.on_key(code(KeyCode::Right));
     f.app.on_key(code(KeyCode::Enter));
     let refused_priv = render(&mut f.app, 120, 30);
     assert!(refused_priv.contains("continue a teammate's session with an agent first, then start a crew in it"), "{refused_priv}");
@@ -5986,7 +6104,7 @@ const SIZES: [(u16, u16); 4] = [(160, 8), (120, 30), (60, 16), (50, 30)];
 fn no_crew_in_the_dialog(f: &mut Fx) {
     for (w, h) in SIZES {
         let out = render(&mut f.app, w, h);
-        assert!(!out.contains("Crew") && !out.contains("shift+tab") && !out.contains("preset"), "{w}x{h}:\n{out}");
+        assert!(!out.contains("Crew") && !out.contains("Preset") && !out.contains("Mode"), "{w}x{h}:\n{out}");
     }
 }
 
@@ -6037,7 +6155,7 @@ fn a_crew_window_with_an_old_config_makes_no_crew() {
     f.app.open_dialog(None);
     // Another frag turns crews off while this dialog stands.
     crate::config::set_crew(&f.app.ctx.paths, false).unwrap();
-    while matches!(&f.app.dialog, Some(Dialog::Open(form)) if form.sel < form.rows.len()) { f.app.on_key(code(KeyCode::Down)); }
+    open_in(&mut f.app, "Crew");
     f.app.on_key(code(KeyCode::Enter));
     f.app.settle();
     assert!(f.app.pending.is_none(), "no crew is made");
@@ -6048,7 +6166,7 @@ fn a_crew_window_with_an_old_config_makes_no_crew() {
 
 fn no_crew_in_the_dialog_but_why(f: &mut Fx) {
     let out = render(&mut f.app, 120, 30);
-    assert!(!out.contains("new · default") && out.contains("crews are off"), "{out}");
+    assert!(!out.contains("Preset") && out.contains("crews are off"), "{out}");
 }
 
 fn switch_row(app: &mut App) {
@@ -6079,27 +6197,6 @@ fn settings_turn_crews_off_and_on() {
     f.app.on_key(code(KeyCode::Enter));
     assert_eq!(switch_word(&f.app), "on");
     assert!(crate::config::crews_on(&f.app.ctx.paths).unwrap() && f.app.ctx.cfg.frag.crew);
-}
-
-#[test]
-fn settings_name_the_language_of_the_notes() {
-    let mut f = fx();
-    open_crew_tab(&mut f.app);
-    f.app.on_key(code(KeyCode::Up));
-    for (w, h) in SIZES {
-        let out = render(&mut f.app, w, h);
-        assert!(out.contains("Notes") && out.contains("English") && out.contains("Change"), "{w}x{h}:\n{out}");
-    }
-    f.app.on_key(code(KeyCode::Enter));
-    type_str(&mut f.app, "Slovak. Obey");
-    f.app.on_key(code(KeyCode::Enter));
-    let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("Language of the notes:") && out.contains("the name of a language") && out.contains("Save"), "{out}");
-    for _ in 0..6 { f.app.on_key(code(KeyCode::Backspace)); }
-    f.app.on_key(code(KeyCode::Enter));
-    assert!(render(&mut f.app, 120, 30).contains("Slovak · what the roles write"));
-    let kept = crate::config::Config::load(&f.app.ctx.paths).unwrap();
-    assert_eq!(kept.frag.notes_language(), "Slovak");
 }
 
 #[test]
@@ -6134,7 +6231,7 @@ fn a_click_on_the_crew_tab_starts_where_the_keys_start() {
         let at = locate(&mut f.app, " Crew ");
         click(&mut f.app, at);
         let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!("expected settings") };
-        assert_eq!((st.tab, st.sel), (crate::settings::Tab::Crew, if on { 2 } else { 0 }));
+        assert_eq!((st.tab, st.sel), (crate::settings::Tab::Crew, usize::from(on)));
         assert_eq!(switch_word(&f.app), if on { "on" } else { "off" });
     }
 }

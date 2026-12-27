@@ -342,7 +342,7 @@ impl App {
             Target::Row(i, _) => {
                 self.mouse.selection.offset = None;
                 match &mut self.dialog {
-                    Some(Dialog::Open(d)) => d.focus_row(i),
+                    Some(Dialog::Open(_)) => return self.click_open(i, double),
                     Some(Dialog::Settings(st)) => st.sel = i,
                     Some(Dialog::Pick(p)) if p.stage == super::app::PickStage::Segment => p.seg_sel = i,
                     Some(Dialog::Pick(p)) => p.sel = i,
@@ -354,7 +354,7 @@ impl App {
                     None => if let Some(s) = &mut self.search { s.sel = i; } else { self.sel = i; },
                     _ => return,
                 }
-                if double && matches!(self.dialog, None | Some(Dialog::Open(_) | Dialog::Settings(_) | Dialog::Pick(_))) {
+                if double && matches!(self.dialog, None | Some(Dialog::Settings(_) | Dialog::Pick(_))) {
                     self.on_key(KeyCode::Enter.into());
                 }
             }

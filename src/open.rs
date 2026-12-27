@@ -114,10 +114,18 @@ pub fn plan(paths: &Paths, store: &Store, session: Option<&str>, agent: AgentKin
         Some(n) => OpenKind::Continue { news: news && n.news, native_id: n.native_id },
         None => OpenKind::New { handoff },
     };
+    if !cwd.is_dir() {
+        bail!("folder does not exist: {}", cwd.display());
+    }
     assemble(paths, session.map(str::to_string), agent, cwd, kind, message)
 }
 
-/// Continues the cached session of a teammate as a new one of the user's own. Reads only.
+/// A new session in a folder that can still be missing: who opens it makes it first.
+pub fn plan_new(paths: &Paths, agent: AgentKind, cwd: &Path, message: Option<&str>) -> Result<OpenPlan> {
+    assemble(paths, None, agent, cwd.to_path_buf(), OpenKind::New { handoff: false }, message)
+}
+
+/// Continues the cached session of a teammate as a new one of the user's own, in a folder that can still be missing. Reads only.
 pub fn plan_teammate(paths: &Paths, cfg: &Config, from: &SharedSessionCacheRow, agent: AgentKind, cwd: &Path, message: Option<&str>) -> Result<OpenPlan> {
     teammate::dialog(from)?;
     let kind = OpenKind::New { handoff: true };
@@ -128,9 +136,6 @@ pub fn plan_teammate(paths: &Paths, cfg: &Config, from: &SharedSessionCacheRow, 
 }
 
 fn assemble(paths: &Paths, session: Option<String>, agent: AgentKind, cwd: PathBuf, kind: OpenKind, message: Option<&str>) -> Result<OpenPlan> {
-    if !cwd.is_dir() {
-        bail!("folder does not exist: {}", cwd.display());
-    }
     let linked = matches!(kind, OpenKind::New { handoff: true } | OpenKind::Continue { news: true, .. });
     if linked && !setup::registered(paths, agent) {
         bail!("frag is not set up in {}: run frag setup", agent.name());

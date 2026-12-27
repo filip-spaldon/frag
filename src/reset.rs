@@ -12,6 +12,8 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// In the config folder: the shared layer of earlier versions, which no agent gets any more.
 const CONFIG: [&str; 11] =
@@ -802,13 +804,10 @@ impl Guard {
         homes.extend(children(&paths.home)?.into_iter().filter(|path| {
             path.file_name().and_then(|n| n.to_str()).is_some_and(|n| [".claude-", ".codex-", ".gemini-"].iter().any(|p| n.starts_with(p)))
         }));
-        let mut protected = Vec::new();
         // A link to a folder above the home protects all of it as it is; what is in there need not be read.
-        let mut seen: HashSet<Id> = paths.home.canonicalize()?.ancestors().filter_map(|folder| fs::metadata(folder).ok()).map(|m| id(&m)).collect();
-        let real: Vec<PathBuf> = homes.iter().filter_map(|home| home.canonicalize().ok()).collect();
+        let seen: HashSet<Id> = paths.home.canonicalize()?.ancestors().filter_map(|folder| fs::metadata(folder).ok()).map(|m| id(&m)).collect();
+        let mut protected = links(homes.iter().filter_map(|home| home.canonicalize().ok()).collect(), seen, LOOK)?;
         for home in homes {
-            let at = home.canonicalize().unwrap_or_else(|_| home.clone());
-            links(&at, &real, &mut seen, &mut protected).with_context(|| format!("looking for links into frag's folders in {}", shown(&home)))?;
             if let Ok(path) = home.canonicalize() && path != home {
                 protected.push(Protected { path, via: Some(home.clone()) });
             }
@@ -841,31 +840,55 @@ impl Guard {
     }
 }
 
-/// Where the links in `path` lead to, at any depth, also behind other links. Each folder is read once.
-fn links(path: &Path, homes: &[PathBuf], seen: &mut HashSet<Id>, found: &mut Vec<Protected>) -> Result<()> {
-    let outside = !homes.iter().any(|home| path.starts_with(home));
-    // Nobody can use what lies in a closed folder behind a link. In a home all must be seen.
-    let meta = match metadata(path) {
-        Ok(Some(meta)) => meta,
-        Err(e) if !outside => return Err(e),
-        _ => return Ok(()),
-    };
-    if meta.is_symlink() {
-        // A link to nothing protects nothing.
-        let Ok(real) = path.canonicalize() else { return Ok(()) };
-        found.push(Protected { path: real.clone(), via: Some(path.into()) });
-        return links(&real, homes, seen, found);
+/// How long reset looks for links. Large homes take seconds.
+const LOOK: Duration = Duration::from_secs(60);
+
+/// Where the links in the homes lead to, at any depth, also behind other links. Each folder is read once. A link may
+/// lead into a tree without an end (`/proc`) or to a drive that does not answer: without a whole look nothing is deleted.
+fn links(homes: Vec<PathBuf>, seen: HashSet<Id>, limit: Duration) -> Result<Vec<Protected>> {
+    let at = Arc::new(Mutex::new(PathBuf::new()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (until, looking) = (Instant::now() + limit, at.clone());
+    // It may be stuck in a call that never returns: then it is left behind.
+    std::thread::spawn(move || tx.send(follow(&homes, seen, until, &looking)));
+    match rx.recv_timeout(limit + Duration::from_secs(2)) {
+        Ok(Ok(Some(found))) => Ok(found),
+        Ok(Err(e)) => Err(e.context("looking for links into frag's folders in the agents' homes")),
+        _ => bail!("looking for links into frag's folders in the agents' homes takes too long, so nothing is deleted. It got to {}: \
+            if a link leads there, take it away until after the reset", shown(&at.lock().unwrap_or_else(|e| e.into_inner()))),
     }
-    if !meta.is_dir() || !seen.insert(id(&meta)) {
-        return Ok(());
+}
+
+/// `None` when the time is up; `at` is then the place where a link had led to.
+fn follow(homes: &[PathBuf], mut seen: HashSet<Id>, until: Instant, at: &Mutex<PathBuf>) -> Result<Option<Vec<Protected>>> {
+    let mut found: Vec<Protected> = Vec::new();
+    // Each with the place the last link on the way led to.
+    let mut open: Vec<(PathBuf, Arc<Path>)> = homes.iter().rev().map(|home| (home.clone(), home.as_path().into())).collect();
+    while let Some((path, root)) = open.pop() {
+        if Instant::now() >= until { return Ok(None); }
+        if *at.lock().unwrap_or_else(|e| e.into_inner()) != *root { *at.lock().unwrap_or_else(|e| e.into_inner()) = root.to_path_buf(); }
+        let outside = !homes.iter().any(|home| path.starts_with(home));
+        // Nobody can use what lies in a closed folder behind a link. In a home all must be seen.
+        let meta = match metadata(&path) {
+            Ok(Some(meta)) => meta,
+            Err(e) if !outside => return Err(e),
+            _ => continue,
+        };
+        if meta.is_symlink() {
+            // A link to nothing protects nothing.
+            let Ok(real) = path.canonicalize() else { continue };
+            found.push(Protected { path: real.clone(), via: Some(path) });
+            open.push((real.clone(), real.into()));
+        } else if meta.is_dir() && seen.insert(id(&meta)) {
+            match children(&path) {
+                Ok(inside) => open.extend(inside.into_iter().rev().map(|child| (child, root.clone()))),
+                // A running agent removes folders of its own.
+                Err(_) if outside || metadata(&path)?.is_none() => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
-    let inside = match children(path) {
-        Ok(inside) => inside,
-        // A running agent removes folders of its own.
-        Err(_) if outside || metadata(path)?.is_none() => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    inside.iter().try_for_each(|child| links(child, homes, seen, found))
+    Ok(Some(found))
 }
 
 /// Where file systems are mounted: deleting must not reach into one, also not into a bind mount.
@@ -1009,7 +1032,6 @@ fn is_agent(program: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn no_process(held: &Held) -> Result<Unknown> {
-    use std::time::{Duration, Instant};
     let failed = "cannot tell whether a process uses what is on the list";
     let own = std::process::id().to_string();
     // SAFETY: plain syscall that cannot fail.

@@ -670,6 +670,22 @@ fn links_in_a_circle_and_up_end() {
 }
 
 #[test]
+fn without_a_whole_look_nothing_is_deleted() {
+    let f = Fixture::new();
+    let home = f.paths.home.join(".claude");
+    let look = |limit| links(vec![home.clone()], HashSet::new(), limit);
+    assert!(look(Duration::from_secs(30)).is_ok());
+    // Folders that never end, as in /proc: more than there is time for.
+    let far = f.root().join("far");
+    for n in 0..200 { fs::create_dir_all(far.join(format!("{n}/a/b/c"))).unwrap(); }
+    symlink(&far, home.join("far")).unwrap();
+    let at = Mutex::new(PathBuf::new());
+    assert!(follow(std::slice::from_ref(&home), HashSet::new(), Instant::now(), &at).unwrap().is_none());
+    let err = look(Duration::ZERO).err().unwrap().to_string();
+    assert!(err.contains("nothing is deleted") && err.contains("until after the reset"), "{err}");
+}
+
+#[test]
 fn a_refusal_names_the_link_and_the_folder() {
     let f = Fixture::new();
     let up = f.paths.home.join(".claude/up");

@@ -1421,7 +1421,7 @@ fn a_role_that_works_says_what_it_does() {
     acts(&c, 1, "executor");
     for (w, h) in [(120, 30), (60, 16), (50, 30)] {
         let out = c.see(w, h);
-        assert!(out.contains("◐ Executor") && out.contains("edits public/") && (w < 100 || out.contains("The server and its tests are done")), "{w}x{h}: {out}");
+        assert!(out.contains("⣾ Executor") && out.contains("edits public/") && (w < 100 || out.contains("The server and its tests are done")), "{w}x{h}: {out}");
     }
 }
 
@@ -1448,7 +1448,7 @@ fn a_plan_shows_how_far_a_role_is() {
     for _ in 0..2 { c.key(KeyCode::Up); }
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
-    assert!(out.contains("Steps ─") && out.contains(" 3/5") && out.contains("✓ Tests of the API") && out.contains("◐ Filter and save") && out.contains("· The look on a phone"), "{out}");
+    assert!(out.contains("Steps ─") && out.contains(" 3/5") && out.contains("✓ Tests of the API") && out.contains("⣾ Filter and save") && out.contains("· The look on a phone"), "{out}");
 }
 
 /// What a role says on its way is not cut, and the card of a command says in plain words what it does.
@@ -1520,11 +1520,11 @@ fn the_details_go_down_to_what_is_done_now() {
     c.key(KeyCode::Enter);
     let out = c.see(120, 30);
     let at = |out: &str, text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
-    let rows = ["works", "A short thought.", "First words.", "▸ Thinking · 9 lines", "thought 2", "$ node --test", "◐ Executor  "].map(|text| at(&out, text));
+    let rows = ["works", "A short thought.", "First words.", "▸ Thinking · 9 lines", "thought 2", "$ node --test", "⣾ Executor  "].map(|text| at(&out, text));
     assert!(rows.is_sorted() && !out.contains("thought 3") && out.contains("t Unfold thinking"), "{out}");
     for (w, h) in [(160, 8), (60, 16), (50, 30)] {
         let out = c.see(w, h);
-        assert!(out.contains("$ node --test") && out.contains("◐ Executor  "), "{w}x{h}: {out}");
+        assert!(out.contains("$ node --test") && out.contains("⣾ Executor  "), "{w}x{h}: {out}");
     }
     // A click unfolds that one, `t` all of them.
     let place = locate(&mut c.f.app, "Thinking · 9 lines");
@@ -1556,12 +1556,12 @@ fn the_details_follow_at_the_end() {
     // It fits, and the line of the present stands right below it.
     let out = c.see(120, 24);
     let row = |out: &str, text: &str| out.lines().position(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text}: {out}"));
-    assert!(row(&out, "◐ Executor  ") == row(&out, "Word 0.") + 2 && !out.contains("end Newest"), "{out}");
+    assert!(row(&out, "⣾ Executor  ") == row(&out, "Word 0.") + 2 && !out.contains("end Newest"), "{out}");
     for n in 1..=20 { says(&mut c, &format!("Word {n}.")); }
     for h in 1..8 { c.see(60, h); }
     for (w, h) in [(160, 8), (120, 16), (60, 16), (50, 30)] {
         let out = c.see(w, h);
-        assert!(out.contains("Word 20.") && row(&out, "Word 20.") < row(&out, "◐ Executor  ") && !out.contains("end Newest"), "{w}x{h}: {out}");
+        assert!(out.contains("Word 20.") && row(&out, "Word 20.") < row(&out, "⣾ Executor  ") && !out.contains("end Newest"), "{w}x{h}: {out}");
     }
     c.see(120, 16);
     for _ in 0..4 { c.key(KeyCode::Up); }
@@ -1569,7 +1569,7 @@ fn the_details_follow_at_the_end() {
     let before = words(&c.see(120, 16));
     says(&mut c, "Word 21.");
     let out = c.see(120, 16);
-    assert!(words(&out) == before && !out.contains("Word 21.") && out.contains("◐ Executor  ") && out.contains("end Newest"), "{before:?}\n{out}");
+    assert!(words(&out) == before && !out.contains("Word 21.") && out.contains("⣾ Executor  ") && out.contains("end Newest"), "{before:?}\n{out}");
     // Down to the end by steps or at once, and it follows again.
     for keys in [vec![KeyCode::Down; 6], vec![KeyCode::Home, KeyCode::End]] {
         for key in keys { c.key(key); c.see(120, 16); }
@@ -1585,19 +1585,19 @@ fn the_details_follow_at_the_end() {
         db::set_state(&c.runner.conn, &c.sid, state).unwrap();
         c.f.app.poll_running();
         let out = c.see(120, 16);
-        assert!(out.contains(says) && !out.contains("◐"), "{out}");
+        assert!(out.contains(says) && !out.contains("⣾"), "{out}");
     }
     let card = c.asks_for("executor", "cargo install x", true);
     db::set_state(&c.runner.conn, &c.sid, db::State::Asks).unwrap();
     c.f.app.poll_running();
     let out = c.see(120, 16);
-    assert!(row(&out, "◐ Executor  ") + 1 == row(&out, "◌ waits for your answer"), "{out}");
+    assert!(row(&out, "⣾ Executor  ") + 1 == row(&out, "◌ waits for your answer"), "{out}");
     db::settle(&c.runner.conn, card, None).unwrap();
     // Its end is seen too, and with it the line goes. Opened again the page begins at its start.
     db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
     c.runner.conn.execute("UPDATE crew_jobs SET status='done', ended_at=started_at+1000", []).unwrap();
     let out = c.see(120, 16);
-    assert!(out.contains("Newest words.") && !out.contains("◐"), "{out}");
+    assert!(out.contains("Newest words.") && !out.contains("⣾"), "{out}");
     c.write(Entry::new(Kind::TurnEnd, "").role("executor").job(Some(1)).parent(turn));
     c.answers(first, "Built.");
     c.key(KeyCode::Esc);

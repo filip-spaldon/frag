@@ -1,13 +1,13 @@
  todo stranka · default · auto                                                       ~/app · master
 
    ✓ Tests of the API
-   ◐ Filter and save the tasks on the page
+   ⣾ Filter and save the tasks on the page
    · The look on a phone
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 22:57
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 23:27
    → Executor: Create the server, the page and the tests in this folder.
 
- Executor · Codex ─────────────────────────────────────────────────────────────────────────── 22:57
+ Executor · Codex ─────────────────────────────────────────────────────────────────────────── 23:27
    The server and its tests are done, now the filter and saving on the page.
 
    $ ls -la && node --version
@@ -28,6 +28,6 @@
 
    The server and its tests are done, now the filter and saving on the page.
 
-   ◐ Executor  edits public/app.js
+   ⣾ Executor  edits public/app.js
 
  ↑↓ Scroll   t Unfold thinking   c Changes   esc Back

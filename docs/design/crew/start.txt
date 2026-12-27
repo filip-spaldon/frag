@@ -3,7 +3,7 @@
 ╭─ Sessions ───────────────────────────────────────────────────────────────────────────────────────╮
 │   Session                Agents    Folder                         Turns    Tokens  Last active ▼ │
 │ ──────────────────────────────────────────────────────────────────────────────────────────────── │
-│ ▌ todo stranka  ◐ works        W   ~/app                              0       <1k  just now      │
+│ ▌ todo stranka  ⣾ works        W   ~/app                              0       <1k  just now      │
 │         ╭─ New session ────────────────────────────────────────────────────────────────╮         │
 │         │                                                                              │         │
 │         │    Folder     /work/alpha ✗ does not exist                                   │         │

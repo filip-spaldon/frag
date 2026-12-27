@@ -662,7 +662,7 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   questions have a rule between them and the input line from 12 rows on.
 - **What happens now** (`src/crew/doing.rs`, `src/tui/crew_motion.rs`). A role that works, and the Coordinator when no role does, says in
   a few words what it does (`edits public/app.js`, `runs node --test · 40 s`, `thinks`). The words
-  come from the agent's tool events; no model is asked. The mark turns and a light runs over the words, a step every 100 ms, only while the
+  come from the agent's tool events; no model is asked. A gap runs round the mark (`⣾⣽⣻⢿⡿⣟⣯⣷`, signs that fonts for terminals have) and a light runs over the words, a step every 100 ms, only while the
   crew works. Time and tokens stand at the right. A job that waits names the role it waits for.
 - **Plan** (`src/crew/progress.rs`, `src/tui/crew_progress.rs`). Where an agent sends its list of steps (Claude's todo and task tools,
   Codex `turn/plan/updated`, ACP `plan`), a bar with `3 of 5` and the present step stands below the role,

@@ -1,7 +1,7 @@
  todo stranka · default · auto     ~/app · master
 
   Work ────────────────────────────────────── 1 s
-   ◐ Executor     Codex   waits for your answer
+   ⣾ Executor     Codex   waits for your answer
      ━━━━━━────  3 of 5  Filter and save the tas…
 
 ──────────────────────────────────────────────────

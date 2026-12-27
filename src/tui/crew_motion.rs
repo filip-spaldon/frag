@@ -4,7 +4,8 @@ use super::theme::{accent, bold, plain};
 use ratatui::text::{Line, Span};
 use ratatui::style::Style;
 
-const MARKS: [&str; 4] = ["◐", "◓", "◑", "◒"];
+/// A gap that runs round a block of dots. Fonts for terminals have these, unlike half circles, which come from another font in another size.
+const MARKS: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 /// Time of one step.
 pub(super) const STEP: u64 = 100;
 /// Cells of the light, and of the dark between two passes.
@@ -14,7 +15,7 @@ const DARK: usize = 14;
 /// The step the window draws now. Tests stand still.
 pub(super) fn step() -> usize { if cfg!(test) { 0 } else { (crate::model::now_ms() / STEP as i64) as usize } }
 
-pub(super) fn mark(step: usize) -> &'static str { MARKS[step / 2 % MARKS.len()] }
+pub(super) fn mark(step: usize) -> &'static str { MARKS[step % MARKS.len()] }
 
 /// What somebody does now: the turning mark and its words with the light.
 pub(super) fn now(words: &str) -> Line<'static> {
@@ -51,6 +52,7 @@ mod tests {
             lights += usize::from(spans.iter().any(|span| span.style == accent().patch(bold())));
         }
         assert!(lights > 20 && lit(text, 0).len() == 1 && lit("", 7).is_empty());
-        assert_eq!((mark(0), mark(2), mark(8)), ("◐", "◓", "◐"));
+        assert!(MARKS.iter().all(|mark| Span::raw(*mark).width() == 1), "the names beside it stand still");
+        assert_eq!((mark(0), mark(1), mark(8)), ("⣾", "⣽", "⣾"));
     }
 }

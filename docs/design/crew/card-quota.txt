@@ -2,15 +2,15 @@
 
    balickov, REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
-   22:57  Executor     The server and its tests are done, now the filter and saving on the page.
-   22:57  Executor     The server and its tests are done, now the filter and saving on the page.
+   23:27  Executor     The server and its tests are done, now the filter and saving on the page.
+   23:27  Executor     The server and its tests are done, now the filter and saving on the page.
 
   Work ──────────────────────────────────────────────────────────────────────────────────────── 3 s
-   ◐ Executor     Codex   waits for your answer                                        8 min    41k
+   ⣾ Executor     Codex   waits for your answer                                        8 min    41k
                           ━━━━━━────  3 of 5  Filter and save the tasks on the page
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
- ! The quota of Executor (Codex) is used up. frag goes on at 2026-12-28 00:21.
+ ! The quota of Executor (Codex) is used up. frag goes on at 2026-12-28 00:51.
 
     1  try now    3  give up
 ────────────────────────────────────────────────────────────────────────────────────────────────────

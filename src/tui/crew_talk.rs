@@ -70,7 +70,7 @@ pub(super) fn status(job: &Job) -> (&'static str, String, Style) {
     let files = job.job.seen.facts.changed.len();
     let (mark, word, style) = match job.job.state {
         JobState::Queued => ("○", "queued", dim()),
-        JobState::Runs => ("◐", "works", accent()),
+        JobState::Runs => (super::crew_motion::mark(0), "works", accent()),
         JobState::Waits => ("◌", "waits", accent()),
         JobState::Done => ("✓", "done", ok()),
         JobState::Partial => ("!", "partial", warn()),

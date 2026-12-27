@@ -4376,7 +4376,7 @@ fn an_agent_without_a_session_has_a_row_until_it_is_indexed() {
     assert_eq!(f.app.sessions.len(), before + 1);
     select(&mut f.app, "new:h9");
     let out = render(&mut f.app, 120, 30);
-    assert!(out.lines().any(|l| l.contains("stub  ◐ works") && l.contains("   X     ")), "{out}");
+    assert!(out.lines().any(|l| l.contains("stub  ⣾ works") && l.contains("   X     ")), "{out}");
     for key in ['d', 'e', 'v', 'a', 'm'] {
         f.app.on_key(ch(key));
         assert!(f.app.dialog.is_none() && matches!(f.app.screen, Screen::List), "{key}");

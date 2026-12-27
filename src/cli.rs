@@ -1216,10 +1216,10 @@ fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
     }
     let tokens = config::load_workspace_tokens(&ctx.paths);
     for ws in &ctx.cfg.workspaces.remote {
-        let tok_state = if tokens.get(&ws.name).is_some_and(|t| !t.trim().is_empty()) {
-            "token:ok"
-        } else {
-            "token:missing"
+        let tok_state = match &tokens {
+            Ok(tokens) if tokens.get(&ws.name).is_some_and(|t| !t.trim().is_empty()) => "token:ok",
+            Ok(_) => "token:missing",
+            Err(_) => "token:unreadable",
         };
         let topics = if ws.topics.is_empty() { "-".to_string() } else { ws.topics.join(",") };
         let projects = if ws.projects.is_empty() { "-".to_string() } else { ws.projects.join(",") };
@@ -2097,7 +2097,7 @@ mod tests {
         let mut out = Vec::new();
         let err = workspace_rm_io(&ctx, "eng", false, &mut &b""[..], &mut out).unwrap_err().to_string();
         assert!(err.contains("1 private copy") && err.contains("stays on the server") && err.contains("frag workspace sync eng"), "{err}");
-        assert!(config::load_workspace_tokens(&paths).contains_key("eng"));
+        assert!(config::load_workspace_tokens(&paths).unwrap().contains_key("eng"));
 
         // Interactive decline: warns and leaves workspace untouched.
         let mut out = Vec::new();
@@ -2105,14 +2105,14 @@ mod tests {
         let prompt = String::from_utf8(out).unwrap();
         assert!(prompt.contains("1 private copy") && prompt.contains("stays on the server"), "{prompt}");
         assert!(err.contains("aborted"), "{err}");
-        assert!(config::load_workspace_tokens(&paths).contains_key("eng"));
+        assert!(config::load_workspace_tokens(&paths).unwrap().contains_key("eng"));
 
         // Interactive confirm: leaves workspace, clears outbox, resets session, says shared stays with team.
         let mut out = Vec::new();
         workspace_rm_io(&ctx, "eng", true, &mut &b"y\n"[..], &mut out).unwrap();
         let reply = String::from_utf8(out).unwrap();
         assert!(reply.contains("stay with the team"), "{reply}");
-        assert!(!config::load_workspace_tokens(&paths).contains_key("eng"));
+        assert!(!config::load_workspace_tokens(&paths).unwrap().contains_key("eng"));
         let sess = ctx.store.session(&sid).unwrap();
         assert_eq!((sess.workspace.as_str(), sess.share_mode.as_str()), ("personal", "private"));
         let left: i64 = ctx.store.conn.query_row("SELECT COUNT(*) FROM outbox WHERE workspace='eng'", [], |r| r.get(0)).unwrap();

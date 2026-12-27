@@ -384,7 +384,7 @@ fn write_atomic_mode(path: &Path, content: &str, mode: u32) -> Result<()> {
                 .with_context(|| format!("creating file {}", tmp.display()))?
         };
         f.write_all(content.as_bytes())?;
-        f.flush()?;
+        f.sync_all()?;
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -426,6 +426,13 @@ pub fn load_workspace_state(paths: &Paths, workspace: &str) -> WorkspaceRuntimeM
         .unwrap_or_default()
 }
 
+/// The same before an edit: what cannot be read must not be written over.
+fn read_workspace_states(paths: &Paths) -> Result<BTreeMap<String, WorkspaceRuntimeMeta>> {
+    let file = workspace_state_file(paths);
+    let Some(text) = config::read_text(&file)? else { return Ok(BTreeMap::new()) };
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", file.display()))
+}
+
 fn edit_workspace_states(
     paths: &Paths,
     edit: impl FnOnce(&mut BTreeMap<String, WorkspaceRuntimeMeta>) -> bool,
@@ -436,7 +443,7 @@ fn edit_workspace_states(
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(paths.data_dir.join("workspaces-state.lock"))?;
     lock.lock()?;
-    let mut all = load_workspace_states(paths);
+    let mut all = read_workspace_states(paths)?;
     if edit(&mut all) {
         let json = serde_json::to_string_pretty(&all)?;
         write_private_0600(&workspace_state_file(paths), &json)?;
@@ -915,7 +922,7 @@ impl Binding {
             let cfg = Config::load(paths)?;
             let ws = cfg.workspaces.remote.into_iter().find(|ws| ws.name == name)
                 .with_context(|| format!("remote workspace '{name}' is not configured (run `frag workspace join` first)"))?;
-            let token = config::load_workspace_tokens(paths).remove(name).filter(|token| !token.trim().is_empty());
+            let token = config::load_workspace_tokens(paths)?.remove(name).filter(|token| !token.trim().is_empty());
             let meta = load_workspace_state(paths, name);
             let Some(token) = token else { return Ok(None) };
             let Some(destination) = meta.destination(&ws.url) else { continue };
@@ -1260,6 +1267,9 @@ pub fn join_workspace(
         allow_insecure_http: opts.allow_insecure_http,
     };
 
+    // Before anything changes: the token is saved after the old identity went.
+    config::load_workspace_tokens(paths)?;
+    read_workspace_states(paths)?;
     let target = target_for(&tmp_cfg, token, DEFAULT_HTTP_TIMEOUT_SECS);
     let (status, me_body) = curl_request(target, "GET", "/admin/api/me", None)?;
     ensure_success(status, &me_body)?;
@@ -1601,7 +1611,9 @@ pub(crate) fn remove_workspace_confirmed(
     lock.try_lock().context("workspace sync is running; retry leave after it finishes")?;
     let tx = store.immediate_tx()?;
     let in_cfg = cfg.workspaces.remote.iter().any(|w| w.name == trimmed);
-    let in_tokens = config::load_workspace_tokens(paths).contains_key(trimmed);
+    let in_tokens = config::load_workspace_tokens(paths)?.contains_key(trimmed);
+    // Before anything goes: the state is edited last.
+    read_workspace_states(paths)?;
     let cached_notes: i64 = store.conn.query_row(
         "SELECT COUNT(*) FROM memory_pages WHERE workspace = ?1",
         [trimmed],
@@ -3822,6 +3834,20 @@ pub(crate) fn test_bind(paths: &Paths, cfg: &Config, name: &str, token: &str) {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn a_state_file_that_cannot_be_read_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let file = workspace_state_file(&paths);
+        for broken in [&b"{\"eng\":"[..], b"\xff"] {
+            fs::write(&file, broken).unwrap();
+            assert!(save_workspace_state(&paths, "ops", WorkspaceRuntimeMeta::default()).is_err());
+            assert!(remove_workspace_state(&paths, "eng").is_err());
+            assert_eq!(fs::read(&file).unwrap(), broken);
+        }
+    }
 
     #[test]
     fn a_brief_that_fits_is_whole_and_a_cut_one_says_so() {

@@ -805,7 +805,8 @@ impl Config {
     /// field by field only for fields present in the file (serde `default` per struct).
     pub fn load(paths: &Paths) -> Result<Self> {
         let file = paths.config_dir.join("config.toml");
-        if !file.exists() {
+        // A link to a missing file counts as none here; an edit refuses it.
+        if fs::metadata(&file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             let mut cfg = Config::default();
             cfg.find_agents(paths);
             return Ok(cfg);
@@ -947,20 +948,52 @@ fn installed(binary: &str, path: &std::ffi::OsStr) -> bool {
     if binary.contains('/') { runs(Path::new(binary)) } else { std::env::split_paths(path).any(|dir| runs(&dir.join(binary))) }
 }
 
-/// Edits and validates config.toml, with a backup of the original text.
-fn edit_config(paths: &Paths, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
+/// The text of a file the user keeps, `None` only if there is none: one that cannot be read is an error, never empty.
+pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
+    match fs::metadata(path) {
+        Ok(meta) => anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(!path.is_symlink(), "{} is a link to a missing file", path.display());
+            return Ok(None);
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    String::from_utf8(bytes).map(Some).with_context(|| format!("{} is not UTF-8", path.display()))
+}
+
+/// One frag at a time edits its settings files, so that no edit is lost.
+fn settings_lock(paths: &Paths) -> Result<fs::File> {
+    fs::create_dir_all(&paths.data_dir)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths.data_dir.join("config.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// The only way to change config.toml: whole or not at all, with a backup of the original text. A link to it stays,
+/// and so does its mode.
+pub(crate) fn edit_config(paths: &Paths, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
+    let _lock = settings_lock(paths)?;
     let path = paths.config_dir.join("config.toml");
-    let previous = match fs::read_to_string(&path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    let mut doc: toml_edit::DocumentMut = previous.as_deref().unwrap_or_default().parse()?;
+    let previous = read_text(&path)?;
+    let parsing = || format!("parsing {}", path.display());
+    let mut doc: toml_edit::DocumentMut = previous.as_deref().unwrap_or_default().parse().with_context(parsing)?;
     change(&mut doc)?;
     let text = doc.to_string();
-    toml::from_str::<Config>(&text)?;
-    if let Some(previous) = previous { backup_text(&path, &previous)?; }
-    write_private_file(&path, &text)
+    if text == previous.as_deref().unwrap_or_default() {
+        return Ok(());
+    }
+    toml::from_str::<Config>(&text).with_context(parsing)?;
+    let (mut real, mut mode) = (path.clone(), 0o600);
+    if let Some(previous) = &previous {
+        real = path.canonicalize()?;
+        mode = fs::metadata(&real)?.permissions().mode() & 0o777;
+        backup_text(&path, previous)?;
+    }
+    replace_file(&real, &text, mode, || {
+        anyhow::ensure!(read_text(&path)? == previous, "{} changed meanwhile", path.display());
+        Ok(())
+    })
 }
 
 pub fn set_mouse(paths: &Paths, enabled: bool) -> Result<()> {
@@ -1057,6 +1090,11 @@ pub(crate) fn backup_text(path: &Path, text: &str) -> Result<()> {
 
 /// Writes a file only the user can read (0600), whole or not at all.
 pub(crate) fn write_private_file(path: &Path, text: &str) -> Result<()> {
+    replace_file(path, text, 0o600, || Ok(()))
+}
+
+/// Writes a new file beside `path` and puts it there after a last look.
+fn replace_file(path: &Path, text: &str, mode: u32, look: impl FnOnce() -> Result<()>) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1077,11 +1115,11 @@ pub(crate) fn write_private_file(path: &Path, text: &str) -> Result<()> {
             .with_context(|| format!("creating {}", tmp.display()))?;
         f.write_all(text.as_bytes())
             .with_context(|| format!("writing {}", tmp.display()))?;
-        f.flush()
-            .with_context(|| format!("flushing {}", tmp.display()))?;
-        f.set_permissions(fs::Permissions::from_mode(0o600))
+        f.set_permissions(fs::Permissions::from_mode(mode))
             .with_context(|| format!("setting permissions on {}", tmp.display()))?;
-        Ok(())
+        f.sync_all()
+            .with_context(|| format!("flushing {}", tmp.display()))?;
+        look()
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
@@ -1095,18 +1133,24 @@ pub(crate) fn write_private_file(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn load_workspace_tokens(paths: &Paths) -> BTreeMap<String, String> {
+pub fn load_workspace_tokens(paths: &Paths) -> Result<BTreeMap<String, String>> {
     let file = paths.workspace_tokens_file();
-    let Ok(text) = fs::read_to_string(&file) else {
-        return BTreeMap::new();
-    };
-    let Ok(table) = toml::from_str::<toml::Table>(&text) else {
-        return BTreeMap::new();
-    };
-    table
+    let text = read_text(&file)?.unwrap_or_default();
+    // The error of the parser would quote the line, and with it a token.
+    let table = toml::from_str::<toml::Table>(&text).map_err(|_| anyhow::anyhow!("{} is not valid TOML", file.display()))?;
+    Ok(table
         .into_iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
-        .collect()
+        .collect())
+}
+
+fn edit_tokens(paths: &Paths, change: impl FnOnce(&mut toml_edit::DocumentMut)) -> Result<()> {
+    let _lock = settings_lock(paths)?;
+    let file = paths.workspace_tokens_file();
+    let text = read_text(&file)?.unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|_| anyhow::anyhow!("{} is not valid TOML", file.display()))?;
+    change(&mut doc);
+    if doc.to_string() == text { Ok(()) } else { write_private_file(&file, &doc.to_string()) }
 }
 
 pub fn save_workspace_token(paths: &Paths, workspace: &str, token: &str) -> Result<()> {
@@ -1114,26 +1158,11 @@ pub fn save_workspace_token(paths: &Paths, workspace: &str, token: &str) -> Resu
     if name.is_empty() {
         anyhow::bail!("workspace name cannot be empty");
     }
-    let file = paths.workspace_tokens_file();
-    let text = fs::read_to_string(&file).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .with_context(|| format!("parsing {}", file.display()))?;
-    doc.insert(name, toml_edit::value(token));
-    write_private_file(&file, &doc.to_string())
+    edit_tokens(paths, |doc| { doc.insert(name, toml_edit::value(token)); })
 }
 
 pub fn remove_workspace_token(paths: &Paths, workspace: &str) -> Result<()> {
-    let file = paths.workspace_tokens_file();
-    if !file.exists() {
-        return Ok(());
-    }
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .with_context(|| format!("parsing {}", file.display()))?;
-    doc.remove(workspace.trim());
-    write_private_file(&file, &doc.to_string())
+    edit_tokens(paths, |doc| { doc.remove(workspace.trim()); })
 }
 
 fn populate_remote_workspace_table(t: &mut toml_edit::Table, ws: &RemoteWorkspaceCfg) {
@@ -1161,77 +1190,39 @@ pub fn save_remote_workspace(paths: &Paths, ws: &RemoteWorkspaceCfg) -> Result<(
     if ws.name.trim().is_empty() {
         anyhow::bail!("remote workspace name cannot be empty");
     }
-    fs::create_dir_all(&paths.config_dir)
-        .with_context(|| format!("creating {}", paths.config_dir.display()))?;
-    let file = paths.config_dir.join("config.toml");
-    let text = fs::read_to_string(&file).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .with_context(|| format!("parsing {}", file.display()))?;
-    let ws_item = doc.entry("workspaces").or_insert(toml_edit::table());
-    if let Some(t) = ws_item.as_table_mut()
-        && t.is_empty()
-    {
-        t.set_implicit(true);
-    }
-    let ws_table = ws_item
-        .as_table_like_mut()
-        .with_context(|| format!("{}: `workspaces` is not a table", file.display()))?;
-    if !ws_table.contains_key("remote") {
-        ws_table.insert(
-            "remote",
-            toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
-        );
-    }
-    let remote_item = ws_table
-        .get_mut("remote")
-        .with_context(|| format!("{}: missing `workspaces.remote`", file.display()))?;
-    let arr = remote_item
-        .as_array_of_tables_mut()
-        .with_context(|| format!("{}: `workspaces.remote` is not an array of tables", file.display()))?;
-    if let Some(existing) = arr
-        .iter_mut()
-        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(ws.name.as_str()))
-    {
-        populate_remote_workspace_table(existing, ws);
-    } else {
-        let mut tbl = toml_edit::Table::new();
-        populate_remote_workspace_table(&mut tbl, ws);
-        arr.push(tbl);
-    }
-    fs::write(&file, doc.to_string()).with_context(|| format!("writing {}", file.display()))
+    edit_config(paths, |doc| {
+        let ws_item = doc.entry("workspaces").or_insert(toml_edit::table());
+        if let Some(t) = ws_item.as_table_mut()
+            && t.is_empty()
+        {
+            t.set_implicit(true);
+        }
+        let ws_table = ws_item.as_table_like_mut().context("`workspaces` is not a table")?;
+        if !ws_table.contains_key("remote") {
+            ws_table.insert("remote", toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+        }
+        let arr = ws_table.get_mut("remote").and_then(toml_edit::Item::as_array_of_tables_mut)
+            .context("`workspaces.remote` is not an array of tables")?;
+        if let Some(existing) = arr.iter_mut().find(|t| t.get("name").and_then(|v| v.as_str()) == Some(ws.name.as_str())) {
+            populate_remote_workspace_table(existing, ws);
+        } else {
+            let mut tbl = toml_edit::Table::new();
+            populate_remote_workspace_table(&mut tbl, ws);
+            arr.push(tbl);
+        }
+        Ok(())
+    })
 }
 
 pub fn remove_remote_workspace(paths: &Paths, name: &str) -> Result<()> {
-    let file = paths.config_dir.join("config.toml");
-    if !file.exists() {
-        return Ok(());
-    }
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .with_context(|| format!("parsing {}", file.display()))?;
-    let mut changed = false;
-    if let Some(ws_tbl) = doc
-        .get_mut("workspaces")
-        .and_then(|v| v.as_table_like_mut())
-        && let Some(arr) = ws_tbl
-            .get_mut("remote")
-            .and_then(|r| r.as_array_of_tables_mut())
-    {
-        let mut idx = arr.len();
-        while idx > 0 {
-            idx -= 1;
-            if arr.get(idx).and_then(|t| t.get("name")).and_then(|v| v.as_str()) == Some(name) {
-                arr.remove(idx);
-                changed = true;
-            }
+    edit_config(paths, |doc| {
+        if let Some(arr) = doc.get_mut("workspaces").and_then(|v| v.as_table_like_mut())
+            .and_then(|t| t.get_mut("remote")).and_then(toml_edit::Item::as_array_of_tables_mut)
+        {
+            arr.retain(|t| t.get("name").and_then(|v| v.as_str()) != Some(name));
         }
-    }
-    if changed {
-        fs::write(&file, doc.to_string()).with_context(|| format!("writing {}", file.display()))?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Model, effort and modification time (ms) of Codex's home config.toml.
@@ -1426,7 +1417,7 @@ mod tests {
     fn workspace_tokens_permissions_and_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(dir.path());
-        assert!(load_workspace_tokens(&paths).is_empty());
+        assert!(load_workspace_tokens(&paths).unwrap().is_empty());
 
         save_workspace_token(&paths, "team-a", "tok_alpha").unwrap();
         save_workspace_token(&paths, "team-b", "tok_beta").unwrap();
@@ -1441,12 +1432,12 @@ mod tests {
         let mode_after = fs::metadata(&tok_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode_after, 0o600);
 
-        let loaded = load_workspace_tokens(&paths);
+        let loaded = load_workspace_tokens(&paths).unwrap();
         assert_eq!(loaded.get("team-a").map(String::as_str), Some("tok_alpha_v2"));
         assert_eq!(loaded.get("team-b").map(String::as_str), Some("tok_beta"));
 
         remove_workspace_token(&paths, "team-a").unwrap();
-        let after_rm = load_workspace_tokens(&paths);
+        let after_rm = load_workspace_tokens(&paths).unwrap();
         assert!(!after_rm.contains_key("team-a"));
         assert_eq!(after_rm.get("team-b").map(String::as_str), Some("tok_beta"));
     }
@@ -1492,9 +1483,62 @@ mod tests {
         save_workspace_token(&paths, "team-c", "tok_gamma").unwrap();
         assert!(!fs::symlink_metadata(&tok_file).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_to_string(&decoy).unwrap(), "decoy = \"orig\"\n");
-        let loaded = load_workspace_tokens(&paths);
+        let loaded = load_workspace_tokens(&paths).unwrap();
         assert_eq!(loaded.get("team-c").map(String::as_str), Some("tok_gamma"));
         assert_eq!(loaded.get("decoy").map(String::as_str), Some("orig"));
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let (config, tokens) = (paths.config_dir.join("config.toml"), paths.workspace_tokens_file());
+        let ws = RemoteWorkspaceCfg { name: "eng".into(), url: "http://127.0.0.1:9".into(), ..Default::default() };
+        for broken in [&b"team-a = \"\xff\"\n"[..], b"team-a = \n"] {
+            fs::write(&config, broken).unwrap();
+            fs::write(&tokens, broken).unwrap();
+            assert!(Config::load(&paths).is_err() && load_workspace_tokens(&paths).is_err());
+            assert!(save_workspace_token(&paths, "eng", "tok").is_err() && remove_workspace_token(&paths, "eng").is_err());
+            assert!(save_remote_workspace(&paths, &ws).is_err() && remove_remote_workspace(&paths, "eng").is_err());
+            assert!(set_mouse(&paths, false).is_err());
+            let mut cfg = Config::default();
+            assert!(crate::settings::set_keybind(&paths, &mut cfg, KeyAction::ALL[0], Some("F9")).is_err());
+            assert_eq!((fs::read(&config).unwrap(), fs::read(&tokens).unwrap()), (broken.to_vec(), broken.to_vec()));
+        }
+        assert_eq!(fs::read_dir(&paths.config_dir).unwrap().count(), 2, "nothing else is left there");
+    }
+
+    #[test]
+    fn config_edits_keep_the_link_the_mode_and_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let (file, real) = (paths.config_dir.join("config.toml"), dir.path().join("frag.toml"));
+        fs::write(&real, "# mine\n[frag]\nmouse = true # on\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        let ws = RemoteWorkspaceCfg { name: "eng".into(), url: "http://127.0.0.1:9".into(), ..Default::default() };
+        let backups = || fs::read_dir(&paths.config_dir).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "config.toml").count();
+        save_remote_workspace(&paths, &ws).unwrap();
+        crate::settings::set_keybind(&paths, &mut Config::default(), KeyAction::ALL[0], Some("F9")).unwrap();
+        set_mouse(&paths, false).unwrap();
+        assert_eq!(backups(), 3);
+        // Nothing to change, nothing written.
+        set_mouse(&paths, false).unwrap();
+        remove_remote_workspace(&paths, "other").unwrap();
+        assert_eq!(backups(), 3);
+        assert_eq!(fs::read_link(&file).unwrap(), real);
+        assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        let text = fs::read_to_string(&real).unwrap();
+        assert!(text.starts_with("# mine\n") && text.contains("name = \"eng\"") && text.contains("mouse = false") && text.contains("F9"), "{text}");
+        // An edit by somebody else during ours wins.
+        let error = edit_config(&paths, |doc| { fs::write(&real, "# theirs\n")?; doc.remove("frag"); Ok(()) }).unwrap_err();
+        assert!(format!("{error:#}").contains("changed meanwhile"), "{error:#}");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "# theirs\n");
+        // A link to nothing is not a missing file.
+        fs::remove_file(&real).unwrap();
+        assert!(set_mouse(&paths, false).is_err() && file.is_symlink());
     }
 
     #[test]

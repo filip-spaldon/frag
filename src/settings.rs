@@ -570,22 +570,17 @@ pub fn set_keybind(paths: &Paths, cfg: &mut Config, action: KeyAction, spec: Opt
     if let Some(other) = cfg.keys.conflict(action, target) {
         bail!("key '{target}' is already bound to {}", other.title());
     }
-    let file = paths.config_dir.join("config.toml");
-    let text = fs::read_to_string(&file).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", file.display()))?;
-    if target == action.default_key() {
-        if let Some(t) = doc.get_mut("keys").and_then(|v| v.as_table_like_mut()) {
-            t.remove(action.toml_key());
+    crate::config::edit_config(paths, |doc| {
+        if target == action.default_key() {
+            if let Some(t) = doc.get_mut("keys").and_then(|v| v.as_table_like_mut()) {
+                t.remove(action.toml_key());
+            }
+        } else {
+            let sec = doc.entry("keys").or_insert(toml_edit::table());
+            sec.as_table_like_mut().context("`keys` is not a table")?.insert(action.toml_key(), toml_edit::value(target));
         }
-    } else {
-        let sec = doc.entry("keys").or_insert(toml_edit::table());
-        let t = sec.as_table_like_mut().with_context(|| format!("{}: `keys` is not a table", file.display()))?;
-        t.insert(action.toml_key(), toml_edit::value(target));
-    }
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&file, doc.to_string()).with_context(|| format!("writing {}", file.display()))?;
+        Ok(())
+    })?;
     cfg.keys.set(action, target.to_string());
     Ok(())
 }
@@ -598,7 +593,11 @@ pub fn ensure_file(paths: &Paths, path: &Path) -> Result<()> {
     if let Some(d) = path.parent() {
         fs::create_dir_all(d)?;
     }
-    fs::write(path, "").with_context(|| format!("writing {}", path.display()))
+    // Never over a file that is there after all.
+    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e).with_context(|| format!("writing {}", path.display())),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

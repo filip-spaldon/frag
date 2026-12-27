@@ -625,7 +625,7 @@ pub struct DeleteForm {
 
 impl DeleteForm {
     /// Some of what `enter` would move was never in sight.
-    pub fn unread(&self) -> bool { self.view.get().1 > 0 && !self.read.get() }
+    pub fn unread(&self) -> bool { !self.read.get() }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -1535,7 +1535,7 @@ impl App {
                 Err(e) => (Err(e), Ok(0)),
             });
         });
-        self.indexing = Some(Indexing { done, again: false, sync: None });
+        self.indexing = Some(Indexing { done, again: false, sync: None, nudge: false });
     }
 
     fn take_index(&mut self) {
@@ -1545,14 +1545,23 @@ impl App {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => (Err(anyhow::anyhow!("it ended without an answer")), Ok(0)),
         };
-        let Some(Indexing { again, sync, .. }) = self.indexing.take() else { return };
+        let Some(Indexing { again, sync, nudge, .. }) = self.indexing.take() else { return };
         if !again && self.msg.as_ref().is_some_and(|msg| msg.text == INDEXES) { self.msg = None; }
         self.indexed(done);
         if again {
             self.refresh_behind();
-            if let Some(indexing) = &mut self.indexing { indexing.sync = sync; }
-        } else if sync.is_some() {
-            self.request_sync(sync);
+            if let Some(indexing) = &mut self.indexing { (indexing.sync, indexing.nudge) = (sync, nudge); }
+            return;
+        }
+        if nudge { self.nudge_sync(); }
+        if sync.is_some() { self.request_sync(sync); }
+    }
+
+    /// The team sync reads what the index has: it waits for one that runs.
+    fn nudge_after_index(&mut self) {
+        match &mut self.indexing {
+            Some(indexing) => indexing.nudge = true,
+            None => self.nudge_sync(),
         }
     }
 
@@ -1581,6 +1590,7 @@ impl App {
     pub fn refresh_with_workspace_sync(&mut self) {
         self.info(INDEXES);
         self.refresh_behind();
+        self.nudge_after_index();
         let sync = (self.workspace != "personal").then(|| self.workspace.clone());
         if let Some(indexing) = &mut self.indexing {
             if sync.is_some() { indexing.sync = sync; }
@@ -1931,7 +1941,7 @@ impl App {
             self.forget(&host.id);
         }
         self.refresh_behind();
-        self.nudge_sync();
+        self.nudge_after_index();
         let row = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id).or_else(|| host.session.clone());
         if let Some(row) = row { self.bring_in_sight(&row); }
         let agent = host.agent.map_or("the program", |a| a.name());
@@ -2188,7 +2198,7 @@ impl App {
             // One that does not stop stays on the screen.
             self.leaving = None;
             self.error(e);
-        } else if left {
+        } else if left && self.after_stop.is_none() {
             self.info("stopped");
         }
         self.leave_now();
@@ -2212,7 +2222,8 @@ impl App {
         if self.crew_calls.under_way > 0 {
             return self.info(STILL_REACHING);
         }
-        if !self.stops.is_empty() {
+        // What waits for the stop can have a message.
+        if !self.stops.is_empty() || self.after_stop.is_some() {
             self.leaving = Some(Leave::Ask);
             return self.info("still stopping an agent; frag closes when that is done");
         }
@@ -4304,10 +4315,12 @@ pub(super) type Indexed = (Result<ingest::IngestReport>, Result<usize>);
 
 /// What `refresh_behind` waits for.
 pub(super) struct Indexing {
-    done: Receiver<Indexed>,
-    again: bool,
+    pub done: Receiver<Indexed>,
+    pub again: bool,
     /// The team workspace to sync then.
-    sync: Option<String>,
+    pub sync: Option<String>,
+    /// What a team shares may have changed.
+    pub nudge: bool,
 }
 
 const INDEXES: &str = "re-indexing…";

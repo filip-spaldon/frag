@@ -507,13 +507,77 @@ fn only_a_yes_turns_bypass_on() {
     bypass(&mut c);
     burst(&mut c, "\rno", Instant::now());
     c.told_nothing();
-    c.key(KeyCode::Esc);
     let Screen::Crew(window) = &mut c.f.app.screen else { panic!("no window") };
     window.input.clear();
     bypass(&mut c);
     c.f.app.on_paste("do it");
     c.key(KeyCode::Enter);
     assert_eq!(c.told(), Command::Message("do it".into()));
+}
+
+#[test]
+fn bypass_takes_only_an_enter_that_answers_the_question() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    c.see(120, 30);
+    let asked = |c: &mut Crew| render(&mut c.f.app, 120, 30).contains("the agents ask for nothing");
+    let bypass = |c: &mut Crew| {
+        while !asked(c) { c.key(KeyCode::BackTab); }
+        std::thread::sleep(Duration::from_millis(310));
+    };
+    // It waited since before the question stood there, which goes on.
+    bypass(&mut c);
+    burst(&mut c, "\r", Instant::now().checked_sub(Duration::from_millis(200)).unwrap());
+    assert!(asked(&mut c));
+    c.told_nothing();
+    // The enter of a text is a no, and sends nothing that stands in the line.
+    type_str(&mut c.f.app, "a draft");
+    bypass(&mut c);
+    burst(&mut c, "\rno", Instant::now());
+    assert!(!asked(&mut c));
+    assert_eq!(line(&c), "a draftno");
+    c.told_nothing();
+    if let Screen::Crew(window) = &mut c.f.app.screen { window.input.clear(); }
+    // Nor is any other enter a yes, or a paste that fails, or a click on the line.
+    clip(&mut c, Err(anyhow::anyhow!("no clipboard")));
+    for no in 0..3 {
+        type_str(&mut c.f.app, "draft");
+        bypass(&mut c);
+        match no {
+            0 => c.f.app.on_key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            1 => ctrl_v(&mut c),
+            _ => { let at = locate(&mut c.f.app, "draft"); click(&mut c.f.app, at); }
+        }
+        assert!(!asked(&mut c), "{no}");
+        c.told_nothing();
+        if let Screen::Crew(window) = &mut c.f.app.screen { window.input.clear(); }
+    }
+    bypass(&mut c);
+    burst(&mut c, "\r", Instant::now());
+    assert_eq!(c.told(), Command::Mode(Mode::Bypass));
+}
+
+/// Only then a key waits for the next one.
+#[test]
+fn a_key_is_held_back_only_where_it_could_answer() {
+    let mut c = crew();
+    c.see(120, 30);
+    assert!(!c.f.app.asks());
+    c.asks_for("executor", "cargo publish", true);
+    c.see(120, 30);
+    assert!(c.f.app.asks());
+    type_str(&mut c.f.app, "wait");
+    c.see(120, 30);
+    assert!(!c.f.app.asks());
+    if let Screen::Crew(window) = &mut c.f.app.screen { window.input.clear(); }
+    c.see(120, 30);
+    std::thread::sleep(Duration::from_millis(310));
+    c.press('3');
+    c.see(120, 30);
+    assert!(!c.f.app.asks(), "the reason is a text");
+    c.key(KeyCode::Esc);
+    while !c.see(120, 30).contains("the agents ask for nothing") { c.key(KeyCode::BackTab); }
+    assert!(c.f.app.asks());
 }
 
 #[test]
@@ -1859,6 +1923,8 @@ fn the_mode_changes_once_the_choice_rests() {
     assert_eq!(c.told(), Command::Mode(Mode::Ask));
     c.see(100, 30);
     for _ in 0..2 { next(&mut c); }
+    c.see(100, 30);
+    std::thread::sleep(Duration::from_millis(310));
     c.key(KeyCode::Enter);
     assert_eq!(c.told(), Command::Mode(Mode::Bypass));
 }
@@ -2073,6 +2139,7 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     let out = c.see(80, 24);
     assert!(out.contains("bypass: the agents ask for nothing"), "{out}");
     c.told_nothing();
+    std::thread::sleep(Duration::from_millis(210));
     c.key(KeyCode::Enter);
     assert_eq!(c.told(), Command::Mode(Mode::Bypass));
 

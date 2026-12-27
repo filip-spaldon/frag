@@ -1630,7 +1630,11 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     if let Some(form) = native {
         form.view.set((cap, max));
         if top == max && (cap > 0 || max == 0) { form.read.set(true); }
-        if max > 0 { place = Some(format!("{}–{} of {}{}", top + 1, top + cap, body.len(), if form.unread() { " · ↑↓ to the end, then enter" } else { " · ↑↓" })); }
+        place = match max {
+            0 => None,
+            _ if cap == 0 => Some("too short for the list".into()),
+            _ => Some(format!("{}–{} of {}{}", top + 1, top + cap, body.len(), if form.unread() { " · ↑↓ to the end, then enter" } else { " · ↑↓" })),
+        };
     }
     let mut doc = Document::default();
     let mut right = Document::default();

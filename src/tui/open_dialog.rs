@@ -66,8 +66,6 @@ pub struct CrewRow {
     roles: Vec<String>,
     /// The session has a crew: its state. `names` is then the one name.
     pub state: Option<&'static str>,
-    /// What the user was told, for example what bypass means. Another enter takes only this.
-    warned: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,8 +96,8 @@ pub struct OpenForm {
     /// Continue with what other agents did since.
     pub news: bool,
     pub error: Option<String>,
-    /// The agent the user was warned about, and of what. Another enter opens it.
-    warned: Option<(AgentKind, &'static str)>,
+    /// The agent the user was warned about, of what, and in which words. Another enter opens it while they stand there.
+    warned: Option<(AgentKind, String, String)>,
     /// The process that rests and ends first, and what the user was told about it. Another enter ends only this one, for this.
     ends: Option<(String, String)>,
     /// The screen is too short for every row: only the chosen one shows.
@@ -119,7 +117,6 @@ impl CrewRow {
             Ok(def) => (def.mode, roles_by_agent(&def)),
             Err(error) => (Mode::default(), vec![format!("{error:#}")]),
         };
-        self.warned = None;
     }
 
     /// The presets with the chosen one marked, and its roles. What has no room on the left or on the right is an `…`.
@@ -436,7 +433,7 @@ impl App {
         };
         let mut crew = CrewRow {
             names: session.and_then(|sid| self.crew_names.get(sid)).map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: Mode::default(),
-            roles: Vec::new(), state: session.and_then(|sid| self.crew_word(sid)), warned: None,
+            roles: Vec::new(), state: session.and_then(|sid| self.crew_word(sid)),
         };
         crew.take(&self.ctx.cfg);
         let sel = if crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
@@ -520,7 +517,7 @@ impl App {
                     KeyCode::Tab => f.focus = Focus::Message,
                     KeyCode::BackTab if f.on_crew() && f.crew.state.is_none() => {
                         let at = Mode::ALL.iter().position(|&mode| mode == f.crew.mode).unwrap_or(0);
-                        (f.crew.mode, f.crew.warned, f.error) = (Mode::ALL[(at + 1) % Mode::ALL.len()], None, None);
+                        (f.crew.mode, f.error) = (Mode::ALL[(at + 1) % Mode::ALL.len()], None);
                     }
                     KeyCode::Char('x') if f.has_news() => (f.news, f.error) = (!f.news, None),
                     KeyCode::Char(_) => f.error = Some(NO_TEXT_HERE.into()),
@@ -641,8 +638,9 @@ impl App {
             None if !bypass.is_empty() => Some(format!("{bypass}enter again to start")),
             None => None,
         };
-        if warning.is_some() && f.crew.warned != warning {
-            (f.crew.warned, f.error) = (warning.clone(), warning);
+        // Another enter is a yes only to what stands there.
+        if warning.is_some() && f.error != warning {
+            f.error = warning;
         } else {
             match self.open_folder(&f) {
                 Ok(cwd) => {
@@ -688,19 +686,20 @@ impl App {
         let tasks = crew.map(|sid| crate::crew::db::tasks(&self.ctx.store.conn, sid)).transpose()?.into_iter().flatten()
             .filter(|task| task.state == crate::crew::db::TaskState::Works).count();
         let mut warning = f.rows.iter().find(|r| r.working)
-            .map(|other| (other.agent.name(), format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name())));
+            .map(|other| (other.agent.name().to_owned(), format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name())));
         if tasks > 0 {
-            warning = Some(("tasks", format!("the crew pauses, and {} of it in the background {} · enter again to open {}",
+            warning = Some((format!("{tasks} tasks"), format!("the crew pauses, and {} of it in the background {} · enter again to open {}",
                 ui::plural(tasks, "task", "tasks"), if tasks == 1 { "ends" } else { "end" }, agent.name())));
         }
         // Outside herdr nobody can ask it whether its tab is still there.
         if warning.is_none() && self.herdr.is_none() && let Some(sid) = &f.session {
-            warning = running::tab_warning(&self.ctx.store, sid, agent)?.map(|w| ("tab", format!("{w} · enter again to open it here")));
+            warning = running::tab_warning(&self.ctx.store, sid, agent)?.map(|w| ("tab".into(), format!("{w} · enter again to open it here")));
         }
         if let Some((what, warning)) = warning
-            && f.warned != Some((agent, what))
+            && !f.warned.as_ref().is_some_and(|(warned, of, said)| (*warned, of) == (agent, &what) && f.error.as_ref() == Some(said))
         {
-            (f.warned, f.error) = (Some((agent, what)), Some(warning));
+            // Its words can tell a time, which goes on.
+            (f.warned, f.error) = (Some((agent, what, warning.clone())), Some(warning));
             return Ok(None);
         }
         Ok(Some(plan))

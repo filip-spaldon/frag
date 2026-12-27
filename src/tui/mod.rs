@@ -152,23 +152,53 @@ fn should_suspend(app: &App, key: event::KeyEvent) -> bool {
         && !crate::config::KeyAction::ALL.iter().any(|&a| app.ctx.cfg.keys.matches(a, key))
 }
 
+/// Where events come from.
+trait Source {
+    fn poll(&mut self, time: Duration) -> std::io::Result<bool>;
+    fn read(&mut self) -> std::io::Result<Event>;
+}
+
+struct Tty;
+
+impl Source for Tty {
+    fn poll(&mut self, time: Duration) -> std::io::Result<bool> { event::poll(time) }
+    fn read(&mut self) -> std::io::Result<Event> { event::read() }
+}
+
 /// Reads what the terminal sends, and knows how long it can have waited for that.
-struct Events {
+struct Events<S> {
+    source: S,
     held: Option<Event>,
     /// The last moment nothing waited. What was read since came after it.
     quiet: Instant,
 }
 
-impl Events {
+impl<S: Source> Events<S> {
+    fn new(source: S) -> Self { Events { source, held: None, quiet: Instant::now() } }
+
     fn wait(&mut self, time: Duration) -> Result<bool> {
-        if self.held.is_some() || event::poll(Duration::ZERO)? { return Ok(true); }
+        if self.held.is_some() || self.source.poll(Duration::ZERO)? { return Ok(true); }
+        let came = self.source.poll(time)?;
+        // Also when nothing came: until now nothing waited.
         self.quiet = Instant::now();
-        let came = event::poll(time)?;
-        if came { self.quiet = Instant::now(); }
         Ok(came)
     }
 
-    fn next(&mut self) -> Result<Event> { Ok(match self.held.take() { Some(event) => event, None => event::read()? }) }
+    fn next(&mut self) -> Result<Event> { Ok(match self.held.take() { Some(event) => event, None => self.source.read()? }) }
+
+    /// Adds the first key and those that come with it, where they can be a text (`text`) or an answer (`asks`).
+    /// Returns the moment since which the first can have waited: to look for more moves `quiet` on.
+    fn gather(&mut self, first: event::KeyEvent, keys: &mut Vec<event::KeyEvent>, began: Instant, text: bool, asks: bool) -> Result<Instant> {
+        let since = self.quiet;
+        keys.push(first);
+        while (text || asks) && let Some(gap) = paste::Bursts::gap(keys, began, asks) && self.wait(gap)? {
+            match self.next()? {
+                Event::Key(key) => keys.push(key),
+                other => { self.held = Some(other); break; }
+            }
+        }
+        Ok(since)
+    }
 }
 
 /// Does what keys that came together say. `began`: when the first was read. `since`: they are no older.
@@ -192,10 +222,11 @@ fn type_keys(app: &mut App, keys: Vec<event::KeyEvent>, bursts: &mut paste::Burs
 fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous: libc::sighandler_t) -> Result<()> {
     let colors::Startup { mut keys, mut late } = startup;
     // Start the window after indexing, since replies may already be queued on stdin.
-    let expires = Instant::now() + Duration::from_secs(2);
+    let start = Instant::now();
+    let expires = start + Duration::from_secs(2);
     let mut captured = false;
-    let (mut bursts, mut began) = (paste::Bursts::default(), Instant::now());
-    let mut events = Events { held: None, quiet: began };
+    let (mut bursts, mut began) = (paste::Bursts::default(), start);
+    let (mut events, mut since) = (Events::new(Tty), start);
     while !app.quit {
         if SUSPEND.swap(false, Ordering::Relaxed) {
             app.mouse.reset();
@@ -253,6 +284,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
         }
         if late.is_some() && Instant::now() >= expires && let Some(filter) = late.take() {
             filter.expire(&mut keys);
+            since = start;
         }
         let moves = app.moves();
         let mut wait = Duration::from_millis(if animating { 33 } else if moves { crew_motion::STEP } else { 500 });
@@ -272,14 +304,10 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
                             if filter.feed(key, &mut keys) {
                                 late = None;
                             }
+                            // Others were held back until now.
+                            since = if keys[..] == [key] { events.quiet } else { start };
                         } else {
-                            keys.push(key);
-                            while (app.takes_text() || app.asks()) && let Some(gap) = paste::Bursts::gap(&keys, began, app.asks()) && events.wait(gap)? {
-                                match events.next()? {
-                                    Event::Key(key) => keys.push(key),
-                                    other => { events.held = Some(other); break; }
-                                }
-                            }
+                            since = events.gather(key, &mut keys, began, app.takes_text(), app.asks())?;
                         }
                         // The parts of a late reply come in one burst.
                         if late.is_none() || !keys.is_empty() || !events.wait(Duration::ZERO)? { break; }
@@ -303,7 +331,53 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
                 }
             }
         }
-        if !keys.is_empty() { type_keys(app, std::mem::take(&mut keys), &mut bursts, began, events.quiet); }
+        if !keys.is_empty() { type_keys(app, std::mem::take(&mut keys), &mut bursts, began, since); }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod events_tests {
+    use super::*;
+
+    /// Keys, and when the terminal sends them.
+    struct Script(std::collections::VecDeque<(Instant, char)>);
+
+    impl Source for Script {
+        fn poll(&mut self, time: Duration) -> std::io::Result<bool> {
+            let until = Instant::now() + time;
+            let next = self.0.front().map(|(at, _)| *at);
+            std::thread::sleep(next.map_or(until, |at| at.min(until)).saturating_duration_since(Instant::now()));
+            Ok(next.is_some_and(|at| at <= Instant::now()))
+        }
+        fn read(&mut self) -> std::io::Result<Event> { Ok(Event::Key(event::KeyCode::Char(self.0.pop_front().unwrap().1).into())) }
+    }
+
+    fn one(after: u64) -> (Events<Script>, Instant) {
+        let start = Instant::now();
+        (Events::new(Script([(start + Duration::from_millis(after), '1')].into())), start)
+    }
+
+    #[test]
+    fn a_key_that_waited_does_not_get_younger_by_the_look_for_more() {
+        let (mut events, start) = one(200);
+        assert!(!events.wait(Duration::ZERO).unwrap());
+        // The window works, and the key waits.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(events.wait(Duration::from_secs(1)).unwrap());
+        let Event::Key(key) = events.next().unwrap() else { panic!("no key") };
+        let mut keys = Vec::new();
+        let since = events.gather(key, &mut keys, Instant::now(), true, true).unwrap();
+        assert!(keys.len() == 1 && since < start + Duration::from_millis(200), "{:?}", since - start);
+        assert!(events.quiet >= start + Duration::from_millis(300), "it did look for more");
+    }
+
+    #[test]
+    fn a_wait_in_which_nothing_came_makes_the_next_key_younger() {
+        let (mut events, start) = one(400);
+        assert!(!events.wait(Duration::from_millis(100)).unwrap());
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(events.wait(Duration::from_secs(1)).unwrap());
+        assert!(events.quiet >= start + Duration::from_millis(100), "{:?}", events.quiet - start);
+    }
 }

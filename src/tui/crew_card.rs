@@ -41,7 +41,7 @@ impl Seen {
     }
 
     /// Whether the user could read the card when the key came, at `pressed`.
-    fn ready(&self, id: i64, pressed: Instant) -> bool { self.card.is_some_and(|(shown, since)| shown == id && pressed.saturating_duration_since(since) >= TOO_SOON) }
+    pub fn ready(&self, id: i64, pressed: Instant) -> bool { self.card.is_some_and(|(shown, since)| shown == id && pressed.saturating_duration_since(since) >= TOO_SOON) }
 }
 
 pub(super) enum Answer {

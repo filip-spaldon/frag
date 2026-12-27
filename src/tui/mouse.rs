@@ -299,6 +299,8 @@ impl App {
             MouseEventKind::ScrollRight => KeyCode::Right,
             _ => KeyCode::Down,
         };
+        // A click is no yes to bypass, whatever it is on. A key it stands for speaks for itself.
+        if !matches!(target, Target::Status | Target::Wheel | Target::Key(_)) && let Screen::Crew(window) = &mut self.screen { window.no_bypass(); }
         match target {
             Target::Status => {}
             Target::Help => self.dialog = Some(Dialog::Help),

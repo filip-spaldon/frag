@@ -3832,6 +3832,14 @@ fn an_index_run_holds_no_key_up() {
     // The one that runs may be past what changed since: one more follows.
     f.app.on_key(ch('R'));
     assert!(f.app.tick(), "it says that it works");
+    // The team sync would else come before the turns it is for.
+    let waits = |f: &Fx| f.app.indexing.as_ref().is_some_and(|indexing| indexing.nudge);
+    assert!(waits(&f));
+    f.app.indexing.as_mut().unwrap().nudge = false;
+    let host = crate::running::tests::info("h9", None, AgentKind::Claude, &folder);
+    f.app.came_back(&host, Ok(crate::host::AttachEnd::Detached));
+    assert!(waits(&f));
+    f.app.on_key(ch('R'));
     assert!(render(&mut f.app, 120, 30).contains("re-indexing…"), "{:?}", f.app.msg.as_ref().map(|msg| &msg.text));
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     native_turn(&paths, AgentKind::Claude, CLAUDE, &folder, "fix the heron bug", "Fixed in lexer.rs.");
@@ -3891,9 +3899,13 @@ fn a_delete_needs_its_whole_list_in_sight() {
         // As with many transcripts.
         for n in 0..30 { form.warning.insert(1, format!("  [codex] /sessions/rollout-{n}.jsonl")); }
         type_str(&mut f.app, "yes");
+        // Nothing of it was drawn yet.
+        f.app.on_key(code(KeyCode::Enter));
+        assert!(f.app.dialog.is_some() && files.iter().all(|file| file.exists()), "{w}x{h}");
+        let none = render(&mut f.app, w, 4);
+        assert!(none.contains("too short for the list") && !none.contains(" of "), "{none}");
         let first = render(&mut f.app, w, h);
         assert!(first.contains("Type yes to confirm: yes") && first.contains("to the end, then enter"), "{w}x{h}:\n{first}");
-        if std::env::var_os("SHOW").is_some() { println!("{first}"); }
         f.app.on_key(code(KeyCode::Enter));
         assert!(f.app.dialog.is_some() && files.iter().all(|file| file.exists()), "{w}x{h}");
         let mut seen = first;
@@ -3903,7 +3915,6 @@ fn a_delete_needs_its_whole_list_in_sight() {
         }
         for n in 0..30 { assert!(seen.contains(&format!("rollout-{n}.jsonl")), "{w}x{h} misses {n}"); }
         let last = render(&mut f.app, w, h);
-        if std::env::var_os("SHOW").is_some() { println!("{last}"); }
         assert!(last.contains("Purging is irreversible") && !last.contains("then enter"), "{w}x{h}:\n{last}");
         // Back up in the list it still counts as read.
         f.app.on_key(code(KeyCode::Up));
@@ -4221,6 +4232,32 @@ fn a_crew_beside_an_agent_that_works_still_says_what_bypass_means() {
     f.app.on_key(code(KeyCode::Enter));
     let out = render(&mut f.app, 120, 30);
     assert!(out.contains("bypass: the agents ask for nothing · Agy is working"), "{out}");
+    // What does not stand there any more is no question: the next enter asks it again.
+    f.app.on_key(code(KeyCode::Tab));
+    type_str(&mut f.app, "go");
+    assert!(!render(&mut f.app, 120, 30).contains("ask for nothing"));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none() && render(&mut f.app, 120, 30).contains("ask for nothing"));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.pending, Some(Pending::NewCrew(_))));
+}
+
+#[test]
+fn an_agent_beside_one_that_works_asks_again_once_the_warning_is_gone() {
+    let (mut f, sid, folder) = login_flow();
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Agy, &folder, RunState::Works);
+    f.app.open_dialog(Some(&sid));
+    if let Some(Dialog::Open(form)) = &mut f.app.dialog { form.focus_row(1); }
+    let asks = |f: &mut Fx| {
+        f.app.on_key(code(KeyCode::Enter));
+        assert!(f.app.pending.is_none() && render(&mut f.app, 120, 30).contains("Agy is working in this session"), "{}", render(&mut f.app, 120, 30));
+    };
+    asks(&mut f);
+    f.app.on_key(code(KeyCode::Tab));
+    type_str(&mut f.app, "go");
+    asks(&mut f);
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(planned(&f.app).agent, AgentKind::Codex);
 }
 
 /// The state stands behind the title, which keeps the most of the room.
@@ -4824,6 +4861,7 @@ fn a_delete_in_herdr_asks_it_again_before_anything_moves() {
     }
     let Some(Dialog::Delete(form)) = &f.app.dialog else { panic!("no delete dialog") };
     let files: Vec<_> = form.files.iter().map(|file| file.path.clone()).collect();
+    render(&mut f.app, 120, 30);
     // A tab took the session while the question was open; the list frag holds does not show it.
     stub.list(&[(7, "", "working", Some("019f0000-0000-7000-8000-0000000000c1"))]);
     f.app.on_key(code(KeyCode::Enter));
@@ -5273,6 +5311,32 @@ fn an_agent_starts_again_also_from_the_details() {
     f.app.on_key(code(KeyCode::Enter));
     settle_with(&mut f, child);
     assert_eq!(planned(&f.app).agent, AgentKind::Agy);
+}
+
+/// All has stopped, but what it wrote last is still being indexed.
+#[test]
+fn a_quit_before_the_index_is_done_brings_the_message_back() {
+    let (mut f, sid, folder) = login_flow();
+    let mut child = sleeper(&mut f, "h1", &sid, AgentKind::Agy, &folder);
+    f.app.on_key(code(KeyCode::Enter));
+    asks_agy_to_go_on(&mut f);
+    f.app.on_key(code(KeyCode::Enter));
+    let (tx, done) = std::sync::mpsc::channel();
+    f.app.indexing = Some(super::app::Indexing { done, again: false, sync: None, nudge: false });
+    let reaper = std::thread::spawn(move || child.wait());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while f.app.state_word(&sid) == "stopping" {
+        assert!(std::time::Instant::now() < end, "it does not stop");
+        f.app.tick();
+    }
+    reaper.join().unwrap().unwrap();
+    assert!(f.app.msg.as_ref().is_none_or(|msg| msg.text != "stopped"));
+    f.app.on_key(ch('q'));
+    assert!(!f.app.quit);
+    tx.send((Ok(Default::default()), Ok(0))).unwrap();
+    f.app.tick();
+    let Some(Dialog::Open(form)) = &f.app.dialog else { panic!("the message is lost") };
+    assert!(form.message.text() == "go" && !f.app.quit && f.app.pending.is_none());
 }
 
 #[test]

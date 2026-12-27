@@ -112,6 +112,8 @@ pub struct CrewWindow {
     rows: usize,
     height: usize,
     card: crew_card::Seen,
+    /// The same for the question whether bypass is meant.
+    bypass: crew_card::Seen,
     rows_made: crew_talk::Cache,
     /// The turns whose line "How it went" is unfolded, by their id.
     unfolded: BTreeSet<i64>,
@@ -300,7 +302,12 @@ impl CrewWindow {
     fn confirms(&self) -> bool { matches!(self.mode, Some((Mode::Bypass, _))) }
 
     /// Bypass is only taken with a yes: whatever else the user does is a no.
-    fn no_bypass(&mut self) { if self.confirms() { self.mode = None; } }
+    pub(super) fn no_bypass(&mut self) { if self.confirms() { self.mode = None; } }
+
+    fn ask_bypass(&mut self) {
+        self.mode = Some((Mode::Bypass, Instant::now()));
+        self.bypass.shows(None);
+    }
 
     /// What a digit says to the card with this number. Only the one the user has seen for a moment gets an answer.
     fn answer(&self, id: i64, digit: char, press: Press) -> Option<Answer> {
@@ -681,7 +688,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), bypass: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: Default::default(), _shown: shown,
             };
             window.read(store, self.hosts.as_deref())?;
@@ -987,10 +994,18 @@ impl App {
     }
 
     /// Whether one key can answer a question now.
-    pub(super) fn asks(&self) -> bool { self.dialog.is_none() && matches!(&self.screen, Screen::Crew(window) if window.card.id().is_some()) }
+    pub(super) fn asks(&self) -> bool {
+        self.dialog.is_none() && matches!(&self.screen, Screen::Crew(window) if window.confirms()
+            || window.card.id().is_some() && window.refusing.is_none() && window.mode.is_none() && window.input.text().is_empty())
+    }
 
     /// The screen shows something else: no card is in sight.
-    pub(super) fn hide_card(&mut self) { if let Screen::Crew(window) = &mut self.screen { window.shows(None); } }
+    pub(super) fn hide_card(&mut self) {
+        if let Screen::Crew(window) = &mut self.screen {
+            window.shows(None);
+            window.bypass.shows(None);
+        }
+    }
 
     pub(super) fn crew_paste(&mut self, text: &str) {
         let Screen::Crew(window) = &mut self.screen else { return };
@@ -1146,7 +1161,7 @@ impl App {
             }
             Ok(Resolved::Runner(Command::Mode(Mode::Bypass))) => {
                 window.clear_line();
-                window.mode = Some((Mode::Bypass, Instant::now()));
+                window.ask_bypass();
             }
             Ok(Resolved::Runner(command)) => {
                 window.clear_line();
@@ -1345,7 +1360,7 @@ impl App {
                     let chosen = Mode::ALL[at];
                     window.mode_picker = None;
                     if chosen == Mode::Bypass {
-                        window.mode = Some((Mode::Bypass, Instant::now()));
+                        window.ask_bypass();
                     } else {
                         self.send_crew(Some(Command::Mode(chosen)));
                     }
@@ -1354,16 +1369,28 @@ impl App {
             }
             return;
         }
-        if k.code == KeyCode::Char('v') && k.modifiers == KeyModifiers::CONTROL { return self.paste_clipboard(); }
+        if k.code == KeyCode::Char('v') && k.modifiers == KeyModifiers::CONTROL {
+            window.no_bypass();
+            return self.paste_clipboard();
+        }
         if k.code == KeyCode::BackTab {
             let at = Mode::ALL.iter().position(|mode| *mode == window.current_mode()).unwrap_or(0);
-            window.mode = Some((Mode::ALL[(at + 1) % Mode::ALL.len()], Instant::now()));
+            match Mode::ALL[(at + 1) % Mode::ALL.len()] {
+                Mode::Bypass => window.ask_bypass(),
+                mode => window.mode = Some((mode, Instant::now())),
+            }
             return;
         }
         if let Some((mode, _)) = window.mode {
             match k.code {
-                // An enter of a text is no yes.
-                KeyCode::Enter if mode != Mode::Bypass || self.press.alone => {
+                KeyCode::Enter if mode == Mode::Bypass && k.modifiers.is_empty() => {
+                    // One that was pressed before the user could read the question says nothing. One of a text is a no.
+                    if self.press.alone && !window.bypass.ready(0, self.press.since.unwrap_or_else(Instant::now)) { return; }
+                    window.mode = None;
+                    if self.press.alone { self.send_crew(Some(Command::Mode(mode))); }
+                    return;
+                }
+                KeyCode::Enter if mode != Mode::Bypass => {
                     window.mode = None;
                     return self.send_crew(Some(Command::Mode(mode)));
                 }
@@ -1509,7 +1536,6 @@ impl App {
     /// for a task, which `x` can stop. `double`: the second of two quick ones.
     pub(super) fn click_crew(&mut self, at: usize, double: bool) {
         let Screen::Crew(window) = &mut self.screen else { return };
-        window.no_bypass();
         let end = window.end();
         // It opens what was clicked and nothing else: an enter would mean what waits for one.
         let enter = KeyEvent::from(KeyCode::Enter);
@@ -1581,6 +1607,7 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     mouse::hit(body, Target::Wheel);
     let card = window.asks().map(|(id, ..)| *id).filter(|_| free && window.shows_cards());
     window.shows(card);
+    window.bypass.shows((free && matches!(window.page, Page::Talk) && window.confirms()).then_some(0));
     // Some air above the keys.
     let body = if matches!(window.page, Page::Talk) || body.height < AIR { body } else { Rect { height: body.height - 1, ..body } };
     match &window.page {

@@ -89,7 +89,7 @@ fn move_file(from: &Path, to: &Path) -> Result<Moved> {
 /// An error means that nothing is at `to`.
 fn finish_move(from: &Path, to: &Path, renamed: std::io::Result<()>) -> Result<Moved> {
     match renamed {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) || crate::fs_safe::unsupported(&e) => {}
         result => return result.map(|()| Moved::Whole).with_context(|| format!("moving {} to {}", from.display(), to.display())),
     }
     use std::os::unix::fs::OpenOptionsExt;
@@ -114,7 +114,7 @@ fn copy_and_remove(from: &Path, to: &Path, mut input: impl std::io::Read, source
     // The destination may also lack exclusive rename. Publish the completed copy
     // with an exclusive link, or create a fresh file on volumes without links.
     match fs::hard_link(tmp.path(), to) {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) || crate::fs_safe::unsupported(&e) => {
             use std::io::Seek;
             tmp.as_file_mut().rewind()?;
             copy_without_links(tmp.as_file_mut(), to)?;
@@ -211,14 +211,14 @@ pub fn restore_dir(paths: &Paths, dir: &Path) -> Result<Restored> {
     let mut left = Vec::new();
     for e in m.entries {
         let Ok(stored) = fs::symlink_metadata(&e.stored) else { continue };
-        let ours = e.stored.parent() == Some(dir) && stored.is_file();
-        if ours && fs::symlink_metadata(&e.original).is_ok() {
-            r.kept.push(e.original.clone());
+        let ours = e.stored.parent() == Some(dir) && stored.is_file() && e.stored.file_name() != Some("manifest.json".as_ref());
+        if !ours || !crate::homes::takes_transcript(paths, &e.original) {
+            r.refused.push(Entry { original: e.original.clone(), stored: e.stored.clone() });
             left.push(e);
             continue;
         }
-        if !ours || !crate::homes::takes_transcript(paths, &e.original) {
-            r.refused.push(Entry { original: e.original.clone(), stored: e.stored.clone() });
+        if fs::symlink_metadata(&e.original).is_ok() {
+            r.kept.push(e.original.clone());
             left.push(e);
             continue;
         }
@@ -441,6 +441,23 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_names_no_other_file_as_taken_and_not_itself() {
+        let (d, paths, projects, trash) = places();
+        fs::create_dir_all(&trash).unwrap();
+        let settings = d.path().join(".claude/settings.json");
+        fs::write(&settings, "{}").unwrap();
+        fs::write(trash.join("1-x"), "session").unwrap();
+        let bad = vec![
+            Entry { original: settings.clone(), stored: trash.join("1-x") },
+            Entry { original: projects.join("m.jsonl"), stored: trash.join("manifest.json") },
+        ];
+        write_manifest(&trash, &Manifest { entries: bad }).unwrap();
+        let r = restore_dir(&paths, &trash).unwrap();
+        assert_eq!((r.moved, r.kept, r.refused.iter().map(|e| e.original.clone()).collect()), (0, vec![], vec![settings, projects.join("m.jsonl")]));
+        assert!(trash.join("manifest.json").exists() && !projects.join("m.jsonl").exists());
+    }
+
+    #[test]
     fn a_file_that_changed_during_the_question_stays() {
         use crate::model::SegmentMeta;
         use crate::store::SegmentUpsert;
@@ -492,7 +509,7 @@ mod tests {
 
     #[test]
     fn move_copies_exclusively_when_rename_is_unavailable() -> Result<()> {
-        for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::EXDEV] {
+        for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOTSUP, libc::EXDEV] {
             let d = tempfile::tempdir()?;
             let src = d.path().join("session");
             let dest = d.path().join("stored");

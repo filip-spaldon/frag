@@ -500,7 +500,7 @@ pub fn attach(segment: String, session: String) -> Result<()> {
     };
     let hosts = host::dir_of(&ctx.paths.data_dir)?;
     running::move_segment(&ctx.store, &ctx.paths, &seg, &sid,
-        |from| running::before_move(&ctx.store, from, Some(&hosts), Herdr::current().as_ref(), crate::model::now_ms()))?;
+        |sids| running::before_move(&ctx.store, sids, Some(&hosts), Herdr::current().as_ref(), crate::model::now_ms()))?;
     println!("attached {seg} to {}", short(&sid));
     Ok(())
 }
@@ -563,7 +563,7 @@ pub fn rm(session: String, native: bool) -> Result<()> {
         bail!("aborted; nothing was changed");
     }
     let n = trash::trash_native(&ctx.store, &ctx.paths, &sid, &files,
-        || running::before_move(&ctx.store, &sid, Some(&hosts), herdr.as_ref(), asked_at))?;
+        || running::before_move(&ctx.store, &[&sid], Some(&hosts), herdr.as_ref(), asked_at))?;
     println!("{} -> trashed, {n} transcript file(s) moved", short(&sid));
     Ok(())
 }

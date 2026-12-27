@@ -4871,6 +4871,40 @@ fn a_delete_in_herdr_asks_it_again_before_anything_moves() {
 }
 
 #[test]
+fn a_move_waits_for_herdr_beside_the_window() {
+    let (mut f, _, folder) = login_flow();
+    f.app.ctx.store = Store::open(&f.app.ctx.paths.db).unwrap();
+    let stub = crate::herdr::tests::Stub::new();
+    let sid = crate::running::tests::native(&f.app.ctx.store, AgentKind::Claude, "one", &folder, 100);
+    let target = f.app.ctx.store.create_session("target", "/w", "frag").unwrap();
+    let segment = f.app.ctx.store.session_segments(&sid).unwrap().remove(0);
+    f.app.herdr = Some(stub.herdr());
+    f.app.list_tabs();
+    f.app.settle();
+    let move_it = |f: &mut Fx| {
+        let targets = vec![f.app.ctx.store.session(&target).unwrap()];
+        f.app.dialog = Some(Dialog::Pick(PickForm { stage: PickStage::Target, segs: vec![segment.clone()], seg_sel: 0, targets, sel: 0 }));
+        let started = std::time::Instant::now();
+        f.app.on_key(code(KeyCode::Enter));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1) && f.app.msg.as_ref().unwrap().text == "moving…");
+        f.app.settle();
+        f.app.ctx.store.segment(&segment.id).unwrap().unwrap().session_id
+    };
+    // A tab took it since herdr was last asked.
+    let native = segment.id.split_once(':').unwrap().1;
+    stub.answer("agent.list.sleep", "2");
+    stub.list(&[(7, "", "working", Some(native))]);
+    assert_eq!(move_it(&mut f), Some(sid));
+    assert!(f.app.msg.as_ref().unwrap().text.contains("still runs this session"));
+    stub.answer("agent.list.sleep", "0");
+    stub.list(&[]);
+    f.app.list_tabs();
+    f.app.settle();
+    assert_eq!(move_it(&mut f), Some(target.clone()));
+    assert!(f.app.msg.as_ref().unwrap().text.starts_with("attached "));
+}
+
+#[test]
 fn quit_marks_what_k_pauses() {
     let (mut f, sid, folder) = login_flow();
     // A host that ignores the stop: a child of the test, never the test's own process.

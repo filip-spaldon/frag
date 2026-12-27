@@ -207,10 +207,15 @@ pub fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+/// Whether the file system lacks the call. macOS says ENOTSUP, which on Linux is the same number as EOPNOTSUPP.
+pub fn unsupported(error: &std::io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&code))
+}
+
 /// [`rename_exclusive`] inside one folder, also on a volume that has none.
 pub fn publish_new(from: &Path, to: &Path) -> std::io::Result<()> {
     match rename_exclusive(from, to) {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {
+        Err(e) if unsupported(&e) => {
             fs::hard_link(from, to)?;
             fs::remove_file(from)
         }

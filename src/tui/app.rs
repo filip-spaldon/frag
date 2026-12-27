@@ -8,7 +8,7 @@ use crate::open::{self, Launched, OpenPlan};
 use crate::herdr::PaneAgent;
 use super::open_dialog::OpenForm;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
-use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
+use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Store, Visibility};
 use crate::trash;
 use crate::config::{AccessRole, Config, KeyAction, Paths, format_key_event};
 use crate::crew;
@@ -1034,6 +1034,8 @@ pub(super) enum HerdrNews {
     Told,
     /// Which tabs have the label they were to get: the pane, the label, and whether it is there now.
     Labelled(Vec<(String, String, anyhow::Result<bool>)>),
+    /// A segment went to another session, or not.
+    Moved(anyhow::Result<String>),
     /// herdr-app shows an agent or a crew, called so, in its tab.
     Shown(String),
     /// It does not: this window shows it.
@@ -1827,6 +1829,7 @@ impl App {
             }
             HerdrNews::Crew(_, Ok(())) => self.info("the crew is in its herdr tab"),
             HerdrNews::Told => {}
+            HerdrNews::Moved(moved) => self.segment_moved(moved),
             HerdrNews::Labelled(tabs) => for (pane, label, has) in tabs {
                 let entry = self.calls.labels.entry(pane).or_default();
                 match has {
@@ -1853,6 +1856,14 @@ impl App {
                 if self.is_busy() { self.info(format!("the crew {READY}")); } else { self.show_crew(&session, false); }
             }
         }
+    }
+
+    fn segment_moved(&mut self, moved: anyhow::Result<String>) {
+        match moved {
+            Ok(moved) => self.info(moved),
+            Err(e) => self.error(format!("{e:#}")),
+        }
+        self.reload();
     }
 
     /// Keys that are meant for a dialog, a search or a crew would go to what opens now, or a start would be lost.
@@ -3292,7 +3303,7 @@ impl App {
                     Ok(())
                 }).and_then(|()| if f.native {
                     trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files, || running::before_move(
-                        &self.ctx.store, &f.sid, self.hosts.as_deref(), self.herdr.as_ref(), self.calls.tabs.asked_at))
+                        &self.ctx.store, &[&f.sid], self.hosts.as_deref(), self.herdr.as_ref(), self.calls.tabs.asked_at))
                         .map(|n| format!("trashed, {n} transcript file(s) moved"))
                 } else {
                     running::refuse(&self.running, &f.sid)
@@ -3308,13 +3319,20 @@ impl App {
             Dialog::Pick(f) => {
                 let seg = &f.segs[f.seg_sel.min(f.segs.len() - 1)];
                 let target = &f.targets[f.sel.min(f.targets.len() - 1)];
-                let moved = self.ask_running().and_then(|_| running::move_segment(&self.ctx.store, &self.ctx.paths, &seg.id, &target.id, |from|
-                    running::before_move(&self.ctx.store, from, self.hosts.as_deref(), self.herdr.as_ref(), self.calls.tabs.asked_at)));
-                match moved {
-                    Ok(()) => self.info(format!("attached {} to {}", seg.id, cli::short(&target.id))),
-                    Err(e) => self.error(format!("{e:#}")),
+                let (segment, target, paths, hosts, asked_at) =
+                    (seg.id.clone(), target.id.clone(), self.ctx.paths.clone(), self.hosts.clone(), self.calls.tabs.asked_at);
+                let go = move |store: &Store, herdr: Option<&Herdr>| running::move_segment(store, &paths, &segment, &target, |sids|
+                    running::before_move(store, sids, hosts.as_deref(), herdr, asked_at)).map(|()| format!("attached {segment} to {}", cli::short(&target)));
+                match self.ask_running() {
+                    Err(e) => self.segment_moved(Err(e)),
+                    // herdr is asked first, and may take its time.
+                    Ok(_) if self.herdr.is_some() => {
+                        self.info("moving…");
+                        let db = self.ctx.paths.db.clone();
+                        self.call_herdr(move |herdr| HerdrNews::Moved(Store::open(&db).and_then(|store| go(&store, Some(herdr)))));
+                    }
+                    Ok(_) => { let moved = go(&self.ctx.store, None); self.segment_moved(moved) }
                 }
-                self.reload();
             }
             Dialog::Open(_) | Dialog::Help | Dialog::ShareNotice(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::Setup(_)
                 | Dialog::Stop(_) | Dialog::Quit(_) => {}

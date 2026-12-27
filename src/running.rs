@@ -285,11 +285,11 @@ pub fn refuse_unseen(store: &Store, session: &str, asked_at: i64) -> Result<()> 
     Ok(())
 }
 
-/// What runs now, with herdr asked at this moment: for a move of the session's files, under its
+/// What runs now, with herdr asked at this moment: for a move of files of these sessions, under their
 /// start locks. A tab frag opened since `asked_at` counts even when herdr does not list it yet.
-pub fn before_move(store: &Store, session: &str, hosts: Option<&Path>, herdr: Option<&Herdr>, asked_at: i64) -> Result<Vec<Running>> {
+pub fn before_move(store: &Store, sessions: &[&str], hosts: Option<&Path>, herdr: Option<&Herdr>, asked_at: i64) -> Result<Vec<Running>> {
     let tabs = herdr.map(|herdr| {
-        refuse_unseen(store, session, asked_at)?;
+        sessions.iter().try_for_each(|session| refuse_unseen(store, session, asked_at))?;
         let asked_at = now_ms();
         anyhow::Ok(Tabs { list: herdr.agents()?, asked_at })
     }).transpose()?;
@@ -494,20 +494,26 @@ pub fn refuse_native(store: &Store, running: &[Running], agent: AgentKind, nativ
 
 /// Moves a segment to another session, unless its agent runs it: a host keeps the session it was started
 /// with, so everything that asks for the new one would miss it. `running` is asked under the start locks.
-pub fn move_segment(store: &Store, paths: &Paths, segment: &str, target: &str, running: impl FnOnce(&str) -> Result<Vec<Running>>) -> Result<()> {
+pub fn move_segment(store: &Store, paths: &Paths, segment: &str, target: &str, running: impl FnOnce(&[&str]) -> Result<Vec<Running>>) -> Result<()> {
     let found = store.segment(segment)?.context("unknown segment")?;
     let native = segment.split_once(':').map_or("", |(_, native)| native);
     let from = found.session_id.filter(|from| from != target);
     let _starts = from.as_deref().into_iter().chain([target])
         .map(|sid| ActiveSessionLock::try_acquire_start(paths, sid, found.agent))
         .collect::<Result<Vec<_>>>().context("an agent is starting in one of these sessions")?;
-    if let Some(from) = from {
-        let running = running(&from)?;
-        refuse_native(store, &running, found.agent, native)?;
-        if launch::running_agents(paths, &from).contains(&found.agent) {
+    let both: Vec<&str> = from.as_deref().into_iter().chain([target]).collect();
+    let mut running = running(&both)?;
+    refuse_native(store, &running, found.agent, native)?;
+    running.retain(|r| r.crew.is_some() || r.agent == found.agent);
+    for sid in both {
+        refuse(&running, sid)?;
+        if launch::running_agents(paths, sid).contains(&found.agent) {
             bail!("{} still runs this session; stop it first", found.agent.name());
         }
-        refuse(&running.into_iter().filter(|r| r.crew.is_some() || r.agent == found.agent).collect::<Vec<_>>(), &from)?;
+        // Only a crew holds the session itself, whatever its Coordinator is.
+        if launch::is_session_active(paths, sid) {
+            bail!("a crew still runs this session; stop it first");
+        }
     }
     store.attach_segment(segment, target)
 }
@@ -541,7 +547,7 @@ pub(crate) mod tests {
         }).unwrap();
     }
 
-    fn native(store: &Store, agent: AgentKind, id: &str, cwd: &Path, started_at: i64) -> String {
+    pub(crate) fn native(store: &Store, agent: AgentKind, id: &str, cwd: &Path, started_at: i64) -> String {
         let meta = SegmentMeta { started_at: Some(started_at), ..Default::default() };
         let segment = store.upsert_segment(&SegmentUpsert {
             agent, native_id: id, transcript_path: id, cwd: &cwd.to_string_lossy(), meta: &meta,
@@ -565,7 +571,7 @@ pub(crate) mod tests {
         let store = Store::open_in_memory().unwrap();
         let from = native(&store, AgentKind::Claude, "live", tmp.path(), 100);
         let target = store.create_session("target", "/w", "frag").unwrap();
-        let go = || move_segment(&store, &paths, "claude:live", &target, |sid| before_move(&store, sid, Some(&hosts), None, 0));
+        let go = || move_segment(&store, &paths, "claude:live", &target, |sids| before_move(&store, sids, Some(&hosts), None, 0));
         put(&hosts, &info("h1", Some(&from), AgentKind::Claude, tmp.path()));
         assert_eq!(go().unwrap_err().to_string(), "Claude still runs this session; stop it first");
         std::fs::remove_file(hosts.join("h1.json")).unwrap();
@@ -590,6 +596,32 @@ pub(crate) mod tests {
             let err = crate::trash::trash_native(&store, &paths, &target, &shown, || Ok(running)).unwrap_err();
             assert_eq!(err.to_string(), "Claude still runs this session; stop it first");
         }
+    }
+
+    #[test]
+    fn a_segment_moves_into_no_session_that_its_agent_or_a_crew_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (paths, hosts) = (Paths::with_home(tmp.path()), tmp.path().join("hosts"));
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let from = native(&store, AgentKind::Claude, "one", tmp.path(), 100);
+        let target = store.create_session("target", "/w", "frag").unwrap();
+        let go = |segment: &str| move_segment(&store, &paths, segment, &target, |sids| before_move(&store, sids, Some(&hosts), None, 0));
+        put(&hosts, &info("h1", Some(&target), AgentKind::Claude, tmp.path()));
+        assert_eq!(go("claude:one").unwrap_err().to_string(), "Claude still runs this session; stop it first");
+        std::fs::remove_file(hosts.join("h1.json")).unwrap();
+        // A crew whose Coordinator is another agent, on either side; its host is not listed.
+        for sid in [&from, &target] {
+            let crew = ActiveSessionLock::try_acquire(&paths, sid).unwrap();
+            assert_eq!(go("claude:one").unwrap_err().to_string(), "a crew still runs this session; stop it first");
+            drop(crew);
+        }
+        // One that is in no session yet, and runs.
+        store.conn.execute("UPDATE segments SET session_id=NULL WHERE id='claude:one'", []).unwrap();
+        put(&hosts, &HostInfo { native: Some("one".into()), ..info("h2", None, AgentKind::Claude, tmp.path()) });
+        assert_eq!(go("claude:one").unwrap_err().to_string(), "Claude still runs this session; stop it first");
+        std::fs::remove_file(hosts.join("h2.json")).unwrap();
+        go("claude:one").unwrap();
     }
 
     fn sessions(store: &Store, dir: &Path) -> Vec<Option<String>> {

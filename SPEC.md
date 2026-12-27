@@ -974,7 +974,7 @@ outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an a
 The first row of the **Crew** tab, `Crew on/off`, turns crews off and on (`[frag] crew`, on without the key); the cursor starts below it. If crews run, frag asks whether to stop them (`y`); without a yes, or
 when one does not stop, crews stay on. While they are off no session is made as a crew, and none that is one goes on as one: not from the open dialog, `enter`, herdr or `frag crew new|open|say|answer`.
 The process of a crew refuses to start (`host/crew.rs`, `run` and `Crews::wake`, which read the file each time, so that it holds for every open window), and one that still runs takes only what stops it. Nothing is
-deleted: such a session stays in the list, can be read and searched, and goes on in an ordinary agent. `frag crew ls|log|stop` work. Its timers (`/later`) wait until crews are on again.
+deleted: such a session stays in the list, can be read and searched, and goes on in an ordinary agent. `frag crew ls|log|stop` work, and so does dropping a goal. Its timers (`/later`) wait until crews are on again.
 
 Below, each crew has a row with its mode, followed by its roles, the Coordinator first, with agent, model, effort
 and access. A model is always named itself, also the one an agent takes when none is set (`…` until its catalog is there); only an effort reads `default (high)`.
@@ -1433,7 +1433,8 @@ policy (below) decides each request, and the agents are set so that they ask:
 - A new mode counts for frag's policy from the next request. A running Codex turn keeps its sandbox and the new one
   comes with the next turn (`Applied::NextTurn`). A Claude role that started in `plan` has no edit tools and has to
   start again (`Applied::Restart`), and so has a Codex role that leaves `bypass`: its thread keeps the approval of
-  its MCP tools. Agy hears of a stricter mode at once and gets a looser one with its next turn.
+  its MCP tools. Agy hears of a stricter mode at once, and if it does not take it, its process ends and the work goes on in a new one (`Applied::Cut`); a looser one comes with its next turn. A yes that
+  the agent has got stays valid after a new mode; one still on its way is taken back.
 - **The user's own allow rules** in Codex (`rules/*.rules`, MCP tools with the approval mode `approve`) and Agy
   (`permissions.allow`) work before anyone asks frag, in Codex also outside the sandbox. frag cannot change that:
   Settings → Crew and `frag doctor` list them, without those of `frag setup`, and warn about rules that let through a

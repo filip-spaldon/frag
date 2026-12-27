@@ -65,7 +65,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | Turn | One user message plus everything the agent did until the next user message. Turn numbers shown to users and agents (`t1..tn`) are session-global: the turns of all segments by the time they began (a segment keeps the order of its own turns; items before a segment's first prompt join the turn before them). Segments get continued out of order (agents taking turns), so turns of different segments can interleave, and a turn brought in later that began earlier shifts the numbers after it. |
 | Dialog | User messages and agent text replies only: no tool I/O, no reasoning, no injected context. |
 | Marker | One-line summary of a tool call, e.g. `[t58 Bash exit=1] cargo check --workspace`. |
-| External session | A native session started outside frag gets its own frag session automatically (`origin = 'external'`, title synced from the segment). `frag attach` / TUI `m` moves its segment into another session; an emptied external session is removed. |
+| External session | A native session started outside frag gets its own frag session automatically (`origin = 'external'`, title synced from the segment). `frag attach` / TUI `m` moves its segment into another session; an emptied external session is removed. Neither side may be a session whose agent or crew runs. |
 
 ## 6. Architecture
 
@@ -1174,8 +1174,9 @@ the non-invasive model:
   `workspace::effective_auto_publish`) is not `manual`, and no record of the session is older than
   the last `join` (`joined_at` in `workspaces-state.json`). A later `cd`, an import, a continuation
   frag cannot link and a session imported again after a purge bind nothing. A new session in a bound folder is private until its first
-  prompt is read and it is known what it continues (`private_start::settle_origins`): what continues a private, trashed or purged session is private too, and one of
-  unknown origin waits until `p` shares it. Leaving a workspace
+  prompt is read and it is known what it continues (`private_start::settle_origins`): what continues a private, trashed or purged session, or one that only another
+  server or account has, is private too, and one of unknown origin waits until `p` shares it. That is decided only after a pass that read all files of the agent: opening one
+  session shares nothing, and a Claude file that cannot be read holds back the new Claude sessions (the index run names it). Leaving a workspace
   (`frag workspace rm` or `x` in Settings → Workspaces) warns and asks (or refuses when
   non-interactive) if private removals still wait for the server; confirming deletes the workspace's
   `outbox` rows and resets its sessions to `personal`/`private` in one transaction, noting that
@@ -1362,7 +1363,8 @@ Role drivers (`src/crew/driver/`) run Claude stream JSON, Codex app-server or Ag
 project directory. They report structured permission requests to the runner, including unknown
 methods, and emit the observed outcome of commands and edits, including actions that ran without a
 request. The runner supplies each decision. Refusals carry a reason. Agy sends the reason with the
-next message because its ACP permission reply has no reason field. The refusal of a subagent's
+next message because its ACP permission reply has no reason field. Codex has none either, so its driver gives the reason to the turn that asked (`turn/steer`) just before the
+refusal; a turn that takes no words, such as a review, goes on without it. The refusal of a subagent's
 request does not end the role's turn; after another one, which ends Agy's turn, the runner tells it to go on, at most 8 times a turn and never when the turn broke off, has no quota or left a call of the crew's tools without its end. A Codex request without a thread id is unknown, and a request
 of a foreign thread or session is refused and reported. An interrupt or the end of a turn answers or
 withdraws its open requests. A Codex or Agy request that arrives after that, without an open turn or (Codex) of
@@ -1990,7 +1992,7 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   - `--backup DIR` is required for the reset: `DIR/config` and `DIR/data` are copies of the two folders. Each file on the list
     must be there byte for byte, each link with the same target and each folder as a folder, never through a link and never as
     the original itself (device and inode). Sockets and pipes hold nothing: they are named and need no copy.
-  - It refuses without a terminal, with a `HOME` that is not absolute, while a host runs or starts, and while a process of the
+  - It refuses without a terminal, with a `HOME` that is not absolute, when it could not look through the agents' homes for links into frag's folders within 60 s, while a host runs or starts, and while a process of the
     user has a file or folder of the list or the database open, works or runs in there, or has `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
     `HOME` there; it names the program (Linux: `/proc`, macOS: `lsof` and `ps`). A process of the user that the system lets nobody look
     into is named, and refused when it is frag or an agent; one of another user is named when it is called so, else only counted. It also refuses when a listed path, or a folder on the way to it, is a

@@ -141,14 +141,16 @@ sessions over. Update `frag-server` first, then join each workspace again.
   `gh api` with fields, a yes for a pull request of another repository. Reading a login (`.env`, keys, `secrets.json`) always asks, also in the project; `.env.example` does not.
 - A yes until the crew ends covers only the folder that stood on the card, and a request of Codex for more rights says which.
 - Agents of a crew no longer go on when its process is killed (Linux), and a message or job is no longer lost when that happens at the wrong moment.
-- A refusal no longer makes Codex start another turn after it was done, cards of ended subagents go away, and progress shows tests as passed only when all did.
+- Why something was refused reaches Codex at once, in the turn that asked, and never a later job. A refusal no longer makes it start another turn after it was done, cards of ended subagents go away, and progress shows tests as passed only when all did.
 - Many or large images no longer block a crew. A loop ends after its 7 days.
 - The changes of a crew do not show the content of a file that a link such as `.env` leads to.
 - A Claude session that went on in a new file is found also when it is opened at once, with the results of its last tools. A damaged or rewritten transcript no longer
   removes what was read before.
 - What continues a private session stays private in a team's folder. Passwords in the input of a tool no longer reach a handoff.
 - Short sessions of Codex and Agy started by frag stay in the list, and a message for a session that is open in a herdr tab is not lost.
-- Teams: a private part never gets into a shared session, joining again keeps what you left there, another server's notes leave the cache, all notes come at the first sync,
+- When the Coordinator fails to start, for example without a network, and more messages wait, the crew pauses and says so instead of trying again and again.
+- The changes of a crew open at once and load beside the window. Notes whose header holds something like a password keep their other tags and their title in the search.
+- Teams: a new session is shared only after all sessions were read, so that what continues a private one stays private; a private part never gets into a shared session, joining again keeps what you left there, another server's notes leave the cache, all notes come at the first sync,
   and withdrawals that still wait are named. `frag server init` overwrites nothing. Update `frag-server` and frag together.
 - A refused `/schedule`, `/loop` or `/goal` stands in the line again. `x` on a timer, a click on a role, and `p` in the details act only on what was chosen.
 - `R` no longer holds the window up. The native delete shows all its files before it takes a `yes`.

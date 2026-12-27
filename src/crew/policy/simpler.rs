@@ -10,6 +10,8 @@ use std::path::{Component, Path, PathBuf};
 
 /// A longer line stays as it is.
 const MAX_TEXT: usize = 16 * 1024;
+/// So long may a line be with the values of its variables.
+const MAX_VALUES: usize = 64 * 1024;
 const MAX_VARIABLES: usize = 20;
 /// Places that look like the start of an assignment.
 const MAX_TRIES: usize = 200;
@@ -27,11 +29,16 @@ pub(super) struct Own<'a> {
     pub made: &'a dyn Fn(&Path) -> bool,
 }
 
+/// What the values of its variables make of a line is too long to be looked at.
+#[derive(Debug)]
+pub(super) struct TooLong;
+
 /// None if there is nothing to make simpler.
-pub(super) fn simpler(text: &str, own: &Own) -> Option<String> {
-    if text.len() > MAX_TEXT { return None; }
-    let out = without_removals(&with_outputs(&with_values(&without_trap(text), own.home)?, own)?, own)?;
-    (out != text).then_some(out)
+pub(super) fn simpler(text: &str, own: &Own) -> Result<Option<String>, TooLong> {
+    if text.len() > MAX_TEXT { return Ok(None); }
+    let known = with_values(&without_trap(text), own.home)?;
+    let out = known.and_then(|text| without_removals(&with_outputs(&text, own)?, own));
+    Ok(out.filter(|out| out != text))
 }
 
 /// Whether a path is a long output that Claude stored for a session of this project:
@@ -63,7 +70,8 @@ pub(super) fn foreign_code(text: &str) -> BTreeSet<String> {
         if text.matches("sh -").count() > 8 { return BTreeSet::from([text.to_owned()]); }
         return [&text[..at], &text[at + 1..end], &text[end + 1..]].into_iter().flat_map(foreign_code).collect();
     }
-    let known = with_values(text, Path::new("/")).unwrap_or_else(|| text.to_owned());
+    let Ok(known) = with_values(text, Path::new("/")) else { return BTreeSet::from([text.to_owned()]) };
+    let known = known.unwrap_or_else(|| text.to_owned());
     let lines = match commands(&known) {
         Some(parts) => parts.into_iter().map(|(from, to)| &known[from..to]).collect::<Vec<_>>(),
         None => known.split([';', '|', '&', '\n', '(', ')']).map(|line| ["do ", "then ", "else "].iter().find_map(|word| line.trim().strip_prefix(word)).unwrap_or(line)).collect(),
@@ -189,13 +197,14 @@ fn on_its_own(before: &str, marks: &[Mark]) -> bool {
     open == 0
 }
 
-/// The line with the values of variables that it sets once, to a fixed text. None if its quotes are not certain.
-fn with_values(text: &str, home: &Path) -> Option<String> {
-    let home = home.to_str()?;
+/// The line with the values of variables that it sets once, to a fixed text. None if its quotes are not certain. Each variable can
+/// hold another one a few times, so a short line can stand for more than there is memory.
+fn with_values(text: &str, home: &Path) -> Result<Option<String>, TooLong> {
+    let Some(home) = home.to_str() else { return Ok(None) };
     let mut text = text.to_owned();
     let (mut from, mut tries) = (0, 0);
     for _ in 0..MAX_VARIABLES {
-        let marks = marks(&text)?;
+        let Some(marks) = marks(&text) else { return Ok(None) };
         let bytes = text.as_bytes();
         let is = |at: usize, all: &[u8]| marks[at] == Mark::Bare && all.contains(&bytes[at]);
         let count = |to: usize, one: u8| (0..to).filter(|at| is(*at, &[one])).count();
@@ -222,6 +231,7 @@ fn with_values(text: &str, home: &Path) -> Option<String> {
             let length = if rest.strip_prefix(&*name).is_some_and(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '['))) { name.len() + 1 }
                 else if rest.starts_with(&format!("{{{name}}}")) { name.len() + 3 }
                 else { continue };
+            if out.len() + (dollar - done) + value.len() > MAX_VALUES { return Err(TooLong); }
             out.push_str(&text[done..dollar]);
             out.push_str(&value);
             done = dollar + length;
@@ -234,7 +244,7 @@ fn with_values(text: &str, home: &Path) -> Option<String> {
         from = at + set.len();
         text = format!("{}{set}{out}", &text[..at]);
     }
-    Some(text)
+    Ok(Some(text))
 }
 
 // ---------------------------------------------------------------------------

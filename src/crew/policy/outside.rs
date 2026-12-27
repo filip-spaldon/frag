@@ -813,7 +813,10 @@ impl Shell<'_> {
                         Some(end) if c == '[' || rest[..end].contains(',') || rest[..end].contains("..") => {
                             // Every part of `{a,b}` may hold more than a name.
                             if rest[..end].contains(['/', '$', '`']) || c == '{' && rest[..end].split(',').any(|part| part.starts_with('.')) { self.doubt(); }
-                            open.push(&ANY.to_string());
+                            // One of the parts can be an option, or its end: `{-delete,-print}`, `-{delete,x}`.
+                            let option = c == '{' && (rest[..end].split(',').any(|part| part.starts_with('-'))
+                                || open.word.iter().flatten().any(|word| word.strip_prefix('-').is_some_and(|word| word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))));
+                            open.push(&(if option { UNKNOWN } else { ANY }).to_string());
                             rest = &rest[end + 1..];
                         }
                         _ if c == '{' && open.word.is_none() => self.end(&mut open),
@@ -1441,6 +1444,7 @@ fn secret(name: &str) -> bool {
 
 /// Whether a command prints the environment, where logins stand.
 pub(super) fn shows_secrets(words: &[&str]) -> bool {
+    if begins(words).split_first().is_some_and(|(name, rest)| base(name) == "ps" && shows_environment(rest)) { return true; }
     let set = |word: &&&str| word.split_once('=').is_some_and(|(name, _)| is_name(name));
     let mut words = words.iter().skip_while(set);
     let plain = |word: &&str| ["HOME", "PATH", "USER", "SHELL", "LANG", "TERM", "PWD", "EDITOR", "DISPLAY", "WAYLAND_DISPLAY", "TMPDIR", "NODE_ENV"].contains(word) || word.starts_with("XDG_") || word.starts_with("LC_");
@@ -1463,6 +1467,63 @@ pub(super) fn shows_secrets(words: &[&str]) -> bool {
         })),
         _ => false,
     }
+}
+
+/// Whether `ps` shows the environment of processes: `e` without a dash, or a column of that name. What it does not know behind a
+/// dash it reads again as if there were none, as in `-auxe`.
+fn shows_environment(rest: &[&str]) -> bool {
+    let column = |text: &str| text.to_lowercase().contains("environ");
+    let (mut all, mut again, mut words) = (false, false, rest.iter().copied());
+    while let Some(word) = words.next() {
+        if let Some((name, value)) = word.strip_prefix("--").map(|long| long.split_once('=').map_or((long, None), |(name, value)| (name, Some(value)))) {
+            let takes = ["cols", "columns", "format", "group", "Group", "lines", "pid", "ppid", "quick-pid", "rows", "sid", "sort", "tty", "user", "User", "width"].contains(&name);
+            if value.or_else(|| takes.then(|| words.next()).flatten()).is_some_and(|value| name == "format" && column(value)) { return true; }
+            continue;
+        }
+        let dash = word.starts_with('-');
+        let letters = word.trim_start_matches('-');
+        // Numbers of processes.
+        if !dash && letters.starts_with(|c: char| c.is_ascii_digit()) { continue; }
+        for (at, letter) in letters.char_indices() {
+            match letter {
+                'e' if !dash => return true,
+                'e' => all = true,
+                _ if if dash { "CGgnNOopqstuUk" } else { "kNOopqtU" }.contains(letter) => {
+                    let joined = &letters[at + 1..];
+                    let value = if joined.is_empty() { words.next().unwrap_or_default() } else { joined };
+                    if matches!(letter, 'o' | 'O') && column(value) { return true; }
+                    // Nobody of that name, and it reads all again.
+                    again |= dash && matches!(letter, 'u' | 'U' | 'G' | 'g' | 't' | 's' | 'k') && !value.starts_with(|c: char| c.is_ascii_digit());
+                    all |= !joined.is_empty() && dash && !matches!(letter, 'o' | 'O' | 'C') && joined.contains('e');
+                    break;
+                }
+                _ => again |= dash && !"AacdeFfHjLlMmPTVwyZ".contains(letter),
+            }
+        }
+    }
+    all && again
+}
+
+/// The options of a command, each letter of a word like `-xzf` on its own, with the value that is joined to it or stands behind it, and
+/// the other words. `short` and `long`: those that take a value. A long name may be cut short.
+pub(super) fn options<'t>(words: &[&'t str], short: &str, long: &[&str]) -> (Vec<(&'t str, Option<&'t str>)>, Vec<&'t str>) {
+    let (mut options, mut others, mut words) = (Vec::new(), Vec::new(), words.iter().copied());
+    while let Some(word) = words.next() {
+        if word == "--" { others.extend(words); break; }
+        if word.starts_with("--") {
+            let (name, value) = word.split_once('=').map_or((word, None), |(name, value)| (name, Some(value)));
+            let takes = value.is_none() && long.iter().any(|own| own.starts_with(name));
+            options.push((name, if takes { words.next() } else { value }));
+        } else if let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty()) {
+            for (at, letter) in letters.char_indices() {
+                let (name, joined) = (&letters[at..at + letter.len_utf8()], &letters[at + letter.len_utf8()..]);
+                if !short.contains(letter) { options.push((name, None)); continue; }
+                options.push((name, if joined.is_empty() { words.next() } else { Some(joined) }));
+                break;
+            }
+        } else { others.push(word); }
+    }
+    (options, others)
 }
 
 /// `kill -9 -1` ends all that runs. tmux takes the start of the name of a command, and what it types can answer a question.

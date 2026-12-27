@@ -4,7 +4,7 @@
 //! the system and other machines, starting an agent, typing into other terminals, running code from the network.
 
 use super::local;
-use super::outside::{FIRST, NAMES, Outside, PROGRAMS, Parts, UNKNOWN, WITH, base, credential, deletes, here, interprets, is_loader, is_shell, pieces, plain_get, runs_loaded, shows_secrets};
+use super::outside::{FIRST, NAMES, Outside, PROGRAMS, Parts, UNKNOWN, WITH, base, credential, deletes, here, interprets, is_loader, is_shell, options, pieces, plain_get, runs_loaded, shows_secrets};
 use super::{AGENTS, ANY, Care, DATABASES, FRAG_READS, Place, acts, begins, drops, guarded};
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -27,6 +27,7 @@ const DESKTOP: &str = "types or acts on the user's desktop";
 const LOADS: &str = "runs code from the network";
 const UNREADABLE: &str = "cannot be read to its end";
 const REWRITES: &str = "rewrites or deletes what is published";
+pub(super) const GROWS: &str = "is too long to be read with the values of its variables";
 
 /// Programs that only read the files they name, but for the options that `only_reads` knows.
 const READERS: &[&str] = &[
@@ -92,7 +93,7 @@ pub(super) fn only_temporary(text: &str, place: &Place, outside: &Outside) -> bo
 /// Who can let through something of the list.
 pub(super) fn care(why: &str) -> Care {
     match why {
-        LOGIN | KEEPS | SYSTEM | REWRITES => Care::Always,
+        LOGIN | KEEPS | SYSTEM | REWRITES | GROWS => Care::Always,
         DELETES | DROPS | DISCARDS | PUBLISHES => Care::Ask,
         AGENT | TYPES | DESKTOP | LOADS => Care::Word,
         UNREADABLE => Care::Split,
@@ -294,6 +295,7 @@ impl Look<'_> {
             if set.starts_with("GIT_CONFIG_") && !matches!(set, "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM") { return Some(SYSTEM); }
         }
         if WRAPPERS.contains(&name) && let Some(found) = self.wrapped(name, rest, context) { return Some(found); }
+        if let Some(found) = outputs(name, rest).into_iter().find_map(|file| self.writes(file, folders)) { return Some(found); }
         match name {
             // `only_temporary` looks at what these name.
             "rm" | "unlink" if self.scratch && self.depth == 0 => {}
@@ -782,6 +784,25 @@ fn written(text: &str) -> Option<HashSet<&str>> {
     (!all.is_empty()).then_some(all)
 }
 
+/// The files that a program writes which else only reads: the second one it names (`uniq - x`), or the value of an option. A pattern
+/// can be both files.
+fn outputs<'t>(name: &str, rest: &[&'t str]) -> Vec<&'t str> {
+    let (short, long, out): (_, &[&str], &[&str]) = match name {
+        "uniq" => ("fsw", &["--skip-fields", "--skip-chars", "--check-chars"], &[]),
+        "xxd" => ("clsognR", &[], &[]),
+        "tree" => ("oLPIHT", &["--output"], &["o", "--output"]),
+        "less" => ("oObhjkpPtTxyzD", &["--log-file", "--LOG-FILE"], &["o", "O", "--log-file", "--LOG-FILE"]),
+        "gawk" => ("odpFfveEil", &[], &["o", "d", "p", "--dump-variables", "--pretty-print", "--profile"]),
+        "ss" => ("DfAFN", &["--diag"], &["D", "--diag"]),
+        "ffprobe" | "coredumpctl" => ("o", &["--output"], &["o", "--output"]),
+        _ => return Vec::new(),
+    };
+    let (options, files) = options(rest, short, long);
+    let named = options.into_iter().filter(|(name, _)| out.iter().any(|own| own == name || name.starts_with("--") && own.starts_with(name))).filter_map(|(_, value)| value);
+    let second = files.iter().enumerate().filter(|(at, file)| matches!(name, "uniq" | "xxd") && (*at > 0 || file.contains([ANY, UNKNOWN]))).map(|(_, file)| *file);
+    named.chain(second).collect()
+}
+
 fn only_reads(name: &str, rest: &[&str]) -> bool {
     let has = |options: &[&str]| rest.iter().any(|word| options.iter().any(|option| word.starts_with(option)));
     let code = |parts: &[&str]| rest.iter().any(|word| parts.iter().any(|part| word.contains(part)));
@@ -828,78 +849,103 @@ fn git(words: &[&str], there: impl Fn(&str) -> bool) -> Option<&'static str> {
     let (verb, rest) = git_verb(words)?;
     let has = |options: &[&str]| rest.iter().any(|word| options.contains(word));
     let operands = rest.iter().filter(|word| !word.starts_with('-')).count();
-    let letters = |letters: &[char]| rest.iter().any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains(letters));
-    let dry = has(&["--dry-run"]) || letters(&['n']);
+    // The options of the command that take a value, which can look like another option: `-onotify`, `-m '-f x'`.
+    let (short, long): (_, &[&str]) = match verb {
+        "push" => ("o", &["--push-option", "--repo", "--receive-pack", "--exec", "--recurse-submodules"]),
+        "clean" => ("e", &["--exclude"]),
+        "tag" => ("mFu", &["--message", "--file", "--local-user", "--cleanup", "--trailer"]),
+        "branch" => ("u", &["--set-upstream-to"]),
+        "checkout" => ("bB", &["--orphan", "--conflict"]),
+        "switch" => ("cC", &["--orphan", "--conflict"]),
+        "restore" => ("s", &["--source", "--conflict"]),
+        "clone" => ("obujc", &[]),
+        _ => ("", &[]),
+    };
+    let (options, names) = options(rest, short, long);
+    let letter = |letters: &str| options.iter().any(|(name, _)| !name.starts_with('-') && letters.contains(name));
+    // git takes the start of a long name for it.
+    let long = |names: &[&str]| options.iter().any(|(name, _)| names.iter().any(|own| cut_short(name, own)));
+    let dry = (letter("n") || options.iter().any(|(name, _)| *name == "--dry-run")) && !options.iter().any(|(name, _)| name.starts_with("--no-d"));
     match verb {
+        // It starts a program, also when it only tries.
+        "push" if dry && long(&["--receive-pack", "--exec"]) => Some(LOADS),
         "push" => {
-            let rewrites = has(&["--force", "--delete", "--mirror", "--prune"]) || letters(&['f', 'd']) || rest.iter().any(|word| word.starts_with("--force") || word.starts_with(['+', ':']));
+            let rewrites = letter("fd") || long(&["--force", "--delete", "--mirror", "--prune"]) || names.iter().any(|word| word.starts_with(['+', ':']));
             (!dry).then_some(if rewrites { REWRITES } else { PUBLISHES })
         }
         "send-email" | "credential" | "daemon" | "svn" | "p4" => Some(PUBLISHES),
-        "reset" => has(&["--hard", "--merge", "--keep"]).then_some(DISCARDS),
+        "reset" => long(&["--hard", "--merge", "--keep"]).then_some(DISCARDS),
         "clean" => (!dry).then_some(DELETES),
         "checkout" => {
-            let new = has(&["-b", "--orphan", "--track", "-t", "--detach"]);
-            (has(&["-f", "--force", "--", "-B", "--ours", "--theirs", "-p", "--patch"]) || !new && rest.iter().any(|word| !word.starts_with('-') && (operands > 1 || there(word) || word.contains([UNKNOWN, ANY])))).then_some(DISCARDS)
+            let new = letter("bt") || has(&["--orphan", "--track", "--detach"]);
+            (has(&["--"]) || letter("fBp") || long(&["--force", "--ours", "--theirs", "--patch", "--pathspec-from-file"]) || !new && rest.iter().any(|word| !word.starts_with('-') && (operands > 1 || there(word) || word.contains([UNKNOWN, ANY])))).then_some(DISCARDS)
         }
-        "restore" => (!has(&["--staged", "-S"]) || has(&["--worktree", "-W"])).then_some(DISCARDS),
+        "restore" => (!letter("S") && !has(&["--staged"]) || letter("W") || long(&["--worktree", "--no-staged"])).then_some(DISCARDS),
         "stash" => has(&["drop", "clear"]).then_some(DISCARDS),
-        "branch" => (has(&["--force"]) || letters(&['D', 'f', 'M', 'C'])).then_some(DISCARDS),
-        "tag" => rest.iter().enumerate().any(|(at, word)| (at == 0 || !matches!(rest[at - 1], "-m" | "-F")) && (matches!(*word, "--delete" | "--force") || matches!(*word, "-d" | "-f" | "-af" | "-fa" | "-sf" | "-fs" | "-afm" | "-fm"))).then_some(DISCARDS),
-        "switch" => has(&["-f", "--force", "--discard-changes", "-C", "--force-create"]).then_some(DISCARDS),
+        "branch" => (long(&["--force"]) || letter("DfMC")).then_some(DISCARDS),
+        "tag" => (letter("df") || long(&["--delete", "--force"])).then_some(DISCARDS),
+        "switch" => (letter("fC") || long(&["--force", "--discard-changes", "--force-create"])).then_some(DISCARDS),
         "rm" => (!has(&["--cached"]) && rest.iter().any(|word| *word == "--force" || word.starts_with('-') && !word.starts_with("--") && word.contains('f'))).then_some(DELETES),
         "remote" => (!rest.iter().all(|word| matches!(*word, "-v" | "--verbose" | "show" | "get-url" | "origin" | "upstream"))).then_some(SYSTEM),
-        "config" => (!has(&["--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list"]) && operands != 1 || has(&["-e", "--edit"])).then_some(SYSTEM),
+        "config" => (!has(&["--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list"]) && operands != 1 || letter("e") || long(&["--edit", "--unset", "--unset-all", "--remove-section", "--rename-section"])).then_some(SYSTEM),
         "submodule" => has(&["add"]).then_some(LOADS),
         "reflog" => has(&["expire", "delete"]).then_some(DISCARDS),
         "symbolic-ref" => (operands > 1 || has(&["-d", "--delete"])).then_some(DISCARDS),
         "update-index" => (!has(&["--refresh", "-q"])).then_some(SYSTEM),
         "update-ref" | "replace" | "gc" | "prune" | "filter-branch" | "filter-repo" => Some(DISCARDS),
         "hook" | "maintenance" => Some(SYSTEM),
-        "fetch" | "pull" | "clone" => rest.iter().any(|word| word.starts_with("--upload-pack") || *word == "-u" && verb == "clone" || word.contains("ext::")).then_some(LOADS),
+        "fetch" | "pull" | "clone" => (long(&["--upload-pack"]) || verb == "clone" && (letter("uc") || long(&["--config", "--template"])) || rest.iter().any(|word| word.contains("ext::"))).then_some(LOADS),
         verb => verb.contains(UNKNOWN).then_some(UNREADABLE),
     }
 }
 
-/// Everything on GitHub that is more than looking. The code of a pull request is a question of its own (`simpler::foreign_code`).
-fn past_repo<'w, 't>(words: &'w [&'t str]) -> &'w [&'t str] {
-    match words.first() {
-        Some(&("-R" | "--repo")) => words.get(2..).unwrap_or_default(),
-        Some(word) if word.starts_with("-R") || word.starts_with("--repo=") => &words[1..],
-        _ => words,
+/// The words of `gh` without the repository in front of its command.
+fn past_repo<'t>(words: &[&'t str]) -> Vec<&'t str> {
+    let mut own = Vec::new();
+    let mut words = words.iter().copied();
+    // `gh -R a/b pr view`, `gh pr -R a/b view`. Behind the command it can be the value of another option.
+    while own.iter().filter(|word: &&&str| !word.starts_with('-')).count() < 2 && own.first() != Some(&"api") {
+        match words.next() {
+            Some("-R" | "--repo") => _ = words.next(),
+            Some(word) if word.starts_with("-R") || word.starts_with("--repo=") => {}
+            Some(word) => own.push(word),
+            None => break,
+        }
     }
+    own.extend(words);
+    own
 }
 
+/// Everything on GitHub that is more than looking. The code of a pull request is a question of its own (`simpler::foreign_code`).
 fn github(words: &[&str]) -> Option<&'static str> {
-    // `gh -R a/b pr view`
-    let words = past_repo(words);
-    let has = |options: &[&str]| words.iter().any(|word| options.contains(word));
+    let words = &past_repo(words)[..];
+    // One of the letters in a word like `-iq`.
+    let short = |word: &str, letters: &[char]| word.starts_with('-') && !word.starts_with("--") && word.contains(letters);
     // A filter can show the environment.
-    let filters = words.iter().enumerate().filter(|(at, word)| word.starts_with("--jq=") || word.starts_with("--template=") || word.starts_with("-q") || *at > 0 && matches!(words[at - 1], "-q" | "--jq" | "-t" | "--template")).map(|(_, word)| word);
+    let filter = |word: &str| short(word, &['q', 't']) || word.starts_with("--jq") || word.starts_with("--template");
+    // Joined to its letter: `-iqenv`.
+    let value = |word: &'_ str| word.find(['q', 't']).filter(|_| short(word, &['q', 't'])).map_or(0, |at| at + 1);
+    let filters = words.iter().enumerate().filter(|(at, word)| filter(word) || *at > 0 && filter(words[at - 1])).map(|(_, word)| &word[value(word)..]);
     if filters.into_iter().any(|word| word.split(|c: char| !c.is_alphanumeric() && c != '_').any(|part| matches!(part, "env" | "ENV"))) { return Some(LOGIN); }
     let reads = match words {
         [] | ["--version" | "--help" | "help" | "version" | "status" | "search", ..] => true,
-        ["auth", "status", ..] => !has(&["-t", "--show-token"]),
+        ["auth", "status", ..] => !words.iter().any(|word| short(word, &['t']) || word.starts_with("--show-token")),
         ["secret", ..] => false,
         [_, "delete" | "archive" | "unarchive" | "rename" | "transfer", ..] => return Some(REWRITES),
         ["repo", "edit", ..] | ["ruleset" | "ssh-key" | "gpg-key", ..] if !matches!(words.get(1), Some(&("list" | "view" | "check"))) => return Some(REWRITES),
-        ["pr", "merge", ..] if has(&["--admin"]) => return Some(REWRITES),
+        ["pr", "merge", ..] if words.iter().any(|word| word.starts_with("--admin")) => return Some(REWRITES),
         [_, "view" | "list" | "ls" | "status" | "diff" | "checks" | "watch" | "download" | "verify", ..] | ["pr", "checkout", ..] | ["co", ..] | ["repo", "clone", ..] => !words[1].contains(UNKNOWN),
         ["api", rest @ ..] => {
             // An option can hide in what is not known.
             if rest.iter().any(|word| word.starts_with(UNKNOWN)) { return Some(PUBLISHES); }
-            let mut method = None;
-            for (at, word) in rest.iter().enumerate() {
-                let next = || rest.get(at + 1).copied();
-                if *word == "--method" { method = next(); } else if let Some(name) = word.strip_prefix("--method=") { method = Some(name); }
-                else if word.starts_with('-') && !word.starts_with("--") && let Some((_, name)) = word.split_once('X') { method = if name.is_empty() { next() } else { Some(name.trim_start_matches('=')) }; }
-            }
-            let fields = rest.iter().any(|word| word.starts_with("--field") || word.starts_with("--raw-field") || word.starts_with("--input") || word.starts_with("-f") || word.starts_with("-F"));
-            let input = rest.iter().any(|word| word.starts_with("--input"));
-            if method.is_some_and(|method| method.eq_ignore_ascii_case("delete")) { return Some(REWRITES); }
-            let asks = rest.iter().any(|word| word.trim_start_matches('/') == "graphql");
-            if asks { fields && !input && method.is_none() && !rest.iter().any(|word| word.contains("mutation") || word.contains(UNKNOWN) || word.contains("=@")) }
-            else { method.map_or(!fields, |method| matches!(method, "GET" | "get" | "HEAD")) }
+            let (options, paths) = options(rest, "XfFHqtp", &["--method", "--field", "--raw-field", "--header", "--jq", "--template", "--preview", "--hostname", "--input", "--cache"]);
+            if !options.iter().all(|(name, _)| matches!(*name, "X" | "f" | "F" | "H" | "q" | "t" | "p" | "i" | "h" | "--method" | "--field" | "--raw-field" | "--header" | "--jq" | "--template" | "--preview" | "--hostname" | "--input" | "--cache" | "--include" | "--paginate" | "--slurp" | "--silent" | "--verbose" | "--help")) { return Some(PUBLISHES); }
+            let methods = options.iter().filter(|(name, _)| matches!(*name, "X" | "--method")).map(|(_, method)| method.unwrap_or_default().trim_start_matches('=').to_ascii_lowercase()).collect::<Vec<_>>();
+            if methods.iter().any(|method| method == "delete") { return Some(REWRITES); }
+            let input = options.iter().any(|(name, _)| *name == "--input");
+            let fields = input || options.iter().any(|(name, _)| matches!(*name, "f" | "F" | "--field" | "--raw-field"));
+            if paths.first().is_some_and(|path| path.trim_start_matches('/') == "graphql") { fields && !input && methods.is_empty() && !rest.iter().any(|word| word.contains("mutation") || word.contains(UNKNOWN) || word.contains("=@")) }
+            else if methods.is_empty() { !fields } else { methods.iter().all(|method| matches!(&**method, "get" | "head")) }
         }
         _ => false,
     };
@@ -914,6 +960,10 @@ pub(super) fn only_shows(text: &str, place: &Place, outside: &Outside) -> bool {
     let sets = text.split("${").skip(1).any(|rest| rest.split('}').next().is_some_and(|inner| inner.contains('=')));
     let asks = parts.commands.iter().any(|words| words.iter().flatten().any(|word| is_loader(word)));
     if parts.cut || sets || asks && text.contains(['$', '`']) { return false; }
+    // A file can have the name of an option, and `find *` takes it for one.
+    let finds = |word: &String| word.starts_with(ANY) || word.starts_with('-') && word.contains(ANY) && !word.contains('=');
+    let dashes = |folder: &PathBuf| std::fs::read_dir(folder).is_ok_and(|entries| entries.take(super::MAX_ENTRIES).any(|entry| entry.is_ok_and(|entry| entry.file_name().as_encoded_bytes().starts_with(b"-"))));
+    if parts.commands.iter().flatten().flatten().any(finds) && parts.folders.iter().any(dashes) { return false; }
     !parts.broken && !parts.sends && !parts.login && !parts.commands.is_empty() && parts.commands.iter().enumerate().all(|(at, words)| {
         if words.iter().enumerate().any(|(n, word)| word.iter().any(|word| writes(at, n, word))) { return false; }
         let own = words.iter().enumerate().filter(|(n, _)| !parts.writes.contains(&(at, *n))).map(|(_, word)| word).collect::<Vec<_>>();
@@ -949,12 +999,10 @@ fn shows(words: &[&str]) -> bool {
     }
     let Some((first, rest)) = words.split_first() else { return true };
     let name = *first;
-    let has = |options: &[&str]| rest.iter().any(|word| options.contains(word));
     let starts = |options: &[&str]| rest.iter().any(|word| options.iter().any(|option| word.starts_with(option)));
     // One of several letters behind a dash, and a long name that is cut short.
     let short = |letters: &[char]| rest.iter().any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains(letters));
     let long = |names: &[&str]| rest.iter().any(|word| names.iter().any(|name| cut_short(word, name)));
-    let operands = rest.iter().filter(|word| !word.starts_with('-')).count();
     let known = |name: &str| !name.contains([UNKNOWN, ANY]);
     let installed = ["/usr/bin/", "/usr/sbin/", "/bin/"].iter().find_map(|place| name.strip_prefix(place)).unwrap_or(name);
     if matches!(rest, ["--version" | "--help"]) && known(name) && !installed.contains('/') { return true; }
@@ -971,18 +1019,23 @@ fn shows(words: &[&str]) -> bool {
         "curl" => plain_get(rest),
         // A file behind `@` holds more options. `nm` can load a plugin.
         "objdump" | "readelf" => !starts(&["@"]),
-        "cat" | "head" | "tail" | "wc" | "ls" | "eza" | "stat" | "cut" | "tr" | "nl" | "tac" | "basename" | "dirname" | "readlink" | "realpath" | "du" | "df" | "echo" | "pwd" | "true" | "false" | "test" | "[" | "[["
-            | "sleep" | "seq" | "cmp" | "comm" | "md5sum" | "sha1sum" | "sha256sum" | "sha512sum" | "cksum" | "grep" | "egrep" | "fgrep" | "zgrep" | "which" | "type" | "pgrep" | "ps" | "fold" | "paste" | "join" | "column" | "strings" | "zcat"
+        "cat" | "head" | "tail" | "wc" | "ls" | "eza" | "stat" | "cut" | "tr" | "nl" | "tac" | "basename" | "dirname" | "readlink" | "realpath" | "du" | "df" | "echo" | "pwd" | "true" | "false"
+            | "sleep" | "seq" | "cmp" | "comm" | "md5sum" | "sha1sum" | "sha256sum" | "sha512sum" | "cksum" | "grep" | "egrep" | "fgrep" | "zgrep" | "which" | "type" | "pgrep" | "fold" | "paste" | "join" | "column" | "strings" | "zcat"
             | "expr" | "cd" | "for" | "in" | "done" | "fi" | "esac" | "}" | ":" | "break" | "continue" | "exit" | "wait" => true,
-        "file" if known(rest.first().copied().unwrap_or_default()) || rest.len() == 1 => !short(&['C']) && !long(&["--compile"]),
-        // What only the shell knows can be an option: `find . $(echo -delete)`.
-        _ if rest.iter().any(|word| word.starts_with(UNKNOWN)) => false,
+        // `[[ 'a[$(touch x)]' -eq 1 ]]` calculates, and starts what stands in it.
+        "test" | "[" | "[[" => !rest.iter().any(|word| word.contains("$(") || word.contains('`')),
+        "file" if rest.len() == 1 => !short(&['C']) && !long(&["--compile"]),
+        // Which processes there are can come from the shell, but not what it shows of them.
+        "ps" => !rest.iter().enumerate().any(|(at, word)| word.contains([UNKNOWN, ANY]) && !(at > 0 && matches!(rest[at - 1], "-p" | "-C" | "-q" | "--pid" | "--ppid") || word.starts_with("--pid=") || word.starts_with("--ppid="))),
+        // What only the shell knows can be an option, or a part of one: `find . $(echo -delete)`, `find . -$(echo delete)`.
+        _ if rest.iter().any(|word| word.contains(UNKNOWN)) => false,
+        "file" => !short(&['C']) && !long(&["--compile"]),
         // A filter from a file can show the environment.
         "jq" => !short(&['f', 'L']) && !long(&["--from-file", "--library-path"]),
         "date" => !rest.iter().any(|word| word.starts_with('-') && !word.starts_with("--") && !word.starts_with("-I") && word.contains('s')) && !long(&["--set"]) && !rest.iter().any(|word| !word.starts_with(['-', '+']) && word.bytes().all(|b| b.is_ascii_digit())),
         "diff" => !starts(&["--to-file", "--output"]),
         "sort" => !short(&['o', 'T']) && !long(&["--output", "--compress-program", "--temporary-directory"]),
-        "uniq" => operands < 2,
+        "uniq" => outputs(name, rest).is_empty(),
         "rg" => !starts(&["--pre", "--hostname-bin", "--search-zip"]) && !short(&['z']),
         "tree" => !short(&['o', 'R']) && !long(&["--output"]),
         "sed" => {
@@ -995,7 +1048,7 @@ fn shows(words: &[&str]) -> bool {
         "journalctl" => !long(&["--rotate", "--vacuum-size", "--vacuum-time", "--vacuum-files", "--flush", "--relinquish-var", "--smart-relinquish-var", "--sync", "--setup-keys", "--update-catalog", "--cursor-file"]),
         "find" => !starts(&["-exec", "-ok", "-delete", "-fprint", "-fls"]),
         "git" => shows_git(rest),
-        "gh" => github(rest).is_none() && matches!(past_repo(rest), ["pr" | "issue" | "run" | "release" | "repo" | "workflow" | "label" | "gist", "view" | "list" | "ls" | "status" | "diff" | "checks", ..] | ["api" | "search" | "status", ..]) && !has(&["--web", "-w"]),
+        "gh" => github(rest).is_none() && matches!(past_repo(rest)[..], ["pr" | "issue" | "run" | "release" | "repo" | "workflow" | "label" | "gist", "view" | "list" | "ls" | "status" | "diff" | "checks", ..] | ["api" | "search" | "status", ..]) && !short(&['w']) && !long(&["--web"]),
         // The state of this computer.
         "hyprctl" | "swaymsg" | "systemctl" | "loginctl" | "pacman" | "yay" | "paru" | "apt" | "apt-get" | "dnf" | "flatpak" | "snap" | "gsettings" | "dconf" | "crontab" | "timedatectl" | "hostnamectl" | "localectl"
             | "nmcli" | "sysctl" | "busctl" => !system(name, rest),

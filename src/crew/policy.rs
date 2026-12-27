@@ -168,7 +168,7 @@ fn gravest(request: &Request, made: &dyn Fn(&Path) -> bool) -> Option<&'static s
     let Kind::Command(text) = request.kind else { return Some(first) };
     if danger::care(first) == Care::Always { return Some(first); }
     with_places(request, |place, outside, home, project| {
-        let simple = simpler::simpler(text, &simpler::Own { home, project, made });
+        let simple = simpler::simpler(text, &simpler::Own { home, project, made }).ok().flatten();
         let line = simple.as_deref().unwrap_or(text);
         danger::strictly(line, place, outside).or_else(|| if danger::care(first) == Care::Judge { danger::past_tests(line, place, outside) } else { None })
     }).unwrap_or(Some(UNKNOWN)).or(Some(first))
@@ -177,7 +177,7 @@ fn gravest(request: &Request, made: &dyn Fn(&Path) -> bool) -> Option<&'static s
 /// Whether all that is on the list is that something temporary is deleted.
 fn scratch(request: &Request, text: &str, made: &dyn Fn(&Path) -> bool) -> bool {
     with_places(request, |place, outside, home, project| {
-        let simple = simpler::simpler(text, &simpler::Own { home, project, made });
+        let simple = simpler::simpler(text, &simpler::Own { home, project, made }).ok().flatten();
         danger::only_temporary(simple.as_deref().unwrap_or(text), place, outside)
     }).unwrap_or(false)
 }
@@ -254,7 +254,7 @@ pub fn stays_a_question(request: &Request, made: &dyn Fn(&Path) -> bool) -> Opti
     let (Some(outside), Some(home)) = (Outside::new(&project, request.closed, budget.clone()), outside::home(request.closed)) else { return unknown };
     match request.kind {
         Kind::Command(text) => {
-            let simple = simpler::simpler(text, &simpler::Own { home: &home, project: &project, made });
+            let Ok(simple) = simpler::simpler(text, &simpler::Own { home: &home, project: &project, made }) else { return Some(danger::GROWS) };
             let place = Place { budget, ..Place::new(cwd, project.clone(), request.closed) };
             danger::danger(simple.as_deref().unwrap_or(text), &place, &outside)
         }
@@ -2144,6 +2144,9 @@ impl Place {
         refuse_if(sources.is_empty() || !to.fixed())?;
         let to_folder = self.cwd.join(&to.text).is_dir();
         for source in sources {
+            // What is in `src/.` goes into the folder itself, also through links that are there.
+            let own = source.text.trim_end_matches('/');
+            refuse_if(to_folder && (own == "." || own.ends_with("/.")))?;
             self.target(source)?;
             let path = self.cwd.join(&source.text);
             let name = path.file_name().and_then(|name| name.to_str()).ok_or(Class::Unclear)?;
@@ -4645,6 +4648,126 @@ mod tests {
         for path in ["", ".ssh", "Work/check/keys", "Work/check/key", "Work/links", "Work/links/a/id", "Work/hides", "Work/hides/env", "Work/hides/env/.env", "Work/hides/pem", ".config", ".claude/x", "Work"] {
             assert_eq!(read(path), Class::Protected, "{path}");
         }
+    }
+
+    /// Programs that read, but for one operand or option that names a file they write.
+    #[test]
+    fn a_reader_with_an_output_writes() {
+        let (_dir, home, app, closed) = work();
+        for (file, text) in [("Projects/app/a.txt", "x\n"), ("Projects/app/b.txt", "x\n"), (".bashrc", "x\n")] { fs::write(home.join(file), text).unwrap(); }
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let mut wrong = Vec::new();
+        for line in ["echo x | uniq - ~/.bashrc", "uniq -- a.txt ~/.bashrc", "uniq -f 1 a.txt ~/.bashrc", "uniq -cf1 - ~/.bashrc", "uniq a.txt ~/.bashr[c]", "xxd a.txt ~/.bashrc", "xxd -l 4 - ~/.bashrc", "tree -o ~/.bashrc", "tree -ao ~/.bashrc", "less -o ~/.bashrc a.txt", "gawk -o$HOME/.bashrc 1 a.txt"] {
+            if !matches!(auto(line), Auto::Listed(_, Care::Always)) { wrong.push(format!("always: {:?} {line}", auto(line))); }
+        }
+        for line in ["uniq - b.txt", "uniq -- a.txt b.txt", "uniq *", "uniq -c - -- b.txt", "uniq {a,b}.txt", "[[ 'a[$(touch x)]' -eq 1 ]]", "test -v 'a[$(touch x)]'"] {
+            if auto(line) == Auto::Free { wrong.push(format!("free: {line}")); }
+        }
+        for line in ["uniq", "uniq -c", "sort a.txt | uniq -c - | sort -rn", "uniq -f 1 a.txt", "uniq -w 3 -s 2 a.txt", "uniq --skip-fields 1 a.txt", "uniq -- a.txt", "[ -f a.txt ] && [[ $(wc -l < a.txt) -gt 1 ]]", "tree -a -L 2"] {
+            if auto(line) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(line))); }
+        }
+        for line in ["xxd ~/.bashrc", "xxd -l 16 ~/.bashrc", "uniq ~/.bashrc"] { if matches!(auto(line), Auto::Listed(..)) { wrong.push(format!("listed: {:?} {line}", auto(line))); } }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `-$(echo delete)` is an option too.
+    #[test]
+    fn what_only_the_shell_knows_can_be_an_option_in_any_place_of_a_word() {
+        let (_dir, _home, app, closed) = work();
+        for file in ["a.txt", "dashes/-delete"] { let file = app.join(file); fs::create_dir_all(file.parent().unwrap()).unwrap(); fs::write(file, "x\n").unwrap(); }
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let mut wrong = Vec::new();
+        for line in ["find x -$(echo delete)", "find x -d$(echo elete)", "find x -`echo delete`", "find x \"-$(echo delete)\"", "find x a$(echo ' -delete')", "fd x -$(echo x) rm", "sort a.txt -$(echo oa.txt)", "rg x --$(echo pre)=./x", "git diff --$(echo output)=a.txt", "git log --out$(echo put)=a.txt",
+            "date -$(echo s) 1", "file a.txt $(echo -C)", "file -$(echo C) a.txt", "tree -$(echo o) a.txt", "find x {-delete,-print}", "find x -{delete,print}", "fd x {-x,rm}", "X=$(cat a.txt); find x -$X", "gh pr view 5 -$(echo w)", "timeout 5 find x -$(echo delete)", "cd dashes && find *", "cd dashes; find . -d*", "journalctl --$(echo rotate)",
+            "gh api repos/a/b/issues -$(echo f) title=x", "gh api repos/a/b/issues -X$(echo POST)"] {
+            if auto(line) == Auto::Free { wrong.push(format!("free: {line}")); }
+        }
+        for line in ["cat $(git ls-files | head -1)", "grep -n x $(git ls-files)", "file \"$(readlink -f a.txt)\"", "for f in a b; do find $f -name x; done", "N=5; find . -maxdepth $N -name 'x*'", "grep -rn x --include=*.{rs,toml} .", "find . -name '*.rs' -o -name '*.md'", "find *", "head -$(wc -l < a.txt) a.txt", "ls -la {a,b}.txt", "git diff HEAD -- *.txt"] {
+            if auto(line) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(line))); }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `cp -R src/. dst` writes through the links that are in `dst` already.
+    #[test]
+    fn copying_what_is_in_a_folder_merges() {
+        let (_dir, home, app, closed) = work();
+        for folder in ["src/sub", "dst"] { fs::create_dir_all(app.join(folder)).unwrap(); }
+        fs::write(app.join("src/a"), "new\n").unwrap();
+        fs::write(home.join("outside.txt"), "old\n").unwrap();
+        std::os::unix::fs::symlink(home.join("outside.txt"), app.join("dst/a")).unwrap();
+        let class = |line: &str| classify(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        for line in ["cp -R src/. dst", "cp -r src/./ dst", "cp -a src//. dst/", "cp -R src/sub/. dst", "cp -R . dst", "cd src && cp -R . ../dst", "cp src/a dst", "cp -R src/.// dst"] { assert!(class(line) >= Class::Unclear, "{:?} {line}", class(line)); }
+        for line in ["cp -R src dst", "cp -R src/ dst", "cp -R src/. new", "cp src/a new"] { assert_eq!(class(line), Class::EditInside, "{line}"); }
+    }
+
+    /// Short options stand in one word, with the value of the last one: `-if x=y`, `-onotify`.
+    #[test]
+    fn short_options_in_one_word_are_read_one_by_one() {
+        let (_dir, _home, app, closed) = work();
+        fs::create_dir_all(app.join(".git")).unwrap();
+        fs::write(app.join("a.txt"), "x\n").unwrap();
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let mut wrong = Vec::new();
+        for (care, lines) in [
+            // The account.
+            (Care::Ask, vec!["gh api repos/a/b/issues/1/comments -if body=x", "gh api repos/a/b/issues -iFtitle=x", "gh api -iX POST repos/a/b/issues", "gh api -iXPOST repos/a/b/issues", "gh api repos/a/b/issues --input=a.txt", "gh api -X GET -X POST repos/a/b/issues", "gh api repos/a/b/issues -f title=x -p graphql", "gh api repos/a/b -Z",
+                "gh auth status -at", "gh auth status --show-token=true", "git push origin dev -onotify", "git push -onf origin dev", "git push -o -n origin dev", "git push --push-option -n origin dev", "git push --repo -n", "git push -n --no-dry-run origin dev",
+                "git clean -fd -enotes", "git clean -fde notes", "git clean -fd --exclude -n", "git clean -n --no-dry-run -fd", "git clean -fd -- -n", "git checkout -qf", "git checkout -qB x", "git switch -qC x", "git switch -qf x", "git reset --har", "git restore --staged --no-staged a.txt", "git restore -SW a.txt", "git branch -vfm x", "git tag -afm x v1", "git tag --forc v1", "git tag -sfu key v1"]),
+            (Care::Always, vec!["git push -f -onotify origin dev", "git push -onotify -f origin dev", "git push -uvf origin x", "git push -qd origin x", "git push --del origin x", "git push --mirr origin", "git push --pru origin", "gh api -iX DELETE repos/a/b", "gh api -iXdelete repos/a/b", "gh pr merge 5 --admin=true", "gh pr -R a/b merge 5 --admin", "gh repo -R a/b delete",
+                "gh api user -iq env", "gh pr view 5 -cq env", "gh api user -iqenv", "git config --unset user.name"]),
+            (Care::Word, vec!["git push -n --receive-pack=./x origin dev", "git push -n --exec ./x origin dev", "git clone -qu ./x a b", "git clone --upload-p ./x a b"]),
+        ] {
+            for line in lines { match auto(line) { Auto::Listed(_, found) if found == care => {} other => wrong.push(format!("{care:?}: {other:?} {line}")) } }
+        }
+        for line in ["gh api repos/a/b/issues -i", "gh api -iX GET repos/a/b/issues", "gh api -XGET search/issues -f q=x", "gh api -X=GET repos/a/b", "gh api repos/a/b --paginate -q '.[].name'", "gh api -H 'Accept: x' repos/a/b", "gh api -HAccept:x repos/a/b", "gh api graphql -f query='query { viewer { login } }'", "gh auth status -a; gh pr list -L 5", "gh -R a/b pr view 5", "gh pr -R a/b view 5", "gh pr view -R a/b 5"] {
+            let line = line.strip_prefix("gh auth status -a; ").unwrap_or(line);
+            if auto(line) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(line))); }
+        }
+        for line in ["git push -n origin dev", "git push -nv origin dev", "git push --dry-run -onotify origin dev", "git clean -nd", "git clean -nfd -e x", "git tag -m '-f x' v1", "git tag -am 'delete f' v1", "git tag -mfix v1", "git branch -u origin/fix-D", "git switch -c feat", "git switch -cfeat", "git checkout -bfix", "git restore -qS a.txt", "git restore --staged a.txt", "gh auth status -a"] {
+            if matches!(auto(line), Auto::Listed(..)) { wrong.push(format!("listed: {:?} {line}", auto(line))); }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `ps e` shows the environment of each process, with the keys in it.
+    #[test]
+    fn the_environment_of_a_process_is_a_login() {
+        let (_dir, _home, app, closed) = work();
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let class = |line: &str| classify(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        let mut wrong = Vec::new();
+        for line in ["ps auxe", "ps auxwwe", "ps e", "ps eww", "ps axe -o pid,args", "ps -auxe", "ps -axe", "ps -ef e", "ps -e -E", "ps -eo pid,environ", "ps -eo pid,environ=X", "ps axo pid,environ", "ps -e -o environ", "ps -eoenviron", "ps --format pid,environ", "ps --format=environ", "ps -ue", "ps -u nobody-here -ef", "ps -C sleep e", "ps -p 1 e", "timeout 5 ps auxe", "ps auxe | grep x"] {
+            if !matches!(auto(line), Auto::Listed(_, Care::Always)) { wrong.push(format!("always: {:?} {line}", auto(line))); }
+            if class(line) < Class::Protected { wrong.push(format!("class: {:?} {line}", class(line))); }
+        }
+        for line in ["ps $(echo e)", "ps -$(echo auxe)"] { if auto(line) == Auto::Free { wrong.push(format!("free: {line}")); } }
+        for line in ["ps", "ps aux", "ps auxww", "ps ax", "ps -ef", "ps -eww", "ps -efH", "ps -eLf", "ps -ejH", "ps axo pid,etime,cmd", "ps -eo pid,etime,cmd", "ps -eo pid=,rss=,comm= --sort=-rss", "ps -eo pid,args --sort -rss | head", "ps -C sleep -o pid,args", "ps -o pid= -p 1", "ps -u root -o pid,comm", "ps -p 1,2 -o pid,etime", "ps 1", "ps f -p 1", "ps aux --forest", "ps -p $(pgrep x) -o pid,etime", "ps -aux"] {
+            if auto(line) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(line))); }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Each variable holds the one before it a few times: a short line that says millions of bytes.
+    #[test]
+    fn variables_that_grow_too_long_are_not_understood() {
+        let (_dir, _home, app, closed) = work();
+        let line = |depth: usize, end: &str| {
+            let sets = (1..=depth).map(|n| format!("a{n}={}; ", format!("$a{}", n - 1).repeat(4))).collect::<String>();
+            format!("a0=x; {sets}{end}")
+        };
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let begin = std::time::Instant::now();
+        for depth in [9, 12, 16, 18] {
+            let text = line(depth, &format!("echo $a{depth}"));
+            assert!(matches!(auto(&text), Auto::Listed(_, Care::Always)), "{depth} {:?}", auto(&text));
+            classify(&Request { kind: Kind::Command(&text), cwd: &app, project: &app, closed: &closed });
+            let brings = line(depth, &format!("git fetch origin pull/$a{depth}/head"));
+            assert_eq!(simpler::foreign_code(&brings).into_iter().collect::<Vec<_>>(), [brings]);
+        }
+        assert!(begin.elapsed().as_secs() < 5, "{:?}", begin.elapsed());
+        assert_eq!(auto(&line(3, "echo $a3")), Auto::Free);
+        assert_eq!(auto("D=src; F=$D/x.rs; cat $F $F"), Auto::Free);
     }
 
     /// There nearly every file is in the "project", so nothing gets looser.

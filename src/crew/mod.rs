@@ -9,7 +9,7 @@ pub mod doing;
 pub mod driver;
 pub mod flow;
 pub mod images;
-pub mod judge;
+pub mod explain;
 pub mod later;
 pub mod mentions;
 pub mod notify;

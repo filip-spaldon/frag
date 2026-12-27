@@ -31,8 +31,7 @@ pub enum Decision {
     Deny { reason: String },
     /// Only the user can answer. The request stays open.
     Ask,
-    /// frag cannot judge the command. Codex runs it in its sandbox, Claude's auto check decides, and
-    /// where nothing stands behind it the user has to answer.
+    /// Claude's own check decides. Where nothing stands behind a request the user has to answer.
     Agent,
 }
 
@@ -41,7 +40,7 @@ impl From<Verdict> for Decision {
         match verdict {
             Verdict::Allow => Self::Allow,
             Verdict::Refuse(reason) => Self::Deny { reason: reason.into() },
-            Verdict::Card | Verdict::Weigh(..) => Self::Ask,
+            Verdict::Card => Self::Ask,
             Verdict::Agent => Self::Agent,
         }
     }

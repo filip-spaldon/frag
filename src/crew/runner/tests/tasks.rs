@@ -58,7 +58,7 @@ def wait():
 "#;
 
 impl Crew {
-    /// The Coordinator is Claude in the auto mode, whose own check decides what frag cannot judge.
+    /// The Coordinator is Claude in the auto mode, whose own check decides.
     fn with_check(body: &str) -> Self {
         let mut crew = Self::with_stub(COORDINATOR, AgentKind::Claude, claude(&format!("{ASKS}{body}")));
         crew.tell(Command::Mode(Mode::Auto));

@@ -8,7 +8,6 @@ use crate::crew::def::{Access, Mode};
 use crate::crew::driver::{PlanStep, TurnInput};
 use crate::crew::flow::{self, Action, Input};
 use crate::crew::{images, mentions};
-use crate::crew::policy;
 use crate::crew::prompts;
 use crate::crew::record::{ChangedFile, RefMove};
 use crate::crew::report::{self, Report};
@@ -105,16 +104,6 @@ pub(super) struct Turn {
     pub requests: BTreeMap<String, Open>,
     /// The requests its agent decides itself, until the call runs or comes back.
     pub left: BTreeMap<String, Left>,
-    /// The pull requests whose code the user let it bring here.
-    pub foreign: BTreeSet<policy::Foreign>,
-    /// How often the judge refused something, one after another and since the user looked at a card, and what with which reason.
-    pub denied: u32,
-    pub denied_in_a_row: u32,
-    pub denied_actions: BTreeMap<String, (String, Vec<String>)>,
-    /// The commands whose code the judge has read and let through: what it read, what the user had written, and the words for the log.
-    pub read_code: BTreeMap<String, (crate::crew::judge::Facts, Vec<String>, String)>,
-    /// What the judge let through, with the words for the log, until the agent has its answer.
-    pub let_through: BTreeMap<String, String>,
     /// What was refused or taken back, so that it never ran.
     pub not_run: BTreeSet<String>,
     /// The reasons of frag's own refusals, which the agent's process reports again.
@@ -705,9 +694,9 @@ impl Runner {
             return Ok(());
         }
 
-        for path in self.no_tests(role, &files) {
-            if !turn.seen.facts.no_tests.contains(&path) { turn.seen.facts.no_tests.push(path); }
-        }
+        let others: Vec<PathBuf> = self.no_tests(role, &files).into_iter().filter(|path| !turn.seen.facts.no_tests.contains(path)).collect();
+        self.tell_no_tests(role, &others)?;
+        turn.seen.facts.no_tests.extend(others);
         turn.seen.facts.changes(files, refs);
         // Also what the job changed before a pause.
         // What a tester writes outside the project is a help of its own and needs no check.

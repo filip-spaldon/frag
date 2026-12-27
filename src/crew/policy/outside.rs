@@ -379,7 +379,7 @@ impl<'a> Outside<'a> {
     /// A path as a tool of an agent names it, from the real folder `base`.
     pub fn path(&self, base: &Path, path: &Path) -> Reach {
         let Some(text) = path.to_str() else { return Reach::Doubt };
-        if self.reads && (self.memory(base, text) || super::simpler::stored_output(&self.expand_home(text), &self.home, self.project)) { return Reach::Ordinary; }
+        if self.reads && (self.memory(base, text) || stored_output(&self.expand_home(text), &self.home, self.project)) { return Reach::Ordinary; }
         if named(text) && !self.is_project_name(text) { return Reach::Protected; }
         let path = self.expand_home(text);
         if path.to_str().is_some_and(|path| path.starts_with('~')) { return Reach::Doubt; }
@@ -526,7 +526,7 @@ impl<'a> Outside<'a> {
         // The whole text without any grammar first, only for names that need no context.
         if self.text(text, &[], false) == Reach::Protected { return (Reach::Protected, false); }
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { marks: false, trusts: false, again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { marks: false, trusts: false, again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         // Twice, because a variable can be used above the place where it is set.
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
@@ -541,7 +541,7 @@ impl<'a> Outside<'a> {
     /// The commands of a line, also those in `$(…)` and of a shell that it starts, with the values of its variables.
     pub fn parts(&self, place: &Place, text: &str) -> Parts {
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { marks: true, trusts: !defines(text), again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), given: HashSet::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { marks: true, trusts: !defines(text), again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
         shell.unfold();
@@ -553,7 +553,7 @@ impl<'a> Outside<'a> {
         // Only an address, not data, is what `curl -G` gives.
         let asks = |words: &Vec<Word>| words.iter().any(|word| base(&word[0]) == "curl") && words.iter().any(|word| matches!(&*word[0], "-G" | "--get")) && !words.iter().flatten().any(|word| word.contains('@'));
         let sends = shell.sends(&commands.iter().filter(|words| !asks(words)).cloned().collect::<Vec<_>>()) != Reach::Ordinary;
-        Parts { writes: shell.writes, reads: shell.reads, texts: shell.texts, fed: shell.fed, given: shell.given, folders, sends, inner: shell.inner, login: shell.login, broken: shell.broken || self.budget.spent(), cut: shell.cut, again: shell.again, lost: shell.lost, splits: shell.splits, commands }
+        Parts { writes: shell.writes, reads: shell.reads, texts: shell.texts, folders, sends, inner: shell.inner, login: shell.login, broken: shell.broken || self.budget.spent(), cut: shell.cut, again: shell.again, lost: shell.lost, splits: shell.splits, commands }
     }
 
     /// The real place of a path as a command in `folder` names it.
@@ -584,7 +584,7 @@ impl<'a> Outside<'a> {
                 let name = name.to_string_lossy();
                 // A key in published code belongs to nobody.
                 if name.starts_with('.') && !hidden || matches!(&*name, ".git" | "node_modules" | "target" | ".venv" | "venv" | "site-packages") { continue; }
-                let private = super::danger::login(&place.join(&*name)) && (name.starts_with('.') || credential(&name)) && !(ignores && ignored(&folder, &name));
+                let private = super::shows::login(&place.join(&*name)) && (name.starts_with('.') || credential(&name)) && !(ignores && ignored(&folder, &name));
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => if private && name.starts_with('.') && looks("x") { return Some(true) } else { folders.push(entry.path()) },
                     Ok(kind) if kind.is_file() && private && looks(&name) => return Some(true),
@@ -599,31 +599,6 @@ impl<'a> Outside<'a> {
     pub fn own_code(&self, real: &Path) -> bool { self.inside && real.starts_with(self.project) || self.worktree(real).is_some() }
 
     pub fn is_temporary(&self, real: &Path) -> bool { real.starts_with("/dev/shm") || self.temp.iter().any(|temp| below(real, temp) && !below(temp, real)) }
-
-    /// Whether a real path is in the home folder of an agent, starts programs by itself, or belongs to the system.
-    pub fn keeps(&self, real: &Path) -> bool {
-        if self.inside && let Ok(rest) = real.strip_prefix(self.project) {
-            // Claude puts the worktrees of its subagents there.
-            let mut parts = rest.components();
-            let tree = rest.starts_with(".claude/worktrees") && parts.by_ref().nth(2).is_some();
-            return named(&if tree { parts.as_path() } else { rest }.to_string_lossy()) || tree && parts.as_path().starts_with(".git");
-        }
-        let programs = || std::env::var_os("PATH").is_some_and(|all| std::env::split_paths(&all).any(|folder| folder.is_absolute() && below(&folder, &self.home) && below(real, &folder)));
-        let starts = real.extension().is_some_and(|end| ["desktop", "service", "timer", "socket"].iter().any(|own| end == *own));
-        let free = ["/dev/shm", "/dev/null", "/run/user", "/mnt", "/media", "/run/media"].iter().any(|place| real.starts_with(place));
-        let system = !free && !below(real, &self.home) && !self.temp.iter().any(|temp| below(real, temp)) && (writable(real) || real.starts_with("/dev"));
-        let services = real.starts_with("/run/user") && real.iter().any(|part| part == "systemd");
-        self.closed.iter().any(|place| below(real, place)) || named(&real.to_string_lossy()) || starts || below(real, &self.home.join("bin")) || programs() || services || system
-    }
-
-    /// The same for a file that is written: the notes that all agents share are there to be written. Not what git keeps there.
-    pub fn keeps_from_change(&self, real: &Path) -> bool { self.keeps(real) && !self.is_note(real) }
-
-    fn is_note(&self, real: &Path) -> bool {
-        let Some(notes) = resolve(Path::new(""), &self.home.join(".agents/memory")) else { return false };
-        real.strip_prefix(&notes).is_ok_and(|rest| !rest.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')))
-            && real.extension().is_none_or(|end| end == "md")
-    }
 
     fn expand_home(&self, text: &str) -> PathBuf {
         match text.strip_prefix('~') {
@@ -898,8 +873,6 @@ struct Shell<'a> {
     writes: HashSet<(usize, usize)>,
     /// The same for files behind `<`.
     reads: HashSet<(usize, usize)>,
-    /// The commands that read a file with `<`.
-    given: HashSet<usize>,
     /// The commands in `$(…)`, whose output becomes words of the line.
     inner: HashSet<usize>,
     /// It uses a login that stands in the environment, or its end cannot be told.
@@ -910,14 +883,12 @@ struct Shell<'a> {
     worst: Reach,
 }
 
-/// A line in its commands, for `danger`.
+/// A line in its commands, for `shows`.
 pub(super) struct Parts {
     pub commands: Vec<Vec<Word>>,
     pub writes: HashSet<(usize, usize)>,
     pub reads: HashSet<(usize, usize)>,
     pub texts: Vec<(usize, String)>,
-    pub fed: HashSet<usize>,
-    pub given: HashSet<usize>,
     /// The commands in `$(…)`, whose output becomes words of the line.
     pub inner: HashSet<usize>,
     pub folders: Vec<PathBuf>,
@@ -979,6 +950,19 @@ fn quote_end(text: &str) -> Option<usize> {
     None
 }
 
+/// Whether a path is a long output that Claude stored for a session of this project:
+/// `~/.claude/projects/<project>/<session>/tool-results/<name>`. Nothing in it may be a link.
+fn stored_output(path: &Path, home: &Path, project: &Path) -> bool {
+    let Some(project) = project.to_str() else { return false };
+    let folder = home.join(".claude/projects").join(project.replace(|c: char| !c.is_ascii_alphanumeric(), "-"));
+    let Ok(rest) = path.strip_prefix(&folder) else { return false };
+    let parts = rest.components().map(|part| part.as_os_str().to_str()).collect::<Option<Vec<_>>>();
+    let Some([session, "tool-results", name]) = parts.as_deref() else { return false };
+    session.len() == 36 && session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && !name.starts_with('.') && matches!(name.rsplit_once('.'), Some((_, "txt" | "json")))
+        && resolve(Path::new(""), path).as_deref() == Some(path) && path.is_file()
+}
+
 /// Whether a word of the shell stands before a command.
 fn begins_command(word: &str) -> bool { matches!(word, "do" | "then" | "else" | "while" | "until" | "if" | "elif" | "!") }
 
@@ -1037,7 +1021,6 @@ impl Shell<'_> {
                     self.close(&mut open);
                     open.into = c == '>' || rest.starts_with('>');
                     open.from = !open.into && !rest.starts_with("<<");
-                    if !open.into { self.given.insert(self.commands.len()); }
                     rest = rest.trim_start_matches(['<', '>', '&', '|']);
                     // `>(sudo ls)` begins a command, no file.
                     if rest.starts_with('(') { (open.into, open.from) = (false, false); }
@@ -1485,7 +1468,7 @@ impl Shell<'_> {
                     // The shell drops the name of a link for `..`, the file system goes to where it leads.
                     let short = climbs.then(|| without_dots(&base.join(&path)));
                     for path in [Some(path), short].into_iter().flatten() {
-                        // The kernel's own files are no real places, but `danger` has to know of them.
+                        // The kernel's own files are no real places, but `shows` has to know of them.
                         let own = Some(kernel(&base.join(&path))).filter(|path| self.marks && path.starts_with("/proc"));
                         let Some(real) = own.or_else(|| self.outside.real(&base, &path)) else { self.doubt(); continue };
                         if !folders.contains(&real) { folders.push(real); }

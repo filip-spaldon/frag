@@ -207,7 +207,7 @@ fn a_new_role_checks_the_next_changes() {
     assert_eq!(crew.open_items(), [item]);
 }
 
-/// Outside the project the rule about tests says nothing: the judge or the user has let it through.
+/// Outside the project the rule about tests says nothing: its own check or the user has let it through.
 #[test]
 fn a_tester_may_make_helpers_outside_the_project() {
     let mut crew = Crew::new();

@@ -153,7 +153,7 @@ fn an_agent_that_wakes_after_its_task_goes_on_with_the_job() {
     crew.agents.turn("executor", [
         tasks(&crew, "executor", vec![task("b1", "build", true)]), changed_tasks(), Step::Call("crew_report", waits), done(""),
         tasks(&crew, "executor", vec![BackgroundTask { ok: Some(true), ..task("b1", "build", false) }]), changed_tasks(),
-        Step::Event(DriverEvent::TurnStarted), Step::Ask(command("ls"), vec![report("done", "Built."), done("")]),
+        Step::Event(DriverEvent::TurnStarted), Step::Ask(OwnedKind::Tool { server: "frag-crew".into(), name: "crew_diff".into() }, vec![report("done", "Built."), done("")]),
     ]);
     crew.agents.turn(COORDINATOR, [done("Built.")]);
     assert_eq!(crew.say("build"), State::Idle);

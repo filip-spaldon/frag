@@ -600,7 +600,7 @@ fn a_committed_pause_survives_without_the_end_of_step() {
 #[test]
 fn coordinator_open_items_survive_delegation_and_restart() {
     let mut crew = Crew::new();
-    crew.agents.turn(COORDINATOR, [Step::Ask(command("git push"), vec![]), give("executor", "check it")]);
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![]), give("executor", "check it")]);
     crew.agents.turn("executor", [Step::Wait]);
     crew.say("check this");
     crew.deny("local only");
@@ -612,6 +612,27 @@ fn coordinator_open_items_survive_delegation_and_restart() {
     assert!(crew.events(Kind::Answer)[0].payload["open"].to_string().contains("local only"));
     crew.tell(Command::Dismiss(0));
     assert!(!crew.open_items().iter().any(|item| item.contains("local only")));
+}
+
+/// The log of an older frag holds what its judge decided. It is read as it was.
+#[test]
+fn a_crew_with_rulings_of_the_old_judge_opens_and_shows_them() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("first");
+    crew.kill();
+    let old = crate::crew::report::RefusedBy::Frag("nobody asked for it".into());
+    assert_eq!(json!(old), json!({"Frag": "nobody asked for it"}));
+    for (kind, text, info) in [(Kind::Settled, "allowed in auto: git push origin dev, as you wrote \"push it\"", json!({})), (Kind::Refused, "git push origin dev", json!({"by": {"Frag": "nobody asked for it"}}))] {
+        db::event(&crew.store.conn, &crew.session, Entry::new(kind, text).role(COORDINATOR).with(info)).unwrap();
+    }
+    crew.restore();
+    crew.agents.turn(COORDINATOR, [done("two")]);
+    assert_eq!(crew.say("second"), State::Idle);
+    assert_eq!(crew.answers(), ["one", "two"]);
+    let refused = crew.events(Kind::Refused).pop().unwrap();
+    assert_eq!(crate::crew::report::why_refused(&refused.payload).as_deref(), Some("nobody asked for it"));
+    assert!(crew.texts(Kind::Settled).pop().unwrap().starts_with("allowed in auto"));
 }
 
 #[test]

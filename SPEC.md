@@ -411,7 +411,7 @@ summary), and when there are none the answer is one line.
   a title is looked up in the user message it was made from (ignoring `since`/`own`), and without that
   message a title at the 80-character limit loses its last word; JSON tool inputs redact unescaped
   string values before formatting markers, and Codex `exec` commands and scripts are redacted without
-  their escapes.
+  their escapes. A value under a telling key (`password`, `token`, `passphrase`, `authorization`, …) of a tool's input is hidden whatever it looks like.
 - Failed commands: Claude's error flag, and Codex's results (§8.2). Whether a later success settles a
   prior failure uses the same rule as `src/crew/report.rs` (`settles_failure`, including sandbox
   refusals); a success settles a failure only in the same folder (the call's `workdir`, else the
@@ -442,8 +442,11 @@ summary), and when there are none the answer is one line.
   the old one, so it is the one that opens, and the copied items are dropped. The older session keeps its id. When only
   the newer one runs, has a crew, a name, captured memory or a link of a handoff, the older one joins it instead; when neither is free,
   both stay and the next scan tries again. A session that is shared, held, archived or in the trash is
-  never joined. A pair is joined once: where the user moves a segment later, it stays. A fork without
+  never joined, except two private ones of one workspace. Opening one session looks for its continuation first, and says so when a file that may be it cannot be
+  read. An id that was joined away leads to the session that took it. The result of a call that came in the new file goes to that call. A pair is joined once: where the user moves a segment later, it stays. A fork without
   `continued-in` stays a session of its own.
+- **Damaged or rewritten files**: a rollout that was cut or rewritten is read from its start and replaces the items from the first difference on, but only when it
+  could be read whole; a file with a damaged part adds and never removes, and a shorter one removes nothing.
 - **Paginated Codex threads**: a rollout that says its history is paginated and holds no items is
   not indexed; `frag doctor` lists it as `not readable yet`.
 - **Purged sessions** (§18): a transcript whose session was purged from the trash is not indexed again, also
@@ -500,7 +503,7 @@ OpenCode import (`~/opencode-work/session-import-pilot/revise_imports.py`) and l
 For other slash commands the arguments are the request. A session is never hidden when frag
 created it (`origin = frag`), or after `reopen`
 (`sessions.keep = 1`). One that an agent began because the user opened it from frag is kept in the same way when
-`no-task`, `smoke-test` or `no-reply` would hide it. Ingest recomputes the per-session reasons for each changed transcript
+`no-task`, `smoke-test` or `no-reply` would hide it, also when the agent ended before frag saw its file: then the one session that began in that folder between start and end is it. Ingest recomputes the per-session reasons for each changed transcript
 and the copy rule once per run. Hidden sessions stay in the store: `frag ls --all`,
 `frag search --all` and the TUI `hidden` view show them; `frag show` takes
 them by id. The fallback title (no Claude `ai-title`) is the first user message with a request.
@@ -767,6 +770,7 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   each change of the crew's state with `pane report-agent $HERDR_PANE_ID --source frag --agent crew` (`working`, `blocked`, `idle`)
   and its title with `pane report-metadata … --token frag=SID`; by that token, which `agent list` returns, the tab is found again.
   At its end it clears both and runs `pane release-agent`.
+- A tab whose agent went on with another session is not this session's any more. A message for a session that already runs in a tab is not sent: frag says so and the text stays.
 - frag stops nothing of herdr's and closes only a tab it made that got no agent: `x` says to close the
   tab there. A session in a tab cannot be trashed, and when `agent list` gives no answer nothing is.
   Native deletion asks `agent list` again under the start locks, and refuses a tab started since the
@@ -1169,7 +1173,9 @@ the non-invasive model:
   `auto_publish` (stricter of local config and last synced server setting via
   `workspace::effective_auto_publish`) is not `manual`, and no record of the session is older than
   the last `join` (`joined_at` in `workspaces-state.json`). A later `cd`, an import, a continuation
-  frag cannot link and a session imported again after a purge bind nothing. Leaving a workspace
+  frag cannot link and a session imported again after a purge bind nothing. A new session in a bound folder is private until its first
+  prompt is read and it is known what it continues (`private_start::settle_origins`): what continues a private, trashed or purged session is private too, and one of
+  unknown origin waits until `p` shares it. Leaving a workspace
   (`frag workspace rm` or `x` in Settings → Workspaces) warns and asks (or refuses when
   non-interactive) if private removals still wait for the server; confirming deletes the workspace's
   `outbox` rows and resets its sessions to `personal`/`private` in one transaction, noting that

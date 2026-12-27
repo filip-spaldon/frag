@@ -144,6 +144,10 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - A refusal no longer makes Codex start another turn after it was done, cards of ended subagents go away, and progress shows tests as passed only when all did.
 - Many or large images no longer block a crew. A loop ends after its 7 days.
 - The changes of a crew do not show the content of a file that a link such as `.env` leads to.
+- A Claude session that went on in a new file is found also when it is opened at once, with the results of its last tools. A damaged or rewritten transcript no longer
+  removes what was read before.
+- What continues a private session stays private in a team's folder. Passwords in the input of a tool no longer reach a handoff.
+- Short sessions of Codex and Agy started by frag stay in the list, and a message for a session that is open in a herdr tab is not lost.
 - A refused `/schedule`, `/loop` or `/goal` stands in the line again. `x` on a timer, a click on a role, and `p` in the details act only on what was chosen.
 - `R` no longer holds the window up. The native delete shows all its files before it takes a `yes`.
 - Notes: two writers at once keep both notes, archiving by a path finds exactly that note, a model replaces only notes of its project that it was shown, and secrets in notes

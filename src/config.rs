@@ -215,13 +215,15 @@ pub struct AgentsCfg {
 #[serde(default)]
 pub struct FragCfg {
     pub mouse: bool,
+    /// Off: no session can be made as a crew, and none that is a crew goes on as one.
+    pub crew: bool,
     /// Agents frag runs (`claude`, `codex`, `agy`); without the key those that are installed.
     pub agents: Vec<String>,
 }
 
 impl Default for FragCfg {
     fn default() -> Self {
-        FragCfg { mouse: true, agents: vec!["claude".into(), "codex".into()] }
+        FragCfg { mouse: true, crew: true, agents: vec!["claude".into(), "codex".into()] }
     }
 }
 
@@ -1011,6 +1013,20 @@ pub fn set_mouse(paths: &Paths, enabled: bool) -> Result<()> {
     })
 }
 
+pub fn set_crew(paths: &Paths, enabled: bool) -> Result<()> {
+    edit_config(paths, |doc| {
+        let frag = doc.entry("frag").or_insert(toml_edit::table());
+        frag.as_table_like_mut().context("invalid frag table")?.insert("crew", toml_edit::value(enabled));
+        Ok(())
+    })
+}
+
+/// What a way into a crew says while crews are off.
+pub const CREWS_OFF: &str = "crews are off; turn them on in Settings, Crew";
+
+/// Whether crews are on, as config.toml says now: a window can be older than the switch.
+pub fn crews_on(paths: &Paths) -> Result<bool> { Ok(Config::load(paths)?.frag.crew) }
+
 /// Writes the crew to `[crews.<name>]`. Only values that differ are touched, so comments stay.
 pub fn save_crew(paths: &Paths, name: &str, crew: &CrewDef) -> Result<()> {
     crew.validate()?;
@@ -1514,6 +1530,22 @@ mod tests {
             assert_eq!((fs::read(&config).unwrap(), fs::read(&tokens).unwrap()), (broken.to_vec(), broken.to_vec()));
         }
         assert_eq!(fs::read_dir(&paths.config_dir).unwrap().count(), 2, "nothing else is left there");
+    }
+
+    #[test]
+    fn crews_are_on_until_config_turns_them_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        assert!(crews_on(&paths).unwrap(), "no file");
+        let file = paths.config_dir.join("config.toml");
+        fs::write(&file, "# mine\n[frag]\nmouse = false\n").unwrap();
+        assert!(crews_on(&paths).unwrap(), "no key");
+        set_crew(&paths, false).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!crews_on(&paths).unwrap() && text.contains("crew = false") && text.contains("# mine") && text.contains("mouse = false"), "{text}");
+        set_crew(&paths, true).unwrap();
+        assert!(crews_on(&paths).unwrap());
     }
 
     #[test]

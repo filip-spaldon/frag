@@ -11,7 +11,7 @@ use crate::crew::def::{COORDINATOR, CrewDef, Mode};
 use crate::model::{AgentKind, now_ms};
 use crate::running::{self, Place, Running};
 use crate::cli::Ctx;
-use crate::config::KeyAction;
+use crate::config::{CREWS_OFF, KeyAction};
 use crate::store::SharedSessionCacheRow;
 use crate::sync::{self, SavedShare};
 use crate::{git, ingest, launch, open, teammate, workspace};
@@ -89,6 +89,8 @@ pub struct OpenForm {
     pub handoff: bool,
     pub rows: Vec<AgentRow>,
     pub crew: CrewRow,
+    /// Crews are on: the row of the crew is there.
+    pub crews: bool,
     /// Of the agents, then the crew.
     pub sel: usize,
     pub focus: Focus,
@@ -163,13 +165,13 @@ fn roles_by_agent(def: &CrewDef) -> Vec<String> {
 
 impl OpenForm {
     pub fn focus_row(&mut self, at: usize) {
-        match self.rows.len() {
-            n if at <= n => (self.sel, self.focus) = (at, Focus::Agent),
+        match self.rows.len() + usize::from(self.crews) {
+            n if at < n => (self.sel, self.focus) = (at, Focus::Agent),
             _ => self.focus = Focus::Message,
         }
     }
 
-    fn on_crew(&self) -> bool { self.sel == self.rows.len() }
+    fn on_crew(&self) -> bool { self.crews && self.sel == self.rows.len() }
 
     /// The team that would read what the chosen row starts, where the user can still say no.
     fn reader(&self) -> Option<&String> {
@@ -177,7 +179,7 @@ impl OpenForm {
     }
 
     fn step(&mut self, down: bool) {
-        let last = self.rows.len();
+        let last = (self.rows.len() + usize::from(self.crews)).saturating_sub(1);
         self.focus = match (self.focus, down) {
             (Focus::Folder, true) => Focus::Agent,
             (Focus::Folder, false) => Focus::Folder,
@@ -287,6 +289,7 @@ fn branch(folder: &str) -> Option<String> {
 impl App {
     pub(super) fn open_dialog(&mut self, session: Option<&str>) {
         self.poll_running();
+        self.crews_on();
         match self.open_form(session) {
             Ok(form) => {
                 let place = form.place.clone();
@@ -399,6 +402,7 @@ impl App {
 
     /// Continues a teammate's session as a new one, in a folder of the user.
     pub(super) fn open_teammate(&mut self, from: &SharedSessionCacheRow) {
+        self.crews_on();
         let form = teammate::dialog(from).and_then(|_| {
             let mut form = self.open_form(None)?;
             (form.name, form.place) = (from.title.clone(), format!("by {}", teammate::author(from)));
@@ -436,7 +440,8 @@ impl App {
             roles: Vec::new(), state: session.and_then(|sid| self.crew_word(sid)),
         };
         crew.take(&self.ctx.cfg);
-        let sel = if crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
+        let crews = self.ctx.cfg.frag.crew;
+        let sel = if crews && crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
         let place = row.as_ref().map_or(String::new(), |s| crate::cli::home_rel(&self.ctx.paths, &s.cwd));
         let mut form = OpenForm {
             session: session.map(str::to_string),
@@ -451,6 +456,7 @@ impl App {
             handoff: row.as_ref().is_some_and(|s| !s.chain.is_empty()),
             rows,
             crew,
+            crews,
             sel,
             focus: Focus::Agent,
             message: Input::whole(),
@@ -600,6 +606,12 @@ impl App {
     }
 
     fn open_crew_row(&mut self, mut f: Box<OpenForm>) {
+        // Turned off since the dialog was made.
+        if !self.crews_on() {
+            (f.crews, f.sel, f.error) = (false, f.sel.min(f.rows.len() - 1), Some(CREWS_OFF.into()));
+            self.dialog = Some(Dialog::Open(f));
+            return;
+        }
         match self.in_the_way(&f) {
             Ok(None) => {}
             Ok(Some(r)) if !rests(&r) => {
@@ -763,13 +775,15 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         Some(state) => format!("continue · {} · {state}", f.crew.names[0]),
         None => format!("new · {} · {}", f.crew.names[f.crew.at], f.crew.mode.as_str()),
     };
-    lines.push(Line::from(vec![
-        Span::styled(if f.on_crew() { "❯ " } else { "  " }, accent()),
-        Span::styled(format!("{:<9}", "Crew"), theme::bold()),
-        Span::styled(crew, if f.on_crew() && f.focus == Focus::Agent { theme::selected() } else { plain() }),
-    ]));
+    if f.crews {
+        lines.push(Line::from(vec![
+            Span::styled(if f.on_crew() { "❯ " } else { "  " }, accent()),
+            Span::styled(format!("{:<9}", "Crew"), theme::bold()),
+            Span::styled(crew, if f.on_crew() && f.focus == Focus::Agent { theme::selected() } else { plain() }),
+        ]));
+    }
     // Their place stays on the other rows too, so the message does not move.
-    let presets = f.crew.lines(iw);
+    let presets = if f.crews { f.crew.lines(iw) } else { Vec::new() };
     f.presets.set(presets.len());
     lines.extend(presets);
     let active = f.focus == Focus::Message;
@@ -831,11 +845,13 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
     f.first.set(above);
     f.compact.set(too_long(&lines));
     if f.compact.get() {
-        let others = f.rows.len();
+        // The first line behind the agents and the crew.
+        let end = above + f.rows.len() + usize::from(f.crews);
+        let others = end - above - 1;
         lines = lines.into_iter().enumerate()
-            .filter(|&(i, _)| i < above || i == above + f.sel || i > above + f.rows.len())
+            .filter(|&(i, _)| i < above || i == above + f.sel || i >= end)
             .map(|(_, line)| line).collect();
-        cursor = cursor.map(|(row, column)| (if row > above + f.rows.len() { row - others } else { row }, column));
+        cursor = cursor.map(|(row, column)| (if row >= end { row - others } else { row }, column));
     }
     (title, lines, cursor)
 }

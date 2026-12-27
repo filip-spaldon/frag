@@ -1192,6 +1192,8 @@ pub struct App {
     pub finished: HashMap<String, bool>,
     /// What is being stopped, by the id of what runs it.
     stops: HashMap<String, Stop>,
+    /// The stops that turning crews off waits for.
+    crews_off: Vec<String>,
     leaving: Option<Leave>,
     after_stop: Option<AfterStop>,
     /// The dialog behind the agent that starts now. It comes back when the start fails.
@@ -1255,6 +1257,7 @@ impl App {
             crew_calls: CrewCalls::default(),
             finished: HashMap::new(),
             stops: HashMap::new(),
+            crews_off: Vec::new(),
             leaving: None,
             after_stop: None,
             opened_from: None,
@@ -2049,7 +2052,7 @@ impl App {
             else if self.herdr_app.is_some() && r.attached && r.state == Some(RunState::Idle) { "idle" } else { r.word() }
         } else if let Some(&done) = self.finished.get(row) {
             if done { "done in the background" } else { "stopped" }
-        } else if let Some(word) = self.crews.get(row).map(|&state| crew::cli::word(state, false)).filter(|word| !matches!(*word, "idle" | "done")) {
+        } else if let Some(word) = self.crews.get(row).filter(|_| self.ctx.cfg.frag.crew).map(|&state| crew::cli::word(state, false)).filter(|word| !matches!(*word, "idle" | "done")) {
             word
         } else if self.active_sessions.contains(row) {
             "open in another window"
@@ -2200,6 +2203,18 @@ impl App {
             self.stop_failed.insert(id, why);
         }
         self.refresh_behind();
+        // The switch holds only when every crew has stopped.
+        let mut off = false;
+        if !self.crews_off.is_empty() && !self.crews_off.iter().any(|id| self.stops.contains_key(id)) {
+            let ids = std::mem::take(&mut self.crews_off);
+            match ids.iter().find_map(|id| self.stop_failed.get(id)).cloned() {
+                Some(why) => {
+                    if self.set_crews(true) { failed = Some(format!("crews stay on: {why}")); }
+                    if let Some(Dialog::Settings(form)) = &mut self.dialog { form.reload(&self.ctx); }
+                }
+                None => off = true,
+            }
+        }
         if let Some(next) = self.take_after_stop() {
             if let Some(e) = failed { self.error(e); }
             return self.go_on_after(next);
@@ -2210,7 +2225,7 @@ impl App {
             self.leaving = None;
             self.error(e);
         } else if left && self.after_stop.is_none() {
-            self.info("stopped");
+            self.info(if off { "crews are off" } else { "stopped" });
         }
         self.leave_now();
     }
@@ -2529,8 +2544,11 @@ impl App {
         self.poll_running();
         // One agent or crew runs it, also when it only rests: switch to that. With two, the dialog asks which.
         // An agent that rests may have missed what others did since: only the dialog can tell it.
-        let straight = |r: &Running| r.crew.is_some() || r.busy()
-            || !open::current(&self.ctx.paths, &self.ctx.store, &s.id, r.agent).is_ok_and(|n| n.is_some_and(|n| n.news));
+        // While crews are off, nothing leads into a crew's window.
+        let crews = self.crews_on();
+        let straight = |r: &Running| if r.crew.is_some() { crews } else {
+            r.busy() || !open::current(&self.ctx.paths, &self.ctx.store, &s.id, r.agent).is_ok_and(|n| n.is_some_and(|n| n.news))
+        };
         if let [r] = self.running_in(&s.id)[..] && straight(r) {
             let place = r.place.clone();
             self.finished.remove(&s.id);
@@ -2541,7 +2559,7 @@ impl App {
         if s.id.starts_with("new:") {
             return self.refresh_behind();
         }
-        if self.crew_is_busy(&s.id) && self.running_in(&s.id).is_empty() {
+        if crews && self.crew_is_busy(&s.id) && self.running_in(&s.id).is_empty() {
             return self.open_crew(&s.id);
         }
         // The process of its own resting crew holds the session too.
@@ -3474,6 +3492,9 @@ impl App {
         };
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char(',') => return,
+            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewSwitch)) => {
+                if self.ctx.cfg.frag.crew { self.turn_crews_off(&mut f, false) } else { self.turn_crews_on(&mut f) }
+            }
             KeyCode::Char('m') if f.tab == Tab::Crew => self.next_mode(&mut f),
             KeyCode::Char('n') if f.tab == Tab::Crew => self.name_role(&mut f),
             KeyCode::Char('c') if f.tab == Tab::Crew => self.name_copy(&mut f),
@@ -3693,6 +3714,57 @@ impl App {
         self.dialog = Some(Dialog::Settings(f));
     }
 
+    /// Whether crews are on, as config.toml says now: another frag may have changed it.
+    pub(super) fn crews_on(&mut self) -> bool {
+        // A config that does not load changes nothing here; a crew's process does not start with it.
+        if let Ok(on) = crate::config::crews_on(&self.ctx.paths) { self.ctx.cfg.frag.crew = on; }
+        self.ctx.cfg.frag.crew
+    }
+
+    fn set_crews(&mut self, on: bool) -> bool {
+        match crate::config::set_crew(&self.ctx.paths, on) {
+            Ok(()) => { self.ctx.cfg.frag.crew = on; true }
+            Err(error) => { self.error(format!("{error:#}")); false }
+        }
+    }
+
+    /// The processes of crews that run now, of this frag and of every other.
+    fn running_crews(&self) -> Vec<HostInfo> {
+        let mut hosts = self.hosts.as_deref().map(host::list).unwrap_or_default();
+        hosts.retain(|host| host.kind == HostKind::Crew);
+        hosts
+    }
+
+    fn turn_crews_on(&mut self, f: &mut SettingsForm) {
+        if !self.crews_off.is_empty() { return self.info("still stopping the crews"); }
+        if self.set_crews(true) { f.reload(&self.ctx); }
+    }
+
+    /// Turns crews off; those that run are stopped, when the user has said yes to that.
+    fn turn_crews_off(&mut self, f: &mut SettingsForm, stop: bool) {
+        let running = self.running_crews().len();
+        if running > 0 && !stop { f.ask = Some(Ask::CrewsOff(running)); return; }
+        // Off before they are listed for good: from here on no other one starts.
+        if !self.set_crews(false) { return; }
+        let running = self.running_crews();
+        if !running.is_empty() && !stop {
+            if self.set_crews(true) { f.ask = Some(Ask::CrewsOff(running.len())); }
+            return;
+        }
+        f.reload(&self.ctx);
+        if running.is_empty() { return self.info("crews are off"); }
+        let dir = self.hosts.clone().unwrap_or_default();
+        for host in running {
+            let id = host.id.clone();
+            self.crews_off.push(id.clone());
+            if self.stops.contains_key(&id) { continue; }
+            self.stop_failed.remove(&id);
+            let dir = dir.clone();
+            self.stops.insert(id, Stop { who: "the crew", worker: std::thread::spawn(move || host::stop(&dir, &host)) });
+        }
+        self.info("stopping the crews…");
+    }
+
     /// The chosen row, with the config and the rows as the file has them now.
     fn fresh_row(&mut self, f: &mut SettingsForm) -> Option<settings::Kind> {
         let chosen = f.entries.get(f.sel)?.kind.clone();
@@ -3821,6 +3893,7 @@ impl App {
     /// `y` does what was asked; for Bypass `n` goes on to the next mode.
     fn answer(&mut self, f: &mut SettingsForm, ask: Ask, key: KeyCode) {
         match (ask, key) {
+            (Ask::CrewsOff(_), KeyCode::Char('y')) => self.turn_crews_off(f, true),
             (Ask::Bypass(crew), KeyCode::Char('y')) => self.set_mode(f, &crew, Mode::Bypass),
             (Ask::Bypass(crew), KeyCode::Char('n')) => self.set_mode(f, &crew, Mode::Ask),
             (Ask::RemoveRole { crew, role }, KeyCode::Char('y')) => {

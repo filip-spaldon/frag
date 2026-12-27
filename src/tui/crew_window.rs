@@ -20,7 +20,7 @@ use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, dim, key, warn};
 use super::{code, crew_detail, crew_motion, pictures, ui};
 use crate::cli::home_rel;
-use crate::config::{Paths, parse_key_spec};
+use crate::config::{CREWS_OFF, Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
 use crate::crew::driver::AgentCommand;
 use crate::crew::commands::{self, Resolved, Skills, SlashEntry, WindowCommand};
@@ -665,6 +665,7 @@ impl App {
 
     /// Opens a crew: in herdr and in herdr-app in a tab of its own, else here.
     pub(super) fn open_crew(&mut self, session: &str) {
+        if !self.crews_on() { return self.error(CREWS_OFF); }
         if self.herdr.is_none() && self.herdr_app.is_none() { return self.show_crew(session, false); }
         let (frag, row) = match crate::launch::frag_exe().and_then(|frag| Ok((frag, self.ctx.store.session(session)?))) {
             Ok(found) => found,
@@ -682,6 +683,7 @@ impl App {
 
     /// Shows a crew in this window.
     pub(super) fn show_crew(&mut self, session: &str, alone: bool) {
+        if !self.crews_on() { return self.error(CREWS_OFF); }
         let shown = self.hosts.as_deref().and_then(|dir| hosts::show(dir, session).ok());
         let store = &self.ctx.store;
         let opened = View::open(store, session).and_then(|view| {
@@ -746,6 +748,7 @@ impl App {
     }
 
     pub(super) fn new_crew(&mut self, new: NewCrew) {
+        if !self.crews_on() { return self.no_crew(new.form, CREWS_OFF.into()); }
         let def = match CrewDef::load(&self.ctx.cfg, &new.name) {
             Ok(def) => CrewDef { mode: new.mode, ..def },
             Err(e) => return self.no_crew(new.form, format!("{e:#}")),

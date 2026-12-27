@@ -290,3 +290,26 @@ fn the_window_asks_for_the_colors_and_keeps_the_answer_off_its_keys() {
     term.shows("\x1b[?1049l");
     assert!(child.0.wait().unwrap().success());
 }
+
+#[test]
+fn crew_commands_say_that_crews_are_off() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = frag(home.path()).args(args).stdin(std::process::Stdio::null()).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+    };
+    let (made, out) = run(&["crew", "new"]);
+    let id = out.lines().find_map(|line| line.strip_prefix("crew ")).unwrap_or_else(|| panic!("{out}")).to_owned();
+    assert!(made, "{out}");
+    let config = home.path().join("config/frag/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "[frag]\ncrew = false\n").unwrap();
+    for args in [&["crew", "new"][..], &["crew", "new", "go"], &["crew", "open", &id], &["crew", "say", &id, "go"], &["crew", "answer", &id, "1", "once"]] {
+        let (ok, out) = run(args);
+        assert!(!ok && out.contains("crews are off; turn them on in Settings, Crew") && out.trim().lines().count() == 1, "{args:?}: {out}");
+    }
+    for args in [&["crew", "ls"][..], &["crew", "log", &id], &["crew", "stop", &id]] {
+        let (ok, out) = run(args);
+        assert!(ok, "{args:?}: {out}");
+    }
+}

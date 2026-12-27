@@ -13,6 +13,8 @@ pub enum Ask {
     Bypass(String),
     RemoveRole { crew: String, role: String },
     RemoveCrew(String),
+    /// Turning crews off stops this many that run.
+    CrewsOff(usize),
     RemoveWorkspace { name: String, pending: Vec<crate::sync::PendingRemoval> },
 }
 

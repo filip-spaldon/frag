@@ -77,6 +77,8 @@ pub enum Kind {
     File,
     /// `frag setup`: what frag has in the agents' own configs.
     Setup,
+    /// The switch that turns crews off and on.
+    CrewSwitch,
     /// A crew of `config.toml` or the built-in one, with its mode.
     Crew { crew: String },
     /// One role of a crew; `enter` opens its form.
@@ -472,7 +474,13 @@ pub fn workspace_entries(store: &Store, paths: &Paths, cfg: &Config) -> Vec<Entr
 /// Each crew with its mode, then its roles, the Coordinator first. A crew that does not load
 /// shows why and opens `config.toml`. Below stand the agents' own allow rules, which no mode changes.
 fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
-    let mut out = Vec::new();
+    let mut out = vec![Entry {
+        name: "Crew".into(),
+        detail: if cfg.frag.crew { "on" } else { "off" }.into(),
+        path: None,
+        kind: Kind::CrewSwitch,
+        note: None,
+    }];
     for name in CrewDef::names(cfg) {
         let row = |detail: String, path: Option<PathBuf>| Entry {
             name: name.clone(),

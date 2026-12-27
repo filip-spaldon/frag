@@ -2,14 +2,14 @@
 //! command line talk to it through the inbox in the database (SPEC §16.5).
 
 use super::{Host, HostInfo, HostKind, RunState, agent, proto::ClientMsg};
-use crate::config::Paths;
+use crate::config::{CREWS_OFF, Paths, crews_on};
 use crate::crew::db::{self, Command, Entry, Fate, Kind, State};
 use crate::crew::def::COORDINATOR;
 use crate::crew::notify::Notifier;
 use crate::crew::runner::{Progress, Runner};
 use crate::launch;
 use crate::store::Store;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::OpenOptionsExt;
@@ -43,6 +43,11 @@ impl From<State> for RunState {
 pub fn run(paths: &Paths, dir: &Path, id: &str, session: &str) -> Result<()> {
     let _guard = super::upgrade_guard(&paths.data_dir)?;
     let (host, info) = bind(paths, dir, id, session)?;
+    // Asked when it is listed: whoever turns crews off either finds this host or is read here.
+    if !crews_on(paths)? {
+        host.close();
+        bail!(CREWS_OFF);
+    }
     // Holds the lock of the session: a second host of a crew fails here.
     let runner = Runner::restore(Store::open(&paths.db)?, paths, session)?;
     serve_on(host, info, paths, dir, runner, IDLE, Notifier::default())
@@ -177,6 +182,10 @@ pub fn start() -> Start { Arc::new(|paths, dir, args| super::spawn_within(dir, a
 
 type Spawn<'a> = Box<dyn Fn(&[OsString]) -> Result<HostInfo> + 'a>;
 
+fn only_stops(command: &Command) -> bool {
+    matches!(command, Command::Stop | Command::StopWithTasks { .. } | Command::Pause(true) | Command::StopTask { .. } | Command::DropLater { .. })
+}
+
 /// How windows and the command line reach the crews.
 pub struct Crews<'a> {
     store: &'a Store,
@@ -196,8 +205,10 @@ impl<'a> Crews<'a> {
 
     pub fn runs(&self, session: &str) -> bool { find(self.dir, session).is_some() }
 
-    /// Starts the host of a crew, unless it runs. What an earlier one left goes on.
+    /// Starts the host of a crew, unless it runs. What an earlier one left goes on. Not while crews are off.
     pub fn wake(&self, session: &str) -> Result<()> {
+        // Asked anew each time: the window that asks may be older than the switch.
+        ensure!(crews_on(self.paths)?, CREWS_OFF);
         if self.runs(session) { return Ok(()); }
         let Err(error) = (self.spawn)(&["crew".into(), session.into()]) else { return Ok(()) };
         // Another window can have started it at the same moment.
@@ -213,7 +224,8 @@ impl<'a> Crews<'a> {
 
     /// Gives a crew a command, and first a host if it has none: a new host drops the commands from before its start.
     pub fn tell(&self, session: &str, command: &Command) -> Result<i64> {
-        self.wake(session)?;
+        // What only stops goes to a process that runs, also while crews are off.
+        if !(only_stops(command) && self.runs(session)) { self.wake(session)?; }
         db::send(&self.store.conn, session, command)
     }
 
@@ -221,5 +233,54 @@ impl<'a> Crews<'a> {
     pub fn again(&self, session: &str, id: i64, command: &Command) -> Result<i64> {
         let lost = db::fate(&self.store.conn, id)? == Fate::Waits && !self.runs(session) && db::cancel(&self.store.conn, id)?;
         if lost { self.tell(session, command) } else { Ok(id) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CREWS_OFF, set_crew};
+    use crate::crew::def::CrewDef;
+    use crate::model::AgentKind;
+
+    /// A crew without a process, in a home of its own.
+    fn a_crew() -> (tempfile::TempDir, Paths, PathBuf, Store, String) {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(root.path());
+        paths.ensure().unwrap();
+        let open = || Store::open(&paths.db).unwrap();
+        let sid = Runner::create(open(), &paths, CrewDef::built_in(), "default", None, root.path()).unwrap().session().to_owned();
+        let (dir, store) = (root.path().join("hosts"), open());
+        std::fs::create_dir_all(&dir).unwrap();
+        (root, paths, dir, store, sid)
+    }
+
+    #[test]
+    fn no_process_starts_while_crews_are_off() {
+        let (_root, paths, dir, store, sid) = a_crew();
+        set_crew(&paths, false).unwrap();
+        assert_eq!(run(&paths, &dir, "c1", &sid).unwrap_err().to_string(), CREWS_OFF);
+        assert!(crate::host::list(&dir).is_empty());
+        let crews = Crews::with_spawn(&store, &paths, &dir, Box::new(|_| panic!("no process")));
+        assert_eq!(crews.wake(&sid).unwrap_err().to_string(), CREWS_OFF);
+        for command in [Command::Message("go".into()), Command::Pause(false), Command::Wake, Command::Stop] {
+            assert_eq!(crews.tell(&sid, &command).unwrap_err().to_string(), CREWS_OFF, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_process_that_still_runs_takes_only_what_stops_it() {
+        let (root, paths, dir, store, sid) = a_crew();
+        let info = HostInfo { kind: HostKind::Crew, ..crate::running::tests::info("c1", Some(&sid), AgentKind::Claude, root.path()) };
+        crate::running::tests::put(&dir, &info);
+        set_crew(&paths, false).unwrap();
+        let crews = Crews::with_spawn(&store, &paths, &dir, Box::new(|_| panic!("no process")));
+        for command in [Command::Stop, Command::StopWithTasks { stop_tasks: None }, Command::Pause(true)] {
+            crews.tell(&sid, &command).unwrap();
+        }
+        for command in [Command::Message("go".into()), Command::Pause(false), Command::Wake] {
+            assert_eq!(crews.tell(&sid, &command).unwrap_err().to_string(), CREWS_OFF, "{command:?}");
+        }
+        assert_eq!(crews.wake(&sid).unwrap_err().to_string(), CREWS_OFF);
     }
 }

@@ -1679,7 +1679,9 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
                 let first = d.first.get();
                 // On a short screen only the chosen row shows: nothing else to click on.
                 let (row, crew, presets) = (source.saturating_sub(first), d.rows.len(), d.presets.get());
-                if !d.compact.get() && *source >= first && row <= crew + presets + 1 { select(if row > crew + presets { crew + 1 } else { row.min(crew) }); }
+                // The message, behind the agents and the row of the crew.
+                let message = crew + presets + usize::from(d.crews);
+                if !d.compact.get() && *source >= first && row <= message { select(if row == message { crew + usize::from(d.crews) } else { row.min(crew) }); }
                 if let Some(col) = col && let Some(input) = d.focused() { input.mouse_line(area, *col); }
             }
             Dialog::Rename(d) => if let Some(col) = col { d.title.mouse_line(area, *col); },
@@ -2027,6 +2029,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             Ask::RemoveRole { crew, role } => format!("Remove role {role} from {crew}? y · esc"),
             Ask::RemoveCrew(crew) if crew == "default" => "default: back to the built-in crew? y · esc".into(),
             Ask::RemoveCrew(crew) => format!("Remove crew {crew}? y · esc"),
+            Ask::CrewsOff(n) => format!("Crews off: stop {}? y · esc", plural(*n, "running crew", "running crews")),
             Ask::RemoveWorkspace { name, pending } if pending.is_empty() => {
                 format!("Leave {name}? Shared sessions stay with the team. y · esc")
             }
@@ -2115,6 +2118,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 keys = vec![("y", "Yes", 0), ("esc", "No", 0)];
             } else {
                 match sel.map(|e| &e.kind) {
+                    Some(settings::Kind::CrewSwitch) => keys.push(("enter", if app.ctx.cfg.frag.crew { "Turn off" } else { "Turn on" }, 0)),
                     Some(settings::Kind::Crew { crew }) => {
                         keys.push(("m", "Mode", 0));
                         keys.push(("n", "Role", 0));

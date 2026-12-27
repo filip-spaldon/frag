@@ -2942,6 +2942,8 @@ fn open_crew_tab(app: &mut App) {
     while !matches!(&app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Crew) {
         app.on_key(code(KeyCode::Right));
     }
+    // The first row turns crews off; the first crew stands below it.
+    app.on_key(code(KeyCode::Down));
 }
 
 fn select_row(app: &mut App, name: &str) {
@@ -5950,4 +5952,169 @@ fn teammate_sees_shared_crew_in_list_and_read_only_view() {
     }
     f.app.on_key(code(KeyCode::Enter));
     assert!(matches!(&f.app.dialog, Some(Dialog::Open(d)) if d.handoff && d.session.is_none() && d.from.is_some()));
+}
+
+fn crews_off(f: &mut Fx) {
+    crate::config::set_crew(&f.app.ctx.paths, false).unwrap();
+    f.app.ctx.cfg.frag.crew = false;
+}
+
+const SIZES: [(u16, u16); 4] = [(160, 8), (120, 30), (60, 16), (50, 30)];
+
+/// Nothing in the dialog is a crew or leads to one.
+fn no_crew_in_the_dialog(f: &mut Fx) {
+    for (w, h) in SIZES {
+        let out = render(&mut f.app, w, h);
+        assert!(!out.contains("Crew") && !out.contains("shift+tab") && !out.contains("preset"), "{w}x{h}:\n{out}");
+    }
+}
+
+#[test]
+fn the_dialog_has_no_crew_row_while_crews_are_off() {
+    let (mut f, sid, _) = login_flow();
+    crews_off(&mut f);
+    for session in [None, Some(sid.as_str())] {
+        f.app.open_dialog(session);
+        no_crew_in_the_dialog(&mut f);
+        // Below the agents comes the message, and no key goes further.
+        for _ in 0..6 { f.app.on_key(code(KeyCode::Down)); }
+        let Some(Dialog::Open(form)) = &f.app.dialog else { panic!("no dialog") };
+        assert!(form.focus == super::open_dialog::Focus::Message && form.sel < form.rows.len(), "{session:?}");
+        no_crew_in_the_dialog(&mut f);
+        f.app.on_key(code(KeyCode::Esc));
+    }
+}
+
+#[test]
+fn a_crew_session_opens_with_an_agent_while_crews_are_off() {
+    let (mut f, sid, _) = crewed();
+    crew_does(&mut f.app, &sid, db::State::NeedsYou);
+    f.app.reload();
+    select(&mut f.app, &sid);
+    crews_off(&mut f);
+    assert_eq!(f.app.state_word(&sid), "");
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Dialog::Open(form)) = &f.app.dialog else { panic!("not the dialog: {:?}", f.app.msg.as_ref().map(|m| &m.text)) };
+    assert!(form.sel < form.rows.len());
+    no_crew_in_the_dialog(&mut f);
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.settle();
+    assert!(matches!(f.app.screen, Screen::List) && planned(&f.app).session.as_deref() == Some(sid.as_str()), "{}", render(&mut f.app, 120, 30));
+    // No other way leads into its window.
+    f.app.pending = None;
+    f.app.open_crew(&sid);
+    assert!(matches!(f.app.screen, Screen::List));
+    assert_eq!(f.app.msg.as_ref().unwrap().text, crate::config::CREWS_OFF);
+    f.app.show_crew(&sid, false);
+    assert!(matches!(f.app.screen, Screen::List));
+    assert!(crate::host::crew::find(f.app.hosts.as_ref().unwrap(), &sid).is_none());
+}
+
+#[test]
+fn a_crew_window_with_an_old_config_makes_no_crew() {
+    let (mut f, _, _) = login_flow();
+    f.app.open_dialog(None);
+    // Another frag turns crews off while this dialog stands.
+    crate::config::set_crew(&f.app.ctx.paths, false).unwrap();
+    while matches!(&f.app.dialog, Some(Dialog::Open(form)) if form.sel < form.rows.len()) { f.app.on_key(code(KeyCode::Down)); }
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.settle();
+    assert!(f.app.pending.is_none(), "no crew is made");
+    let Some(Dialog::Open(form)) = &f.app.dialog else { panic!("no dialog") };
+    assert_eq!(form.error.as_deref(), Some(crate::config::CREWS_OFF));
+    no_crew_in_the_dialog_but_why(&mut f);
+}
+
+fn no_crew_in_the_dialog_but_why(f: &mut Fx) {
+    let out = render(&mut f.app, 120, 30);
+    assert!(!out.contains("new · default") && out.contains("crews are off"), "{out}");
+}
+
+fn switch_row(app: &mut App) {
+    open_crew_tab(app);
+    app.on_key(code(KeyCode::Up));
+    let Some(Dialog::Settings(st)) = &app.dialog else { panic!("expected settings") };
+    assert_eq!((st.sel, st.entries[0].name.as_str()), (0, "Crew"));
+}
+
+fn switch_word(app: &App) -> String {
+    let Some(Dialog::Settings(st)) = &app.dialog else { panic!("expected settings") };
+    st.entries[0].detail.clone()
+}
+
+#[test]
+fn settings_turn_crews_off_and_on() {
+    let mut f = fx();
+    switch_row(&mut f.app);
+    for (w, h) in SIZES {
+        let out = render(&mut f.app, w, h);
+        assert!(out.lines().any(|line| line.contains("Crew ") && line.contains(" on")) && out.contains("Turn off"), "{w}x{h}:\n{out}");
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(switch_word(&f.app), "off");
+    assert!(!crate::config::crews_on(&f.app.ctx.paths).unwrap());
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Turn on") && out.contains("coordinator"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(switch_word(&f.app), "on");
+    assert!(crate::config::crews_on(&f.app.ctx.paths).unwrap() && f.app.ctx.cfg.frag.crew);
+}
+
+/// A crew of this frag whose process is the given child of the test.
+fn crew_child(f: &mut Fx, sid: &str, folder: &std::path::Path, child: &std::process::Child) {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let info = HostInfo { kind: crate::host::HostKind::Crew, pid: child.id() as i32, start_ticks,
+        ..crate::running::tests::info("c1", Some(sid), AgentKind::Claude, folder) };
+    crate::running::tests::put(f.app.hosts.as_ref().unwrap(), &info);
+    f.app.poll_running();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn turning_crews_off_asks_and_stops_the_running_ones() {
+    let (mut f, sid, folder) = crewed();
+    let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    crew_child(&mut f, &sid, &folder, &child);
+    switch_row(&mut f.app);
+    for no in [code(KeyCode::Esc), ch('n')] {
+        f.app.on_key(code(KeyCode::Enter));
+        for (w, h) in SIZES {
+            let out = render(&mut f.app, w, h);
+            assert!(out.contains("stop 1 running crew"), "{w}x{h}:\n{out}");
+        }
+        f.app.on_key(no);
+        assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.ask.is_none()));
+        assert_eq!(switch_word(&f.app), "on");
+        assert!(crate::config::crews_on(&f.app.ctx.paths).unwrap() && child.try_wait().unwrap().is_none());
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('y'));
+    let reaper = std::thread::spawn(move || child.wait());
+    f.app.settle_stops();
+    reaper.join().unwrap().unwrap();
+    assert!(!crate::config::crews_on(&f.app.ctx.paths).unwrap() && !f.app.ctx.cfg.frag.crew);
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "crews are off");
+    assert_eq!(switch_word(&f.app), "off");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_crew_that_does_not_stop_leaves_crews_on() {
+    let (mut f, sid, folder) = crewed();
+    let mut stubborn = std::process::Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; echo ready; while :; do /usr/bin/sleep 1; done"])
+        .stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(stubborn.stdout.take().unwrap()), &mut String::new()).unwrap();
+    crew_child(&mut f, &sid, &folder, &stubborn);
+    switch_row(&mut f.app);
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('y'));
+    f.app.settle_stops();
+    let msg = f.app.msg.as_ref().unwrap();
+    assert!(msg.err && msg.text.starts_with("crews stay on: ") && msg.text.contains("did not stop"), "{}", msg.text);
+    assert!(crate::config::crews_on(&f.app.ctx.paths).unwrap() && f.app.ctx.cfg.frag.crew);
+    assert_eq!(switch_word(&f.app), "on");
+    let _ = stubborn.kill();
+    let _ = stubborn.wait();
 }

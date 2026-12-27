@@ -5,7 +5,7 @@ use super::db::{self, Command, Decision, Event, Fate, Kind, Scope, State};
 use super::def::CrewDef;
 use super::runner::Runner;
 use crate::cli::{Ctx, home_rel, plain, relative_time, short, truncate};
-use crate::config::Paths;
+use crate::config::{CREWS_OFF, Paths};
 use crate::host::{self, crew::Crews};
 use crate::launch;
 use crate::model::now_ms;
@@ -90,6 +90,8 @@ pub enum Answer {
 
 pub fn run(command: CrewCmd) -> Result<()> {
     let mut ctx = Ctx::open()?;
+    let works = matches!(command, CrewCmd::New { .. } | CrewCmd::Open { .. } | CrewCmd::Say { .. } | CrewCmd::Answer { .. });
+    ensure!(ctx.cfg.frag.crew || !works, CREWS_OFF);
     let (session, command) = match command {
         CrewCmd::Ls => return show(&list(&ctx.store, &ctx.paths)?),
         CrewCmd::Log { session } => return show(&log(&ctx.store, &crew(&ctx.store, &session)?)?),
@@ -140,6 +142,8 @@ pub fn run(command: CrewCmd) -> Result<()> {
     };
     let dir = host::dir_of(&ctx.paths.data_dir)?;
     let crews = Crews::new(&ctx.store, &ctx.paths, &dir);
+    // Nothing runs, and no process may start only to be stopped.
+    if !ctx.cfg.frag.crew && !crews.runs(&session) { return show("the crew does not run\n"); }
     match command {
         Some(command @ (Command::Decide { .. } | Command::StopWithTasks { .. })) => {
             taken(&ctx.store, &crews, &session, &command)?;

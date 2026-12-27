@@ -803,8 +803,12 @@ impl Guard {
             path.file_name().and_then(|n| n.to_str()).is_some_and(|n| [".claude-", ".codex-", ".gemini-"].iter().any(|p| n.starts_with(p)))
         }));
         let mut protected = Vec::new();
+        // A link to a folder above the home protects all of it as it is; what is in there need not be read.
+        let mut seen: HashSet<Id> = paths.home.canonicalize()?.ancestors().filter_map(|folder| fs::metadata(folder).ok()).map(|m| id(&m)).collect();
+        let real: Vec<PathBuf> = homes.iter().filter_map(|home| home.canonicalize().ok()).collect();
         for home in homes {
-            links(&home, 2, &mut protected).with_context(|| format!("looking for links into frag's folders in {}", shown(&home)))?;
+            let at = home.canonicalize().unwrap_or_else(|_| home.clone());
+            links(&at, &real, &mut seen, &mut protected).with_context(|| format!("looking for links into frag's folders in {}", shown(&home)))?;
             if let Ok(path) = home.canonicalize() && path != home {
                 protected.push(Protected { path, via: Some(home.clone()) });
             }
@@ -837,26 +841,31 @@ impl Guard {
     }
 }
 
-/// Where the links in `path` lead to, down to `depth`.
-fn links(path: &Path, depth: usize, found: &mut Vec<Protected>) -> Result<()> {
-    let Some(meta) = metadata(path)? else { return Ok(()) };
+/// Where the links in `path` lead to, at any depth, also behind other links. Each folder is read once.
+fn links(path: &Path, homes: &[PathBuf], seen: &mut HashSet<Id>, found: &mut Vec<Protected>) -> Result<()> {
+    let outside = !homes.iter().any(|home| path.starts_with(home));
+    // Nobody can use what lies in a closed folder behind a link. In a home all must be seen.
+    let meta = match metadata(path) {
+        Ok(Some(meta)) => meta,
+        Err(e) if !outside => return Err(e),
+        _ => return Ok(()),
+    };
     if meta.is_symlink() {
         // A link to nothing protects nothing.
         let Ok(real) = path.canonicalize() else { return Ok(()) };
         found.push(Protected { path: real.clone(), via: Some(path.into()) });
-        if depth > 0 && real.is_dir() {
-            let below = links(&real, depth, found);
-            // Behind a home all must be seen. Further down, nobody can use a folder that cannot be listed.
-            return if depth > 1 { below } else { Ok(()) };
-        }
+        return links(&real, homes, seen, found);
+    }
+    if !meta.is_dir() || !seen.insert(id(&meta)) {
         return Ok(());
     }
-    if meta.is_dir() && depth > 0 {
-        for child in children(path)? {
-            links(&child, depth - 1, found)?;
-        }
-    }
-    Ok(())
+    let inside = match children(path) {
+        Ok(inside) => inside,
+        // A running agent removes folders of its own.
+        Err(_) if outside || metadata(path)?.is_none() => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    inside.iter().try_for_each(|child| links(child, homes, seen, found))
 }
 
 /// Where file systems are mounted: deleting must not reach into one, also not into a bind mount.

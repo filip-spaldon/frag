@@ -641,6 +641,35 @@ fn sockets_and_pipes_are_named_and_go() {
 }
 
 #[test]
+fn links_deep_in_the_homes_count() {
+    for (link, target) in [
+        (".claude/projects/-home-u-app/memory", "memory"),
+        (".agents/skills/foo/SKILL.md", "skills/one/SKILL.md"),
+        (".codex/a/b/c/d/e/rules.md", "AGENTS.md"),
+    ] {
+        let f = Fixture::new();
+        let link = f.paths.home.join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(f.paths.config_dir.join(target), &link).unwrap();
+        f.refused(&f.backup(), link.to_str().unwrap());
+    }
+}
+
+#[test]
+fn links_in_a_circle_and_up_end() {
+    let f = Fixture::new();
+    let far = f.root().join("far/a/b/c");
+    fs::create_dir_all(&far).unwrap();
+    symlink(f.root().join("far"), far.join("again")).unwrap();
+    symlink(f.root().join("far"), f.paths.home.join(".claude/skills/mine/far")).unwrap();
+    symlink("loop", f.paths.home.join(".codex/loop")).unwrap();
+    f.plan().unwrap();
+    // Also what lies deep behind a link is in use.
+    symlink(f.paths.config_dir.join("memory"), far.join("memory")).unwrap();
+    f.refused(&f.backup(), far.join("memory").to_str().unwrap());
+}
+
+#[test]
 fn a_refusal_names_the_link_and_the_folder() {
     let f = Fixture::new();
     let up = f.paths.home.join(".claude/up");

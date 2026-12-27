@@ -86,12 +86,16 @@ impl Crew {
         }
     }
 
-    /// The number of the next command, which the crew's process took and has not done.
+    /// The number of the next command, which the crew's process took and has not done. The list of commands wakes the agent by itself.
     fn takes(&mut self) -> i64 {
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             self.f.app.tick_crew();
-            if let Some((id, _)) = db::take(&self.runner.conn, &self.sid).unwrap() { break id; }
+            match db::take(&self.runner.conn, &self.sid).unwrap() {
+                Some((id, Command::Wake)) => db::finish(&self.runner.conn, id, &Ok(())).unwrap(),
+                Some((id, _)) => break id,
+                None => {}
+            }
             assert!(Instant::now() < end, "nothing was sent");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -803,6 +807,39 @@ fn a_refused_message_stands_in_the_line_again() {
     assert!(out.contains("the crew is closed"), "{out}");
     c.f.app.msg = None;
     assert!(c.see(100, 30).contains("❯ go"));
+}
+
+#[test]
+fn a_refused_command_stands_in_the_line_again() {
+    let mut c = crew();
+    c.see(100, 30);
+    for text in ["/schedule 2h look at the long thing", "/goal all tests pass", "/loop 30m /compact", "/stop"] {
+        type_str(&mut c.f.app, text);
+        c.key(KeyCode::Enter);
+        let id = c.takes();
+        std::thread::sleep(Duration::from_millis(50));
+        db::finish(&c.runner.conn, id, &Err(anyhow::anyhow!("full"))).unwrap();
+        c.see(100, 30);
+        assert_eq!(line(&c), text);
+        // It is a command still.
+        c.key(KeyCode::Enter);
+        let id = c.takes();
+        db::finish(&c.runner.conn, id, &Ok(())).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        c.see(100, 30);
+        assert_eq!(line(&c), "");
+    }
+    // A long text that was pasted comes back whole, also when the window was left meanwhile.
+    let long = "one\ntwo\nthree\nfour\nfive";
+    type_str(&mut c.f.app, "/schedule 2h ");
+    c.f.app.on_paste(long);
+    c.key(KeyCode::Enter);
+    let id = c.takes();
+    c.key(KeyCode::Esc);
+    std::thread::sleep(Duration::from_millis(50));
+    db::finish(&c.runner.conn, id, &Err(anyhow::anyhow!("full"))).unwrap();
+    c.see(100, 30);
+    assert_eq!(line(&c), format!("/schedule 2h {long}"));
 }
 
 #[test]
@@ -2176,7 +2213,7 @@ fn what_the_crew_goes_on_with_has_its_page() {
     assert!(out.contains("Nothing comes by itself. /goal TEXT works") && !out.contains("Remove"), "{out}");
     c.key(KeyCode::Esc);
     let at = crate::model::now_ms() + 3 * 3_600_000;
-    let timer = |text: &str, every| json!({"text": text, "command": Command::Message(text.into()), "at": at, "every": every, "made": 0});
+    let timer = |text: &str, every| json!({"text": text, "command": Command::Message(text.into()), "at": at, "every": every, "made": text.len()});
     save(&c, None, json!({"goal": {"text": "all tests pass on every system we have", "rounds": 3, "tokens": 120_000}, "timers": [timer("check the build", json!({"ms": 1_800_000})), timer("publish it", json!(null))]}));
     let clock = crate::model::local_time(at);
     let clock = clock.split_once(' ').unwrap().1;
@@ -2191,10 +2228,77 @@ fn what_the_crew_goes_on_with_has_its_page() {
     }
     c.key(KeyCode::Down);
     c.press('x');
-    assert_eq!(c.told(), Command::DropLater { at: 0, text: "check the build".into() });
+    assert_eq!(c.told(), Command::DropLater { made: 15 });
     c.key(KeyCode::Up);
     c.press('x');
     assert_eq!(c.told(), Command::Goal(None));
+}
+
+#[test]
+fn x_takes_back_only_the_timer_that_is_chosen() {
+    let mut c = crew();
+    let at = crate::model::now_ms() + 3 * 3_600_000;
+    let timers = |c: &Crew, made: &[i64]| {
+        let timers: Vec<Value> = made.iter().map(|made| json!({"text": "check build", "command": Command::Message("check build".into()), "at": at + made, "every": null, "made": made})).collect();
+        save(c, None, json!({"timers": timers}));
+    };
+    timers(&c, &[1, 2, 3]);
+    c.see(100, 24);
+    type_str(&mut c.f.app, "/schedule");
+    c.key(KeyCode::Enter);
+    c.see(100, 24);
+    // Twice before the crew has done it.
+    c.press('x');
+    c.press('x');
+    assert_eq!(c.told(), Command::DropLater { made: 1 });
+    c.told_nothing();
+    // The first one fires, so the others move up.
+    timers(&c, &[2, 3]);
+    c.see(100, 24);
+    c.key(KeyCode::Down);
+    timers(&c, &[3]);
+    c.see(100, 24);
+    c.press('x');
+    assert_eq!(c.told(), Command::DropLater { made: 3 });
+    // The chosen one goes before the window is drawn again.
+    timers(&c, &[4, 5]);
+    c.see(100, 24);
+    timers(&c, &[6]);
+    look(&mut c.f.app);
+    c.press('x');
+    c.told_nothing();
+}
+
+/// `/roles` in another window.
+fn turn_off(c: &Crew, role: &str) {
+    let mut saved = db::load(&c.runner.conn, &c.sid).unwrap();
+    let gone = saved.def.roles.remove(role).unwrap();
+    saved.runtime["off_roles"][role] = json!(gone);
+    let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder: None, runtime: saved.runtime };
+    db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
+}
+
+#[test]
+fn a_role_that_goes_hands_no_click_or_key_to_the_next_one() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    contexts(&c);
+    c.see(120, 30);
+    type_str(&mut c.f.app, "/context");
+    c.key(KeyCode::Enter);
+    let at = locate(&mut c.f.app, "Planner");
+    click(&mut c.f.app, at);
+    std::thread::sleep(Duration::from_millis(460));
+    render(&mut c.f.app, 120, 30);
+    let mouse = |c: &mut Crew, kind| c.f.app.on_mouse(MouseEvent { kind, column: at.0, row: at.1, modifiers: KeyModifiers::NONE });
+    mouse(&mut c, MouseEventKind::Down(MouseButton::Left));
+    turn_off(&c, "planner");
+    // Not drawn yet: enter has nobody to go to.
+    look(&mut c.f.app);
+    c.key(KeyCode::Enter);
+    assert!(locate(&mut c.f.app, "Reviewer") == at);
+    mouse(&mut c, MouseEventKind::Up(MouseButton::Left));
+    c.told_nothing();
 }
 
 #[test]

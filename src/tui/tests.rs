@@ -3424,6 +3424,43 @@ fn wish(app: &App, sid: &str) -> String {
     app.ctx.store.conn.query_row("SELECT want FROM outbox WHERE key=?1", [sid], |r| r.get(0)).unwrap()
 }
 
+/// Search finds what the list does not show, and another frag can take its session away.
+#[test]
+fn details_never_act_on_another_session() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    let shared = team_session(&mut f.app, "s1", "Shared task", "ro");
+    let other = team_session(&mut f.app, "s2", "Other task", "private");
+    f.app.on_key(ch('w'));
+    for key in ['p', 'e'] {
+        f.app.filter = Filter::All;
+        f.app.reload();
+        f.app.open_detail(&other, None);
+        // The list only has the shared one.
+        f.app.filter = Filter::Agent(AgentKind::Codex);
+        f.app.reload();
+        f.app.select_session(&shared);
+        // Still there: it is the one that is meant.
+        f.app.on_key(ch(key));
+        let sid = match &f.app.dialog {
+            Some(Dialog::ShareSession(form)) => form.sid.clone(),
+            Some(Dialog::Rename(form)) => form.sid.clone(),
+            _ => panic!("no dialog for {key}"),
+        };
+        assert_eq!(sid, other);
+        f.app.on_key(code(KeyCode::Esc));
+        f.app.reload();
+        f.app.select_session(&shared);
+        f.app.ctx.store.conn.execute_batch("PRAGMA foreign_keys=OFF; SAVEPOINT gone").unwrap();
+        f.app.ctx.store.conn.execute("DELETE FROM sessions WHERE id=?1", [&other]).unwrap();
+        f.app.on_key(ch(key));
+        assert!(f.app.dialog.is_none() && matches!(f.app.screen, Screen::List), "{key}");
+        assert!(f.app.msg.as_ref().unwrap().err, "{key}");
+        assert_eq!(f.app.ctx.store.session(&shared).unwrap().share_mode, "ro");
+        f.app.ctx.store.conn.execute_batch("ROLLBACK TO gone; RELEASE gone").unwrap();
+    }
+}
+
 #[test]
 fn w5_share_dialog_refuses_a_rejoined_destination() {
     let mut f = fx();
@@ -3702,6 +3739,14 @@ fn a_slow_read_holds_only_the_chosen_row() {
     f.app.reading = Some(Reading { done, until: later, opens: Some(1) });
     f.app.on_key(code(KeyCode::Down));
     f.app.on_key(code(KeyCode::Enter));
+    // Nor does a paste or a click change what was confirmed.
+    f.app.ctx.cfg.frag.mouse = true;
+    if let Some(Dialog::Open(form)) = &mut f.app.dialog { form.focus = super::open_dialog::Focus::Message; }
+    f.app.on_paste("something else");
+    let row = locate(&mut f.app, "Agy  ");
+    click(&mut f.app, row);
+    let Some(Dialog::Open(form)) = &f.app.dialog else { panic!("no dialog") };
+    assert!(form.message.text().is_empty() && form.sel == 1 && form.focus == super::open_dialog::Focus::Message);
     assert!(f.app.tick() && f.app.pending.is_none() && matches!(f.app.dialog, Some(Dialog::Open(_))));
     tx.send(Ok(true)).unwrap();
     f.app.tick();
@@ -4720,6 +4765,33 @@ fn quit_with_k_pauses_what_works_and_closes() {
     let mut child = child;
     assert!(f.app.quit, "{:?}", f.app.msg.as_ref().map(|m| &m.text));
     assert!(!child.wait().unwrap().success(), "it was stopped");
+}
+
+#[test]
+fn quit_with_k_asks_again_when_another_window_shows_the_agent_now() {
+    let (mut f, sid, folder) = login_flow();
+    let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let dir = f.dir.path().join("hosts");
+    let host = HostInfo { pid: child.id() as i32, start_ticks, ..crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder) };
+    crate::running::tests::put(&dir, &host);
+    f.app.hosts = Some(dir.clone());
+    f.app.on_key(ch('q'));
+    assert!(render(&mut f.app, 120, 30).contains("Pause them too"));
+    crate::running::tests::put(&dir, &HostInfo { attached: true, ..host });
+    f.app.on_key(ch('k'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(!f.app.quit && out.contains("open in another window") && !out.contains("Pause"), "{out}");
+    f.app.settle_stops();
+    assert!(child.try_wait().unwrap().is_none(), "it goes on");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // One that has ended meanwhile holds nothing up.
+    std::fs::remove_file(dir.join("h1.json")).unwrap();
+    f.app.dialog = Some(Dialog::Quit(vec![crate::running::Running { attached: false, ..f.app.running[0].clone() }]));
+    f.app.on_key(ch('k'));
+    assert!(f.app.quit);
 }
 
 #[test]

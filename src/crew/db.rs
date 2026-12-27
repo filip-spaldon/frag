@@ -749,8 +749,8 @@ pub enum Command {
     Goal(Option<String>),
     /// Sends a message or runs a command at its time.
     Later(Box<super::later::Timer>),
-    /// Takes back a timer, by its place, if it still has this text.
-    DropLater { at: usize, text: String },
+    /// Takes back the timer with this number.
+    DropLater { made: i64 },
     /// Changes a role, or turns it off.
     SetRole { name: String, role: Option<RoleDef> },
     Finish,

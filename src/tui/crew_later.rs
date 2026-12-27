@@ -1,5 +1,6 @@
 //! What the crew goes on with by itself: its goal and the messages that come later.
 
+use super::crew_chosen::Chosen;
 use super::crew_talk::marked;
 use super::mouse::{self, Target};
 use super::theme::{accent, dim, plain, warn};
@@ -17,8 +18,13 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Default)]
 pub(super) struct Later {
     /// The goal, if there is one, comes first.
-    pub sel: usize,
+    pub sel: Chosen,
     top: usize,
+}
+
+/// What tells the entries apart: a timer has its own number, whatever it says and whenever it comes.
+pub(super) fn names(view: &View) -> Vec<String> {
+    view.goal.iter().map(|_| "goal".into()).chain(view.timers.iter().map(|timer| timer.made.to_string())).collect()
 }
 
 struct Entry { when: String, text: String, next: String, waits: bool }
@@ -55,15 +61,13 @@ pub(super) fn short(view: &View) -> String {
 }
 
 impl Later {
-    pub fn step(&mut self, view: &View, down: bool) {
-        let last = entries(view).len().saturating_sub(1);
-        self.sel = if down { (self.sel + 1).min(last) } else { self.sel.saturating_sub(1) };
-    }
+    pub fn step(&mut self, view: &View, down: bool) { self.sel.step(&names(view), down); }
 
     /// What takes the chosen one back.
     pub fn remove(&self, view: &View) -> Option<Command> {
-        let at = match (self.sel, &view.goal) { (0, Some(_)) => return Some(Command::Goal(None)), (sel, Some(_)) => sel - 1, (sel, None) => sel };
-        view.timers.get(at).map(|timer| Command::DropLater { at, text: timer.text.clone() })
+        let at = self.sel.now(&names(view))?;
+        let Some(at) = at.checked_sub(usize::from(view.goal.is_some())) else { return Some(Command::Goal(None)) };
+        view.timers.get(at).map(|timer| Command::DropLater { made: timer.made })
     }
 
     /// Returns how many rows there are and how many fit.
@@ -71,7 +75,8 @@ impl Later {
         let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
         let (width, height) = (usize::from(area.width), usize::from(area.height));
         let entries = entries(view);
-        self.sel = self.sel.min(entries.len().saturating_sub(1));
+        let names = names(view);
+        let sel = self.sel.shown(&names);
         let intro = if entries.is_empty() { "Nothing comes by itself. /goal TEXT works until it is done, /loop 30m TEXT repeats something, /schedule 18:00 TEXT does it later." }
             else { "What the crew goes on with by itself, in its present mode. What comes later needs this computer to run." };
         let intro = if !entries.is_empty() && view.state == crate::crew::db::State::Paused { "The crew is paused. Nothing of this comes until it goes on." } else { intro };
@@ -82,7 +87,7 @@ impl Later {
         // Too narrow for one row each: the time stands below the text.
         let one = width >= 2 + when + 2 + 20 + 3 + next;
         for (at, entry) in entries.iter().enumerate() {
-            let mark = |first: bool| if at != self.sel { Span::raw("  ") } else if first || !one { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
+            let mark = |first: bool| if at != sel { Span::raw("  ") } else if first || !one { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
             let style = if entry.waits { warn() } else { dim() };
             let text = crate::cli::plain(&entry.text).replace('\n', " ");
             if one {
@@ -95,13 +100,13 @@ impl Later {
                 lines.push((Line::from(vec![mark(false), Span::styled(ui::head_fit(&format!("{} · {}", entry.when, entry.next), width.saturating_sub(2)), style)]), Some(at)));
             }
         }
-        let first = lines.iter().position(|(_, of)| *of == Some(self.sel)).unwrap_or(0);
-        let last = lines.iter().rposition(|(_, of)| *of == Some(self.sel)).unwrap_or(0);
-        self.top = self.top.max((last + 1).saturating_sub(height)).min(if self.sel == 0 && last < height { 0 } else { first }).min(lines.len().saturating_sub(height));
+        let first = lines.iter().position(|(_, of)| *of == Some(sel)).unwrap_or(0);
+        let last = lines.iter().rposition(|(_, of)| *of == Some(sel)).unwrap_or(0);
+        self.top = self.top.max((last + 1).saturating_sub(height)).min(if sel == 0 && last < height { 0 } else { first }).min(lines.len().saturating_sub(height));
         let count = lines.len();
         for (y, (line, of)) in lines.into_iter().skip(self.top).take(height).enumerate() {
             let place = mouse::row(area, y);
-            if let Some(of) = of { mouse::hit(place, Target::Row(of, "crew".into())); }
+            if let Some(of) = of { mouse::hit(place, Target::Row(of, format!("later {}", names[of]))); }
             f.render_widget(Paragraph::new(line), place);
         }
         (count, height)

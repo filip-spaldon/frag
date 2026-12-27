@@ -1,5 +1,6 @@
 //! `/context` of the crew window: how full the context of each role is, and when it made room.
 
+use super::crew_chosen::Chosen;
 use super::crew_motion;
 use super::crew_progress::filled;
 use super::crew_talk::{COLUMNS, marked, role_name};
@@ -21,8 +22,7 @@ const WIDE: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Contexts {
-    /// The chosen role, by its place.
-    pub sel: usize,
+    pub sel: Chosen,
     top: usize,
 }
 
@@ -33,27 +33,29 @@ pub(super) fn roles(view: &View) -> Vec<(&str, AgentKind)> {
     roles
 }
 
+/// Their names, in the same order.
+pub(super) fn names(view: &View) -> Vec<String> { roles(view).into_iter().map(|(name, _)| name.to_owned()).collect() }
+
 impl Contexts {
-    pub fn step(&mut self, view: &View, down: bool) {
-        self.sel = if down { (self.sel + 1).min(view.def.roles.len().saturating_sub(1)) } else { self.sel.saturating_sub(1) };
-    }
+    pub fn step(&mut self, view: &View, down: bool) { self.sel.step(&names(view), down); }
 
     /// Returns how many rows there are and how many fit. `sent`: the commands the crew has not done yet.
     pub fn draw<'a>(
         &mut self, f: &mut Frame, area: Rect, view: &View, sent: impl Iterator<Item = &'a Command>, shown: &dyn Fn(&RoleDef) -> (String, String),
     ) -> (usize, usize) {
         let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
-        self.sel = self.sel.min(view.def.roles.len().saturating_sub(1));
+        let names = names(view);
+        let sel = self.sel.shown(&names);
         let asked: Vec<&str> = sent.filter_map(|command| if let Command::MakeRoom { role } = command { Some(role.as_str()) } else { None }).collect();
         let height = usize::from(area.height);
-        let lines = lines(view, &asked, self.sel, (usize::from(area.width), height), shown);
+        let lines = lines(view, &asked, sel, (usize::from(area.width), height), shown);
         // The introduction only goes when it has to.
-        let at = lines.iter().position(|(_, role)| *role == Some(self.sel)).unwrap_or(0);
-        self.top = self.top.max((at + 1).saturating_sub(height)).min(if self.sel == 0 && at < height { 0 } else { at }).min(lines.len().saturating_sub(height));
+        let at = lines.iter().position(|(_, role)| *role == Some(sel)).unwrap_or(0);
+        self.top = self.top.max((at + 1).saturating_sub(height)).min(if sel == 0 && at < height { 0 } else { at }).min(lines.len().saturating_sub(height));
         let count = lines.len();
         for (y, (line, role)) in lines.into_iter().skip(self.top).take(height).enumerate() {
             let place = mouse::row(area, y);
-            if let Some(role) = role { mouse::hit(place, Target::Row(role, "crew".into())); }
+            if let Some(role) = role { mouse::hit(place, Target::Row(role, format!("context {}", names[role]))); }
             f.render_widget(Paragraph::new(line), place);
         }
         (count, height)

@@ -64,6 +64,7 @@ pub struct Timer {
     pub command: Command,
     pub at: i64,
     pub every: Option<Every>,
+    /// When it was made. No two of a crew have the same, so it also is its number.
     pub made: i64,
 }
 

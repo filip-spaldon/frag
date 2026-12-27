@@ -290,6 +290,9 @@ impl App {
         }
     }
 
+    /// Enter was pressed: the dialog opens in a moment, as it is now.
+    pub(super) fn is_opening(&self) -> bool { matches!(self.dialog, Some(Dialog::Open(_))) && self.reading.as_ref().is_some_and(|reading| reading.opens.is_some()) }
+
     /// The agents may have worked since the last index run, which only follows the end of an agent.
     fn read_session(&mut self, session: &str, opens: Option<usize>) {
         #[cfg(test)]

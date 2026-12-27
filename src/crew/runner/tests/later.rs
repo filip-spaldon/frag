@@ -216,11 +216,13 @@ fn what_missed_its_time_is_told_and_not_done() {
 #[test]
 fn a_timer_is_taken_back_only_if_it_is_still_the_same() {
     let mut crew = Crew::new();
+    // Two that say the same, made at the same moment.
     crew.tell(timer(&crew, "one", 60, None));
-    crew.tell(timer(&crew, "two", 60, None));
-    assert!(crew.refused(Command::DropLater { at: 0, text: "two".into() }).contains("not there any more"));
-    crew.tell(Command::DropLater { at: 0, text: "one".into() });
-    assert_eq!(view(&crew).timers.iter().map(|timer| timer.text.as_str()).collect::<Vec<_>>(), ["two"]);
+    crew.tell(timer(&crew, "one", 90, None));
+    let timers = view(&crew).timers;
+    crew.tell(Command::DropLater { made: timers[0].made });
+    assert!(crew.refused(Command::DropLater { made: timers[0].made }).contains("not there any more"));
+    assert_eq!(view(&crew).timers, timers[1..]);
     for n in 1..crate::crew::later::MAX_TIMERS { crew.tell(timer(&crew, &n.to_string(), 60, None)); }
     let more = timer(&crew, "more", 60, None);
     assert!(crew.refused(more).contains("at most 10"));

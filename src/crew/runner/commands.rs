@@ -150,7 +150,7 @@ impl Runner {
             Command::MakeRoomAll => self.make_room_everywhere(),
             Command::Goal(text) => self.set_goal(text.as_deref()),
             Command::Later(timer) => self.add_timer(*timer),
-            Command::DropLater { at, text } => self.drop_timer(at, &text),
+            Command::DropLater { made } => self.drop_timer(made),
             Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),
             Command::Finish => {

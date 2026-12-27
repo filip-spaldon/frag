@@ -56,20 +56,21 @@ impl Runner {
 
     // ---------- timers ----------
 
-    pub(super) fn add_timer(&mut self, timer: Timer) -> Result<()> {
+    pub(super) fn add_timer(&mut self, mut timer: Timer) -> Result<()> {
         ensure!(self.halted != Some(State::Paused), "the crew is paused, so nothing would come; let it go on first");
         ensure!(self.runtime.timers.len() < MAX_TIMERS, "a crew has at most {MAX_TIMERS} messages for later: /schedule shows them");
         let when = if timer.at <= (self.clock)() { "now".into() } else { crate::model::local_time(timer.at) };
         let when = if timer.every.is_some() { format!("{}, first {when}", timer.rhythm()) } else { when };
         self.event(Entry::new(Kind::Notice, &format!("Comes {when}: {}", report::clip(&report::flat(&timer.text), 200))))?;
+        while self.runtime.timers.iter().any(|other| other.made == timer.made) { timer.made += 1; }
         self.runtime.timers.push(timer);
         // Also a crew that was ended is there for it.
         if self.halted == Some(State::Done) { self.halted = None; }
         Ok(())
     }
 
-    pub(super) fn drop_timer(&mut self, at: usize, text: &str) -> Result<()> {
-        ensure!(self.runtime.timers.get(at).is_some_and(|timer| timer.text == text), "it is not there any more");
+    pub(super) fn drop_timer(&mut self, made: i64) -> Result<()> {
+        let at = self.runtime.timers.iter().position(|timer| timer.made == made).context("it is not there any more")?;
         self.runtime.timers.remove(at);
         Ok(())
     }

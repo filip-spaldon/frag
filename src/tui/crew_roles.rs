@@ -1,6 +1,7 @@
 //! `/roles` of the crew window: who plays which role in this crew, and what the user changes about it.
 
 use super::{crew_motion, crew_talk};
+use super::crew_chosen::Chosen;
 use super::role_form::{NameForm, RoleForm};
 use super::theme::{self, accent, bold, dim, warn};
 use crate::crew::db::{Command, JobState, State};
@@ -13,8 +14,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct Roles {
-    /// The chosen row.
-    pub sel: usize,
+    pub sel: Chosen,
     /// The first line shown.
     pub top: usize,
     pub form: Option<Box<RoleForm>>,
@@ -64,6 +64,8 @@ pub(super) fn rows<'a>(view: &View, sent: impl Iterator<Item = &'a Command>) -> 
     rows.sort_by_key(|row| row.name != COORDINATOR);
     rows
 }
+
+pub(super) fn names(rows: &[Row]) -> Vec<String> { rows.iter().map(|row| row.name.clone()).collect() }
 
 /// The crew as the user wants it: with the roles that are on, once every change is done.
 pub(super) fn wanted(view: &View, rows: &[Row]) -> CrewDef {

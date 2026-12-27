@@ -4,6 +4,7 @@ pub mod app;
 mod clipboard;
 mod crew_card;
 mod crew_changes;
+mod crew_chosen;
 mod crew_context;
 mod crew_later;
 mod crew_detail;

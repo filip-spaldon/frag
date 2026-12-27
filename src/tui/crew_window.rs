@@ -8,7 +8,7 @@ use super::crew_context::{self, Contexts};
 use super::crew_input::Wrapped;
 use super::crew_later::{self, Later};
 use super::crew_names::Names;
-use super::crew_post::{Draft, Outgoing, Post};
+use super::crew_post::{Draft, Outgoing, Post, Sent};
 use super::crew_roles::{self, Roles};
 use super::crew_talk::{self, Item};
 use super::input::Input;
@@ -160,7 +160,7 @@ pub struct CrewWindow {
 enum CrewNews {
     Made(Result<String>, NewCrew),
     /// A command and its number. `open`: the crew shows once it has it.
-    Told { session: String, open: bool, command: Option<Command>, sent: Result<Option<i64>> },
+    Told { session: String, open: bool, command: Option<Command>, typed: Option<String>, sent: Result<Option<i64>> },
     Branch(String, Option<String>),
     /// For the list of an `@`.
     Named(String, u64, Skills),
@@ -536,8 +536,8 @@ impl CrewWindow {
             Page::Detail(_, top) => *top = Some(moved(top.unwrap_or(end))).filter(|top| *top < end),
             Page::Roles(roles) if roles.form.is_some() => {}
             Page::Roles(roles) => {
-                let last = crew_roles::rows(&self.view, self.post.pending()).len().saturating_sub(1);
-                roles.sel = if down { (roles.sel + 1).min(last) } else { roles.sel.saturating_sub(1) };
+                let rows = crew_roles::rows(&self.view, self.post.pending());
+                roles.sel.step(&crew_roles::names(&rows), down);
             }
             Page::Context(context) => context.step(&self.view, down),
             Page::Later(later) => later.step(&self.view, down),
@@ -585,7 +585,8 @@ impl CrewWindow {
             Page::Roles(roles) if roles.name.is_some() => vec![hint("enter", "Save", 0), hint("esc", "Back", 0)],
             Page::Roles(roles) => {
                 let mut keys = vec![hint("enter", "Change", 0), hint("s", "Save as a preset", 1), hint("↑↓", "Move", 2), hint("esc", "Back", 0)];
-                if let Some(row) = self.roles().get(roles.sel).filter(|row| row.name != COORDINATOR) {
+                let rows = self.roles();
+                if let Some(row) = roles.sel.now(&crew_roles::names(&rows)).map(|at| &rows[at]).filter(|row| row.name != COORDINATOR) {
                     keys.insert(1, hint("x", if row.wanted().1 { "Turn off" } else { "Turn on" }, 0));
                 }
                 keys
@@ -784,7 +785,7 @@ impl App {
             return self.send_crew(Some(command));
         }
         self.info("reaching the crew…");
-        self.reach_crew(session, true, Outgoing { command: Some(command), lost: None });
+        self.reach_crew(session, true, Outgoing { command: Some(command), typed: None, lost: None });
     }
 
     fn reach_crew(&mut self, session: String, open: bool, out: Outgoing) {
@@ -792,14 +793,17 @@ impl App {
         let (paths, dir, start) = (self.ctx.paths.clone(), self.hosts.clone(), self.crew_calls.start.clone());
         self.crew_thread(move || {
             let sent = reach(&paths, dir.as_deref(), &start, &session, &out);
-            CrewNews::Told { session, open, command: out.command, sent }
+            CrewNews::Told { session, open, command: out.command, typed: out.typed, sent }
         });
     }
 
     /// Sends a command from the window, behind those before it. None: only its process is needed.
-    fn send_crew(&mut self, command: Option<Command>) {
+    fn send_crew(&mut self, command: Option<Command>) { self.send_typed(command, None); }
+
+    /// `typed`: the line it comes from, which stands there again if the crew does not do it.
+    fn send_typed(&mut self, command: Option<Command>, typed: Option<String>) {
         let Screen::Crew(window) = &mut self.screen else { return };
-        window.post.queue.push_back(Outgoing { command, lost: None });
+        window.post.queue.push_back(Outgoing { command, typed, lost: None });
         let session = window.session.clone();
         self.pump_crew(session);
     }
@@ -854,19 +858,19 @@ impl App {
                     Err(e) => self.error(format!("the session keeps its name: {e:#}. /rename TEXT names it")),
                 }
             }
-            CrewNews::Told { session, open, command, sent } => {
+            CrewNews::Told { session, open, command, typed, sent } => {
                 let here = matches!(&self.screen, Screen::Crew(window) if window.session == session);
                 let post = self.post(&session);
                 if !open { post.under_way = None; }
                 match sent {
                     Ok(id) => {
-                        post.sent.extend(id.zip(command));
+                        post.sent.extend(id.zip(command).map(|(id, command)| Sent { id, command, typed }));
                         if open && !here { self.open_crew(&session); }
                     }
                     // The user did not ask for it, and is elsewhere.
                     Err(_) if !here && command == Some(Command::Wake) => {}
                     Err(e) => {
-                        post.give_back(command);
+                        post.give_back(command, typed);
                         if here { self.error(format!("{e:#}")); } else { self.crew_failed(&session, format!("not sent: {e:#}")); }
                     }
                 }
@@ -883,16 +887,16 @@ impl App {
         self.crew_calls.looked = Instant::now();
         let mut failed = Vec::new();
         for (session, post) in &mut self.crew_calls.posts {
-            for (id, command) in std::mem::take(&mut post.sent) {
-                let why = match db::fate(&self.ctx.store.conn, id) {
+            for sent in std::mem::take(&mut post.sent) {
+                let why = match db::fate(&self.ctx.store.conn, sent.id) {
                     Ok(Fate::Applied) => continue,
                     Ok(Fate::UnknownOutcome) => UNKNOWN.into(),
                     Ok(Fate::Refused(why)) => why,
                     Ok(Fate::Cancelled) => NOT_DONE.into(),
-                    Ok(Fate::Waits | Fate::Taken) | Err(_) => { post.sent.push((id, command)); continue; }
+                    Ok(Fate::Waits | Fate::Taken) | Err(_) => { post.sent.push(sent); continue; }
                 };
-                if command == Command::Wake { continue; }
-                post.give_back(Some(command));
+                if sent.command == Command::Wake { continue; }
+                post.give_back(Some(sent.command), sent.typed);
                 failed.push((session.clone(), why));
             }
         }
@@ -916,31 +920,31 @@ impl App {
         let mut again = false;
         let fates = window.read(store, self.hosts.as_deref()).and_then(|new| {
             again = new;
-            window.post.sent.iter().map(|(id, _)| db::fate(&store.conn, *id)).collect::<Result<Vec<_>>>()
+            window.post.sent.iter().map(|sent| db::fate(&store.conn, sent.id)).collect::<Result<Vec<_>>>()
         });
         let left = fates.is_ok() && std::mem::take(&mut window.post.left);
         let mut fail = |text: String| failed = Some(Msg { text, err: true });
         match fates {
             Err(e) => fail(format!("{e:#}")),
-            Ok(fates) => for (fate, (id, command)) in fates.into_iter().zip(std::mem::take(&mut window.post.sent)) {
+            Ok(fates) => for (fate, Sent { id, command, typed }) in fates.into_iter().zip(std::mem::take(&mut window.post.sent)) {
                 let why = match fate {
                     Fate::Applied => continue,
                     Fate::Waits | Fate::Taken | Fate::UnknownOutcome | Fate::Cancelled if command == Command::Wake && !window.runs => continue,
                     Fate::Waits if !window.runs && left && db::cancel(&store.conn, id).unwrap_or(false) => NOT_DONE.into(),
                     Fate::Waits if !window.runs => {
-                        window.post.queue.push_back(Outgoing { command: Some(command), lost: Some(id) });
+                        window.post.queue.push_back(Outgoing { command: Some(command), typed, lost: Some(id) });
                         continue;
                     }
                     Fate::Taken if !window.runs => UNKNOWN.into(),
                     Fate::Waits | Fate::Taken => {
-                        window.post.sent.push((id, command));
+                        window.post.sent.push(Sent { id, command, typed });
                         continue;
                     }
                     Fate::UnknownOutcome => UNKNOWN.into(),
                     Fate::Refused(why) => why,
                     Fate::Cancelled => NOT_DONE.into(),
                 };
-                window.post.give_back(Some(command));
+                window.post.give_back(Some(command), typed);
                 fail(why);
             },
         }
@@ -1108,7 +1112,8 @@ impl App {
     fn run_slash_line(&mut self, text: String) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if !window.attached(&text).is_empty() { return self.error("a command takes no image: send it with a message".to_owned()); }
-        match commands::resolve(&window.whole(&text), window.live()) {
+        let whole = window.whole(&text);
+        match commands::resolve(&whole, window.live()) {
             Ok(Resolved::Window(WindowCommand::Mode)) => {
                 window.clear_line();
                 let at = Mode::ALL.iter().position(|mode| *mode == window.current_mode()).unwrap_or(0);
@@ -1149,7 +1154,7 @@ impl App {
             Ok(Resolved::Runner(command)) => {
                 window.clear_line();
                 window.top = None;
-                self.send_crew(Some(command));
+                self.send_typed(Some(command), Some(whole));
             }
             Err(error) => self.error(format!("{error:#}")),
         }
@@ -1222,7 +1227,10 @@ impl App {
             Page::Later(later) => match k.code {
                 KeyCode::Esc => window.page = Page::Talk,
                 KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
-                KeyCode::Char('x') if k.modifiers.is_empty() => if let Some(command) = later.remove(&window.view) { self.send_crew(Some(command)); },
+                // Not twice while the crew has not done it yet.
+                KeyCode::Char('x') if k.modifiers.is_empty() => if let Some(command) = later.remove(&window.view).filter(|command| !window.post.pending().any(|sent| sent == command)) {
+                    self.send_crew(Some(command));
+                },
                 _ => {}
             },
             Page::Changes(..) => self.changes_key(k),
@@ -1235,10 +1243,10 @@ impl App {
         match k.code {
             KeyCode::Esc => window.page = Page::Talk,
             KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
-            KeyCode::Enter => if let Some((role, _)) = crew_context::roles(&window.view).get(context.sel) {
-                let role = role.to_string();
-                self.send_crew(Some(Command::MakeRoom { role }));
-            },
+            KeyCode::Enter => {
+                let mut names = crew_context::names(&window.view);
+                if let Some(at) = context.sel.now(&names) { self.send_crew(Some(Command::MakeRoom { role: names.swap_remove(at) })); }
+            }
             _ => {}
         }
     }
@@ -1280,7 +1288,7 @@ impl App {
             }
             return;
         }
-        let row = rows.get(roles.sel);
+        let row = roles.sel.now(&crew_roles::names(&rows)).map(|at| &rows[at]);
         match k.code {
             KeyCode::Char('s') if k.modifiers.is_empty() => roles.name = Some(Box::new(NameForm::new(NewName::Preset, CrewDef::names(&self.ctx.cfg)))),
             KeyCode::Esc => window.page = Page::Talk,
@@ -1508,6 +1516,7 @@ impl App {
         let end = window.end();
         // It opens what was clicked and nothing else: an enter would mean what waits for one.
         let enter = KeyEvent::from(KeyCode::Enter);
+        let rows = window.roles();
         match &mut window.page {
             Page::Talk => {
                 let Some((item, _)) = window.items.get(at).cloned() else { return };
@@ -1520,10 +1529,10 @@ impl App {
                 if window.selected.replace(item) == Some(item) { window.open_item(item); }
             }
             Page::Changes(changes, _) => if std::mem::replace(&mut changes.sel, at) == at { self.changes_key(enter); },
-            Page::Roles(roles) if roles.form.is_none() && roles.name.is_none() => if std::mem::replace(&mut roles.sel, at) == at { self.roles_key(enter); },
-            Page::Context(context) => if std::mem::replace(&mut context.sel, at) == at { self.context_key(enter); },
+            Page::Roles(roles) if roles.form.is_none() && roles.name.is_none() => if roles.sel.click(&crew_roles::names(&rows), at) { self.roles_key(enter); },
+            Page::Context(context) => if context.sel.click(&crew_context::names(&window.view), at) { self.context_key(enter); },
             // A click only chooses.
-            Page::Later(later) => later.sel = at,
+            Page::Later(later) => _ = later.sel.click(&crew_later::names(&window.view), at),
             Page::Detail(_, top) => {
                 let Some(id) = window.long.get(at).copied().filter(|_| !double) else { return };
                 if !window.thoughts.remove(&id) { window.thoughts.insert(id); }
@@ -1676,19 +1685,20 @@ fn draw_roles(f: &mut Frame, area: Rect, window: &mut CrewWindow, live: &Live) {
         area = above;
     }
     let height = usize::from(area.height);
-    roles.sel = roles.sel.min(rows.len().saturating_sub(1));
-    let lines = crew_roles::lines(&rows, roles.sel, usize::from(area.width), &|def| shown_spec(live.models(def.agent), &def.model, &def.effort));
+    let names = crew_roles::names(&rows);
+    let sel = roles.sel.shown(&names);
+    let lines = crew_roles::lines(&rows, sel, usize::from(area.width), &|def| shown_spec(live.models(def.agent), &def.model, &def.effort));
     // The whole chosen role is in sight, its first line above all.
-    let of_chosen = |(_, row): &(Line, Option<usize>)| *row == Some(roles.sel);
+    let of_chosen = |(_, row): &(Line, Option<usize>)| *row == Some(sel);
     let start = lines.iter().position(of_chosen).unwrap_or(0);
     let end = lines.iter().rposition(of_chosen).map_or(0, |at| at + 1);
-    let start = if roles.sel == 0 { 0 } else { start };
+    let start = if sel == 0 { 0 } else { start };
     roles.top = roles.top.max(end.saturating_sub(height)).min(start).min(lines.len().saturating_sub(height));
     let top = roles.top;
     (window.rows, window.height) = (lines.len(), height);
     for (y, (line, row)) in lines.into_iter().skip(top).take(height).enumerate() {
         let place = mouse::row(area, y);
-        if let Some(row) = row { mouse::hit(place, Target::Row(row, "crew".into())); }
+        if let Some(row) = row { mouse::hit(place, Target::Row(row, format!("roles {}", names[row]))); }
         f.render_widget(Paragraph::new(line), place);
     }
 }
@@ -1800,7 +1810,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         // Below the line that folds them the points are text to be read.
         let folds = |(item, rows): &(Item, Range<usize>)| !matches!(item, Item::Open(_)) || rows.start == first + y;
         if let Some(at) = row.item.and_then(|item| window.items.iter().position(|(known, _)| *known == item)).filter(|at| folds(&window.items[*at])) {
-            mouse::hit(area, Target::Row(at, "crew".into()));
+            mouse::hit(area, Target::Row(at, format!("{:?}", row.item)));
         }
         let chosen = row.item.is_some() && row.item == window.selected;
         let mut line = row.line;

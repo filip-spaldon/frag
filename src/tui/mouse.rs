@@ -290,6 +290,8 @@ impl App {
             return;
         }
         let Some((target, double)) = self.mouse.gesture(event) else { return };
+        // Enter was pressed: only the keys that leave the dialog still count.
+        if self.is_opening() && !matches!(target, Target::Key(_)) { return; }
         if matches!(target, Target::Row(..)) { self.mouse.selection.opened(); }
         let direction = match event.kind {
             MouseEventKind::ScrollUp => KeyCode::Up,

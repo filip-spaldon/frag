@@ -2195,6 +2195,7 @@ impl App {
     }
 
     pub(super) fn on_paste(&mut self, text: &str) {
+        if self.is_opening() { return; }
         match &mut self.dialog {
             Some(Dialog::Open(form)) => {
                 match form.input() {
@@ -2275,11 +2276,11 @@ impl App {
             return;
         }
         if keys.matches(KeyAction::Share, k) {
-            self.open_share_session();
+            self.open_share_selected();
             return;
         }
         if keys.matches(KeyAction::Rename, k) {
-            self.open_rename();
+            if let Some(session) = self.selected().cloned() { self.open_rename(&session); }
             return;
         }
         if keys.matches(KeyAction::New, k) {
@@ -2465,14 +2466,17 @@ impl App {
         self.open_dialog(Some(&s.id));
     }
 
-    fn open_share_session(&mut self) {
+    fn open_share_selected(&mut self) {
         if self.workspace != "personal"
             && matches!(self.selected_list_row(), Some(ListRow::Remote(_)))
         {
             self.info("a teammate's session; enter continues it as your own");
             return;
         }
-        let Some(s) = self.selected().cloned() else { return };
+        if let Some(s) = self.selected().cloned() { self.open_share_session(s); }
+    }
+
+    fn open_share_session(&mut self, s: SessionRow) {
         if s.status == "trashed" {
             self.error("session is in the trash; press r to restore it first");
             return;
@@ -2555,8 +2559,7 @@ impl App {
         self.dialog = Some(Dialog::ShareSession(form));
     }
 
-    fn open_rename(&mut self) {
-        let Some(s) = self.selected() else { return };
+    fn open_rename(&mut self, s: &SessionRow) {
         self.dialog = Some(Dialog::Rename(RenameForm {
             sid: s.id.clone(),
             title: s.title.as_str().into(),
@@ -2793,8 +2796,7 @@ impl App {
             && d.remote_snap.is_none()
         {
             let id = d.session.id.clone();
-            self.select_session(&id);
-            self.open_share_session();
+            if let Some(session) = self.detail_session(&id) { self.open_share_session(session); }
             return;
         }
         let Screen::Detail(d) = &mut self.screen else { return };
@@ -2835,11 +2837,28 @@ impl App {
                     self.info("a teammate's session keeps its title; enter continues it as your own");
                 } else {
                     let id = d.session.id.clone();
-                    self.select_session(&id);
-                    self.open_rename();
+                    if let Some(session) = self.detail_session(&id) { self.open_rename(&session); }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The session of the open details as it is now, also selected in the list. One that has gone closes them: the list has another one selected.
+    fn detail_session(&mut self, id: &str) -> Option<SessionRow> {
+        match self.ctx.store.session(id) {
+            Ok(session) => {
+                self.select_session(id);
+                Some(session)
+            }
+            Err(e) => {
+                self.screen = Screen::List;
+                self.search = self.search_back.take();
+                self.run_search();
+                self.reload();
+                self.error(format!("{e:#}"));
+                None
+            }
         }
     }
 
@@ -3048,7 +3067,15 @@ impl App {
                 return match k.code {
                     KeyCode::Enter => self.quit = true,
                     KeyCode::Char('k') if busy.iter().any(pausable) => {
-                        let pause: Vec<Running> = busy.iter().filter(|r| pausable(r)).cloned().collect();
+                        // The question can have stood here for a while.
+                        self.poll_running();
+                        let now = |r: &Running| self.running.iter().find(|now| now.id() == r.id()).map(pausable);
+                        if busy.iter().any(|r| pausable(r) && now(r) == Some(false)) {
+                            self.ask_quit();
+                            return self.info("another window shows one of them now");
+                        }
+                        let pause: Vec<Running> = busy.iter().filter(|r| pausable(r) && now(r).is_some()).cloned().collect();
+                        if pause.is_empty() { self.quit = true; return; }
                         self.stop_agents(&pause);
                         self.leaving = Some(Leave::Close);
                     }

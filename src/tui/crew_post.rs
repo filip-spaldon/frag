@@ -20,8 +20,9 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    /// What the user typed of a command, if anything.
-    fn of(command: Command) -> Option<Self> {
+    /// What the user typed of a command, if anything. `typed`: the line of a slash command.
+    fn of(command: Command, typed: Option<String>) -> Option<Self> {
+        if let Some(text) = typed { return Some(Self { text, ..Self::default() }); }
         match command {
             Command::Message(text) => Some(Self { literal: text.starts_with('/'), text, ..Self::default() }),
             Command::Images { text, images, numbers } => Some(Self { literal: text.starts_with('/'), images: numbered(&text, &images, &numbers).into_iter().collect(), text, ..Self::default() }),
@@ -35,8 +36,17 @@ impl Draft {
 /// A command for the crew, or none when it only needs its process.
 pub(super) struct Outgoing {
     pub command: Option<Command>,
+    /// The slash command the user wrote for it.
+    pub typed: Option<String>,
     /// The number it had when its process went before it took it.
     pub lost: Option<i64>,
+}
+
+/// A command that is in the database.
+pub(super) struct Sent {
+    pub id: i64,
+    pub command: Command,
+    pub typed: Option<String>,
 }
 
 #[derive(Default)]
@@ -44,7 +54,7 @@ pub(super) struct Post {
     /// Waits for the one before it, is on its way, is in the database but not done.
     pub queue: VecDeque<Outgoing>,
     pub under_way: Option<Option<Command>>,
-    pub sent: Vec<(i64, Command)>,
+    pub sent: Vec<Sent>,
     /// What was not sent, oldest first. Each stands in the line again once that is empty.
     pub kept: VecDeque<Draft>,
     /// The line of a window that was left.
@@ -54,11 +64,11 @@ pub(super) struct Post {
 }
 
 impl Post {
-    pub fn give_back(&mut self, command: Option<Command>) { self.kept.extend(command.and_then(Draft::of)); }
+    pub fn give_back(&mut self, command: Option<Command>, typed: Option<String>) { self.kept.extend(command.and_then(|command| Draft::of(command, typed))); }
 
     /// The commands the crew has not done yet.
     pub fn pending(&self) -> impl DoubleEndedIterator<Item = &Command> {
-        self.sent.iter().map(|(_, command)| command).chain(self.under_way.iter().flatten())
+        self.sent.iter().map(|sent| &sent.command).chain(self.under_way.iter().flatten())
             .chain(self.queue.iter().filter_map(|out| out.command.as_ref()))
     }
 }

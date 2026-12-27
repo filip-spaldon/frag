@@ -352,6 +352,11 @@ impl App {
         let opens = self.reading.take().and_then(|reading| reading.opens);
         if self.msg.as_ref().is_some_and(|msg| msg.text == READS) { self.msg = None; }
         let Some(Dialog::Open(mut form)) = self.dialog.take_if(|dialog| matches!(dialog, Dialog::Open(_))) else { return };
+        // It may have turned out to be the beginning of another one.
+        if let Some(sid) = &form.session && let Ok(now) = self.ctx.store.resolve_session(sid) && now != *sid {
+            form.session = Some(now);
+            self.reload();
+        }
         if let Err(e) = self.read_natives(&mut form) { form.error = Some(format!("{e:#}")); }
         match opens {
             Some(sel) => {

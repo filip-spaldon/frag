@@ -989,9 +989,10 @@ fn sharing_line(app: &App, s: &SessionRow) -> Option<Line<'static>> {
                 format!("Private here, still shared on the server: {}.", reason.trim_end_matches('.')),
                 theme::err(),
             ),
-            None if s.held => {
+            None if let Some(by) = s.held => {
                 let key = app.ctx.cfg.keys.get(KeyAction::Share);
-                Line::styled(format!("private · may be the one you started as private · {key} shares it"), theme::warn())
+                let why = if by == crate::private_start::ORIGIN { "frag does not know yet what it continues" } else { "may be the one you started as private" };
+                Line::styled(format!("private · {why} · {key} shares it"), theme::warn())
             }
             None => Line::styled("private · this session stays on this machine", theme::dim()),
         },

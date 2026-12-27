@@ -3,7 +3,7 @@
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, now_ms};
-use crate::private_start::{self, Claim};
+use crate::private_start;
 use crate::{curation, noise, sync, workspace};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default)]
 pub struct FileReport {
     pub changed: bool,
+    /// Its agent writes it now, or frag cannot read what is in it.
+    pub unread: bool,
     pub items_inserted: usize,
     pub unknown_records: u64,
 }
@@ -98,14 +100,25 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         store.put_ingest_state(&IngestState { path: path_s, inode, size, offset: size, mtime })?;
         return Ok(FileReport { changed: true, ..Default::default() });
     }
-    let start = match &state {
-        Some(s) if s.inode == inode && size >= s.offset => s.offset,
+    let mut start = match &state {
+        // Written again without growing, or with another length before the place frag knows: all of it is read again.
+        Some(s) if s.inode == inode && size >= s.offset && size != s.size && after_a_line(path, s.offset) => s.offset,
         _ => 0,
     };
     let mut parsed = adapter.parse(path, start as u64)?;
-    if parsed.retry || parsed.paginated_unreadable {
-        return Ok(FileReport::default());
+    if agent == AgentKind::Codex && start > 0
+        && let Some(seg) = &seg
+        && store.has_any_item(&seg.id, &parsed.items)?
+    {
+        // It was cut and counts from there again.
+        start = 0;
+        parsed = adapter.parse(path, 0)?;
     }
+    if parsed.retry || parsed.paginated_unreadable {
+        return Ok(FileReport { unread: true, ..Default::default() });
+    }
+    // Only a whole read tells that something is no longer there.
+    let whole = !parsed.broken && (agent == AgentKind::Agy || parsed.new_offset as i64 >= size);
     let state_for = |offset: i64| IngestState { path: path_s.clone(), inode, size, offset, mtime };
 
     if let Some(parent) = parsed.meta.side_of.as_deref() {
@@ -209,10 +222,10 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         let copied = store.copied_refs(agent, &native_id)?;
         parsed.items.retain(|item| !copied.contains(&item.source_ref));
     }
-    let inserted = if agent == AgentKind::Agy {
-        store.sync_chat_snapshot(&seg_id, &parsed.items)?
-    } else {
-        store.insert_items(&seg_id, &parsed.items)?
+    let inserted = match agent {
+        AgentKind::Agy if whole => store.sync_chat_snapshot(&seg_id, &parsed.items)?,
+        AgentKind::Codex if whole && start == 0 => store.sync_rewritten(&seg_id, &parsed.items)?,
+        _ => store.insert_items(&seg_id, &parsed.items)?,
     };
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
@@ -223,7 +236,8 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         None => (store.ensure_session_for_segment(&seg_id)?, false),
     };
     // A session gets its workspace here or never: only read from its first line, with no link to
-    // another session (a continuation may belong to a private one) and never after a purge.
+    // another session (a continuation may belong to a private one) and never after a purge. It stays
+    // private until all files are read, which tell what it continues (`private_start::settle_origins`).
     if new_session && !preserve_title && !continuation && start == 0
         && let Some((cfg, paths)) = team
         && let Some(cwd) = parsed.meta.start_cwd.as_deref()
@@ -233,21 +247,16 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         && let Some((ws, to)) = workspace::new_session_destination(cfg, paths, Path::new(cwd), started)
     {
         let tx = store.immediate_tx()?;
-        let mut held = None;
         if sync::here(&tx, &ws)?.is_some_and(|now| now.is(&to)) {
-            match private_start::claim(store, agent, &native_id, Path::new(cwd), started)? {
-                None => sync::share(store, &session_id, &ws)?,
-                Some(claim) => {
-                    store.set_session_workspace(&session_id, &ws, "private")?;
-                    if let Claim::MayBe(wish) = claim {
-                        private_start::hold_for(store, &session_id, wish, Path::new(cwd), started, Some(&to))?;
-                        held = Some(wish);
-                    }
-                }
-            }
+            store.set_session_workspace(&session_id, &ws, "private")?;
+            private_start::hold_for(store, &session_id, private_start::ORIGIN, Path::new(cwd), started, Some(&to))?;
         }
         tx.commit()?;
-        if let Some(wish) = held { private_start::settle(store, wish)?; }
+    }
+    if !preserve_title && store.session_held(&session_id)? == Some(private_start::ORIGIN) {
+        // Its first prompt came after its header.
+        if continuation { store.set_session_workspace(&session_id, "personal", "private")?; }
+        for old in &parsed.derived_from { store.note_derived(agent, old, &native_id)?; }
     }
     if !preserve_title && let Some(title) = parsed.meta.title.as_deref()
         && (seg.as_ref().and_then(|s| s.title.as_deref()) != Some(title)
@@ -259,8 +268,23 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
     for next in &parsed.continued_in {
         store.note_continued(agent, &native_id, next)?;
     }
-    store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
-    Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records })
+    // A rollout that is damaged, or being written again, is read as a whole the next time too.
+    let again = agent == AgentKind::Codex && start == 0 && seg.is_some() && !whole;
+    store.put_ingest_state(&state_for(if again { 0 } else { parsed.new_offset as i64 }))?;
+    Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records, ..Default::default() })
+}
+
+/// Whether a line ends at `offset`, as one did when frag read up to there.
+fn after_a_line(path: &Path, offset: i64) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut last = [0];
+    offset == 0 || std::fs::File::open(path).and_then(|file| file.read_exact_at(&mut last, offset as u64 - 1)).is_ok_and(|()| last == *b"\n")
+}
+
+/// Once files were read: who may read a new session, and which are one. Returns how many were joined.
+fn finish(store: &Store) -> Result<usize> {
+    private_start::settle_origins(store)?;
+    store.join_continued()
 }
 
 /// Takes the handoff line and the empty line after it off a user item, when its link is stored.
@@ -435,7 +459,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     if let Err(e) = sync_claude_btw(store, paths.agent_root(AgentKind::Claude)) {
         rep.errors.push(format!("claude /btw: {e:#}"));
     }
-    let joined = store.join_continued().unwrap_or_else(|e| {
+    let joined = finish(store).unwrap_or_else(|e| {
         rep.errors.push(format!("continued sessions: {e:#}"));
         0
     });
@@ -449,29 +473,44 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
 }
 
 /// Reads what the native files of one session hold now, before an agent takes it over: its own files first, then those
-/// frag does not know yet, as the session may go on in one. False when that was not all of it.
+/// frag does not know yet, as the session may go on in one. False when that was not all of it. When the session runs on in
+/// another one, `resolve_session` leads there.
 fn run_session(store: &Store, paths: &Paths, cfg: &Config, session: &str, until: Instant) -> Result<bool> {
     sync::refresh_here(store, paths, cfg)?;
     let (index_since, noise_res) = (store.index_since()?, noise::compile(&cfg.noise.extra_patterns));
     let (mut whole, mut changed) = (true, false);
+    // Whether all that stands in the file is read.
     let mut read = |adapter: &dyn Adapter, path: &Path| {
-        ingest_file_opts(store, adapter, path, &noise_res, Some(&paths.data_dir), index_since, Some((cfg, paths))).map(|r| changed |= r.changed)
+        ingest_file_opts(store, adapter, path, &noise_res, Some(&paths.data_dir), index_since, Some((cfg, paths))).is_ok_and(|r| {
+            changed |= r.changed;
+            !r.unread
+        })
     };
-    for segment in store.session_segments(session)? {
+    let segments = store.session_segments(session)?;
+    for segment in &segments {
         let path = Path::new(&segment.transcript_path);
-        whole &= !path.is_file() || (Instant::now() < until && read(adapters::adapter(segment.agent, paths).as_ref(), path).is_ok());
+        whole &= !path.is_file() || (Instant::now() < until && read(adapters::adapter(segment.agent, paths).as_ref(), path));
     }
+    // An older file that cannot be read has nothing of this session.
+    let began = segments.iter().filter_map(|s| s.started_at).min().unwrap_or(0);
+    let newer = |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.mtime() * 1000 >= began - 1000);
     let known: HashSet<String> = store.conn.prepare("SELECT transcript_path FROM segments WHERE session_id IS NOT NULL")?
         .query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     for kind in AgentKind::ALL {
         let adapter = adapters::adapter(kind, paths);
-        for path in adapter.discover().unwrap_or_default().iter().filter(|path| !known.contains(path.to_string_lossy().as_ref())) {
-            whole &= Instant::now() < until;
-            if !whole { break; }
-            let _ = read(adapter.as_ref(), path);
+        let Ok(files) = adapter.discover() else {
+            whole = false;
+            continue;
+        };
+        for path in files.iter().filter(|path| !known.contains(path.to_string_lossy().as_ref())) {
+            if Instant::now() >= until {
+                whole = false;
+                break;
+            }
+            whole &= read(adapter.as_ref(), path) || !newer(path);
         }
     }
-    if changed { store.refresh_copies()?; }
+    if finish(store)? > 0 || changed { store.refresh_copies()?; }
     Ok(whole)
 }
 
@@ -1110,12 +1149,16 @@ mod tests {
             std::fs::write(file, lines.join("\n") + "\n").unwrap();
         }
 
-        /// Claude's last word in the old file.
         fn leave(&self) {
+            self.put_leave();
+            self.scan();
+        }
+
+        /// Claude's last word in the old file.
+        fn put_leave(&self) {
             let file = self.paths.agent_root(AgentKind::Claude).join(format!("projects/-w/{}.jsonl", nid("old")));
             let line = format!(r#"{{"type":"continued-in","timestamp":"2026-10-02T15:00:00.000Z","sessionId":"{}","continuedInSessionId":"{}"}}"#, nid("old"), nid("new"));
             writeln!(std::fs::OpenOptions::new().append(true).open(file).unwrap(), "{line}").unwrap();
-            self.scan();
         }
 
         fn scan(&self) {
@@ -1185,6 +1228,200 @@ mod tests {
         let old = c.of("old");
         c.scan();
         c.assert_joined(&old);
+    }
+
+    /// Opening a session reads only its own files and new ones.
+    #[test]
+    fn reading_one_session_finds_where_it_goes_on() {
+        let later = || Instant::now() + Duration::from_secs(60);
+        let c = Continued::new();
+        let old = c.of("old");
+        c.put_leave();
+        assert!(run_session(&c.store, &c.paths, &Config::default(), &old, later()).unwrap());
+        c.assert_joined(&old);
+
+        // The new file is one frag has never seen.
+        let c = Continued::new();
+        let old = c.of("old");
+        c.store.purge_session(&c.of("new")).unwrap();
+        c.store.conn.execute_batch("DELETE FROM purged_side_parents").unwrap();
+        c.put_leave();
+        assert!(run_session(&c.store, &c.paths, &Config::default(), &old, later()).unwrap());
+        c.assert_joined(&old);
+
+        // The new one runs and keeps its id: the old id leads there.
+        let c = Continued::new();
+        let (old, new) = (c.of("old"), c.of("new"));
+        c.start("new");
+        c.put_leave();
+        assert!(run_session(&c.store, &c.paths, &Config::default(), &old, later()).unwrap());
+        c.assert_joined(&new);
+        assert_eq!(c.store.resolve_session(&old).unwrap(), new);
+    }
+
+    #[test]
+    fn a_new_file_that_cannot_be_read_is_said() {
+        let c = Continued::new();
+        let read = || run_session(&c.store, &c.paths, &Config::default(), &c.of("old"), Instant::now() + Duration::from_secs(60)).unwrap();
+        assert!(read());
+        let day = c.paths.agent_root(AgentKind::Codex).join("sessions/2026/11/27");
+        std::fs::create_dir_all(&day).unwrap();
+        let bad = day.join("rollout-bad.jsonl");
+        std::fs::write(&bad, "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"x\"}]}}\n").unwrap();
+        assert!(!read(), "it could be the newest turns");
+        // One from before the session began has nothing of it.
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&bad).unwrap().set_modified(old).unwrap();
+        assert!(read());
+    }
+
+    /// The result of a call that was still open when the session moved stands only in the new file.
+    #[test]
+    fn a_result_in_the_new_file_belongs_to_the_call_in_the_old_one() {
+        let failed = R1.replace("\"out\"", "\"no such file\"").replace("false", "true");
+        let second = U2.replace("STATUSLINE ping", "second");
+        for early in [true, false] {
+            let c = Continued::new();
+            let old = c.of("old");
+            c.store.conn.execute_batch("DELETE FROM segments; DELETE FROM sessions; DELETE FROM ingest_state; DELETE FROM purged_side_parents").unwrap();
+            c.write("old", &[U1, A1]);
+            let new = if early { vec![A1, &failed, &second] } else { vec![A1, &second] };
+            c.write("new", &new);
+            c.scan();
+            let old = if c.sessions().contains(&old) { old } else { c.of("old") };
+            c.leave();
+            assert_eq!(c.sessions(), std::slice::from_ref(&old));
+            if !early {
+                let file = c.paths.agent_root(AgentKind::Claude).join(format!("projects/-w/{}.jsonl", nid("new")));
+                writeln!(std::fs::OpenOptions::new().append(true).open(file).unwrap(), "{failed}").unwrap();
+                c.scan();
+            }
+            let call = || {
+                let items = c.store.session_items(&old, true).unwrap();
+                let calls: Vec<_> = items.iter().filter(|i| i.kind == ItemKind::Tool).map(|i| (i.tool_output.clone(), i.tool_error)).collect();
+                let size: i64 = c.store.conn.query_row("SELECT io_chars FROM segments WHERE native_id=?1", [nid("old")], |r| r.get(0)).unwrap();
+                (calls, size)
+            };
+            let expected = (vec![(Some("no such file".to_string()), Some(true))], (r#"{"command":"ls"}"#.len() + "no such file".len()) as i64);
+            assert_eq!(call(), expected, "early: {early}");
+            run(&c.store, &c.paths, &Config::default(), true).unwrap();
+            assert_eq!(call(), expected, "early: {early}");
+        }
+    }
+
+    /// A Codex rollout of messages, each with its ordinal or, as older ones, without.
+    struct Rollout {
+        dir: tempfile::TempDir,
+        file: PathBuf,
+        store: Store,
+        ordinals: bool,
+    }
+
+    impl Rollout {
+        const ID: &str = "01a23683-9665-7993-8416-c6c3be934024";
+
+        fn new(ordinals: bool, texts: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(format!("rollout-2026-12-02T12-28-43-{}.jsonl", Self::ID));
+            let store = Store::open_in_memory().unwrap();
+            store.set_index_since(0).unwrap();
+            let r = Rollout { dir, file, store, ordinals };
+            std::fs::write(&r.file, r.lines(texts)).unwrap();
+            r.read(1);
+            assert_eq!(r.texts(), texts);
+            r
+        }
+
+        fn line(&self, n: usize, text: &str) -> String {
+            let ordinal = if self.ordinals { format!(r#""ordinal":{n},"#) } else { String::new() };
+            format!(r#"{{"timestamp":"2026-12-02T11:30:{n:02}.000Z",{ordinal}"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{text}"}}]}}}}"#) + "\n"
+        }
+
+        fn lines(&self, texts: &[&str]) -> String {
+            texts.iter().enumerate().map(|(n, text)| self.line(n, text)).collect()
+        }
+
+        /// Writes the file in place; each time is another second.
+        fn rewrite(&self, text: &str, at: u64) {
+            std::fs::write(&self.file, text).unwrap();
+            self.read(at);
+        }
+
+        fn read(&self, at: u64) {
+            std::fs::File::options().write(true).open(&self.file).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + at)).unwrap();
+            ingest_file(&self.store, &CodexAdapter::new(self.dir.path().into()), &self.file).unwrap();
+        }
+
+        fn texts(&self) -> Vec<String> {
+            self.store.segment_user_texts(&segment_id(AgentKind::Codex, Self::ID), 100).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_rewritten_rollout_replaces_what_was_read() {
+        for ordinals in [true, false] {
+            // Of the same length, in place.
+            let r = Rollout::new(ordinals, &["first", "alpha", "third"]);
+            r.rewrite(&r.lines(&["first", "bravo", "third"]), 2);
+            assert_eq!(r.texts(), ["first", "bravo", "third"], "ordinals: {ordinals}");
+            // Longer, so that the place where frag stopped is in the middle of a line.
+            r.rewrite(&r.lines(&["first", "a much longer text", "third", "fourth"]), 3);
+            assert_eq!(r.texts(), ["first", "a much longer text", "third", "fourth"], "ordinals: {ordinals}");
+            // Rewritten by a version of frag that did not see it: a full read puts it right.
+            r.store.conn.execute("UPDATE items SET text='old' WHERE text='third'", []).unwrap();
+            r.store.clear_ingest_state().unwrap();
+            r.read(4);
+            assert_eq!(r.texts(), ["first", "a much longer text", "third", "fourth"], "ordinals: {ordinals}");
+        }
+        // Cut, and then it went on with the same ordinals.
+        let r = Rollout::new(true, &["first", "second", "third"]);
+        r.rewrite(&r.lines(&["first"]), 2);
+        assert_eq!(r.texts(), ["first", "second", "third"], "what is only gone from the file stays");
+        r.rewrite(&r.lines(&["first", "other"]), 3);
+        assert_eq!(r.texts(), ["first", "other"]);
+    }
+
+    #[test]
+    fn a_damaged_rollout_removes_nothing() {
+        let r = Rollout::new(true, &["first", "second", "third"]);
+        let good = r.lines(&["first", "second", "third"]);
+        for (at, damaged) in [good.replace("\"second\"", "\"second"), good.replace("second", "other").replace("\"third\"", "\"third"), good.replace("second", "other").trim_end()[..good.len() - 9].to_string(), String::new()].iter().enumerate() {
+            r.rewrite(damaged, 10 + at as u64);
+            assert_eq!(r.texts(), ["first", "second", "third"], "{damaged}");
+        }
+        // The next good one counts.
+        r.rewrite(&good.replace("second", "other"), 20);
+        assert_eq!(r.texts(), ["first", "other", "third"]);
+    }
+
+    #[test]
+    fn a_damaged_agy_step_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.db", nid("agy")));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);
+            INSERT INTO steps VALUES (1, 15, 3, 0, NULL, x'a201040a026869'), (2, 15, 3, 0, NULL, x'a201040a026f6b');").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
+        let adapter = adapters::agy::AgyAdapter::new(dir.path().into());
+        let read = |n: u64| {
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + n)).unwrap();
+            ingest_file(&store, &adapter, &path).unwrap();
+            let mut query = store.conn.prepare("SELECT text FROM items ORDER BY ord").unwrap();
+            query.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect::<Vec<_>>()
+        };
+        assert_eq!(read(1), ["hi", "ok"]);
+        // Cut short, a length past the end inside, no UTF-8.
+        for (n, payload) in ["a201040a", "a201040a096869", "a201040a02ff69"].iter().enumerate() {
+            db.execute_batch(&format!("UPDATE steps SET step_payload=x'{payload}' WHERE idx=1")).unwrap();
+            assert_eq!(read(2 + n as u64), ["hi", "ok"], "{payload}");
+        }
+        // What comes after it is still read.
+        db.execute_batch("INSERT INTO steps VALUES (3, 15, 3, 0, NULL, x'a201040a026e6f')").unwrap();
+        assert_eq!(read(6), ["hi", "ok", "no"]);
+        // A step without a text is no damage, and a rewind removes.
+        db.execute_batch("UPDATE steps SET step_payload=x'a201040a026869' WHERE idx=1; UPDATE steps SET step_payload=x'0801' WHERE idx=2; DELETE FROM steps WHERE idx=3").unwrap();
+        assert_eq!(read(7), ["hi"]);
     }
 
     #[test]

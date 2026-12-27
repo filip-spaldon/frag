@@ -7,7 +7,7 @@ use crate::host::{self, HostInfo, HostKind};
 use crate::launch::{self, ActiveSessionLock};
 use crate::model::{AgentKind, now_ms};
 use crate::running::{CLOCK_SLACK_MS, real};
-use crate::store::Store;
+use crate::store::{Store, segment_id};
 use crate::sync;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
@@ -158,6 +158,85 @@ pub(crate) fn hold_for(
     store.conn.execute("UPDATE sessions SET held_by=?2, held_cwd=?3, held_since=?4, held_destination=?5 WHERE id=?1",
         params![session, id, cwd.to_string_lossy(), started, intended.map(serde_json::to_string).transpose()?])?;
     Ok(())
+}
+
+/// `held_by` of a new session in a team's folder until frag knows what it continues. The ids of `private_starts` begin at 1.
+pub const ORIGIN: i64 = 0;
+
+/// Decides about the sessions held by `ORIGIN`, after the files were read. One with a first prompt goes to its team,
+/// unless it continues a session the team does not read, or one frag does not know: then it waits.
+pub(crate) fn settle_origins(store: &Store) -> Result<()> {
+    // A session can continue one that is decided here too.
+    while settle_some(store)? {}
+    Ok(())
+}
+
+fn settle_some(store: &Store) -> Result<bool> {
+    let waits = || store.conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE held_by=?1)", [ORIGIN], |r| r.get::<_, bool>(0));
+    if !waits()? { return Ok(false); }
+    // The user's own choice cannot arrive between reading the held sessions and sharing one.
+    let tx = store.immediate_tx()?;
+    let held = store.conn.prepare(
+        "SELECT s.id, s.workspace, g.agent, g.native_id, s.held_cwd, s.held_since, s.held_destination
+         FROM sessions s JOIN segments g ON g.session_id=s.id
+         WHERE s.held_by=?1 AND s.status != 'trashed' AND s.share_mode = 'private'
+           AND g.position=(SELECT MIN(position) FROM segments WHERE session_id=s.id)
+           AND EXISTS (SELECT 1 FROM items WHERE segment_id=g.id AND kind='user')")?
+        .query_map([ORIGIN], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<String>>(6)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let (mut decided, mut wishes) = (false, Vec::new());
+    for (session, workspace, agent, native, cwd, started, intended) in held {
+        let Some(agent) = AgentKind::parse(&agent) else { continue };
+        match heir_of(store, &session, &workspace, agent, &native)? {
+            Heir::Waits => continue,
+            Heir::Private(of) => store.set_session_workspace(&session, &of, "private")?,
+            Heir::Free => {
+                let intended = intended.as_deref().map(serde_json::from_str::<sync::Destination>).transpose()?;
+                let there = intended.zip(sync::here(&tx, &workspace)?).is_some_and(|(to, now)| to.is(&now));
+                match claim(store, agent, &native, Path::new(&cwd), started)? {
+                    None if there => sync::share(store, &session, &workspace)?,
+                    Some(Claim::MayBe(wish)) => {
+                        store.conn.execute("UPDATE sessions SET held_by=?2 WHERE id=?1", params![session, wish])?;
+                        wishes.push(wish);
+                    }
+                    None | Some(Claim::Is) => store.set_session_private(&session)?,
+                }
+            }
+        }
+        decided = true;
+    }
+    tx.commit()?;
+    for wish in wishes { settle(store, wish)?; }
+    Ok(decided)
+}
+
+/// Who may read a session, by what it continues.
+enum Heir {
+    Free,
+    /// Nobody, in the workspace of its origin.
+    Private(String),
+    Waits,
+}
+
+fn heir_of(store: &Store, session: &str, workspace: &str, agent: AgentKind, native: &str) -> Result<Heir> {
+    let mut waits = false;
+    for old in store.origins(agent, native)? {
+        let segment = segment_id(agent, &old);
+        let origin = store.conn.query_row(
+            "SELECT s.id, s.workspace, s.share_mode='private' OR s.status='trashed', s.held_by IS NOT NULL FROM segments g JOIN sessions s ON s.id=g.session_id WHERE g.id=?1",
+            [&segment], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?))).optional()?;
+        match origin {
+            Some((id, ..)) if id == session => {}
+            Some((.., true)) => waits = true,
+            Some((_, of, true, _)) => return Ok(Heir::Private(of)),
+            Some((_, of, ..)) if of != workspace => return Ok(Heir::Private(workspace.into())),
+            Some(_) => {}
+            None if store.was_purged(&segment)? => return Ok(Heir::Private(workspace.into())),
+            None => waits = true,
+        }
+    }
+    Ok(if waits { Heir::Waits } else { Heir::Free })
 }
 
 /// Once the native session of a start is known: it stays private, the others go to their team.

@@ -2704,14 +2704,19 @@ mod tests {
     }
 
     impl Team {
-        /// Writes (appends to) a Claude transcript and indexes it as frag does.
-        fn native(&self, id: &str, records: &[Value]) -> Option<SessionRow> {
+        /// Writes (appends to) a Claude transcript.
+        fn append(&self, id: &str, records: &[Value]) {
             let path = self.paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             let mut file = fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
             for record in records {
                 writeln!(file, "{record}").unwrap();
             }
+        }
+
+        /// `append`, and indexes it as frag does.
+        fn native(&self, id: &str, records: &[Value]) -> Option<SessionRow> {
+            self.append(id, records);
             let report = ingest::run(&self.store, &self.paths, &self.cfg, false).unwrap();
             assert!(report.errors.is_empty(), "{:?}", report.errors);
             let sid = self.store.segment(&format!("claude:{id}")).unwrap()?.session_id?;
@@ -2844,6 +2849,119 @@ mod tests {
         let session = t.native(NATIVE, &[user(&t.folder("app"), now_ms(), "[frag:9c1e44d0] Call handoff first.\nGo on")]).unwrap();
         assert_eq!(session.workspace, "personal");
         assert!(t.queued().is_empty());
+    }
+
+    /// Claude moves a session to a new file: what it is told by, and whether the file sorts before the old one.
+    #[test]
+    fn a_continuation_of_a_private_session_stays_private() {
+        let before = "0190b000-0000-7000-8000-000000000000";
+        let after = "0190b000-0000-7000-8000-000000000002";
+        let into = |new: &str| json!({"type":"continued-in","sessionId":NATIVE,"continuedInSessionId":new});
+        let from = |via: &str| json!({"type":"derived-from","v":1,"sessionId":after,"sessions":[{"type":"claude_code_session","id":NATIVE,"via":via}]});
+        for new in [before, after] {
+            for told in ["continued-in", "derived-from", "copied lines"] {
+                let t = bound();
+                let (app, now) = (t.folder("app"), now_ms());
+                let last = assistant(&app, now, json!([{"type":"text","text":ANSWER}]));
+                let old = t.native(NATIVE, &[user(&app, now - 10, "a question"), last.clone()]).unwrap();
+                assert_eq!(state(&old), ("eng", "ro"));
+                make_private(&t.store, &old.id).unwrap();
+                let queued = t.queued();
+                match told {
+                    "continued-in" => t.append(NATIVE, &[into(new)]),
+                    "derived-from" => t.append(new, &[from("compact")]),
+                    _ => t.append(new, std::slice::from_ref(&last)),
+                }
+                let row = t.native(new, &[user(&app, now + 10, "and now in the background"), assistant(&app, now + 20, json!([{"type":"text","text":ANSWER}]))]).unwrap();
+                assert_eq!(state(&row), ("eng", "private"), "{told} {new}");
+                assert_eq!(t.queued(), queued, "{told} {new}");
+                assert_eq!(row.id == old.id, told == "continued-in", "Claude's own word joins them");
+            }
+        }
+    }
+
+    #[test]
+    fn a_continuation_waits_for_what_it_continues() {
+        let new = "0190b000-0000-7000-8000-000000000002";
+        let from = |via: &str| json!({"type":"derived-from","v":1,"sessionId":new,"sessions":[{"type":"claude_code_session","id":NATIVE,"via":via}]});
+        for (via, private, expected) in [("fork", false, "ro"), ("fork", true, "private")] {
+            let t = bound();
+            let (app, now) = (t.folder("app"), now_ms());
+            let row = t.native(new, &[from(via), user(&app, now, "going on")]).unwrap();
+            assert_eq!(state(&row), ("eng", "private"), "nobody knows yet of what");
+            assert!(t.queued().is_empty());
+            let id = format!("0190b000-0000-7000-8000-0000000000{}", "99");
+            t.native(&id, &[user(&app, now, "something else")]).unwrap();
+            assert_eq!(state(&t.store.session(&row.id).unwrap()), ("eng", "private"));
+            t.append(NATIVE, &[user(&app, now - 10, "the beginning")]);
+            if private { t.store.conn.execute("INSERT INTO private_starts(agent, native_id, cwd, before, started_at) VALUES('claude', ?1, '/elsewhere', '[]', 1)", [NATIVE]).unwrap(); }
+            t.native(&id, &[]).unwrap();
+            assert_eq!(state(&t.store.session(&row.id).unwrap()), ("eng", expected));
+        }
+        // A program Claude started in its shell continues nothing, nor does a session resumed in its own file.
+        let t = bound();
+        let itself = json!({"type":"derived-from","v":1,"sessionId":new,"sessions":[{"type":"claude_code_session","id":new,"via":"resume"}]});
+        assert_eq!(state(&t.native(new, &[from("subprocess"), itself, user(&t.folder("app"), now_ms(), "a job")]).unwrap()), ("eng", "ro"));
+    }
+
+    #[test]
+    fn a_continuation_of_a_personal_session_is_personal() {
+        let t = bound();
+        let new = "0190b000-0000-7000-8000-000000000002";
+        let (app, now) = (t.folder("app"), now_ms());
+        let old = t.native(NATIVE, &[user(&app, now - 86_400_000, "before the team")]).unwrap();
+        assert_eq!(state(&old), ("personal", "private"));
+        t.append(NATIVE, &[json!({"type":"continued-in","sessionId":NATIVE,"continuedInSessionId":new})]);
+        let row = t.native(new, &[user(&app, now, "after a compaction")]).unwrap();
+        assert_eq!((row.id.as_str(), state(&row)), (old.id.as_str(), ("personal", "private")));
+        assert!(t.queued().is_empty());
+    }
+
+    /// Codex writes its header at launch, the first prompt later.
+    #[test]
+    fn a_session_is_shared_only_once_its_first_prompt_is_read() {
+        for (prompt, expected) in [("fix the pelican", ("eng", "ro")), ("[frag:aaaaaaaa] Call handoff first.\nGo on", ("personal", "private"))] {
+            let t = bound();
+            let (id, now) = ("0190b000-0000-7000-8000-000000000009", now_ms());
+            let file = t.paths.agent_root(AgentKind::Codex).join(format!("sessions/2026/12/22/rollout-2026-12-22T10-00-00-{id}.jsonl"));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let scan = || {
+                let report = ingest::run(&t.store, &t.paths, &t.cfg, false).unwrap();
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                let sid = t.store.segment(&crate::store::segment_id(AgentKind::Codex, id)).unwrap().unwrap().session_id.unwrap();
+                t.store.session(&sid).unwrap()
+            };
+            let meta = json!({"timestamp":iso(now),"ordinal":0,"type":"session_meta","payload":{"id":id,"cwd":t.folder("app"),"source":"cli"}});
+            fs::write(&file, format!("{meta}\n")).unwrap();
+            assert_eq!(state(&scan()), ("eng", "private"));
+            assert!(t.queued().is_empty());
+            let ask = json!({"timestamp":iso(now),"ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}});
+            writeln!(fs::OpenOptions::new().append(true).open(&file).unwrap(), "{ask}").unwrap();
+            assert_eq!(state(&scan()), expected, "{prompt}");
+            assert_eq!(t.queued().len(), usize::from(expected.1 == "ro"));
+        }
+    }
+
+    /// What the message says about commands or skills does not hide the line that names its session.
+    #[test]
+    fn a_handoff_is_known_whatever_the_message_says() {
+        for said in ["Explain <command-name>/deploy</command-name>", "Why does it print Base directory for this skill: /x?"] {
+            let t = bound();
+            let (id, now) = ("0190b000-0000-7000-8000-000000000009", now_ms());
+            let sid = t.store.create_session_in("Private work", "", "frag", "eng", "private").unwrap();
+            t.store.conn.execute("INSERT INTO agent_links(link, session_id, agent, created_at) VALUES('9c1e44d0', ?1, 'codex', 0)", [&sid]).unwrap();
+            let file = t.paths.agent_root(AgentKind::Codex).join(format!("sessions/2026/12/22/rollout-2026-12-22T10-00-00-{id}.jsonl"));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let meta = json!({"timestamp":iso(now),"ordinal":0,"type":"session_meta","payload":{"id":id,"cwd":t.folder("app"),"source":"cli"}});
+            let text = format!("{}\n\n{said}", noise::handoff_line("9c1e44d0"));
+            let ask = json!({"timestamp":iso(now),"ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+            fs::write(&file, format!("{meta}\n{ask}\n")).unwrap();
+            ingest::run(&t.store, &t.paths, &t.cfg, false).unwrap();
+            let segment = t.store.segment(&crate::store::segment_id(AgentKind::Codex, id)).unwrap().unwrap();
+            assert_eq!(segment.session_id.as_deref(), Some(sid.as_str()), "{said}");
+            assert_eq!(t.store.segment_user_texts(&segment.id, 5).unwrap(), [said]);
+            assert!(t.queued().is_empty());
+        }
     }
 
     fn cached(t: &Team, texts: &[(&str, &str)]) -> crate::store::SharedSessionCacheRow {
@@ -3111,7 +3229,7 @@ mod tests {
 
         // Session 3: a share that failed with 500 and is waiting in backoff is also retried at once.
         let native3 = "0190b000-0000-7000-8000-000000000010";
-        let s3 = t.native(native3, &[user(&app, now - 30_000, "backed off share"), assistant(&app, now - 30_000, json!([{"type":"text","text":ANSWER}]))]).unwrap();
+        let s3 = t.native(native3, &[user(&app, now - 29_000, "backed off share"), assistant(&app, now - 29_000, json!([{"type":"text","text":ANSWER}]))]).unwrap();
         t.hub.lock().unwrap().refuse = Some(500);
         assert_eq!(t.flush_at(now).sent, 0);
         t.hub.lock().unwrap().refuse = None;

@@ -523,6 +523,7 @@ impl Adapter for CodexAdapter {
         for (off, line) in &lines {
             let Ok(rec) = serde_json::from_str::<Value>(line) else {
                 out.unknown_records += 1;
+                out.broken = true;
                 continue;
             };
             let ty = rec.get("type").and_then(Value::as_str).unwrap_or("");
@@ -557,6 +558,7 @@ impl Adapter for CodexAdapter {
                             }
                         }
                     }
+                    out.derived_from.extend(p.get("forked_from_id").and_then(Value::as_str).filter(|id| super::valid_native_id(id)).map(str::to_string));
                     let src_obj = p.get("source").is_some_and(Value::is_object);
                     let guardian = p.get("thread_source").and_then(Value::as_str) == Some("guardian_review");
                     if src_obj || guardian {

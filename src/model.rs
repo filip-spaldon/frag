@@ -216,10 +216,14 @@ pub struct ParseOutput {
     pub paginated_unreadable: bool,
     /// Native sessions this one goes on in: Claude Code starts a new file when a session moves to the background.
     pub continued_in: Vec<String>,
+    /// Native sessions this one took its history from: a fork, or the file it went on from.
+    pub derived_from: Vec<String>,
     /// A link in Codex's developer message at session start.
     pub developer_link: Option<String>,
     pub items: Vec<ParsedItem>,
     pub outputs: Vec<ToolOutput>,
+    /// Something in it is damaged, so what is missing here may still be there.
+    pub broken: bool,
     /// Byte offset just after the last complete line that was consumed.
     pub new_offset: u64,
     /// Number of ignored records with an unknown type (reported by `frag doctor`).

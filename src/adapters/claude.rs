@@ -131,7 +131,6 @@ const IGNORED: &[&str] = &[
     "mode",
     "queue-operation",
     "attachment",
-    "derived-from",
     "tools-used",
     "summary",
     "file-history-snapshot",
@@ -207,6 +206,14 @@ impl ClaudeAdapter {
                 if let Some(id) = rec.get("continuedInSessionId").and_then(Value::as_str).filter(|id| super::valid_native_id(id)) {
                     out.continued_in.push(id.to_string());
                 }
+                return;
+            }
+            "derived-from" => {
+                // What Claude itself started as another program has no part of its history.
+                let sources = rec.get("sessions").and_then(Value::as_array).into_iter().flatten()
+                    .filter(|source| source.get("via").and_then(Value::as_str) != Some("subprocess"));
+                out.derived_from.extend(sources.filter_map(|source| source.get("id")?.as_str())
+                    .filter(|id| super::valid_native_id(id)).map(str::to_string));
                 return;
             }
             "user" | "assistant" | "system" => {}
@@ -433,7 +440,7 @@ impl Adapter for ClaudeAdapter {
         let mut st = State { initial_parse: from == 0, ..Default::default() };
         for (_, line) in &lines {
             match prefix_type(line) {
-                Some("user" | "assistant" | "system" | "ai-title" | "custom-title" | "continued-in") => {}
+                Some("user" | "assistant" | "system" | "ai-title" | "custom-title" | "continued-in" | "derived-from") => {}
                 Some(t) if IGNORED.contains(&t) => continue,
                 Some(_) => {
                     out.unknown_records += 1;

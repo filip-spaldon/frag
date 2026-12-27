@@ -1019,7 +1019,7 @@ fn unlisted_row(r: &Running) -> SessionRow {
         status: "active".into(), created_at: started, updated_at: started, chain: vec![r.agent], last_activity_at: Some(started),
         dialog_chars: 0, marker_chars: 0, io_chars: 0, turns: 0, hidden: None, workspace: r.workspace.clone().unwrap_or_else(|| "personal".into()),
         share_mode: "private".into(), shared_here: false, remote_snap_id: None,
-        sync_status: String::new(), redact_on_push: false, held: false,
+        sync_status: String::new(), redact_on_push: false, held: None,
     }
 }
 
@@ -2818,7 +2818,7 @@ impl App {
             remote_snap_id: Some(snap.id.clone()),
             sync_status: String::new(),
             redact_on_push: false,
-            held: false,
+            held: None,
         };
         if self.search.is_some() {
             self.search_back = self.search.take();

@@ -26,6 +26,16 @@ const SYNC_ALL_TITLES: &str = "UPDATE sessions SET title = (SELECT g.title FROM 
 const EARLIER_REFS: &str = "SELECT i.source_ref FROM segments me JOIN segments g ON g.session_id=me.session_id AND g.agent=me.agent
     AND g.position<me.position JOIN items i ON i.segment_id=g.id WHERE me.id=?1";
 
+/// What a read of a native file does with the items stored before.
+#[derive(Clone, Copy, PartialEq)]
+enum Stored {
+    Stays,
+    /// The items are all there is.
+    Follows,
+    /// Other items replace them, missing ones do not.
+    Replaced,
+}
+
 pub(crate) const SCHEMA_VERSION: i64 = 10;
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -98,8 +108,8 @@ pub struct SessionRow {
     pub remote_snap_id: Option<String>,
     pub sync_status: String,
     pub redact_on_push: bool,
-    /// Private until frag knows whether it came from a private start.
-    pub held: bool,
+    /// Private until frag knows whether it came from this private start, or what it continues (`private_start::ORIGIN`).
+    pub held: Option<i64>,
 }
 
 impl SessionRow {
@@ -659,28 +669,46 @@ impl Store {
     /// Appends parsed items to a segment, assigning `ord` and segment-local `turn`.
     /// Items already present (same `source_ref`) are skipped. Returns the number inserted.
     pub fn insert_items(&self, segment_id: &str, items: &[ParsedItem]) -> Result<usize> {
-        self.write_items(segment_id, items, false)
+        self.write_items(segment_id, items, Stored::Stays)
     }
 
     /// SQLite conversations expose a snapshot. A rewind can replace or remove their tail.
     pub fn sync_chat_snapshot(&self, segment_id: &str, items: &[ParsedItem]) -> Result<usize> {
-        self.write_items(segment_id, items, true)
+        self.write_items(segment_id, items, Stored::Follows)
     }
 
-    fn write_items(&self, segment_id: &str, items: &[ParsedItem], snapshot: bool) -> Result<usize> {
+    /// A whole read of a file that is only appended to. What stands there otherwise now replaces the stored items from
+    /// that place on. When only the end is gone, the stored items stay.
+    pub fn sync_rewritten(&self, segment_id: &str, items: &[ParsedItem]) -> Result<usize> {
+        self.write_items(segment_id, items, Stored::Replaced)
+    }
+
+    /// Whether one of these items is stored already.
+    pub fn has_any_item(&self, segment_id: &str, items: &[ParsedItem]) -> Result<bool> {
+        let mut st = self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE segment_id=?1 AND source_ref=?2)")?;
+        for item in items {
+            if st.query_row([segment_id, &item.source_ref], |r| r.get(0))? { return Ok(true); }
+        }
+        Ok(false)
+    }
+
+    fn write_items(&self, segment_id: &str, items: &[ParsedItem], stored: Stored) -> Result<usize> {
         let tx = self.immediate_tx()?;
-        if snapshot {
+        if stored != Stored::Stays {
             let mut truncate = None;
             {
-                let mut stmt = tx.prepare_cached("SELECT id, ord, source_ref, kind, text, ts FROM items WHERE segment_id=?1 ORDER BY ord")?;
+                let mut stmt = tx.prepare_cached("SELECT id, ord, source_ref, kind, text, ts, tool_input FROM items WHERE segment_id=?1 ORDER BY ord")?;
                 let mut current = stmt.query([segment_id])?;
                 let mut incoming = items.iter();
                 while let Some(row) = current.next()? {
-                    if !incoming.next().is_some_and(|item| {
+                    let item = incoming.next();
+                    if item.is_none() && stored == Stored::Replaced { break; }
+                    if !item.is_some_and(|item| {
                         row.get_ref(2).ok().and_then(|v| v.as_str().ok()) == Some(item.source_ref.as_str())
                             && row.get_ref(3).ok().and_then(|v| v.as_str().ok()) == Some(item.kind.as_str())
                             && row.get_ref(4).ok().and_then(|v| v.as_str_or_null().ok()).flatten() == item.text.as_deref()
                             && row.get::<_, Option<i64>>(5).ok() == Some(item.ts)
+                            && row.get_ref(6).ok().and_then(|v| v.as_str_or_null().ok()).flatten() == item.tool.as_ref().map(|tool| tool.input.as_str())
                     }) {
                         truncate = Some(row.get::<_, i64>(1)?);
                         break;
@@ -741,12 +769,14 @@ impl Store {
         Ok(inserted)
     }
 
-    /// Attaches outputs to previously inserted tool calls of the segment.
+    /// Attaches outputs to previously inserted tool calls of the segment. A call that was still open when the session went
+    /// on in this one stands in an earlier segment.
     pub fn apply_outputs(&self, segment_id: &str, outputs: &[ToolOutput]) -> Result<()> {
         if outputs.is_empty() {
             return Ok(());
         }
         let tx = self.immediate_tx()?;
+        let mut elsewhere = Vec::new();
         {
             let mut st = tx.prepare_cached(
                 "UPDATE items SET tool_output=?3, tool_error=?4,
@@ -754,11 +784,35 @@ impl Store {
                  WHERE segment_id=?1 AND tool_call_id=?2 AND kind='tool'",
             )?;
             for o in outputs {
-                st.execute(params![segment_id, o.call_id, o.output, o.is_error])?;
+                if st.execute(params![segment_id, o.call_id, o.output, o.is_error])? == 0 { elsewhere.push(o); }
             }
         }
+        if !elsewhere.is_empty() { self.answer_earlier(segment_id, elsewhere.into_iter())?; }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Gives outputs to the calls without one in the native sessions that go on in this segment.
+    fn answer_earlier<'a>(&self, segment: &str, outputs: impl Iterator<Item = &'a ToolOutput> + Clone) -> Result<()> {
+        let Some((agent, native)) = segment.split_once(':') else { return Ok(()) };
+        let mut native = native.to_string();
+        let mut seen = HashSet::from([native.clone()]);
+        loop {
+            let old: Option<String> = self.conn.prepare_cached(
+                "SELECT substr(key, length('continued:' || ?1 || ':') + 1) FROM meta WHERE value='joined' AND key LIKE 'continued:' || ?1 || ':%:' || ?2")?
+                .query_row([agent, &native], |r| r.get(0)).optional()?;
+            let Some(old) = old.and_then(|pair| Some(pair.split_once(':')?.0.to_string())).filter(|old| seen.insert(old.clone())) else { return Ok(()) };
+            let id = format!("{agent}:{old}");
+            let mut found = 0;
+            for o in outputs.clone().filter(|o| !o.call_id.is_empty()) {
+                found += self.conn.prepare_cached(
+                    "UPDATE items SET tool_output=?3, tool_error=?4, io_chars=length(COALESCE(tool_input,'')) + length(?3)
+                     WHERE segment_id=?1 AND tool_call_id=?2 AND kind='tool' AND tool_output IS NULL")?
+                    .execute(params![id, o.call_id, o.output, o.is_error])?;
+            }
+            if found > 0 { Self::refresh_segment_stats_on(&self.conn, &id)?; }
+            native = old;
+        }
     }
 
     /// Items of a session in order, with session-global turn numbers: the turns of all its
@@ -1047,6 +1101,10 @@ impl Store {
         Ok(())
     }
 
+    pub fn session_held(&self, sid: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT held_by FROM sessions WHERE id=?1", [sid], |r| r.get(0)).optional()?.flatten())
+    }
+
     /// Keeps a session on this machine and forgets its copy on the server.
     pub fn set_session_private(&self, sid: &str) -> Result<()> {
         let n = self.conn.execute(
@@ -1184,6 +1242,41 @@ impl Store {
         Ok(())
     }
 
+    /// Remembers that the native session `new` has its history from `old`, until it is known who may read it.
+    pub fn note_derived(&self, agent: AgentKind, old: &str, new: &str) -> Result<()> {
+        if old != new {
+            self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?1, '')", [format!("derived:{}:{old}:{new}", agent.as_str())])?;
+        }
+        Ok(())
+    }
+
+    /// The native sessions this one continues: by the word of its agent, and those whose lines it begins with. An id
+    /// may be of a session frag does not know.
+    pub fn origins(&self, agent: AgentKind, native: &str) -> Result<Vec<String>> {
+        let name = agent.as_str();
+        let mut origins: Vec<String> = Vec::new();
+        for word in ["continued", "derived"] {
+            let prefix = format!("{word}:{name}:");
+            let mut st = self.conn.prepare_cached("SELECT substr(key, length(?1) + 1) FROM meta WHERE key LIKE ?1 || '%:' || ?2")?;
+            for pair in st.query_map([&prefix, native], |r| r.get::<_, String>(0))? {
+                origins.extend(pair?.split_once(':').map(|(old, _)| old.to_string()));
+            }
+        }
+        // Only Claude's records have ids of their own. The older of two with the same lines is the origin.
+        if agent == AgentKind::Claude {
+            let mut st = self.conn.prepare_cached(
+                "SELECT g.native_id FROM segments me JOIN segments g ON g.agent=me.agent AND g.id<>me.id
+                 WHERE me.id=?1 AND g.author IS NULL
+                   AND (COALESCE(g.started_at,0), COALESCE(g.last_activity_at,0), g.id) < (COALESCE(me.started_at,0), COALESCE(me.last_activity_at,0), me.id)
+                   AND EXISTS (SELECT 1 FROM (SELECT source_ref FROM items WHERE segment_id=me.id AND source_ref NOT LIKE '#%' ORDER BY ord LIMIT 20) mine
+                       JOIN items i ON i.segment_id=g.id AND i.source_ref=mine.source_ref)")?;
+            for old in st.query_map([segment_id(agent, native)], |r| r.get(0))? { origins.push(old?); }
+        }
+        origins.sort();
+        origins.dedup();
+        Ok(origins)
+    }
+
     /// Joins the sessions of `note_continued`, the newer native session behind the older. One of the two has to be
     /// free: only a segment, with nothing of frag or the user attached. Else both stay, until one is.
     pub fn join_continued(&self) -> Result<usize> {
@@ -1204,12 +1297,13 @@ impl Store {
         let session = |segment: &str| tx.query_row(
             "SELECT s.id, s.origin='external' AND s.named=0 AND (SELECT COUNT(*) FROM segments o WHERE o.session_id=s.id)=1
                 AND NOT EXISTS (SELECT 1 FROM starts WHERE session_id=s.id) AND NOT EXISTS (SELECT 1 FROM crews WHERE session_id=s.id)
-                AND NOT EXISTS (SELECT 1 FROM agent_links WHERE session_id=s.id) AND NOT EXISTS (SELECT 1 FROM memory_capture WHERE session_id=s.id)
+                AND NOT EXISTS (SELECT 1 FROM agent_links WHERE session_id=s.id) AND NOT EXISTS (SELECT 1 FROM memory_capture WHERE session_id=s.id), s.workspace
              FROM segments g JOIN sessions s ON s.id=g.session_id
-             WHERE g.id=?1 AND g.author IS NULL AND s.status='active' AND s.workspace='personal' AND s.share_mode='private' AND s.held_by IS NULL",
-            [segment], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+             WHERE g.id=?1 AND g.author IS NULL AND s.status='active' AND s.share_mode='private' AND s.held_by IS NULL",
+            [segment], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?)),
         ).optional();
-        let (Some((first, first_free)), Some((second, second_free))) = (session(old)?, session(new)?) else { return Ok(false) };
+        let (Some((first, first_free, of_first)), Some((second, second_free, of_second))) = (session(old)?, session(new)?) else { return Ok(false) };
+        if of_first != of_second { return Ok(false); }
         let (keep, gone) = match (first_free, second_free) {
             (_, true) => (&first, &second),
             (true, false) => (&second, &first),
@@ -1228,15 +1322,22 @@ impl Store {
                 "UPDATE sessions AS s SET created_at=MIN(s.created_at, o.created_at), updated_at=MAX(s.updated_at, o.updated_at), keep=MAX(s.keep, o.keep)
                  FROM sessions o WHERE s.id=?1 AND o.id=?2", [keep, gone])?;
             tx.execute("DELETE FROM sessions WHERE id=?1", [gone])?;
+            // Somebody may just have asked for it.
+            tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('merged:' || ?1, ?2)", [gone, keep])?;
         }
+        tx.execute("UPDATE meta SET value='joined' WHERE key=?1", [key])?;
         // The new file begins with a copy of the end of the old one.
         let copied: Option<i64> = tx.query_row(&format!("SELECT MAX(turn) FROM items WHERE segment_id=?1 AND source_ref IN ({EARLIER_REFS})"), [new], |r| r.get(0))?;
         if let Some(turn) = copied {
+            let outputs = tx.prepare(&format!(
+                "SELECT tool_call_id, tool_output, COALESCE(tool_error, 0) FROM items
+                 WHERE segment_id=?1 AND kind='tool' AND tool_output IS NOT NULL AND source_ref IN ({EARLIER_REFS})"))?
+                .query_map([new], |r| Ok(ToolOutput { call_id: r.get(0)?, output: r.get(1)?, is_error: r.get(2)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            self.answer_earlier(new, outputs.iter())?;
             tx.execute(&format!("DELETE FROM items WHERE segment_id=?1 AND source_ref IN ({EARLIER_REFS})"), [new])?;
             tx.execute("UPDATE items SET turn=MAX(turn-?2, 0) WHERE segment_id=?1", params![new, turn])?;
             Self::refresh_segment_stats_on(&tx, new)?;
         }
-        tx.execute("UPDATE meta SET value='joined' WHERE key=?1", [key])?;
         tx.commit()?;
         self.sync_session_title(keep)?;
         self.refresh_hidden(keep)?;
@@ -1504,10 +1605,23 @@ impl Store {
             .query_map([id_or_prefix], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         match ids.len() {
+            0 if let Some(id) = self.merged_into(id_or_prefix)? => Ok(id),
             0 => bail!("no session matches '{id_or_prefix}'"),
             1 => Ok(ids.into_iter().next().unwrap()),
             _ => bail!("'{id_or_prefix}' is ambiguous; use more characters"),
         }
+    }
+
+    /// The session that took over this one, which was the same conversation (`join_continued`).
+    fn merged_into(&self, gone: &str) -> Result<Option<String>> {
+        let mut id = gone.to_string();
+        loop {
+            let next: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key='merged:' || ?1", [&id], |r| r.get(0)).optional()?;
+            let Some(next) = next else { break };
+            id = next;
+        }
+        let there: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&id], |r| r.get(0))?;
+        Ok(there.then_some(id))
     }
 
     pub fn session(&self, id: &str) -> Result<SessionRow> {
@@ -1593,7 +1707,7 @@ impl Store {
                     h.snapshot,
                     s.sync_status,
                     s.redact_on_push,
-                    s.held_by IS NOT NULL
+                    s.held_by
              FROM sessions s LEFT JOIN shared_here h ON h.workspace=s.workspace AND h.key=s.id {where_}
              ORDER BY COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) DESC{limit}",
         );

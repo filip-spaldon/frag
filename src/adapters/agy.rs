@@ -234,6 +234,10 @@ impl AgyAdapter {
                 out.meta.last_activity_at = Some(out.meta.last_activity_at.unwrap_or(ts).max(ts));
             }
             let user = step_type == 14;
+            if !whole_step(payload, user) {
+                out.unknown_records += 1;
+                out.broken = true;
+            }
             let text = if user {
                 let step = field(payload, 19).unwrap_or_default();
                 let step_cwd = || field(step, 12)
@@ -328,38 +332,56 @@ fn varint(bytes: &mut &[u8]) -> Option<u64> {
     None
 }
 
-fn fields<'a>(mut bytes: &'a [u8], mut visit: impl FnMut(u64, Option<&'a [u8]>, u64) -> bool) {
+/// Until `visit` has what it wants. False when the bytes are no whole message.
+fn fields<'a>(mut bytes: &'a [u8], mut visit: impl FnMut(u64, Option<&'a [u8]>, u64) -> bool) -> bool {
     while !bytes.is_empty() {
-        let Some(tag) = varint(&mut bytes) else {
-            return;
+        let Some(tag) = varint(&mut bytes).filter(|tag| tag >> 3 > 0) else {
+            return false;
         };
         let len = match tag & 7 {
             0 => {
                 let Some(value) = varint(&mut bytes) else {
-                    return;
+                    return false;
                 };
                 if visit(tag >> 3, None, value) {
-                    return;
+                    return true;
                 }
                 continue;
             }
             1 => 8,
             2 => {
                 let Some(len) = varint(&mut bytes).and_then(|n| usize::try_from(n).ok()) else {
-                    return;
+                    return false;
                 };
                 len
             }
             5 => 4,
-            _ => return,
+            _ => return false,
         };
         let Some((value, rest)) = bytes.split_at_checked(len) else {
-            return;
+            return false;
         };
         bytes = rest;
         if tag & 7 == 2 && visit(tag >> 3, Some(value), 0) {
-            return;
+            return true;
         }
+    }
+    true
+}
+
+/// Whether the text of a step can be read, also when it has none.
+fn whole_step(payload: &[u8], user: bool) -> bool {
+    let whole = |bytes: &[u8]| fields(bytes, |_, _, _| false);
+    let text = |bytes: &[u8]| whole(bytes) && field(bytes, 1).is_none_or(|text| std::str::from_utf8(text).is_ok());
+    let step = field(payload, if user { 19 } else { 20 }).unwrap_or_default();
+    let mut parts = true;
+    whole(payload) && if user {
+        fields(step, |tag, data, _| {
+            parts &= tag != 3 || data.is_none_or(text);
+            false
+        }) && parts
+    } else {
+        text(step)
     }
 }
 

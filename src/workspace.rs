@@ -1930,7 +1930,7 @@ pub(crate) fn try_auto_publish_note_detailed(
         sync::require_destination(&tx, ws_name, to)?;
         let session = store.session(sid)?;
         let shared = binding.destination().is(to) && session.workspace == ws_name
-            && session.status != "trashed" && !session.stays_here() && !session.held;
+            && session.status != "trashed" && !session.stays_here() && session.held.is_none();
         tx.commit()?;
         Ok(shared)
     };

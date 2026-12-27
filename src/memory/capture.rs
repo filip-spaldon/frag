@@ -1725,7 +1725,7 @@ struct TeamPublication {
 fn team_publication(store: &Store, origin_session: Option<&str>) -> Option<TeamPublication> {
     let tx = store.read_tx().ok()?;
     let session = origin_row(store, origin_session)?;
-    if session.stays_here() || session.held || session.status == "trashed" || session.workspace == "personal" {
+    if session.stays_here() || session.held.is_some() || session.status == "trashed" || session.workspace == "personal" {
         return None;
     }
     let destination = crate::sync::here(&tx, &session.workspace).ok()??;

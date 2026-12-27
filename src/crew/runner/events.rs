@@ -114,6 +114,7 @@ impl Runner {
                 log(self, Kind::Error, &error, json!({}))?;
                 if let Some(turn) = &mut self.live(role).turn { turn.failure = error; }
             }
+            DriverEvent::Notice(text) => log(self, Kind::Notice, &text, json!({}))?,
             DriverEvent::ToolStart { id, name, summary } => {
                 self.said_so_far(role)?;
                 log(self, Kind::Tool, &summary, json!({"id": id, "name": name}))?;

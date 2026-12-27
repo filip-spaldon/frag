@@ -526,7 +526,7 @@ impl<'a> Outside<'a> {
         // The whole text without any grammar first, only for names that need no context.
         if self.text(text, &[], false) == Reach::Protected { return (Reach::Protected, false); }
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { marks: false, trusts: false, again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { marks: false, trusts: false, again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, redirects: HashMap::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         // Twice, because a variable can be used above the place where it is set.
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
@@ -541,7 +541,7 @@ impl<'a> Outside<'a> {
     /// The commands of a line, also those in `$(…)` and of a shell that it starts, with the values of its variables.
     pub fn parts(&self, place: &Place, text: &str) -> Parts {
         let repeats = ["while", "until", "for ", "()", "function"].iter().any(|word| text.contains(word));
-        let new = |vars| Shell { marks: true, trusts: !defines(text), again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, writes: HashSet::new(), reads: HashSet::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
+        let new = |vars| Shell { marks: true, trusts: !defines(text), again: false, splits: HashSet::new(), outside: self, place, vars, commands: Vec::new(), fed: HashSet::new(), pipe: false, texts: Vec::new(), bodies: Vec::new(), repeats, lost: false, redirects: HashMap::new(), inner: HashSet::new(), login: false, broken: false, cut: false, worst: Reach::Ordinary };
         let mut shell = new(HashMap::new());
         shell.read(text, 0);
         shell.unfold();
@@ -553,7 +553,7 @@ impl<'a> Outside<'a> {
         // Only an address, not data, is what `curl -G` gives.
         let asks = |words: &Vec<Word>| words.iter().any(|word| base(&word[0]) == "curl") && words.iter().any(|word| matches!(&*word[0], "-G" | "--get")) && !words.iter().flatten().any(|word| word.contains('@'));
         let sends = shell.sends(&commands.iter().filter(|words| !asks(words)).cloned().collect::<Vec<_>>()) != Reach::Ordinary;
-        Parts { writes: shell.writes, reads: shell.reads, texts: shell.texts, folders, sends, inner: shell.inner, login: shell.login, broken: shell.broken || self.budget.spent(), cut: shell.cut, again: shell.again, lost: shell.lost, splits: shell.splits, commands }
+        Parts { redirects: shell.redirects, texts: shell.texts, folders, sends, inner: shell.inner, login: shell.login, broken: shell.broken || self.budget.spent(), cut: shell.cut, again: shell.again, lost: shell.lost, splits: shell.splits, commands }
     }
 
     /// The real place of a path as a command in `folder` names it.
@@ -869,10 +869,8 @@ struct Shell<'a> {
     repeats: bool,
     /// The line goes to a folder that is not known.
     lost: bool,
-    /// The words of commands that name a file to write, by the number of the command.
-    writes: HashSet<(usize, usize)>,
-    /// The same for files behind `<`.
-    reads: HashSet<(usize, usize)>,
+    /// The words of commands behind `<` and `>`, by the number of the command.
+    redirects: HashMap<(usize, usize), Redirect>,
     /// The commands in `$(…)`, whose output becomes words of the line.
     inner: HashSet<usize>,
     /// It uses a login that stands in the environment, or its end cannot be told.
@@ -883,11 +881,30 @@ struct Shell<'a> {
     worst: Reach,
 }
 
+/// What the shell does with the word behind a `<` or `>`.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Redirect {
+    /// Reads a file.
+    From,
+    /// Writes a file.
+    Into,
+    /// `2>&1`, `>&-`: copies or closes a descriptor.
+    Copy,
+    /// `<<<`: the word itself.
+    Text,
+}
+
+/// `1`, `-` or `1-`. A longer number is none, and then a shell takes it for the name of a file.
+fn is_descriptor(word: &str) -> bool {
+    let number = word.strip_suffix('-').unwrap_or(word);
+    word == "-" || (1..=3).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// A line in its commands, for `shows`.
 pub(super) struct Parts {
     pub commands: Vec<Vec<Word>>,
-    pub writes: HashSet<(usize, usize)>,
-    pub reads: HashSet<(usize, usize)>,
+    /// The words behind `<` and `>`, by their command and their place in it. They are no words of the program.
+    pub redirects: HashMap<(usize, usize), Redirect>,
     pub texts: Vec<(usize, String)>,
     /// The commands in `$(…)`, whose output becomes words of the line.
     pub inner: HashSet<usize>,
@@ -907,7 +924,7 @@ pub(super) struct Parts {
 
 /// The words of the command that is being read.
 #[derive(Default)]
-struct Open { splits: bool, words: Vec<Word>, word: Option<Word>, heres: Vec<Here>, into: bool, writes: Vec<usize>, from: bool, reads: Vec<usize> }
+struct Open { splits: bool, words: Vec<Word>, word: Option<Word>, heres: Vec<Here>, redirect: Option<Redirect>, redirects: Vec<(usize, Redirect)> }
 
 /// What ends the text of a here-document, whether that is quoted, whether tabs before it count, and its command.
 type Here = (String, bool, bool, usize);
@@ -1019,11 +1036,12 @@ impl Shell<'_> {
                     // The number of what is redirected is no word.
                     if open.word.as_ref().is_some_and(|word| word[0].bytes().all(|b| b.is_ascii_digit())) { open.word = None; }
                     self.close(&mut open);
-                    open.into = c == '>' || rest.starts_with('>');
-                    open.from = !open.into && !rest.starts_with("<<");
+                    // zsh writes a file with `>&|` and `>&!` too.
+                    let copy = c == '>' && rest.strip_prefix('&').is_some_and(|rest| !rest.starts_with(['<', '>', '&', '|', '!']));
+                    open.redirect = Some(if copy { Redirect::Copy } else if c == '>' || rest.starts_with('>') { Redirect::Into } else if rest.starts_with("<<") { Redirect::Text } else { Redirect::From });
                     rest = rest.trim_start_matches(['<', '>', '&', '|']);
                     // `>(sudo ls)` begins a command, no file.
-                    if rest.starts_with('(') { (open.into, open.from) = (false, false); }
+                    if rest.starts_with('(') { open.redirect = None; }
                 }
                 '\\' => if let Some(next) = rest.chars().next() {
                     rest = &rest[next.len_utf8()..];
@@ -1285,8 +1303,10 @@ impl Shell<'_> {
             let (name, more) = name.strip_suffix('+').map_or((name, false), |name| (name, true));
             if is_name(name) { self.set(name, if more { UNKNOWN.to_string() } else { value.to_owned() }); }
         }
-        if std::mem::take(&mut open.into) { open.writes.push(open.words.len()); }
-        if std::mem::take(&mut open.from) { open.reads.push(open.words.len()); }
+        if let Some(redirect) = open.redirect.take() {
+            let copies = redirect != Redirect::Copy || word.iter().all(|word| is_descriptor(word));
+            open.redirects.push((open.words.len(), if copies { redirect } else { Redirect::Into }));
+        }
         open.words.push(word);
     }
 
@@ -1302,9 +1322,16 @@ impl Shell<'_> {
         self.close(open);
         let words = std::mem::take(&mut open.words);
         let at = words.iter().position(|word| !begins_command(&word[0]));
-        let words = words.into_iter().skip(at.unwrap_or(0)).collect::<Vec<_>>();
-        for word in std::mem::take(&mut open.writes) { if word >= at.unwrap_or(0) { self.writes.insert((self.commands.len(), word - at.unwrap_or(0))); } }
-        for word in std::mem::take(&mut open.reads) { if word >= at.unwrap_or(0) { self.reads.insert((self.commands.len(), word - at.unwrap_or(0))); } }
+        let mut words = words.into_iter().skip(at.unwrap_or(0)).collect::<Vec<_>>();
+        let mut redirects = std::mem::take(&mut open.redirects).into_iter().filter_map(|(word, redirect)| Some((word.checked_sub(at.unwrap_or(0))?, redirect))).collect::<Vec<_>>();
+        if self.marks {
+            // `2>x cat a` is `cat a 2>x`: the program comes first.
+            let mut places = redirects.iter().map(|(word, _)| *word).peekable();
+            let (files, own): (Vec<_>, Vec<_>) = words.into_iter().enumerate().partition(|(word, _)| places.next_if_eq(word).is_some());
+            for (n, (word, _)) in redirects.iter_mut().enumerate() { *word = own.len() + n; }
+            words = own.into_iter().chain(files).map(|(_, word)| word).collect();
+        }
+        for (word, redirect) in redirects { self.redirects.insert((self.commands.len(), word), redirect); }
         let fed = std::mem::take(&mut self.pipe);
         if std::mem::take(&mut open.splits) { self.splits.insert(self.commands.len()); }
         // A test of numbers calculates its words, and `-v` a subscript.
@@ -1367,8 +1394,10 @@ impl Shell<'_> {
         for depth in 1.. {
             let new = &self.commands[seen..];
             let shell = |words: &Vec<Word>| words.iter().flatten().any(|word| is_shell(word));
-            let run = |words: &&Vec<Word>| shell(words) || words.iter().flatten().any(|word| matches!(base(word), "watch" | "script"))
-                || words.iter().take(1).flatten().any(|word| matches!(word.as_str(), "eval" | "trap"));
+            // `echo bash 'sudo ls'` only prints that.
+            let prints = |words: &Vec<Word>| self.marks && words.first().is_some_and(|word| word.iter().all(|word| matches!(word.as_str(), "echo" | "printf")));
+            let run = |words: &&Vec<Word>| !prints(words) && (shell(words) || words.iter().flatten().any(|word| matches!(base(word), "watch" | "script"))
+                || words.iter().take(1).flatten().any(|word| matches!(word.as_str(), "eval" | "trap")));
             // With `-c` a shell reads no file and no text.
             let gives = |words: &Vec<Word>| words.iter().any(|word| word.iter().any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('c')));
             // What a program prints and a shell then runs is nobody's text if it comes from the network.

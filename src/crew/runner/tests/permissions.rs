@@ -626,6 +626,33 @@ fn a_yes_for_the_crew_counts_once_the_agent_has_it() {
     }
 }
 
+/// A stricter mode takes back a yes that is still on its way. One that the agent has got counts, and the log says so.
+#[test]
+fn a_new_mode_takes_back_only_a_yes_that_the_agent_has_not_got() {
+    for gets in [true, false] {
+        let mut crew = Crew::with(crew_without_checks(Mode::Edits));
+        (crew.agents.world().later, crew.agents.world().untaken) = (Some(true), !gets);
+        crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![Step::Wait])]);
+        assert_eq!(crew.say("go"), State::NeedsYou);
+        let request = crew.card().0;
+        let [sent, mode] = [Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew }, Command::Mode(Mode::Plan)]
+            .map(|command| db::send(&crew.store.conn, &crew.session, &command).unwrap());
+        assert_eq!(crew.run(), State::Works);
+        assert!(matches!(db::fate(&crew.store.conn, mode).unwrap(), Fate::Applied));
+        assert!(crew.cards().is_empty());
+        let (settled, fate) = (crew.texts(Kind::Settled), db::fate(&crew.store.conn, sent).unwrap());
+        assert_eq!(settled.len(), 1, "{settled:?}");
+        assert!(if gets { settled[0] == "allowed once" } else { settled[0].starts_with("withdrawn: ") }, "{settled:?}");
+        assert!(if gets { matches!(fate, Fate::Applied) } else { matches!(fate, Fate::Refused(_)) }, "{gets}: {fate:?}");
+        assert_eq!(crew.texts(Kind::Refused).len(), usize::from(!gets));
+        assert!(crew.texts(Kind::Error).is_empty(), "{:?}", crew.texts(Kind::Error));
+        let runner = crew.runner.as_mut().unwrap();
+        assert!(runner.live(COORDINATOR).turn.as_ref().unwrap().requests.is_empty());
+        assert_eq!(runner.live(COORDINATOR).commands.len(), usize::from(gets));
+        assert!(runner.runtime.grants.is_empty(), "it was meant for a mode that lets through more");
+    }
+}
+
 #[test]
 fn failed_permission_commit_never_releases_the_action() {
     let mut crew = Crew::with(crew_without_checks(Mode::Ask));
@@ -691,6 +718,27 @@ fn a_refused_turn_goes_on_in_the_process_of_the_new_mode() {
     assert_eq!((crew.jobs(), crew.job(1).report.unwrap().did.as_str()), (1, "Did the rest."), "its tools work there");
     let started: Vec<_> = crew.agents.world().started.iter().filter(|role| role.role == "executor").map(|role| (role.mode, role.resume.is_some())).collect();
     assert_eq!(started, [(Mode::Auto, false), (Mode::Ask, true)]);
+}
+
+/// In its own auto Antigravity asks about little, so a turn that does not leave it ends at once, and its work goes on in the new mode.
+#[test]
+fn a_turn_that_keeps_more_freedom_than_the_mode_ends_and_goes_on() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut("executor").unwrap().agent = AgentKind::Agy;
+    let mut crew = Crew::with(def);
+    crew.agents.world().keeps_mode = true;
+    crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+    crew.agents.turn("executor", [Step::Wait]);
+    crew.agents.turn("executor", [report("done", "Did it."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    assert_eq!(crew.say("do it"), State::Works);
+    assert_eq!(crew.tell(Command::Mode(Mode::Ask)), State::Idle);
+    assert_eq!((crew.jobs(), crew.job(1).state), (1, JobState::Done));
+    assert!(crew.agents.sent("executor")[1].contains("do it"));
+    let started: Vec<_> = crew.agents.world().started.iter().filter(|role| role.role == "executor").map(|role| (role.mode, role.resume.is_some())).collect();
+    assert_eq!(started, [(Mode::Auto, false), (Mode::Ask, true)]);
+    let notices = crew.texts(Kind::Notice);
+    assert!(notices.iter().any(|text| text.contains("executor") && text.contains("goes on")) && !notices.iter().any(|text| text.contains("keeps the old limits")), "{notices:?}");
 }
 
 /// A refusal ends Antigravity's turn; its reason reaches the agent with a further one.

@@ -517,6 +517,34 @@ fn only_a_silent_turn_is_a_stall() {
     assert_eq!(crew.answers().last().unwrap(), "Now it is.");
 }
 
+/// A question that waits for the user is no silence of the agent. A yes that the agent does not fetch is one.
+#[test]
+fn an_agent_that_does_not_take_its_yes_is_silent() {
+    let tool = Step::Event(DriverEvent::ToolStart { id: "1".into(), name: "Bash".into(), summary: "cargo install x".into() });
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
+    (crew.agents.world().later, crew.agents.world().untaken) = (Some(true), true);
+    crew.agents.turn(COORDINATOR, [tool, Step::Ask(command("cargo install x"), vec![Step::Wait])]);
+    assert_eq!(crew.say("install it"), State::NeedsYou);
+    for _ in 0..20 { crew.pass(MINUTE); assert_eq!(crew.run(), State::NeedsYou); }
+    let request = crew.card().0;
+    db::send(&crew.store.conn, &crew.session, &Command::Decide { request, decision: Decision::Allow, scope: Scope::Once }).unwrap();
+    assert_eq!(crew.run(), State::Works);
+    let rests: Vec<State> = (0..10).map(|_| { crew.pass(MINUTE); crew.run() }).collect();
+    assert_eq!((rests[7], rests[9]), (State::Works, State::Paused));
+    assert_eq!(crew.texts(Kind::Settled), ["withdrawn"]);
+}
+
+#[test]
+fn what_an_agent_only_tells_is_no_failure_of_its_job() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+    crew.agents.turn("executor", [Step::Event(DriverEvent::Notice("It has no auto.".into())), report("done", "Did it."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    assert_eq!(crew.say("do it"), State::Idle);
+    assert_eq!(crew.job(1).state, JobState::Done);
+    assert!(crew.texts(Kind::Notice).contains(&"It has no auto.".to_owned()) && crew.texts(Kind::Error).is_empty());
+}
+
 #[test]
 fn a_turn_the_agent_starts_itself_is_a_turn_of_the_role() {
     let mut crew = Crew::new();

@@ -282,24 +282,32 @@ impl Runner {
 
     fn set_mode(&mut self, mode: Mode) -> Result<()> {
         // What the user allowed was meant for a mode that lets through more.
-        if mode.freedom() < self.def.mode.freedom() { self.runtime.grants.clear(); }
+        if mode.freedom() < self.def.mode.freedom() {
+            self.runtime.grants.clear();
+            self.count_yes_once();
+        }
         self.def.mode = mode;
         self.withdraw_forbidden_permissions()?;
         self.after_commit(move |this| this.apply_mode(mode))
     }
 
     fn apply_mode(&mut self, mode: Mode) -> Result<()> {
-        let mut later = Vec::new();
+        let (mut later, mut cut) = (Vec::new(), Vec::new());
         for (role, live) in &mut self.roles {
             let Some(process) = &mut live.process else { continue };
             // A process that does not take the mode has to start with it.
             let applied = process.driver.set_mode(mode).unwrap_or(Applied::Restart);
             live.restart |= applied == Applied::Restart;
-            if applied != Applied::Now && live.turn.is_some() { later.push(role.clone()); }
+            if applied == Applied::Cut { cut.push(role.clone()); } else if applied != Applied::Now && live.turn.is_some() { later.push(role.clone()); }
         }
         if !later.is_empty() {
             let text = format!("{} keeps the old limits of its process until its next turn. frag asks by the new mode already.", later.join(", "));
             self.event(Entry::new(Kind::Notice, &text))?;
+        }
+        for role in cut {
+            self.event(Entry::new(Kind::Notice, &format!("{role} did not take the new mode, so frag ended its process. Its work goes on in a new one.")).role(&role))?;
+            self.close(&role)?;
+            self.end_turn(&role, End::Later("The mode of the crew changed.".into()))?;
         }
         Ok(())
     }

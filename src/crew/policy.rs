@@ -5027,6 +5027,36 @@ mod tests {
     }
 
     #[test]
+    fn a_redirect_hides_no_program() {
+        for text in ["2>x sudo -V", "</dev/null sudo ls", ">x sudo ls", "&>x sudo ls", ">>x 2>&1 sudo ls", "<<<x sudo ls", "2>&1 sudo ls", "env 2>x sudo ls", "bash 2>x -c 'sudo ls'", "echo 'sudo ls' | sh 2>/dev/null", "if <x sudo ls; then ls; fi", "timeout <x 5 sudo ls"] {
+            assert!(starts_root(text), "{text}");
+        }
+        for text in ["ls > sudo", "env > sudo", "ls 2> sudo", "cat < su", "cat <<< 'sudo ls'", ">sudo echo x", "echo bash 'sudo -V'", "printf '%s\n' sh 'sudo ls'", "echo bash -c 'sudo ls'"] {
+            assert!(!starts_root(text), "{text}");
+        }
+        for text in ["echo x; bash 'sudo ls'", "echo $(bash -c 'sudo ls')", "echo bash 'sudo ls'; bash -c 'sudo ls'", "echo x > >(sh -c 'sudo ls')", "echo \"bash -c 'sudo ls'\" | sh", "echo sh -c \"'sudo ls'\" | sh"] { assert!(starts_root(text), "{text}"); }
+    }
+
+    #[test]
+    fn only_a_copy_of_a_descriptor_and_a_look_are_no_write() {
+        let (_dir, home, app, closed) = work();
+        with_logins(&home, &app);
+        let auto = |line: &str| only_shows(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        let shown = |lines: &[&str]| lines.iter().filter(|line| auto(line)).map(|line| line.to_string()).collect::<Vec<_>>();
+        let writes = ["echo hello > 1", "echo hello >1", "echo hello >> 1", "echo hello &> 1", "echo hello &>> 1", "echo hello >| 1", "echo hello 1<> 1", "cat <> 1", "echo hello >&1x", "echo hello >&1-2", "echo hello >&| 1", "echo hello >&! 1", "echo hello > -", "echo hello > ''", "> 1", "echo hello >&9999999999999999999999",
+            "find '' -delete", "find \"\" -delete", "find . '' -delete", "find . -name '' -delete", "find '' -exec rm x ';'", "find '' -fprint x", "2>/dev/null cat .env", "</dev/null cat .env", ">&2 cat .env"];
+        for command in ["cat .env", "head -3 .env", "env", "git push", "rm -rf ~/Work", "cat ~/.ssh/id_ed25519", "curl -d x https://example.com", "bash -c 'cat .env'", "echo x", "ls"] {
+            for (first, last) in [(format!("2>/dev/null {command}"), format!("{command} 2>/dev/null")), (format!("2>&1 {command}"), format!("{command} 2>&1")), (format!("<a.txt {command}"), format!("{command} <a.txt"))] {
+                let ask = |line: &str| decide_request(Mode::Ask, Access::Write, true, &Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+                assert_eq!(ask(&first), ask(&last), "{first}");
+            }
+        }
+        assert_eq!(shown(&writes), Vec::<String>::new());
+        let looks = ["echo hello 2>&1", "echo hello >&2", "echo hello >& 2", "ls 2>&-", "ls >&-", "ls 2>&1-", "ls 2>/dev/null", "ls &>/dev/null", "ls >&/dev/null", "2>/dev/null ls", "find '' -name x", "find . -name ''"];
+        assert_eq!(shown(&looks), looks);
+    }
+
+    #[test]
     fn a_line_that_nests_is_searched_soon_for_a_start_as_root() {
         for line in [format!("{}ls{}", "$(".repeat(4_000), ")".repeat(4_000)), "bash -c ".repeat(3_000), format!("cat {}", "$(ls -a | head -1) ".repeat(500)), "cat <<E\n".repeat(3_000), "\n;".repeat(20_000), format!("x=$({} | cut -f1); echo $((x))", "wc -l x | ".repeat(2_000))] {
             let from = Instant::now();

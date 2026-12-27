@@ -525,12 +525,20 @@ fn destination(paths: &Paths, file: &Path) -> Result<PathBuf> {
     let resolve = crate::fs_safe::resolve_ancestors;
     let real = resolve(file)?;
     let homes = AgentKind::ALL.map(|agent| (agent, crate::homes::of_accounts(paths, agent)));
+    // A home that is a link itself must not lead into another protected place either.
+    let inside = |root: &Path, places: Vec<PathBuf>| places.iter().filter_map(|place| resolve(place).ok()).any(|place| root.starts_with(place));
+    let of_others = |agent: Option<AgentKind>| homes.iter().filter(|(other, _)| Some(*other) != agent).flat_map(|(_, homes)| homes.clone())
+        .chain([paths.home.join(".agents")]).collect::<Vec<_>>();
     let mut same: Vec<PathBuf> = Vec::new();
     if file == record_file(paths) {
-        same.extend(resolve(&paths.state_dir).ok().zip(file.file_name()).map(|(dir, name)| dir.join(name)));
+        let dir = resolve(&paths.state_dir).ok().filter(|dir| !inside(dir, of_others(None)));
+        same.extend(dir.zip(file.file_name()).map(|(dir, name)| dir.join(name)));
     }
     for (agent, homes) in &homes {
-        let mut roots: Vec<PathBuf> = homes.iter().filter_map(|home| resolve(home).ok()).collect();
+        let transcripts = homes.iter().flat_map(|home| crate::homes::transcripts_in(home, *agent));
+        let places: Vec<PathBuf> = of_others(Some(*agent)).into_iter().chain([&paths.config_dir, &paths.data_dir, &paths.state_dir].map(PathBuf::clone))
+            .chain(transcripts).collect();
+        let mut roots: Vec<PathBuf> = homes.iter().filter_map(|home| resolve(home).ok()).filter(|root| !inside(root, places.clone())).collect();
         if *agent == AgentKind::Claude && file == paths.claude_json() {
             roots.extend(resolve(&paths.home).ok());
             same.extend(roots.iter().map(|root| root.join(".claude.json")));
@@ -550,8 +558,8 @@ fn destination(paths: &Paths, file: &Path) -> Result<PathBuf> {
     }
     let private = real.components().filter_map(|c| c.as_os_str().to_str())
         .any(|name| [".ssh", ".aws", ".gnupg", ".git", ".env"].contains(&name));
-    let elsewhere = private || kept.iter().filter_map(|place| resolve(place).ok()).any(|place| real.starts_with(place));
-    ensure!(same.contains(&real) || !elsewhere, "{} leads to {}, which setup does not write", file.display(), real.display());
+    let elsewhere = kept.iter().filter_map(|place| resolve(place).ok()).any(|place| real.starts_with(place));
+    ensure!(!private && (same.contains(&real) || !elsewhere), "{} leads to {}, which setup does not write", file.display(), real.display());
     Ok(real)
 }
 

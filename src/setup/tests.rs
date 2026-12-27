@@ -579,6 +579,24 @@ fn configs_shared_by_accounts_or_kept_in_dotfiles_are_written() {
 }
 
 #[test]
+fn a_home_that_leads_into_a_protected_place_is_refused() {
+    for (home_of, target) in [
+        (".codex", ".agents/codex"), (".codex", ".ssh/codex"), (".codex", ".claude/projects/codex"), (".codex", ".claude/codex"),
+        (".codex", ".config/frag/codex"), (".local/state/frag", ".agents/state"), (".local/state/frag", ".claude/state"),
+    ] {
+        let home = Home::new();
+        fs::create_dir_all(home.at(target).parent().unwrap()).unwrap();
+        fs::create_dir_all(home.at(home_of)).unwrap();
+        fs::rename(home.at(home_of), home.at(target)).unwrap();
+        symlink(home.at(target), home.at(home_of)).unwrap();
+        let before = home.tree();
+        let error = format!("{:#}", plan(&home.paths, &AgentKind::ALL, false).unwrap_err());
+        assert!(error.contains("which setup does not write") && error.contains(target), "{home_of} -> {target}: {error}");
+        assert_eq!(home.tree(), before);
+    }
+}
+
+#[test]
 fn a_link_moved_after_the_question_is_refused() {
     let home = Home::new();
     let file = home.at(".codex/config.toml");

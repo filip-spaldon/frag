@@ -1093,7 +1093,7 @@ pub fn memory_merge(apply: bool) -> Result<()> {
         return Ok(());
     }
     let picks = if std::io::stdin().is_terminal() { ask_picks(&scanned.entries, &scrubber)? } else { BTreeMap::new() };
-    let done = memory::merge::apply(&scanned, &picks, &target, &sources, &paths.state_dir, &scrubber)?;
+    let done = memory::merge::apply(&scanned, &picks, &target, &sources, &paths.state_dir, &crate::fs_safe::private_places(&paths), &scrubber)?;
     for (source, path) in &done.secrets {
         println!("not merged, holds a secret: {source}: {}", plain(&path.display().to_string()));
     }
@@ -1660,7 +1660,7 @@ fn resolve_publish_note_input(
     }
 
     memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg)?;
-    let detail = memory::index::read_note(&ctx.store, &ctx.paths, &ctx.cfg, note, false)?;
+    let detail = memory::index::read_original(&ctx.store, &ctx.paths, &ctx.cfg, note)?;
     let mut topics = detail.topics;
     for t in clean_cli_topics {
         if !topics.iter().any(|x| x.eq_ignore_ascii_case(&t)) {

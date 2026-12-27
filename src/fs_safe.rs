@@ -80,8 +80,8 @@ pub fn resolve_ancestors(target: &Path) -> Result<PathBuf> {
 
 /// The only way into `~/.agents`: refuses `path` unless it lies inside the shared memory folder
 /// `root`, without `..`, `.git` or a link below it. `root` itself may be a link (dotfiles), but not
-/// into the rest of `~/.agents` or another protected place.
-pub fn memory_file_allowed(root: &Path, path: &Path) -> Result<()> {
+/// into the rest of `~/.agents` or another protected place: `places` is what `private_places` found.
+pub fn memory_file_allowed(root: &Path, places: &[PathBuf], path: &Path) -> Result<()> {
     let refused = || format!("outside the shared memory: {}", path.display());
     ensure!(root.is_absolute() && root.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))), refused());
     let rest = path.strip_prefix(root).with_context(refused)?;
@@ -91,12 +91,13 @@ pub fn memory_file_allowed(root: &Path, path: &Path) -> Result<()> {
     let real = resolve_ancestors(root).with_context(refused)?;
     let real_parent = resolve_ancestors(parent).with_context(refused)?;
     ensure!(!private_name(&real) && !private_name(&real_parent), refused());
+    ensure!(!private(&real.join(rest), places), refused());
     ensure!(real == real_parent.join(name) || !real.starts_with(&real_parent), refused());
     let mut prefix = root.to_path_buf();
     for component in rest.components() {
         prefix.push(component);
         match fs::symlink_metadata(&prefix) {
-            Ok(meta) => ensure!(!meta.is_symlink() && (meta.is_dir() != (prefix == path)), refused()),
+            Ok(meta) => ensure!(if prefix == path { meta.is_file() } else { meta.is_dir() }, refused()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
@@ -105,8 +106,8 @@ pub fn memory_file_allowed(root: &Path, path: &Path) -> Result<()> {
 }
 
 /// [`memory_file_allowed`], then creates the parent folders of `path`.
-pub fn memory_file(root: &Path, path: &Path) -> Result<()> {
-    memory_file_allowed(root, path)?;
+pub fn memory_file(root: &Path, places: &[PathBuf], path: &Path) -> Result<()> {
+    memory_file_allowed(root, places, path)?;
     let parent = path.parent().context("file has no parent")?;
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))
 }
@@ -206,6 +207,17 @@ pub fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+/// [`rename_exclusive`] inside one folder, also on a volume that has none.
+pub fn publish_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    match rename_exclusive(from, to) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {
+            fs::hard_link(from, to)?;
+            fs::remove_file(from)
+        }
+        result => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,31 +257,37 @@ mod tests {
         let agents = home.join(".agents");
         let memory = agents.join("memory");
         fs::create_dir_all(agents.join("skills"))?;
-        memory_file(&memory, &memory.join("projects/x/note.md"))?;
+        memory_file(&memory, &[], &memory.join("projects/x/note.md"))?;
         assert!(memory.join("projects/x").is_dir());
         for bad in [agents.join("skills/s.md"), agents.join("AGENTS.md"), memory.clone(),
             memory.join("../skills/s.md"), memory.join("a/../../x"), memory.join(".git/config")] {
-            assert!(memory_file(&memory, &bad).is_err(), "{}", bad.display());
+            assert!(memory_file(&memory, &[], &bad).is_err(), "{}", bad.display());
         }
         symlink(agents.join("skills"), memory.join("link"))?;
         symlink(agents.join("AGENTS.md"), memory.join("file.md"))?;
-        assert!(memory_file(&memory, &memory.join("link/sub/s.md")).is_err());
-        assert!(memory_file(&memory, &memory.join("file.md")).is_err());
+        assert!(memory_file(&memory, &[], &memory.join("link/sub/s.md")).is_err());
+        assert!(memory_file(&memory, &[], &memory.join("file.md")).is_err());
         assert!(!agents.join("skills/sub").exists());
         // The folder itself may be a link (dotfiles), but not into another protected place.
         fs::remove_dir_all(&memory)?;
         for target in [agents.join("skills"), home.join(".claude/memory")] {
             fs::create_dir_all(&target)?;
             symlink(&target, &memory)?;
-            assert!(memory_file(&memory, &memory.join("n.md")).is_err(), "{}", target.display());
+            assert!(memory_file(&memory, &[], &memory.join("n.md")).is_err(), "{}", target.display());
             fs::remove_file(&memory)?;
         }
         symlink(home.join("missing"), &memory)?;
-        assert!(memory_file(&memory, &memory.join("n.md")).is_err());
+        assert!(memory_file(&memory, &[], &memory.join("n.md")).is_err());
         fs::remove_file(&memory)?;
         fs::create_dir_all(home.join("dotfiles/memory"))?;
         symlink(home.join("dotfiles/memory"), &memory)?;
-        memory_file(&memory, &memory.join("n.md"))?;
+        memory_file(&memory, &[], &memory.join("n.md"))?;
+        // Nor into an account of an agent that has a name of its own.
+        assert!(memory_file(&memory, &[home.join("dotfiles")], &memory.join("n.md")).is_err());
+        // A pipe in the place of a note would hold whoever reads it.
+        let pipe = std::ffi::CString::new(home.join("dotfiles/memory/pipe.md").as_os_str().as_bytes())?;
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        assert!(memory_file(&memory, &[], &memory.join("pipe.md")).is_err());
         // The general writers keep refusing all of ~/.agents.
         assert!(safe_path(&agents.join("memory/n.md"), &[]).is_err());
 
@@ -279,9 +297,9 @@ mod tests {
         fs::create_dir_all(home2.join(".claude"))?;
         symlink(home2.join(".claude"), home2.join(".agents"))?;
         let bad_mem = home2.join(".agents/memory");
-        assert!(memory_file(&bad_mem, &bad_mem.join("n.md")).is_err());
+        assert!(memory_file(&bad_mem, &[], &bad_mem.join("n.md")).is_err());
         assert!(!home2.join(".claude/memory").exists());
-        assert!(memory_file_allowed(Path::new(".agents/memory"), Path::new(".agents/memory/n.md")).is_err());
+        assert!(memory_file_allowed(Path::new(".agents/memory"), &[], Path::new(".agents/memory/n.md")).is_err());
         Ok(())
     }
 

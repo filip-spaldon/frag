@@ -1128,7 +1128,12 @@ impl Server {
             out.push(line);
         }
         out.extend(notes);
-        Ok(out.join("\n"))
+        Ok(self.redacted(&out.join("\n")))
+    }
+
+    /// The index is redacted already; what a team's server sent is not.
+    fn redacted(&self, text: &str) -> String {
+        crate::memory::privacy::Scrubber::new(&self.cfg.memory.redact_patterns).redact(text).0
     }
 
     fn memory_read(&self, args: &Value) -> Result<String> {
@@ -1167,7 +1172,7 @@ impl Server {
         }
         out.push('\n');
         out.push_str(d.body.trim_end());
-        Ok(out)
+        Ok(self.redacted(&out))
     }
 
     fn memory_write(&self, args: &Value) -> Result<String> {

@@ -9,7 +9,8 @@ use crate::memory::{frontmatter, index, resolve_project, slugify};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -290,7 +291,20 @@ fn is_utf8(path: &Path) -> Result<bool> {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
-    fs::read(path).with_context(|| format!("reading {}", path.display()))
+    read_if_there(path)?.with_context(|| format!("reading {}: no such file", path.display()))
+}
+
+/// Never waits: a pipe in the place of a note is an error.
+fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>> {
+    let reading = || format!("reading {}", path.display());
+    let mut file = match fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        file => file.with_context(reading)?,
+    };
+    ensure!(file.metadata()?.is_file(), "{} is not a file", path.display());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).with_context(reading)?;
+    Ok(Some(bytes))
 }
 
 /// The file in `source` that belongs to `key`.
@@ -324,12 +338,7 @@ pub fn scan(sources: &[(Source, PathBuf)], target: &Path) -> Result<Scan> {
     let mut versions: BTreeMap<PathBuf, Vec<(Source, PathBuf)>> = BTreeMap::new();
     let mut snapshot = Snapshot::default();
     let mut cached: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
-    let index_path = target.join(INDEX_FILE);
-    snapshot.index = match fs::read(&index_path) {
-        Ok(bytes) => Some(stamp(&bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err).with_context(|| format!("reading {}", index_path.display())),
-    };
+    snapshot.index = read_if_there(&target.join(INDEX_FILE))?.map(|bytes| stamp(&bytes));
     for path in notes(target)? {
         let bytes = read(&path)?;
         snapshot.files.insert(path.clone(), stamp(&bytes));
@@ -389,8 +398,7 @@ pub fn case_clashes(entries: &BTreeMap<PathBuf, Entry>, target: &Path) -> Vec<Ve
 
 fn verify_freshness(snapshot: &Snapshot, target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
     for (path, expected) in &snapshot.files {
-        let bytes = fs::read(path)
-            .with_context(|| format!("{} changed since scan (missing or unreadable)", path.display()))?;
+        let bytes = read(path).with_context(|| format!("{} changed since scan (missing or unreadable)", path.display()))?;
         ensure!(stamp(&bytes) == *expected, "{} changed since scan", path.display());
     }
     for note in notes(target)? {
@@ -411,11 +419,7 @@ fn verify_freshness(snapshot: &Snapshot, target: &Path, writes: &BTreeMap<PathBu
             }
         }
     }
-    let current_index = match fs::read(&index_path) {
-        Ok(bytes) => Some(stamp(&bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err).with_context(|| format!("reading {}", index_path.display())),
-    };
+    let current_index = read_if_there(&index_path)?.map(|bytes| stamp(&bytes));
     ensure!(current_index == snapshot.index, "{} changed since scan", index_path.display());
     Ok(())
 }
@@ -455,13 +459,16 @@ pub fn screen(entries: &mut BTreeMap<PathBuf, Entry>, sources: &[(Source, PathBu
 
 /// Writes the chosen versions into `target`, rebuilds its index and commits. Nothing is written
 /// while a conflict has no pick or any file changed since `scan`. `state` takes the copy of the
-/// target made before the first write and before every later one that replaces a file.
+/// target made before the first write and before every later one that replaces a file. `places` is what
+/// `fs_safe::private_places` found.
+#[allow(clippy::too_many_arguments)]
 pub fn apply(
     scanned: &Scan,
     picks: &BTreeMap<PathBuf, Source>,
     target: &Path,
     sources: &[(Source, PathBuf)],
     state: &Path,
+    places: &[PathBuf],
     scrubber: &Scrubber,
 ) -> Result<MergeReport> {
     let mut entries = scanned.entries.clone();
@@ -497,7 +504,8 @@ pub fn apply(
             remember |= known.get(&name) != Some(&new);
             known.insert(name, new);
         }
-        if fs::read(&key).ok().as_ref() != Some(&bytes) {
+        // What else stands at that place is refused below.
+        if !scanned.snapshot.target_notes.contains(&key) || read(&key)? != bytes {
             writes.insert(key, bytes);
         }
     }
@@ -519,13 +527,17 @@ pub fn apply(
             }
             ensure!(!writes.contains_key(anc), "path clash: {} is both a file and a folder", anc.display());
         }
-        crate::fs_safe::memory_file_allowed(target, path)?;
+        crate::fs_safe::memory_file_allowed(target, places, path)?;
+    }
+    // Copying the folder takes time: each note is compared once more at the moment it is replaced.
+    let old = writes.keys().map(|path| read_if_there(path)).collect::<Result<Vec<_>>>()?;
+    for (path, old) in writes.keys().zip(&old) {
+        let scanned = if *path == target.join(INDEX_FILE) { scanned.snapshot.index.as_ref() } else { scanned.snapshot.files.get(path) };
+        ensure!(old.as_deref().map(stamp).as_ref() == scanned, "{} changed since scan", path.display());
     }
 
-    let backup = if writes.is_empty() { None } else { back_up(target, state, writes.keys().any(|p| p.exists()))? };
-    for (path, bytes) in &writes {
-        index::write_memory(target, None, path, bytes, false)?;
-    }
+    let backup = if writes.is_empty() { None } else { back_up(target, state, old.iter().any(Option::is_some))? };
+    write_all(target, places, &writes, &old)?;
     if remember {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(state).with_context(|| format!("creating {}", state.display()))?;
         crate::config::write_private_file(&state.join(DECISIONS), &serde_json::to_string_pretty(&known)?).context("saving the picks")?;
@@ -540,15 +552,21 @@ pub fn apply(
     Ok(MergeReport { written, secrets, backup, committed, outer_repo, not_committed })
 }
 
+/// Writes the notes over what stood there as `old`. What somebody else wrote since stays, and stops it.
+fn write_all(target: &Path, places: &[PathBuf], writes: &BTreeMap<PathBuf, Vec<u8>>, old: &[Option<Vec<u8>>]) -> Result<()> {
+    for (n, ((path, bytes), old)) in writes.iter().zip(old).enumerate() {
+        let put = old.as_deref().map_or(index::Put::New, index::Put::Over);
+        index::write_memory(target, places, None, path, bytes, put, false)
+            .with_context(|| format!("stopped after {n} of {} notes; run the merge again for the rest", writes.len()))?;
+    }
+    Ok(())
+}
+
 /// The index with the text above the marker untouched and a fresh list of notes below it, or
 /// `None` when it does not change.
 fn rebuilt_index(target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>, scrubber: &Scrubber) -> Result<Option<(PathBuf, Vec<u8>)>> {
     let path = target.join(INDEX_FILE);
-    let old = match fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
-    };
+    let old = read_if_there(&path)?;
     let mut all: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
     for note in notes(target)? {
         let bytes = read(&note)?;
@@ -681,7 +699,8 @@ fn outer_repo(target: &Path) -> Result<Option<PathBuf>> {
 /// takes all clean notes; an existing one skips committing when anything is staged or a merge/rebase
 /// is open. Notes that hold a secret stay out of its history.
 fn commit(target: &Path, written: &[PathBuf], scrubber: &Scrubber) -> Result<(bool, Option<String>)> {
-    if !target.is_dir() {
+    // Nothing written: nothing to record, and no reason to start a repository.
+    if written.is_empty() || !target.is_dir() {
         return Ok((false, None));
     }
     let git = || {
@@ -693,9 +712,6 @@ fn commit(target: &Path, written: &[PathBuf], scrubber: &Scrubber) -> Result<(bo
     };
     let existed = target.join(".git").exists();
     if existed {
-        if written.is_empty() {
-            return Ok((false, None));
-        }
         let git_dir_raw = String::from_utf8(crate::git::run_git(git(), &["rev-parse", "--git-dir"], &[], None)?)?;
         let git_dir = target.join(git_dir_raw.trim());
         let in_progress = ["MERGE_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
@@ -878,7 +894,7 @@ mod tests {
 
     fn run_with(env: &Env, picks: &[(&str, Source)], scrubber: &Scrubber) -> Result<MergeReport> {
         let picks = picks.iter().map(|(rel, source)| (env.target.join(rel), source.clone())).collect();
-        apply(&scan(&env.sources, &env.target)?, &picks, &env.target, &env.sources, &env.state, scrubber)
+        apply(&scan(&env.sources, &env.target)?, &picks, &env.target, &env.sources, &env.state, &[], scrubber)
     }
 
     #[test]
@@ -1114,7 +1130,7 @@ mod tests {
         put(env.home.join("frag/note.md"), "older");
         let scanned = scan(&env.sources, &env.target).unwrap();
         put(env.target.join("note.md"), "newer");
-        let err = apply(&scanned, &BTreeMap::new(), &env.target, &env.sources, &env.state, &Scrubber::new(&[])).unwrap_err().to_string();
+        let err = apply(&scanned, &BTreeMap::new(), &env.target, &env.sources, &env.state, &[], &Scrubber::new(&[])).unwrap_err().to_string();
         assert!(err.contains("note.md"), "{err}");
         assert_eq!(fs::read(env.target.join("note.md")).unwrap(), b"newer");
 
@@ -1123,7 +1139,7 @@ mod tests {
         let scanned2 = scan(&env2.sources, &env2.target).unwrap();
         put(env2.home.join("frag/clash.md"), "mutated");
         let picks = BTreeMap::from([(env2.target.join("clash.md"), Source::Frag)]);
-        let err2 = apply(&scanned2, &picks, &env2.target, &env2.sources, &env2.state, &Scrubber::new(&[])).unwrap_err().to_string();
+        let err2 = apply(&scanned2, &picks, &env2.target, &env2.sources, &env2.state, &[], &Scrubber::new(&[])).unwrap_err().to_string();
         assert!(err2.contains("clash.md"), "{err2}");
         assert!(!env2.target.exists(), "nothing written when source changed");
 
@@ -1213,7 +1229,7 @@ mod tests {
         put(env.home.join(".codex/memories/c.md"), "codex");
         let mut sources = claude_sources(&claude);
         sources.push((Source::Codex, env.home.join(".codex/memories")));
-        let report = apply(&scan(&sources, &env.target).unwrap(), &BTreeMap::new(), &env.target, &sources, &env.state, &Scrubber::new(&[])).unwrap();
+        let report = apply(&scan(&sources, &env.target).unwrap(), &BTreeMap::new(), &env.target, &sources, &env.state, &[], &Scrubber::new(&[])).unwrap();
         let rel: Vec<String> = report.written.iter()
             .map(|p| p.strip_prefix(&env.target).unwrap().parent().unwrap().display().to_string()).collect();
         for expected in ["global", "projects/my-app", "projects/gone-x"] {
@@ -1341,6 +1357,56 @@ mod tests {
         let err = run(&env2, &[]).unwrap_err().to_string();
         assert!(err.contains("special file"), "{err}");
         assert!(!env2.target.join("new.md").exists());
+    }
+
+    fn pipe(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn a_pipe_in_the_place_of_a_note_is_refused_at_once() {
+        for name in ["MEMORY.md", "new.md"] {
+            let env = env();
+            pipe(&env.target.join(name));
+            put(env.home.join("frag/new.md"), "new");
+            let err = run(&env, &[]).unwrap_err();
+            assert!(format!("{err:#}").contains("is not a file"), "{name}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn a_merge_keeps_what_another_writer_put_there_during_the_backup() {
+        let env = env();
+        let (new, edited) = (env.target.join("new.md"), env.target.join("note.md"));
+        put(edited.clone(), "their edit");
+        put(new.clone(), "their note");
+        let one = |path: &PathBuf| BTreeMap::from([(path.clone(), b"merged".to_vec())]);
+        assert!(write_all(&env.target, &[], &one(&new), &[None]).is_err());
+        assert!(write_all(&env.target, &[], &one(&edited), &[Some(b"as it was scanned".to_vec())]).is_err());
+        assert_eq!((fs::read(&new).unwrap(), fs::read(&edited).unwrap()), (b"their note".to_vec(), b"their edit".to_vec()));
+        write_all(&env.target, &[], &one(&edited), &[Some(b"their edit".to_vec())]).unwrap();
+        assert_eq!(fs::read(&edited).unwrap(), b"merged");
+        assert_eq!(tree(&env.target).len(), 2, "no temporary file stays");
+    }
+
+    #[test]
+    fn a_merge_writes_and_records_nothing_in_an_agents_home() {
+        let env = env();
+        // The account of an agent under a name of its own.
+        let account = env.home.join("accounts/work");
+        put(account.join("memory/MEMORY.md"), "# Mine\n");
+        fs::create_dir_all(env.target.parent().unwrap()).unwrap();
+        symlink(account.join("memory"), &env.target).unwrap();
+        let before = tree(&account);
+        let go = || apply(&scan(&env.sources, &env.target).unwrap(), &BTreeMap::new(), &env.target, &env.sources, &env.state,
+            std::slice::from_ref(&account), &Scrubber::new(&[]));
+        assert!(go().unwrap().written.is_empty());
+        put(env.home.join("frag/new.md"), "new");
+        assert!(go().unwrap_err().to_string().contains("outside the shared memory"));
+        assert_eq!(tree(&account), before);
     }
 
     #[test]

@@ -3600,7 +3600,7 @@ impl App {
                         if workspaces.is_empty() {
                             self.error("no rw team workspace configured (run `frag workspace join`)");
                         } else {
-                            match crate::memory::index::read_note(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, false) {
+                            match crate::memory::index::read_original(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path) {
                                 Ok(detail) => {
                                     let title = if detail.hit.title.trim().is_empty() {
                                         rel_path.clone()

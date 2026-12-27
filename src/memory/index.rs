@@ -21,6 +21,10 @@ const ONE_HOP_PARENT_LIMIT: usize = 5;
 const ONE_HOP_DISCOUNT: f64 = 0.25;
 const ACCESS_LOG_HIT_LIMIT: usize = 5;
 const MAX_WALK_DEPTH: usize = 16;
+/// Raise it when the redactor finds more: the next sync then rebuilds every page.
+const REDACTION: u32 = 1;
+/// How often a note is read again when somebody else writes it at the same moment.
+const REWRITES: usize = 5;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -277,6 +281,7 @@ fn sync_inner(
 ) -> Result<SyncReport> {
     let curated_root = paths.memory_dir();
     let episodes_root = paths.effective_episodes_dir(cfg);
+    let own_episodes = cfg.memory.episodes_in_config || private_episodes(paths).is_some();
 
     let mut discovered: Vec<DiscoveredFile> = Vec::new();
     let skip_curated_subdir = if cfg.memory.episodes_in_config {
@@ -291,7 +296,9 @@ fn sync_inner(
         skip_curated_subdir.as_deref(),
         &mut discovered,
     );
-    walk_markdown_root(&episodes_root, MemoryTier::Episode, "episodes/", None, &mut discovered);
+    if own_episodes {
+        walk_markdown_root(&episodes_root, MemoryTier::Episode, "episodes/", None, &mut discovered);
+    }
 
     let mut report = SyncReport {
         scanned: discovered.len(),
@@ -304,6 +311,10 @@ fn sync_inner(
     let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
     let mut to_upsert: Vec<ParsedPage> = Vec::new();
 
+    // What is indexed is redacted, so other rules make other pages of the same files.
+    let rules = format!("{REDACTION}\0{}\0", cfg.memory.redact_patterns.join("\0"));
+    let mut scrubber = None;
+
     for file in discovered {
         seen_paths.insert(file.rel_path.clone());
         let Ok(raw) = fs::read_to_string(&file.abs_path) else {
@@ -311,7 +322,7 @@ fn sync_inner(
         };
         // Same-size edits can share a millisecond mtime. Include all frontmatter,
         // even fields deliberately excluded from the semantic embedding hash.
-        let file_hash = fnv1a_128_hex(raw.as_bytes());
+        let file_hash = fnv1a_128_hex(format!("{rules}{raw}").as_bytes());
         if !mode.force_all
             && !mode.force_paths.contains(&file.rel_path)
             && existing.get(&file.rel_path).is_some_and(|meta| {
@@ -321,7 +332,8 @@ fn sync_inner(
         {
             continue;
         }
-        to_upsert.push(parse_page(&file, &raw, file_hash));
+        let scrubber = scrubber.get_or_insert_with(|| privacy::Scrubber::new(&cfg.memory.redact_patterns));
+        to_upsert.push(parse_page(&file, &scrubber.redact(&raw).0, file_hash));
     }
 
     let to_remove: Vec<String> = existing
@@ -359,6 +371,18 @@ fn sync_inner(
     }
 
     Ok(report)
+}
+
+/// The folder of frag's own episodes, unless a link or a setting puts it into the shared memory or the home of an
+/// agent: what is in there is not frag's to index as episodes, and never to delete.
+pub(crate) fn private_episodes(paths: &Paths) -> Option<PathBuf> {
+    let root = paths.memory_episodes_dir().canonicalize().ok()?;
+    let expected = paths.data_dir.canonicalize().ok()?.join("memory/episodes");
+    let real = |path: &Path| crate::fs_safe::resolve_ancestors(path).ok();
+    let memory = real(&paths.memory_dir())?;
+    let homes = crate::model::AgentKind::ALL.map(|agent| real(paths.agent_root(agent)));
+    let foreign = root.starts_with(&memory) || memory.starts_with(&root) || homes.iter().flatten().any(|home| root.starts_with(home));
+    (root == expected && !foreign).then_some(root)
 }
 
 struct IndexedFile {
@@ -1125,7 +1149,7 @@ pub fn query_noted(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts)
     let embed_cfg = cfg.memory.embeddings.to_embed_config();
     if opts.use_embeddings
         && embed_cfg.enabled()
-        && let Ok(qvec) = embed::embed_one(&embed_cfg, &opts.query)
+        && let Ok(qvec) = embed::embed_one(&embed_cfg, &privacy::Scrubber::new(&cfg.memory.redact_patterns).redact(&opts.query).0)
     {
         let model = embed_cfg.model.trim();
         let embedded_rows = load_embedded_pages(&store.conn, model)?;
@@ -1977,6 +2001,10 @@ fn resolve_abs_path(paths: &Paths, cfg: &Config, tier: MemoryTier, rel_path: &st
 }
 
 fn resolve_page_row(store: &Store, paths: &Paths, cfg: &Config, id_or_path: &str) -> Result<PageRow> {
+    // The path of an indexed note is that note; everything below is for what people type.
+    if let Some(p) = load_page_by_path(&store.conn, id_or_path)? {
+        return Ok(p);
+    }
     let raw = id_or_path.trim();
     if raw.is_empty() {
         bail!("memory note identifier is empty");
@@ -2004,8 +2032,10 @@ fn resolve_page_row(store: &Store, paths: &Paths, cfg: &Config, id_or_path: &str
     let clean = no_dot.strip_prefix("memory/").unwrap_or(no_dot);
 
     // 1. Exact path match.
-    if let Some(p) = load_page_by_path(&store.conn, clean)? {
-        return Ok(p);
+    for path in [no_dot, clean] {
+        if let Some(p) = load_page_by_path(&store.conn, path)? {
+            return Ok(p);
+        }
     }
 
     // 2. Exact id match.
@@ -2096,6 +2126,22 @@ pub fn read_note(
     })
 }
 
+/// [`read_note`] with the words of the note's file in place of the redacted ones of the index: for publishing,
+/// which looks for secrets itself and asks the user about them.
+pub fn read_original(store: &Store, paths: &Paths, cfg: &Config, id_or_path: &str) -> Result<NoteDetail> {
+    let mut note = read_note(store, paths, cfg, id_or_path, false)?;
+    if note.hit.workspace != "personal" {
+        return Ok(note);
+    }
+    let abs_path = resolve_abs_path(paths, cfg, note.hit.tier, &note.hit.path);
+    let raw = fs::read_to_string(&abs_path).with_context(|| format!("reading {}", abs_path.display()))?;
+    let file = DiscoveredFile { rel_path: note.hit.path.clone(), abs_path, tier: note.hit.tier, mtime_ms: 0, size: 0 };
+    let page = parse_page(&file, &raw, String::new());
+    (note.hit.title, note.hit.description, note.body) = (page.title, page.description, page.body);
+    (note.tags, note.topics) = (page.tags, page.topics);
+    Ok(note)
+}
+
 /// Scrubs secrets, writes a new curated memory note atomically, handles safe superseding of
 /// non-pinned targets, and re-syncs affected pages into SQLite.
 pub fn write_note(
@@ -2128,10 +2174,14 @@ pub fn write_note(
     };
     let redacted = r1 + r2 + r3;
 
-    let (scope, projects, target_dir) = resolve_write_target(paths, &req.scope, req.cwd.as_deref())?;
+    let (scope, projects, target_dir) = resolve_write_target(paths, &scrubber.redact(&req.scope).0, req.cwd.as_deref())?;
     let base_slug = slugify(&title);
     let memory_root = paths.memory_dir();
-    let (rel_path, abs_path) = pick_unique_note_path(&memory_root, &target_dir, &base_slug)?;
+    // Only notes that are there are named in the new one, by their own ids.
+    let replaced: Vec<PageRow> = req.supersedes.iter()
+        .filter_map(|target| resolve_page_row(store, paths, cfg, target).ok())
+        .filter(|page| page.workspace == "personal")
+        .collect();
     let id = format!("mem_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
@@ -2148,7 +2198,7 @@ pub fn write_note(
         .as_deref()
         .map(str::trim)
         .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("any"))
-        .map(|a| a.to_ascii_lowercase());
+        .map(|a| scrubber.redact(a).0.to_ascii_lowercase());
 
     let meta = frontmatter::Meta {
         id: Some(id.clone()),
@@ -2162,7 +2212,7 @@ pub fn write_note(
         agent,
         pinned: Some(req.pinned),
         status: Some(MemoryStatus::Active.as_str().to_string()),
-        supersedes: req.supersedes.clone(),
+        supersedes: replaced.iter().map(|page| page.id.clone()).collect(),
         origin_session: req.origin_session.clone(),
         created: Some(now_iso.clone()),
         modified: Some(now_iso.clone()),
@@ -2176,31 +2226,21 @@ pub fn write_note(
         format!("{body_scrubbed}\n")
     };
     let rendered = frontmatter::render(&meta, &body_final);
-    write_memory(&memory_root, None, &abs_path, rendered.as_bytes(), false)?;
+    let rel_path = write_new_note(&memory_root, &crate::fs_safe::private_places(paths), &target_dir, &base_slug, rendered.as_bytes())?;
 
     let mut force_paths = HashSet::new();
     force_paths.insert(rel_path.clone());
 
     let mut superseded = Vec::new();
-    for target in &req.supersedes {
-        let Ok(old_page) = resolve_page_row(store, paths, cfg, target) else {
-            continue;
-        };
+    for old_page in replaced {
         // Never silently supersede a pinned note.
         if old_page.pinned {
             continue;
         }
-        let old_abs = resolve_abs_path(paths, cfg, old_page.tier, &old_page.path);
-        let Ok(old_raw) = fs::read_to_string(&old_abs) else {
+        if !resolve_abs_path(paths, cfg, old_page.tier, &old_page.path).is_file() {
             continue;
-        };
-        let updated = frontmatter::update_fields(
-            &old_raw,
-            &[("status", Some("superseded")), ("modified", Some(&now_iso))],
-        );
-        let is_private = old_page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-        let ep_root = (!cfg.memory.episodes_in_config).then(|| paths.effective_episodes_dir(cfg));
-        write_memory(&memory_root, ep_root.as_deref(), &old_abs, updated.as_bytes(), is_private)?;
+        }
+        rewrite_note(paths, cfg, &old_page, &[("status", Some("superseded")), ("modified", Some(&now_iso))])?;
         force_paths.insert(old_page.path.clone());
         superseded.push(old_page.path);
     }
@@ -2219,7 +2259,7 @@ pub fn write_note(
 
     Ok(WriteNoteResult {
         #[cfg(test)]
-        path: abs_path,
+        path: memory_root.join(&rel_path),
         rel_path,
         id,
         redacted,
@@ -2282,7 +2322,8 @@ fn resolve_write_target(
     bail!("invalid memory scope '{raw_scope}' (expected global, auto, project, or project:<slug>)");
 }
 
-fn pick_unique_note_path(memory_root: &Path, target_dir: &str, base_slug: &str) -> Result<(String, PathBuf)> {
+/// Writes a note under the first free name, which another writer may take at the same moment.
+fn write_new_note(memory_root: &Path, places: &[PathBuf], target_dir: &str, base_slug: &str, content: &[u8]) -> Result<String> {
     for idx in 0..10_000usize {
         let filename = if idx == 0 {
             format!("{base_slug}.md")
@@ -2294,8 +2335,12 @@ fn pick_unique_note_path(memory_root: &Path, target_dir: &str, base_slug: &str) 
         if abs.components().any(|c| matches!(c, Component::ParentDir)) {
             bail!("refusing unsafe note path '{rel}'");
         }
-        if !abs.exists() {
-            return Ok((rel, abs));
+        if fs::symlink_metadata(&abs).is_ok() {
+            continue;
+        }
+        match write_memory(memory_root, places, None, &abs, content, Put::New, false) {
+            Err(err) if err.root_cause().downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) => {}
+            written => return written.map(|()| rel),
         }
     }
     bail!("could not allocate unique note path for '{base_slug}'")
@@ -2368,13 +2413,7 @@ fn update_note_frontmatter(
     updates: &[(&str, Option<&str>)],
 
 ) -> Result<()> {
-    let abs = resolve_abs_path(paths, cfg, page.tier, &page.path);
-    let raw = fs::read_to_string(&abs)
-        .with_context(|| format!("reading {}", abs.display()))?;
-    let updated = frontmatter::update_fields(&raw, updates);
-    let is_private = page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-    let ep_root = (!cfg.memory.episodes_in_config).then(|| paths.effective_episodes_dir(cfg));
-    write_memory(&paths.memory_dir(), ep_root.as_deref(), &abs, updated.as_bytes(), is_private)?;
+    rewrite_note(paths, cfg, page, updates)?;
     let mut force = HashSet::new();
     force.insert(page.path.clone());
     sync_inner(
@@ -2389,6 +2428,24 @@ fn update_note_frontmatter(
         },
     )?;
     Ok(())
+}
+
+/// Changes frontmatter fields in the file of a note, and nothing that somebody else has just written into it.
+fn rewrite_note(paths: &Paths, cfg: &Config, page: &PageRow, updates: &[(&str, Option<&str>)]) -> Result<()> {
+    let abs = resolve_abs_path(paths, cfg, page.tier, &page.path);
+    let is_private = page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
+    let ep_root = (!cfg.memory.episodes_in_config).then(|| paths.effective_episodes_dir(cfg));
+    let places = crate::fs_safe::private_places(paths);
+    let mut tries = 0;
+    loop {
+        let raw = fs::read_to_string(&abs).with_context(|| format!("reading {}", abs.display()))?;
+        let updated = frontmatter::update_fields(&raw, updates);
+        tries += 1;
+        match write_memory(&paths.memory_dir(), &places, ep_root.as_deref(), &abs, updated.as_bytes(), Put::Over(raw.as_bytes()), is_private) {
+            Err(err) if err.is::<Overtaken>() && tries < REWRITES => {}
+            done => return done,
+        }
+    }
 }
 
 /// Promotes an episode note into a pinned curated note and marks the source episode archived.
@@ -2593,7 +2650,7 @@ pub fn ensure_episodes_dir(paths: &Paths, cfg: &Config) -> Result<PathBuf> {
     let dir = paths.effective_episodes_dir(cfg);
     let memory = paths.memory_dir();
     if dir.starts_with(&memory) {
-        crate::fs_safe::memory_file_allowed(&memory, &dir.join("episode.md"))?;
+        crate::fs_safe::memory_file_allowed(&memory, &crate::fs_safe::private_places(paths), &dir.join("episode.md"))?;
     }
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     #[cfg(unix)]
@@ -2608,20 +2665,44 @@ pub fn ensure_episodes_dir(paths: &Paths, cfg: &Config) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Replaces a note or an episode. Inside `memory_root` it goes through the shared memory guard;
-/// outside it, only an explicit `episodes_root` outside `.agents` is allowed (via `safe_location`).
+/// What a write expects at its place.
+#[derive(Clone, Copy)]
+pub(crate) enum Put<'a> {
+    New,
+    /// These bytes, else it is [`Overtaken`].
+    Over(&'a [u8]),
+    Any,
+}
+
+/// Somebody wrote the note between the reading and the writing of it.
+#[derive(Debug)]
+pub(crate) struct Overtaken(PathBuf);
+
+impl std::fmt::Display for Overtaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} was changed meanwhile by somebody else; it stays as it is", self.0.display())
+    }
+}
+
+impl std::error::Error for Overtaken {}
+
+/// Writes a note or an episode. Inside `memory_root` it goes through the shared memory guard, with `places` from
+/// `private_places`; outside it, only an explicit `episodes_root` outside `.agents` is allowed (via `safe_location`).
+/// One writer of frag at a time compares and replaces in a folder.
 pub(crate) fn write_memory(
     memory_root: &Path,
+    places: &[PathBuf],
     episodes_root: Option<&Path>,
     target: &Path,
     content: &[u8],
+    put: Put<'_>,
     private: bool,
 ) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("path has no parent: {}", target.display()))?;
     if target.starts_with(memory_root) {
-        crate::fs_safe::memory_file(memory_root, target)?;
+        crate::fs_safe::memory_file(memory_root, places, target)?;
     } else if let Some(ep_root) = episodes_root
         && target.starts_with(ep_root)
         && !ep_root.components().any(|c| c.as_os_str() == ".agents")
@@ -2646,12 +2727,29 @@ pub(crate) fn write_memory(
                 .with_context(|| format!("creating temp file {}", tmp.display()))?
         };
         f.write_all(content)?;
-        f.flush()?;
+        if !private && let Ok(old) = fs::symlink_metadata(target) {
+            f.set_permissions(old.permissions())?;
+        }
+        f.sync_all()?;
         Ok(())
     })();
 
     let publish = write_res.and_then(|()| {
-        fs::rename(&tmp, target).with_context(|| format!("renaming temp file to {}", target.display()))
+        let folder = fs::File::open(parent)?;
+        // A volume without locks still has the checks below.
+        let _ = folder.lock();
+        let renaming = || format!("renaming temp file to {}", target.display());
+        match put {
+            Put::New => return crate::fs_safe::publish_new(&tmp, target).with_context(renaming),
+            Put::Over(old) => {
+                let now = crate::fs_safe::read_regular(target, old.len() as u64);
+                if now.ok().is_none_or(|(_, bytes)| bytes != old) {
+                    return Err(Overtaken(target.into()).into());
+                }
+            }
+            Put::Any => {}
+        }
+        fs::rename(&tmp, target).with_context(renaming)
     });
     if let Err(err) = publish {
         let _ = fs::remove_file(&tmp);
@@ -2711,6 +2809,93 @@ mod tests {
         std::os::unix::fs::symlink(&outside, paths.memory_dir().join("projects")).unwrap();
         assert!(write_note(&store, &paths, &cfg, &req("no", "project:x")).is_err());
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn secrets_stay_in_the_note_and_out_of_the_index() {
+        let (_dir, paths, mut cfg, store) = test_env();
+        let path = paths.memory_dir().join("secret.md");
+        let text = format!("---\ndescription: {} DB_PASSWORD=hunter2hunter2\ntags: [ghp_1234567890abcdefghij1234]\n---\n# Database\n\nDB_PASSWORD=hunter2hunter2\n\nticket ACME-1234\n", "x".repeat(160));
+        fs::write(&path, &text).unwrap();
+        let row = || -> String { store.conn.query_row(
+            "SELECT title || description || tags_text || body || folded_text || (SELECT group_concat(tag) FROM memory_tags) FROM memory_pages WHERE path='secret.md'",
+            [], |r| r.get(0)).unwrap() };
+        sync(&store, &paths, &cfg).unwrap();
+        assert!(!row().contains("hunter2") && !row().contains("ghp_") && row().contains("ACME-1234"), "{}", row());
+        assert!(!read_note(&store, &paths, &cfg, "secret.md", false).unwrap().body.contains("hunter2"));
+        // Publishing has to see the secret to refuse it.
+        assert!(read_original(&store, &paths, &cfg, "secret.md").unwrap().body.contains("hunter2"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        // A page of an older frag: the hash of the bytes alone, the raw words and their vector.
+        store.conn.execute("UPDATE memory_file_hashes SET file_hash=?1", [fnv1a_128_hex(text.as_bytes())]).unwrap();
+        store.conn.execute("UPDATE memory_pages SET body='DB_PASSWORD=hunter2hunter2', content_hash='raw', embedding=x'00', embedding_model='m'", []).unwrap();
+        assert_eq!(sync(&store, &paths, &cfg).unwrap().indexed, 1);
+        let vector: Option<Vec<u8>> = store.conn.query_row("SELECT embedding FROM memory_pages", [], |r| r.get(0)).unwrap();
+        assert!(!row().contains("hunter2") && vector.is_none());
+        assert_eq!(sync(&store, &paths, &cfg).unwrap().indexed, 0);
+        // Another pattern of the user counts at once.
+        cfg.memory.redact_patterns.push("ACME-[0-9]+".into());
+        sync(&store, &paths, &cfg).unwrap();
+        assert!(!row().contains("ACME-1234"));
+    }
+
+    #[test]
+    fn an_indexed_path_is_that_note() {
+        let (_dir, paths, cfg, store) = test_env();
+        let mem = paths.memory_dir();
+        fs::create_dir_all(mem.join("memory")).unwrap();
+        for (rel, text) in [("x.md", "# Root\n"), ("memory/x.md", "# Deep\n"), ("y.md", "# Y\n")] { fs::write(mem.join(rel), text).unwrap(); }
+        sync(&store, &paths, &cfg).unwrap();
+        apply_feedback(&store, &paths, &cfg, "memory/x.md", "archive").unwrap();
+        let archived = |rel: &str| fs::read_to_string(mem.join(rel)).unwrap().contains("archived");
+        assert!(archived("memory/x.md") && !archived("x.md"));
+        assert_eq!(read_original(&store, &paths, &cfg, "memory/x.md").unwrap().hit.title, "Deep");
+        // As people type it.
+        for typed in ["memory/y.md", "./y.md", "y", " y.md "] { assert_eq!(read_note(&store, &paths, &cfg, typed, false).unwrap().hit.path, "y.md"); }
+        assert_eq!(read_note(&store, &paths, &cfg, "./memory/x.md", false).unwrap().hit.path, "memory/x.md");
+    }
+
+    #[test]
+    fn two_writers_of_one_name_both_keep_their_note() {
+        let (_dir, paths, _, _) = test_env();
+        let root = paths.memory_dir();
+        let start = std::sync::Barrier::new(8);
+        let mut names: Vec<String> = thread::scope(|scope| (0..8).map(|n| {
+            let (root, start) = (&root, &start);
+            scope.spawn(move || { start.wait(); write_new_note(root, &[], "notes", "same", format!("writer {n}").as_bytes()).unwrap() })
+        }).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect());
+        names.sort();
+        names.dedup();
+        let texts: HashSet<String> = names.iter().map(|name| fs::read_to_string(root.join(name)).unwrap()).collect();
+        assert_eq!((names.len(), texts.len(), fs::read_dir(root.join("notes")).unwrap().count()), (8, 8, 8));
+    }
+
+    #[test]
+    fn a_note_somebody_edited_meanwhile_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, paths, _, _) = test_env();
+        let (root, path) = (paths.memory_dir(), paths.memory_dir().join("n.md"));
+        fs::write(&path, "theirs, newer").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let put = |put: Put<'_>| write_memory(&root, &[], None, &path, b"mine", put, false);
+        assert!(put(Put::Over(b"theirs")).unwrap_err().is::<Overtaken>() && put(Put::New).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "theirs, newer");
+        put(Put::Over(b"theirs, newer")).unwrap();
+        assert_eq!((fs::read_to_string(&path).unwrap().as_str(), fs::metadata(&path).unwrap().permissions().mode() & 0o777), ("mine", 0o640));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn memory_in_the_account_of_an_agent_is_not_written() {
+        let (dir, paths, cfg, store) = test_env();
+        let account = dir.path().join("accounts/work");
+        fs::create_dir_all(account.join("notes")).unwrap();
+        let paths = paths.with_agent_root(crate::model::AgentKind::Codex, account.clone());
+        fs::remove_dir_all(paths.memory_dir()).unwrap();
+        std::os::unix::fs::symlink(&account, paths.memory_dir()).unwrap();
+        let req = WriteNoteReq { title: "n".into(), body: "b".into(), scope: "global".into(), kind: "fact".into(), ..Default::default() };
+        assert!(write_note(&store, &paths, &cfg, &req).unwrap_err().to_string().contains("outside the shared memory"));
+        assert_eq!(fs::read_dir(account.join("notes")).unwrap().count(), 0);
     }
 
     #[test]
@@ -3439,7 +3624,7 @@ mod tests {
         // Private atomic_write creates 0600 file.
         let data_mem = paths.data_dir.join("memory");
         let priv_path = data_mem.join("priv-test.md");
-        write_memory(&paths.memory_dir(), Some(&data_mem), &priv_path, b"secret\n", true).unwrap();
+        write_memory(&paths.memory_dir(), &[], Some(&data_mem), &priv_path, b"secret\n", Put::Any, true).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3448,13 +3633,13 @@ mod tests {
         }
         // Finding 2: sibling path outside memory_root under ~/.agents must be refused.
         let evil = paths.home.join(".agents/skills/evil.md");
-        assert!(write_memory(&paths.memory_dir(), None, &evil, b"bad\n", false).is_err());
-        assert!(write_memory(&paths.memory_dir(), Some(&paths.home.join(".agents")), &evil, b"bad\n", false).is_err());
+        assert!(write_memory(&paths.memory_dir(), &[], None, &evil, b"bad\n", Put::Any, false).is_err());
+        assert!(write_memory(&paths.memory_dir(), &[], Some(&paths.home.join(".agents")), &evil, b"bad\n", Put::Any, false).is_err());
         assert!(!evil.exists());
         // Finding 6: 245-byte filename must not fail with ENAMETOOLONG on temp file.
         let long_name = format!("{}.md", "a".repeat(242));
         let long_path = paths.memory_dir().join(&long_name);
-        write_memory(&paths.memory_dir(), None, &long_path, b"ok\n", false).unwrap();
+        write_memory(&paths.memory_dir(), &[], None, &long_path, b"ok\n", Put::Any, false).unwrap();
         assert_eq!(fs::read(&long_path).unwrap(), b"ok\n");
     }
 

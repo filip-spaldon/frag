@@ -129,6 +129,7 @@ fn commit_tag_and_fast_forward_are_refs_not_files() {
     });
     assert_eq!(names(&repo, &files), ["M a.txt", "M b.txt"]);
     assert_eq!(refs(&moves), ["refs/heads/main", "refs/tags/v1"]);
+    assert_eq!((moves[0].commits, moves[1].commits), (Some(1), None));
     assert_eq!((moves[0].to.as_deref(), &moves[1].from), (Some(git(&repo, &["rev-parse", "main"]).as_str()), &None));
     assert!(diff(&recorder, 1, &repo.join("a.txt")).contains("-a\n+crew\n"));
 

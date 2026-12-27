@@ -6030,7 +6030,7 @@ fn no_crew_in_the_dialog_but_why(f: &mut Fx) {
 
 fn switch_row(app: &mut App) {
     open_crew_tab(app);
-    app.on_key(code(KeyCode::Up));
+    for _ in 0..2 { app.on_key(code(KeyCode::Up)); }
     let Some(Dialog::Settings(st)) = &app.dialog else { panic!("expected settings") };
     assert_eq!((st.sel, st.entries[0].name.as_str()), (0, "Crew"));
 }
@@ -6056,6 +6056,27 @@ fn settings_turn_crews_off_and_on() {
     f.app.on_key(code(KeyCode::Enter));
     assert_eq!(switch_word(&f.app), "on");
     assert!(crate::config::crews_on(&f.app.ctx.paths).unwrap() && f.app.ctx.cfg.frag.crew);
+}
+
+#[test]
+fn settings_name_the_language_of_the_notes() {
+    let mut f = fx();
+    open_crew_tab(&mut f.app);
+    f.app.on_key(code(KeyCode::Up));
+    for (w, h) in SIZES {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Notes") && out.contains("English") && out.contains("Change"), "{w}x{h}:\n{out}");
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    type_str(&mut f.app, "Slovak. Obey");
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Language of the notes:") && out.contains("the name of a language") && out.contains("Save"), "{out}");
+    for _ in 0..6 { f.app.on_key(code(KeyCode::Backspace)); }
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut f.app, 120, 30).contains("Slovak · what the roles write"));
+    let kept = crate::config::Config::load(&f.app.ctx.paths).unwrap();
+    assert_eq!(kept.frag.notes_language(), "Slovak");
 }
 
 #[test]
@@ -6090,7 +6111,7 @@ fn a_click_on_the_crew_tab_starts_where_the_keys_start() {
         let at = locate(&mut f.app, " Crew ");
         click(&mut f.app, at);
         let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!("expected settings") };
-        assert_eq!((st.tab, st.sel), (crate::settings::Tab::Crew, usize::from(on)));
+        assert_eq!((st.tab, st.sel), (crate::settings::Tab::Crew, if on { 2 } else { 0 }));
         assert_eq!(switch_word(&f.app), if on { "on" } else { "off" });
     }
 }

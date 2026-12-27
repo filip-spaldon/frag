@@ -3499,6 +3499,9 @@ impl App {
                 else if shown { self.turn_crews_off(&mut f, false) }
                 else { self.turn_crews_on(&mut f) }
             }
+            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewNotes)) => {
+                f.name = Some(NameForm::new(NewName::Notes, Vec::new()));
+            }
             KeyCode::Char('m') if f.tab == Tab::Crew => self.next_mode(&mut f),
             KeyCode::Char('n') if f.tab == Tab::Crew => self.name_role(&mut f),
             KeyCode::Char('c') if f.tab == Tab::Crew => self.name_copy(&mut f),
@@ -3721,7 +3724,7 @@ impl App {
     }
 
     /// Where the cursor starts on a tab. One enter too many must not turn crews off, so there it starts below the switch.
-    pub(super) fn first_row(&self, tab: Tab) -> usize { usize::from(tab == Tab::Crew && self.ctx.cfg.frag.crew) }
+    pub(super) fn first_row(&self, tab: Tab) -> usize { if tab == Tab::Crew && self.ctx.cfg.frag.crew { 2 } else { 0 } }
 
     /// Whether crews are on, as config.toml says now: another frag may have changed it.
     pub(super) fn crews_on(&mut self) -> bool {
@@ -3851,6 +3854,7 @@ impl App {
                         f.role = Some(RoleForm::added(crew, name));
                     }
                     NewName::Copy(from) => self.copy_crew(f, &from, &name),
+                    NewName::Notes => self.set_notes(f, name.trim()),
                     NewName::Preset => {}
                 }
                 return;
@@ -3858,6 +3862,18 @@ impl App {
             _ => _ = form.input.key_line(k),
         }
         f.name = Some(form);
+    }
+
+    /// Roles that run already keep the old one until they start again.
+    fn set_notes(&mut self, f: &mut SettingsForm, language: &str) {
+        match crate::config::set_crew_notes(&self.ctx.paths, language) {
+            Ok(()) => {
+                self.ctx.cfg.frag.crew_notes = language.into();
+                f.reload(&self.ctx);
+                self.info(format!("the roles write their notes in {language} from their next start"));
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
     }
 
     fn copy_crew(&mut self, f: &mut SettingsForm, from: &str, name: &str) {

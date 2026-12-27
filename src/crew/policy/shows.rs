@@ -778,7 +778,7 @@ pub(super) fn only_shows(text: &str, place: &Place, outside: &Outside) -> bool {
 fn shows_own(rest: &[&str], folders: &[PathBuf], place: &Place, outside: &Outside) -> bool {
     if rest.iter().take_while(|word| Some(**word) != git_verb(rest).map(|(verb, _)| verb)).any(|word| word.starts_with("--git-dir") || word.starts_with("--work-tree")) { return false; }
     git_folders(rest, folders, place, outside).is_some_and(|folders| folders.iter().all(|folder| {
-        let top = folder.ancestors().find(|folder| folder.join(".git").symlink_metadata().is_ok());
+        let top = folder.ancestors().find(|folder| super::outside::has_git(folder));
         if top.is_some_and(|top| top.starts_with(outside.project())) { outside.repository_inside(folder) } else { outside.repository(folder) }
     }))
 }

@@ -25,6 +25,8 @@ pub enum NewName {
     Copy(String),
     /// A preset with the roles a running crew has now.
     Preset,
+    /// The language of the roles' notes.
+    Notes,
 }
 
 /// The name of a new role or crew, checked while it is typed.
@@ -44,13 +46,16 @@ impl NameForm {
             NewName::Role(crew) => format!("New role of {crew}:"),
             NewName::Copy(from) => format!("Copy {from} as:"),
             NewName::Preset => "Save these roles as the preset:".into(),
+            NewName::Notes => "Language of the notes:".into(),
         }
     }
 
     /// Why the name cannot be used.
     pub fn problem(&self) -> Option<String> {
         let name = self.input.text();
-        if !valid_name(name) {
+        if matches!(self.what, NewName::Notes) {
+            (!crate::config::is_language(name.trim())).then(|| "the name of a language, like English or Slovak".into())
+        } else if !valid_name(name) {
             Some(NAME_RULE.into())
         } else {
             self.taken.iter().any(|taken| taken == name).then(|| format!("'{name}' exists already"))

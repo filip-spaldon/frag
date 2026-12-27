@@ -28,6 +28,8 @@ pub(super) enum Item {
     Turn(usize),
     /// The line that says how a turn went. It unfolds in place.
     Went(usize),
+    /// The line for the notes of a turn that are not shown. They unfold in place.
+    Notes(usize),
     /// What the Coordinator did itself in a turn.
     Own(usize),
     /// A long message, by its event.
@@ -96,10 +98,19 @@ pub(super) fn now(doing: &crate::crew::doing::Doing) -> String {
     }
 }
 
+/// `21:04`, with the date when it was not today.
+pub(super) fn time_of(at: i64) -> String {
+    let day = |ms| chrono::DateTime::from_timestamp_millis(ms).map(|time| time.with_timezone(&chrono::Local));
+    match (day(at), day(now_ms())) {
+        (Some(time), Some(now)) if time.date_naive() == now.date_naive() => time.format("%H:%M").to_string(),
+        _ => theme::date_time(at),
+    }
+}
+
 /// The time and tokens of a job as they stand at the right.
 fn cost(job: &Job) -> String { columns(time(job), job.job.seen.tokens) }
 
-fn columns(time: Option<String>, used: Tokens) -> String {
+pub(super) fn columns(time: Option<String>, used: Tokens) -> String {
     let columns = format!("{:>9} {:>6}", time.unwrap_or_default(), tokens(used).unwrap_or_default());
     if columns.trim().is_empty() { String::new() } else { columns }
 }
@@ -132,27 +143,31 @@ const CLOCK: usize = 60;
 #[derive(Default)]
 pub(super) struct Cache(HashMap<usize, (u64, Vec<Row>)>);
 
-struct Rows<'a> {
-    view: &'a View,
-    width: usize,
+pub(super) struct Rows<'a> {
+    pub(super) view: &'a View,
+    /// What the crew does, in a word.
+    pub(super) word: &'a str,
+    pub(super) width: usize,
     /// Of the animation.
-    step: usize,
+    pub(super) step: usize,
     /// The turns whose line "How it went" is unfolded, by their id.
     unfolded: &'a BTreeSet<i64>,
+    /// The turns whose notes the user unfolded, by their id.
+    pub(super) notes: &'a BTreeSet<i64>,
     /// The jobs whose points that were left open are unfolded.
     points: &'a BTreeSet<JobId>,
     /// What was left open, with the turn it is of.
     open: &'a [(usize, JobId, Vec<&'a str>)],
-    rows: Vec<Row>,
+    pub(super) rows: Vec<Row>,
 }
 
 impl Rows<'_> {
-    fn add(&mut self, item: Option<Item>, lines: impl IntoIterator<Item = Line<'static>>) {
+    pub(super) fn add(&mut self, item: Option<Item>, lines: impl IntoIterator<Item = Line<'static>>) {
         self.rows.extend(lines.into_iter().map(|line| Row { line, item, live: false }));
     }
 
     /// An empty row before something else, once.
-    fn gap(&mut self) { if self.rows.last().is_some_and(|row| !row.line.spans.is_empty()) { self.add(None, [Line::default()]); } }
+    pub(super) fn gap(&mut self) { if self.rows.last().is_some_and(|row| !row.line.spans.is_empty()) { self.add(None, [Line::default()]); } }
 
     /// Text behind a mark, wrapped below itself.
     fn text(&mut self, item: Option<Item>, mark: &str, text: &str, style: Style, most: usize) {
@@ -166,7 +181,9 @@ impl Rows<'_> {
         let mut key = DefaultHasher::new();
         (self.width, at + 1 < self.view.turns.len(), at == self.view.now, self.view.state as u8, turn.events.len(), turn.events.last().map(|event| event.id)).hash(&mut key);
         for message in &turn.messages { (message.text.len(), message.dropped).hash(&mut key); }
-        (turn.id(), self.shows(turn)).hash(&mut key);
+        (turn.id(), self.shows(turn), turn.id().is_some_and(|id| self.notes.contains(&id)), self.is_older(at, turn)).hash(&mut key);
+        // The times of an earlier day have a date.
+        chrono::Local::now().date_naive().hash(&mut key);
         for (_, job, points) in self.open.iter().filter(|(of, ..)| *of == at) { (job, points, self.points.contains(job)).hash(&mut key); }
         for job in turn.jobs.iter().filter_map(|id| self.view.jobs.get(id)) {
             let tokens = job.job.seen.tokens;
@@ -179,13 +196,15 @@ impl Rows<'_> {
     fn shows(&self, turn: &Turn) -> bool { turn.id().is_some_and(|id| self.unfolded.contains(&id)) }
 
     /// The widths of the names and the agents of all jobs.
-    fn columns(&self) -> (usize, usize) {
+    pub(super) fn columns(&self) -> (usize, usize) {
         let widest = |text: &dyn Fn(&Job) -> usize| self.view.jobs.values().map(text).max().unwrap_or(0);
         (widest(&|job| job.job.role.width()), widest(&|job| self.agent(job).width()))
     }
 
-    fn agent(&self, job: &Job) -> &'static str {
-        job.agent.or_else(|| self.view.def.roles.get(&job.job.role).map(|role| role.agent)).map_or("", crate::model::AgentKind::name)
+    pub(super) fn agent(&self, job: &Job) -> &'static str { self.agent_of(job).map_or("", crate::model::AgentKind::name) }
+
+    pub(super) fn agent_of(&self, job: &Job) -> Option<crate::model::AgentKind> {
+        job.agent.or_else(|| self.view.def.roles.get(&job.job.role).map(|role| role.agent))
     }
 
     fn turn(&mut self, at: usize, turn: &Turn) {
@@ -194,7 +213,7 @@ impl Rows<'_> {
         if turn.messages.is_empty() && answer.is_none() && turn.jobs.is_empty() && !turn.events.iter().any(|event| news(&event)) { return; }
         self.gap();
         for message in &turn.messages {
-            let mut lines = yours(&message.text, theme::chat_text(), self.width, MESSAGE);
+            let mut lines = yours(&message.text, theme::chat_text(), self.width, MESSAGE, &time_of(message.at));
             // Its last row stands for the rest and leads there.
             let rest = if lines.len() > MESSAGE { lines.pop() } else { None };
             self.add(None, lines);
@@ -207,12 +226,14 @@ impl Rows<'_> {
             if role == crate::crew::def::COORDINATOR { name.to_owned() } else { format!("{name} ({})", role_name(role)) }
         }).collect::<Vec<_>>().join(", ");
         if !skills.is_empty() { self.text(None, "  └ ", &format!("Skills: {skills}"), dim(), 2); }
+        let course = turn.taken && self.course(at, turn);
         // What waits says so right below the message.
         if answer.is_some() || turn.taken { self.gap(); }
         // What was left open always has a line.
         let left = || self.open.iter().any(|(of, ..)| *of == at) && self.view.is_over(at, turn);
         let story = self.view.story(at).or_else(|| left().then(Story::default));
         if let Some(event) = answer {
+            if course { self.answer_head(if event.kind == Kind::Question { "Question" } else { "Answer" }, event.at); }
             self.add(None, markdown::render(&printable(&event.text), "  ", self.width, plain()));
             for option in strings(event, "options") { self.text(None, "  · ", option, plain(), usize::MAX); }
         } else if turn.taken && !turn.messages.iter().any(|message| message.dropped)
@@ -232,9 +253,6 @@ impl Rows<'_> {
         if let Some(story) = story {
             self.gap();
             self.went(at, &story);
-        } else if !turn.jobs.is_empty() {
-            self.gap();
-            self.jobs(turn);
         }
     }
 
@@ -285,7 +303,7 @@ impl Rows<'_> {
 
     /// The row of a role: a mark, its name and agent, its words in what is left of the row, and at the right its time and tokens.
     /// The words give way first, down to `least`, then the columns, then the agent.
-    fn line(&self, lead: Vec<Span<'static>>, (role, agent): (&str, &str), (names, agents): (usize, usize), columns: &str, least: usize, words: impl Fn(usize) -> Vec<Span<'static>>) -> Line<'static> {
+    pub(super) fn line(&self, lead: Vec<Span<'static>>, (role, agent): (&str, &str), (names, agents): (usize, usize), columns: &str, least: usize, words: impl Fn(usize) -> Vec<Span<'static>>) -> Line<'static> {
         let wide = self.width.min(COLUMNS);
         let used = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
         let mut spans = lead;
@@ -305,49 +323,6 @@ impl Rows<'_> {
 
     fn images(&mut self, item: Option<Item>, of: &[(usize, PathBuf)]) {
         self.rows.extend(images(of, self.width).into_iter().map(|(line, live)| Row { line, item, live }));
-    }
-
-    fn jobs(&mut self, turn: &Turn) {
-        let view = self.view;
-        let jobs: Vec<&Job> = turn.jobs.iter().filter_map(|id| view.jobs.get(id)).collect();
-        // One width for all turns, so the columns stand below each other.
-        let widths = self.columns();
-        let wide = self.width.min(COLUMNS);
-        let works = view.jobs.values().find(|job| job.job.state == JobState::Runs).map(|job| job.job.role.as_str());
-        for job in jobs {
-            let (mut mark, mut word, style) = status(job);
-            let runs = job.job.state == JobState::Runs;
-            let (mut said, mut plan) = (None, crate::crew::progress::Plan::default());
-            if runs {
-                plan = view.plan(job.job.id, now_ms());
-                let doing = view.doing(Some(job.job.id), now_ms());
-                mark = crew_motion::mark(self.step);
-                (word, said) = (now(&doing), doing.said);
-            } else if job.job.state == JobState::Queued && let Some(role) = works {
-                word = format!("waits for {}", role_name(role));
-            }
-            let word = printable(&word).into_owned();
-            let line = self.line(vec![Span::styled(format!("  {mark} "), style)], (&job.job.role, self.agent(job)), widths, &cost(job), word.width().min(12), |room| {
-                let word = head_fit(&word, room);
-                if runs { crew_motion::lit(&word, self.step) } else { vec![Span::styled(word, dim())] }
-            });
-            let item = Some(Item::Job(job.job.id));
-            self.rows.push(Row { line, item, live: runs });
-            if !plan.0.is_empty() {
-                self.rows.push(Row { line: crew_progress::step(&plan, wide), item, live: true });
-            }
-            // The step says it while there is one.
-            if plan.present().is_none() && let Some(said) = said { self.said(&said, item); }
-        }
-    }
-
-    /// What a role said last on its way, whole.
-    fn said(&mut self, text: &str, item: Option<Item>) {
-        let line = Line::styled(printable(text).into_owned(), dim());
-        for line in wrap_line(&line, self.width.min(COLUMNS).saturating_sub(4).max(1)) {
-            let spans = std::iter::once(Span::raw("    ")).chain(line.spans.into_iter().map(|span| span.style(dim())));
-            self.rows.push(Row { line: Line::from_iter(spans), item, live: true });
-        }
     }
 
     /// What still runs in the background, whichever message it was started for.
@@ -374,6 +349,8 @@ impl Rows<'_> {
         let item = self.view.turns.get(at).filter(|turn| turn.taken && !self.view.is_over(at, turn)).map(|_| Item::Turn(at));
         let job = self.view.jobs.values().any(|job| job.job.state == JobState::Runs);
         let text: String = match word {
+            // It has a row with the roles.
+            "works" if self.leads() && self.view.turns.get(at).is_some_and(|turn| !self.works(at, turn).is_empty()) => return,
             "works" if !job => {
                 self.gap();
                 let room = self.view.only_room();
@@ -385,7 +362,6 @@ impl Rows<'_> {
                 spans.extend(crew_motion::lit(&words, self.step));
                 let item = item.filter(|_| room.is_none());
                 self.rows.push(Row { line: Line::from(spans), item, live: true });
-                if let Some(said) = doing.said.filter(|_| room.is_none()) { self.said(&said, item); }
                 return;
             }
             // The question stands below; this leads to what was done before it.
@@ -419,9 +395,16 @@ pub(super) fn points<'a>(items: &'a [String], role: &str) -> Vec<&'a str> {
     points
 }
 
-/// The user's own words.
-pub(super) fn yours(text: &str, style: Style, width: usize, most: usize) -> Vec<Line<'static>> {
-    marked("❯ ", text, style, width, most).into_iter().map(|line| line.style(theme::chat_user())).collect()
+/// The user's own words, and at the right of the first row when they came, if there is room.
+pub(super) fn yours(text: &str, style: Style, width: usize, most: usize, time: &str) -> Vec<Line<'static>> {
+    let time = if width >= 30 { time } else { "" };
+    let room = if time.is_empty() { width } else { width.saturating_sub(time.width() + 2) };
+    let mut lines = marked("❯ ", text, style, room, most);
+    if let Some(first) = lines.first_mut().filter(|_| !time.is_empty()) {
+        let gap = width.saturating_sub(first.width() + time.width());
+        first.spans.extend([Span::raw(" ".repeat(gap)), Span::styled(time.to_owned(), dim())]);
+    }
+    lines.into_iter().map(|line| line.style(theme::chat_user())).collect()
 }
 
 /// The images of a message below it, each with its picture where the terminal draws them, and whether a line is of that.
@@ -439,11 +422,13 @@ pub(super) fn images(of: &[(usize, PathBuf)], width: usize) -> Vec<(Line<'static
 }
 
 /// A head with a line up to what stands at its end.
-pub(super) fn ruled(mut head: Vec<Span<'static>>, end: &str, width: usize) -> Line<'static> {
+pub(super) fn ruled(head: Vec<Span<'static>>, end: &str, width: usize) -> Line<'static> { ruled_in(head, end, width, theme::line()) }
+
+pub(super) fn ruled_in(mut head: Vec<Span<'static>>, end: &str, width: usize, style: Style) -> Line<'static> {
     let used: usize = head.iter().map(Span::width).sum();
     let end = if end.is_empty() { String::new() } else { format!(" {end}") };
     let rule = width.saturating_sub(used + 1 + end.width());
-    if rule > 0 { head.extend([Span::styled(format!(" {}", "─".repeat(rule)), theme::line()), Span::styled(end, dim())]); }
+    if rule > 0 { head.extend([Span::styled(format!(" {}", "─".repeat(rule)), style), Span::styled(end, dim())]); }
     Line::from(head)
 }
 
@@ -465,10 +450,10 @@ pub(super) fn marked(mark: &str, text: &str, style: Style, width: usize, most: u
 }
 
 /// The conversation in rows of `width`. `word`: the crew's state. `alive`: it has a process. `waiting`: messages on their way to the crew. `unfolded`: turns that show how they went.
-/// `points`: jobs that show what they left open.
-pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = (&'a str, Vec<(usize, PathBuf)>)>, width: usize, (unfolded, points): (&BTreeSet<i64>, &BTreeSet<JobId>), cache: &mut Cache) -> Vec<Row> {
+/// `notes`: turns whose notes the user unfolded. `points`: jobs that show what they left open.
+pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = (&'a str, Vec<(usize, PathBuf)>)>, width: usize, (unfolded, notes, points): (&BTreeSet<i64>, &BTreeSet<i64>, &BTreeSet<JobId>), cache: &mut Cache) -> Vec<Row> {
     let open = left(view);
-    let new = || Rows { view, width, step: crew_motion::step(), unfolded, points, open: &open, rows: Vec::new() };
+    let new = || Rows { view, word, width, step: crew_motion::step(), unfolded, notes, points, open: &open, rows: Vec::new() };
     let mut rows = new();
     for (at, turn) in view.turns.iter().enumerate() {
         let key = rows.key(at, turn);
@@ -487,7 +472,7 @@ pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl I
     let last = view.turns.last().and_then(|turn| turn.messages.last()).map(|message| message.text.as_str());
     for (text, images) in waiting.filter(|(text, _)| Some(*text) != last) {
         rows.gap();
-        rows.add(None, yours(text, dim(), width, MESSAGE));
+        rows.add(None, yours(text, dim(), width, MESSAGE, ""));
         rows.images(None, &images);
     }
     if rows.rows.is_empty() && matches!(word, "idle" | "") {

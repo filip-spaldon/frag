@@ -618,9 +618,8 @@ session that has a crew goes on with that one, and its row is preselected. When 
 again with what was typed and the reason, after any dialog that is open meanwhile. On a teammate's session the Crew row refuses
 with `"continue a teammate's session with an agent first, then start a crew in it"`.
 
-**Crew window** (`src/tui/crew_window.rs`, screens in `docs/design/crew/`). A conversation: the user's messages, one answer
-of the crew to each, and below it one line for the work behind it ("How it went"). The roles have lines of their own only while the
-crew works on a message, with frag's own status, time and tokens. Progress texts, thinking, reports and commands are in the details of a turn
+**Crew window** (`src/tui/crew_window.rs`, screens in `docs/design/crew/`). A conversation: the user's messages, below each the way to its
+answer (the roles' notes and their work), one answer, and one line for how it went. Thinking, reports and commands are in the details of a turn
 or a job, behind `enter` or a click; a role's own word on its job stands there beside frag's status.
 
 - **Look.** The user's messages stand on a soft background from edge to edge: the terminal's own (OSC 11), 11 % lighter or
@@ -628,6 +627,21 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   set, they are bold instead. An empty row stands between message, answer, notices and role lines; a role's agent, status, time and
   tokens are dim. A rule stands above the input line, in the color of a warning while a question waits. In the detail
   each speaker, and in the changes each group, has a head with a rule. An empty crew says how to begin.
+- **Times.** The user's message has its time at the right, a note at the left, the answer in its rule: `21:04`, with the date when it was not today.
+- **Notes** (`src/tui/crew_work.rs`). What a role writes on its way, whole, with its time and name, in the color of its agent. The roles are told to
+  write one short sentence after a finished part or when the plan changes, not before each command. The language is that of `[frag] crew_notes`
+  (Settings, Crew, `Notes`), English without the key; it counts from the next start of a role. The value goes into the prompt, so only letters, spaces,
+  `-` and brackets are taken, 40 characters at most, and anything else counts as English. The answer stays in the language of the user's message.
+  Texts without a letter or digit, status words of the agent's program (`[ede_diagnostic] …`) and a copy of the answer are left out. More than
+  six: the older ones are behind `▸ 9 earlier notes`.
+- **Work.** Below the notes, under a rule: a row for each role with its mark and agent. While it works: what it does now, its time and tokens, its step, and the
+  files so far; a role that waits says for whom, or that it waits for the user. When the turn is over: its files with the lines added and removed (as git counted them, summed
+  over its jobs, without files that came and went), how its tests ended, and the commits on branches; `only read` for a role that cannot write. The
+  names of the files take two rows at most, then `and 7 more`. The rule has the time so far, then the sum of all files. The Coordinator has a row once it changed
+  or tested something, or while it works beside roles. Without notes and work the answer stands right below the message.
+- **Answer.** A rule in the accent color with `Answer` (or `Question`) sets it apart from the notes and the work.
+- **Earlier messages.** Once the user has written again and the turn is over, one line stands for its notes and work:
+  `▸ 6 notes · Executor 4 files +142 -18`. `enter` or a click unfolds it. Without notes the line begins with `▸ Work`.
 - **Images and skills.** Below a message stand its images (`└ [Image #1]`), each with a small framed picture, and the
   skills the crew loaded for it (`└ Skills: …`). The picture (`src/tui/pictures.rs`, PNG only) needs ghostty or kitty, asked at the
   start (kitty graphics query); elsewhere, also in tmux and herdr, only the label stands there. A label keeps its number for the
@@ -647,11 +661,11 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
 - **Keys** stand in the last rows, with an empty row below them from 20 rows of height on. Commands, the `@` list and
   questions have a rule between them and the input line from 12 rows on.
 - **What happens now** (`src/crew/doing.rs`, `src/tui/crew_motion.rs`). A role that works, and the Coordinator when no role does, says in
-  a few words what it does (`edits public/app.js`, `runs node --test · 40 s`, `thinks`), with the last thing it said below, whole. The words
+  a few words what it does (`edits public/app.js`, `runs node --test · 40 s`, `thinks`). The words
   come from the agent's tool events; no model is asked. The mark turns and a light runs over the words, a step every 100 ms, only while the
   crew works. Time and tokens stand at the right. A job that waits names the role it waits for.
 - **Plan** (`src/crew/progress.rs`, `src/tui/crew_progress.rs`). Where an agent sends its list of steps (Claude's todo and task tools,
-  Codex `turn/plan/updated`, ACP `plan`), a bar with `3 of 5` and the present step stands below the role instead of what it said last,
+  Codex `turn/plan/updated`, ACP `plan`), a bar with `3 of 5` and the present step stands below the role,
   and the detail of the job lists all steps. Without a plan there is no bar: frag guesses no progress.
 - **How it went**: `▸ How it went · 24 min · 5 jobs · 205k tokens · tests passed`, below the answer of each turn that is over and had jobs, commands,
   changes, a refusal or an error, or that got no answer. An answer without any of it has no such line. The tests read "passed" once no
@@ -971,7 +985,7 @@ outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an a
 `memory_access_log`. Remote notes (`team` filter) show `[ws:<workspace>]` (plus `[RULE]` and
 `★` badges) and are read-only locally (`path: None`).
 
-The first row of the **Crew** tab, `Crew on/off`, turns crews off and on (`[frag] crew`, on without the key); the cursor starts below it. If crews run, frag asks whether to stop them (`y`); without a yes, or
+The first row of the **Crew** tab, `Crew on/off`, turns crews off and on (`[frag] crew`, on without the key), the second, `Notes`, names the language of the roles' notes; the cursor starts below both. If crews run, frag asks whether to stop them (`y`); without a yes, or
 when one does not stop, crews stay on. While they are off no session is made as a crew, and none that is one goes on as one: not from the open dialog, `enter`, herdr or `frag crew new|open|say|answer`.
 The process of a crew refuses to start (`host/crew.rs`, `run` and `Crews::wake`, which read the file each time, so that it holds for every open window), and one that still runs takes only what stops it. Nothing is
 deleted: such a session stays in the list, can be read and searched, and goes on in an ordinary agent. `frag crew ls|log|stop` work, and so does dropping a goal. Its timers (`/later`) wait until crews are on again.
@@ -1510,10 +1524,10 @@ Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
   `partial` and `blocked` need a `why`. The last `crew_report` of a turn counts.
 - `crew_diff` shows the changes of all ended jobs, 16 KiB per call, with the offset of the next page.
 
-Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,800 characters for the Coordinator, which
+Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,950 characters for the Coordinator, which
 is told to do only small things itself and to hand new code, conflicts, changes in several files and long checks to a role, with the
-roles, their agents, access and jobs (cut to fit), and 900 for a role. Both write to the user once, at the end, in the
-language of the user's message. In a team-bound folder the Coordinator's first turn also receives the team brief for the
+roles, their agents, access and jobs (cut to fit), and 1,020 for a role. Both answer once, at the end, in the
+language of the user's message, and write short notes on their way in the language of the settings (see Notes, above). In a team-bound folder the Coordinator's first turn also receives the team brief for the
 user's message, subject to the same goal privacy check. The brief is quoted as teammate data
 and capped at 6,000 characters. It waits at most 2 s and can use an eligible stored copy with
 its age. Unbound folders, later turns and other roles do not receive the team brief. A job's message holds the role's job, the user's message word for word (2,000 characters,
@@ -1792,7 +1806,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
   secret name leads to is secret too, also of an ignored link, and in older diffs. A folder that a link replaced counts as deleted. Contents that only the user's git holds are checked whole, up to 5 MB, before a
   job's changes are listed.
 - `fs_safe::read_regular` is the only way to open a file of the project: no links, pipes or devices, and a size limit.
-- `Recorder` (`mod.rs`) follows a job: `begin`, and `end` with the changed files and moved refs.
+- `Recorder` (`mod.rs`) follows a job: `begin`, and `end` with the changed files and moved refs, a branch that only went on with the number of its new commits.
 - **Only the project's git** (`project.rs`) is followed, as in the agents themselves: the files that differ from HEAD, before and after, read
   with plumbing that never writes to `.git`. New contents go to `<data>/snapshots/<session>/project.git`, which reads the repository's
   objects as an alternate. If HEAD moved, the list holds what differs from the new HEAD and what commits made during
@@ -2030,6 +2044,8 @@ binary, installed with `cargo install --path .` first and a PKGBUILD later.
 # ~/.config/frag/config.toml
 # [frag]
 # agents = ["claude", "codex", "agy"]   # without this key: every one whose program is installed
+# crew = true                           # false: no crews
+# crew_notes = "English"                # the language of what the roles write while they work
 
 [agents.claude]
 default_model = "opus"

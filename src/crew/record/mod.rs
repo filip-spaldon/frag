@@ -43,7 +43,13 @@ pub struct RefMove {
     pub name: String,
     pub from: Option<String>,
     pub to: Option<String>,
+    /// Of a branch that only went on: how many commits came to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits: Option<u32>,
 }
+
+/// Branches whose new commits are counted after a job.
+const COUNTED: usize = 20;
 
 /// Records what the jobs of one crew change in the project. New contents go to a git repository of frag's own in
 /// `<data>/snapshots/<session>`.
@@ -159,6 +165,9 @@ impl Recorder {
         let (mut changes, mut moves) = (BTreeMap::new(), Vec::new());
         if let (Some(project), Some(store), Some(start), Some(now)) = (&self.project, self.store(), &self.jobs[&job].start, &now) {
             moves = project::ref_moves(start, now);
+            for moved in moves.iter_mut().filter(|moved| moved.name.starts_with("refs/heads/")).take(COUNTED) {
+                moved.commits = moved.from.as_deref().zip(moved.to.as_deref()).and_then(|(from, to)| project.commits_between(from, to));
+            }
             changes = project.changes(start, now)?.into_iter().map(|(path, (before, after))| (path, Change { before, after })).collect();
             store.check(changes.iter_mut().flat_map(|(path, change)|
                 change.before.iter_mut().chain(&mut change.after).map(|seen| (path.as_path(), seen))))?;

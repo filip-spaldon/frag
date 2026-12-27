@@ -7,8 +7,10 @@ use super::def::COORDINATOR;
 use super::doing::command;
 use super::driver::{PlanStep, StepState};
 use super::policy;
+use super::record::RefMove;
 use super::view::{Turn, View};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 pub struct Step {
     pub text: String,
@@ -82,7 +84,122 @@ pub struct Part {
     pub tokens: Tokens,
 }
 
+/// A file that a role changed, with the lines added and removed once frag has counted them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub name: String,
+    pub lines: Option<(u64, u64)>,
+    /// Whether it was new at first, and whether it is gone in the end.
+    fate: (bool, bool),
+}
+
+/// What one role did for a message, in all its jobs.
+pub struct Work {
+    pub role: String,
+    /// None of the Coordinator.
+    pub jobs: Vec<JobId>,
+    pub files: Vec<Edit>,
+    /// The commands that ran tests, each with its last exit.
+    pub tests: Vec<(String, i64)>,
+    /// What became of the branches, in words.
+    pub branches: Vec<String>,
+}
+
+/// All lines added and removed. None before any is counted.
+pub fn lines<'a>(files: impl Iterator<Item = &'a Edit>) -> Option<(u64, u64)> {
+    files.filter_map(|file| file.lines).reduce(|all, more| (all.0 + more.0, all.1 + more.1))
+}
+
+/// Whether a text a role wrote on its way tells the user something, and is not a word of its program.
+fn is_note(text: &str) -> bool { text.chars().any(char::is_alphanumeric) && !text.trim_start().starts_with("[ede_diagnostic]") }
+
+/// The branches that a role moved, made or removed. Another of the same name goes on from the first.
+fn branches<'a>(events: impl Iterator<Item = &'a Event>) -> Vec<String> {
+    let mut all: Vec<RefMove> = Vec::new();
+    for moved in events.filter(|event| event.kind == Kind::Changes).flat_map(|event| serde_json::from_value::<Vec<RefMove>>(event.payload["refs"].clone()).unwrap_or_default()) {
+        if !moved.name.starts_with("refs/heads/") { continue; }
+        match all.iter_mut().find(|known| known.name == moved.name) {
+            Some(known) => { known.commits = known.commits.zip(moved.commits).map(|(some, more)| some + more); known.to = moved.to; }
+            None => all.push(moved),
+        }
+    }
+    all.into_iter().filter_map(|moved| {
+        let name = moved.name.trim_start_matches("refs/heads/");
+        Some(match (&moved.from, &moved.to, moved.commits) {
+            (None, None, _) => return None,
+            (None, Some(_), _) => format!("new branch {name}"),
+            (Some(_), None, _) => format!("removed branch {name}"),
+            (_, _, Some(1)) => format!("1 commit on {name}"),
+            (_, _, Some(commits @ 2..)) => format!("{commits} commits on {name}"),
+            _ => format!("moved {name}"),
+        })
+    }).collect()
+}
+
 impl View {
+    /// What the roles wrote on their way to an answer, oldest first.
+    pub fn notes<'a>(&self, turn: &'a Turn) -> Vec<&'a Event> {
+        let answer = turn.answer().map(|event| event.text.trim());
+        turn.events.iter().filter(|event| event.kind == Kind::Said && is_note(&event.text) && Some(event.text.trim()) != answer).collect()
+    }
+
+    /// All files changed for a message, each once, whoever changed it.
+    pub fn edited(&self, turn: &Turn) -> Vec<Edit> { self.edits(turn.events.iter(), false) }
+
+    /// What each role did for a message, in the order they began. Until it is `over` the files that edit tools named count too.
+    pub fn work(&self, turn: &Turn, over: bool) -> Vec<Work> {
+        let mut roles: Vec<&str> = Vec::new();
+        for role in turn.events.iter().filter_map(|event| event.role.as_deref().filter(|role| event.job.is_some() || *role == COORDINATOR)) {
+            if !roles.contains(&role) { roles.push(role); }
+        }
+        roles.into_iter().map(|role| {
+            let own = || turn.events.iter().filter(|event| event.role.as_deref() == Some(role));
+            let jobs = turn.jobs.iter().copied().filter(|job| self.jobs.get(job).is_some_and(|job| job.job.role == role)).collect();
+            Work { role: role.into(), jobs, files: self.edits(own(), !over), tests: self.tests_of(own()), branches: branches(own()) }
+        }).collect()
+    }
+
+    /// The files of these events, each once, without those that came and went. `named`: also those an edit tool named and nobody has counted.
+    fn edits<'a>(&self, events: impl Iterator<Item = &'a Event>, named: bool) -> Vec<Edit> {
+        let short = |path: &Path| path.strip_prefix(&self.cwd).ok().or(path.file_name().map(Path::new)).unwrap_or(path).to_string_lossy().into_owned();
+        let mut files: Vec<Edit> = Vec::new();
+        let mut known: HashMap<PathBuf, usize> = HashMap::new();
+        let mut add = |path: &Path, lines: Option<(u64, u64)>, status: &str| match known.get(&Path::new(&self.cwd).join(path)).map(|at| &mut files[*at]) {
+            Some(file) => {
+                // A tool named it before it was counted.
+                if file.lines.is_none() { file.fate.0 = status == "A"; }
+                if lines.is_some() { file.fate.1 = status == "D"; }
+                file.lines = match (file.lines, lines) { (Some(old), Some(new)) => Some((old.0 + new.0, old.1 + new.1)), (old, new) => new.or(old) };
+            }
+            None => {
+                known.insert(Path::new(&self.cwd).join(path), files.len());
+                files.push(Edit { name: short(path), lines, fate: (status == "A", status == "D") });
+            }
+        };
+        for event in events {
+            if named && event.kind == Kind::File { add(Path::new(&event.text), None, ""); }
+            if event.kind != Kind::Changes { continue; }
+            for file in event.payload["files"].as_array().into_iter().flatten().filter(|file| file["named"] != false) {
+                let Some(path) = file["path"].as_str() else { continue };
+                add(Path::new(path), file["added"].as_u64().zip(file["removed"].as_u64()), file["status"].as_str().unwrap_or_default());
+            }
+        }
+        files.retain(|file| file.fate != (true, true));
+        files
+    }
+
+    /// The commands of these events that ran tests, each with its last exit.
+    fn tests_of<'a>(&self, events: impl Iterator<Item = &'a Event>) -> Vec<(String, i64)> {
+        let mut tests = Vec::new();
+        for event in events.filter(|event| self.tests.contains(&event.id)) {
+            let line = command(event.text.trim()).split_whitespace().collect::<Vec<_>>().join(" ");
+            let cwd = event.payload["cwd"].as_str();
+            tests.retain(|(folder, known, _)| *folder != cwd || *known != &event.text);
+            if let Some(exit) = event.payload["exit"].as_i64() { tests.push((cwd, &event.text, (line, exit))); }
+        }
+        tests.into_iter().map(|(_, _, run)| run).collect()
+    }
+
     /// The plan of a job as its agent has it now.
     pub fn plan(&self, job: JobId, now: i64) -> Plan {
         let now = self.jobs.get(&job).is_some_and(|job| job.job.state == JobState::Runs).then_some(now);
@@ -139,20 +256,8 @@ impl View {
     fn part(&self, turn: &Turn, job: Option<JobId>) -> Option<Part> {
         let events = &turn.events;
         let own = || events.iter().filter(|event| event.job == job && (job.is_some() || event.role.as_deref() == Some(COORDINATOR)));
-        let mut files: Vec<String> = Vec::new();
-        for file in own().filter(|event| event.kind == Kind::Changes).flat_map(|event| event.payload["files"].as_array().into_iter().flatten()) {
-            let Some(path) = file["path"].as_str().filter(|_| file["named"] != false).map(Path::new) else { continue };
-            let name = path.strip_prefix(&self.cwd).ok().or(path.file_name().map(Path::new)).unwrap_or(path).to_string_lossy().into_owned();
-            if !files.contains(&name) { files.push(name); }
-        }
-        let mut tests = Vec::new();
-        for event in own().filter(|event| self.tests.contains(&event.id)) {
-            let line = command(event.text.trim()).split_whitespace().collect::<Vec<_>>().join(" ");
-            let cwd = event.payload["cwd"].as_str();
-            tests.retain(|(folder, known, _)| *folder != cwd || *known != &event.text);
-            if let Some(exit) = event.payload["exit"].as_i64() { tests.push((cwd, &event.text, (line, exit))); }
-        }
-        let tests = tests.into_iter().map(|(_, _, run)| run).collect();
+        let files: Vec<String> = self.edits(own(), false).into_iter().map(|file| file.name).collect();
+        let tests = self.tests_of(own());
         let Some(id) = job else {
             let at = own().find(|event| event.kind == Kind::Turn)?.at;
             let what = match (own().filter(|event| event.kind == Kind::Command).count(), turn.jobs.len()) {

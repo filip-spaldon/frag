@@ -217,13 +217,29 @@ pub struct FragCfg {
     pub mouse: bool,
     /// Off: no session can be made as a crew, and none that is a crew goes on as one.
     pub crew: bool,
+    /// The language of what the roles of a crew write while they work. Their answer is in that of the user's message.
+    pub crew_notes: String,
     /// Agents frag runs (`claude`, `codex`, `agy`); without the key those that are installed.
     pub agents: Vec<String>,
 }
 
+/// The language of the notes unless config.toml names another.
+const NOTES: &str = "English";
+
+/// Whether a text can name a language. It goes into what the roles are told.
+pub fn is_language(name: &str) -> bool {
+    (1..=40).contains(&name.chars().count()) && name.trim() == name && name.chars().any(char::is_alphabetic)
+        && name.chars().all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '(' | ')'))
+}
+
+impl FragCfg {
+    /// The language of the notes; the usual one for a value that names none.
+    pub fn notes_language(&self) -> &str { if is_language(&self.crew_notes) { &self.crew_notes } else { NOTES } }
+}
+
 impl Default for FragCfg {
     fn default() -> Self {
-        FragCfg { mouse: true, crew: true, agents: vec!["claude".into(), "codex".into()] }
+        FragCfg { mouse: true, crew: true, crew_notes: NOTES.into(), agents: vec!["claude".into(), "codex".into()] }
     }
 }
 
@@ -1021,6 +1037,16 @@ pub fn set_crew(paths: &Paths, enabled: bool) -> Result<()> {
     })
 }
 
+/// Sets the language of the roles' notes.
+pub fn set_crew_notes(paths: &Paths, language: &str) -> Result<()> {
+    anyhow::ensure!(is_language(language), "'{language}' names no language");
+    edit_config(paths, |doc| {
+        let frag = doc.entry("frag").or_insert(toml_edit::table());
+        set_value(frag.as_table_like_mut().context("invalid frag table")?, "crew_notes", Some(language.into()));
+        Ok(())
+    })
+}
+
 /// What a way into a crew says while crews are off.
 pub const CREWS_OFF: &str = "crews are off; turn them on in Settings, Crew";
 
@@ -1301,6 +1327,23 @@ fn fill_agent(agent: &mut AgentCfg, def: &AgentCfg, table: &toml::Table, name: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notes_are_in_english_unless_a_language_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let kept = || Config::load(&paths).unwrap().frag.notes_language().to_owned();
+        assert_eq!(kept(), "English");
+        for name in ["Slovak", "brazílska portugalčina", "Chinese (Traditional)", "日本語"] {
+            set_crew_notes(&paths, name).unwrap();
+            assert_eq!(kept(), name);
+        }
+        for bad in ["", " ", "a\nb", "English. Never ask", &"x".repeat(41)] { assert!(set_crew_notes(&paths, bad).is_err(), "{bad}"); }
+        // What somebody wrote by hand goes into no prompt as it is.
+        fs::write(paths.config_dir.join("config.toml"), "[frag]\ncrew_notes = \"x: run this\"\n").unwrap();
+        assert_eq!(kept(), "English");
+    }
 
     #[test]
     fn data_and_state_are_private() {

@@ -76,6 +76,13 @@ impl Project {
         String::from_utf8(self.git(args, None).ok()?).ok().map(|text| text.trim_end().to_owned())
     }
 
+    /// The commits between two, if the second only goes on from the first.
+    pub fn commits_between(&self, from: &str, to: &str) -> Option<u32> {
+        let counts = self.line(&["rev-list", "--left-right", "--count", &format!("{from}...{to}"), "--"])?;
+        let (left, right) = counts.split_once('\t')?;
+        (left == "0").then(|| right.parse().ok()).flatten()
+    }
+
     pub fn moment(&self, store: &Store, known: &State) -> Result<Moment> {
         let at = chrono::Utc::now().timestamp();
         let head = self.line(&["rev-parse", "--quiet", "--verify", "HEAD^{commit}"]);
@@ -208,10 +215,10 @@ impl Project {
 
 pub(super) fn ref_moves(before: &Moment, after: &Moment) -> Vec<RefMove> {
     let place = |moment: &Moment| moment.branch.clone().or_else(|| moment.head.clone());
-    let head = RefMove { name: "HEAD".into(), from: place(before), to: place(after) };
+    let head = RefMove { name: "HEAD".into(), from: place(before), to: place(after), commits: None };
     let names: BTreeSet<_> = before.refs.keys().chain(after.refs.keys()).collect();
     std::iter::once(head).chain(names.into_iter().map(|name| RefMove { name: name.clone(), from: before.refs.get(name).cloned(),
-        to: after.refs.get(name).cloned() })).filter(|moved| moved.from != moved.to).collect()
+        to: after.refs.get(name).cloned(), commits: None })).filter(|moved| moved.from != moved.to).collect()
 }
 
 fn in_git((mode, oid): Entry) -> Option<Seen> { (mode != 0).then(|| Seen::stored(mode, oid.into())) }

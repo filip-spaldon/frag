@@ -1,9 +1,9 @@
  todo stranka · default · auto     ~/app · master
 
-   Nech pekne vyzera aj na mobile.
-
-   ◐ Executor  Codex  edits public/app.js
+  Work ────────────────────────────────────── 1 s
+   ◐ Executor     Codex   waits for your answer
      ━━━━━━────  3 of 5  Filter and save the tas…
+
 ──────────────────────────────────────────────────
  ! Executor (Codex) wants to run a command that
    touches a protected place, an account or the

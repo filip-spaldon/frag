@@ -21,12 +21,12 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `new` | New crew |
 | `works` | A role works |
 | `works-without-a-plan` | A role works without a plan |
-| `chat` | Answer |
+| `chat` | Notes, work of the roles and the answer |
 | `summary` | After long work |
 | `summary-open` | How it went, unfolded |
 | `not-finished` | Something was not finished |
 | `not-finished-open` | The same, unfolded |
-| `later` | Not finished, after more messages |
+| `later` | Not finished, after more messages: notes and work folded |
 | `selected` | Chosen with ↑ |
 | `background` | Runs in the background |
 | `image` | Image and loaded skills |

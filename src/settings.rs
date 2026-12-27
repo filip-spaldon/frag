@@ -79,6 +79,8 @@ pub enum Kind {
     Setup,
     /// The switch that turns crews off and on.
     CrewSwitch,
+    /// The language in which the roles write while they work.
+    CrewNotes,
     /// A crew of `config.toml` or the built-in one, with its mode.
     Crew { crew: String },
     /// One role of a crew; `enter` opens its form.
@@ -479,6 +481,12 @@ fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
         detail: if cfg.frag.crew { "on" } else { "off" }.into(),
         path: None,
         kind: Kind::CrewSwitch,
+        note: None,
+    }, Entry {
+        name: "Notes".into(),
+        detail: format!("{} · what the roles write while they work", cfg.frag.notes_language()),
+        path: None,
+        kind: Kind::CrewNotes,
         note: None,
     }];
     for name in CrewDef::names(cfg) {

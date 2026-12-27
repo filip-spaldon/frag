@@ -1774,13 +1774,13 @@ impl Place {
             refuse_if(!harmless_after_dashes(&verb.text, &after))?;
         }
         let is_git = rule.name.starts_with("git ");
-        if is_git && !self.cwd.join(".git").exists() {
+        if is_git && !(self.cwd.join(".git").exists() && outside::has_git(&self.cwd)) {
             refuse_if(self.in_planted_repository())?;
             self.depends.set(true);
         }
         // One of another repository in the project can start programs. Where the whole disk counts as the project `Outside::read` looks.
         if is_git && self.project != Path::new("/") {
-            let top = self.cwd.ancestors().take_while(|folder| folder.starts_with(&self.project)).find(|folder| folder.join(".git").symlink_metadata().is_ok());
+            let top = self.cwd.ancestors().take_while(|folder| folder.starts_with(&self.project)).find(|folder| outside::has_git(folder));
             refuse_if(top.is_some_and(|top| !outside::starts_nothing_in(top, &self.project, &self.budget)))?;
         }
         if is_git { self.repositories.borrow_mut().push(self.cwd.clone()); }
@@ -3629,6 +3629,21 @@ mod tests {
         assert_eq!(classify(&request), Class::Unclear);
     }
 
+    /// Codex's sandbox leaves an empty `.git` in the folder for temporary files.
+    #[test]
+    fn an_empty_git_folder_is_no_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!outside::has_git(dir.path()));
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        assert!(!outside::has_git(dir.path()));
+        fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(outside::has_git(dir.path()));
+        let tree = dir.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join(".git"), "gitdir: ../.git/worktrees/tree\n").unwrap();
+        assert!(outside::has_git(&tree));
+    }
+
     #[test]
     fn a_planted_bare_repository_is_not_read_by_git() {
         let (_dir, project) = sandbox();
@@ -3640,7 +3655,10 @@ mod tests {
         let line = "echo 'ref: refs/heads/x' > HEAD && mkdir objects && git status";
         assert_in(&project, Class::Unclear, &[line]);
         assert_in(&project, Class::CommandInside, &["git add a && git status"]);
+        // Git goes past an empty one.
         fs::create_dir(project.join(".git")).expect("create .git");
+        assert_in(&project, Class::Unclear, &[line]);
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
         assert_in(&project, Class::EditInside, &[line]);
         assert_in(&project, Class::Unclear, &["cd src && touch HEAD && git status"]);
     }

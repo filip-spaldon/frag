@@ -9,18 +9,15 @@ pub struct Doing {
     pub words: String,
     /// When the tool began that still runs.
     pub since: Option<i64>,
-    /// The last thing it said on the way.
-    pub said: Option<String>,
 }
 
 /// `events`: those of one role's job, or of the Coordinator itself, oldest first.
 pub fn doing<'a>(events: impl DoubleEndedIterator<Item = &'a Event> + Clone, cwd: &str, now: i64) -> Doing {
-    let said = events.clone().rev().find(|event| event.kind == Kind::Said).map(|event| event.text.split_whitespace().collect::<Vec<_>>().join(" "));
     let tool = events.clone().rev().find(|event| event.kind == Kind::Tool && !event.payload["name"].as_str().is_some_and(|name| name.starts_with("mcp__frag-crew__")));
-    let Some(tool) = tool else { return Doing { words: "thinks".into(), since: None, said } };
+    let Some(tool) = tool else { return Doing { words: "thinks".into(), since: None } };
     let end = events.rev().find(|event| event.kind == Kind::ToolEnd && event.payload["id"] == tool.payload["id"] && event.id > tool.id);
-    if end.is_some_and(|end| now - end.at > THINKS_AFTER) { return Doing { words: "thinks".into(), since: None, said }; }
-    Doing { words: words(tool.payload["name"].as_str().unwrap_or_default(), &tool.text, cwd), since: end.is_none().then_some(tool.at), said }
+    if end.is_some_and(|end| now - end.at > THINKS_AFTER) { return Doing { words: "thinks".into(), since: None }; }
+    Doing { words: words(tool.payload["name"].as_str().unwrap_or_default(), &tool.text, cwd), since: end.is_none().then_some(tool.at) }
 }
 
 /// The agents name their tools differently.
@@ -65,14 +62,13 @@ mod tests {
     #[test]
     fn it_names_the_tool_that_runs_and_then_thinks() {
         let mut events = vec![event(1, 0, Kind::Said, "I start with\n the server.", "", "")];
-        let now = |events: &[Event], at| { let doing = doing(events.iter(), "/app", at); (doing.words, doing.since, doing.said) };
-        let said = Some("I start with the server.".to_owned());
-        assert_eq!(now(&events, 10), ("thinks".into(), None, said.clone()));
+        let now = |events: &[Event], at| { let doing = doing(events.iter(), "/app", at); (doing.words, doing.since) };
+        assert_eq!(now(&events, 10), ("thinks".into(), None));
         events.push(event(2, 20, Kind::Tool, "/app/public/app.js", "a", "Edit"));
-        assert_eq!(now(&events, 90_000), ("edits public/app.js".into(), Some(20), said.clone()));
+        assert_eq!(now(&events, 90_000), ("edits public/app.js".into(), Some(20)));
         events.push(event(3, 100, Kind::ToolEnd, "", "a", ""));
-        assert_eq!(now(&events, 200), ("edits public/app.js".into(), None, said.clone()));
-        assert_eq!(now(&events, 9_000), ("thinks".into(), None, said));
+        assert_eq!(now(&events, 200), ("edits public/app.js".into(), None));
+        assert_eq!(now(&events, 9_000), ("thinks".into(), None));
     }
 
     #[test]

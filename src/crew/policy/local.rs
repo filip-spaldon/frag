@@ -85,7 +85,7 @@ impl Place {
 
     /// The top of the repository around the folder of the command, if it is not above the project.
     fn repository(&self) -> Option<PathBuf> {
-        let top = self.cwd.ancestors().take_while(|folder| folder.starts_with(&self.project)).find(|folder| folder.join(".git").symlink_metadata().is_ok())?;
+        let top = self.cwd.ancestors().take_while(|folder| folder.starts_with(&self.project)).find(|folder| super::outside::has_git(folder))?;
         // A folder below it could be a repository as well, with settings that an agent may have written.
         (top == self.cwd || !self.in_planted_repository()).then(|| top.to_path_buf())
     }

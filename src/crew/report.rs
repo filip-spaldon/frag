@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(result.open_items().len(), 1, "{:?}", result.open_items());
         assert!(result.open_items()[0].contains("cargo build"));
         result.facts.changed.push(ChangedFile { path: "src/lib.rs".into(), status: 'M', added: 1, removed: 0 });
-        result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("abc".into()) });
+        result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("abc".into()), commits: None });
         let text = result.for_coordinator(8_000);
         let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}\n{text}"));
         assert!(at("src/lib.rs") < at("failed first, a later cargo test passed: cargo test foo\n"));
@@ -592,7 +592,7 @@ mod tests {
             added: 1, removed: 1 }).collect();
         ran(&mut result.facts, "cargo test foo", 101, "");
         ran(&mut result.facts, "cargo test", 0, "");
-        result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("abc".into()) });
+        result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("abc".into()), commits: None });
         result.facts.background.push("npm run dev".into());
         for room in [0, 1_000, 2_000] {
             let text = result.for_coordinator(room);
@@ -764,7 +764,7 @@ mod tests {
         result.report.checks = vec!["č".repeat(1_000_000); 1_000];
         result.facts.changed = (0..10_000).map(|i| ChangedFile { path: format!("f{i}\nopen:").into(), status: 'M',
             added: 1, removed: 2 }).collect();
-        result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("é".repeat(50)) });
+        result.facts.refs.push(RefMove { name: "main".into(), from: None, to: Some("é".repeat(50)), commits: None });
         let open = result.open_items();
         assert_eq!(open.len(), LIST + 1);
         assert_eq!(open[LIST], "executor: and 980 more not done");
@@ -805,7 +805,7 @@ mod tests {
     #[test]
     fn the_changes_of_several_turns_add_up() {
         let file = |status, added, removed| ChangedFile { path: "a.rs".into(), status, added, removed };
-        let moved = |from: &str, to: &str| RefMove { name: "HEAD".into(), from: Some(from.into()), to: Some(to.into()) };
+        let moved = |from: &str, to: &str| RefMove { name: "HEAD".into(), from: Some(from.into()), to: Some(to.into()), commits: None };
         let mut facts = Facts::default();
         facts.changes(vec![file('A', 5, 0)], vec![moved("1", "2")]);
         facts.changes(vec![file('M', 2, 1)], vec![moved("2", "3")]);

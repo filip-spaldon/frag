@@ -3,7 +3,7 @@
 
 use super::code::{self, Lang};
 use super::{crew_motion, crew_progress, crew_talk};
-use super::crew_talk::{Item, images, marked, points, role_name, ruled, span, status, strings, time, yours};
+use super::crew_talk::{Item, images, marked, points, role_name, ruled, span, status, strings, time, time_of, yours};
 use super::markdown;
 use super::theme::{self, accent, bold, dim, err, plain, warn};
 use super::ui::{head_fit, plural};
@@ -67,7 +67,7 @@ pub(super) fn details(view: &View, item: Item, (word, alive): (&'static str, boo
             let Some(turn) = view.turns.get(at) else { return Default::default() };
             for message in &turn.messages {
                 page.gap();
-                page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX));
+                page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX, &time_of(message.at)));
                 page.lines.extend(images(&message.images, width).into_iter().map(|(line, _)| line));
             }
             page.events(turn.events.iter());
@@ -78,11 +78,11 @@ pub(super) fn details(view: &View, item: Item, (word, alive): (&'static str, boo
                 for id in jobs { page.now(Some(id)); }
             }
         }
-        // It has no page of its own.
-        Item::Went(_) => {}
+        // They have no page of their own.
+        Item::Went(_) | Item::Notes(_) => {}
         Item::Message(id) => {
             let Some(message) = view.turns.iter().flat_map(|turn| &turn.messages).find(|message| message.id == id) else { return Default::default() };
-            page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX));
+            page.lines.extend(yours(&message.text, theme::chat_text(), width, usize::MAX, &time_of(message.at)));
             page.lines.extend(images(&message.images, width).into_iter().map(|(line, _)| line));
         }
         Item::Own(at) => {

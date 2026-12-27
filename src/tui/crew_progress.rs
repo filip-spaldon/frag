@@ -23,13 +23,13 @@ pub(super) fn bar(part: u64, whole: u64, cells: usize) -> [Span<'static>; 2] {
 }
 
 /// The step a role is at: `━━━━━━────  3 of 5  the page`.
-pub(super) fn step(plan: &Plan, width: usize) -> Line<'static> {
+pub(super) fn step(plan: &Plan, indent: usize, width: usize) -> Line<'static> {
     let (done, all) = (plan.done(), plan.0.len());
     let count = format!("  {done} of {all}  ");
     let text = plan.present().map(|step| step.text.as_str()).unwrap_or_default();
-    let mut spans = vec![Span::raw("    ")];
+    let mut spans = vec![Span::raw(" ".repeat(indent))];
     spans.extend(bar(done as u64, all as u64, 10));
-    let text = head_fit(&printable(text), width.saturating_sub(14 + count.width()));
+    let text = head_fit(&printable(text), width.saturating_sub(indent + 10 + count.width()));
     spans.extend([Span::styled(count, plain()), Span::styled(text, dim())]);
     Line::from(spans)
 }

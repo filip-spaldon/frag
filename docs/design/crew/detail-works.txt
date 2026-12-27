@@ -4,11 +4,11 @@
    ◐ Filter and save the tasks on the page
    · The look on a phone
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 22:19
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 22:57
    → Executor: Create the server, the page and the tests in this folder.
 
- Executor · Codex ─────────────────────────────────────────────────────────────────────────── 22:19
-   Server a testy su hotove, teraz filter a ukladanie uloh na stranke.
+ Executor · Codex ─────────────────────────────────────────────────────────────────────────── 22:57
+   The server and its tests are done, now the filter and saving on the page.
 
    $ ls -la && node --version
    $ node --test 2>&1 | tail -20
@@ -26,7 +26,7 @@
      The tests need a free port. The one of the server can be taken, so port 0 is safer: the
      system picks one.
 
-   Server a testy su hotove, teraz filter a ukladanie uloh na stranke.
+   The server and its tests are done, now the filter and saving on the page.
 
    ◐ Executor  edits public/app.js
 

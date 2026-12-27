@@ -124,18 +124,17 @@ fn one_answer_per_turn() {
     for n in 1..=5 { c.write(Entry::new(Kind::Said, &format!("step {n} of it")).role("coordinator").parent(turn)); }
     c.answers(turn, "All **three** are there.");
     let out = c.see(100, 30);
-    assert!(out.contains("❯ add the quotas") && out.contains("All three are there.") && !out.contains("of it"), "{out}");
+    assert!(out.contains("❯ add the quotas") && out.matches("All three are there.").count() == 1 && (1..=5).all(|n| out.contains(&format!("step {n} of it"))), "{out}");
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!((1..=5).all(|n| out.contains(&format!("step {n} of it"))) && out.contains("All three are there."), "{out}");
     assert!(!out.contains("PROMPT"), "{out}");
     c.key(KeyCode::Esc);
-    let out = c.see(100, 30);
-    assert!(matches!(c.f.app.screen, Screen::Crew(_)) && !out.contains("of it"), "{out}");
+    assert!(matches!(c.f.app.screen, Screen::Crew(_)));
 }
 
 #[test]
-fn role_text_never_in_the_conversation() {
+fn only_the_notes_of_a_role_are_in_the_conversation() {
     let mut c = crew();
     let turn = c.asks("add the quotas");
     c.write(Entry::new(Kind::Said, "LEAD-SAYS").role("coordinator").parent(turn));
@@ -149,14 +148,149 @@ fn role_text_never_in_the_conversation() {
     let results = c.turn("coordinator", None, json!({"results": [1]}));
     c.answers(results, "All there.");
     let out = c.see(100, 30);
-    assert!(out.contains("Executor  Codex") && out.contains("partial") && out.contains("41k") && out.contains("All there."), "{out}");
-    assert!(!out.contains("ROLE-") && !out.contains("LEAD-") && !out.contains("Show all three."), "{out}");
+    assert!(out.contains("Executor     Codex") && out.contains("partial") && out.contains("41k") && out.contains("All there."), "{out}");
+    assert!(out.contains("Coordinator  LEAD-SAYS") && out.contains("Executor     ROLE-SAYS"), "{out}");
+    assert!(out.matches("ROLE-").count() == 1 && !out.contains("Show all three."), "{out}");
     // The job's line leads to all of it.
     c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
     let out = c.see(100, 40);
     assert!(["ROLE-SAYS", "ROLE-DID", "ROLE-CHECKED", "ROLE-BROKE", "Show all three.", "Reports done"].iter().all(|text| out.contains(text)), "{out}");
     assert!(!out.contains("LEAD-"), "{out}");
+}
+
+/// Work of two roles with files, tests and a commit, answered.
+fn whole_course(c: &Crew, text: &str) -> i64 {
+    let turn = c.asks(text);
+    c.write(Entry::new(Kind::Said, "It goes through the whole app.").role("coordinator").parent(turn));
+    c.job(1, "executor", JobState::Done, Some(report(Outcome::Done, "", &[])));
+    let work = c.turn("executor", Some(1), json!({}));
+    fn by_role(kind: Kind, text: &str, work: i64) -> Entry<'_> { Entry::new(kind, text).role("executor").job(Some(1)).parent(work) }
+    let own = |kind, text: &'static str| by_role(kind, text, work);
+    for note in ["...", "[ede_diagnostic] result_type=user", "The store is **done**."] { c.write(own(Kind::Said, note)); }
+    let file = |path: &str, added: u32, removed: u32| json!({"path": c.folder.join(path), "status": "M", "added": added, "removed": removed});
+    // One that came and went is no change.
+    for (status, added, removed) in [("A", 9, 0), ("D", 0, 9)] {
+        c.write(own(Kind::Changes, "").with(json!({"files": [{"path": c.folder.join("probe.js"), "status": status, "added": added, "removed": removed}], "refs": []})));
+    }
+    c.write(own(Kind::Changes, "").with(json!({"files": [file("store.js", 24, 3), file("server.js", 18, 2)], "refs": []})));
+    c.write(own(Kind::Changes, "").with(json!({"files": [file("store.js", 6, 0)], "refs": [
+        {"name": "HEAD", "from": "a", "to": "b"}, {"name": "refs/heads/master", "from": "a", "to": "b", "commits": 1}]})));
+    c.write(own(Kind::TurnEnd, ""));
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn));
+    c.answers(turn, "It is there.");
+    turn
+}
+
+#[test]
+fn the_way_to_an_answer_stands_above_it() {
+    let mut c = crew();
+    whole_course(&c, "add a priority");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    let out = c.see(100, 40);
+    let time = chrono::Local::now().format("%H:").to_string();
+    let message = out.lines().find(|line| line.contains("❯ add a priority")).unwrap();
+    assert!(message.contains(&time) && !message.trim_end().ends_with("priority"), "{out}");
+    let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
+    let rows = ["Coordinator  It goes through the whole app.", "Executor     The store is done.", " Work ─", "2 files +48 -5", "✓ Executor     Codex   2 files +48 -5 · 1 commit on master",
+        "store.js +30 -3 · server.js +18 -2", " Answer ─", "It is there.", "▸ How it went"].map(at);
+    assert!(rows.is_sorted(), "{out}");
+    assert!(!out.contains("ede_diagnostic") && !out.contains("..."), "{out}");
+    // The names and the text stay whole where there is little room.
+    for w in [30, 50, 60] {
+        let out = c.see(w, 40);
+        assert!(["The store", "+48 -5", "Answer ─", "It is there."].iter().all(|text| out.contains(text)), "{w}: {out}");
+    }
+    // An answer without work stands right below the message.
+    let turn = c.asks("and why");
+    c.answers(turn, "Because.");
+    assert_eq!(c.see(100, 60).matches(" Answer ─").count(), 1);
+}
+
+#[test]
+fn the_notes_of_an_earlier_message_fold_to_a_line() {
+    let mut c = crew();
+    whole_course(&c, "add a priority");
+    let turn = c.asks("thanks");
+    c.answers(turn, "Welcome.");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    let line = "2 notes · Executor 2 files +48 -5";
+    let out = c.see(100, 40);
+    assert!(out.contains(&format!("▸ {line}")) && !out.contains("The store is done.") && !out.contains(" Work ─") && out.contains("It is there."), "{out}");
+    while !c.see(100, 40).lines().any(|row| row.contains("▌") && row.contains(line)) { c.key(KeyCode::Up); }
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 40);
+    assert!(out.contains(&format!("▾ {line}")) && out.contains("The store is done.") && out.contains("enter Fold"), "{out}");
+    c.key(KeyCode::Enter);
+    assert!(!c.see(100, 40).contains("The store is done."));
+}
+
+#[test]
+fn a_commit_alone_folds_to_a_line_too() {
+    let mut c = crew();
+    let turn = c.asks("commit it");
+    c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": [], "refs": [{"name": "refs/heads/main", "from": "a", "to": "b", "commits": 1}]})));
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn));
+    c.answers(turn, "Committed.");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    let out = c.see(100, 40);
+    assert!(out.contains("· Coordinator  Claude  1 commit on main"), "{out}");
+    let turn = c.asks("thanks");
+    c.answers(turn, "Welcome.");
+    let out = c.see(100, 40);
+    assert!(out.contains("▸ Work · 1 commit on main"), "{out}");
+}
+
+#[test]
+fn the_coordinator_has_one_row_while_it_works() {
+    let mut c = crew();
+    let turn = c.asks("fix the typo");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Works).unwrap();
+    let names = |out: &str| out.lines().filter(|line| line.contains("Coordinator")).count();
+    let out = c.see(100, 30);
+    assert!(names(&out) == 1 && !out.contains(" Work ─"), "{out}");
+    for folder in ["a", "b"] { c.write(Entry::new(Kind::File, &format!("/tmp/{folder}/main.rs")).role("coordinator").parent(turn)); }
+    let out = c.see(100, 30);
+    assert!(names(&out) == 1 && out.contains(" Work ─") && out.contains("main.rs · main.rs"), "{out}");
+    // What no count of git knows in the end came and went, or is none of the project.
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn));
+    c.answers(turn, "Fixed.");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    let out = c.see(100, 30);
+    assert!(!out.contains("main.rs") && !out.contains(" Work ─"), "{out}");
+}
+
+#[test]
+fn notes_and_files_stay_inside_a_narrow_window() {
+    let mut c = crew();
+    let turn = c.asks("build it");
+    c.write(Entry::new(Kind::Said, "The store is done, now the page.").role("coordinator").parent(turn));
+    let files: Vec<Value> = (1..=9).map(|n| json!({"path": c.folder.join(format!("src/a/rather/long/way/to/file_number_{n}.rs")), "status": "M", "added": 1200, "removed": 300})).collect();
+    c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": files})));
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn));
+    c.answers(turn, "Built.");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    c.runner.conn.execute("UPDATE crew_events SET ts=ts-3*86400000", []).unwrap();
+    for w in [20, 34, 40, 60, 100] {
+        let out = c.see(w, 60);
+        let words = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("The store is done, now the page."), "{w}: {out}");
+        assert!(w < 34 || out.lines().any(|line| line.trim_end().ends_with(" more")), "{w}: {out}");
+    }
+}
+
+#[test]
+fn long_work_keeps_the_last_notes_in_sight() {
+    let mut c = crew();
+    let turn = c.asks("build it");
+    for n in 1..=9 { c.write(Entry::new(Kind::Said, &format!("part {n} is done")).role("coordinator").parent(turn)); }
+    c.answers(turn, "Built.");
+    let out = c.see(100, 40);
+    assert!(out.contains("▸ 3 earlier notes") && !out.contains("part 3 ") && out.contains("part 4 ") && out.contains("part 9 "), "{out}");
+    while !c.see(100, 40).lines().any(|row| row.contains("▌") && row.contains("earlier notes")) { c.key(KeyCode::Up); }
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 40);
+    assert!(out.contains("▾ 3 earlier notes") && out.contains("part 1 "), "{out}");
 }
 
 #[test]
@@ -766,7 +900,7 @@ fn changed(c: &Crew, turn: i64, file: &Path) {
     std::fs::write(file, new).unwrap();
     let (files, _) = recorder.end(turn).unwrap();
     save(c, Some(&recorder), json!({}));
-    let refs = [RefMove { name: "refs/heads/dev".into(), from: Some("1f2e3d4a5b".into()), to: Some("5a6b7c8d9e".into()) }];
+    let refs = [RefMove { name: "refs/heads/dev".into(), from: Some("1f2e3d4a5b".into()), to: Some("5a6b7c8d9e".into()), commits: None }];
     c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": files, "refs": refs})));
 }
 
@@ -1226,7 +1360,7 @@ fn an_image_from_the_clipboard_goes_with_its_message() {
 /// A role in the middle of its job: it has said what it does and edits a file.
 fn acts(c: &Crew, job: i64, role: &str) {
     let turn = c.write(Entry::new(Kind::Turn, "").role(role).job(Some(job)).with(json!({"agent": "codex"})));
-    c.write(Entry::new(Kind::Said, "Server a testy su hotove, teraz filter a ukladanie uloh na stranke.").role(role).job(Some(job)).parent(turn));
+    c.write(Entry::new(Kind::Said, "The server and its tests are done, now the filter and saving on the page.").role(role).job(Some(job)).parent(turn));
     c.write(Entry::new(Kind::Tool, &c.folder.join("public/app.js").to_string_lossy()).role(role).job(Some(job)).parent(turn).with(json!({"id": "t1", "name": "Edit"})));
 }
 
@@ -1287,7 +1421,7 @@ fn a_role_that_works_says_what_it_does() {
     acts(&c, 1, "executor");
     for (w, h) in [(120, 30), (60, 16), (50, 30)] {
         let out = c.see(w, h);
-        assert!(out.contains("◐ Executor") && out.contains("edits public/") && (w < 100 || out.contains("Server a testy su hotove")), "{w}x{h}: {out}");
+        assert!(out.contains("◐ Executor") && out.contains("edits public/") && (w < 100 || out.contains("The server and its tests are done")), "{w}x{h}: {out}");
     }
 }
 
@@ -1309,9 +1443,9 @@ fn a_plan_shows_how_far_a_role_is() {
     plans(&c, 1, "executor");
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = c.see(w, h);
-        assert!(out.contains("━━━━━━────  3 of 5  Filter and save") && !out.contains("Server a testy"), "{w}x{h}: {out}");
+        assert!(out.contains("━━━━━━────  3 of 5  Filter and save"), "{w}x{h}: {out}");
     }
-    c.key(KeyCode::Up);
+    for _ in 0..2 { c.key(KeyCode::Up); }
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
     assert!(out.contains("Steps ─") && out.contains(" 3/5") && out.contains("✓ Tests of the API") && out.contains("◐ Filter and save") && out.contains("· The look on a phone"), "{out}");
@@ -1484,7 +1618,7 @@ fn long_work(c: &Crew, ask: &str, answer: &str) {
         let files: Vec<Value> = names.iter().map(|name| json!({"path": c.folder.join(name), "named": true})).collect();
         c.write(Entry::new(Kind::Changes, "").role("executor").job(Some(job)).with(json!({"files": files})));
     };
-    let jobs: [(&str, &str, &[&str], Option<i64>); 5] = [("executor", "The server and its API\nwith all details", &["server.js", "store.js"], None), ("executor", "The page", &["public/index.html", "app.js", "style.css"], None),
+    let jobs: [(&str, &str, &[&str], Option<i64>); 5] = [("executor", "The server and its API\nwith all details", &["server.js", "store.js"], None), ("executor", "The page", &["public/index.html", "public/app.js", "public/style.css"], None),
         ("tester", "", &[], Some(1)), ("executor", "Repair the filter", &["public/app.js"], None), ("tester", "", &[], Some(0))];
     for (at, (role, told, changed, exit)) in jobs.into_iter().enumerate() {
         let id = at as i64 + 1;
@@ -1508,11 +1642,11 @@ fn how_it_went_is_one_line_that_unfolds() {
     c.f.app.poll_running();
     let out = c.see(120, 40);
     let at = |out: &str, text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
-    assert!(at(&out, "It is done.") < at(&out, "▸ How it went · 24 min · 5 jobs · 205k tokens · tests passed") && !out.contains("Executor") && out.contains("enter Open"), "{out}");
+    assert!(at(&out, "It is done.") < at(&out, "▸ How it went · 24 min · 5 jobs · 205k tokens · tests passed") && !out.contains("gave 5 jobs") && out.contains("enter Open"), "{out}");
     c.key(KeyCode::Enter);
     let out = c.see(120, 40);
     let rows = ["▾ How it went · 24 min", "· Coordinator  Claude  gave 5 jobs", "✓ Executor     Codex   server.js, store.js", "! Tester       Claude  node --test: failed (exit 1)", "✓ Executor     Codex   public/app.js",
-        "✓ Tester       Claude  node --test: passed", "Whole conversation of the crew"].map(|row| at(&out, row));
+        "✓ Tester       Claude  node --test: passed", "Whole conversation of the crew"].map(|row| at(&out[at(&out, "▾ How it went")..], row));
     assert!(rows.is_sorted() && out.contains("41k") && out.contains("enter Fold") && !out.contains("with all details"), "{out}");
     // Each row leads to its job, the last one to everything, and the line stays unfolded.
     for _ in 0..2 { c.key(KeyCode::Down); }
@@ -1617,7 +1751,7 @@ fn work_opens_while_it_runs() {
     c.write(Entry::new(Kind::Said, "I try the page.").role("tester").job(Some(2)).parent(work));
     let out = c.see(120, 30);
     assert!(out.contains("✓ Executor") && !out.contains("How it went"), "{out}");
-    let at = locate(&mut c.f.app, "Tester");
+    let at = locate(&mut c.f.app, "Tester       Claude");
     click(&mut c.f.app, at);
     let out = c.see(120, 30);
     assert!(out.contains("Tester · Claude") && out.contains("I try the page.") && !out.contains("I read the project."), "{out}");
@@ -1941,7 +2075,8 @@ fn a_click_opens_and_the_wheel_scrolls() {
     let row = std::cell::Cell::new(0);
     let mouse = |c: &mut Crew, kind| c.f.app.on_mouse(MouseEvent { kind, column: 6, row: row.get(), modifiers: KeyModifiers::NONE });
     let click = |c: &mut Crew, text: &str| {
-        row.set(c.see(80, 24).lines().position(|line| line.contains(text)).unwrap() as u16);
+        // The last one: the role has a row above the answer too, which opens nothing.
+        row.set(c.see(80, 24).lines().collect::<Vec<_>>().iter().rposition(|line| line.contains(text)).unwrap() as u16);
         mouse(c, MouseEventKind::Down(MouseButton::Left));
         mouse(c, MouseEventKind::Up(MouseButton::Left));
     };
@@ -2428,9 +2563,9 @@ fn tokens_per_job_and_role() {
     c.asks("check quota");
     c.job(1, "executor", JobState::Partial, None);
     let out = c.see(100, 30);
-    assert!(out.contains("Executor  Codex") && out.contains("41k"), "{out}");
+    assert!(out.contains("Executor     Codex") && out.contains("41k"), "{out}");
     assert!(!out.contains("900k"), "{out}");
-    c.key(KeyCode::Up);
+    for _ in 0..2 { c.key(KeyCode::Up); }
     c.key(KeyCode::Enter);
     for width in [50, 100] {
         let detail = c.see(width, 30);
@@ -2688,13 +2823,18 @@ fn screens() {
     // The first message with two jobs; `left`: the Tester left something.
     let done = |c: &mut Crew, left: &[&str]| {
         let turn = c.asks(FIRST);
-        c.write(Entry::new(Kind::Said, "Pozriem projekt a zadam to Executorovi.").role("coordinator").parent(turn));
+        c.write(Entry::new(Kind::Said, "The folder is empty, so the Executor builds all of it.").role("coordinator").parent(turn));
         c.job(1, "executor", JobState::Done, Some(report(Outcome::Done, "Server, stranka a testy su hotove.", &[])));
         let work = c.turn("executor", Some(1), json!({}));
+        c.write(Entry::new(Kind::Said, "The server and its tests are done, now the page.").role("executor").job(Some(1)).parent(work));
         c.write(Entry::new(Kind::Command, "node --test").role("executor").job(Some(1)).parent(work).with(json!({"exit": 0})));
+        let files: Vec<Value> = [("server.js", 96, 0), ("store.js", 41, 0), ("public/index.html", 38, 0), ("public/app.js", 124, 6), ("test/api.test.js", 88, 0)].iter()
+            .map(|(name, added, removed)| json!({"path": c.folder.join(name), "status": "A", "added": added, "removed": removed})).collect();
+        c.write(Entry::new(Kind::Changes, "").role("executor").job(Some(1)).parent(work).with(json!({"files": files})));
         c.write(Entry::new(Kind::Result, "Server, stranka a testy su hotove.").role("executor").job(Some(1)).with(json!({"status": "done", "open": []})));
         c.job(2, "tester", if left.is_empty() { JobState::Done } else { JobState::Partial }, Some(report(if left.is_empty() { Outcome::Done } else { Outcome::Partial }, "API je overene.", left)));
         let check = c.turn("tester", Some(2), json!({}));
+        c.write(Entry::new(Kind::Said, "The tests pass, I try the API for real.").role("tester").job(Some(2)).parent(check));
         c.write(Entry::new(Kind::Command, "node --test").role("tester").job(Some(2)).parent(check).with(json!({"exit": 0})));
         c.write(Entry::new(Kind::Result, "API je overene.").role("tester").job(Some(2)).with(json!({"status": "done", "open": []})));
         for (role, job, start, ago) in [("executor", 1, work, 10), ("tester", 2, check, 2), ("coordinator", 0, turn, 11)] {
@@ -2780,7 +2920,7 @@ fn screens() {
     let mut c = empty();
     done(&mut c, &[]);
     does(&mut c, db::State::Idle);
-    shoot(&mut c, "chat", 100, 22);
+    shoot(&mut c, "chat", 100, 34);
     save(&c, None, json!({"coordinator_commands": [{"name": "code-review", "about": "Review the current diff for bugs"}, {"name": "init", "about": "Write a CLAUDE.md for this project"}]}));
     c.press('/');
     shoot(&mut c, "commands", 100, 27);

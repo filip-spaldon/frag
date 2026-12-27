@@ -117,6 +117,8 @@ pub struct CrewWindow {
     rows_made: crew_talk::Cache,
     /// The turns whose line "How it went" is unfolded, by their id.
     unfolded: BTreeSet<i64>,
+    /// The turns whose notes are unfolded, by their id.
+    notes: BTreeSet<i64>,
     /// The jobs whose points that were left open are unfolded.
     points: BTreeSet<i64>,
     /// The long thoughts that are unfolded in the details, by their events, and all long ones of the page that is shown.
@@ -461,12 +463,16 @@ impl CrewWindow {
         path.strip_prefix(project).map_or_else(|_| home_rel(paths, &path.to_string_lossy()), |path| path.to_string_lossy().into_owned())
     }
 
-    /// What enter does with an item: the line "How it went" and what was left open unfold or fold in place, everything else has a page.
+    /// What enter does with an item: the line "How it went", the notes and what was left open unfold or fold in place, everything else has a page.
     fn open_item(&mut self, item: Item) {
         let (known, id) = match item {
             Item::Went(at) => {
                 let Some(turn) = self.view.turns.get(at).and_then(Turn::id) else { return };
                 (&mut self.unfolded, turn)
+            }
+            Item::Notes(at) => {
+                let Some(turn) = self.view.turns.get(at).and_then(Turn::id) else { return };
+                (&mut self.notes, turn)
             }
             Item::Open(job) => (&mut self.points, job),
             _ => { self.page = Page::Detail(Some(item), (!crew_detail::grows(&self.view, item)).then_some(0)); return }
@@ -479,6 +485,7 @@ impl CrewWindow {
     fn unfolds(&self, item: Item) -> Option<bool> {
         match item {
             Item::Went(at) => Some(self.view.turns.get(at).and_then(Turn::id).is_some_and(|turn| self.unfolded.contains(&turn))),
+            Item::Notes(at) => Some(self.view.turns.get(at).and_then(Turn::id).is_some_and(|turn| self.notes.contains(&turn))),
             Item::Open(job) => Some(self.points.contains(&job)),
             _ => None,
         }
@@ -690,7 +697,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), bypass: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), bypass: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), notes: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: Default::default(), _shown: shown,
             };
             window.read(store, self.hosts.as_deref())?;
@@ -1813,7 +1820,7 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         Command::Images { text, images, numbers } => Some((text.as_str(), images::numbered(text, images, numbers))),
         _ => None,
     });
-    let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2), (&window.unfolded, &window.points), &mut window.rows_made);
+    let rows = crew_talk::rows(&window.view, (word, window.runs), waiting, width.saturating_sub(2), (&window.unfolded, &window.notes, &window.points), &mut window.rows_made);
     window.items.clear();
     for (at, row) in rows.iter().enumerate() {
         let Some(item) = row.item else { continue };

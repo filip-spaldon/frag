@@ -1,21 +1,21 @@
- todo stranka · default · auto · changes                                             ~/app · master
+ todo stranka · default · auto                                                       ~/app · master
 
- store.js
+   balickov, REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
- Coordinator · 1 s ago
- @@ -1,9 +1,10 @@
-  1 │  'use strict';
-  2 │
-  3 │  const fs = require('node:fs');
-  4 │ -const count = 1;
-  4 │ +const count = 20;
-  5 │
-  6 │  function load(file) {
-  7 │    const list = JSON.parse(fs.readFileSync(file, 'utf8'));
-  8 │ -  return list;
-  8 │ +  // The newest first.
-  9 │ +  return list.reverse();
- 10 │  }
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 22:57
+   The folder is empty, so the Executor builds all of it.
+
+   → Executor: Show all three.
+
+ Executor · Codex ─────────────────────────────────────────────────────────────────────────── 22:57
+   The server and its tests are done, now the page.
+
+   $ node --test
+
+   changed 5 files · c shows them
+
+   Reports done:
+   Server, stranka a testy su hotove.
 
 
- ↑↓ Scroll   esc Back
+ ↑↓ Scroll   c Changes   esc Back

@@ -1,14 +1,14 @@
  todo stranka · default · auto                                                       ~/app · master
 
-   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
-   ◐ Executor  Codex  edits public/app.js                                              8 min    41k
-     ━━━━━━────  3 of 5  Filter and save the tasks on the page
+  Work ──────────────────────────────────────────────────────────────────────────────────────── 2 s
+   ◐ Executor     Codex   waits for your answer                                        8 min    41k
+                          ━━━━━━────  3 of 5  Filter and save the tasks on the page
+
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ! Executor (Codex) wants to run a command that touches a protected place, an account or the system:
 
-   Prelozi frag z tohto priecinka a nainstaluje ho do ~/.cargo/bin namiesto terajsej verzie. Nic
-   nestahuje.
+   Builds frag from this folder and replaces the installed version.
 
    cargo install --offline --locked --path .
 

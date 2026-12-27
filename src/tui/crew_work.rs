@@ -1,0 +1,254 @@
+//! The way to an answer, above it: what the roles wrote as they worked, and what each did or does now.
+
+use super::{crew_motion, crew_progress, markdown};
+use super::crew_talk::{COLUMNS, Item, Row, Rows, columns, now, ruled_in, status, time_of};
+use super::theme::{self, bold, dim, plain, warn};
+use super::ui::{head_fit, plural};
+use crate::cli::plain as printable;
+use crate::crew::db::{JobState, Kind};
+use crate::crew::def::{Access, COORDINATOR, role_name};
+use crate::crew::progress::{Edit, Part, Work, lines};
+use crate::crew::view::{Job, Turn};
+use crate::crew::Tokens;
+use crate::model::now_ms;
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+/// Notes of the last message that stand open; the older ones are behind a line.
+const NOTES: usize = 6;
+/// Rows for the names of a role's files.
+const FILE_ROWS: usize = 2;
+/// From this width on the notes stand in columns.
+const WIDE: usize = 60;
+
+/// `4 files +142 -18`.
+fn amount(files: &[Edit]) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::raw(plural(files.len(), "file", "files"))];
+    spans.extend(counted(lines(files.iter())));
+    spans
+}
+
+fn counted(lines: Option<(u64, u64)>) -> Vec<Span<'static>> {
+    lines.map_or_else(Vec::new, |(added, removed)| vec![Span::styled(format!(" +{added}"), theme::added()), Span::styled(format!(" -{removed}"), theme::removed())])
+}
+
+fn width_of(spans: &[Span]) -> usize { spans.iter().map(Span::width).sum() }
+
+/// The names of files with their lines, as many as fit into the rows there are.
+fn names(files: &[Edit], indent: usize, width: usize) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(indent).max(8);
+    let mut rows: Vec<Vec<Span>> = vec![Vec::new()];
+    for (at, file) in files.iter().enumerate() {
+        let fit = |room: usize| {
+            let lines = counted(file.lines);
+            let mut part = vec![Span::styled(head_fit(&printable(&file.name), room.saturating_sub(width_of(&lines)).max(4)), dim())];
+            part.extend(lines);
+            part
+        };
+        let part = fit(room);
+        let more = files.len() - at;
+        // The last row keeps room for how many are left out.
+        let rest = if more > 1 { format!(" and {more} more").width() } else { 0 };
+        let last = rows.len() == FILE_ROWS;
+        let row = rows.last_mut().expect("there is one");
+        let sep = if row.is_empty() { 0 } else { 3 };
+        if row.is_empty() || width_of(row) + sep + width_of(&part) + if last { rest } else { 0 } <= room {
+            if sep > 0 { row.push(Span::styled(" · ", dim())); }
+            row.extend(part);
+        } else if last {
+            row.push(Span::styled(format!(" and {more} more"), dim()));
+            break;
+        } else {
+            rows.push(if rows.len() + 1 == FILE_ROWS { fit(room - rest.min(room)) } else { part });
+        }
+    }
+    rows.into_iter().map(|row| Line::from_iter(std::iter::once(Span::raw(" ".repeat(indent))).chain(row))).collect()
+}
+
+impl Rows<'_> {
+    /// The notes and the work of a turn. Whether there was something to show.
+    pub(super) fn course(&mut self, at: usize, turn: &Turn) -> bool {
+        let view = self.view;
+        let over = view.is_over(at, turn);
+        let notes = view.notes(turn);
+        let work = self.works(at, turn);
+        let opened = turn.id().is_some_and(|id| self.notes.contains(&id));
+        let line = |open: bool, head: String, rest: Vec<Span<'static>>| {
+            let mut spans = vec![Span::raw(if open { "  ▾ " } else { "  ▸ " }), Span::styled(head, bold())];
+            spans.extend(rest);
+            Line::from(spans)
+        };
+        let mut from = 0;
+        if self.is_older(at, turn) {
+            let files = view.edited(turn);
+            if notes.is_empty() && work.is_empty() { return false; }
+            self.gap();
+            let mut rest = Vec::new();
+            if !files.is_empty() {
+                let changed: Vec<&Work> = work.iter().filter(|work| !work.files.is_empty()).collect();
+                let who = if let [one] = changed[..] { format!("{} ", role_name(&one.role)) } else { String::new() };
+                rest.push(Span::styled(format!(" · {who}"), dim()));
+                rest.extend(amount(&files));
+            } else if notes.is_empty() {
+                let branches: Vec<&str> = work.iter().flat_map(|work| &work.branches).map(String::as_str).collect();
+                if !branches.is_empty() { rest.push(Span::styled(head_fit(&format!(" · {}", printable(&branches.join(", "))), self.width.saturating_sub(8)), dim())); }
+            }
+            let head = if notes.is_empty() { "Work".into() } else { plural(notes.len(), "note", "notes") };
+            self.add(Some(Item::Notes(at)), [line(opened, head, rest)]);
+            if !opened { return true; }
+        } else if notes.len() > NOTES {
+            let earlier = notes.len() - NOTES;
+            self.gap();
+            self.add(Some(Item::Notes(at)), [line(opened, plural(earlier, "earlier note", "earlier notes"), Vec::new())]);
+            if !opened { from = earlier; }
+        } else if !notes.is_empty() {
+            self.gap();
+        }
+        for note in &notes[from..] { self.note(note); }
+        if work.is_empty() { return !notes.is_empty(); }
+        self.gap();
+        let wide = self.width;
+        let end = if over {
+            let files = view.edited(turn);
+            if files.is_empty() { String::new() } else { amount(&files).iter().map(|span| span.content.as_ref()).collect() }
+        } else {
+            let began = turn.events.iter().find(|event| event.kind == Kind::Turn).map(|event| event.at);
+            began.map(|at| super::crew_talk::span(now_ms() - at)).unwrap_or_default()
+        };
+        self.rows.push(Row { line: ruled_in(vec![Span::styled(" Work", bold())], &end, wide, theme::line()), item: None, live: !over });
+        for work in &work { self.worker(at, work, over); }
+        if self.leads() && at == view.now && !work.iter().any(|work| work.role == COORDINATOR) {
+            self.worker(at, &Work { role: COORDINATOR.into(), jobs: Vec::new(), files: Vec::new(), tests: Vec::new(), branches: Vec::new() }, false);
+        }
+        true
+    }
+
+    /// The roles that have a row for a turn: the Coordinator only once it changed or tested something.
+    pub(super) fn works(&self, at: usize, turn: &Turn) -> Vec<Work> {
+        let mut work = self.view.work(turn, self.view.is_over(at, turn));
+        work.retain(|work| !work.jobs.is_empty() || !work.files.is_empty() || !work.tests.is_empty() || !work.branches.is_empty());
+        work
+    }
+
+    /// Whether the user has gone on from a turn that is over: then only a line stands for its notes and work.
+    pub(super) fn is_older(&self, at: usize, turn: &Turn) -> bool {
+        at != self.view.now && self.view.is_over(at, turn) && self.view.turns[at + 1..].iter().any(|turn| !turn.messages.is_empty())
+    }
+
+    /// Whether the Coordinator itself works now.
+    pub(super) fn leads(&self) -> bool {
+        let view = self.view;
+        self.word == "works" && view.only_room().is_none() && !view.jobs.values().any(|job| job.job.state == JobState::Runs)
+            && view.turns.get(view.now).is_some_and(|turn| turn.taken && !view.is_over(view.now, turn))
+    }
+
+    /// The widths of the names and the agents, the Coordinator's among them.
+    fn widths(&self) -> (usize, usize) {
+        let (names, agents) = self.columns();
+        let own = self.view.def.roles.get(COORDINATOR).map_or(0, |role| role.agent.name().width());
+        (names.max(COORDINATOR.width()), agents.max(own))
+    }
+
+    fn note(&mut self, note: &crate::crew::db::Event) {
+        let role = note.role.as_deref().unwrap_or(COORDINATOR);
+        let agent = note.job.and_then(|job| self.view.jobs.get(&job)).map(|job| self.agent_of(job)).or_else(|| self.view.def.roles.get(role).map(|role| Some(role.agent))).flatten();
+        let style = agent.map_or(bold(), |agent| theme::agent(agent).patch(bold()));
+        // As with the user's message there is no room for a time in a very narrow window.
+        let (time, name) = (if self.width >= 30 { time_of(note.at) } else { String::new() }, role_name(role));
+        let text = printable(note.text.trim());
+        let (lead, body) = if self.width >= WIDE {
+            let names = self.widths().0;
+            (vec![Span::styled(format!("  {time}  "), dim()), Span::styled(format!("{name:<names$}  "), style)], text.into_owned())
+        } else {
+            (vec![Span::styled(if time.is_empty() { "  ".into() } else { format!("  {time} ") }, dim())], format!("{name}  {text}"))
+        };
+        let indent = width_of(&lead);
+        let mut lead = Some(lead);
+        for (at, mut line) in markdown::render(&body, "", self.width.saturating_sub(indent).max(8), plain()).into_iter().enumerate() {
+            // Where the name is a part of the text it gets its color here.
+            if at == 0 && self.width < WIDE && let Some(first) = line.spans.first_mut() && let Some(rest) = first.content.strip_prefix(&name).map(str::to_owned) {
+                let own = first.style;
+                line.spans.splice(..1, [Span::styled(name.clone(), style), Span::styled(rest, own)]);
+            }
+            let mut spans = lead.take().unwrap_or_else(|| vec![Span::raw(" ".repeat(indent))]);
+            spans.extend(line.spans.into_iter().map(|span| { let own = line.style.patch(span.style); span.style(own) }));
+            self.add(None, [Line::from(spans)]);
+        }
+    }
+
+    /// What a role did, or does now.
+    fn worker(&mut self, at: usize, work: &Work, over: bool) {
+        let view = self.view;
+        let jobs: Vec<&Job> = work.jobs.iter().filter_map(|id| view.jobs.get(id)).collect();
+        let find = |state: JobState| jobs.iter().rev().find(|job| job.job.state == state).copied();
+        // The one that says how the role stands.
+        let job = find(JobState::Runs).or_else(|| find(JobState::Waits)).or_else(|| find(JobState::Queued)).or(jobs.last().copied());
+        let leads = work.role == COORDINATOR && at == view.now && self.leads();
+        let runs = leads || job.is_some_and(|job| job.job.state == JobState::Runs);
+        let state = job.map(|job| job.job.state);
+        let failed = work.tests.last().is_some_and(|(_, exit)| *exit != 0);
+        let (mut mark, word, mut style) = job.map_or(("·", String::new(), if leads { theme::accent() } else { dim() }), status);
+        if runs { mark = crew_motion::mark(self.step); }
+        if state == Some(JobState::Done) && failed { (mark, style) = ("!", warn()); }
+        let item = job.map(|job| Item::Job(job.job.id)).or(leads.then_some(Item::Turn(at))).filter(|_| !over);
+        let agent = job.map_or_else(|| view.def.roles.get(&work.role).map_or("", |role| role.agent.name()), |job| self.agent(job));
+        let used = jobs.iter().fold(Tokens::default(), |mut all, job| { all += job.job.seen.tokens; all });
+        let took: Vec<i64> = jobs.iter().filter_map(|job| Some(job.ended.or((job.job.state == JobState::Runs).then(now_ms))? - job.started?)).collect();
+        // How it went has the time and the tokens of what is over.
+        let cost = if over || jobs.is_empty() { String::new() } else { columns((!took.is_empty()).then(|| super::crew_talk::span(took.iter().sum())), used) };
+        let asked = view.cards.iter().any(|(_, role, _)| *role == work.role);
+        let busy = match state {
+            Some(JobState::Runs) if asked => Some("waits for your answer".to_owned()),
+            Some(JobState::Runs) => job.map(|job| now(&view.doing(Some(job.job.id), now_ms()))),
+            Some(JobState::Queued) => Some(match view.jobs.values().find(|job| job.job.state == JobState::Runs).filter(|other| other.job.role != work.role) {
+                Some(other) => format!("waits for {}", role_name(&other.job.role)),
+                None => word.clone(),
+            }),
+            Some(JobState::Waits) => Some(word.clone()),
+            _ if leads => Some(now(&view.doing(None, now_ms()))),
+            _ => None,
+        }.map(|words| printable(&words).into_owned());
+        let line = self.line(vec![Span::styled(format!("  {mark} "), style)], (&work.role, agent), self.widths(), &cost, busy.as_ref().map_or(12, |words| words.width().min(12)), |room| match &busy {
+            Some(words) if runs && !asked => crew_motion::lit(&head_fit(words, room), self.step),
+            Some(words) => vec![Span::styled(head_fit(words, room), if asked { warn() } else { dim() })],
+            None => self.did(work, state.filter(|state| *state != JobState::Done).map(|_| word.as_str()), room),
+        });
+        self.rows.push(Row { line, item, live: runs });
+        let indent = if self.width >= WIDE { let (names, agents) = self.widths(); 8 + names + agents } else { 4 };
+        let wide = self.width.min(COLUMNS);
+        if runs && let Some(job) = job {
+            let plan = view.plan(job.job.id, now_ms());
+            if !plan.0.is_empty() { self.rows.push(Row { line: crew_progress::step(&plan, indent, wide), item, live: true }); }
+        }
+        if !work.files.is_empty() { for line in names(&work.files, indent, wide) { self.rows.push(Row { line, item, live: runs }); } }
+    }
+
+    /// Its files, how the tests ended and what became of the branches, in the room there is. `word`: how it stands if it is not done.
+    fn did(&self, work: &Work, word: Option<&str>, room: usize) -> Vec<Span<'static>> {
+        let mut spans: Vec<Span> = word.map(|word| Span::styled(word.to_owned(), warn())).into_iter().collect();
+        let sep = |spans: &mut Vec<Span<'static>>| if !spans.is_empty() { spans.push(Span::styled(" · ", dim())); };
+        if !work.files.is_empty() { sep(&mut spans); spans.extend(amount(&work.files)); }
+        if !work.tests.is_empty() {
+            let part = Part { job: None, at: 0, role: String::new(), what: String::new(), files: Vec::new(), tests: work.tests.clone(), took: 0, tokens: Tokens::default() };
+            let tests = crew_progress::did(&part, None, room.saturating_sub(width_of(&spans) + 3));
+            sep(&mut spans);
+            spans.extend(tests);
+        }
+        if !work.branches.is_empty() {
+            let left = room.saturating_sub(width_of(&spans) + 3);
+            if left > 8 { sep(&mut spans); spans.push(Span::styled(head_fit(&printable(&work.branches.join(", ")), left), dim())); }
+        }
+        if spans.is_empty() {
+            let reads = self.view.def.roles.get(&work.role).is_some_and(|role| role.access == Access::Read);
+            spans.push(Span::styled(if reads { "only read" } else { "done" }, dim()));
+        }
+        spans
+    }
+
+    /// Sets the answer apart from what stands above it.
+    pub(super) fn answer_head(&mut self, title: &str, at: i64) {
+        self.gap();
+        self.add(None, [ruled_in(vec![Span::styled(format!(" {title}"), theme::key())], &time_of(at), self.width, theme::accent())]);
+        self.add(None, [Line::default()]);
+    }
+}

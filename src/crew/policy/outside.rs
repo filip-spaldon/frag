@@ -251,6 +251,12 @@ fn quiet_repository(folder: &Path, budget: &Budget) -> Option<PathBuf> {
     (folder.join(".gitmodules").symlink_metadata().is_err() && alone() && quiet_config(&common.join("config")) && common.join("hooks/post-index-change").symlink_metadata().is_err()).then_some(common)
 }
 
+/// Whether git finds something at `.git` in a folder. It goes past an empty folder of that name, as Codex's sandbox leaves in `/tmp`.
+pub(super) fn has_git(folder: &Path) -> bool {
+    let git = folder.join(".git");
+    git.symlink_metadata().is_ok_and(|meta| !meta.is_dir() || !fs::read_dir(&git).is_ok_and(|mut entries| entries.next().is_none()))
+}
+
 /// Whether git takes a folder itself for a repository. One of a worktree has its objects elsewhere.
 fn bare(folder: &Path) -> bool { folder.join("HEAD").symlink_metadata().is_ok() && ["objects", "commondir"].iter().any(|name| folder.join(name).symlink_metadata().is_ok()) }
 
@@ -453,7 +459,7 @@ impl<'a> Outside<'a> {
     /// Whether git may show something of the repository around a folder: its settings and hooks can start programs.
     pub fn repository(&self, folder: &Path) -> bool {
         for folder in folder.ancestors() {
-            if folder.join(".git").symlink_metadata().is_err() {
+            if !has_git(folder) {
                 // The folder itself can be a repository.
                 if bare(folder) { return false; }
                 continue;
@@ -467,7 +473,7 @@ impl<'a> Outside<'a> {
     /// The same for one in the project. Git finds the settings of the nearest repository, and that need not be the project's own.
     pub fn repository_inside(&self, folder: &Path) -> bool {
         for folder in folder.ancestors().take_while(|folder| folder.starts_with(self.project)) {
-            if folder.join(".git").symlink_metadata().is_ok() { return starts_nothing_in(folder, self.project, &self.budget); }
+            if has_git(folder) { return starts_nothing_in(folder, self.project, &self.budget); }
             // The folder itself can be a repository. That of the project is the user's.
             if bare(folder) { return folder.starts_with(self.project.join(".git")); }
         }

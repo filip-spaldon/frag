@@ -38,6 +38,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
     card, and so is what Codex refused: you can still allow it, and it goes on working meanwhile. frag only keeps the rights of the roles: one that reads changes nothing, and one for tests that changed other files
     is reported. `sudo` and the like never run, outside Bypass: the role writes down the command and you run it.
     The Coordinator finishes what follows from your request and asks at most once, at the end.
+  - The conversation shows how the work goes: short notes of the roles with their times, and a row for each role with what it does now, its files with the lines added and
+    removed, tests and commits. A rule sets the answer apart from them, and your messages have their time. When you write again, the notes and the work of the earlier message fold to one line.
+    The notes are in English; Settings, Crew, `Notes` takes another language (or `crew_notes` under `[frag]`). The answer stays in the language of your message.
   - Crews can be turned off in Settings, Crew (or `crew = false` under `[frag]`). Their sessions stay in the list and go on in an ordinary agent.
   - `c` shows what the crew changed in the git project, with diffs. Files outside git are not followed. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a

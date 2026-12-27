@@ -1,11 +1,11 @@
  todo stranka · default · auto                                                       ~/app · master
 
- ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych balickov,
-   REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+   22:57  Executor     The server and its tests are done, now the filter and saving on the page.
+   22:57  Executor     The server and its tests are done, now the filter and saving on the page.
 
-   ◐ Executor  Codex  edits public/app.js                                              8 min    41k
-     ━━━━━━────  3 of 5  Filter and save the tasks on the page
-
+  Work ──────────────────────────────────────────────────────────────────────────────────────── 2 s
+   ◐ Executor     Codex   waits for your answer                                        8 min    41k
+                          ━━━━━━────  3 of 5  Filter and save the tasks on the page
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ! Executor (Codex) wants to load a skill:
@@ -17,4 +17,3 @@
  ❯
 
  enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List
-

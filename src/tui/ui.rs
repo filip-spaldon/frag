@@ -2111,8 +2111,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         } else if sel.is_some_and(|e| e.kind == settings::Kind::Setup) {
             keys.push(("enter", "Show", 0));
         } else if st.tab == settings::Tab::Crew {
-            if st.name.is_some() {
-                keys = vec![("enter", "Create", 0), ("esc", "Cancel", 0)];
+            if let Some(form) = &st.name {
+                let notes = matches!(form.what, super::role_form::NewName::Notes);
+                keys = vec![("enter", if notes { "Save" } else { "Create" }, 0), ("esc", "Cancel", 0)];
             } else if matches!(st.ask, Some(Ask::Bypass(_))) {
                 keys = vec![("y", "Set", 0), ("n", "Next", 0), ("esc", "Stay", 0)];
             } else if st.ask.is_some() {
@@ -2121,6 +2122,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 match sel.map(|e| &e.kind) {
                     // Nothing to press while crews still stop.
                     Some(settings::Kind::CrewSwitch) if app.crews_off.is_empty() => keys.push(("enter", if app.ctx.cfg.frag.crew { "Turn off" } else { "Turn on" }, 0)),
+                    Some(settings::Kind::CrewNotes) => keys.push(("enter", "Change", 0)),
                     Some(settings::Kind::Crew { crew }) => {
                         keys.push(("m", "Mode", 0));
                         keys.push(("n", "Role", 0));

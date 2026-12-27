@@ -34,14 +34,11 @@ sessions over. Update `frag-server` first, then join each workspace again.
   end, and a line at the bottom says what is done now.
   - Five modes with the same meaning in every agent: Ask, Edits, Auto, Plan, Bypass. A question of any role is a card in
     the window: once, until the crew ends (not in Auto), or no with a reason. What was refused or failed stays listed until it is solved, and the details say why it was refused.
-  - **Auto asks as little as it can**, the same for every role and agent. Reading, looking around, skills, notes, tests, builds and ordinary work
-    in and outside the project need no question. What is unclear goes to Claude's own check, to the sandbox of Codex, or to a small Claude model
-    as a judge (for Agy, and for what leaves the sandbox of Codex), which sees only your messages and the command. Your word counts: after "merge it" or a yes to a question that named it,
-    pushing, merging, tagging or deleting needs no card, and the log says which words allowed it. What is not clear is refused with a reason, so that the role
-    finds a safer way; after three refusals in a row you are asked. A script that only has a suspicious word in its code is read by the judge instead of asking you, notes in
-    `~/.agents/memory` are ordinary work, and a role may clean up, reset and edit in the worktrees and folders that the crew made itself; Codex can write to such worktrees at once. Searching the web and reading a public page is free for every role. Always a card: logins, agents' homes and startup files,
-    `sudo` and the system, force push and deleting what is published. Bringing in the code of a pull request that you did not ask for asks once.
-    A tester that may change only tests can run everything else. The Coordinator finishes what follows from your request and asks at most once, at the end.
+  - **In Auto the agents decide themselves**, as when you open them alone: Claude with its auto mode, Codex with its sandbox and its reviewer, Antigravity with its sandbox and its mode auto. What they ask you is a
+    card, and so is what Codex refused: you can still allow it, and it goes on working meanwhile. frag only keeps the rights of the roles: one that reads changes nothing, and one for tests that changed other files
+    is reported. `sudo` and the like never run, outside Bypass: the role writes down the command and you run it.
+    The Coordinator finishes what follows from your request and asks at most once, at the end.
+  - Crews can be turned off in Settings, Crew (or `crew = false` under `[frag]`). Their sessions stay in the list and go on in an ordinary agent.
   - `c` shows what the crew changed in the git project, with diffs. Files outside git are not followed. The crew works on the current branch.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
@@ -129,8 +126,6 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - `frag watch` shares new sessions of a team folder like the window does.
 - After an agent closed or was left, `shift+tab` and capital letters work again in frag's own window in terminals such as herdr.
 - An agent that ends no longer flashes its "Resume this session with …" on the screen before the list returns.
-- A crew in `auto` no longer asks for reading GitHub with `gh` in loops and longer lines, searching the shared notes,
-  running tests that clean up behind them, removing empty folders and, with Claude, its own git worktrees. Publishing, deleting files and logins still ask.
 - A message the Coordinator never got, for example because its agent had to be signed in first, comes with your next one, and so do results of jobs. Before,
   a "go on" after signing in reached it alone.
 - The tokens of a Claude role no longer count its earlier work again after its session was resumed.
@@ -138,8 +133,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - Moving the last part of a crew's session elsewhere (`m`, `frag attach`) no longer deletes the crew: it is refused, and so is moving a session whose agent runs.
 - A question of a role is answered only by a key or click that is meant for it: not by a text a phone pastes as keys, by a key pressed before the question was in sight, or
   while a list or dialog covers it. Bypass goes on only with its own `enter`.
-- Auto and Ask no longer let through commands that hid what they do: outputs of `uniq` and the like, options made by the shell, `git` in a foreign repository that starts programs,
-  `gh api` with fields, a yes for a pull request of another repository. Reading a login (`.env`, keys, `secrets.json`) always asks, also in the project; `.env.example` does not. An option of a command that frag does not know is left to the agent's own check.
+- Ask and Edits no longer let through commands that hid what they do: outputs of `uniq` and the like, options made by the shell, `git` in a foreign repository that starts programs,
+  `gh api` with fields, a yes for a pull request of another repository. Reading a login (`.env`, keys, `secrets.json`) asks there, also in the project; `.env.example` does not.
 - A yes until the crew ends covers only the folder that stood on the card, and a request of Codex for more rights says which.
 - Agents of a crew no longer go on when its process is killed (Linux), and a message or job is no longer lost when that happens at the wrong moment.
 - Why something was refused reaches Codex at once, in the turn that asked, and never a later job. A refusal no longer makes it start another turn after it was done, cards of ended subagents go away, and progress shows tests as passed only when all did.

@@ -3,6 +3,7 @@
 use super::*;
 use crate::adapters::codex::{role_mode, turn_mode};
 use crate::crew::def::Access;
+use crate::crew::policy::starts_root;
 use anyhow::bail;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -1012,43 +1013,6 @@ impl Driver for CodexDriver {
         self.cancel_reviews();
         self.rpc.child.shutdown()
     }
-}
-
-// replaced at the merge
-fn starts_root(line: &str) -> bool {
-    fn check(line: &str, depth: usize) -> bool {
-        if depth > 12 { return true; }
-        // Keep the shell wrapper as words so a compound script can be checked in turn.
-        let parsed = crate::crew::policy::program_words(&format!("check {line}"));
-        if parsed.is_none() && line.contains(['&', '|', ';', '\n']) {
-            return line.split(['&', '|', ';', '\n']).any(|part| check(part, depth + 1));
-        }
-        let mut words = match &parsed {
-            Some(words) => words.iter().skip(1).map(String::as_str).collect::<Vec<_>>(),
-            None => line.split_whitespace().map(|word| word.trim_matches(['\'', '"', '(', ')'])).collect(),
-        }.into_iter().peekable();
-        while let Some(word) = words.next() {
-            match word.rsplit('/').next().unwrap_or(word) {
-                "sudo" | "pkexec" | "doas" | "su" | "run0" => return true,
-                "env" | "timeout" | "command" | "exec" => {
-                    while let Some(flag) = words.next_if(|word| word.starts_with('-')) {
-                        if matches!(flag, "-u" | "--unset" | "-C" | "--chdir" | "-k" | "--kill-after" | "-s" | "--signal") { words.next(); }
-                    }
-                    if word.ends_with("timeout") { words.next(); }
-                }
-                "sh" | "bash" | "zsh" | "dash" | "ksh" => {
-                    while let Some(flag) = words.next_if(|word| word.starts_with('-')) {
-                        if flag.contains('c') { return words.next().is_some_and(|script| check(script, depth + 1)); }
-                    }
-                    return false;
-                }
-                _ if word.contains('=') || word == "!" => {}
-                _ => return false,
-            }
-        }
-        false
-    }
-    check(line, 0)
 }
 
 fn review_command(action: &Value) -> Option<String> {

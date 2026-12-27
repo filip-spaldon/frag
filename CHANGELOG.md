@@ -148,6 +148,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   removes what was read before.
 - What continues a private session stays private in a team's folder. Passwords in the input of a tool no longer reach a handoff.
 - Short sessions of Codex and Agy started by frag stay in the list, and a message for a session that is open in a herdr tab is not lost.
+- Teams: a private part never gets into a shared session, joining again keeps what you left there, another server's notes leave the cache, all notes come at the first sync,
+  and withdrawals that still wait are named. `frag server init` overwrites nothing. Update `frag-server` and frag together.
 - A refused `/schedule`, `/loop` or `/goal` stands in the line again. `x` on a timer, a click on a role, and `p` in the details act only on what was chosen.
 - `R` no longer holds the window up. The native delete shows all its files before it takes a `yes`.
 - Notes: two writers at once keep both notes, archiving by a path finds exactly that note, a model replaces only notes of its project that it was shown, and secrets in notes

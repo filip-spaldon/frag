@@ -1179,9 +1179,10 @@ the non-invasive model:
   (`frag workspace rm` or `x` in Settings → Workspaces) warns and asks (or refuses when
   non-interactive) if private removals still wait for the server; confirming deletes the workspace's
   `outbox` rows and resets its sessions to `personal`/`private` in one transaction, noting that
-  already shared sessions stay with the team. Leaving checks pending removals again in the
+  already shared sessions stay with the team; joining again leaves them there until the user makes one private. Joining another server clears the cached notes
+  and sessions of the old one. Leaving checks pending removals again in the
   transaction that removes the rows, for every destination, and names the ones that wait. A private
-  session of a team workspace publishes no memory notes.
+  session of a team workspace publishes no memory notes. A private segment does not move into a shared session, and an upload leaves out segments the user did not share.
 - **Destinations**: a copy of a session is at a server, in a workspace, under an account. `frag-server` makes an id for
   itself once (`server_identity` in its database, so it survives restarts and recovery of the same installation) and sends it as
   `server_id` with `GET /admin/api/workspaces`. `join` stores it and the account in `workspaces-state.json`; a server that
@@ -1247,7 +1248,8 @@ the non-invasive model:
   clears the error. Explicit sync retries immediately. A file lock
   (`sync-locks/<workspace>` in frag's data directory) serializes pulls, uploads, joins and
   departures. A pull and an explicit sync wait up to 1 second for it, then say that a sync is already
-  running and go on with the next workspace; a skipped pull is tried again at the next round. A pull that got the
+  running and go on with the next workspace; a skipped pull is tried again at the next round. A pull that fails does not keep an explicit sync from
+  sending the queue. Details name every withdrawal of a session that still waits, also for a team it was in before. A pull that got the
   server's whole list also removes from `shared_sessions_cache` what is no longer on it; one that failed or was cut short
   removes nothing. The user's own copy leaves the cache as soon as a session is made private, so neither the list nor the
   offline search shows it. Request bodies use temporary files in the private `<data>/run`,
@@ -1294,14 +1296,16 @@ the non-invasive model:
   user's own choice always wins.
 - **Idempotent team sessions, unified search & brief (`frag-server`)**:
   - `PUT /v1/workspaces/{ws}/sessions/by-source/{source}` (`{rev, title, summary, agent, projects,
-    from_turn, turns, crew?}` → `{id, version, turns, server_id}`) upserts read-only sessions uniquely per
+    from_turn, base_rev?, turns, crew?}` → `{id, version, turns, server_id}`) upserts read-only sessions uniquely per
     `(workspace, actor, source)` after Gate 2 secret scanning. Repeating the stored `rev` of a
     live session returns `200` with `{id, version, turns, server_id}` without changing state; a strictly lower
     `rev` returns `410` with `{"error":"stale_rev","current_rev":N,"deleted":false,"server_id":"…"}`. `from_turn`
-    beyond the stored turn count returns `409` with `{have, server_id}`; `from_turn` below the stored count
+    beyond the stored turn count, or above 0 with a `base_rev` that is not the stored `rev`, returns `409` with `{have, server_id}` and the client sends all
+    turns (as it does after a session was rewound); `from_turn` below the stored count
     replaces the tail and updates `session_chunks(session_id, ord, turn, text, tsv)` (one chunk
     per turn, at most 2,000 characters, normalized alphanumeric-token text search only) in the same
     transaction.
+    A session with a source is not edited by its id. Notes are fetched oldest first, by `(updated_at, id)`. Client and server have to be of the same version.
   - `DELETE /v1/workspaces/{ws}/sessions/by-source/{source}` with `{rev}` (owner or workspace
     admin) returns `{ok, rev, deleted, server_id}`, removes the session and its chunks and leaves a tombstone. Any `PUT` whose `rev` is
     not higher than the tombstone returns `410` with `"deleted":true` without modifying state.
@@ -1331,7 +1335,7 @@ the non-invasive model:
   After verification, point the server at the new database. HTTPS proxy mode uses a secure
   admin cookie and requires the trusted proxy to set forwarded headers. SSH-tunnel mode
   uses a loopback HTTP public URL with proxy trust disabled. `frag server init`
-  generates deployment `docker-compose.yml`, `0600` `.env`, `README.md` and copies of both scripts in `deploy/` directly from
+  overwrites no file that exists, and generates deployment `docker-compose.yml`, `0600` `.env`, `README.md` and copies of both scripts in `deploy/` directly from
   `crates/frag-server/docker-compose.yml`, `.env.example` and `deploy/` (replacing the `build:` section with
   the version-tagged published image `ghcr.io/filip-spaldon/frag-server:v<version>`, deriving
   `--external-pg` from the same template without `postgres`/`volumes`, and with no bundled Ollama

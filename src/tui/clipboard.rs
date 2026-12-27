@@ -11,16 +11,23 @@ type Output = Result<(usize, Option<String>), &'static str>;
 #[derive(Default)]
 pub(super) struct Clipboard {
     running: Option<JoinHandle<Output>>,
-    next: Option<String>,
+    next: Option<(String, Option<&'static str>)>,
+    /// What to say once the running copy is done, instead of its length.
+    said: Option<&'static str>,
     status: Option<(String, Instant)>,
 }
 
 impl Clipboard {
-    pub fn copy(&mut self, text: String) {
+    pub fn copy(&mut self, text: String) { self.start(text, None); }
+
+    pub fn copy_saying(&mut self, text: String, said: &'static str) { self.start(text, Some(said)); }
+
+    fn start(&mut self, text: String, said: Option<&'static str>) {
         if self.running.is_some() {
-            self.next = Some(text);
+            self.next = Some((text, said));
             return;
         }
+        self.said = said;
         let worker = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
             let text = clean(&text);
             let result = if text.is_empty() { Err("Nothing to copy") }
@@ -47,13 +54,14 @@ impl Clipboard {
     fn complete(&mut self) {
         let Some(worker) = self.running.take() else { return };
         let result = worker.join().unwrap_or(Err("Clipboard worker stopped"));
-        if let Some(text) = self.next.take() { return self.copy(text); }
+        if let Some((text, said)) = self.next.take() { return self.start(text, said); }
+        let said = self.said.take();
         let status = result.and_then(|(count, osc)| {
             if let Some(sequence) = osc {
                 let mut out = io::stdout().lock();
                 out.write_all(sequence.as_bytes()).and_then(|_| out.flush()).map_err(|_| "Terminal clipboard write failed")?;
             }
-            Ok(format!("Copied {count} characters"))
+            Ok(said.map_or_else(|| format!("Copied {count} characters"), str::to_owned))
         }).unwrap_or_else(String::from);
         self.notice(status);
     }

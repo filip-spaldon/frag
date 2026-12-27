@@ -115,6 +115,9 @@ impl Changes {
 
     fn chosen(&self) -> Option<&File> { self.files.get(self.sel.min(self.files.len().saturating_sub(1))) }
 
+    /// The chosen file on the disk.
+    pub fn path(&self) -> Option<PathBuf> { self.chosen().map(|file| self.recorder.project().join(&file.path)) }
+
     /// Shows the diff of the chosen file.
     pub fn enter(&mut self, shown: impl Fn(&Path) -> String) -> Result<()> {
         let Some(file) = self.chosen() else { return Ok(()) };

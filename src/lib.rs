@@ -28,6 +28,7 @@ mod open;
 mod private_start;
 mod query_child;
 mod reset;
+mod reveal;
 mod running;
 mod settings;
 mod setup;

@@ -12,6 +12,8 @@ use crate::crew::view::{Job, Turn};
 use crate::crew::Tokens;
 use crate::model::now_ms;
 use ratatui::text::{Line, Span};
+use std::ops::Range;
+use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
 /// Notes of the last message that stand open; the older ones are behind a line.
@@ -34,10 +36,15 @@ fn counted(lines: Option<(u64, u64)>) -> Vec<Span<'static>> {
 
 fn width_of(spans: &[Span]) -> usize { spans.iter().map(Span::width).sum() }
 
+/// A row of names, and where in it each name stands.
+type Names = (Line<'static>, Vec<(Range<usize>, PathBuf)>);
+
 /// The names of files with their lines, as many as fit into the rows there are.
-fn names(files: &[Edit], indent: usize, width: usize) -> Vec<Line<'static>> {
+fn names(files: &[Edit], indent: usize, width: usize) -> Vec<Names> {
     let room = width.saturating_sub(indent).max(8);
     let mut rows: Vec<Vec<Span>> = vec![Vec::new()];
+    // Per name: its row, its span there and the file.
+    let mut named = Vec::new();
     for (at, file) in files.iter().enumerate() {
         let fit = |room: usize| {
             let lines = counted(file.lines);
@@ -54,15 +61,23 @@ fn names(files: &[Edit], indent: usize, width: usize) -> Vec<Line<'static>> {
         let sep = if row.is_empty() { 0 } else { 3 };
         if row.is_empty() || width_of(row) + sep + width_of(&part) + if last { rest } else { 0 } <= room {
             if sep > 0 { row.push(Span::styled(" · ", dim())); }
-            row.extend(part);
+            named.push((rows.len() - 1, rows[rows.len() - 1].len(), at));
+            rows.last_mut().expect("there is one").extend(part);
         } else if last {
             row.push(Span::styled(format!(" and {more} more"), dim()));
             break;
         } else {
+            named.push((rows.len(), 0, at));
             rows.push(if rows.len() + 1 == FILE_ROWS { fit(room - rest.min(room)) } else { part });
         }
     }
-    rows.into_iter().map(|row| Line::from_iter(std::iter::once(Span::raw(" ".repeat(indent))).chain(row))).collect()
+    rows.into_iter().enumerate().map(|(n, row)| {
+        let places = named.iter().filter(|(of, ..)| *of == n).map(|&(_, span, file)| {
+            let from = indent + width_of(&row[..span]);
+            (from..from + row[span].width(), files[file].path.clone())
+        }).collect();
+        (Line::from_iter(std::iter::once(Span::raw(" ".repeat(indent))).chain(row)), places)
+    }).collect()
 }
 
 impl Rows<'_> {
@@ -115,7 +130,7 @@ impl Rows<'_> {
             let began = turn.events.iter().find(|event| event.kind == Kind::Turn).map(|event| event.at);
             began.map(|at| super::crew_talk::span(now_ms() - at)).unwrap_or_default()
         };
-        self.rows.push(Row { line: ruled_in(vec![Span::styled(" Work", bold())], &end, wide, theme::line()), item: None, live: !over });
+        self.rows.push(Row { line: ruled_in(vec![Span::styled(" Work", bold())], &end, wide, theme::line()), item: None, live: !over, files: Vec::new() });
         for work in &work { self.worker(at, work, over); }
         if self.leads() && at == view.now && !work.iter().any(|work| work.role == COORDINATOR) {
             self.worker(at, &Work { role: COORDINATOR.into(), jobs: Vec::new(), files: Vec::new(), tests: Vec::new(), branches: Vec::new() }, false);
@@ -213,14 +228,14 @@ impl Rows<'_> {
             Some(words) => vec![Span::styled(head_fit(words, room), if asked { warn() } else { dim() })],
             None => self.did(work, state.filter(|state| *state != JobState::Done).map(|_| word.as_str()), room),
         });
-        self.rows.push(Row { line, item, live: runs });
+        self.rows.push(Row { line, item, live: runs, files: Vec::new() });
         let indent = if self.width >= WIDE { let (names, agents) = self.widths(); 8 + names + agents } else { 4 };
         let wide = self.width.min(COLUMNS);
         if runs && let Some(job) = job {
             let plan = view.plan(job.job.id, now_ms());
-            if !plan.0.is_empty() { self.rows.push(Row { line: crew_progress::step(&plan, indent, wide), item, live: true }); }
+            if !plan.0.is_empty() { self.rows.push(Row { line: crew_progress::step(&plan, indent, wide), item, live: true, files: Vec::new() }); }
         }
-        if !work.files.is_empty() { for line in names(&work.files, indent, wide) { self.rows.push(Row { line, item, live: runs }); } }
+        if !work.files.is_empty() { for (line, files) in names(&work.files, indent, wide) { self.rows.push(Row { line, item, live: runs, files }); } }
     }
 
     /// Its files, how the tests ended and what became of the branches, in the room there is. `word`: how it stands if it is not done.

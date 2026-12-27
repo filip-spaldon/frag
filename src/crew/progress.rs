@@ -88,6 +88,8 @@ pub struct Part {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edit {
     pub name: String,
+    /// Where it is, as the name alone does not say for a file outside the crew's folder.
+    pub path: PathBuf,
     pub lines: Option<(u64, u64)>,
     /// Whether it was new at first, and whether it is gone in the end.
     fate: (bool, bool),
@@ -172,8 +174,9 @@ impl View {
                 file.lines = match (file.lines, lines) { (Some(old), Some(new)) => Some((old.0 + new.0, old.1 + new.1)), (old, new) => new.or(old) };
             }
             None => {
-                known.insert(Path::new(&self.cwd).join(path), files.len());
-                files.push(Edit { name: short(path), lines, fate: (status == "A", status == "D") });
+                let full = Path::new(&self.cwd).join(path);
+                known.insert(full.clone(), files.len());
+                files.push(Edit { name: short(path), path: full, lines, fate: (status == "A", status == "D") });
             }
         };
         for event in events {

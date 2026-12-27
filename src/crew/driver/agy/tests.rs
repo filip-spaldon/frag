@@ -24,7 +24,7 @@ for line in sys.stdin:
         assert server == dict(name="frag-crew", command="/fixture/frag", args=["mcp", "--crew"])
         assert env["FRAG_CREW_DRIVER"] == "driver" and env["FRAG_ROLE"] == "checker"
         assert env["FRAG_CWD"] == "/fixture" and env["FRAG_AGENT"] == "agy"
-        assert env["FRAG_SESSION_ID"] == env["FRAG_CREW"] == "session"
+        assert env["FRAG_SESSION_ID"] == env["FRAG_CREW"]
         assert params["cwd"] == "/fixture"
         if method == "session/load":
             assert params["sessionId"] == sys.argv[1]
@@ -34,12 +34,23 @@ for line in sys.stdin:
             dict(id=key, currentValue=value) for key,value in config.items()])
     elif method == "session/set_config_option":
         assert params["configId"] in ("mode", "model", "thought_level")
-        assert params["value"] == {"mode":"default","model":"gemini-4-hydrogen",
-                                   "thought_level":"low"}[params["configId"]]
+        assert params["value"] in {"mode":("default","auto"),"model":("gemini-4-hydrogen",),
+                                   "thought_level":("low",)}[params["configId"]]
+        if params["configId"] == "mode" and len(sys.argv) > 2:
+            with open(sys.argv[2], "a") as log:
+                log.write(params["value"] + "\n")
+            if params["value"] == "auto" and sys.argv[3] == "old":
+                send(dict(id=frame["id"], error=dict(code=-32602, message="Invalid value for mode")))
+                continue
         config[params["configId"]] = params["value"]
         result = dict(configOptions=[dict(id=key, currentValue=value) for key,value in config.items()])
     elif method == "session/prompt":
         send(dict(method="fixture/prompt", params=dict(text=params["prompt"][0]["text"], images=params["prompt"][1:])))
+        if params["prompt"][0]["text"].endswith("run it bypassed"):
+            # Two updates and the request in one chunk.
+            with open(sys.argv[4]) as records:
+                sys.stdout.write("".join(records.readlines()[:3]))
+            sys.stdout.flush()
         continue
     elif method == "session/cancel" or method == "session/close":
         continue
@@ -609,5 +620,153 @@ fn agy_makes_room_when_asked() -> Result<()> {
     // One that cannot do it says so, and its process stays.
     driver.make_room()?;
     assert!(driver.active.is_none() && driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { text, .. } if text.contains("only by itself"))));
+    Ok(())
+}
+
+struct Modes { driver: AgyDriver, log: std::path::PathBuf, _dir: tempfile::TempDir }
+
+impl Modes {
+    /// What frag set as Agy's mode since the last look.
+    fn sent(&self) -> Vec<String> {
+        let sent = std::fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_owned).collect();
+        let _ = std::fs::remove_file(&self.log);
+        sent
+    }
+}
+
+/// A role in the crew's mode `mode`. `old`: an Agy without the mode `auto`.
+fn in_mode(mode: Mode, access: Access, session: &str, old: bool) -> Result<Modes> {
+    let dir = tempfile::tempdir()?;
+    let log = dir.path().join("modes");
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", STUB, ROOT]).arg(&log).arg(if old { "old" } else { "" })
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew/agy-auto-bypass.jsonl"));
+    let mut def = role_def();
+    def.access = access;
+    let role = RoleStart { mode, session, ..start_role(&def, None) };
+    let driver = AgyDriver::launch(command, &role, RoleServers { program: "/fixture/frag".into() }, &Paths::with_home(Path::new("/fixture")))?;
+    Ok(Modes { driver, log, _dir: dir })
+}
+
+#[test]
+fn only_a_role_that_changes_something_in_an_auto_crew_runs_in_agys_auto() -> Result<()> {
+    for mode in Mode::ALL {
+        for access in Access::ALL {
+            let role = in_mode(mode, access, "session", false)?;
+            let auto = mode == Mode::Auto && access != Access::Read;
+            let expected: &[&str] = if auto { &["default", "auto"] } else { &["default"] };
+            assert_eq!(role.sent(), expected, "{mode:?} {access:?}");
+            assert_eq!(role.driver.in_auto, auto);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_mode_between_turns_is_set_at_once() -> Result<()> {
+    let mut role = in_mode(Mode::Ask, Access::Write, "session", false)?;
+    role.sent();
+    assert_eq!(role.driver.set_mode(Mode::Auto)?, Applied::Now);
+    assert_eq!(role.sent(), ["auto"]);
+    assert_eq!(role.driver.set_mode(Mode::Auto)?, Applied::Now);
+    assert!(role.sent().is_empty());
+    assert_eq!(role.driver.set_mode(Mode::Edits)?, Applied::Now);
+    assert_eq!(role.sent(), ["default"]);
+    Ok(())
+}
+
+#[test]
+fn in_a_turn_more_freedom_waits_for_the_next_one_and_less_does_not() -> Result<()> {
+    let mut role = in_mode(Mode::Ask, Access::Write, "session", false)?;
+    prompt(&mut role.driver)?;
+    role.sent();
+    assert_eq!(role.driver.set_mode(Mode::Auto)?, Applied::NextTurn);
+    assert!(role.sent().is_empty());
+    end_turn(&mut role.driver)?;
+    role.driver.send("go on".into())?;
+    assert_eq!(role.sent(), ["auto"]);
+    assert_eq!(role.driver.set_mode(Mode::Ask)?, Applied::NextTurn);
+    assert_eq!(role.sent(), ["default"]);
+    assert!(!role.driver.in_auto);
+    Ok(())
+}
+
+#[test]
+fn an_agy_without_auto_stays_in_default_and_says_so_once() -> Result<()> {
+    let told = |driver: &AgyDriver| driver.events.iter().filter(|event| matches!(event,
+        DriverEvent::ProtocolError(error) if error.contains("mode auto"))).count();
+    for (start, expected) in [(0, 1), (1, 0)] {
+        let mut role = in_mode(Mode::Auto, Access::Write, "session-of-an-old-agy", true)?;
+        assert_eq!(role.sent(), ["default", "auto", "default"], "start {start}");
+        assert!(!role.driver.in_auto);
+        // The turn that runs is not the place for it.
+        prompt(&mut role.driver)?;
+        assert_eq!(told(&role.driver), 0);
+        assert!(role.sent().is_empty(), "it is not tried again");
+        role.driver.frame(json!({"id":role.driver.active,"result":{"stopReason":"end_turn"}}))?;
+        assert_eq!(told(&role.driver), expected, "start {start}");
+        if expected == 1 {
+            let events = role.driver.events.make_contiguous();
+            assert!(matches!(events, [.., DriverEvent::TurnDone { .. }, DriverEvent::ProtocolError(_)]));
+        }
+    }
+    Ok(())
+}
+
+/// Runs the prompt after which the stub sends a command that leaves the sandbox, and returns its request.
+fn bypass(driver: &mut AgyDriver) -> Result<(RequestId, OwnedRequest, bool)> {
+    driver.send("run it bypassed".into())?;
+    loop {
+        match driver.poll()? {
+            Some(DriverEvent::Request { id, request, escalated }) => return Ok((id, request, escalated)),
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+#[test]
+fn in_auto_a_command_outside_the_sandbox_is_an_escalated_command() -> Result<()> {
+    let mut role = in_mode(Mode::Auto, Access::Write, "session", false)?;
+    let (id, request, escalated) = bypass(&mut role.driver)?;
+    assert_eq!(request.kind, OwnedKind::Command("rm ../outside/keep.txt".into()));
+    assert!(escalated);
+    assert!(request.agent_note.unwrap().contains("outside its sandbox"));
+    // Agy asks a person: frag's "let the agent decide" leaves the card open.
+    assert_eq!(role.driver.decide(&id, Decision::Agent)?, Decided::Card);
+    assert_eq!(role.driver.decide(&id, Decision::Allow)?, Decided::Answered);
+    role.driver.events.clear();
+    for frame in &frames("agy-auto-bypass.jsonl")[3..5] { role.driver.frame(frame.clone())?; }
+    assert!(role.driver.events.iter().any(|event| matches!(event,
+        DriverEvent::TaskFinished { line, ok: Some(true), exit: Some(0), .. } if line == "rm ../outside/keep.txt")));
+    Ok(())
+}
+
+#[test]
+fn a_refused_command_has_not_run() -> Result<()> {
+    let mut role = in_mode(Mode::Auto, Access::Write, "session", false)?;
+    let (id, ..) = bypass(&mut role.driver)?;
+    role.driver.decide(&id, deny("no"))?;
+    role.driver.events.clear();
+    let records = frames("agy-auto-bypass.jsonl");
+    // Agy says `in_progress` once more before it says that it failed.
+    role.driver.frame(records[3].clone())?;
+    assert!(role.driver.background()?.is_empty());
+    role.driver.frame(records[5].clone())?;
+    assert!(end_turn(&mut role.driver)?);
+    assert!(!role.driver.events.iter().any(|event| matches!(event, DriverEvent::TaskFinished { .. } | DriverEvent::CommandEnd { .. })));
+    Ok(())
+}
+
+#[test]
+fn in_the_other_modes_a_command_outside_the_sandbox_stays_a_card() -> Result<()> {
+    for (mode, access) in [(Mode::Ask, Access::Write), (Mode::Edits, Access::Write), (Mode::Plan, Access::Write),
+        (Mode::Bypass, Access::Write), (Mode::Auto, Access::Read)]
+    {
+        let mut role = in_mode(mode, access, "session", false)?;
+        let (_, request, escalated) = bypass(&mut role.driver)?;
+        assert_eq!((request.kind, escalated), (OwnedKind::Unknown, false), "{mode:?} {access:?}");
+        assert!(request.agent_note.unwrap().contains("rm ../outside/keep.txt"));
+    }
     Ok(())
 }

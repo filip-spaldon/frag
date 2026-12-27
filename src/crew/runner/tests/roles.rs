@@ -388,6 +388,7 @@ fn a_command_of_the_agent_runs_in_the_coordinator_session() {
                             printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6bbadc53-3b21-47a6-80b6-1d775338254b","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"spikeskill","description":"Agy spike"}]}}}\n'
                             printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"6bbadc53-3b21-47a6-80b6-1d775338254b","configOptions":[{"id":"mode","currentValue":"default"}]}}\n' "$id"
                             ;;
+                        *'"method":"session/set_config_option"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","currentValue":"auto"}]}}\n' "$id" ;;
                         *'"method":"session/prompt"'*)
                             printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6bbadc53-3b21-47a6-80b6-1d775338254b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy-ok"}}}}\n'
                             printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
@@ -438,6 +439,7 @@ fn runner_publishes_live_protocol_skills_and_clears_on_close() {
                         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6bbadc53-3b21-47a6-80b6-1d775338254b","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"grill-me","description":"Interview to align on a plan."}]}}}\n'
                         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"6bbadc53-3b21-47a6-80b6-1d775338254b","configOptions":[{"id":"mode","currentValue":"default"}]}}\n' "$id"
                         ;;
+                    *'"method":"session/set_config_option"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","currentValue":"auto"}]}}\n' "$id" ;;
                     *'"method":"session/prompt"'*)
                         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6bbadc53-3b21-47a6-80b6-1d775338254b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"aligned"}}}}\n'
                         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"

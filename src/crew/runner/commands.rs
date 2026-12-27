@@ -287,8 +287,9 @@ impl Runner {
             self.count_yes_once();
         }
         self.def.mode = mode;
-        self.withdraw_forbidden_permissions()?;
-        self.after_commit(move |this| this.apply_mode(mode))
+        // Closing the last permission can start a Codex continuation immediately.
+        self.after_commit(move |this| this.apply_mode(mode))?;
+        self.withdraw_forbidden_permissions()
     }
 
     fn apply_mode(&mut self, mode: Mode) -> Result<()> {

@@ -1491,7 +1491,8 @@ Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
   `partial` and `blocked` need a `why`. The last `crew_report` of a turn counts.
 - `crew_diff` shows the changes of all ended jobs, 16 KiB per call, with the offset of the next page.
 
-Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,600 characters for the Coordinator, with the
+Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,700 characters for the Coordinator, which
+is told to do only small things itself and to hand new code, conflicts, changes in several files and long checks to a role, with the
 roles, their agents, access and jobs (cut to fit), and 900 for a role. Both write to the user once, at the end, in the
 language of the user's message. In a team-bound folder the Coordinator's first turn also receives the team brief for the
 user's message, subject to the same goal privacy check. The brief is quoted as teammate data

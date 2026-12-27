@@ -108,6 +108,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - `frag session share` lost `--mode`, `--topic` and `--include-tools`; `frag session pull` makes a private copy.
 - The token for `frag workspace join` is asked for or read from the standard input, no longer an argument.
 - Agy quotas come from `agy usage`.
+- The Coordinator of a crew is told more clearly what it does itself (a lookup, a few commands, a small edit) and what goes to a role.
+- Tables in answers of a crew have straight columns; a wide one breaks inside its columns, and in a very small window it becomes a list.
 
 ### Removed
 - The old crew with its console, frag branches and settings; a `[crew]` table in `config.toml` is ignored with a notice.

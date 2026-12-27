@@ -139,7 +139,8 @@ pub(super) fn render(text: &str, indent: &str, width: usize, base: Style) -> Vec
         if !code.is_empty() { lines.extend(code::rows(&std::mem::take(code), lang, &format!("{indent}│ "), width)); }
     };
 
-    for raw in text.lines() {
+    let mut rest = text.lines().peekable();
+    while let Some(raw) = rest.next() {
         let trimmed = raw.trim();
         if let Some((ch, len, name)) = fence_marker(trimmed) {
             if !in_fence {
@@ -194,23 +195,13 @@ pub(super) fn render(text: &str, indent: &str, width: usize, base: Style) -> Vec
             continue;
         }
 
-        if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2 {
-            let cells: Vec<&str> = trimmed[1..trimmed.len() - 1].split('|').map(str::trim).collect();
-            if cells.iter().all(|cell| !cell.is_empty() && cell.chars().all(|c| matches!(c, '-' | ':' | ' '))) {
-                let indent_w = Span::raw(indent).width().min(width.saturating_sub(1));
-                let rule_w = width.saturating_sub(indent_w).clamp(1, 40);
-                lines.push(Line::from(vec![
-                    Span::styled(head_fit(indent, indent_w), base),
-                    Span::styled("─".repeat(rule_w), theme::line()),
-                ]));
-                continue;
+        if let Some(first) = table_row(trimmed) {
+            let mut rows = vec![first];
+            while let Some(row) = rest.peek().and_then(|next| table_row(next.trim())) {
+                rows.push(row);
+                rest.next();
             }
-            let mut spans = Vec::new();
-            for (idx, cell) in cells.iter().enumerate() {
-                if idx > 0 { spans.push(Span::styled(" │ ", theme::dim())); }
-                spans.extend(inline(cell, base));
-            }
-            push_prefixed(&mut lines, spans, indent, indent, base, width);
+            table(&mut lines, rows, indent, width, base);
             continue;
         }
 
@@ -238,6 +229,84 @@ pub(super) fn render(text: &str, indent: &str, width: usize, base: Style) -> Vec
         lines.push(Line::raw(head_fit(indent, width)));
     }
     lines
+}
+
+/// The cells of a line of a table.
+fn table_row(trimmed: &str) -> Option<Vec<String>> {
+    let inner = trimmed.strip_prefix('|')?.strip_suffix('|')?;
+    let mut cells = vec![String::new()];
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.next_if_eq(&'|').is_some() => cells.last_mut()?.push('|'),
+            '|' => cells.push(String::new()),
+            _ => cells.last_mut()?.push(c),
+        }
+    }
+    for cell in &mut cells { *cell = cell.trim().to_owned(); }
+    Some(cells)
+}
+
+/// Draws a table with its columns below each other. One that is too wide breaks the text of its widest columns; where not even that
+/// leaves room, each row stands as a list of `heading: text`.
+fn table(out: &mut Vec<Line<'static>>, mut rows: Vec<Vec<String>>, indent: &str, width: usize, base: Style) {
+    /// A column is not made narrower than this.
+    const LEAST: usize = 8;
+    let rules = |row: &Vec<String>| row.iter().all(|cell| cell.contains('-') && cell.chars().all(|c| matches!(c, '-' | ':')));
+    let right: Vec<bool> = rows.iter().find(|row| rules(row)).map(|row| row.iter().map(|cell| cell.ends_with(':') && !cell.starts_with(':')).collect()).unwrap_or_default();
+    let headed = rows.get(1).is_some_and(rules);
+    rows.retain(|row| !rules(row));
+    let count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let style = |n: usize| if headed && n == 0 { base.add_modifier(Modifier::BOLD) } else { base };
+    let cells: Vec<Vec<Line<'static>>> = rows.iter().enumerate()
+        .map(|(n, row)| (0..count).map(|at| Line::from(inline(row.get(at).map_or("", String::as_str), style(n)))).collect()).collect();
+    let natural: Vec<usize> = (0..count).map(|at| cells.iter().map(|row| row[at].width()).max().unwrap_or(0).max(1)).collect();
+    let indent_w = Span::raw(indent).width().min(width.saturating_sub(1));
+    let room = (width - indent_w).saturating_sub(3 * count.saturating_sub(1));
+    if natural.iter().map(|w| (*w).min(LEAST)).sum::<usize>() > room {
+        let heads = if headed { cells.first() } else { None };
+        for (n, row) in cells.iter().enumerate().skip(usize::from(headed && cells.len() > 1)) {
+            if n > 1 { out.push(Line::raw("")); }
+            for (at, cell) in row.iter().enumerate().filter(|(_, cell)| cell.width() > 0) {
+                let mut spans = Vec::new();
+                if n > 0 && let Some(head) = heads.map(|heads| &heads[at]).filter(|head| head.width() > 0) {
+                    spans.extend(head.spans.iter().cloned());
+                    spans.push(Span::styled(": ", base));
+                }
+                spans.extend(cell.spans.iter().cloned());
+                push_prefixed(out, spans, indent, indent, base, width);
+            }
+        }
+        return;
+    }
+    let mut widths = natural;
+    let mut over = widths.iter().sum::<usize>().saturating_sub(room);
+    while over > 0 && let Some(widest) = widths.iter_mut().max() {
+        *widest -= 1;
+        over -= 1;
+    }
+    let start = Span::styled(head_fit(indent, indent_w), base);
+    for (n, row) in cells.iter().enumerate() {
+        let parts: Vec<Vec<Line<'static>>> = row.iter().zip(&widths).map(|(cell, w)| wrap_line(cell, *w)).collect();
+        for line in 0..parts.iter().map(Vec::len).max().unwrap_or(0) {
+            let mut spans = vec![start.clone()];
+            for (at, part) in parts.iter().enumerate() {
+                if at > 0 { spans.push(Span::styled(" │ ", theme::line())); }
+                let text = part.get(line).cloned().unwrap_or_default();
+                let gap = Span::styled(" ".repeat(widths[at].saturating_sub(text.width())), base);
+                let end = at + 1 == count;
+                match right.get(at) {
+                    Some(true) => { spans.push(gap); spans.extend(text.spans); }
+                    _ => { spans.extend(text.spans); if !end { spans.push(gap); } }
+                }
+            }
+            out.push(Line::from(spans));
+        }
+        if headed && n == 0 {
+            let rule = widths.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join("─┼─");
+            out.push(Line::from(vec![start.clone(), Span::styled(rule, theme::line())]));
+        }
+    }
 }
 
 fn push_prefixed(
@@ -329,5 +398,50 @@ mod tests {
         assert!(lines[0].spans.iter().any(|s| s.content.contains("Plan") && s.style.add_modifier.contains(Modifier::BOLD)));
         assert!(lines[2].spans.iter().any(|s| s.content == "bold" && s.style.add_modifier.contains(Modifier::BOLD)));
         assert!(lines[2].spans.iter().any(|s| s.content == "italics" && s.style.add_modifier.contains(Modifier::ITALIC)));
+    }
+
+    #[test]
+    fn the_columns_of_a_table_stand_below_each_other() {
+        let md = "Before\n| Feature | Nase PR | Od |\n|---|:---:|---:|\n| Poradie **stlpcov** | #407, #587, #779 | 0.6.0 |\n| `a\\|b` 表 | #1 | 10 |\n| kratky |\nAfter";
+        let show = |width| {
+            let lines = render(md, "  ", width, theme::plain());
+            assert!(lines.iter().all(|line| line.width() <= width), "{width}\n{}", plain_text(&lines));
+            plain_text(&lines).lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(show(80), "  Before
+  Feature         │ Nase PR          │    Od
+  ────────────────┼──────────────────┼──────
+  Poradie stlpcov │ #407, #587, #779 │ 0.6.0
+  a|b 表          │ #1               │    10
+  kratky          │                  │
+  After");
+        // Too wide: the widest columns break, and what belongs together stays in its column.
+        assert_eq!(show(34), "  Before
+  Feature     │ Nase PR    │    Od
+  ────────────┼────────────┼──────
+  Poradie     │ #407,      │ 0.6.0
+  stlpcov     │ #587, #779 │
+  a|b 表      │ #1         │    10
+  kratky      │            │
+  After");
+        // No room for columns: a list.
+        assert_eq!(show(24), "  Before
+  Feature: Poradie
+  stlpcov
+  Nase PR: #407, #587,
+  #779
+  Od: 0.6.0
+
+  Feature: a|b 表
+  Nase PR: #1
+  Od: 10
+
+  Feature: kratky
+  After");
+        for width in 4..60 { show(width); }
+        // One that is still being written, rows without a heading, and only a rule.
+        for (md, shown) in [("| a | bb |", "a │ bb"), ("| a | b |\n| ccc | d |", "a   │ b\nccc │ d"), ("|---|---|", ""), ("||", "")] {
+            assert_eq!(plain_text(&render(md, "", 40, theme::plain())), shown, "{md}");
+        }
     }
 }

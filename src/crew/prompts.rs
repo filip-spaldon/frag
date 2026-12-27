@@ -12,7 +12,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 /// Characters of the Coordinator's prompt; the jobs of the roles are cut to fit.
-const LEAD: usize = 1_600;
+const LEAD: usize = 1_700;
 /// Files outside git that a check is told, the newest ones.
 const FILES: usize = 20;
 /// Characters of the user's message in a job.
@@ -39,8 +39,9 @@ pub fn prompt(crew: &CrewDef, name: &str, role: &RoleDef) -> String {
 fn coordinator(crew: &CrewDef, role: &RoleDef) -> String {
     let text = |job: usize| {
         let mut text = format!("You are the Coordinator of a crew of agents: the user writes to you.\n{ONCE}\n{ACTS}\n\n\
-            Do small things yourself: a lookup, a command, an edit of a few lines. \
-            Give larger work to a role with crew_run, then end your turn.\n");
+            Do only small things yourself: a lookup, a few commands, an edit of a few lines. \
+            All else goes to a role with crew_run, then end your turn: new code, merge conflicts, changes in several files, long checks. \
+            If a small thing grows, hand the rest over with what you found.\n");
         let others = || crew.roles.iter().filter(|(name, _)| *name != COORDINATOR);
         if others().next().is_none() {
             text.push_str("This crew has no other roles, so do all of it yourself.\n");
@@ -165,7 +166,7 @@ mod tests {
 
     const ALL: &str = "Write to the user once, at the end, in the language of the user's message. No progress messages.";
     const LEADS: [&str; 2] = [
-        "Do small things yourself: a lookup, a command, an edit of a few lines. Give larger work to a role with crew_run, then end your turn.",
+        "Do only small things yourself: a lookup, a few commands, an edit of a few lines. All else goes to a role with crew_run, then end your turn: new code, merge conflicts, changes in several files, long checks. If a small thing grows, hand the rest over with what you found.",
         "Say plainly what was not done and why.",
     ];
     const DELEGATES: &str = "You may use your own subagents when it helps: independent searches, separate parts of a larger job, a second look. Choose their model by difficulty. Not for small jobs. You answer for their result.";
@@ -192,7 +193,7 @@ mod tests {
         for crew in [CrewDef::built_in(), largest()] {
             for (name, def) in &crew.roles {
                 let text = prompt(&crew, name, def);
-                let (most, sentences) = if name == COORDINATOR { (1_600, LEADS.to_vec()) } else { (900, vec![HONEST]) };
+                let (most, sentences) = if name == COORDINATOR { (1_700, LEADS.to_vec()) } else { (900, vec![HONEST]) };
                 assert!(text.chars().count() <= most, "{name}: {} characters", text.chars().count());
                 for sentence in [ALL, DELEGATES].into_iter().chain(sentences) {
                     assert_eq!(text.matches(sentence).count(), 1, "{name}: {sentence}\n{text}");

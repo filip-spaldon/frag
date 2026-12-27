@@ -2764,6 +2764,27 @@ mod tests {
     }
 
     #[test]
+    fn episodes_stay_known_while_the_shared_memory_is_away() {
+        let (_dir, paths, cfg, store) = test_env();
+        let episodes = paths.memory_episodes_dir();
+        fs::create_dir_all(&episodes).unwrap();
+        fs::write(episodes.join("e.md"), "---\nkind: episode\n---\n# One\n\ntext\n").unwrap();
+        index::sync(&store, &paths, &cfg).unwrap();
+        // Its drive is not there.
+        fs::remove_dir_all(paths.memory_dir()).unwrap();
+        std::os::unix::fs::symlink(paths.home.join("drive/memory"), paths.memory_dir()).unwrap();
+        index::sync(&store, &paths, &cfg).unwrap();
+        index::read_note(&store, &paths, &cfg, "episodes/e.md", false).unwrap();
+        sweep(&store, &paths, &cfg, false).unwrap();
+        // The home of another account is an agent's too.
+        let account = paths.home.join(".claude-work/data");
+        fs::create_dir_all(account.parent().unwrap()).unwrap();
+        fs::rename(&paths.data_dir, &account).unwrap();
+        std::os::unix::fs::symlink(&account, &paths.data_dir).unwrap();
+        assert!(index::private_episodes(&paths).is_none());
+    }
+
+    #[test]
     fn a_model_replaces_only_notes_it_was_shown() {
         let (_dir, paths, cfg, store) = test_env();
         let note = |rel: &str, text: &str| {

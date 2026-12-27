@@ -22,7 +22,7 @@ const ONE_HOP_DISCOUNT: f64 = 0.25;
 const ACCESS_LOG_HIT_LIMIT: usize = 5;
 const MAX_WALK_DEPTH: usize = 16;
 /// Raise it when the redactor finds more: the next sync then rebuilds every page.
-const REDACTION: u32 = 1;
+const REDACTION: u32 = 2;
 /// How often a note is read again when somebody else writes it at the same moment.
 const REWRITES: usize = 5;
 
@@ -333,7 +333,7 @@ fn sync_inner(
             continue;
         }
         let scrubber = scrubber.get_or_insert_with(|| privacy::Scrubber::new(&cfg.memory.redact_patterns));
-        to_upsert.push(parse_page(&file, &scrubber.redact(&raw).0, file_hash));
+        to_upsert.push(parse_page(&file, redact_doc(frontmatter::parse(&raw), scrubber), file_hash));
     }
 
     let to_remove: Vec<String> = existing
@@ -378,10 +378,12 @@ fn sync_inner(
 pub(crate) fn private_episodes(paths: &Paths) -> Option<PathBuf> {
     let root = paths.memory_episodes_dir().canonicalize().ok()?;
     let expected = paths.data_dir.canonicalize().ok()?.join("memory/episodes");
+    // A link to a drive that is away leads nowhere now, so not to the episodes either.
     let real = |path: &Path| crate::fs_safe::resolve_ancestors(path).ok();
-    let memory = real(&paths.memory_dir())?;
-    let homes = crate::model::AgentKind::ALL.map(|agent| real(paths.agent_root(agent)));
-    let foreign = root.starts_with(&memory) || memory.starts_with(&root) || homes.iter().flatten().any(|home| root.starts_with(home));
+    let memory = real(&paths.memory_dir());
+    let homes = crate::model::AgentKind::ALL.into_iter().flat_map(|agent| crate::homes::of_accounts(paths, agent));
+    let foreign = memory.as_ref().is_some_and(|memory| root.starts_with(memory) || memory.starts_with(&root))
+        || homes.chain([paths.home.join(".agents")]).filter_map(|home| real(&home)).any(|home| root.starts_with(home));
     (root == expected && !foreign).then_some(root)
 }
 
@@ -543,8 +545,18 @@ fn walk_dir_rec(
     }
 }
 
-fn parse_page(file: &DiscoveredFile, raw: &str, file_hash: String) -> ParsedPage {
-    let doc = frontmatter::parse(raw);
+/// Redacts the words of a note once its header is read: in the header a `[REDACTED]` would be a list. The id, the
+/// status and the times are what the index goes by and stay.
+fn redact_doc(mut doc: frontmatter::ParsedDoc, scrubber: &privacy::Scrubber) -> frontmatter::ParsedDoc {
+    let clean = |text: &mut String| *text = scrubber.redact(text).0;
+    let meta = &mut doc.meta;
+    [&mut meta.name, &mut meta.description, &mut meta.kind, &mut meta.scope, &mut meta.agent, &mut meta.author].into_iter().flatten().for_each(clean);
+    [&mut meta.projects, &mut meta.tags, &mut meta.topics, &mut doc.links].into_iter().flatten().for_each(clean);
+    clean(&mut doc.body);
+    doc
+}
+
+fn parse_page(file: &DiscoveredFile, doc: frontmatter::ParsedDoc, file_hash: String) -> ParsedPage {
     let meta = &doc.meta;
     let rel_path = file.rel_path.clone();
 
@@ -2136,7 +2148,7 @@ pub fn read_original(store: &Store, paths: &Paths, cfg: &Config, id_or_path: &st
     let abs_path = resolve_abs_path(paths, cfg, note.hit.tier, &note.hit.path);
     let raw = fs::read_to_string(&abs_path).with_context(|| format!("reading {}", abs_path.display()))?;
     let file = DiscoveredFile { rel_path: note.hit.path.clone(), abs_path, tier: note.hit.tier, mtime_ms: 0, size: 0 };
-    let page = parse_page(&file, &raw, String::new());
+    let page = parse_page(&file, frontmatter::parse(&raw), String::new());
     (note.hit.title, note.hit.description, note.body) = (page.title, page.description, page.body);
     (note.tags, note.topics) = (page.tags, page.topics);
     Ok(note)
@@ -2837,6 +2849,20 @@ mod tests {
         cfg.memory.redact_patterns.push("ACME-[0-9]+".into());
         sync(&store, &paths, &cfg).unwrap();
         assert!(!row().contains("ACME-1234"));
+    }
+
+    #[test]
+    fn a_secret_in_the_header_takes_nothing_else_along() {
+        let (_dir, paths, cfg, store) = test_env();
+        let token = "ghp_1234567890abcdefghij1234";
+        fs::write(paths.memory_dir().join("n.md"), format!(
+            "---\nid: my-id\nname: {token} of the build\ndescription: {token}\ntags: [a, {token}, b]\ntopics: [{token}, c]\nauthor: {token}\npinned: false\nstatus: archived\n---\nSee [[{token}]] and [[other]].\n")).unwrap();
+        sync(&store, &paths, &cfg).unwrap();
+        let note = read_note(&store, &paths, &cfg, "my-id", false).unwrap();
+        assert_eq!((note.hit.title.as_str(), note.hit.description.as_str()), ("[REDACTED] of the build", "[REDACTED]"));
+        assert_eq!((note.tags.join(","), note.topics.join(",")), ("[redacted],a,b".into(), "[redacted],c".into()));
+        assert_eq!((note.hit.pinned, note.hit.status.as_str()), (false, "archived"));
+        assert!(note.outgoing.contains(&"other".to_string()) && !format!("{note:?}").contains(token), "{note:?}");
     }
 
     #[test]

@@ -50,6 +50,8 @@ impl From<Verdict> for Decision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decided {
     Answered,
+    /// A yes that waits until the agent asks for it. `Answered` says that the agent has it; `PermissionCancelled` that it never gets it.
+    Later,
     /// The agent's own check decides now. `Runs` says that the call runs; `PermissionCancelled`, or a request of
     /// its own for the same call, that it does not.
     Left,
@@ -216,6 +218,8 @@ pub enum DriverEvent {
     Request { id: RequestId, request: OwnedRequest, escalated: bool },
     /// Nobody waits for an answer, or the yes the request got let nothing run.
     PermissionCancelled { id: RequestId },
+    /// The agent has now got the yes that had to wait for it (`Decided::Later`).
+    Answered { id: RequestId },
     /// The agent's own check let the call run that was left to it.
     Runs { id: RequestId },
     Refused { what: String, reason: String },

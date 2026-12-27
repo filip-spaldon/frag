@@ -586,7 +586,7 @@ impl Runner {
             // What ran and how it ended counts also when frag had not come to that yet.
             live.read_ahead();
             let told: Vec<_> = std::mem::take(&mut live.events).into_iter()
-                .filter(|event| matches!(event, DriverEvent::Runs { .. } | DriverEvent::TaskFinished { .. } | DriverEvent::CommandEnd { .. })).collect();
+                .filter(|event| matches!(event, DriverEvent::Answered { .. } | DriverEvent::Runs { .. } | DriverEvent::TaskFinished { .. } | DriverEvent::CommandEnd { .. })).collect();
             let process = live.process.take();
             let unused = process.as_ref().is_some_and(|process| process.unused && process.alternate_job.is_none());
             let ended = process.map_or(Ok(()), |process| process.driver.shutdown());

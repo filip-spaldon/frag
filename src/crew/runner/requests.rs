@@ -94,9 +94,13 @@ pub(super) struct Open {
     card: Option<i64>,
     /// What a yes for the crew allowed when the card was shown.
     grants: Vec<Grant>,
+    /// The yes to it, while the agent has not got that. Nothing counts before.
+    told: Option<Told>,
     /// The judge has it. Without that and a card the agent gets its answer just now.
     weighing: Option<Weighing>,
 }
+
+struct Told { answer: Option<Answer>, paths: Vec<PathBuf> }
 
 /// A request that the agent's own check decides, with the paths it names. Nothing of it counts before it runs.
 pub(super) struct Left {
@@ -359,7 +363,7 @@ impl Runner {
         }
         let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: shown, lasting, summary: None })?;
         if let OwnedKind::Command(line) = &request.kind { self.explain(card, line, &request.cwd)?; }
-        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card), grants, weighing: None }); }
+        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card), grants, told: None, weighing: None }); }
         Ok(())
     }
 
@@ -404,7 +408,7 @@ impl Runner {
             return self.deny(role, &id, &request, &format!("{why}, and it is too long to be checked; use smaller steps"), words.messages);
         };
         let (weighing, think) = judge::weigh(&self.judge, prompt, words, why, care);
-        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.clone(), Open { request, escalated, card: None, grants: Vec::new(), weighing: Some(weighing) }); }
+        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.clone(), Open { request, escalated, card: None, grants: Vec::new(), told: None, weighing: Some(weighing) }); }
         self.after_commit(move |_| { aside(think); Ok(()) })?;
         if waits { self.answer_agent(role, id, agents::Decision::Ask) } else { Ok(()) }
     }
@@ -511,25 +515,41 @@ impl Runner {
                     if let Some(turn) = &mut this.live(&role).turn { turn.left.insert(id, Left { request, paths }); }
                     Ok(())
                 }
-                (Ok(Decided::Answered), _) => {
-                    if let Some(turn) = &mut this.live(&role).turn && let Some(text) = turn.let_through.remove(&id) {
-                        turn.denied_in_a_row = 0;
-                        turn.foreign.extend(policy::foreign_code(&request));
-                        let turn = this.turn_id(&role);
-                        this.event(Entry::new(Kind::Settled, &text).role(&role).parent(turn))?;
-                    }
-                    if answer.is_some() && let Some(turn) = &mut this.live(&role).turn { turn.foreign.extend(policy::foreign_code(&request)); }
-                    this.approved(&role, &id, &request, paths)?;
-                    let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
-                    if let Some(Answer { scope: Scope::Crew, grants, .. }) = &answer {
-                        // Each use of a stored one comes through `grants` too, so none counts where each edit is a question.
-                        let (agent, grants) = (this.agent(&role), grants.clone());
-                        this.runtime.grants.entry(role.clone()).or_default().entry(agent).or_default().extend(grants);
-                    }
-                    this.end_request(&role, &id, answer.as_ref(), if lasting { "allowed until the crew ends" } else { "allowed once" }, &Ok(()))
+                (Ok(Decided::Later), _) => {
+                    let Some(turn) = &mut this.live(&role).turn else { return Ok(()) };
+                    let open = turn.requests.entry(id).or_insert_with(|| Open { request, escalated: false, card: None, grants: Vec::new(), told: None, weighing: None });
+                    open.told = Some(Told { answer, paths });
+                    Ok(())
                 }
+                (Ok(Decided::Answered), _) => this.has_yes(&role, &id, &request, paths, answer),
             })
         })
+    }
+
+    /// The agent has got the yes that waited for it.
+    pub(super) fn delivered(&mut self, role: &str, id: &str) -> Result<()> {
+        let open = self.live(role).turn.as_mut().and_then(|turn| turn.requests.get_mut(id));
+        let Some((request, Told { answer, paths })) = open.and_then(|open| Some((open.request.clone(), open.told.take()?))) else { return Ok(()) };
+        self.has_yes(role, id, &request, paths, answer)
+    }
+
+    /// Writes what a yes means, once the agent has it.
+    fn has_yes(&mut self, role: &str, id: &str, request: &OwnedRequest, paths: Vec<PathBuf>, answer: Option<Answer>) -> Result<()> {
+        if let Some(turn) = &mut self.live(role).turn && let Some(text) = turn.let_through.remove(id) {
+            turn.denied_in_a_row = 0;
+            turn.foreign.extend(policy::foreign_code(request));
+            let turn = self.turn_id(role);
+            self.event(Entry::new(Kind::Settled, &text).role(role).parent(turn))?;
+        }
+        if answer.is_some() && let Some(turn) = &mut self.live(role).turn { turn.foreign.extend(policy::foreign_code(request)); }
+        self.approved(role, id, request, paths)?;
+        let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
+        if let Some(Answer { scope: Scope::Crew, grants, .. }) = &answer {
+            // Each use of a stored one comes through `grants` too, so none counts where each edit is a question.
+            let (agent, grants) = (self.agent(role), grants.clone());
+            self.runtime.grants.entry(role.to_owned()).or_default().entry(agent).or_default().extend(grants);
+        }
+        self.end_request(role, id, answer.as_ref(), if lasting { "allowed until the crew ends" } else { "allowed once" }, &Ok(()))
     }
 
     /// What follows from a yes, once for each call.
@@ -627,7 +647,7 @@ impl Runner {
         if let Some(card) = open.card {
             self.settle(card, None, &format!("withdrawn: {reason}"))?;
         }
-        Ok(())
+        self.not_delivered(open, reason)
     }
 
     /// Asks the user.
@@ -653,7 +673,16 @@ impl Runner {
     }
 
     /// Nobody waits for this answer any more.
-    pub(super) fn withdraw(&self, open: &Open) -> Result<()> { open.card.map_or(Ok(()), |card| self.settle(card, None, "withdrawn")) }
+    pub(super) fn withdraw(&self, open: &Open) -> Result<()> {
+        if let Some(card) = open.card { self.settle(card, None, "withdrawn")?; }
+        self.not_delivered(open, "the agent does not wait for it any more")
+    }
+
+    /// Ends the command of an answer that waited for the agent and never came to it.
+    fn not_delivered(&self, open: &Open, why: &str) -> Result<()> {
+        let command = open.told.as_ref().and_then(|told| told.answer.as_ref()?.command);
+        command.map_or(Ok(()), |command| db::finish(&self.store.conn, command, &Err(anyhow!("no answer was possible: {why}"))))
+    }
 
     /// The user's answer to a card.
     pub(super) fn answer(&mut self, card: i64, decision: Decision, scope: Scope) -> Result<()> {
@@ -689,7 +718,7 @@ impl Runner {
     fn permit(&mut self, role: &str, card: i64, decision: Decision, scope: Scope) -> Result<()> {
         let stopped = self.flow.stopped();
         let turn = self.live(role).turn.as_ref().filter(|turn| turn.item == Some(Item::Own) || !stopped);
-        let found = turn.and_then(|turn| turn.requests.iter().find(|(_, open)| open.card == Some(card)));
+        let found = turn.and_then(|turn| turn.requests.iter().find(|(_, open)| open.card == Some(card) && open.told.is_none()));
         let (id, request, escalated, grants) = found.map(|(id, open)| (id.clone(), open.request.clone(), open.escalated, open.grants.clone()))
             .with_context(|| format!("no open question {card}"))?;
         ensure!(!self.taken_back(role, &id), "no open question {card}");

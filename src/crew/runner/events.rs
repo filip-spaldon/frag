@@ -200,6 +200,7 @@ impl Runner {
                     }
                 }
             }
+            DriverEvent::Answered { id } => self.delivered(role, &id)?,
             DriverEvent::Runs { id } => {
                 if let Some(left) = self.live(role).turn.as_mut().and_then(|turn| turn.left.remove(&id)) {
                     self.approved(role, &id, &left.request, left.paths)?;

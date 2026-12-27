@@ -57,6 +57,8 @@ pub struct World {
     pub agent_card: bool,
     /// The agent has no way to take a yes.
     pub no_yes: bool,
+    /// A yes waits for a request that follows. Then the agent has it (true), or the call was changed and it never gets it.
+    pub later: Option<bool>,
     /// What the tools of the crew answered.
     pub replies: Vec<Result<String, String>>,
     /// The roles whose process runs.
@@ -178,10 +180,10 @@ impl Driver for MockDriver {
 
     fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
         ensure!(self.pending.as_ref().is_some_and(|(pending, _)| pending == id), "no open request {id}");
-        let (agent_card, no_yes) = {
+        let (agent_card, no_yes, later) = {
             let mut world = self.agents.world();
             world.decisions.push(decision.clone());
-            (world.agent_card, world.no_yes)
+            (world.agent_card, world.no_yes, world.later)
         };
         if decision == Decision::Ask || decision == Decision::Agent && (self.agent == AgentKind::Agy || agent_card) { return Ok(Decided::Card); }
         let (_, then) = self.pending.take().context("mock request disappeared")?;
@@ -194,6 +196,10 @@ impl Driver for MockDriver {
             self.steps.push_front(Step::Event(DriverEvent::Refused { what: id.clone(), reason }));
         } else {
             for step in then.into_iter().rev() { self.steps.push_front(step); }
+            if let Some(gets) = later {
+                self.steps.push_front(Step::Event(if gets { DriverEvent::Answered { id: id.clone() } } else { DriverEvent::PermissionCancelled { id: id.clone() } }));
+                return Ok(Decided::Later);
+            }
         }
         Ok(Decided::Answered)
     }

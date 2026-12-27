@@ -443,7 +443,7 @@ fn hook_error_asks() {
     wait(&mut driver);
     driver.late_hooks().unwrap();
     assert_eq!(hook_answer(&mut driver, "late"), "ask");
-    assert_eq!(driver.decide(&"late".into(), Decision::Allow).unwrap(), Decided::Answered);
+    assert_eq!(driver.decide(&"late".into(), Decision::Allow).unwrap(), Decided::Later);
     assert!(driver.decide(&"late".into(), Decision::Allow).is_err());
     driver.frame(&permission_request("permission", &late)).unwrap();
     assert_eq!(sent(&mut driver)["response"], json!({"behavior":"allow","updatedInput":{"command":"cargo test"}}));
@@ -492,6 +492,46 @@ fn a_card_belongs_to_one_call_as_the_user_saw_it() {
     driver.frame(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call-1","is_error":true,"content":"no"}]}})).unwrap();
     assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::PermissionCancelled { id } if id == "changed")));
     assert!(driver.pending.is_empty());
+}
+
+/// The answer of the user can come before the request it is for.
+#[test]
+fn an_early_yes_counts_once_claude_has_it() {
+    let hook = frames(HOOKS).nth(3).unwrap();
+    let early = |decision: Decision| {
+        let mut driver = echo();
+        driver.frame(&hook).unwrap();
+        assert_eq!(decide(&mut driver, Mode::Ask), Decided::Card);
+        assert_eq!(hook_answer(&mut driver, "hook-4"), "ask");
+        driver.events.clear();
+        let decided = driver.decide(&"hook-4".into(), decision).unwrap();
+        (driver, decided)
+    };
+    let gone = |driver: &ClaudeDriver| driver.events.iter().any(|event| matches!(event, DriverEvent::PermissionCancelled { id } if id == "hook-4"));
+    let has = |driver: &ClaudeDriver| driver.events.iter().any(|event| matches!(event, DriverEvent::Answered { id } if id == "hook-4"));
+    let (mut driver, decided) = early(Decision::Allow);
+    assert_eq!(decided, Decided::Later);
+    assert!(driver.events.is_empty(), "{:?}", driver.events);
+    driver.frame(&permission_request("same", &hook)).unwrap();
+    assert_eq!(sent(&mut driver)["response"]["behavior"], "allow");
+    assert!(has(&driver) && !gone(&driver), "{:?}", driver.events);
+    // Another hook changed the call, the call ended, or the user stopped the turn.
+    let (mut driver, _) = early(Decision::Allow);
+    let mut changed = permission_request("changed", &hook);
+    changed["request"]["input"] = json!({"text":"other"});
+    driver.frame(&changed).unwrap();
+    assert!(gone(&driver) && !has(&driver), "{:?}", driver.events);
+    let (mut driver, _) = early(Decision::Allow);
+    let call = hook["request"]["input"]["tool_use_id"].clone();
+    driver.frame(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":call,"is_error":true,"content":"no"}]}})).unwrap();
+    assert!(gone(&driver) && !has(&driver), "{:?}", driver.events);
+    // A no takes back a yes that is still on its way, but not the other way round.
+    let (mut driver, _) = early(Decision::Allow);
+    assert_eq!(driver.decide(&"hook-4".into(), Decision::Deny { reason: "plan".into() }).unwrap(), Decided::Answered);
+    assert!(driver.decide(&"hook-4".into(), Decision::Allow).is_err());
+    driver.frame(&permission_request("same", &hook)).unwrap();
+    assert_eq!(sent(&mut driver)["response"]["behavior"], "deny");
+    assert!(!has(&driver) && !gone(&driver), "{:?}", driver.events);
 }
 
 #[test]

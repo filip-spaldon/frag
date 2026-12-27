@@ -836,6 +836,28 @@ fn a_ruling_that_the_agent_does_not_get_is_not_in_the_log() {
     assert!(!crew.texts(Kind::Settled).iter().any(|text| text.contains("allowed")), "{:?}", crew.texts(Kind::Settled));
 }
 
+/// Claude can take a yes before it asks for it. If the call is another one by then, the user said yes to nothing.
+#[test]
+fn a_yes_for_the_crew_counts_once_the_agent_has_it() {
+    for gets in [true, false] {
+        let mut crew = Crew::with(crew_without_checks(Mode::Edits));
+        crew.agents.world().later = Some(gets);
+        crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![Step::Wait]), done("ok")]);
+        assert_eq!(crew.say("go"), State::NeedsYou);
+        let request = crew.card().0;
+        let sent = db::send(&crew.store.conn, &crew.session, &Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew }).unwrap();
+        let runner = crew.runner.as_mut().unwrap();
+        for _ in 0..20 { runner.step().unwrap(); }
+        assert_eq!(runner.runtime.grants.is_empty(), !gets);
+        assert!(runner.live(COORDINATOR).turn.as_ref().unwrap().requests.is_empty());
+        assert_eq!(runner.live(COORDINATOR).commands.len(), usize::from(gets));
+        let fate = db::fate(&crew.store.conn, sent).unwrap();
+        assert!(if gets { matches!(fate, db::Fate::Applied) } else { matches!(fate, db::Fate::Refused(_)) }, "{gets}");
+        assert!(crew.cards().is_empty());
+        assert_eq!(crew.texts(Kind::Settled).last().unwrap(), if gets { "allowed until the crew ends" } else { "withdrawn" });
+    }
+}
+
 /// A role that is refused finds another way. If it does not, the user is asked.
 #[test]
 fn after_three_refusals_the_user_is_asked() {

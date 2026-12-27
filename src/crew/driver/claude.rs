@@ -258,7 +258,7 @@ impl ClaudeDriver {
     /// Drops a request that Claude no longer waits for.
     fn withdraw(&mut self, id: &str) {
         let Some(pending) = self.pending.remove(id) else { return };
-        if !matches!(pending.reply, Reply::Decided(_)) {
+        if !matches!(pending.reply, Reply::Decided(Some(_))) {
             self.events.push_back(DriverEvent::PermissionCancelled { id: id.into() });
         }
     }
@@ -509,7 +509,13 @@ impl ClaudeDriver {
             if let Some(pending) = self.pending.get_mut(&card).filter(|pending| pending.call == call) {
                 let Reply::Decided(refusal) = std::mem::replace(&mut pending.reply, reply) else { return Ok(()) };
                 let Some(pending) = self.pending.remove(&card) else { return Ok(()) };
-                return self.answer(&card, &pending, refusal.as_deref());
+                self.answer(&card, &pending, refusal.as_deref())?;
+                // Only now the runner may count on the yes.
+                if refusal.is_none() {
+                    self.pass(tool, &card, false);
+                    self.events.push_back(DriverEvent::Answered { id: card });
+                }
+                return Ok(());
             }
             self.withdraw(&card);
         }
@@ -865,7 +871,7 @@ impl Driver for ClaudeDriver {
         // Claude ends the turn only after its requests are answered, also those still to come.
         while let Some((id, pending)) = self.pending.pop_first() {
             self.answer(&id, &pending, Some(STOPPED))?;
-            if !matches!(pending.reply, Reply::Decided(_)) {
+            if !matches!(pending.reply, Reply::Decided(Some(_))) {
                 self.events.push_back(DriverEvent::PermissionCancelled { id });
             }
         }
@@ -875,7 +881,11 @@ impl Driver for ClaudeDriver {
     }
 
     fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
-        let answered = self.pending.get(id).is_none_or(|pending| matches!(pending.reply, Reply::Decided(_)));
+        // A no can still take back a yes that Claude has not got.
+        let answered = self.pending.get(id).is_none_or(|pending| match &pending.reply {
+            Reply::Decided(refusal) => refusal.is_some() || !matches!(decision, Decision::Deny { .. }),
+            _ => false,
+        });
         ensure!(!answered, "unknown or answered Claude request");
         let mut pending = self.pending.remove(id).context("unknown Claude request")?;
         let impossible = matches!((&decision, &pending.reply), (Decision::Allow, Reply::Unsupported));
@@ -899,13 +909,17 @@ impl Driver for ClaudeDriver {
             (Decision::Deny { reason }, _) => Some(reason.clone()),
         };
         self.answer(id, &pending, refusal.as_deref())?;
+        let early = matches!(pending.reply, Reply::Following | Reply::Decided(_));
         match refusal.clone() {
             Some(reason) => self.events.push_back(DriverEvent::Refused { what: pending.what.clone(), reason }),
+            None if early => {}
             None => self.pass(&pending.call.id, id, false),
         }
-        if matches!(pending.reply, Reply::Following) {
+        if early {
+            let yes = refusal.is_none();
             pending.reply = Reply::Decided(refusal);
             self.pending.insert(id.clone(), pending);
+            if yes { return Ok(Decided::Later); }
         }
         Ok(if impossible { Decided::Refused } else { Decided::Answered })
     }

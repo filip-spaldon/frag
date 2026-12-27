@@ -287,15 +287,18 @@ impl Runner {
             self.count_yes_once();
         }
         self.def.mode = mode;
-        // Closing the last permission can start a Codex continuation immediately.
-        self.after_commit(move |this| this.apply_mode(mode))?;
-        self.withdraw_forbidden_permissions()
+        // Codex can go on as soon as its last permission is closed, so it gets the mode first. The others first lose
+        // what they may not do any more: Claude can fetch a yes while it takes the mode, and Agy's process can end with it.
+        self.after_commit(move |this| this.apply_mode(mode, true))?;
+        self.withdraw_forbidden_permissions()?;
+        self.after_commit(move |this| this.apply_mode(mode, false))
     }
 
-    fn apply_mode(&mut self, mode: Mode) -> Result<()> {
+    /// Gives the mode to the running agents: to Codex, or to all others.
+    fn apply_mode(&mut self, mode: Mode, codex: bool) -> Result<()> {
         let (mut later, mut cut) = (Vec::new(), Vec::new());
         for (role, live) in &mut self.roles {
-            let Some(process) = &mut live.process else { continue };
+            let Some(process) = live.process.as_mut().filter(|process| (process.agent == AgentKind::Codex) == codex) else { continue };
             // A process that does not take the mode has to start with it.
             let applied = process.driver.set_mode(mode).unwrap_or(Applied::Restart);
             live.restart |= applied == Applied::Restart;

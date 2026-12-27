@@ -193,10 +193,12 @@ fn goes_on(state: State) -> bool { matches!(state, State::Works | State::Waits |
 
 /// Gives a crew a command and waits until it is done. One that a process had taken is never given to the next.
 pub(super) fn taken(store: &Store, crews: &Crews, session: &str, command: &Command) -> Result<()> {
-    let mut id = match crews.tell(session, command) {
-        Ok(id) => id,
-        Err(error) => return if crews.ended(session, command)? { Ok(()) } else { Err(error) },
+    // A crew that ends meanwhile needs no stop.
+    let sent = |id: Result<i64>| match id {
+        Err(_) if crews.ended(session, command)? => Ok(None),
+        id => id.map(Some),
     };
+    let Some(mut id) = sent(crews.tell(session, command))? else { return Ok(()) };
     loop {
         let runs = crews.runs(session);
         match db::fate(&store.conn, id)? {
@@ -205,11 +207,12 @@ pub(super) fn taken(store: &Store, crews: &Crews, session: &str, command: &Comma
             Fate::UnknownOutcome => bail!("the crew's process ended while it did this; unknown outcome"),
             Fate::Cancelled => bail!(NOT_DONE),
             Fate::Taken => ensure!(runs, "the crew's process ended while it did this; unknown outcome"),
-            Fate::Waits if crews.ended(session, command)? => {
-                db::cancel(&store.conn, id)?;
-                return Ok(());
-            }
-            Fate::Waits => id = crews.again(session, id, command)?,
+            // Unless it was taken just now: then its answer counts.
+            Fate::Waits if crews.ended(session, command)? && db::cancel(&store.conn, id)? => return Ok(()),
+            Fate::Waits => match sent(crews.again(session, id, command))? {
+                Some(now) => id = now,
+                None => return Ok(()),
+            },
         }
         std::thread::sleep(PAUSE);
     }

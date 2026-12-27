@@ -922,6 +922,13 @@ pub(super) struct Parts {
     pub splits: HashSet<usize>,
 }
 
+impl Parts {
+    /// The words that a program gets: those behind `<` and `>` are for the shell.
+    pub fn own(&self, at: usize) -> Vec<&Word> {
+        self.commands[at].iter().enumerate().filter(|(n, _)| !self.redirects.contains_key(&(at, *n))).map(|(_, word)| word).collect()
+    }
+}
+
 /// The words of the command that is being read.
 #[derive(Default)]
 struct Open { splits: bool, words: Vec<Word>, word: Option<Word>, heres: Vec<Here>, redirect: Option<Redirect>, redirects: Vec<(usize, Redirect)> }
@@ -1321,9 +1328,13 @@ impl Shell<'_> {
     fn end(&mut self, open: &mut Open) {
         self.close(open);
         let words = std::mem::take(&mut open.words);
-        let at = words.iter().position(|word| !begins_command(&word[0]));
-        let mut words = words.into_iter().skip(at.unwrap_or(0)).collect::<Vec<_>>();
-        let mut redirects = std::mem::take(&mut open.redirects).into_iter().filter_map(|(word, redirect)| Some((word.checked_sub(at.unwrap_or(0))?, redirect))).collect::<Vec<_>>();
+        let mut redirects = std::mem::take(&mut open.redirects);
+        let is_file = |redirects: &[(usize, Redirect)], at: usize| redirects.iter().any(|(word, _)| *word == at);
+        // `>if ls`: a file may have the name of a keyword, and one before the program is still written.
+        let start = words.iter().enumerate().position(|(at, word)| !is_file(&redirects, at) && !begins_command(&word[0])).unwrap_or(0);
+        let kept = (0..words.len()).filter(|at| *at >= start || is_file(&redirects, *at)).collect::<Vec<_>>();
+        for (word, _) in &mut redirects { *word = kept.partition_point(|at| at < word); }
+        let mut words = words.into_iter().enumerate().filter(|(at, _)| kept.binary_search(at).is_ok()).map(|(_, word)| word).collect::<Vec<_>>();
         if self.marks {
             // `2>x cat a` is `cat a 2>x`: the program comes first.
             let mut places = redirects.iter().map(|(word, _)| *word).peekable();
@@ -1394,8 +1405,8 @@ impl Shell<'_> {
         for depth in 1.. {
             let new = &self.commands[seen..];
             let shell = |words: &Vec<Word>| words.iter().flatten().any(|word| is_shell(word));
-            // `echo bash 'sudo ls'` only prints that.
-            let prints = |words: &Vec<Word>| self.marks && words.first().is_some_and(|word| word.iter().all(|word| matches!(word.as_str(), "echo" | "printf")));
+            // `echo bash 'sudo ls'` only prints that, and `grep bash 'sudo ls'` looks for it.
+            let prints = |words: &Vec<Word>| self.marks && words.first().is_some_and(|word| word.iter().all(|word| matches!(word.as_str(), "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg")));
             let run = |words: &&Vec<Word>| !prints(words) && (shell(words) || words.iter().flatten().any(|word| matches!(base(word), "watch" | "script"))
                 || words.iter().take(1).flatten().any(|word| matches!(word.as_str(), "eval" | "trap")));
             // With `-c` a shell reads no file and no text.

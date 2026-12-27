@@ -43,7 +43,9 @@ impl Runner {
             let untaken = turn.requests.values().filter(|open| open.is_answered()).count();
             let waits = turn.requests.len() > untaken || turn.tools.len() > untaken;
             turn.silent = if called || waits || agy_command { 0 } else { turn.silent + passed };
-            if turn.silent >= SILENT { quiet = Some(role.clone()); }
+            // Beside other tools, too: an agent fetches a yes at once or never.
+            let lost = turn.requests.values_mut().map(|open| open.waits(passed)).max().is_some_and(|waited| waited >= SILENT);
+            if turn.silent >= SILENT || lost { quiet = Some(role.clone()); }
         }
         let Some(role) = quiet else { return Ok(!due.is_empty()) };
         self.pause()?;

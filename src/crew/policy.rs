@@ -5028,13 +5028,35 @@ mod tests {
 
     #[test]
     fn a_redirect_hides_no_program() {
-        for text in ["2>x sudo -V", "</dev/null sudo ls", ">x sudo ls", "&>x sudo ls", ">>x 2>&1 sudo ls", "<<<x sudo ls", "2>&1 sudo ls", "env 2>x sudo ls", "bash 2>x -c 'sudo ls'", "echo 'sudo ls' | sh 2>/dev/null", "if <x sudo ls; then ls; fi", "timeout <x 5 sudo ls"] {
+        for text in ["2>x sudo -V", "</dev/null sudo ls", ">x sudo ls", "&>x sudo ls", ">>x 2>&1 sudo ls", "<<<x sudo ls", "2>&1 sudo ls", "env 2>x sudo ls", "bash 2>x -c 'sudo ls'", "echo 'sudo ls' | sh 2>/dev/null", "if <x sudo ls; then ls; fi", "timeout <x 5 sudo ls", ">if sudo ls", "if >then sudo ls; then ls; fi"] {
             assert!(starts_root(text), "{text}");
         }
-        for text in ["ls > sudo", "env > sudo", "ls 2> sudo", "cat < su", "cat <<< 'sudo ls'", ">sudo echo x", "echo bash 'sudo -V'", "printf '%s\n' sh 'sudo ls'", "echo bash -c 'sudo ls'"] {
+        for text in ["ls > sudo", "env > sudo", "ls 2> sudo", "cat < su", "cat <<< 'sudo ls'", ">sudo echo x", "echo bash 'sudo -V'", "printf '%s\n' sh 'sudo ls'", "echo bash -c 'sudo ls'", "grep bash 'sudo -V'", "rg -n sh 'sudo ls'"] {
             assert!(!starts_root(text), "{text}");
         }
         for text in ["echo x; bash 'sudo ls'", "echo $(bash -c 'sudo ls')", "echo bash 'sudo ls'; bash -c 'sudo ls'", "echo x > >(sh -c 'sudo ls')", "echo \"bash -c 'sudo ls'\" | sh", "echo sh -c \"'sudo ls'\" | sh"] { assert!(starts_root(text), "{text}"); }
+    }
+
+    /// The word behind `<`, `<<<` or `>` is no option of the program, and one with the name of a keyword is still a file.
+    #[test]
+    fn the_word_of_a_redirect_is_none_of_the_program() {
+        let (_dir, home, app, closed) = work();
+        with_logins(&home, &app);
+        fs::write(app.join("-l"), "x\n").unwrap();
+        let auto = |line: &str| only_shows(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        let ask = |line: &str| decide_request(Mode::Ask, Access::Write, true, &Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        let mut wrong = Vec::new();
+        for line in ["grep . .env <<< -q", "grep . .env <<< -l", "rg . .env <<< -q", "diff .env /dev/null <<< -q", "grep . .env < -l", "grep . <<< -q < .env", "grep . < .env <<< -c", "cat < .env", "echo $(<.env)", "cat < $(echo .env)", "git diff -- .env <<< --stat"] {
+            if auto(line) { wrong.push(format!("auto: {line}")); }
+            if ask(line) == Verdict::Allow { wrong.push(format!("ask: {line}")); }
+        }
+        for line in [">if echo hello", ">do echo x", ">! echo x", ">then ls", "if >x ls; then ls; fi", "while >x ls; do ls; done", "if ls; then >else echo x; fi", "cat < /dev/tcp/example.com/80"] {
+            if auto(line) { wrong.push(format!("writes: {line}")); }
+        }
+        for line in ["crontab -l </dev/null", "cat --version </dev/null", "grep -c x < a.txt", "wc -l < a.txt", "if ls >/dev/null; then ls; fi", "cat <<< hello", "2>/dev/null ls", "grep -c x .env"] {
+            if !auto(line) { wrong.push(format!("not free: {line}")); }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

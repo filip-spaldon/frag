@@ -520,18 +520,22 @@ fn only_a_silent_turn_is_a_stall() {
 /// A question that waits for the user is no silence of the agent. A yes that the agent does not fetch is one.
 #[test]
 fn an_agent_that_does_not_take_its_yes_is_silent() {
-    let tool = Step::Event(DriverEvent::ToolStart { id: "1".into(), name: "Bash".into(), summary: "cargo install x".into() });
-    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
-    (crew.agents.world().later, crew.agents.world().untaken) = (Some(true), true);
-    crew.agents.turn(COORDINATOR, [tool, Step::Ask(command("cargo install x"), vec![Step::Wait])]);
-    assert_eq!(crew.say("install it"), State::NeedsYou);
-    for _ in 0..20 { crew.pass(MINUTE); assert_eq!(crew.run(), State::NeedsYou); }
-    let request = crew.card().0;
-    db::send(&crew.store.conn, &crew.session, &Command::Decide { request, decision: Decision::Allow, scope: Scope::Once }).unwrap();
-    assert_eq!(crew.run(), State::Works);
-    let rests: Vec<State> = (0..10).map(|_| { crew.pass(MINUTE); crew.run() }).collect();
-    assert_eq!((rests[7], rests[9]), (State::Works, State::Paused));
-    assert_eq!(crew.texts(Kind::Settled), ["withdrawn"]);
+    let tool = |id: &str, name: &str| Step::Event(DriverEvent::ToolStart { id: id.into(), name: name.into(), summary: "cargo install x".into() });
+    // Also beside another tool, such as the subagent that asked.
+    for subagent in [false, true] {
+        let mut crew = Crew::with(crew_without_checks(Mode::Edits));
+        (crew.agents.world().later, crew.agents.world().untaken) = (Some(true), true);
+        let first = if subagent { tool("0", "Agent") } else { say("I install it.") };
+        crew.agents.turn(COORDINATOR, [first, tool("1", "Bash"), Step::Ask(command("cargo install x"), vec![Step::Wait])]);
+        assert_eq!(crew.say("install it"), State::NeedsYou);
+        for _ in 0..20 { crew.pass(MINUTE); assert_eq!(crew.run(), State::NeedsYou); }
+        let request = crew.card().0;
+        db::send(&crew.store.conn, &crew.session, &Command::Decide { request, decision: Decision::Allow, scope: Scope::Once }).unwrap();
+        assert_eq!(crew.run(), State::Works);
+        let rests: Vec<State> = (0..11).map(|_| { crew.pass(MINUTE); crew.run() }).collect();
+        assert_eq!((rests[7], rests[10]), (State::Works, State::Paused), "{subagent}");
+        assert_eq!(crew.texts(Kind::Settled), ["withdrawn"]);
+    }
 }
 
 #[test]

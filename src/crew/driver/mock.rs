@@ -63,6 +63,8 @@ pub struct World {
     pub untaken: bool,
     /// Antigravity does not take a new mode in the middle of a turn.
     pub keeps_mode: bool,
+    /// How many decisions each running role had got when it was told a new mode.
+    pub modes: Vec<(String, usize)>,
     /// What the tools of the crew answered.
     pub replies: Vec<Result<String, String>>,
     /// The roles whose process runs.
@@ -208,6 +210,11 @@ impl Driver for MockDriver {
     }
 
     fn set_mode(&mut self, _: Mode) -> Result<Applied> {
+        {
+            let mut world = self.agents.world();
+            let decided = world.decisions.len();
+            world.modes.push((self.caller.role.clone(), decided));
+        }
         if self.agent == AgentKind::Agy && self.active && self.agents.world().keeps_mode { return Ok(Applied::Cut); }
         Ok(match self.agent { AgentKind::Claude => Applied::Now, AgentKind::Codex => Applied::NextTurn, AgentKind::Agy => Applied::Restart })
     }

@@ -720,6 +720,44 @@ fn a_refused_turn_goes_on_in_the_process_of_the_new_mode() {
     assert_eq!(started, [(Mode::Auto, false), (Mode::Ask, true)]);
 }
 
+/// Claude can fetch a yes while it takes a mode, so that is taken back first. Codex can go on once nothing waits, so it gets the mode first.
+#[test]
+fn a_yes_is_taken_back_before_the_mode_but_for_codex() {
+    for (agent, decided) in [(AgentKind::Claude, 2), (AgentKind::Codex, 1)] {
+        let mut def = crew_without_checks(Mode::Edits);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        (crew.agents.world().later, crew.agents.world().untaken) = (Some(true), true);
+        crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![Step::Wait])]);
+        assert_eq!(crew.say("go"), State::NeedsYou);
+        let before = crew.agents.world().decisions.len();
+        let request = crew.card().0;
+        for command in [Command::Decide { request, decision: Decision::Allow, scope: Scope::Once }, Command::Mode(Mode::Plan)] {
+            db::send(&crew.store.conn, &crew.session, &command).unwrap();
+        }
+        crew.run();
+        let world = crew.agents.world();
+        assert!(matches!(world.decisions.last(), Some(agents::Decision::Deny { .. })));
+        assert_eq!(world.modes, [(COORDINATOR.to_owned(), before + decided)], "{agent:?}");
+    }
+}
+
+/// The question of a process that ends with its mode is taken back without an error.
+#[test]
+fn a_question_ends_quietly_with_the_process_that_keeps_its_mode() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut("executor").unwrap().agent = AgentKind::Agy;
+    let mut crew = Crew::with(def);
+    crew.agents.world().keeps_mode = true;
+    crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+    crew.agents.turn("executor", [Step::Ask(command("cargo install x"), vec![Step::Wait])]);
+    crew.agents.turn("executor", [report("done", "Planned it."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    assert_eq!(crew.say("do it"), State::NeedsYou);
+    assert_eq!(crew.tell(Command::Mode(Mode::Plan)), State::Idle);
+    assert!(crew.texts(Kind::Error).is_empty(), "{:?}", crew.texts(Kind::Error));
+}
+
 /// In its own auto Antigravity asks about little, so a turn that does not leave it ends at once, and its work goes on in the new mode.
 #[test]
 fn a_turn_that_keeps_more_freedom_than_the_mode_ends_and_goes_on() {

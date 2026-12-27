@@ -347,9 +347,10 @@ pub(super) fn names_login(text: &str, place: &Place, outside: &Outside) -> bool 
     // Its words do not say all that they can be.
     if parts.cut && text.split(|c: char| c.is_whitespace() || "'\"=;|&<>()`".contains(c)).any(|word| !word.is_empty() && folders.iter().any(|folder| file(folder, word))) { return true; }
     if given(&parts).any(|word| named(word) || folders.iter().any(|folder| environment(folder, word, false))) { return true; }
-    let mut loose = false;
-    for (at, command) in parts.commands.iter().enumerate() {
-        for n in 0..command.iter().map(Vec::len).max().unwrap_or(0) {
+    let mut loose = given(&parts).any(|word| word.contains(UNKNOWN));
+    for at in 0..parts.commands.len() {
+        let command = parts.own(at);
+        for n in 0..command.iter().map(|word| word.len()).max().unwrap_or(0) {
             let words = command.iter().map(|word| word[n.min(word.len() - 1)].as_str()).collect::<Vec<_>>();
             if !look.outside_budget(&words) { return false; }
             // `xargs -a x`
@@ -427,7 +428,7 @@ pub(super) fn near_login(text: &str, place: &Place, outside: &Outside) -> bool {
     let seeks = |name: &str, rest: &[&str]| passes && matches!(name, "find" | "fd") && rest.iter().enumerate().any(|(at, word)| (at > 0 && matches!(rest[at - 1], "-name" | "-iname") || at == 0 && name == "fd") && nosy(word));
     // `read x < ~/.netrc`: the shell itself reads it.
     given(&parts).filter(|word| !word.contains([ANY, UNKNOWN])).any(|word| look.is_login(word) || folders.iter().any(|folder| outside.at(folder, word).is_some_and(|real| login(outside.own(&real)))))
-        || parts.commands.iter().any(|command| (0..command.iter().map(Vec::len).max().unwrap_or(0)).any(|n| {
+        || (0..parts.commands.len()).map(|at| parts.own(at)).any(|command| (0..command.iter().map(|word| word.len()).max().unwrap_or(0)).any(|n| {
             let words = command.iter().map(|word| word[n.min(word.len() - 1)].as_str()).collect::<Vec<_>>();
             if !look.outside_budget(&words) || shows_secrets(&words) { return true; }
             let words = begins(&words);
@@ -455,8 +456,9 @@ fn git_folders(rest: &[&str], folders: &[PathBuf], place: &Place, outside: &Outs
 fn reads_blindly(parts: &Parts, outside: &Outside) -> bool {
     let can_be = |word: &str| unread(word) && SAMPLES.iter().any(|own| fits(base(word), own));
     let mut open = Vec::new();
-    for command in &parts.commands {
-        for n in 0..command.iter().map(Vec::len).max().unwrap_or(0) {
+    for at in 0..parts.commands.len() {
+        let command = parts.own(at);
+        for n in 0..command.iter().map(|word| word.len()).max().unwrap_or(0) {
             let words = command.iter().map(|word| word[n.min(word.len() - 1)].as_str()).collect::<Vec<_>>();
             let Some((first, rest)) = begins(&words).split_first() else { continue };
             let shown = shown(base(first), rest);
@@ -468,8 +470,8 @@ fn reads_blindly(parts: &Parts, outside: &Outside) -> bool {
     // Too much to look at counts as a login too, but not if it only looks for other names.
     let holds = |place: &str, hidden: bool, ignores: bool, names: &[&str]| parts.folders.iter().filter_map(|folder| outside.at(folder, place)).filter(|root| root.is_dir())
         .any(|root| outside.finds_login(&root, hidden, ignores, names).unwrap_or_else(|| names.is_empty() || names.iter().any(|name| looks_for_login(name) || SAMPLES.iter().any(|own| fits(name, own)))));
-    open.iter().any(|word| word.contains(CUT)) || parts.inner.iter().filter_map(|at| parts.commands.get(*at)).any(|command| {
-        let words = command.iter().map(|word| word[0].as_str()).collect::<Vec<_>>();
+    open.iter().any(|word| word.contains(CUT)) || parts.inner.iter().filter_map(|at| Some((*at, parts.commands.get(*at)?))).any(|(at, command)| {
+        let words = parts.own(at).into_iter().map(|word| word[0].as_str()).collect::<Vec<_>>();
         let Some((first, rest)) = begins(&words).split_first() else { return false };
         let operands = rest.iter().copied().filter(|word| !word.starts_with('-')).collect::<Vec<_>>();
         let has = |letters: &[char], names: &[&str]| rest.iter().any(|word| names.contains(word) || word.starts_with('-') && !word.starts_with("--") && word.contains(letters));
@@ -523,7 +525,7 @@ fn reads_blindly(parts: &Parts, outside: &Outside) -> bool {
 fn given(parts: &Parts) -> impl Iterator<Item = &String> {
     parts.redirects.iter().filter(|(_, redirect)| **redirect == Redirect::From).filter_map(|((at, n), _)| {
         let words = parts.commands.get(*at)?;
-        let first = words.iter().map(|word| word[0].as_str()).collect::<Vec<_>>();
+        let first = parts.own(*at).into_iter().map(|word| word[0].as_str()).collect::<Vec<_>>();
         let little = words.iter().all(|word| word.len() == 1) && begins(&first).split_first().is_some_and(|(name, rest)| tells_little(base(name), rest));
         words.get(*n).filter(|_| !little)
     }).flatten()
@@ -755,8 +757,10 @@ pub(super) fn only_shows(text: &str, place: &Place, outside: &Outside) -> bool {
     let harmless = |words: &Vec<Vec<String>>| words.first().is_some_and(|word| word.iter().all(|name| PRINTS.contains(&name.as_str())));
     if parts.commands.iter().filter(|words| !harmless(words)).flatten().flatten().any(finds) && parts.folders.iter().any(dashes) { return false; }
     !parts.broken && !parts.sends && !parts.login && !parts.commands.is_empty() && parts.commands.iter().enumerate().all(|(at, words)| {
-        if words.iter().enumerate().any(|(n, word)| word.iter().any(|word| writes(at, n, word))) { return false; }
-        let own = words.iter().enumerate().filter(|(n, _)| !matches!(parts.redirects.get(&(at, *n)), Some(Redirect::Into | Redirect::Copy))).map(|(_, word)| word).collect::<Vec<_>>();
+        // What `<` reads has to be a file that `cat` could show. Bash makes a connection of `/dev/tcp/x/80`.
+        let reads = |n: usize, word: &str| parts.redirects.get(&(at, n)) == Some(&Redirect::From) && (!shows(&["cat", word]) || word.starts_with("/dev/tcp/") || word.starts_with("/dev/udp/"));
+        if words.iter().enumerate().any(|(n, word)| word.iter().any(|word| writes(at, n, word) || reads(n, word))) { return false; }
+        let own = parts.own(at);
         // A name that is not fixed, or that is one of several. A variable may get one of several values.
         let sets = |word: &String| word.split_once('=').is_some_and(|(name, _)| super::outside::is_name(name));
         if own.first().is_none_or(|word| word.len() != 1 && !(own.len() == 1 && word.iter().all(sets))) { return own.is_empty(); }

@@ -92,9 +92,19 @@ pub(super) struct Open {
 impl Open {
     /// The user or the policy said yes, and the agent has not got that.
     pub fn is_answered(&self) -> bool { self.told.is_some() }
+
+    /// Counts the time of a yes that is on its way, and says how long it is.
+    pub fn waits(&mut self, passed: i64) -> i64 {
+        self.told.as_mut().map_or(0, |told| { told.waited += passed; told.waited })
+    }
 }
 
-struct Told { answer: Option<Answer>, paths: Vec<PathBuf> }
+struct Told {
+    answer: Option<Answer>,
+    paths: Vec<PathBuf>,
+    /// The seconds that it is on its way.
+    waited: i64,
+}
 
 /// A request that the agent's own check decides, with the paths it names. Nothing of it counts before it runs.
 pub(super) struct Left {
@@ -345,7 +355,7 @@ impl Runner {
                 (Ok(Decided::Later), _) => {
                     let Some(turn) = &mut this.live(&role).turn else { return Ok(()) };
                     let open = turn.requests.entry(id).or_insert_with(|| Open { request, escalated: false, card: None, grants: Vec::new(), told: None });
-                    open.told = Some(Told { answer, paths });
+                    open.told = Some(Told { answer, paths, waited: 0 });
                     Ok(())
                 }
                 (Ok(Decided::Answered), _) => this.has_yes(&role, &id, &request, paths, answer),
@@ -356,7 +366,7 @@ impl Runner {
     /// The agent has got the yes that waited for it.
     pub(super) fn delivered(&mut self, role: &str, id: &str) -> Result<()> {
         let open = self.live(role).turn.as_mut().and_then(|turn| turn.requests.get_mut(id));
-        let Some((request, Told { answer, paths })) = open.and_then(|open| Some((open.request.clone(), open.told.take()?))) else { return Ok(()) };
+        let Some((request, Told { answer, paths, .. })) = open.and_then(|open| Some((open.request.clone(), open.told.take()?))) else { return Ok(()) };
         self.has_yes(role, id, &request, paths, answer)
     }
 

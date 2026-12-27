@@ -1293,6 +1293,7 @@ pub fn join_workspace(
 
     // Before anything changes: the token is saved after the old identity went.
     config::load_workspace_tokens(paths)?;
+    config::read_text(&paths.config_dir.join("config.toml"))?;
     read_workspace_states(paths)?;
     let target = target_for(&tmp_cfg, token, DEFAULT_HTTP_TIMEOUT_SECS);
     let (status, me_body) = curl_request(target, "GET", "/admin/api/me", None)?;
@@ -4381,6 +4382,17 @@ mod tests {
         assert!(!store.session(&sid).unwrap().stays_here());
         assert!(taken.contains("already bound to workspace 'ops'"), "{taken}");
         assert_eq!(load_workspace_state(&paths, "eng").joined_at, None);
+
+        // A config that leads nowhere cannot be saved: nothing else changes either.
+        let (config, aside) = (paths.config_dir.join("config.toml"), dir.path().join("aside.toml"));
+        fs::rename(&config, &aside).unwrap();
+        std::os::unix::fs::symlink("nowhere", &config).unwrap();
+        let files = || [workspace_state_file(&paths), paths.workspace_tokens_file()].map(|file| fs::read_to_string(file).unwrap());
+        config::save_workspace_token(&paths, "eng", "earlier").unwrap();
+        let was = files();
+        assert!(format!("{:#}", join_workspace(&store, &paths, &cfg, opts("web")).unwrap_err()).contains("link to a missing file"));
+        assert_eq!(files(), was);
+        fs::rename(&aside, &config).unwrap();
 
         let before = now_ms();
         join_workspace(&store, &paths, &cfg, opts("web")).unwrap();

@@ -984,15 +984,22 @@ pub(crate) fn edit_config(paths: &Paths, change: impl FnOnce(&mut toml_edit::Doc
         return Ok(());
     }
     toml::from_str::<Config>(&text).with_context(parsing)?;
-    let (mut real, mut mode) = (path.clone(), 0o600);
-    if let Some(previous) = &previous {
-        real = path.canonicalize()?;
-        mode = fs::metadata(&real)?.permissions().mode() & 0o777;
-        backup_text(&path, previous)?;
-    }
-    replace_file(&real, &text, mode, || {
-        anyhow::ensure!(read_text(&path)? == previous, "{} changed meanwhile", path.display());
-        Ok(())
+    let real = if previous.is_some() { path.canonicalize()? } else { path.clone() };
+    write_config(&path, &real, previous.as_deref(), &text)
+}
+
+/// Writes config.toml at `real`, where `path` led when `previous` was read there. A backup is made only of what is replaced.
+fn write_config(path: &Path, real: &Path, previous: Option<&str>, text: &str) -> Result<()> {
+    let mode = if previous.is_some() { fs::metadata(real)?.permissions().mode() & 0o777 } else { 0o600 };
+    let unchanged = || {
+        let there = read_text(path)?.as_deref() == previous && (previous.is_none() || path.canonicalize()? == real);
+        anyhow::ensure!(there, "{} changed meanwhile", path.display());
+        anyhow::Ok(())
+    };
+    replace_file(real, text, mode, || {
+        unchanged()?;
+        previous.map_or(Ok(()), |previous| backup_text(path, previous))?;
+        unchanged()
     })
 }
 
@@ -1539,6 +1546,22 @@ mod tests {
         // A link to nothing is not a missing file.
         fs::remove_file(&real).unwrap();
         assert!(set_mouse(&paths, false).is_err() && file.is_symlink());
+    }
+
+    #[test]
+    fn a_config_link_moved_during_an_edit_stops_it_without_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("config.toml");
+        let (one, two) = (dir.path().join("one.toml"), dir.path().join("two.toml"));
+        for name in [&one, &two] { fs::write(name, "# mine\n").unwrap(); }
+        // It led to the first one when the edit began.
+        std::os::unix::fs::symlink(&two, &file).unwrap();
+        let error = write_config(&file, &one, Some("# mine\n"), "# new\n").unwrap_err();
+        assert!(format!("{error:#}").contains("changed meanwhile"), "{error:#}");
+        assert_eq!((fs::read_to_string(&one).unwrap(), fs::read_to_string(&two).unwrap()), ("# mine\n".into(), "# mine\n".into()));
+        assert_eq!(fs::read_dir(&paths.config_dir).unwrap().count(), 1);
     }
 
     #[test]

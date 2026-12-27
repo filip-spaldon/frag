@@ -4,13 +4,27 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_LINE: usize = 4 << 20;
 /// A message to the agent, with ten images of 5 MB in base64.
-const MAX_SENT: usize = 72 << 20;
+pub(crate) const MAX_SENT: usize = 72 << 20;
+
+#[derive(Debug)]
+pub(crate) struct FrameTooLarge;
+
+impl std::fmt::Display for FrameTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "message not delivered: with its images it is over {} MB. Send a smaller one", MAX_SENT >> 20)
+    }
+}
+
+impl std::error::Error for FrameTooLarge {}
 const MAX_STDERR: usize = 16 << 10;
 /// Output read at once. A program that never stops writing must not hold up its role.
 const MAX_DRAIN: usize = 1 << 20;
@@ -22,6 +36,69 @@ const PIPE_SLICE: Duration = Duration::from_millis(20);
 const WRITE_LIMIT: Duration = Duration::from_secs(2);
 const CLOSE_GRACE: Duration = Duration::from_millis(250);
 const PARTIAL_LIMIT: Duration = Duration::from_secs(10);
+
+/// Separate from the runner's exclusive lock. Each watcher holds a shared lock until its
+/// group has been signalled, including when a new host starts immediately after a crash.
+fn group_lock(paths: &crate::config::Paths, session: &str, create: bool) -> io::Result<std::fs::File> {
+    let path = paths.active_sessions_dir().join(format!("{session}.roles"));
+    std::fs::File::options().read(true).write(true).create(create).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)
+}
+
+pub(crate) fn wait_for_groups(paths: &crate::config::Paths, session: &str) -> Result<()> {
+    let lock = match group_lock(paths, session, false) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    let end = Instant::now() + WRITE_LIMIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < end => std::thread::sleep(PIPE_SLICE),
+            Err(error) => anyhow::bail!("previous crew processes have not stopped: {error}"),
+        }
+    }
+}
+
+/// A pidfd follows the host process even when the thread that launched the role goes away.
+/// Arm the watcher inside the new group before exec. It can only signal its own group,
+/// never a saved PID that could have been reused. The role pidfd also covers failed exec.
+#[cfg(target_os = "linux")]
+pub(super) fn supervise(command: &mut Command, paths: &crate::config::Paths, session: &str) -> Result<()> {
+    let lock = group_lock(paths, session, true)?;
+    lock.lock_shared()?;
+    // SAFETY: pidfd_open returns a new descriptor on success. The pre-exec hook and watcher
+    // use only raw system calls, never locks, allocation or the Rust exit path.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) as i32;
+        if fd < 0 { return Err(io::Error::last_os_error().into()); }
+        let host = OwnedFd::from_raw_fd(fd);
+        command.pre_exec(move || {
+            if libc::getpgrp() != libc::getpid() || host.as_raw_fd() < 3 || lock.as_raw_fd() < 3 {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            let role = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) as i32;
+            if role < 0 { return Err(io::Error::last_os_error()); }
+            // fork without invoking atfork handlers in the already forked process.
+            let watcher = libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0usize, 0usize, 0usize, 0usize);
+            if watcher < 0 { return Err(io::Error::last_os_error()); }
+            if watcher > 0 { libc::close(role); return Ok(()); }
+
+            // Do not keep any protocol pipes, database handles or unrelated locks alive.
+            if libc::dup2(host.as_raw_fd(), 0) == 0 && libc::dup2(role, 1) == 1 && libc::dup2(lock.as_raw_fd(), 2) == 2
+                && libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0) == 0 {
+                let mut watch = [0, 1].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+                while libc::poll(watch.as_mut_ptr(), 2, -1) < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
+            }
+            libc::kill(0, libc::SIGKILL);
+            libc::_exit(1);
+        });
+    }
+    Ok(())
+}
+
+/// Known limit: elsewhere a role goes on when its host is killed, until it reads the end of its input.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn supervise(_: &mut Command, _: &crate::config::Paths, _: &str) -> Result<()> { Ok(()) }
 
 pub(super) enum Item {
     Json(Value),
@@ -91,7 +168,7 @@ impl JsonChild {
 
     pub fn send(&mut self, value: &Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(value)?;
-        ensure!(bytes.len() < MAX_SENT, "outgoing role frame exceeds {MAX_SENT} bytes");
+        ensure!(bytes.len() < MAX_SENT, FrameTooLarge);
         bytes.push(b'\n');
         let result = self.write(&bytes);
         if let Err(error) = &result { self.fail(format!("{error:#}")); }

@@ -102,7 +102,8 @@ impl View {
         let mut parts: Vec<Part> = std::iter::once(None).chain(jobs).filter_map(|job| self.part(turn, job)).collect();
         parts.sort_by_key(|part| part.at);
         let runs = turn.events.iter().filter(|event| self.tests.contains(&event.id));
-        let passed = passed(runs.filter_map(|event| Some((event.text.as_str(), event.payload["exit"].as_i64()?))));
+        let passed = passed(runs.filter_map(|event| Some((event.payload["cwd"].as_str(), event.text.as_str(),
+            event.payload["exit"].as_i64()?, event.payload["sandbox_refused"] == true))));
         Some(Story {
             took: start.zip(end).map(|(start, end)| end.at - start.at).filter(|ms| *ms >= 1000),
             jobs: turn.jobs.len(),
@@ -144,12 +145,14 @@ impl View {
             let name = path.strip_prefix(&self.cwd).ok().or(path.file_name().map(Path::new)).unwrap_or(path).to_string_lossy().into_owned();
             if !files.contains(&name) { files.push(name); }
         }
-        let mut tests: Vec<(String, i64)> = Vec::new();
+        let mut tests = Vec::new();
         for event in own().filter(|event| self.tests.contains(&event.id)) {
             let line = command(event.text.trim()).split_whitespace().collect::<Vec<_>>().join(" ");
-            tests.retain(|(known, _)| *known != line);
-            tests.extend(event.payload["exit"].as_i64().map(|exit| (line, exit)));
+            let cwd = event.payload["cwd"].as_str();
+            tests.retain(|(folder, known, _)| *folder != cwd || *known != &event.text);
+            if let Some(exit) = event.payload["exit"].as_i64() { tests.push((cwd, &event.text, (line, exit))); }
         }
+        let tests = tests.into_iter().map(|(_, _, run)| run).collect();
         let Some(id) = job else {
             let at = own().find(|event| event.kind == Kind::Turn)?.at;
             let what = match (own().filter(|event| event.kind == Kind::Command).count(), turn.jobs.len()) {
@@ -190,14 +193,16 @@ fn test_part(line: &str) -> Option<&str> {
 }
 
 /// Whether all tests pass after these commands, each with its exit.
-fn passed<'a>(runs: impl Iterator<Item = (&'a str, i64)>) -> Option<bool> {
-    let (mut ran, mut failed): (bool, Vec<Vec<&str>>) = (false, Vec::new());
-    for (line, exit) in runs {
-        let Some(line) = test_part(command(line.trim())) else { continue };
-        let words: Vec<&str> = line.split_whitespace().collect();
+fn passed<'a>(runs: impl Iterator<Item = (Option<&'a str>, &'a str, i64, bool)>) -> Option<bool> {
+    let mut ran = false;
+    let mut failed: Vec<(Option<&str>, &str, bool)> = Vec::new();
+    for (cwd, line, exit, refused) in runs {
+        if test_part(command(line.trim())).is_none() { continue; }
         ran = true;
-        failed.retain(|known| !known.starts_with(&words));
-        if exit != 0 { failed.push(words); }
+        failed.retain(|&(folder, earlier, denied)| {
+            folder != cwd || (line != earlier && (exit != 0 || super::report::settles_failure(line, earlier, denied).is_none()))
+        });
+        if exit != 0 { failed.push((cwd, line, refused)); }
     }
     ran.then_some(failed.is_empty())
 }
@@ -244,9 +249,13 @@ mod tests {
 
     #[test]
     fn tests_pass_once_none_is_left_that_failed() {
-        let passed = |runs: &[(&'static str, i64)]| passed(runs.iter().copied());
+        let success = (Some("/a"), "cargo test", 0, false);
+        assert_eq!(passed([(Some("/b"), "cargo test", 1, false), success].into_iter()), Some(false));
+        assert_eq!(passed([(Some("/a"), "cargo test one", 1, true), success].into_iter()), Some(false));
+        let passed = |runs: &[(&'static str, i64)]| passed(runs.iter().map(|&(line, exit)| (None, line, exit, false)));
         assert_eq!(passed(&[("ls", 0)]), None);
-        assert_eq!(passed(&[("cd app && node --test 2>&1", 1), ("node --test", 0)]), Some(true));
+        assert_eq!(passed(&[("cargo test --workspace", 1), ("cargo test", 0)]), Some(false));
+        assert_eq!(passed(&[("cd app && node --test 2>&1", 1), ("node --test", 0)]), Some(false));
         assert_eq!(passed(&[("cargo test one", 101), ("cargo test", 0)]), Some(true));
         assert_eq!(passed(&[("cargo test -p a", 101), ("cargo test -p b", 0)]), Some(false));
         assert_eq!(passed(&[("npm run test:unit", 1), ("npm run test:e2e", 0)]), Some(false));

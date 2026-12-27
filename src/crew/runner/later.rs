@@ -79,6 +79,9 @@ impl Runner {
     fn send_due(&mut self, at: usize, now: i64) -> Result<()> {
         let timer = self.runtime.timers.remove(at);
         let short = report::clip(&report::flat(&timer.text), 200);
+        if timer.expired(now) {
+            return self.event(Entry::new(Kind::Notice, &format!("Not done, the loop expired after 7 days: {short}"))).map(drop);
+        }
         let next = timer.next(now);
         let ends = next.is_none() && timer.every.is_some();
         // A loop only waits for its next round, but a time of day was meant.
@@ -88,7 +91,7 @@ impl Runner {
             let text = format!("Not done, because the crew did not run or was busy at {}: {short}", crate::model::local_time(timer.at));
             return self.event(Entry::new(Kind::Notice, &text)).map(drop);
         }
-        if ends { self.event(Entry::new(Kind::Notice, &format!("This was the last time after 7 days: {short}. /loop begins it again.")))?; }
+        if ends { self.event(Entry::new(Kind::Notice, &format!("Last run within the 7-day limit: {short}. /loop begins it again.")))?; }
         let rhythm = timer.rhythm();
         // In one with the timer, so that it comes once, also when frag is killed now.
         let done = self.whole(|this| match timer.command {

@@ -1557,7 +1557,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 - **Messages** wait for the running turn. Stop marks those that wait as not sent. A message to a paused crew ends the pause and
   goes first: the interrupted job waits like the others until the Coordinator lets it go on, and an interrupted turn of the
   Coordinator does not go on. A message can have up to 10 images (PNG,
-  JPEG, GIF, WebP, 5 MB each); frag keeps private copies in `<data>/crew-images/<session>/`.
+  JPEG, GIF, WebP, 5 MB each); frag keeps private copies in `<data>/crew-images/<session>/`. A message that would be over 72 MB for the
+  agent is refused in the line, and waiting messages that do not fit into one turn come in several.
 - **Before a job**, the runner checks live quota for its agent. A known window over 95% opens a card with its reset
   time, when available. Choose `1 use <agent> once · 2 go on · 3 wait`. `1` is offered only with another agent that is
   turned on in `[frag] agents`, `3` only with a known reset; without them such an answer is an error. The alternate agent uses its default model and
@@ -1578,7 +1579,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   time, the user decides; if the time is over already, frag waits 1, 2, 4 and 8 minutes and then asks. Another agent or
   model for the role ends the wait.
 - **An agent that ends**, or a turn that breaks with an error, makes its job partial, also after the report `done`: with the
-  reason, the report if there is one and the changes. A turn that a used up quota ended goes on instead. A Coordinator that
+  reason, the report if there is one and the changes. What a turn that was cut said last stays progress, it is no answer. A turn that a used up quota ended goes on instead, also after a
+  report, which comes with it. A Coordinator that
   ends is shown as an error, and the next message goes on. An agent without a sign of life for 10 minutes, no tool running and no question
   open, pauses the crew. There is no limit of tokens or time.
 - **After a kill** the next runner ends the job that ran as partial, with its changes, and tells the Coordinator; a
@@ -1586,6 +1588,9 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   or given up does not run again. Permission cards and waiting commands of the earlier runner no longer count; one it had taken
   has an unknown outcome and is never done twice. A card whose answer no agent confirmed ends as "unknown outcome" too:
   it does not count as allowed, and an earlier refusal of the same action stays open.
+  On Linux a small watcher in the process group of each role ends the group when the host is gone, however it ended (`driver/process.rs`), and the next
+  runner waits for that first (`<session>.roles` in the folder of the running sessions). On macOS a role ends when it sees its input closed.
+  A job is marked as handed over only when the agent gets it: one that was not yet is started again, one where nobody can tell is partial and says so.
 - **Sessions.** A role goes on with its native session. When that fails, or the role got another agent, a new one starts with
   a text of at most 24 KiB from the crew's log (`transcript.rs`), through the secret filter. The same happens before a new job of a
   role whose session holds 100,000 tokens or more and was last used more than 30 minutes ago (`Runner::stale`): the agent's cache is
@@ -1601,7 +1606,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
     message of the user counts from the start. It waits for the user after `crew_goal` with `blocked`, after a turn that failed and after two rounds without any
     action; their next message lets it go on. The same holds when they give up waiting for the Coordinator's quota. What a turn says about the goal counts only if that turn was given it. Tasks the Coordinator left running hold the next round for up to 10 minutes. `/goal stop` and Stop end it.
   - **Timers** (`/loop 30m TEXT`, `/schedule 18:00 TEXT`, also `2h`, `tomorrow 9:00`, `daily 9:00`, `2027-01-31 9:00`): a message, a goal, `/compact` or a command of the agent, at most 10. A loop begins at once and
-    ends after 7 days. What could not come within an hour of its time is not done, and a notice says so; a loop comes once and goes on. An error stands in the conversation. Stop leaves
+    ends after 7 days: a time after that is not set. What could not come within an hour of its time is not done, and a notice says so; a loop comes once and goes on. An error stands in the conversation. Stop leaves
     timers, ending the crew does not. A paused crew takes no new one, and nothing comes while it is paused. They come from the crew's own process, which stays while there are some, with its agents closed after 30 minutes of rest. After a restart of the computer
     they go on when the crew is opened.
   - `/goal`, `/loop` and `/schedule` without a text open one page (`src/tui/crew_later.rs`) with the goal and the timers; `x` removes one, by its number, so one with the same text stays. The head of the window shows the round and the next time.
@@ -1765,7 +1770,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - `store_allowed` is the one filter before any content is stored or shown. It refuses logins, keys, shell histories, the
   agents' homes and frag's own folders by name, also behind a symlink, and content the privacy filter flags. The
   agents' homes are the active ones when the crew is opened, and all `~/.claude-*` and `~/.codex-*`. What a link with a
-  secret name leads to is secret too. Contents that only the user's git holds are checked whole, up to 5 MB, before a
+  secret name leads to is secret too, also of an ignored link, and in older diffs. A folder that a link replaced counts as deleted. Contents that only the user's git holds are checked whole, up to 5 MB, before a
   job's changes are listed.
 - `fs_safe::read_regular` is the only way to open a file of the project: no links, pipes or devices, and a size limit.
 - `Recorder` (`mod.rs`) follows a job: `begin`, and `end` with the changed files and moved refs.

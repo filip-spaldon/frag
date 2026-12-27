@@ -113,6 +113,38 @@ fn an_interrupt_answers_open_requests() -> Result<()> {
 }
 
 #[test]
+fn decline_is_not_terminal() -> Result<()> {
+    for thread in ["role-thread", "child"] {
+        let mut driver = working()?;
+        driver.children.insert("child".into(), "helper".into());
+        driver.frame(command_request(1, thread))?;
+        driver.decide(&"1".into(), Decision::Deny { reason: "no".into() })?;
+        driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"turn","status":"completed"}}}))?;
+        assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Refused { .. })));
+        assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::TurnDone { refused: false, cut: false, .. })));
+    }
+    Ok(())
+}
+
+#[test]
+fn child_end_withdraws_only_its_cards() -> Result<()> {
+    let mut driver = working()?;
+    driver.children.insert("child".into(), "helper".into());
+    for (id, turn) in [(1, "old"), (2, "new")] {
+        let mut request = command_request(id, "child");
+        request["params"]["turnId"] = json!(turn);
+        driver.frame(request)?;
+    }
+    driver.frame(command_request(3, "role-thread"))?;
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"old","status":"interrupted"}}}))?;
+    assert_eq!(cancelled(&driver), ["1"]);
+    assert!(driver.pending.contains_key("2") && driver.pending.contains_key("3"));
+    assert!(driver.decide(&"1".into(), Decision::Allow).is_err());
+    assert!(!driver.events.iter().any(|e| matches!(e, DriverEvent::ProtocolError(_))));
+    Ok(())
+}
+
+#[test]
 fn a_request_outside_the_open_turn_is_refused_at_once() -> Result<()> {
     let mut driver = working()?;
     driver.children.insert("child-thread".into(), "helper".into());
@@ -859,6 +891,8 @@ fn a_review_is_a_turn_with_another_one_inside() -> Result<()> {
     driver.frame(json!({"method":"item/completed","params":{"threadId":"role-thread","turnId":"review","item":{"type":"exitedReviewMode","id":"e","review":"No findings."}}}))?;
     driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"inner","status":"completed"}}}))?;
     assert!(driver.turn.is_some());
+    assert_eq!(cancelled(&driver), ["7"]);
+    assert!(driver.pending.contains_key("8"));
     driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"review","rootTurnId":"review","status":"completed"}}}))?;
     let ends: Vec<_> = driver.events.iter().filter_map(|event| if let DriverEvent::TurnDone { text, cut, .. } = event { Some((text.as_str(), *cut)) } else { None }).collect();
     assert_eq!(ends, [("No findings.", false)]);

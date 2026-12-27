@@ -227,7 +227,7 @@ fn submodule(path: &Path) -> Option<Seen> {
 }
 
 /// Git in the user's repository, for reading only.
-fn git(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+pub(super) fn git(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     clear_git_env(&mut cmd);
     cmd.current_dir(cwd).env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1").env("GIT_TERMINAL_PROMPT", "0")

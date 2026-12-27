@@ -19,6 +19,7 @@ struct Pending {
     id: Value,
     response: Response,
     thread: String,
+    turn: Option<String>,
     item: Option<String>,
     what: String,
     /// A command that runs in the sandbox.
@@ -35,7 +36,6 @@ struct Turn {
     early_ends: BTreeMap<String, Value>,
     interrupt: bool,
     text: String,
-    refused: bool,
     /// It only makes room. Codex names its id not in the reply but in the events.
     room: bool,
     /// A review. Its reviewer works in a turn of its own inside this one, and only that one can be interrupted.
@@ -45,7 +45,7 @@ struct Turn {
 
 impl Turn {
     fn new(start: Option<(u64, Instant)>, id: Option<String>) -> Self {
-        Self { start, id, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false, room: false, review: false, inner: None }
+        Self { start, id, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), room: false, review: false, inner: None }
     }
 }
 
@@ -173,6 +173,10 @@ impl CodexDriver {
             }
             "turn/completed" if own_turn => {
                 let Some(id) = nonempty(&params["turn"]["id"]) else { return Ok(()); };
+                if let Some(turn) = self.turn.as_mut().filter(|turn| turn.inner.as_deref() == Some(id)) {
+                    turn.inner = None;
+                    return self.remember_turn(thread, id.to_owned());
+                }
                 let key = (thread, id.to_owned());
                 match &mut self.turn {
                     Some(turn) if turn.start.is_some() => {
@@ -289,9 +293,15 @@ impl CodexDriver {
 
     fn remember_turn(&mut self, thread: String, turn: String) -> Result<()> {
         if turn.is_empty() { return Ok(()); }
-        self.passed.retain(|(owner, _), _| *owner != thread);
         let key = (thread, turn);
         if self.completed_turns.contains(&key) { return Ok(()); }
+        let (thread, turn) = &key;
+        self.passed.retain(|(owner, _), _| owner != thread);
+        self.pending.retain(|id, pending| {
+            let ended = &pending.thread == thread && pending.turn.as_ref().is_none_or(|id| id == turn);
+            if ended { self.events.push_back(DriverEvent::PermissionCancelled { id: id.clone() }); }
+            !ended
+        });
         if self.completed_turns.len() >= RECENT * 16 {
             return self.protocol_error("Codex exceeded the completed turn limit");
         }
@@ -328,7 +338,7 @@ impl CodexDriver {
             self.events.push_back(DriverEvent::ProtocolError(error.into()));
         }
         let cut = turn.interrupt || matches!(frame["status"].as_str(), Some("failed" | "interrupted"));
-        self.events.push_back(DriverEvent::TurnDone { text: turn.text, refused: turn.refused, cut });
+        self.events.push_back(DriverEvent::TurnDone { text: turn.text, refused: false, cut });
         self.events.push_back(DriverEvent::BackgroundChanged);
         Ok(())
     }
@@ -515,8 +525,9 @@ impl CodexDriver {
         let escalated = matches!(kind, OwnedKind::Command(_) | OwnedKind::Edit(_)) && !params["reason"].is_null();
         let sandboxed = matches!(kind, OwnedKind::Command(_)) && !escalated;
         let item = nonempty(&params["itemId"]).map(str::to_owned);
-        let pending = Pending { id: id.clone(), response, thread: thread.into(), item: item.clone(), what, sandboxed };
-        if !self.is_open(thread, nonempty(&params["turnId"])) {
+        let turn = nonempty(&params["turnId"]).map(str::to_owned);
+        let pending = Pending { id: id.clone(), response, thread: thread.into(), turn, item: item.clone(), what, sandboxed };
+        if !self.is_open(thread, pending.turn.as_deref()) {
             self.answer(&pending, false)?;
             // Of a turn that the user stops, only the end is news.
             if self.turn.as_ref().is_none_or(|turn| !turn.interrupt) {
@@ -683,17 +694,20 @@ impl Driver for CodexDriver {
     }
 
     fn decide(&mut self, id: &RequestId, decision: Decision) -> Result<Decided> {
+        self.drain_ready()?;
         let Some(pending) = self.pending.remove(id) else {
-            self.events.push_back(DriverEvent::ProtocolError("Codex request was answered or withdrawn".into()));
             bail!("Codex request was answered or withdrawn");
         };
+        if !self.is_open(&pending.thread, pending.turn.as_deref()) {
+            self.events.push_back(DriverEvent::PermissionCancelled { id: id.clone() });
+            bail!("Codex turn ended before the decision");
+        }
         if decision == Decision::Ask || decision == Decision::Agent && !pending.sandboxed {
             self.pending.insert(id.clone(), pending);
             return Ok(Decided::Card);
         }
         self.answer(&pending, !matches!(decision, Decision::Deny { .. }))?;
         if let Decision::Deny { reason } = decision {
-            if let Some(turn) = &mut self.turn { turn.refused = true; }
             self.refusal.push_str(&format!("Permission refused for {}: {reason}\n", pending.what));
             self.refusal = clipped_tail(&self.refusal).to_owned();
             self.events.push_back(DriverEvent::Refused { what: pending.what, reason });

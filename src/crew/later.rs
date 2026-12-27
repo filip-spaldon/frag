@@ -80,14 +80,17 @@ impl Timer {
         }
     }
 
+    pub fn expired(&self, now: i64) -> bool {
+        matches!(self.every, Some(Every::Ms(_))) && now.saturating_sub(self.made) >= LOOP_ENDS
+    }
+
     /// The same one for its next time after `now`. None: that was the last.
     pub fn next(&self, now: i64) -> Option<Self> {
         let at = match self.every? {
-            Every::Ms(_) if now - self.made >= LOOP_ENDS => return None,
-            Every::Ms(ms) => now + ms.max(MINUTE),
+            Every::Ms(ms) => now.checked_add(ms.max(MINUTE))?,
             Every::Daily(minute) => daily(minute, local(now)?)?,
         };
-        Some(Self { at, ..self.clone() })
+        (!self.expired(at)).then(|| Self { at, ..self.clone() })
     }
 }
 

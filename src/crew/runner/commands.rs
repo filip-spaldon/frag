@@ -63,7 +63,7 @@ impl Runner {
 
     fn apply(&mut self, command: Command) -> Result<()> {
         // The user is there: all limits of the goal count from now.
-        if matches!(command, Command::Message(_) | Command::Images { .. } | Command::RunCommand { .. }) { self.renew_goal(); }
+        if matches!(command, Command::Message(_) | Command::Images { .. }) { self.renew_goal(); }
         self.carry_out(command, None)
     }
 
@@ -72,11 +72,13 @@ impl Runner {
         match command {
             Command::Message(text) => {
                 ensure!(!text.trim().is_empty(), "the message is empty");
+                ensure!(images::message_bytes(&text, &[]) <= images::MESSAGE_BYTES, "message too large for the agent. Send it in parts.");
                 self.message(&text, rhythm.map_or_else(|| json!({"images": []}), |rhythm| json!({"images": [], "comes": rhythm})))
             }
             Command::Images { text, images: files, numbers } => {
                 ensure!(!files.is_empty(), "no images");
                 ensure!(files.len() <= images::MAX_IMAGES, "a message has at most {} images", images::MAX_IMAGES);
+                ensure!(images::message_bytes(&text, &files) <= images::MESSAGE_BYTES, "message too large for the agent. Send text and images separately.");
                 let copies = files.iter().map(|file| images::keep(&self.paths, &self.session, file)).collect::<Result<Vec<_>>>()?;
                 self.message(&text, json!({"images": copies, "numbers": numbers}))
             }
@@ -244,6 +246,7 @@ impl Runner {
         if taken.as_ref().is_err_and(is_lost) { return taken; }
         self.atomic(|this| {
             if let (Err(error), true) = (&taken, due) { this.not_done(error)?; }
+            if taken.is_ok() && !due { this.renew_goal(); }
             if taken.is_ok() && own.is_none() {
                 this.message(typed, json!({"images": [], "asks": name}))?;
             } else if let Some(name) = own {

@@ -9,6 +9,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 pub(super) struct JobQuota {
     pub alternate: Option<AgentKind>,
     pub native: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisional: Option<crate::crew::report::Report>,
     card: Option<i64>,
     pub until: Option<i64>,
 }

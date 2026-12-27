@@ -103,6 +103,8 @@ impl Runner {
             DriverEvent::TaskTurnOver => {
                 let said = self.live(role).turn.as_mut().map(Turn::take_words).unwrap_or_default();
                 if says_something(&said) { log(self, Kind::Said, &said, json!({}))?; }
+                let through = db::last_event(&self.store.conn, &self.session)?;
+                if let Some(turn) = &mut self.live(role).turn { turn.task_through = through; }
             }
             DriverEvent::SubagentStarted { native_id, name } => {
                 db::hide_native(&self.store.conn, &self.session, role, self.agent(role), &native_id)?;
@@ -318,7 +320,7 @@ impl Runner {
             Some(id) => {
                 self.flow.apply(Input::Woke(Some(id)))?;
                 db::set_job(&self.store.conn, &self.session, id, db::JobState::Runs)?;
-                (Item::Job(id), self.job_turn(id)?.unwrap_or_default())
+                (Item::Job(id), self.job_input(id)?)
             }
             _ if role == COORDINATOR && wakeup.is_none() && self.can_take(role, None) && self.flow.apply(Input::Woke(None)).is_ok() => (Item::Lead, Todo::default()),
             _ => (Item::Own, Todo { info: json!({"task_wakeup": wakeup.is_some()}), ..Todo::default() }),
@@ -394,7 +396,12 @@ impl Runner {
                 this.end_turn(&role, End::Broken(format!("{error:#}")))
             });
         }
-        self.end_turn(role, End::Done)
+        let end = if turn.cut && !stopped && turn.limit.is_none() && turn.failure.is_empty() {
+            turn.failure = "the turn was interrupted".into();
+            self.event(Entry::new(Kind::Notice, "The turn was interrupted.").role(role).job(job).parent(id))?;
+            End::Interrupted
+        } else { End::Done };
+        self.end_turn(role, end)
     }
 
     pub(super) fn refused(&mut self, role: &str, what: &str, by: RefusedBy) -> Result<()> {
@@ -661,7 +668,8 @@ impl Runner {
         Ok(())
     }
 
-    /// Ends the tasks that ran when frag was killed: their processes are gone.
+    /// The group was stopped, but an agent may have launched a detached task. Without
+    /// its confirmation we cannot tell the user that such a task stopped.
     pub(super) fn recover_tasks(&mut self) -> Result<()> {
         let mut running = BTreeMap::new();
         for event in db::events(&self.store.conn, &self.session, 0)? {
@@ -676,7 +684,12 @@ impl Runner {
                 self.record_task(&role, &task)?;
             }
         }
-        for ((role, _), task) in running { self.task_ended(&role, task, TaskEnd::Lost)?; }
+        for ((role, id), task) in running {
+            let why = format!("background task '{}' may still run. The crew ended before its agent confirmed the stop.", task.title);
+            let job = task.job;
+            self.task_ended(&role, task, TaskEnd::MayRun)?;
+            self.leave_open(&role, job, &id, why)?;
+        }
         Ok(())
     }
 
@@ -725,6 +738,7 @@ impl Runner {
         let cwd_of_crew = self.recorder.cwd().to_owned();
         let cwd = command.map_or_else(|| cwd_of_crew.clone(), |command| command.cwd);
         let mut payload = json!({"exit": exit, "cwd": cwd});
+        if exit != 0 && report::sandbox_refused(tail) { payload["sandbox_refused"] = json!(true); }
         if let Some(task) = &task {
             payload["background_start"] = json!(task.event);
             if !tail.is_empty() { payload["background_output"] = json!(db::task_tail(tail)); }

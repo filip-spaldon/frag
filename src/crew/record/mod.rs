@@ -47,7 +47,7 @@ pub struct Recorder {
     cwd: PathBuf,
     data: PathBuf,
     session: String,
-    /// Places whose content is never kept, as they were when the crew was opened.
+    /// Places whose content is never kept, including targets seen at either end of a job.
     private: Vec<PathBuf>,
     /// None when the crew was opened outside git: then nothing is recorded.
     project: Option<Project>,
@@ -178,7 +178,22 @@ impl Recorder {
         for (path, change) in jobs.iter().flat_map(|job| &job.changes) {
             changes.entry(path.clone()).and_modify(|all| all.after = change.after.clone()).or_insert_with(|| change.clone());
         }
-        let base = match job { Some(job) => job.to_string(), None => { self.save("all", &changes)?; "all".into() } };
+        // An alias may have appeared since the snapshot. Do not show its target in older diffs either.
+        let mut private = self.private.clone();
+        if let Some(project) = &self.project { store::secret_targets(&project.top, &mut private); }
+        let mut filtered = false;
+        for (path, change) in &mut changes {
+            if change.hidden().is_none() && secret_name(path, &private) {
+                for side in change.before.iter_mut().chain(&mut change.after) { side.hidden = Some(Hidden::Secret); }
+                filtered = true;
+            }
+        }
+        let base = match job {
+            Some(job) if !filtered => job.to_string(),
+            Some(job) => format!("filtered-{job}"),
+            None => "all".into(),
+        };
+        if job.is_none() || filtered { self.save(&base, &changes)?; }
         let wanted = path.map(|path| self.changed_path(path));
         changes.retain(|path, _| wanted.as_ref().is_none_or(|wanted| wanted == path));
         let mut text = String::new();
@@ -202,7 +217,9 @@ impl Recorder {
     }
 
     fn moment(&mut self) -> Result<Option<Moment>> {
-        let (Some(project), Some(store)) = (&self.project, self.store()) else { return Ok(None) };
+        let Some(project) = &self.project else { return Ok(None) };
+        store::secret_targets(&project.top, &mut self.private);
+        let store = self.store().unwrap();
         let moment = project.moment(&store, &self.dirty)?;
         self.dirty = moment.known();
         Ok(Some(moment))

@@ -140,6 +140,10 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - Auto and Ask no longer let through commands that hid what they do: outputs of `uniq` and the like, options made by the shell, `git` in a foreign repository that starts programs,
   `gh api` with fields, a yes for a pull request of another repository. Reading a login (`.env`, keys, `secrets.json`) always asks, also in the project; `.env.example` does not.
 - A yes until the crew ends covers only the folder that stood on the card, and a request of Codex for more rights says which.
+- Agents of a crew no longer go on when its process is killed (Linux), and a message or job is no longer lost when that happens at the wrong moment.
+- A refusal no longer makes Codex start another turn after it was done, cards of ended subagents go away, and progress shows tests as passed only when all did.
+- Many or large images no longer block a crew. A loop ends after its 7 days.
+- The changes of a crew do not show the content of a file that a link such as `.env` leads to.
 - A refused `/schedule`, `/loop` or `/goal` stands in the line again. `x` on a timer, a click on a role, and `p` in the details act only on what was chosen.
 - `R` no longer holds the window up. The native delete shows all its files before it takes a `yes`.
 - Notes: two writers at once keep both notes, archiving by a path finds exactly that note, a model replaces only notes of its project that it was shown, and secrets in notes

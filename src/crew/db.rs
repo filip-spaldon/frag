@@ -399,9 +399,15 @@ pub(crate) fn last_job(conn: &Connection, session: &str, role: &str) -> Result<O
 }
 
 /// Whether an agent did or said anything in a turn. Its errors do not count.
-pub fn worked(conn: &Connection, session: &str, turn: i64) -> Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND parent_id=?2
-        AND kind NOT IN ('turn_end','error','notice','changes'))", params![session, turn], |row| row.get(0))?)
+pub fn worked(conn: &Connection, session: &str, turn: i64) -> Result<bool> { worked_since(conn, session, turn, 0) }
+
+pub(super) fn worked_since(conn: &Connection, session: &str, turn: i64, after: i64) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND parent_id=?2 AND id>?3
+        AND kind NOT IN ('turn_end','error','notice','changes'))", params![session, turn, after], |row| row.get(0))?)
+}
+
+pub(super) fn last_event(conn: &Connection, session: &str) -> Result<i64> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(id),0) FROM crew_events WHERE session_id=?1", [session], |row| row.get(0))?)
 }
 
 /// Whether an agent did more in a turn than write.

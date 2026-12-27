@@ -160,6 +160,30 @@ fn stop_ends_a_goal_and_only_names_what_comes_later() {
 }
 
 #[test]
+fn rejected_command_leaves_goal_held() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [judge("blocked"), done("Sign in first.")]);
+    assert_eq!(crew.tell(goal("publish it")), State::NeedsYou);
+    crew.agents.turn(COORDINATOR, [judge("met"), done("Unexpected work.")]);
+    crew.agents.world().commands = vec!["known".into()];
+    let command = Command::RunCommand { name: "missing".into(), args: String::new(), typed: None };
+    assert!(crew.refused(command).contains("unknown mock command"));
+    assert_eq!(crew.agents.sent(COORDINATOR).len(), 1);
+    assert!(view(&crew).goal.unwrap().held);
+}
+
+#[test]
+fn long_loop_ends_before_day_twelve() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [done("First.")]);
+    crew.tell(timer(&crew, "check", 0, Some(Every::Ms(6 * 24 * 60 * MINUTE))));
+    crew.agents.turn(COORDINATOR, [done("Last.")]);
+    wait(&mut crew, 6 * 24 * 60);
+    assert_eq!(crew.answers().len(), 2);
+    assert!(view(&crew).timers.is_empty());
+}
+
+#[test]
 fn a_loop_comes_again_and_not_while_the_crew_works_or_asks() {
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [done("Green.")]);
@@ -186,10 +210,9 @@ fn a_loop_comes_again_and_not_while_the_crew_works_or_asks() {
     wait(&mut crew, 24 * 60);
     assert_eq!(crew.answers().len(), 4);
     // It does not run for ever.
-    crew.agents.turn(COORDINATOR, [done("The last.")]);
     wait(&mut crew, 7 * 24 * 60);
-    assert_eq!(crew.answers().len(), 5);
-    assert!(view(&crew).timers.is_empty() && crew.texts(Kind::Notice).iter().any(|text| text.contains("the last time after 7 days")));
+    assert_eq!(crew.answers().len(), 4);
+    assert!(view(&crew).timers.is_empty() && crew.texts(Kind::Notice).iter().any(|text| text.contains("loop expired after 7 days")));
 }
 
 #[test]

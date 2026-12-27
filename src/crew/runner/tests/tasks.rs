@@ -858,6 +858,10 @@ def turn(n, text):
     crew.until("the end", |crew| !crew.runner.as_ref().unwrap().in_turn());
     assert_eq!((crew.answers(), crew.texts(Kind::Said)), (vec!["Started.".to_owned()], vec!["The build passed.".to_owned()]));
     assert!(!crew.texts(Kind::Error).is_empty() && !crew.open_items().is_empty(), "the failure is shown");
+    crew.say("again");
+    crew.until("the replay", |crew| crew.answers().len() == 2);
+    let last = crew.events(Kind::Turn).pop().unwrap();
+    assert!(last.text.contains("are you there?") && last.text.contains("again"));
 }
 
 #[test]

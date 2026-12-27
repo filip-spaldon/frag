@@ -16,6 +16,7 @@ use crate::config::{Config, Paths};
 use crate::model::AgentKind;
 use anyhow::{Context, Result, ensure};
 use process::{Item, JsonChild};
+pub(crate) use process::{FrameTooLarge, MAX_SENT, wait_for_groups};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -274,7 +275,8 @@ pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
     let paths = Paths::from_env()?;
     let cfg = Config::load(&paths)?;
     let binary = &cfg.agent(role.def.agent).binary;
-    let (command, servers) = crate::adapters::role_command(binary, &role)?;
+    let (mut command, servers) = crate::adapters::role_command(binary, &role)?;
+    process::supervise(&mut command, &paths, role.session)?;
     match role.def.agent {
         AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, &role, servers, &paths)?)),
         AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, &role, servers, paths.agent_root(AgentKind::Codex))?)),
@@ -283,7 +285,8 @@ pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
 }
 
 #[cfg(test)]
-pub(crate) fn start_with(command: std::process::Command, role: &RoleStart<'_>, paths: &Paths) -> Result<Box<dyn Driver>> {
+pub(crate) fn start_with(mut command: std::process::Command, role: &RoleStart<'_>, paths: &Paths) -> Result<Box<dyn Driver>> {
+    process::supervise(&mut command, paths, role.session)?;
     let servers = RoleServers { program: "/stub/frag".into() };
     match role.def.agent {
         AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, role, servers, paths)?)),

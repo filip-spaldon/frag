@@ -85,6 +85,16 @@ fn stopping_a_task_only_targets_its_own_role() {
 }
 
 #[test]
+fn unconfirmed_background_cleanup_stays_open() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [tasks(&crew, COORDINATOR, vec![task("b1", "build", true)]), changed_tasks(), done("Started.")]);
+    crew.say("go");
+    crew.restore();
+    assert!(crew.refused(Command::StopTask { role: COORDINATOR.into(), task: "b1".into() }).contains("may still run"));
+    assert!(crew.open_items().iter().any(|text| text.contains("may still run")));
+}
+
+#[test]
 fn a_background_snapshot_survives_turn_end_and_restore() {
     let mut crew = Crew::with(crew_without_checks(Mode::Ask));
     let line = "printf 'late\n' > ./lib.rs";

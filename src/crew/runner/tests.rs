@@ -364,6 +364,68 @@ fn a_question_of_a_role_goes_to_the_coordinator() {
 }
 
 #[test]
+fn large_escaped_message_is_refused_before_queueing() {
+    let mut crew = Crew::new();
+    let runner = crew.runner.as_mut().unwrap();
+    let error = runner.carry_out(Command::Message("\0".repeat(12 << 20)), None).unwrap_err();
+    assert!(error.to_string().contains("too large"));
+    assert!(crew.events(Kind::User).is_empty());
+    crew.agents.turn(COORDINATOR, [done("Here.")]);
+    crew.say("next");
+    assert_eq!(crew.answers(), ["Here."]);
+}
+
+#[test]
+fn queued_images_and_replay_fit_separate_turns() {
+    for replay in [false, true] {
+        let mut crew = Crew::new();
+        let shot = crew.project.join("shot.gif");
+        fs::write(&shot, b"GIF89a\x01\0\x01\0").unwrap();
+        let images = |text: &str| Command::Images { text: text.into(), images: vec![shot.clone(); 6], numbers: Vec::new() };
+        if replay {
+            crew.agents.turn(COORDINATOR, [Step::Event(DriverEvent::ProtocolError("offline".into())), cut("")]);
+            crew.tell(images("first"));
+        } else {
+            db::send(&crew.store.conn, &crew.session, &images("first")).unwrap();
+        }
+        crew.agents.turn(COORDINATOR, [done("One.")]);
+        crew.agents.turn(COORDINATOR, [done("Two.")]);
+        crew.tell(images("second"));
+        assert_eq!(crew.answers(), ["One.", "Two."]);
+        assert!(crew.agents.world().sent.iter().all(|(_, turn)| turn.images.len() == 6));
+        assert!(db::waiting_messages(&crew.store.conn, &crew.session).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn task_words_do_not_consume_user_input() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [say("The build passed."), Step::Event(DriverEvent::TaskTurnOver),
+        Step::Event(DriverEvent::ProtocolError("did not begin".into())), cut("")]);
+    crew.say("which build?");
+    crew.agents.turn(COORDINATOR, [done("Yesterday's.")]);
+    crew.say("again");
+    assert!(crew.agents.sent(COORDINATOR)[1].contains("which build?"));
+    assert_eq!(crew.answers(), ["Yesterday's."]);
+}
+
+#[test]
+fn cut_discards_calls_and_keeps_progress() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "do not run"), cut("Halfway.")]);
+    crew.say("start");
+    assert_eq!(crew.jobs(), 0);
+    assert!(crew.answers().is_empty());
+    assert_eq!(crew.texts(Kind::Said), ["Halfway."]);
+    assert!(!crew.open_items().is_empty());
+    crew.agents.turn(COORDINATOR, [give("executor", "go")]);
+    crew.agents.turn("executor", [report("done", "Declared."), cut("Not done.")]);
+    crew.agents.turn(COORDINATOR, [done("Partial.")]);
+    crew.say("again");
+    assert_eq!(crew.job(1).state, JobState::Partial);
+}
+
+#[test]
 fn images_go_with_their_message_as_private_copies() {
     let mut crew = Crew::new();
     let shot = crew.project.join("shot.gif");

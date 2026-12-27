@@ -101,6 +101,40 @@ fn a_call_without_a_reply_leaves_the_role_alone() -> anyhow::Result<()> {
 include!("../../test_process.rs");
 
 #[test]
+fn role_group_ends_with_the_host() -> anyhow::Result<()> {
+    use std::io::{BufRead, BufReader};
+    const HOST: &str = "FRAG_TEST_ROLE_HOST";
+    if std::env::var_os(HOST).is_some() {
+        let mut role = std::thread::spawn(|| {
+            let paths = crate::config::Paths::with_home(Path::new(&std::env::var_os(HOST).unwrap()));
+            let mut command = shell(r#"sleep 6 & printf '{"agent":%s,"program":%s}\n' $$ $!; wait"#);
+            process::supervise(&mut command, &paths, "host")?;
+            process::JsonChild::spawn(&mut command)
+        }).join().unwrap()?;
+        // The spawning thread ended. Its host still owns a working role.
+        let Some(process::Item::Json(pids)) = role.read_until(Instant::now() + Duration::from_secs(2)) else {
+            anyhow::bail!("no role after thread exit");
+        };
+        println!("\npids {pids}");
+        std::thread::sleep(Duration::from_secs(8));
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let paths = crate::config::Paths::with_home(dir.path());
+    std::fs::create_dir_all(paths.active_sessions_dir())?;
+    let mut host = Command::new(std::env::current_exe()?).args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+        .env(HOST, dir.path()).stdout(std::process::Stdio::piped()).spawn()?;
+    let line = BufReader::new(host.stdout.take().unwrap()).lines().map_while(Result::ok)
+        .find_map(|line| line.strip_prefix("pids ").map(str::to_owned));
+    host.kill()?;
+    host.wait()?;
+    process::wait_for_groups(&paths, "host")?;
+    let pids: serde_json::Value = serde_json::from_str(&line.expect("agent started"))?;
+    for name in ["agent", "program"] { assert_process_stopped(&pids[name].to_string()); }
+    Ok(())
+}
+
+#[test]
 fn a_role_ends_with_all_its_programs() -> anyhow::Result<()> {
     type End = fn(process::JsonChild);
     let ends: [End; 3] = [|mut child| child.shutdown().unwrap(), drop, |mut child| {

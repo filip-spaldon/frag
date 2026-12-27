@@ -209,7 +209,7 @@ impl Runner {
         for card in db::unconfirmed(&self.store.conn, &self.session)? {
             self.settle(card, None, "unknown outcome: frag ended before the agent confirmed the answer")?;
         }
-        // Their processes are gone.
+        // The previous host cannot answer these requests.
         self.runtime.coordinator_commands = None;
         self.recover_tasks()?;
         for (id, task) in self.flow.waits() {
@@ -229,8 +229,14 @@ impl Runner {
         let seen = self.seen(&role, item)?;
         self.live(&role).turn = Some(Turn::new(event.id, item, Todo::again(event), seen));
         let why = "frag was stopped while it worked.".to_owned();
-        // The recorder begins before the agent gets its text.
+        if matches!(item, Item::Job(_)) && self.runtime.unsent_job == Some(event.id) {
+            return self.end_turn(&role, End::Unsent);
+        }
+        // Older checkpoints have no dispatch marker. Once dispatch could have begun, do not repeat a job silently.
         let sent = self.recorder.open_turns().contains(&event.id);
+        let why = if sent && matches!(item, Item::Job(_)) && !db::worked(&self.store.conn, &self.session, event.id)? {
+            "frag was stopped during dispatch. Delivery to the agent is unconfirmed.".to_owned()
+        } else { why };
         let command = event.payload.get("command").is_some();
         let later = !command && (item == Item::Lead || !sent || self.halted == Some(State::Paused));
         self.end_turn(&role, if later { End::Later(why) } else { End::Broken(why) })

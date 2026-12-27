@@ -319,6 +319,57 @@ fn an_older_record_loads_without_what_was_outside_git() {
 }
 
 #[test]
+fn recorder_replaced_directory_is_a_deletion() {
+    let f = fixture();
+    let repo = f.repo();
+    let mut recorder = f.open(&repo);
+    put(&f.home.join("lib.rs"), "unrelated words");
+    let (files, _) = whole_job(&mut recorder, 1, || {
+        fs::rename(repo.join("src"), repo.join("old")).unwrap();
+        std::os::unix::fs::symlink(&f.home, repo.join("src")).unwrap();
+    });
+    assert!(names(&repo, &files).contains(&"D src/lib.rs".to_string()));
+    assert!(!stored(&f).contains("unrelated words"));
+    assert!(diff(&recorder, 1, &repo.join("src")).contains(f.home.to_str().unwrap()));
+}
+
+#[test]
+fn recorder_secret_alias_hides_both_sides() {
+    let f = fixture();
+    let repo = f.repo();
+    let mut recorder = f.open(&repo);
+    std::os::unix::fs::symlink("../a.txt", repo.join("src/.env.log")).unwrap();
+    whole_job(&mut recorder, 1, || put(&repo.join("a.txt"), "private words"));
+    assert!(!stored(&f).contains("private words"));
+    assert!(diff(&recorder, 1, &repo.join("a.txt")).contains("secret"));
+    whole_job(&mut recorder, 2, || {
+        put(&repo.join("a.txt"), "more private words");
+        commit(&repo, "update");
+    });
+    assert!(diff(&recorder, 2, &repo.join("a.txt")).contains("secret"));
+}
+
+#[test]
+fn recorder_alias_added_later_hides_old_and_deleted_targets() {
+    let f = fixture();
+    let repo = f.repo();
+    let mut recorder = f.open(&repo);
+    whole_job(&mut recorder, 1, || {
+        put(&repo.join("a.txt"), "once public");
+        put(&repo.join("b.txt"), "still public");
+        commit(&repo, "update");
+    });
+    let target = repo.join("a.txt");
+    whole_job(&mut recorder, 2, || {
+        fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink("../a.txt", repo.join("src/.env")).unwrap();
+    });
+    assert!(diff(&recorder, 2, &target).contains("secret"));
+    let old = recorder.diff(Some(1), None, 0, usize::MAX).unwrap();
+    assert!(old.contains("still public") && !old.contains("once public"));
+}
+
+#[test]
 fn secret_files_have_no_content() {
     let f = fixture();
     let repo = f.repo();

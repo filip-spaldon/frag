@@ -53,6 +53,31 @@ fn restore_after_kill() {
 }
 
 #[test]
+fn recorder_checkpoint_does_not_confirm_delivery() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "add it"), done("")]);
+    db::send(&crew.store.conn, &crew.session, &Command::Message("go".into())).unwrap();
+    let runner = crew.runner.as_mut().unwrap();
+    runner.step().unwrap();
+    runner.listen().unwrap();
+    // Commit the turn, then its recorder, without reaching dispatch.
+    runner.atomic(|this| {
+        this.go_on()?;
+        this.effects.clear();
+        Ok(())
+    }).unwrap();
+    let id = runner.live("executor").turn.as_ref().unwrap().id;
+    runner.start_process("executor", id).unwrap();
+    runner.open_turn("executor", id).unwrap();
+    crew.agents.turn("executor", [report("done", "Added."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Added.")]);
+    crew.restore();
+    crew.run();
+    assert_eq!(crew.agents.sent("executor").len(), 1);
+    assert_eq!(crew.job(1).state, JobState::Done);
+}
+
+#[test]
 fn a_crash_ends_the_job_with_what_is_known() {
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [give("executor", "add it")]);

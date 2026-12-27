@@ -29,6 +29,48 @@ fn decide(crew: &mut Crew, decision: Decision) -> State {
 }
 
 #[test]
+fn quota_precedes_a_report() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    crew.agents.turn("executor", [report("done", "Provisional."), Step::Event(DriverEvent::RateLimited { resets_at: None }), cut("")]);
+    crew.say("go");
+    assert_eq!(crew.job(1).state, JobState::Waits);
+    assert!(crew.events(Kind::Result).is_empty());
+    crew.restore();
+    ends_well(&crew, "executor");
+    assert_eq!(decide(&mut crew, Decision::Allow), State::Idle);
+    assert!(crew.agents.sent("executor")[1].contains("Provisional."));
+    assert_eq!(crew.job(1).state, JobState::Done);
+}
+
+#[test]
+fn giving_up_quota_preserves_partial_work() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    crew.agents.turn("executor", [report("done", "Provisional."), Step::Event(DriverEvent::RateLimited { resets_at: None }), cut("")]);
+    crew.say("go");
+    crew.agents.turn(COORDINATOR, [done("Stopped.")]);
+    decide(&mut crew, Decision::Deny { reason: "stop".into() });
+    assert_eq!(crew.job(1).state, JobState::Partial);
+    assert_eq!(crew.job(1).report.unwrap().did, "Provisional.");
+}
+
+#[test]
+fn quota_uses_current_job_description() {
+    let mut crew = Crew::new();
+    runs_low(&mut crew, AgentKind::Codex, None);
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    let request = crew.cards()[0].0;
+    let mut role = crew.runner.as_ref().unwrap().def.roles["executor"].clone();
+    role.job = "Use revised instructions.".into();
+    crew.tell(Command::SetRole { name: "executor".into(), role: Some(role) });
+    ends_well(&crew, "executor");
+    crew.tell(Command::Decide { request, decision: Decision::Allow, scope: Scope::Once });
+    assert!(crew.agents.sent("executor")[0].contains("Use revised instructions."));
+}
+
+#[test]
 fn a_limit_stops_only_its_role_until_the_reset() {
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [give("executor", "first"), give("planner", "second"), give("executor", "third")]);

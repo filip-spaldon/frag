@@ -12,6 +12,22 @@ use std::path::{Path, PathBuf};
 pub const MAX_IMAGES: usize = 10;
 pub const MAX_BYTES: u64 = 5 << 20;
 
+/// Leave room for the agent protocol, role instructions and context around a user message.
+pub(super) const MESSAGE_BYTES: usize = super::driver::MAX_SENT - (1 << 20);
+
+/// Upper bound for the JSON string, message separator and base64 blocks.
+pub(super) fn message_bytes(text: &str, images: &[PathBuf]) -> usize {
+    let text_bytes: usize = text.bytes().map(|byte| match byte {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+        0..=31 => 6,
+        _ => 1,
+    }).sum();
+    images.iter().fold(text_bytes.saturating_add(4), |total, image| {
+        let bytes = fs::symlink_metadata(image).map_or(MAX_BYTES, |meta| meta.len().min(MAX_BYTES));
+        total.saturating_add((bytes as usize).div_ceil(3) * 4 + 128)
+    })
+}
+
 /// Copies an image to frag's own folder and gives the path of the copy.
 pub fn keep(paths: &Paths, session: &str, source: &Path) -> Result<PathBuf> {
     let folder = folder(paths, session)?;

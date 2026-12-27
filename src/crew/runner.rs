@@ -60,6 +60,9 @@ struct Runtime {
     memory_through: i64,
     /// The flow's running item while it has no turn.
     todo: Option<Todo>,
+    /// Member turn committed before dispatch. Cleared immediately before writing to the driver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsent_job: Option<i64>,
     /// What the Coordinator was given in a turn that failed before it did anything. The next one begins with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     unheard: Option<Todo>,
@@ -286,6 +289,7 @@ impl Runner {
         let cfg = Config::load(paths)?;
         let def = db::load(&store.conn, session)?.def;
         let locks = lock(paths, session, &def)?;
+        driver::wait_for_groups(paths, session)?;
         // Read again: another runner may have worked until the lock was free.
         let saved = db::load(&store.conn, session)?;
         let mut runner = Self::build(store, paths, &cfg, session.to_owned(), saved, locks)?;

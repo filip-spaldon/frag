@@ -105,6 +105,28 @@ impl Drop for Lock {
 #[derive(Clone)]
 pub(super) struct Store { pub dir: PathBuf, pub root: PathBuf, pub objects: PathBuf, pub format: String, pub private: Vec<PathBuf> }
 
+/// The folder of a file, if no link leads to it. `root` has none.
+fn real_folder(root: &Path, folder: &Path) -> std::io::Result<()> {
+    let below = folder.strip_prefix(root).map_err(|_| std::io::ErrorKind::NotFound)?;
+    if folder.canonicalize()? == root.canonicalize()?.join(below) { Ok(()) } else { Err(std::io::ErrorKind::NotFound.into()) }
+}
+
+/// Notes where the links with a secret name lead, of all that git knows or ignores: an ignored `.env` can name a tracked file.
+/// What lies in an ignored folder does not count.
+pub(super) fn secret_targets(root: &Path, private: &mut Vec<PathBuf>) {
+    let list = |args: &[&str]| super::project::git(root, args, None).unwrap_or_default();
+    let known = list(&["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
+    let ignored = list(&["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
+    for name in known.split(|b| *b == 0).chain(ignored.split(|b| *b == 0)).filter(|name| !name.is_empty() && !name.ends_with(b"/")) {
+        let path = root.join(OsStr::from_bytes(name));
+        if super::secret_name(&path, private) && let Ok(link) = fs::read_link(&path)
+            && let Ok(target) = crate::fs_safe::resolve_ancestors(&path.parent().unwrap_or(root).join(link))
+            && target.starts_with(root) && target.to_str().is_some() && !private.contains(&target) {
+            private.push(target);
+        }
+    }
+}
+
 impl Store {
     fn git(&self, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut cmd = Command::new("git");
@@ -184,7 +206,17 @@ impl Store {
     pub fn observe(&self, files: BTreeSet<PathBuf>, known: &State) -> Result<Vec<(PathBuf, Option<Seen>)>> {
         let mut out = Vec::with_capacity(files.len());
         let (mut contents, mut size) = (Vec::new(), 0);
+        let mut real = BTreeSet::new();
         for path in files {
+            let Some(folder) = path.parent() else { continue };
+            if !real.contains(folder) {
+                match real_folder(&self.root, folder) {
+                    Ok(()) => { real.insert(folder.to_owned()); }
+                    // A link in the place of the folder: the file is gone, whatever has its name there.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => { out.push((path, None)); continue; }
+                    Err(_) => {}
+                }
+            }
             let meta = match path.symlink_metadata() {
                 Ok(meta) if meta.is_file() || meta.is_symlink() => meta,
                 // A file in a folder that was closed is not deleted.

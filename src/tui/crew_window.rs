@@ -34,6 +34,7 @@ use crate::crew::title;
 use crate::crew::view::{Turn, View};
 use crate::git;
 use crate::host::crew::{self as hosts, Crews, Start};
+use crate::ingest;
 use crate::live::{self, Live, shown_spec};
 use crate::model::now_ms;
 use crate::store::Store;
@@ -743,17 +744,17 @@ impl App {
     }
 
     pub(super) fn new_crew(&mut self, new: NewCrew) {
-        // The Coordinator goes on with the newest native session.
-        if new.session.is_some() { self.refresh(); }
         let def = match CrewDef::load(&self.ctx.cfg, &new.name) {
             Ok(def) => CrewDef { mode: new.mode, ..def },
             Err(e) => return self.no_crew(new.form, format!("{e:#}")),
         };
         self.info("making the crew…");
-        let paths = self.ctx.paths.clone();
+        let (paths, cfg) = (self.ctx.paths.clone(), self.ctx.cfg.clone());
         self.crew_calls.under_way += 1;
         self.crew_thread(move || {
             let made = Store::open(&paths.db).and_then(|store| {
+                // The Coordinator goes on with the newest native session.
+                if new.session.is_some() { let _ = ingest::run(&store, &paths, &cfg, false); }
                 Runner::create_with_privacy(store, &paths, def, &new.name, new.session.as_deref(), &new.cwd, new.private)
             });
             CrewNews::Made(made.map(|runner| runner.session().to_owned()), new)
@@ -836,7 +837,7 @@ impl App {
             CrewNews::Made(Err(e), new) => self.no_crew(new.form, format!("{e:#}")),
             CrewNews::Made(Ok(session), NewCrew { command, .. }) => {
                 self.msg = None;
-                self.refresh();
+                self.refresh_behind();
                 self.bring_in_sight(&session);
                 match command {
                     None => self.open_crew(&session),
@@ -1164,7 +1165,7 @@ impl App {
         match self.ctx.store.rename_session(session, title) {
             Ok(title) => {
                 if let Screen::Crew(window) = &mut self.screen && window.session == session { window.view.title.clone_from(&title); }
-                self.refresh();
+                self.refresh_behind();
                 self.info(format!("the session is now: {}", crate::cli::plain(&title)));
                 self.report_crew();
             }

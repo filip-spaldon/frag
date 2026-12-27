@@ -97,6 +97,9 @@ pub fn exact(s: &str) -> String {
     plain(s).chars().map(|c| if unseen(c) { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect()
 }
 
+/// A path the user decides on, always on one line.
+pub fn exact_path(path: &std::path::Path) -> String { exact(&path.display().to_string()).replace('\n', "\\n").replace('\t', "\\t") }
+
 pub fn truncate(s: &str, max: usize) -> String {
     let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     if flat.chars().count() <= max {
@@ -508,13 +511,13 @@ pub fn reopen(session: String) -> Result<()> {
         println!("restored {} transcript file(s)", r.moved);
     }
     for f in &r.kept {
-        eprintln!("frag: kept in the trash, its path is taken: {}", plain(&f.display().to_string()));
+        eprintln!("frag: kept in the trash, its path is taken: {}", exact_path(f));
     }
     if !r.kept.is_empty() {
-        eprintln!("frag: move the file at that path away and run `frag reopen {}` again; the trash copy is in {}", short(&sid), trash::session_dir(&ctx.paths, &sid).display());
+        eprintln!("frag: move the file at that path away and run `frag reopen {}` again; the trash copy is in {}", short(&sid), exact_path(&trash::session_dir(&ctx.paths, &sid)));
     }
     for f in &r.unknown {
-        eprintln!("frag: kept in the trash, frag does not know where it was: {}", plain(&f.display().to_string()));
+        eprintln!("frag: kept in the trash, frag does not know where it was: {}", exact_path(f));
     }
     println!("{} -> active", short(&sid));
     Ok(())

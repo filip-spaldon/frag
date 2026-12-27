@@ -269,6 +269,15 @@ const READS: &str = "reading the newest turns…";
 /// Within this time a dialog just opens.
 const AT_ONCE: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 40 });
 
+/// The branch in the folder of a dialog. git can take long there, so the dialog is there first.
+pub(super) struct BranchOf {
+    pub session: String,
+    /// What the dialog shows without it.
+    pub place: String,
+    pub done: Receiver<Option<String>>,
+    pub until: Instant,
+}
+
 /// The branch checked out in `folder`, when it is a git folder.
 fn branch(folder: &str) -> Option<String> {
     let mut git = Command::new("git");
@@ -283,10 +292,39 @@ impl App {
         self.poll_running();
         match self.open_form(session) {
             Ok(form) => {
+                let place = form.place.clone();
                 self.dialog = Some(Dialog::Open(Box::new(form)));
-                if let Some(session) = session { self.read_session(session, None); }
+                if let Some(session) = session {
+                    self.ask_folder_branch(session, place);
+                    self.read_session(session, None);
+                }
             }
             Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    fn ask_folder_branch(&mut self, session: &str, place: String) {
+        let Ok(row) = self.ctx.store.session(session) else { return };
+        let (tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(branch(&row.cwd)));
+        self.branch = Some(BranchOf { session: session.to_owned(), place, done, until: Instant::now() + READ_LIMIT });
+        let soon = Instant::now() + AT_ONCE;
+        while self.branch.is_some() && Instant::now() < soon {
+            std::thread::sleep(Duration::from_millis(2));
+            self.take_branch();
+        }
+    }
+
+    /// Shows the branch if the dialog still is the one it was looked up for.
+    pub(super) fn take_branch(&mut self) {
+        let Some(look) = &self.branch else { return };
+        let name = match look.done.try_recv() {
+            Err(TryRecvError::Empty) if Instant::now() < look.until => return,
+            name => name.ok().flatten(),
+        };
+        let Some(BranchOf { session, place, .. }) = self.branch.take() else { return };
+        if let (Some(name), Some(Dialog::Open(form))) = (name, &mut self.dialog) && form.session.as_ref() == Some(&session) && form.place == place {
+            form.place = format!("{place} · {name}");
         }
     }
 
@@ -388,10 +426,7 @@ impl App {
         };
         crew.take(&self.ctx.cfg);
         let sel = if crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
-        let place = row.as_ref().map_or(String::new(), |s| {
-            let folder = crate::cli::home_rel(&self.ctx.paths, &s.cwd);
-            branch(&s.cwd).map_or(folder.clone(), |b| format!("{folder} · {b}"))
-        });
+        let place = row.as_ref().map_or(String::new(), |s| crate::cli::home_rel(&self.ctx.paths, &s.cwd));
         let mut form = OpenForm {
             session: session.map(str::to_string),
             from: None,

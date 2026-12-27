@@ -1632,7 +1632,14 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     } else { None };
     let cap = cap - usize::from(pinned.is_some());
     let max = body.len().saturating_sub(cap);
-    let top = selection::offset(Region::Dialog, 0, max);
+    let native = if let Dialog::Delete(form) = dialog && form.native { Some(form) } else { None };
+    let top = selection::offset(Region::Dialog, native.map_or(0, |form| form.scroll.min(max)), max);
+    let mut place = None;
+    if let Some(form) = native {
+        form.view.set((cap, max));
+        if top == max && (cap > 0 || max == 0) { form.read.set(true); }
+        if max > 0 { place = Some(format!("{}–{} of {}{}", top + 1, top + cap, body.len(), if form.unread() { " · ↑↓ to the end, then enter" } else { " · ↑↓" })); }
+    }
     let mut doc = Document::default();
     let mut right = Document::default();
     let columns = matches!(dialog, Dialog::Help) && w == 130;
@@ -1657,7 +1664,8 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     body.extend(pinned);
     let cursor = body.iter().enumerate().find_map(|(row, (_, column, _))| column.map(|column| (row, column)));
     let r = centered(area, w, (body.len() + tail.len()) as u16 + 2 + pad);
-    let block = frame(title, danger).padding(Padding::new(2, 2, pad, 0));
+    let mut block = frame(title, danger).padding(Padding::new(2, 2, pad, 0));
+    if let Some(place) = place { block = block.title_bottom(edge(place)); }
     let inner = block.inner(r);
     let text_area = Rect { height: text_height, ..inner };
     if columns {
@@ -1666,7 +1674,7 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     } else {
         selection::register(Region::Dialog, text_area, top, doc.into());
     }
-    if matches!(dialog, Dialog::Pick(_)) { mouse::hit(inner, Target::Wheel); }
+    if matches!(dialog, Dialog::Pick(_)) || native.is_some() { mouse::hit(inner, Target::Wheel); }
     for (y, (_, col, source)) in body.iter().enumerate() {
         let area = mouse::row(inner, y);
         let select = |i| mouse::hit(area, Target::Row(i, title.to_string()));

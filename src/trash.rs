@@ -180,13 +180,13 @@ pub fn native_files(store: &Store, sid: &str) -> Result<Vec<(AgentKind, PathBuf)
 pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKind, PathBuf)]) -> Vec<String> {
     let mut l = vec![format!("Transcripts of session {}:", sid.chars().take(8).collect::<String>())];
     for (a, f) in files {
-        l.push(format!("  [{a}] {}{}", f.display(), if f.exists() { "" } else { "  (already missing)" }));
+        l.push(format!("  [{a}] {}{}", crate::cli::exact_path(f), if f.exists() { "" } else { "  (already missing)" }));
     }
     if files.iter().any(|(agent, _)| *agent == AgentKind::Agy) {
         l.push("This session has an Antigravity database. Only frag-only trash is available.".into());
         return l;
     }
-    l.push(format!("They move to {} and can be restored with `frag reopen` until the trash is purged", session_dir(paths, sid).display()));
+    l.push(format!("They move to {} and can be restored with `frag reopen` until the trash is purged", crate::cli::exact_path(&session_dir(paths, sid))));
     l.push(format!("after {} days. Purging is irreversible.", cfg.trash.purge_after_days));
     if files.iter().any(|(a, _)| *a == AgentKind::Codex) {
         l.push("Codex keeps its index row (state_5.sqlite, which frag never edits): resuming that thread reports \"no rollout found\".".into());
@@ -446,6 +446,16 @@ mod tests {
         assert_eq!(fs::read_to_string(tdir.join("0-a.jsonl")).unwrap(), "data");
         fs::write(&a, "newer").unwrap();
         assert!(move_files(std::slice::from_ref(&a), &tdir).is_err(), "the names in it are not overwritten");
+    }
+
+    #[test]
+    fn a_folder_name_cannot_hide_a_line_of_the_warning() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let files = [(AgentKind::Claude, PathBuf::from("/p/a\u{1b}[2K\u{1b}[1A\n  [claude] /safe\tx\u{202e}y/a.jsonl"))];
+        let warning = native_warning(&paths, &Config::default(), "019f0000", &files);
+        assert_eq!(warning[1], "  [claude] /p/a\\u{1b}[2K\\u{1b}[1A\\n  [claude] /safe\\tx\\u{202e}y/a.jsonl  (already missing)");
+        assert!(warning.iter().all(|line| !line.chars().any(char::is_control)));
     }
 
     #[test]

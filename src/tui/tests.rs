@@ -1824,8 +1824,6 @@ fn interface_never_waits_for_the_network() {
 
     let start = Instant::now();
     f.app.on_key(ch('R'));
-    assert!(std::mem::take(&mut f.app.want_refresh));
-    f.app.refresh_with_workspace_sync();
     render(&mut f.app, 120, 24);
     let list_refresh = start.elapsed();
 
@@ -3762,6 +3760,113 @@ fn a_slow_read_holds_only_the_chosen_row() {
         if leaves { f.app.on_key(code(KeyCode::Esc)); }
         f.app.tick();
         assert_eq!((f.app.pending.is_none(), f.app.dialog.is_none()), (leaves, true));
+    }
+}
+
+/// Claude's history is a pipe nobody writes to, so the index cannot end.
+#[test]
+fn an_index_run_holds_no_key_up() {
+    use std::time::{Duration, Instant};
+    const CLAUDE: &str = "0190b000-0000-7000-8000-0000000000c2";
+    let mut f = fx_on_disk(true);
+    let paths = f.app.ctx.paths.clone();
+    let folder = f.dir.path().join("app");
+    std::fs::create_dir_all(&folder).unwrap();
+    native_turn(&paths, AgentKind::Claude, CLAUDE, &folder, "find the heron bug", "It is in the parser.");
+    let history = paths.agent_root(AgentKind::Claude).join("history.jsonl");
+    assert!(std::process::Command::new("mkfifo").arg(&history).status().unwrap().success());
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(10));
+        let pipe = std::fs::OpenOptions::new().write(true).open(&history).unwrap();
+        std::fs::remove_file(&history).unwrap();
+        drop(pipe);
+    });
+    let start = Instant::now();
+    f.app.on_key(ch('R'));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Up));
+    // The one that runs may be past what changed since: one more follows.
+    f.app.on_key(ch('R'));
+    assert!(f.app.tick(), "it says that it works");
+    assert!(render(&mut f.app, 120, 30).contains("re-indexing…"), "{:?}", f.app.msg.as_ref().map(|msg| &msg.text));
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    native_turn(&paths, AgentKind::Claude, CLAUDE, &folder, "fix the heron bug", "Fixed in lexer.rs.");
+    go_on.send(()).unwrap();
+    while f.app.indexing.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(30), "it does not end");
+        f.app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    writer.join().unwrap();
+    assert!(f.app.msg.is_none(), "{:?}", f.app.msg.as_ref().map(|msg| &msg.text));
+    let segment = f.app.ctx.store.segment(&format!("claude:{CLAUDE}")).unwrap().unwrap();
+    assert_eq!(f.app.ctx.store.session(&segment.session_id.unwrap()).unwrap().turns, 2);
+}
+
+#[test]
+fn a_late_branch_shows_only_in_its_own_dialog() {
+    use std::time::{Duration, Instant};
+    use super::open_dialog::BranchOf;
+    let (mut f, sid, _) = login_flow();
+    let look = |f: &mut Fx, session: &str| {
+        f.app.on_key(code(KeyCode::Esc));
+        f.app.open_dialog(Some(&sid));
+        let Some(Dialog::Open(form)) = &mut f.app.dialog else { panic!("no dialog") };
+        assert!(form.place.ends_with(" · master") && f.app.branch.is_none(), "{}", form.place);
+        form.place = "~/app".into();
+        let (tx, done) = std::sync::mpsc::channel();
+        f.app.branch = Some(BranchOf { session: session.into(), place: "~/app".into(), done, until: Instant::now() + Duration::from_secs(60) });
+        assert!(f.app.tick(), "the dialog is there and goes on looking");
+        tx
+    };
+    let place = |f: &Fx| match &f.app.dialog { Some(Dialog::Open(form)) => form.place.clone(), _ => panic!("no dialog") };
+    for (session, shows) in [(sid.as_str(), "~/app · late"), ("another", "~/app")] {
+        let tx = look(&mut f, session);
+        assert_eq!(place(&f), "~/app");
+        tx.send(Some("late".into())).unwrap();
+        f.app.tick();
+        assert_eq!((place(&f).as_str(), f.app.branch.is_none()), (shows, true));
+    }
+    // git never answers.
+    let _tx = look(&mut f, &sid);
+    f.app.branch.as_mut().unwrap().until = Instant::now();
+    f.app.tick();
+    assert!(f.app.branch.is_none() && place(&f) == "~/app");
+}
+
+#[test]
+fn a_delete_needs_its_whole_list_in_sight() {
+    for (w, h) in [(100, 8), (160, 8), (60, 16), (50, 30), (120, 30)] {
+        let (mut f, sid, _) = login_flow();
+        f.app.ctx.store.conn.execute("DELETE FROM segments WHERE agent='agy'", []).unwrap();
+        select(&mut f.app, &sid);
+        f.app.on_key(ch('d'));
+        f.app.on_key(code(KeyCode::Tab));
+        let Some(Dialog::Delete(form)) = &mut f.app.dialog else { panic!("no delete dialog") };
+        let files: Vec<_> = form.files.iter().map(|(_, file)| file.clone()).collect();
+        // As with many transcripts.
+        for n in 0..30 { form.warning.insert(1, format!("  [codex] /sessions/rollout-{n}.jsonl")); }
+        type_str(&mut f.app, "yes");
+        let first = render(&mut f.app, w, h);
+        assert!(first.contains("Type yes to confirm: yes") && first.contains("to the end, then enter"), "{w}x{h}:\n{first}");
+        if std::env::var_os("SHOW").is_some() { println!("{first}"); }
+        f.app.on_key(code(KeyCode::Enter));
+        assert!(f.app.dialog.is_some() && files.iter().all(|file| file.exists()), "{w}x{h}");
+        let mut seen = first;
+        for _ in 0..60 {
+            f.app.on_key(code(KeyCode::PageDown));
+            seen += &render(&mut f.app, w, h);
+        }
+        for n in 0..30 { assert!(seen.contains(&format!("rollout-{n}.jsonl")), "{w}x{h} misses {n}"); }
+        let last = render(&mut f.app, w, h);
+        if std::env::var_os("SHOW").is_some() { println!("{last}"); }
+        assert!(last.contains("Purging is irreversible") && !last.contains("then enter"), "{w}x{h}:\n{last}");
+        // Back up in the list it still counts as read.
+        f.app.on_key(code(KeyCode::Up));
+        render(&mut f.app, w, h);
+        f.app.on_key(code(KeyCode::Enter));
+        assert!(f.app.dialog.is_none() && files.iter().all(|file| !file.exists()), "{w}x{h}: {:?}", f.app.msg.as_ref().map(|msg| &msg.text));
     }
 }
 

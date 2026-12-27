@@ -10,7 +10,7 @@ use super::open_dialog::OpenForm;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
-use crate::config::{AccessRole, KeyAction, format_key_event};
+use crate::config::{AccessRole, Config, KeyAction, Paths, format_key_event};
 use crate::crew;
 use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
@@ -31,7 +31,7 @@ use ratatui::widgets::TableState;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, TryRecvError}};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -616,6 +616,16 @@ pub struct DeleteForm {
     pub warning: Vec<String>,
     pub native: bool,
     pub typed: Input,
+    pub scroll: usize,
+    /// Rows on a page and the last scroll position, as drawn.
+    pub view: Cell<(usize, usize)>,
+    /// All of the list was in sight.
+    pub read: Cell<bool>,
+}
+
+impl DeleteForm {
+    /// Some of what `enter` would move was never in sight.
+    pub fn unread(&self) -> bool { self.view.get().1 > 0 && !self.read.get() }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -1145,7 +1155,6 @@ pub struct App {
     pub busy: Option<String>,
     pub quit: bool,
     pub pending: Option<Pending>,
-    pub want_refresh: bool,
     pub cwd: String,
     /// Sessions currently open in any live frag window on this machine (OS `flock`).
     pub active_sessions: std::collections::HashSet<String>,
@@ -1169,6 +1178,8 @@ pub struct App {
     host_start: Option<HostStart>,
     /// What the open dialog waits for.
     pub(super) reading: Option<super::open_dialog::Reading>,
+    pub(super) branch: Option<super::open_dialog::BranchOf>,
+    pub(super) indexing: Option<Indexing>,
     /// The agents that run now.
     pub running: Vec<Running>,
     /// What the crews do, by their session.
@@ -1220,7 +1231,6 @@ impl App {
             busy: None,
             quit: false,
             pending: None,
-            want_refresh: false,
             cwd,
             active_sessions: std::collections::HashSet::new(),
             active_sessions_checked: Instant::now(),
@@ -1235,6 +1245,8 @@ impl App {
             calls: Default::default(),
             host_start: None,
             reading: None,
+            branch: None,
+            indexing: None,
             running: Vec::new(),
             crews: HashMap::new(),
             crew_names: HashMap::new(),
@@ -1494,9 +1506,56 @@ impl App {
         }
     }
 
-    /// Incremental ingest and trash purge, without touching the terminal.
+    /// Incremental ingest and trash purge, without touching the terminal. All waits for it: only before the window is there.
     pub fn refresh(&mut self) {
-        match ingest::run(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, false) {
+        let done = index(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg);
+        self.indexed(done);
+    }
+
+    /// The same on a thread and a connection of its own. What runs shows at once, what was indexed once it is done.
+    /// One runs at a time: what is asked meanwhile follows it, as it can have been past the file that changed.
+    pub(super) fn refresh_behind(&mut self) {
+        #[cfg(test)]
+        if self.ctx.store.conn.path().is_none_or(str::is_empty) {
+            // No other thread can see such a database.
+            return self.refresh();
+        }
+        self.poll_running();
+        self.reload();
+        if let Some(indexing) = &mut self.indexing {
+            indexing.again = true;
+            return;
+        }
+        let (paths, cfg, (tx, done)) = (self.ctx.paths.clone(), self.ctx.cfg.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            let _ = tx.send(match crate::store::Store::open(&paths.db) {
+                Ok(store) => index(&store, &paths, &cfg),
+                Err(e) => (Err(e), Ok(0)),
+            });
+        });
+        self.indexing = Some(Indexing { done, again: false, sync: None });
+    }
+
+    fn take_index(&mut self) {
+        let Some(indexing) = &self.indexing else { return };
+        let done = match indexing.done.try_recv() {
+            Ok(done) => done,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => (Err(anyhow::anyhow!("it ended without an answer")), Ok(0)),
+        };
+        let Some(Indexing { again, sync, .. }) = self.indexing.take() else { return };
+        if !again && self.msg.as_ref().is_some_and(|msg| msg.text == INDEXES) { self.msg = None; }
+        self.indexed(done);
+        if again {
+            self.refresh_behind();
+            if let Some(indexing) = &mut self.indexing { indexing.sync = sync; }
+        } else if sync.is_some() {
+            self.request_sync(sync);
+        }
+    }
+
+    fn indexed(&mut self, (index, purged): Indexed) {
+        match index {
             Ok(r) => {
                 self.ctx.cfg.apply_last_used(&self.ctx.store, &self.ctx.paths);
                 if let Some(e) = r.errors.first() {
@@ -1506,7 +1565,7 @@ impl App {
             Err(e) => self.error(format!("index failed: {e:#}")),
         }
         self.indexed_at = Instant::now();
-        match trash::purge_expired(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg) {
+        match purged {
             Ok(n) if n > 0 => self.info(format!("purged {n} expired trashed session(s)")),
             Ok(_) => {}
             Err(e) => self.error(format!("trash purge failed: {e:#}")),
@@ -1516,14 +1575,17 @@ impl App {
         self.offer_share_notice();
     }
 
-    /// Refreshes local transcripts and syncs the active remote workspace (`R` in remote workspace).
+    /// Refreshes local transcripts and then syncs the remote workspace that is shown (`R`).
     pub fn refresh_with_workspace_sync(&mut self) {
-        self.refresh();
-        if self.workspace == "personal" {
-            self.nudge_sync();
+        self.info(INDEXES);
+        self.refresh_behind();
+        let sync = (self.workspace != "personal").then(|| self.workspace.clone());
+        if let Some(indexing) = &mut self.indexing {
+            if sync.is_some() { indexing.sync = sync; }
             return;
         }
-        self.request_sync(Some(self.workspace.clone()));
+        if self.msg.as_ref().is_some_and(|msg| msg.text == INDEXES) { self.msg = None; }
+        if sync.is_some() { self.request_sync(sync); }
     }
 
     /// Does what a key asked for. Only the editor and an attached agent take the terminal.
@@ -1626,18 +1688,18 @@ impl App {
         match launched {
             // Keys that are meant for a dialog, a search or a crew would go to the agent.
             Ok(Launched::Host(_, None)) if self.dialog.is_some() || self.search.is_some() || matches!(self.screen, Screen::Crew(_)) => {
-                self.refresh();
+                self.refresh_behind();
                 self.info(format!("{} is ready: enter on its row opens it", agent.name()));
             }
             Ok(Launched::Host(host, None)) => self.attach(host),
             Ok(Launched::Host(host, Some(why))) => {
                 // The line has to be read: nothing takes the screen.
-                self.refresh();
+                self.refresh_behind();
                 if let Some(row) = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id) { self.bring_in_sight(&row); }
                 self.info(why);
             }
             Ok(Launched::Tab(tab)) => {
-                self.refresh();
+                self.refresh_behind();
                 self.info(format!("{} runs in a herdr tab", agent.name()));
                 // It may have taken a while: what the user writes now is meant for frag.
                 if self.dialog.is_none() && self.search.is_none() && !matches!(self.screen, Screen::Crew(_)) { self.focus_tab(tab.tab); }
@@ -1866,7 +1928,7 @@ impl App {
         if matches!(ended, Ok(AttachEnd::Exited(..))) {
             self.forget(&host.id);
         }
-        self.refresh();
+        self.refresh_behind();
         self.nudge_sync();
         let row = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id).or_else(|| host.session.clone());
         if let Some(row) = row { self.bring_in_sight(&row); }
@@ -2013,9 +2075,9 @@ impl App {
         self.pending.is_some() || self.calls.opening.is_some() || self.host_start.is_some()
     }
 
-    /// What waits for the stops goes on once they are done and nothing else starts.
+    /// What waits for the stops goes on once they are done, what they wrote last is indexed and nothing else starts.
     fn take_after_stop(&mut self) -> Option<AfterStop> {
-        if self.is_starting() { return None; }
+        if self.is_starting() || self.indexing.is_some() { return None; }
         self.after_stop.take_if(|next| next.ids.iter().all(|id| !self.stops.contains_key(id)))
     }
 
@@ -2114,7 +2176,7 @@ impl App {
             failed.get_or_insert_with(|| why.clone());
             self.stop_failed.insert(id, why);
         }
-        self.refresh();
+        self.refresh_behind();
         if let Some(next) = self.take_after_stop() {
             if let Some(e) = failed { self.error(e); }
             return self.go_on_after(next);
@@ -2133,7 +2195,8 @@ impl App {
     /// Waits for every stop under way, as the event loop would take their ends.
     #[cfg(test)]
     pub(super) fn settle_stops(&mut self) {
-        while !self.stops.is_empty() {
+        while !self.stops.is_empty() || self.indexing.is_some() {
+            self.take_index();
             self.take_stops();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2342,8 +2405,7 @@ impl App {
             return;
         }
         if keys.matches(KeyAction::Refresh, k) {
-            self.want_refresh = true;
-            return;
+            return self.refresh_with_workspace_sync();
         }
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return;
@@ -2453,7 +2515,7 @@ impl App {
         self.finished.remove(&s.id);
         // A row of a new agent that has just ended.
         if s.id.starts_with("new:") {
-            return self.refresh();
+            return self.refresh_behind();
         }
         if self.crew_is_busy(&s.id) && self.running_in(&s.id).is_empty() {
             return self.open_crew(&s.id);
@@ -2581,7 +2643,7 @@ impl App {
         if self.herdr.is_none() {
             warning.extend(AgentKind::ALL.into_iter().filter_map(|agent| running::tab_warning(&self.ctx.store, &id, agent).ok().flatten()));
         }
-        self.dialog = Some(Dialog::Delete(DeleteForm { sid: id, title, files, warning, native: false, typed: Input::default() }));
+        self.dialog = Some(Dialog::Delete(DeleteForm { sid: id, title, files, warning, native: false, typed: Input::default(), scroll: 0, view: Cell::default(), read: Cell::default() }));
     }
 
     fn open_pick(&mut self) {
@@ -3108,7 +3170,10 @@ impl App {
             }
             Dialog::ShareSession(f) => share_session_key(f, k, &self.ctx),
             Dialog::Rename(f) => rename_key(f, k),
-            Dialog::Delete(f) => delete_key(f, k),
+            Dialog::Delete(f) => {
+                self.mouse.selection.offset = None;
+                delete_key(f, k)
+            }
             Dialog::Pick(f) => pick_key(f, k),
         };
         match out {
@@ -3945,8 +4010,10 @@ impl App {
         }
         self.take_herdr();
         self.take_host_start();
+        self.take_index();
         self.take_stops();
         self.take_reading();
+        self.take_branch();
         // herdr is asked through a program of its own: less often.
         if self.calls.asked.elapsed() >= Duration::from_secs(2) {
             self.list_tabs();
@@ -3958,7 +4025,7 @@ impl App {
         self.tick_live(now_ms());
         self.take_sync_news();
         self.take_publish_result();
-        self.host_start.is_some() || self.reading.is_some() || !self.stops.is_empty() || match &self.dialog {
+        self.host_start.is_some() || self.reading.is_some() || self.branch.is_some() || self.indexing.is_some() || !self.stops.is_empty() || match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
             _ => self.calls.opening.is_some() || self.publishing.is_some(),
         }
@@ -3972,8 +4039,8 @@ impl App {
         self.label_tabs();
         let gone = before.iter().any(|id| !self.running.iter().any(|r| r.id() == id));
         let unlisted = self.running.iter().any(|r| r.session.is_none());
-        if gone || (unlisted && self.indexed_at.elapsed() >= Duration::from_secs(5)) {
-            self.refresh();
+        if gone || (unlisted && self.indexing.is_none() && self.indexed_at.elapsed() >= Duration::from_secs(5)) {
+            self.refresh_behind();
         } else if changed {
             self.reload();
         }
@@ -4225,16 +4292,39 @@ fn rename_key(f: &mut RenameForm, k: KeyEvent) -> Outcome {
     }
 }
 
+pub(super) type Indexed = (Result<ingest::IngestReport>, Result<usize>);
+
+/// What `refresh_behind` waits for.
+pub(super) struct Indexing {
+    done: Receiver<Indexed>,
+    again: bool,
+    /// The team workspace to sync then.
+    sync: Option<String>,
+}
+
+const INDEXES: &str = "re-indexing…";
+
+fn index(store: &crate::store::Store, paths: &Paths, cfg: &Config) -> Indexed {
+    (ingest::run(store, paths, cfg, false), trash::purge_expired(store, paths, cfg))
+}
+
 fn delete_key(f: &mut DeleteForm, k: KeyEvent) -> Outcome {
     match k.code {
         KeyCode::Esc => Outcome::Close,
         KeyCode::Tab => {
             f.native = !f.native;
             f.typed.clear();
+            (f.scroll, f.view, f.read) = Default::default();
+            Outcome::Keep
+        }
+        KeyCode::Down | KeyCode::Up | KeyCode::PageDown | KeyCode::PageUp if f.native => {
+            let (page, max) = f.view.get();
+            let step = if matches!(k.code, KeyCode::PageDown | KeyCode::PageUp) { page.max(1) } else { 1 };
+            f.scroll = if matches!(k.code, KeyCode::Down | KeyCode::PageDown) { (f.scroll + step).min(max) } else { f.scroll.min(max).saturating_sub(step) };
             Outcome::Keep
         }
         KeyCode::Enter => {
-            if !f.native || f.typed.text() == "yes" {
+            if !f.native || f.typed.text() == "yes" && !f.unread() {
                 Outcome::Done
             } else {
                 Outcome::Keep

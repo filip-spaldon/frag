@@ -228,18 +228,6 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
         let animating = app.tick() || app.mouse.clipboard.busy() || app.mouse.selection.at_edge();
         draw(term, app)?;
         if let Some(words) = app.tell_terminal() { execute!(stdout(), crossterm::style::Print(words))?; }
-        if app.want_refresh {
-            app.want_refresh = false;
-            if app.workspace == "personal" {
-                refresh_with_status(term, app, "re-indexing…")?;
-            } else {
-                app.busy = Some("re-indexing…".to_string());
-                draw(term, app)?;
-                app.refresh_with_workspace_sync();
-                app.busy = None;
-            }
-            continue;
-        }
         if let Some(p) = app.pending.take() {
             if matches!(p, app::Pending::Open(_)) {
                 app.execute(p);

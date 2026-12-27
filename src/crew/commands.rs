@@ -22,7 +22,7 @@ const MAX_DESCRIPTION: usize = 240;
 const MAX_WARNING: usize = 160;
 
 /// Frag's own crew commands (design §6.5).
-pub const FRAG_COMMANDS: [(&str, &str); 15] = [
+pub const FRAG_COMMANDS: [(&str, &str); 16] = [
     ("mode", "Change the crew's permission mode"),
     ("roles", "Show the crew's roles"),
     ("changes", "Show files changed by the crew"),
@@ -30,6 +30,7 @@ pub const FRAG_COMMANDS: [(&str, &str); 15] = [
     ("context", "Show how full the context of every role is, and make room"),
     ("compact", "Free the context of the Coordinator, of a ROLE or of all, by summing up what is in it"),
     ("next", "Put TEXT behind the work as a task of its own"),
+    ("btw", "Ask about the work without disturbing the crew"),
     ("goal", "Work until TEXT is done; without a text show the goal"),
     ("loop", "Repeat a message or a command: /loop 30m TEXT"),
     ("schedule", "Send a message or a command later: /schedule 18:00 TEXT"),
@@ -143,6 +144,7 @@ pub enum Resolved {
     Window(WindowCommand),
     /// `/rename`: the new title of the session. None: made of what it is about.
     Rename(Option<String>),
+    Btw(String),
 }
 
 /// Reads the live skill folders of `agent` for `cwd` (read-only, no cache).
@@ -214,6 +216,7 @@ pub fn resolve(line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> {
     ensure!(!head.is_empty(), "empty slash command");
 
     match head {
+        "btw" => Ok(Resolved::Btw(args.to_owned())),
         "mode" => {
             if args.is_empty() { return Ok(Resolved::Window(WindowCommand::Mode)); }
             Ok(Resolved::Runner(Command::Mode(parse_mode(args)?)))
@@ -524,7 +527,7 @@ mod tests {
     fn slash_lists_frags_commands_and_those_of_the_agent() {
         let live = [command("grill-me", "Interview\n me"), skill("omarchy", "The desktop"), command("usage", "Agy's own"), command("team:lint", ""), command("review", "Agy's own")];
         let names = |prefix: &str, live: &[AgentCommand]| entries(prefix, live).into_iter().map(|entry| entry.name).collect::<Vec<_>>();
-        let frag = ["mode", "roles", "changes", "usage", "context", "compact", "next", "goal", "loop", "schedule", "plan", "review", "init", "rename", "stop"];
+        let frag = ["mode", "roles", "changes", "usage", "context", "compact", "next", "btw", "goal", "loop", "schedule", "plan", "review", "init", "rename", "stop"];
         assert_eq!(names("/", &[]), frag);
         // A skill is not in it, and of two with one name frag's stays.
         assert_eq!(names("/", &live), [&frag[..], &["grill-me", "team:lint"]].concat());

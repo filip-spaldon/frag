@@ -79,6 +79,7 @@ pub enum Kind {
     Setup,
     /// The switch that turns crews off and on.
     CrewSwitch,
+    Btw,
     /// A crew of `config.toml` or the built-in one, with its mode.
     Crew { crew: String },
     /// One role of a crew; `enter` opens its form.
@@ -516,6 +517,10 @@ fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
             });
         }
     }
+    let detail = cfg.btw.as_ref().map_or_else(|| "same as the Coordinator".into(), |choice| {
+        [choice.agent.name(), &choice.model, &choice.effort].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    });
+    out.push(Entry { name: "btw".into(), detail, path: None, kind: Kind::Btw, note: None });
     out.extend(crate::doctor::own_rules(paths).into_iter().map(|(agent, risky, rules)| Entry {
         name: format!("{} rules", agent.name()),
         detail: format!("{} unasked: {rules}", if risky { "publish or delete" } else { "run" }),

@@ -188,6 +188,10 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
     if purged(&native_id)? {
         return Ok(FileReport::default());
     }
+    if seg.is_none() && !parsed.items.iter().any(|item| item.kind == ItemKind::User) && crate::crew::aside::starting(&store.conn, agent)? {
+        // Leave the offset alone. If this is another session it will be picked up on the next scan.
+        return Ok(FileReport::default());
+    }
     if store.is_crew_native(agent, &native_id)? {
         store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
         return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
@@ -910,6 +914,33 @@ mod tests {
         ingest_file(&store, &ClaudeAdapter::new(dir.path().into()), &path)?;
         assert!(store.segment(&segment_id(AgentKind::Claude, &id))?.is_none());
         assert!(store.list_sessions(&SessionFilter { visibility: Visibility::Any, ..Default::default() })?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn btw_is_invisible_from_startup_through_purge() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let native = nid("btw");
+        let path = dir.path().join(format!("{native}.jsonl"));
+        let adapter = ClaudeAdapter::new(dir.path().into());
+        let store = Store::open_in_memory()?;
+        let sid = store.create_session("crew", "/w", "frag")?;
+        let conn = &store.conn;
+        conn.execute("INSERT INTO asides(session_id,agent,model,effort,created_at) VALUES(?1,'claude','','',0)", [&sid])?;
+        conn.execute("INSERT INTO aside_messages(aside_id,kind,text,at,state) VALUES(1,'question','why',1,'running')", [])?;
+        // A header can be indexed before the driver has returned the native id.
+        std::fs::write(&path, format!("{A1}\n"))?;
+        ingest_file(&store, &adapter, &path)?;
+        assert!(store.segment(&segment_id(AgentKind::Claude, &native))?.is_none());
+        conn.execute("UPDATE asides SET native_id=?1", [&native])?;
+        std::fs::write(&path, format!("{U1}\n"))?;
+        ingest_file(&store, &adapter, &path)?;
+        assert!(store.segment(&segment_id(AgentKind::Claude, &native))?.is_none());
+        conn.execute("DELETE FROM sessions WHERE id=?1", [&sid])?;
+        std::fs::write(&path, format!("{U1}\n{A1}\n"))?;
+        ingest_file(&store, &adapter, &path)?;
+        assert!(store.list_sessions(&SessionFilter { visibility: Visibility::Any, ..Default::default() })?.is_empty());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM aside_messages", [], |r| r.get::<_, i64>(0))?, 0);
         Ok(())
     }
 

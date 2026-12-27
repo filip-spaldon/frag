@@ -917,12 +917,9 @@ impl Store {
 
     /// True when `(agent, native_id)` was started as a crew role session.
     pub fn is_crew_native(&self, agent: AgentKind, native_id: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM crew_native_sessions WHERE agent=?1 AND native_id=?2)
-",
-            params![agent.as_str(), native_id],
-            |r| r.get(0),
-        )?)
+        let known: bool = self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM crew_native_sessions WHERE agent=?1 AND native_id=?2)")?
+            .query_row([agent.as_str(), native_id], |r| r.get(0))?;
+        Ok(known || crate::crew::aside::native(&self.conn, agent, native_id)?)
     }
 
 

@@ -99,6 +99,7 @@ impl AgyDriver {
                 "name":"frag-crew", "command":crew["command"], "args":crew["args"], "env":env,
             }],
         });
+        if !role.in_crew() { params["mcpServers"] = json!([]); }
         let (opened, session) = if let Some(id) = role.resume {
             ensure!(init["agentCapabilities"]["loadSession"] == true, "Antigravity cannot load a session");
             params["sessionId"] = json!(id);

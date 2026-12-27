@@ -10,8 +10,9 @@ const MAX_SIDE: NonZeroU16 = NonZeroU16::new(1000).unwrap();
 const MAX_SEQ_BUF: usize = 32 * 1024;
 const CLEAR_ALT_HOME: &[u8] = b"\x1b[2J\x1b[H";
 
-/// Takes back what `Tracker::restore` and `vt100` only ever turn on: the terminal may have it from an earlier paint.
-const MODES_OFF: &[u8] = b"\x1b[<99u\x1b[=0;1u\x1b[>4m\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1004l\x1b]7501;state=clear\x1b\\";
+/// Takes back what `Tracker::restore` and `vt100` only ever turn on, and a drawing that never ended: the terminal may
+/// have it from before.
+const MODES_OFF: &[u8] = b"\x1b[?2026l\x1b[<99u\x1b[=0;1u\x1b[>4m\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1004l\x1b]7501;state=clear\x1b\\";
 
 /// Terminal state `vt100` does not keep: the kitty keyboard flags, modifyOtherKeys and focus reporting, plus
 /// whether the agent rang the bell and the answers to its terminal queries.
@@ -410,11 +411,13 @@ mod tests {
     #[test]
     fn a_new_paint_on_the_same_terminal_leaves_no_mode_behind() {
         let (mut screen, mut outer) = (Screen::new(24, 80), Screen::new(24, 80));
-        for chunk in [&b"\x1b[?1049h\x1b[>1u\x1b[>4;2m\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b]7501;state=working\x1b\\"[..], b"\x1b[?1049l",
+        for chunk in [&b"\x1b[?1049h\x1b[?2026h\x1b[>1u\x1b[>4;2m\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b]7501;state=working\x1b\\"[..], b"\x1b[?1049l",
             b"\x1b[>4m\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b]7501;state=clear\x1b\\", b"\x1b[?1049h"] {
             let shown = screen.output(chunk).2;
             outer.feed(&if screen.returned() { screen.paint() } else { shown });
         }
+        // The end of its drawing came while the screen was left.
+        assert!(String::from_utf8(screen.paint()).unwrap().starts_with("\x1b[?2026l"));
         let mouse = |s: &Screen| (s.parser.screen().mouse_protocol_mode(), s.parser.screen().mouse_protocol_encoding());
         assert_eq!(outer.parser.callbacks().kitty_stack, [1]);
         assert_eq!((outer.parser.callbacks().other_keys, outer.reports_focus(), outer.said()), (0, false, None));

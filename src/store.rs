@@ -692,6 +692,11 @@ impl Store {
         Ok(false)
     }
 
+    /// The place of the last stored item in its file.
+    pub fn last_ref(&self, segment_id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT source_ref FROM items WHERE segment_id=?1 ORDER BY ord DESC LIMIT 1", [segment_id], |r| r.get(0)).optional()?)
+    }
+
     fn write_items(&self, segment_id: &str, items: &[ParsedItem], stored: Stored) -> Result<usize> {
         let tx = self.immediate_tx()?;
         if stored != Stored::Stays {
@@ -1288,12 +1293,14 @@ impl Store {
                 origins.extend(pair?.split_once(':').map(|(old, _)| old.to_string()));
             }
         }
-        // Only Claude's records have ids of their own. The older of two with the same lines is the origin.
+        // Only Claude's records have ids of their own. One whose readers are known counts as the origin, else
+        // the older of the two.
         if agent == AgentKind::Claude {
             let mut st = self.conn.prepare_cached(
                 "SELECT g.native_id FROM segments me JOIN segments g ON g.agent=me.agent AND g.id<>me.id
+                 LEFT JOIN sessions s ON s.id=g.session_id
                  WHERE me.id=?1 AND g.author IS NULL
-                   AND (COALESCE(g.started_at,0), COALESCE(g.last_activity_at,0), g.id) < (COALESCE(me.started_at,0), COALESCE(me.last_activity_at,0), me.id)
+                   AND (s.held_by IS NULL OR (COALESCE(g.started_at,0), COALESCE(g.last_activity_at,0), g.id) < (COALESCE(me.started_at,0), COALESCE(me.last_activity_at,0), me.id))
                    AND EXISTS (SELECT 1 FROM (SELECT source_ref FROM items WHERE segment_id=me.id AND source_ref NOT LIKE '#%' ORDER BY ord LIMIT 20) mine
                        JOIN items i ON i.segment_id=g.id AND i.source_ref=mine.source_ref)")?;
             for old in st.query_map([segment_id(agent, native)], |r| r.get(0))? { origins.push(old?); }
@@ -1323,7 +1330,8 @@ impl Store {
         let session = |segment: &str| tx.query_row(
             "SELECT s.id, s.origin='external' AND s.named=0 AND (SELECT COUNT(*) FROM segments o WHERE o.session_id=s.id)=1
                 AND NOT EXISTS (SELECT 1 FROM starts WHERE session_id=s.id) AND NOT EXISTS (SELECT 1 FROM crews WHERE session_id=s.id)
-                AND NOT EXISTS (SELECT 1 FROM agent_links WHERE session_id=s.id) AND NOT EXISTS (SELECT 1 FROM memory_capture WHERE session_id=s.id), s.workspace
+                AND NOT EXISTS (SELECT 1 FROM agent_links WHERE session_id=s.id) AND NOT EXISTS (SELECT 1 FROM memory_capture WHERE session_id=s.id)
+                AND NOT EXISTS (SELECT 1 FROM outbox WHERE key=s.id), s.workspace
              FROM segments g JOIN sessions s ON s.id=g.session_id
              WHERE g.id=?1 AND g.author IS NULL AND s.status='active' AND s.share_mode='private' AND s.held_by IS NULL",
             [segment], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?)),
@@ -1639,16 +1647,15 @@ impl Store {
         }
     }
 
-    /// The session that took over this one, which was the same conversation (`join_continued`).
+    /// The session that took over the one with this id or beginning of an id, which was the same conversation (`join_continued`).
     fn merged_into(&self, gone: &str) -> Result<Option<String>> {
-        let mut id = gone.to_string();
-        loop {
-            let next: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key='merged:' || ?1", [&id], |r| r.get(0)).optional()?;
-            let Some(next) = next else { break };
-            id = next;
-        }
-        let there: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&id], |r| r.get(0))?;
-        Ok(there.then_some(id))
+        let mut found = self.conn.prepare(
+            "WITH RECURSIVE next(id) AS (SELECT value FROM meta WHERE key LIKE 'merged:' || ?1 || '%'
+                 UNION SELECT value FROM meta JOIN next ON key='merged:' || next.id)
+             SELECT id FROM sessions WHERE id IN next LIMIT 2")?
+            .query_map([gone], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        ensure!(found.len() < 2, "'{gone}' is ambiguous; use more characters");
+        Ok(found.pop())
     }
 
     pub fn session(&self, id: &str) -> Result<SessionRow> {
@@ -2203,6 +2210,21 @@ mod tests {
 
     fn item(r: &str, kind: ItemKind, text: &str, starts: bool) -> ParsedItem {
         ParsedItem { source_ref: r.into(), kind, text: Some(text.into()), tool: None, ts: None, starts_turn: starts }
+    }
+
+    #[test]
+    fn a_joined_session_is_found_by_the_beginning_of_its_old_id() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session("kept", "/w", "frag").unwrap();
+        let merged = |gone: &str, keep: &str| st.conn.execute("INSERT INTO meta(key, value) VALUES('merged:' || ?1, ?2)", [gone, keep]).unwrap();
+        merged("zz01aaaa0000", "zz02bbbb0000");
+        merged("zz02bbbb0000", &sid);
+        for id in ["zz01aaaa0000", "zz01aaaa", "zz02", "zz"] { assert_eq!(st.resolve_session(id).unwrap(), sid, "{id}"); }
+        // Two that went to different sessions, one that leads nowhere, and a circle.
+        merged("zz03cccc0000", &st.create_session("another", "/w", "frag").unwrap());
+        merged("zy01aaaa0000", "zy02bbbb0000");
+        merged("zy02bbbb0000", "zy01aaaa0000");
+        for id in ["zz", "zy01", "zx"] { assert!(st.resolve_session(id).is_err(), "{id}"); }
     }
 
     #[test]

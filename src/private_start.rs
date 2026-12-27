@@ -163,33 +163,35 @@ pub(crate) fn hold_for(
 /// `held_by` of a new session in a team's folder until frag knows what it continues. The ids of `private_starts` begin at 1.
 pub const ORIGIN: i64 = 0;
 
-/// Decides about the sessions held by `ORIGIN`, after the files were read. One with a first prompt goes to its team,
-/// unless it continues a session the team does not read, or one frag does not know: then it waits.
-pub(crate) fn settle_origins(store: &Store) -> Result<()> {
+/// Decides about the sessions held by `ORIGIN`, after files were read. One with a first prompt goes to its team, unless it
+/// continues a session the team does not read, or one frag does not know: then it waits. `all_read`: every file of the agent
+/// was read. Another file can say what a session continues, so without that none is shared.
+pub(crate) fn settle_origins(store: &Store, all_read: &dyn Fn(AgentKind) -> bool) -> Result<()> {
     // A session can continue one that is decided here too.
-    while settle_some(store)? {}
+    while settle_some(store, all_read)? {}
     Ok(())
 }
 
-fn settle_some(store: &Store) -> Result<bool> {
+fn settle_some(store: &Store, all_read: &dyn Fn(AgentKind) -> bool) -> Result<bool> {
     let waits = || store.conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE held_by=?1)", [ORIGIN], |r| r.get::<_, bool>(0));
     if !waits()? { return Ok(false); }
     // The user's own choice cannot arrive between reading the held sessions and sharing one.
     let tx = store.immediate_tx()?;
     let held = store.conn.prepare(
-        "SELECT s.id, s.workspace, g.agent, g.native_id, s.held_cwd, s.held_since, s.held_destination
+        "SELECT s.id, s.workspace, g.agent, g.native_id, s.held_cwd, s.held_since, s.held_destination,
+                EXISTS (SELECT 1 FROM items WHERE segment_id=g.id AND kind='user')
          FROM sessions s JOIN segments g ON g.session_id=s.id
          WHERE s.held_by=?1 AND s.status != 'trashed' AND s.share_mode = 'private'
-           AND g.position=(SELECT MIN(position) FROM segments WHERE session_id=s.id)
-           AND EXISTS (SELECT 1 FROM items WHERE segment_id=g.id AND kind='user')")?
+           AND g.position=(SELECT MIN(position) FROM segments WHERE session_id=s.id)")?
         .query_map([ORIGIN], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<String>>(6)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, bool>(7)?))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let (mut decided, mut wishes) = (false, Vec::new());
-    for (session, workspace, agent, native, cwd, started, intended) in held {
+    for (session, workspace, agent, native, cwd, started, intended, asked) in held {
         let Some(agent) = AgentKind::parse(&agent) else { continue };
         match heir_of(store, &session, &workspace, agent, &native)? {
             Heir::Waits => continue,
+            Heir::Free if !asked || !all_read(agent) => continue,
             Heir::Private(of) => store.set_session_workspace(&session, &of, "private")?,
             Heir::Free => {
                 let intended = intended.as_deref().map(serde_json::from_str::<sync::Destination>).transpose()?;
@@ -224,7 +226,10 @@ fn heir_of(store: &Store, session: &str, workspace: &str, agent: AgentKind, nati
     for old in store.origins(agent, native)? {
         let segment = segment_id(agent, &old);
         let origin = store.conn.query_row(
-            "SELECT s.id, s.workspace, s.share_mode='private' OR s.status='trashed', s.held_by IS NOT NULL FROM segments g JOIN sessions s ON s.id=g.session_id WHERE g.id=?1",
+            // What only another server or account has is private to the one joined now.
+            "SELECT s.id, s.workspace, s.share_mode='private' OR s.status='trashed'
+                    OR NOT EXISTS (SELECT 1 FROM shared_here h WHERE h.workspace=s.workspace AND h.key=s.id), s.held_by IS NOT NULL
+             FROM segments g JOIN sessions s ON s.id=g.session_id WHERE g.id=?1",
             [&segment], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?))).optional()?;
         match origin {
             Some((id, ..)) if id == session => {}

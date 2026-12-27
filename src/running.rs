@@ -317,8 +317,9 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
     });
     // Before the records of what ended are dropped.
     keep_answered(store)?;
+    // Each is matched while the others are still known: two that could have one session get none.
+    for id in &gone { ended(store, id, now_ms())?; }
     for id in gone {
-        ended(store, &id, now_ms())?;
         private_start::ended(store, &id, now_ms())?;
         forget(store, &id)?;
     }
@@ -731,6 +732,10 @@ pub(crate) mod tests {
         let one = short(&store, "n1", 20_000);
         ended(&store, "h1", 30_000).unwrap();
         assert!(!shown(&store, &one));
+        // Nor when both are found gone at once.
+        store.conn.execute("UPDATE starts SET recorded_at=0", []).unwrap();
+        collect(&store, Some(&dir), None).unwrap();
+        assert!(!shown(&store, &one) && starts(&store).unwrap().is_empty());
     }
 
     /// A herdr tab frag opened for a new session, without a native session yet.

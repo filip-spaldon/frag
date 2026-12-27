@@ -3782,6 +3782,30 @@ fn a_slow_read_holds_only_the_chosen_row() {
     }
 }
 
+/// Another run of the index can find that a session is the beginning of one with a crew.
+#[test]
+fn a_dialog_follows_a_session_that_was_joined() {
+    use super::open_dialog::Reading;
+    let (mut f, sid, folder) = crewed();
+    let old = f.app.ctx.store.create_session("the beginning", folder.to_str().unwrap(), "external").unwrap();
+    f.app.ctx.store.set_keep(&old).unwrap();
+    f.app.reload();
+    select(&mut f.app, &old);
+    f.app.open_detail(&old, None);
+    f.app.open_dialog(Some(&old));
+    if let Some(Dialog::Open(form)) = &mut f.app.dialog { form.message = "go on".into(); }
+    f.app.ctx.store.conn.execute("DELETE FROM sessions WHERE id=?1", [&old]).unwrap();
+    f.app.ctx.store.conn.execute("INSERT INTO meta(key, value) VALUES('merged:' || ?1, ?2)", [&old, &sid]).unwrap();
+    let (tx, done) = std::sync::mpsc::channel();
+    tx.send(Ok(true)).unwrap();
+    f.app.reading = Some(Reading { done, until: std::time::Instant::now() + std::time::Duration::from_secs(60), opens: None });
+    f.app.tick();
+    let Some(Dialog::Open(form)) = &f.app.dialog else { panic!("no dialog") };
+    assert_eq!((form.session.as_deref(), form.name.as_str(), &*form.message), (Some(sid.as_str()), "build it", "go on"));
+    assert!(form.crew.state.is_some(), "a second crew would be made");
+    assert!(matches!(&f.app.screen, Screen::Detail(d) if d.session.id == sid));
+}
+
 /// Claude's history is a pipe nobody writes to, so the index cannot end.
 #[test]
 fn an_index_run_holds_no_key_up() {

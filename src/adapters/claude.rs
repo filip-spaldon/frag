@@ -413,8 +413,10 @@ impl Adapter for ClaudeAdapter {
     }
     fn discover(&self) -> Result<Vec<PathBuf>> {
         let mut out = Vec::new();
-        let Ok(projects) = std::fs::read_dir(self.root.join("projects")) else {
-            return Ok(out);
+        let projects = match std::fs::read_dir(self.root.join("projects")) {
+            Ok(projects) => projects,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
         };
         for dir in projects.flatten() {
             if !dir.file_type().map(|t| t.is_dir()).unwrap_or(false) {

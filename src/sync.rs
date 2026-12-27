@@ -3040,6 +3040,76 @@ mod tests {
         }
     }
 
+    /// Only a pass over all of Claude's files knows of what a new session is the continuation.
+    #[test]
+    fn a_part_of_the_files_shares_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (new, other) = ("0190b000-0000-7000-8000-000000000002", "0190b000-0000-7000-8000-000000000003");
+        for unreadable in [false, true] {
+            let t = bound();
+            let (app, now) = (t.folder("app"), now_ms());
+            let old = t.native(NATIVE, &[user(&app, now - 10, "a question")]).unwrap();
+            make_private(&t.store, &old.id).unwrap();
+            let x = t.native(other, &[user(&app, now - 5, "something else")]).unwrap();
+            let queued = t.queued();
+            t.append(NATIVE, &[json!({"type":"continued-in","sessionId":NATIVE,"continuedInSessionId":new})]);
+            t.append(new, &[user(&app, now + 10, "and now in the background")]);
+            let file = t.paths.agent_root(AgentKind::Claude).join(format!("projects/w/{NATIVE}.jsonl"));
+            if unreadable {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+                assert_eq!(ingest::run(&t.store, &t.paths, &t.cfg, false).unwrap().errors.len(), 1);
+            } else {
+                ingest::run_session(&t.store, &t.paths, &t.cfg, &x.id, std::time::Instant::now() + std::time::Duration::from_secs(60)).unwrap();
+            }
+            assert_eq!(t.queued(), queued, "unreadable: {unreadable}");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            let row = t.native(new, &[]).unwrap();
+            assert_eq!((row.id.as_str(), state(&row)), (old.id.as_str(), ("eng", "private")));
+            assert_eq!(t.queued(), queued);
+        }
+    }
+
+    #[test]
+    fn a_continuation_of_what_another_server_has_stays_private() {
+        let t = bound();
+        let new = "0190b000-0000-7000-8000-000000000002";
+        let (app, now) = (t.folder("app"), now_ms());
+        let old = t.native(NATIVE, &[user(&app, now, "a question")]).unwrap();
+        t.store.conn.execute("UPDATE outbox SET server='other'", []).unwrap();
+        assert!(t.store.session(&old.id).unwrap().stays_here());
+        let from = json!({"type":"derived-from","v":1,"sessionId":new,"sessions":[{"type":"claude_code_session","id":NATIVE,"via":"fork"}]});
+        assert_eq!(state(&t.native(new, &[from, user(&app, now + 10, "going on")]).unwrap()), ("eng", "private"));
+        assert_eq!(t.queued().len(), 1);
+    }
+
+    #[test]
+    fn a_private_origin_counts_however_lately_it_was_used() {
+        for new in ["0190b000-0000-7000-8000-000000000000", "0190b000-0000-7000-8000-000000000002"] {
+            let t = bound();
+            let (app, now) = (t.folder("app"), now_ms());
+            let first = user(&app, now, "a question");
+            let old = t.native(NATIVE, std::slice::from_ref(&first)).unwrap();
+            make_private(&t.store, &old.id).unwrap();
+            let queued = t.queued();
+            t.append(NATIVE, &[user(&app, now + 90_000, "and later here")]);
+            assert_eq!(state(&t.native(new, &[first, user(&app, now + 10, "a fork")]).unwrap()), ("eng", "private"), "{new}");
+            assert_eq!(t.queued(), queued);
+        }
+    }
+
+    /// In the background Claude may only answer for long.
+    #[test]
+    fn a_continuation_without_a_prompt_joins_its_private_origin() {
+        let t = bound();
+        let new = "0190b000-0000-7000-8000-000000000002";
+        let (app, now) = (t.folder("app"), now_ms());
+        let old = t.native(NATIVE, &[user(&app, now, "a question")]).unwrap();
+        make_private(&t.store, &old.id).unwrap();
+        t.append(NATIVE, &[json!({"type":"continued-in","sessionId":NATIVE,"continuedInSessionId":new})]);
+        let row = t.native(new, &[assistant(&app, now + 10, json!([{"type":"text","text":ANSWER}]))]).unwrap();
+        assert_eq!((row.id.as_str(), state(&row)), (old.id.as_str(), ("eng", "private")));
+    }
+
     #[test]
     fn a_continuation_waits_for_what_it_continues() {
         let new = "0190b000-0000-7000-8000-000000000002";

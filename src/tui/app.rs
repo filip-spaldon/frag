@@ -1350,17 +1350,19 @@ impl App {
         };
         // A row of a new agent turns into its session.
         let keep = keep.map(|key| match key {
-            SelKey::Local(id) => SelKey::Local(self.running.iter().find(|r| format!("new:{}", r.id()) == id).map_or(id, Running::row_id)),
+            SelKey::Local(id) => SelKey::Local(self.running.iter().find(|r| format!("new:{}", r.id()) == id).map(Running::row_id)
+                .or_else(|| self.ctx.store.resolve_session(&id).ok()).unwrap_or(id)),
             other => other,
         });
 
         self.refresh_active_sessions();
         if let Screen::Detail(d) = &mut self.screen
             && d.remote_snap.is_none()
-            && let Ok(session) = self.ctx.store.session(&d.session.id)
+            // It may have been joined with another one.
+            && let Ok(session) = self.ctx.store.resolve_session(&d.session.id).and_then(|id| self.ctx.store.session(&id))
         {
             // An agent or a crew has written since.
-            let seen = |s: &SessionRow| (s.updated_at, s.last_activity_at, s.turns);
+            let seen = |s: &SessionRow| (s.id.clone(), s.updated_at, s.last_activity_at, s.turns);
             if seen(&d.session) != seen(&session)
                 && let (Ok(segs), Ok(items), Ok(sides)) = (self.ctx.store.session_segments(&session.id),
                     self.ctx.store.session_items(&session.id, d.show_tools), self.ctx.store.side_questions(&session.id))

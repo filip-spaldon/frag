@@ -354,8 +354,17 @@ impl App {
         let Some(Dialog::Open(mut form)) = self.dialog.take_if(|dialog| matches!(dialog, Dialog::Open(_))) else { return };
         // It may have turned out to be the beginning of another one.
         if let Some(sid) = &form.session && let Ok(now) = self.ctx.store.resolve_session(sid) && now != *sid {
-            form.session = Some(now);
+            self.poll_running();
             self.reload();
+            if let Some(look) = self.branch.as_mut().filter(|look| look.session == *sid) { look.session = now.clone(); }
+            match self.open_form(Some(&now)) {
+                Ok(new) => {
+                    (form.session, form.name, form.shared, form.rows) = (new.session, new.name, new.shared, new.rows);
+                    // That one may have a crew, or an agent that runs.
+                    if new.crew.state.is_some() { form.crew = new.crew; }
+                }
+                Err(e) => form.error = Some(format!("{e:#}")),
+            }
         }
         if let Err(e) = self.read_natives(&mut form) { form.error = Some(format!("{e:#}")); }
         match opens {

@@ -5,7 +5,7 @@ use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, now_ms};
 use crate::private_start;
 use crate::{curation, noise, sync, workspace};
-use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
+use crate::store::{IngestState, SegmentRow, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -118,7 +118,7 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         return Ok(FileReport { unread: true, ..Default::default() });
     }
     // Only a whole read tells that something is no longer there.
-    let whole = !parsed.broken && (agent == AgentKind::Agy || parsed.new_offset as i64 >= size);
+    let mut whole = !parsed.broken && (agent == AgentKind::Agy || parsed.new_offset as i64 >= size);
     let state_for = |offset: i64| IngestState { path: path_s.clone(), inode, size, offset, mtime };
 
     if let Some(parent) = parsed.meta.side_of.as_deref() {
@@ -227,6 +227,10 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         AgentKind::Codex if whole && start == 0 => store.sync_rewritten(&seg_id, &parsed.items)?,
         _ => store.insert_items(&seg_id, &parsed.items)?,
     };
+    if agent == AgentKind::Codex && start == 0 {
+        // The file lost its end and frag kept that: what it goes on with takes the place.
+        whole &= store.last_ref(&seg_id)?.as_ref() == parsed.items.last().map(|item| &item.source_ref);
+    }
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
     let new_session = seg.as_ref().is_none_or(|s| s.session_id.is_none());
@@ -268,7 +272,7 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
     for next in &parsed.continued_in {
         store.note_continued(agent, &native_id, next)?;
     }
-    // A rollout that is damaged, or being written again, is read as a whole the next time too.
+    // A rollout that is damaged, cut, or being written again, is read as a whole the next time too.
     let again = agent == AgentKind::Codex && start == 0 && seg.is_some() && !whole;
     store.put_ingest_state(&state_for(if again { 0 } else { parsed.new_offset as i64 }))?;
     Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records, ..Default::default() })
@@ -282,8 +286,8 @@ fn after_a_line(path: &Path, offset: i64) -> bool {
 }
 
 /// Once files were read: who may read a new session, and which are one. Returns how many were joined.
-fn finish(store: &Store) -> Result<usize> {
-    private_start::settle_origins(store)?;
+fn finish(store: &Store, all_read: &dyn Fn(AgentKind) -> bool) -> Result<usize> {
+    private_start::settle_origins(store, all_read)?;
     store.join_continued()
 }
 
@@ -425,11 +429,14 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     {
         rep.errors.push(warning);
     }
+    // The old file of Claude names the new one. Codex names the old thread in the new file, and Agy knows none.
+    let mut claude_read = true;
     for kind in AgentKind::ALL {
         let adapter = adapters::adapter(kind, paths);
         let files = match adapter.discover() {
             Ok(f) => f,
             Err(e) => {
+                claude_read &= kind != AgentKind::Claude;
                 rep.errors.push(format!("{kind}: discover: {e:#}"));
                 continue;
             }
@@ -438,6 +445,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
             rep.files_seen += 1;
             match ingest_file_opts(store, adapter.as_ref(), &f, &noise_res, Some(&paths.data_dir), index_since, Some((cfg, paths))) {
                 Ok(r) => {
+                    claude_read &= kind != AgentKind::Claude || !r.unread;
                     if r.changed {
                         rep.files_changed += 1;
                     } else {
@@ -446,7 +454,10 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
                     rep.items_inserted += r.items_inserted;
                     rep.unknown_records += r.unknown_records;
                 }
-                Err(e) => rep.errors.push(format!("{}: {e:#}", f.display())),
+                Err(e) => {
+                    claude_read &= kind != AgentKind::Claude;
+                    rep.errors.push(format!("{}: {e:#}", f.display()));
+                }
             }
         }
     }
@@ -459,7 +470,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     if let Err(e) = sync_claude_btw(store, paths.agent_root(AgentKind::Claude)) {
         rep.errors.push(format!("claude /btw: {e:#}"));
     }
-    let joined = finish(store).unwrap_or_else(|e| {
+    let joined = finish(store, &|agent| agent != AgentKind::Claude || claude_read).unwrap_or_else(|e| {
         rep.errors.push(format!("continued sessions: {e:#}"));
         0
     });
@@ -475,7 +486,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
 /// Reads what the native files of one session hold now, before an agent takes it over: its own files first, then those
 /// frag does not know yet, as the session may go on in one. False when that was not all of it. When the session runs on in
 /// another one, `resolve_session` leads there.
-fn run_session(store: &Store, paths: &Paths, cfg: &Config, session: &str, until: Instant) -> Result<bool> {
+pub(crate) fn run_session(store: &Store, paths: &Paths, cfg: &Config, session: &str, until: Instant) -> Result<bool> {
     sync::refresh_here(store, paths, cfg)?;
     let (index_since, noise_res) = (store.index_since()?, noise::compile(&cfg.noise.extra_patterns));
     let (mut whole, mut changed) = (true, false);
@@ -486,14 +497,15 @@ fn run_session(store: &Store, paths: &Paths, cfg: &Config, session: &str, until:
             !r.unread
         })
     };
-    let segments = store.session_segments(session)?;
-    for segment in &segments {
+    let mut segments = store.session_segments(session)?;
+    let own = |read: &mut dyn FnMut(&dyn Adapter, &Path) -> bool, segments: &[SegmentRow]| segments.iter().fold(true, |whole, segment| {
         let path = Path::new(&segment.transcript_path);
-        whole &= !path.is_file() || (Instant::now() < until && read(adapters::adapter(segment.agent, paths).as_ref(), path));
-    }
+        whole & (!path.is_file() || (Instant::now() < until && read(adapters::adapter(segment.agent, paths).as_ref(), path)))
+    });
+    whole &= own(&mut read, &segments);
     // An older file that cannot be read has nothing of this session.
     let began = segments.iter().filter_map(|s| s.started_at).min().unwrap_or(0);
-    let newer = |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.mtime() * 1000 >= began - 1000);
+    let newer = |agent, path: &Path| file_stamp(agent, path).is_ok_and(|stamp| stamp.mtime >= began - 1000);
     let known: HashSet<String> = store.conn.prepare("SELECT transcript_path FROM segments WHERE session_id IS NOT NULL")?
         .query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     for kind in AgentKind::ALL {
@@ -507,10 +519,22 @@ fn run_session(store: &Store, paths: &Paths, cfg: &Config, session: &str, until:
                 whole = false;
                 break;
             }
-            whole &= read(adapter.as_ref(), path) || !newer(path);
+            whole &= read(adapter.as_ref(), path) || !newer(kind, path);
         }
     }
-    if finish(store)? > 0 || changed { store.refresh_copies()?; }
+    // Other known files were not read, so nothing is shared here: the next `run` does that.
+    let mut joined = 0;
+    loop {
+        let more = finish(store, &|_| false)?;
+        joined += more;
+        if more == 0 { break; }
+        // The session may have got one that was known, with turns since.
+        let now = store.session_segments(&store.resolve_session(session)?)?;
+        let new: Vec<_> = now.iter().filter(|s| segments.iter().all(|known| known.id != s.id)).cloned().collect();
+        whole &= own(&mut read, &new);
+        segments = now;
+    }
+    if joined > 0 || changed { store.refresh_copies()?; }
     Ok(whole)
 }
 
@@ -1260,6 +1284,33 @@ mod tests {
     }
 
     #[test]
+    fn what_a_joined_session_got_since_is_read_too() {
+        let c = Continued::new();
+        let old = c.of("old");
+        c.put_leave();
+        let file = c.paths.agent_root(AgentKind::Claude).join(format!("projects/-w/{}.jsonl", nid("new")));
+        writeln!(std::fs::OpenOptions::new().append(true).open(file).unwrap(), "{}", Continued::U3.replace("u4", "u5").replace("and in the background", "the newest")).unwrap();
+        assert!(run_session(&c.store, &c.paths, &Config::default(), &old, Instant::now() + Duration::from_secs(60)).unwrap());
+        assert_eq!(c.of("new"), old);
+        let last = c.store.session_items(&old, false).unwrap().pop().unwrap();
+        assert_eq!((last.turn, last.text.as_deref()), (4, Some("the newest")));
+    }
+
+    /// A server may still have the copy of a session, and only its id says so.
+    #[test]
+    fn a_session_a_server_may_have_keeps_its_id() {
+        let c = Continued::new();
+        c.start("new");
+        c.store.conn.execute("INSERT INTO outbox(workspace, server, actor, url, key, want, rev) VALUES('eng', 'server', 'alice', '', ?1, 'removed', 1)", [c.of("old")]).unwrap();
+        c.leave();
+        assert_eq!(c.sessions().len(), 2);
+        c.store.conn.execute("DELETE FROM starts", []).unwrap();
+        let old = c.of("old");
+        c.scan();
+        c.assert_joined(&old);
+    }
+
+    #[test]
     fn a_new_file_that_cannot_be_read_is_said() {
         let c = Continued::new();
         let read = || run_session(&c.store, &c.paths, &Config::default(), &c.of("old"), Instant::now() + Duration::from_secs(60)).unwrap();
@@ -1273,6 +1324,15 @@ mod tests {
         let old = std::time::UNIX_EPOCH + Duration::from_secs(10);
         std::fs::File::options().write(true).open(&bad).unwrap().set_modified(old).unwrap();
         assert!(read());
+        // Agy writes beside its file first.
+        let folder = crate::homes::transcript_folders(&c.paths, AgentKind::Agy).remove(0);
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = folder.join(format!("{}.db", nid("agy")));
+        std::fs::write(&db, "no database").unwrap();
+        std::fs::File::options().write(true).open(&db).unwrap().set_modified(old).unwrap();
+        assert!(read());
+        std::fs::write(db.with_extension("db-wal"), "new").unwrap();
+        assert!(!read());
     }
 
     /// The result of a call that was still open when the session moved stands only in the new file.
@@ -1379,6 +1439,14 @@ mod tests {
         assert_eq!(r.texts(), ["first", "second", "third"], "what is only gone from the file stays");
         r.rewrite(&r.lines(&["first", "other"]), 3);
         assert_eq!(r.texts(), ["first", "other"]);
+        // It may go on with records that are no messages, so that none has the place of an old one.
+        for ordinals in [true, false] {
+            let r = Rollout::new(ordinals, &["first", "second", "third"]);
+            r.rewrite(&r.lines(&["first"]), 2);
+            let context = |n: usize| r.line(n, "").replace("response_item", "turn_context");
+            r.rewrite(&[r.line(0, "first"), context(1), context(2), r.line(3, "other")].concat(), 3);
+            assert_eq!(r.texts(), ["first", "other"], "ordinals: {ordinals}");
+        }
     }
 
     #[test]

@@ -822,7 +822,12 @@ fn tool_kind(name: &str, input: &Value, cwd: &Path) -> OwnedKind {
         "NotebookEdit" => path("notebook_path").map(|path| OwnedKind::Edit(vec![path])),
         "Read" => path("file_path").map(OwnedKind::Read),
         "Glob" => found_by(path("path").unwrap_or_else(|| cwd.to_owned()), input["pattern"].as_str().unwrap_or_default()),
-        "Grep" => Some(OwnedKind::Read(path("path").unwrap_or_else(|| cwd.to_owned()))),
+        "Grep" => {
+            let folder = path("path").unwrap_or_else(|| cwd.to_owned());
+            // It searches the logins themselves: `.env*`.
+            let names = input["glob"].as_str().filter(|glob| crate::crew::policy::looks_for_login(glob));
+            Some(OwnedKind::Read(names.map_or_else(|| folder.clone(), |glob| folder.join(glob))))
+        }
         "WebFetch" => input["url"].as_str().map(|url| OwnedKind::Network(url.into())),
         "WebSearch" => input["query"].as_str().map(|query| OwnedKind::Network(query.into())),
         // A field like `isolation` makes Claude work in another place; frag does not know what a new one does.

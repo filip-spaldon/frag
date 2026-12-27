@@ -42,6 +42,29 @@ fn denied_permission_reaches_the_coordinator_and_the_user() {
     assert!(crew.refused(Command::Dismiss(7)).contains("job 7"));
 }
 
+/// A file with a login is the user's to show, in each mode but bypass and for each role, and a yes counts for that one time.
+#[test]
+fn reading_a_login_of_the_project_is_a_question() {
+    for mode in [Mode::Ask, Mode::Edits, Mode::Auto] {
+        let mut crew = Crew::with(crew_without_checks(mode));
+        for file in [".env", ".env.example", "a.txt"] { fs::write(crew.project.join(file), "DB_PASSWORD=x\n").unwrap(); }
+        std::os::unix::fs::symlink(".env", crew.project.join("settings")).unwrap();
+        for kind in [command("cat .env"), command("cat .env"), command("cat .e*"), command("cat settings"), OwnedKind::Read(crew.project.join(".env")), OwnedKind::Read(crew.project.join("settings"))] {
+            assert!(asks(&mut crew, kind.clone()), "{mode:?} {kind:?}");
+            let request = crew.card().0;
+            assert!(crew.refused(Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew }).contains("only be allowed once"), "{kind:?}");
+            crew.allow(Scope::Once);
+        }
+        for kind in [command("cat .env.example a.txt"), command("ls -la .env"), command("grep -rn main ."), OwnedKind::Read(crew.project.join(".env.example")), OwnedKind::Read(crew.project.clone())] { assert!(!asks(&mut crew, kind.clone()), "{mode:?} {kind:?}"); }
+        crew.agents.turn(COORDINATOR, [give("planner", "look")]);
+        crew.agents.turn("planner", [Step::Ask(command("cat .env"), vec![report("done", "ok"), done("")])]);
+        crew.agents.turn(COORDINATOR, [done("ok")]);
+        assert_eq!(crew.say("look"), State::NeedsYou, "{mode:?}");
+        assert_eq!(crew.card().1, "planner");
+        crew.deny("no");
+    }
+}
+
 #[test]
 fn every_role_asks_in_ask_mode() {
     for name in [COORDINATOR, "executor", "tester"] {

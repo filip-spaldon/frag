@@ -65,6 +65,8 @@ impl Grant {
         let asks = |real: &Path| policy::guarded(real.strip_prefix(project).unwrap_or(real)) || closed.iter().any(|place| policy::below(real, place));
         match &request.kind {
             OwnedKind::Command(_) if request.cwd.to_str().is_none() => Vec::new(),
+            // The same words can lead to another login the next time.
+            OwnedKind::Command(_) if policy::reads_login(&request.as_request(project, closed)) => Vec::new(),
             // By its words too: a folder that is not there yet resolves to nothing.
             OwnedKind::Command(line) if line.split(|c: char| c.is_whitespace() || "'\"=;|&<>()`".contains(c)).any(|word| policy::guarded(Path::new(word)))
                 || paths_in_command(line, &request.cwd, home).iter().any(|path| asks(path) || resolved(path).last().is_some_and(|real| asks(real))) => Vec::new(),

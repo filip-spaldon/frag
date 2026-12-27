@@ -73,6 +73,15 @@ fn permission_request(id: &str, hook: &Value) -> Value {
         "input":input["tool_input"],"tool_use_id":input["tool_use_id"]}})
 }
 
+/// What it searches says which files it shows.
+#[test]
+fn a_search_for_the_names_of_logins_reads_them() {
+    let kind = |input: Value| tool_kind("Grep", &input, Path::new("/project"));
+    for (input, path) in [(json!({"pattern":"x","glob":".env*"}), "/project/.env*"), (json!({"pattern":"x","glob":"*.pem","path":"/project/a"}), "/project/a/*.pem"), (json!({"pattern":"x","glob":"!.env"}), "/project"), (json!({"pattern":"x","glob":"*.rs"}), "/project"), (json!({"pattern":"token"}), "/project")] {
+        assert_eq!(kind(input), OwnedKind::Read(path.into()));
+    }
+}
+
 #[test]
 fn unknown_request_method_becomes_a_request_of_kind_unknown() {
     let mut driver = parser();

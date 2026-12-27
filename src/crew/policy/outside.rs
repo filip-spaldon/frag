@@ -157,6 +157,8 @@ fn named(path: &str) -> bool {
 pub(super) fn credential(name: &str) -> bool {
     let name = name.to_lowercase();
     let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+    // `.env.local.example` holds names without values.
+    if name.starts_with(".env.") && matches!(end, "example" | "sample" | "template") { return false; }
     NAMES.contains(&&*name) || [".env", ".claude.json", "id_rsa", "id_ed25519", "id_ecdsa"].iter().any(|start| name.starts_with(start)) && !HARMLESS.contains(&&*name)
         || matches!(end, "pem" | "key" | "p12" | "pfx" | "kdbx" | "keystore" | "jks" | "gpg" | "env" | "tfvars" | "tfstate" | "ovpn" | "ppk" | "age")
         || name.contains(".tfstate.") || name.contains(".tfvars.") || name.starts_with("wg") && end == "conf"
@@ -180,6 +182,19 @@ pub(super) struct Search { pub hidden: bool, pub git: bool, pub links: bool }
 pub(super) fn home(closed: &[PathBuf]) -> Option<PathBuf> {
     let is_home = |home: &&Path| [".ssh", ".aws", ".gnupg", ".codex", ".agents"].iter().all(|name| closed.contains(&home.join(name)));
     resolve(Path::new(""), closed.iter().filter_map(|place| place.parent()).find(is_home)?)
+}
+
+/// Whether `.gitignore` names a file, by its whole name, its start or its end.
+fn ignored(folder: &Path, name: &str) -> bool {
+    let Some(depth) = folder.ancestors().position(|folder| folder.join(".git").symlink_metadata().is_ok()) else { return false };
+    folder.ancestors().take(depth + 1).any(|above| {
+        let rules = above.join(".gitignore");
+        !takes_back(&rules) && fs::read_to_string(&rules).is_ok_and(|text| text.lines().map(str::trim).any(|rule| {
+            let rule = rule.strip_prefix("**/").unwrap_or(rule);
+            let rule = if above == folder { rule.strip_prefix('/').unwrap_or(rule) } else { rule };
+            rule == name || rule.strip_prefix('*').is_some_and(|end| end.len() > 1 && !end.contains('*') && name.ends_with(end)) || rule.strip_suffix('*').is_some_and(|start| start.len() > 1 && !start.contains('*') && name.starts_with(start))
+        }))
+    })
 }
 
 /// Whether a file of git or ripgrep takes back that something with a hidden name is left out.
@@ -502,6 +517,35 @@ impl<'a> Outside<'a> {
     pub fn home(&self) -> &Path { &self.home }
 
     pub fn project(&self) -> &Path { self.project }
+
+    /// A path as the project knows it: the names of the folders it lies in tell nothing about its files.
+    pub fn own<'p>(&self, path: &'p Path) -> &'p Path { if self.inside { path.strip_prefix(self.project).unwrap_or(path) } else { path } }
+
+    /// Whether a folder is neither of the project nor for temporary files.
+    pub fn away(&self, real: &Path) -> bool { !self.own_code(real) && (!self.is_temporary(real) || real.starts_with(&self.home)) }
+
+    /// Whether a search through a folder comes to a file with a login, by the names of the files. `ignores`: it leaves out what git
+    /// ignores. None: there is too much to look at.
+    pub fn finds_login(&self, root: &Path, hidden: bool, ignores: bool) -> Option<bool> {
+        let (mut left, mut folders) = (MAX_ENTRIES, vec![root.to_path_buf()]);
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                if left == 0 || !self.budget.enter() || !self.budget.spend(100) { return None; }
+                left -= 1;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                // A key in published code belongs to nobody.
+                if name.starts_with('.') && !hidden || matches!(&*name, ".git" | "node_modules" | "target" | ".venv" | "venv" | "site-packages") { continue; }
+                let private = super::danger::login(Path::new(&*name)) && (name.starts_with('.') || credential(&name)) && !(ignores && ignored(&folder, &name));
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => if private && name.starts_with('.') { return Some(true) } else { folders.push(entry.path()) },
+                    Ok(kind) if kind.is_file() && private => return Some(true),
+                    _ => {}
+                }
+            }
+        }
+        Some(false)
+    }
 
     /// Whether a file is code of the project, also in a worktree of it.
     pub fn own_code(&self, real: &Path) -> bool { self.inside && real.starts_with(self.project) || self.worktree(real).is_some() }

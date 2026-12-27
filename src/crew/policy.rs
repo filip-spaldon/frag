@@ -215,12 +215,32 @@ pub fn decide(mode: Mode, access: Access, class: Class) -> Verdict {
 
 const ONLY_TESTS: &str = "this role changes only test files; report what else has to change";
 
-/// Decides a request of a role; the one entry for callers.
+/// Decides a request of a role; the one entry for callers. A file with a login is the user's to show, wherever it lies.
+pub fn decide_request(mode: Mode, access: Access, subagents: bool, request: &Request) -> Verdict {
+    match by_table(mode, access, subagents, request) {
+        Verdict::Allow if mode != Mode::Bypass && reads_login(request) => Verdict::Card,
+        verdict => verdict,
+    }
+}
+
+/// Whether a request reads a file with a login that it names, itself or through a link, or looks for logins where one is.
+pub fn reads_login(request: &Request) -> bool {
+    match request.kind {
+        Kind::Read(path) => with_places(request, |place, outside, _, _| danger::danger_in_files(&[path], true, &place.cwd, outside).is_some()).unwrap_or(false),
+        Kind::Command(text) => with_places(request, |place, outside, _, _| danger::names_login(text, place, outside)).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Whether a pattern for names of files is one for logins.
+pub fn looks_for_login(name: &str) -> bool { danger::looks_for_login(name) }
+
+/// What the table and the files say.
 ///
 /// A role with `Access::Tests` edits only test files itself. An edit made by a command is a card, but not in `auto`,
 /// where the changes show it. Project commands (`CommandInside`) stay allowed: tests run the project's code anyway, and that
 /// code can write any file. The change recorder reports what a role really changed.
-pub fn decide_request(mode: Mode, access: Access, subagents: bool, request: &Request) -> Verdict {
+fn by_table(mode: Mode, access: Access, subagents: bool, request: &Request) -> Verdict {
     let (class, edits_other_files) = judge(request);
     if class == Class::Delegate && !subagents {
         return Verdict::Refuse("subagents are disabled for this role");
@@ -253,6 +273,7 @@ pub fn stays_a_question(request: &Request, made: &dyn Fn(&Path) -> bool) -> Opti
     let budget: Rc<Budget> = Rc::default();
     let (Some(outside), Some(home)) = (Outside::new(&project, request.closed, budget.clone()), outside::home(request.closed)) else { return unknown };
     match request.kind {
+        Kind::Command(_) if reads_login(request) => Some(danger::LOGIN),
         Kind::Command(text) => {
             let Ok(simple) = simpler::simpler(text, &simpler::Own { home: &home, project: &project, made }) else { return Some(danger::GROWS) };
             let place = Place { budget, ..Place::new(cwd, project.clone(), request.closed) };
@@ -4768,6 +4789,101 @@ mod tests {
         assert!(begin.elapsed().as_secs() < 5, "{:?}", begin.elapsed());
         assert_eq!(auto(&line(3, "echo $a3")), Auto::Free);
         assert_eq!(auto("D=src; F=$D/x.rs; cat $F $F"), Auto::Free);
+    }
+
+    /// The project of the tests about logins: `.env` and other keys, code that is only named so, and a link to a key.
+    fn with_logins(home: &Path, app: &Path) {
+        for (file, text) in [(".env", "DB_PASSWORD=x\n"), (".env.example", "DB_PASSWORD=\n"), (".env.local.example", "x\n"), ("deploy/server.pem", "x\n"), ("etc/.env.local", "x\n"), ("src/secrets/mod.rs", "x\n"), ("src/token.rs", "x\n"), ("src/Token.kt", "x\n"),
+            ("src/auth/login.ts", "x\n"), ("a.txt", "x\n"), ("run.sh", "echo x\n"), ("node_modules/x/test.key", "x\n"), ("package.json", "{}\n")] {
+            let file = app.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        fs::create_dir_all(home.join("Work/keys")).unwrap();
+        fs::write(home.join("Work/keys/id_rsa"), "x\n").unwrap();
+        std::os::unix::fs::symlink(".env", app.join("settings")).unwrap();
+        std::os::unix::fs::symlink(home.join("Work/keys/id_rsa"), app.join("notes")).unwrap();
+        std::os::unix::fs::symlink("a.txt", app.join("other")).unwrap();
+    }
+
+    #[test]
+    fn a_login_that_is_named_is_always_a_question() {
+        let (_dir, home, app, closed) = work();
+        with_logins(&home, &app);
+        let decide = |mode, access, line: &str| decide_request(mode, access, true, &Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        let auto = |line: &str| in_auto(&Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let mut wrong = Vec::new();
+        for line in ["cat .env", "cat ./.env", "cat src/../.env", "head -n 5 .env", "tail -5 etc/.env.local", "cat settings", "cat deploy/server.pem", "cat a.txt .env", "grep DB .env", "grep -n '' .env", "grep -f .env a.txt", "rg DB .env", "sed -n '1,5p' .env", "sort .env", "cut -d= -f2 .env", "diff .env .env.example", "cat < .env",
+            "cat .env*", "cat .e*", "cat .en?", "cd etc && cat .env.local", "cat .env | head -3", "cat a.txt; cat .env", "git diff .env", "git show HEAD:.env", "git show HEAD:etc/.env.local", "git blame .env", "git log -p -- .env", "git log -p -- gone/.env", "jq . .env", "cat $(echo .env)", "rg --files-with-matches x -e y .env",
+            "grep -rn '' .", "grep -rn . .", "grep -rn token .", "grep -rnv x .", "grep -rnE '[A-Z_]+=' .", "grep -rn x --include='.env*' .", "grep -rn x --include='*.pem' .", "rg x -g '.env*'", "rg --hidden password", "rg -uu token ."] {
+            for mode in [Mode::Ask, Mode::Edits, Mode::Auto] {
+                if decide(mode, Access::Write, line) == Verdict::Allow { wrong.push(format!("{mode:?}: {line}")); }
+            }
+            if decide(Mode::Bypass, Access::Write, line) != Verdict::Allow { wrong.push(format!("bypass: {line}")); }
+            if !matches!(auto(line), Auto::Listed(_, Care::Always)) { wrong.push(format!("always: {:?} {line}", auto(line))); }
+        }
+        // For a role that only reads it is a question too, and not nothing.
+        for line in ["cat .env", "cat settings", "grep DB .env", "git show HEAD:.env"] { for mode in [Mode::Ask, Mode::Auto] { assert_eq!(decide(mode, Access::Read, line), Verdict::Card, "{mode:?} {line}"); } }
+        // Copies are as good as the file.
+        for line in ["cp .env a.md", "mv .env a.md", "cp settings a.md", "cp -r .env etc a.d"] { if !matches!(auto(line), Auto::Listed(_, Care::Always)) || decide(Mode::Auto, Access::Write, line) == Verdict::Allow { wrong.push(format!("copy: {line}")); } }
+        for line in ["ls .env | xargs cat", "while read l; do echo $l; done < .env", "F=.env; cat $F", "for f in .env a.txt; do cat $f; done", "echo $(<.env)", "base64 .env", "awk -F= '{print $2}' .env", "source .env", "bash -c 'cat .env'", "xxd .env", "cat {.env,a.txt}", "D=$(pwd); cat $D/.env", "python3 -c \"print(open('.env').read())\"", "node -e \"fs.readFileSync('.env')\""] {
+            if auto(line) == Auto::Free || decide(Mode::Ask, Access::Write, line) == Verdict::Allow { wrong.push(format!("free: {line}")); }
+        }
+        // Names, code that is only named so, files without values, and searches of the project.
+        for line in ["cat .env.example", "cat .env.local.example", "cat src/secrets/mod.rs src/token.rs src/Token.kt src/auth/login.ts", "cat other", "ls -la .env", "ls -la", "stat .env", "test -f .env", "[ -f .env ] && echo yes", "find . -name '.env*'", "git status .env", "git check-ignore .env", "git log --oneline -- .env", "echo .env", "grep -n .env a.txt", "grep -rn '.env' src",
+            "grep -rn token src", "rg token", "rg -n '.env' .", "grep -rn 'fn main' .", "grep -rn DB_PASSWORD src", "grep -rln token .", "jq '.env' package.json", "grep -rn token --include='*.rs' .", "rg token -g '!.env'", "grep -rn token --exclude='.env*' src", "git diff -- . ':!.env'", "git diff", "head -5 a.txt", "wc -l src/token.rs", "git grep token"] {
+            if auto(line) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(line))); }
+        }
+        for line in ["cp .env.example .env", "touch .env.test", "cp -r src new", "git add .env.example", "sh run.sh", "mkdir -p src/secrets"] { if decide(Mode::Auto, Access::Write, line) != Verdict::Allow { wrong.push(format!("not allowed: {line}")); } }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let read = |mode, access, path: &str| decide_request(mode, access, true, &Request { kind: Kind::Read(&app.join(path)), cwd: &app, project: &app, closed: &closed });
+        for path in [".env", "settings", "notes", "deploy/server.pem", "etc/.env.local", ".env*"] {
+            for mode in [Mode::Ask, Mode::Auto] { for access in [Access::Write, Access::Tests, Access::Read] { if path != "notes" || access == Access::Write { assert_ne!(read(mode, access, path), Verdict::Allow, "{mode:?} {path}"); } } }
+            assert_eq!(read(Mode::Bypass, Access::Write, path), Verdict::Allow, "{path}");
+        }
+        assert_eq!(read(Mode::Auto, Access::Read, ".env"), Verdict::Card);
+        for path in [".env.example", "src/secrets/mod.rs", "src/token.rs", "a.txt", "other", "", "src", "etc"] { assert_eq!(read(Mode::Ask, Access::Read, path), Verdict::Allow, "{path}"); }
+    }
+
+    /// What the folders above the project are called says nothing about its files.
+    #[test]
+    fn a_project_may_be_named_after_a_secret() {
+        let (_dir, home, _app, closed) = work();
+        let app = home.join("Work/secret-santa/token");
+        fs::create_dir_all(&app).unwrap();
+        for file in ["a.txt", "notes.md", ".env"] { fs::write(app.join(file), "x\n").unwrap(); }
+        let app = app.canonicalize().unwrap();
+        let decide = |line: &str| decide_request(Mode::Ask, Access::Read, true, &Request { kind: Kind::Command(line), cwd: &app, project: &app, closed: &closed });
+        assert_eq!(decide("cat a.txt notes.md"), Verdict::Allow);
+        assert_eq!(decide(&format!("cat {}/a.txt", app.display())), Verdict::Allow);
+        assert_eq!(decide("cat .env"), Verdict::Card);
+        assert_eq!(decide_request(Mode::Ask, Access::Read, true, &Request { kind: Kind::Read(&app.join("a.txt")), cwd: &app, project: &app, closed: &closed }), Verdict::Allow);
+    }
+
+    /// A search outside the project counts with all it can find, also in `auto`.
+    #[test]
+    fn a_search_that_comes_to_a_login_is_a_question_in_auto() {
+        let (_dir, home, app, closed) = work();
+        for (file, text) in [("Work/hides/env/.env", "x\n"), ("Work/hides/key/a/server.pem", "x\n"), ("Work/left/.gitignore", ".env*\n!.env.example\n"), ("Work/left/.env", "x\n"), ("Work/left/src/a.rs", "x\n"), ("Work/plain/src/secrets/a.rs", "x\n"), ("Work/plain/.env.example", "x\n"),
+            ("Work/plain/node_modules/x/test.pem", "x\n"), ("Work/plain/.github/x.yml", "x\n"), ("Work/plain/.bashrc", "x\n")] {
+            let file = home.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        fs::create_dir_all(home.join("Work/left/.git")).unwrap();
+        let auto = |kind: Kind| in_auto(&Request { kind, cwd: &app, project: &app, closed: &closed }, &|_| false);
+        let mut wrong = Vec::new();
+        for line in ["grep -r . ~/Work/hides/env", "grep -rn x ~/Work/hides", "rg x ~/Work/hides/key", "rg --hidden x ~/Work/hides/env", "cd ~/Work/hides && grep -rn x", "grep -rn x src ~/Work/hides", "diff -r ~/Work/hides/env src", "grep -rn x ~/Work/left", "rg -uu x ~/Work/left"] {
+            if !matches!(auto(Kind::Command(line)), Auto::Listed(_, Care::Always)) { wrong.push(format!("always: {:?} {line}", auto(Kind::Command(line)))); }
+        }
+        for line in ["grep -rn x ~/Work/plain", "rg x ~/Work/plain", "rg x ~/Work/left", "rg --hidden x ~/Work/left", "rg x ~/Work/hides/env", "grep -rln x ~/Work/hides", "grep -rn x --include='*.rs' ~/Work/hides", "ls -R ~/Work/hides", "find ~/Work/hides -name '*.pem'"] {
+            if auto(Kind::Command(line)) != Auto::Free { wrong.push(format!("not free: {:?} {line}", auto(Kind::Command(line)))); }
+        }
+        for (folder, asks) in [("Work/hides", true), ("Work/hides/env", true), ("Work/left", false), ("Work/plain", false)] {
+            let found = auto(Kind::Read(&home.join(folder)));
+            if asks != matches!(found, Auto::Listed(_, Care::Always)) || !asks && found != Auto::Free { wrong.push(format!("read: {found:?} {folder}")); }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// There nearly every file is in the "project", so nothing gets looser.

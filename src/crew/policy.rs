@@ -521,7 +521,7 @@ fn reads(name: &str) -> bool {
 
 /// The real path: links are followed before `..` is applied, and parts may be missing.
 /// `base` is a real path already.
-fn resolve(base: &Path, path: &Path) -> Option<PathBuf> {
+pub fn resolve(base: &Path, path: &Path) -> Option<PathBuf> {
     fn walk(real: &mut PathBuf, path: &Path, links: &mut usize) -> Option<()> {
         for part in path.components() {
             match part {

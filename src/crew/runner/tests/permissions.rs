@@ -212,6 +212,55 @@ fn an_answer_for_the_crew_holds_for_edits_in_the_same_folder() {
     }
 }
 
+/// A link can lead to a file that is not there yet, and an edit makes it.
+#[test]
+fn an_allowance_for_a_folder_does_not_follow_its_links() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Ask));
+    let (project, home) = (crew.project.clone(), crew.paths.home.clone());
+    fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    assert!(asks(&mut crew, OwnedKind::Edit(vec![project.join("lib.rs")])));
+    crew.allow(Scope::Crew);
+    assert!(!asks(&mut crew, OwnedKind::Edit(vec![project.join("other.rs")])));
+    for (link, target) in [("hook", project.join(".git/hooks/pre-commit")), ("start", home.join(".bashrc")), ("near", ".git/hooks/post-commit".into()), ("round", "round".into())] {
+        std::os::unix::fs::symlink(&target, project.join(link)).unwrap();
+        assert!(asks(&mut crew, OwnedKind::Edit(vec![project.join(link)])), "{link}");
+        let request = crew.card().0;
+        assert!(crew.refused(Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew }).contains("once"), "{link}");
+        crew.deny("no");
+    }
+    // A command that writes through one is not allowed for longer either.
+    assert!(asks(&mut crew, command("cp new.sh hook")));
+    let request = crew.card().0;
+    assert!(crew.refused(Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew }).contains("once"));
+    crew.deny("no");
+}
+
+/// The user says yes to the folder that the card was about, not to where its name leads by then.
+#[test]
+fn an_allowance_is_for_the_folder_of_the_card() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Edits));
+    let home = crew.paths.home.clone();
+    for folder in ["notes", "other"] { fs::create_dir_all(home.join(folder)).unwrap(); }
+    let point = |folder: &str| { _ = fs::remove_file(home.join("link")); std::os::unix::fs::symlink(home.join(folder), home.join("link")).unwrap(); };
+    let edit = |file: &str| OwnedKind::Edit(vec![home.join(file)]);
+    point("notes");
+    assert!(asks(&mut crew, edit("link/a.md")));
+    let db::Card::Permission { request, .. } = crew.cards().pop().unwrap().2 else { panic!() };
+    let notes = home.join("notes").canonicalize().unwrap();
+    assert!(request.agent_note.as_deref().is_some_and(|note| note.contains(notes.to_str().unwrap())), "{:?}", request.agent_note);
+    point("other");
+    let request = crew.card().0;
+    assert!(crew.refused(Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew }).contains("once"));
+    crew.allow(Scope::Once);
+    for file in ["other/b.md", "notes/b.md"] { assert!(asks(&mut crew, edit(file)), "{file}"); crew.deny("no"); }
+    // The same folder still: it holds, by its own name too.
+    point("notes");
+    assert!(asks(&mut crew, edit("link/a.md")));
+    crew.allow(Scope::Crew);
+    assert!(!asks(&mut crew, edit("notes/c.md")));
+    assert!(asks(&mut crew, edit("other/c.md")));
+}
+
 #[test]
 fn guarded_files_are_asked_for_every_time() {
     let mut crew = Crew::with(crew_without_checks(Mode::Ask));

@@ -63,18 +63,21 @@ impl Grant {
     /// write it down. Nor where each edit is a question: `project` and `closed` tell where that is.
     fn of(request: &OwnedRequest, project: &Path, closed: &[PathBuf], home: &Path) -> Vec<Self> {
         let asks = |real: &Path| policy::guarded(real.strip_prefix(project).unwrap_or(real)) || closed.iter().any(|place| policy::below(real, place));
+        // Where a write arrives, also through a link to a file that is not there yet.
+        let real = |path: &Path| policy::resolve(Path::new("/"), path);
         match &request.kind {
             OwnedKind::Command(_) if request.cwd.to_str().is_none() => Vec::new(),
             // The same words can lead to another login the next time.
             OwnedKind::Command(_) if policy::reads_login(&request.as_request(project, closed)) => Vec::new(),
             // By its words too: a folder that is not there yet resolves to nothing.
             OwnedKind::Command(line) if line.split(|c: char| c.is_whitespace() || "'\"=;|&<>()`".contains(c)).any(|word| policy::guarded(Path::new(word)))
-                || paths_in_command(line, &request.cwd, home).iter().any(|path| asks(path) || resolved(path).last().is_some_and(|real| asks(real))) => Vec::new(),
+                || paths_in_command(line, &request.cwd, home).iter().any(|path| asks(path) || real(path).is_none_or(|real| asks(&real))) => Vec::new(),
             OwnedKind::Command(line) => vec![Self::Command { line: line.clone(), cwd: request.cwd.clone() }],
             OwnedKind::Edit(paths) => {
                 let folder = |path: &PathBuf| {
-                    let real = resolved(&request.cwd.join(path)).pop()?;
-                    if asks(&real) { return None; }
+                    let named = resolved(&request.cwd.join(path)).into_iter().next()?;
+                    let real = real(&named)?;
+                    if asks(&named) || asks(&real) || !real.parent()?.is_dir() { return None; }
                     real.parent().filter(|folder| folder.to_str().is_some()).map(Path::to_path_buf)
                 };
                 paths.iter().map(folder).collect::<Option<Vec<_>>>().unwrap_or_default().into_iter().map(Self::Folder).collect()
@@ -89,6 +92,8 @@ pub(super) struct Open {
     pub request: OwnedRequest,
     escalated: bool,
     card: Option<i64>,
+    /// What a yes for the crew allowed when the card was shown.
+    grants: Vec<Grant>,
     /// The judge has it. Without that and a card the agent gets its answer just now.
     weighing: Option<Weighing>,
 }
@@ -106,6 +111,8 @@ struct Answer {
     command: Option<i64>,
     decision: Decision,
     scope: Scope,
+    /// What a yes for the crew allows from now on.
+    grants: Vec<Grant>,
 }
 
 /// An action as the card shows it.
@@ -335,16 +342,24 @@ impl Runner {
         if self.live(role).turn.is_none() { return Ok(()); }
         let (turn, what) = (self.turn_id(role), describe(&request));
         // In `auto` only what may never pass by itself is a question, so a yes counts once.
-        let lasting = !escalated && self.def.mode != Mode::Auto && !self.grants(&request).is_empty();
+        let grants = if escalated || self.def.mode == Mode::Auto { Vec::new() } else { self.grants(&request) };
+        let lasting = !grants.is_empty();
         let mut shown = request.clone();
+        let mut add = |note: String| shown.agent_note = Some(match shown.agent_note.take() { Some(said) if !said.trim().is_empty() => format!("{said}\n{note}"), _ => note });
+        // The names in the card can lead elsewhere, and a yes for the crew is for the real folder.
+        if let OwnedKind::Edit(paths) = &request.kind {
+            let named: Vec<PathBuf> = paths.iter().filter_map(|path| request.cwd.join(path).parent().map(Path::to_path_buf)).collect();
+            let real: BTreeSet<String> = grants.iter().filter_map(|grant| match grant { Grant::Folder(folder) if !named.contains(folder) => Some(folder.display().to_string()), _ => None }).collect();
+            if !real.is_empty() { add(format!("A yes for this crew is for files in {}.", real.into_iter().collect::<Vec<_>>().join(", "))); }
+        }
         let code: Vec<String> = self.new_code(role, &request).into_iter().map(|code| code.name(&what)).collect();
         if !code.is_empty() {
             let note = format!("This brings in code from a pull request or another address ({}). Others may have written it, and later commands can run it.", code.join(", "));
-            shown.agent_note = Some(match shown.agent_note { Some(said) if !said.trim().is_empty() => format!("{said}\n{note}"), _ => note });
+            add(note);
         }
         let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: shown, lasting, summary: None })?;
         if let OwnedKind::Command(line) = &request.kind { self.explain(card, line, &request.cwd)?; }
-        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card), weighing: None }); }
+        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.into(), Open { request, escalated, card: Some(card), grants, weighing: None }); }
         Ok(())
     }
 
@@ -389,7 +404,7 @@ impl Runner {
             return self.deny(role, &id, &request, &format!("{why}, and it is too long to be checked; use smaller steps"), words.messages);
         };
         let (weighing, think) = judge::weigh(&self.judge, prompt, words, why, care);
-        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.clone(), Open { request, escalated, card: None, weighing: Some(weighing) }); }
+        if let Some(turn) = &mut self.live(role).turn { turn.requests.insert(id.clone(), Open { request, escalated, card: None, grants: Vec::new(), weighing: Some(weighing) }); }
         self.after_commit(move |_| { aside(think); Ok(()) })?;
         if waits { self.answer_agent(role, id, agents::Decision::Ask) } else { Ok(()) }
     }
@@ -506,9 +521,9 @@ impl Runner {
                     if answer.is_some() && let Some(turn) = &mut this.live(&role).turn { turn.foreign.extend(policy::foreign_code(&request)); }
                     this.approved(&role, &id, &request, paths)?;
                     let lasting = answer.as_ref().is_some_and(|answer| answer.scope == Scope::Crew);
-                    if lasting {
+                    if let Some(Answer { scope: Scope::Crew, grants, .. }) = &answer {
                         // Each use of a stored one comes through `grants` too, so none counts where each edit is a question.
-                        let (agent, grants) = (this.agent(&role), this.grants(&request));
+                        let (agent, grants) = (this.agent(&role), grants.clone());
                         this.runtime.grants.entry(role.clone()).or_default().entry(agent).or_default().extend(grants);
                     }
                     this.end_request(&role, &id, answer.as_ref(), if lasting { "allowed until the crew ends" } else { "allowed once" }, &Ok(()))
@@ -675,7 +690,7 @@ impl Runner {
         let stopped = self.flow.stopped();
         let turn = self.live(role).turn.as_ref().filter(|turn| turn.item == Some(Item::Own) || !stopped);
         let found = turn.and_then(|turn| turn.requests.iter().find(|(_, open)| open.card == Some(card)));
-        let (id, request, escalated) = found.map(|(id, open)| (id.clone(), open.request.clone(), open.escalated))
+        let (id, request, escalated, grants) = found.map(|(id, open)| (id.clone(), open.request.clone(), open.escalated, open.grants.clone()))
             .with_context(|| format!("no open question {card}"))?;
         ensure!(!self.taken_back(role, &id), "no open question {card}");
         // The mode or the role may have changed since.
@@ -683,7 +698,9 @@ impl Runner {
             let Some(open) = self.take_request(role, &id) else { return Ok(()) };
             return self.withdraw_permission(role, &id, &open, reason);
         }
-        let answer = Answer { card, command: self.command.take(), decision: decision.clone(), scope };
+        // A link can lead elsewhere by now, and the card did not say so.
+        ensure!(decision != Decision::Allow || scope == Scope::Once || self.grants(&request) == grants, "the folder is not the same any more, so this can only be allowed once");
+        let answer = Answer { card, command: self.command.take(), decision: decision.clone(), scope, grants };
         match decision {
             Decision::UseAlternative | Decision::WaitForQuota => unreachable!("checked in answer"),
             Decision::Allow => self.release(role, id, request, agents::Decision::Allow, Some(answer)),

@@ -874,7 +874,14 @@ impl Store {
 
     pub(crate) fn own_items_from(conn: &Connection, session_id: &str, with_io: bool) -> Result<Vec<ItemRow>> {
         let mut items = Self::session_items_from(conn, session_id, with_io)?;
-        items.retain(|i| i.author.is_none());
+        // A shared session may upload only segments attached to it with sharing allowed.
+        // Private sessions still expose their own dialog for local reads and explicit share previews.
+        let excluded = conn.prepare_cached(
+            "SELECT g.id FROM segments g JOIN sessions s ON s.id=g.session_id
+             WHERE s.id=?1 AND s.share_mode!='private'
+               AND NOT EXISTS (SELECT 1 FROM meta WHERE key='shared-segment:' || g.id AND value=s.id)"
+        )?.query_map([session_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+        items.retain(|i| i.author.is_none() && !excluded.contains(&i.segment_id));
         Ok(items)
     }
 
@@ -1200,11 +1207,24 @@ impl Store {
     /// Moves a segment to the end of a session. An external session left empty is deleted, so the last
     /// segment of a crew stays: all the crew did would go with its session.
     pub fn attach_segment(&self, segment_id: &str, session_id: &str) -> Result<()> {
+        let tx = self.conn.is_autocommit().then(|| self.immediate_tx()).transpose()?;
         let prev: Option<String> = self
             .conn
             .query_row("SELECT session_id FROM segments WHERE id=?1", [segment_id], |r| r.get(0))
             .optional()?
             .flatten();
+        let shared: bool = self.conn.query_row(
+            "SELECT share_mode!='private' FROM sessions WHERE id=?1", [session_id], |r| r.get(0))?;
+        if let Some(from) = prev.as_deref().filter(|from| *from != session_id) {
+            let unsafe_move: bool = self.conn.query_row(
+                "SELECT dst.held_by IS NOT NULL OR (dst.share_mode!='private' AND
+                    (src.share_mode='private' OR src.workspace!=dst.workspace OR EXISTS (
+                        SELECT server,actor FROM outbox WHERE key=dst.id AND want='shared'
+                        EXCEPT SELECT server,actor FROM outbox WHERE key=src.id AND want='shared')))
+                 FROM sessions src, sessions dst WHERE src.id=?1 AND dst.id=?2",
+                [from, session_id], |r| r.get(0))?;
+            ensure!(!unsafe_move, "this move could share a private transcript. Make the destination private first");
+        }
         let last_of_crew: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM crews WHERE session_id=?1 AND session_id!=?2)
                 AND (SELECT COUNT(*) FROM segments WHERE session_id=?1)=1",
@@ -1221,6 +1241,11 @@ impl Store {
             "UPDATE segments SET session_id=?2, position=?3 WHERE id=?1",
             params![segment_id, session_id, pos],
         )?;
+        if shared {
+            self.conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('shared-segment:' || ?1,?2)", [segment_id, session_id])?;
+        } else {
+            self.conn.execute("DELETE FROM meta WHERE key='shared-segment:' || ?1", [segment_id])?;
+        }
         self.touch_session(session_id)?;
         if let Some(prev) = prev.filter(|p| p != session_id) {
             self.conn.execute(
@@ -1230,6 +1255,7 @@ impl Store {
                 [prev],
             )?;
         }
+        if let Some(tx) = tx { tx.commit()?; }
         Ok(())
     }
 
@@ -1586,6 +1612,7 @@ impl Store {
             "DELETE FROM ingest_state WHERE path IN (SELECT transcript_path FROM segments WHERE session_id=?1)",
             [session_id],
         )?;
+        self.conn.execute("DELETE FROM meta WHERE key GLOB 'shared-segment:*' AND value=?1", [session_id])?;
         self.conn.execute("DELETE FROM segments WHERE session_id=?1", [session_id])?;
         self.conn.execute("DELETE FROM sessions WHERE id=?1", [session_id])?;
         Ok(())
@@ -2063,7 +2090,11 @@ impl Store {
             "INSERT INTO shared_sessions_cache (
                id, workspace, title, summary, topics_json, shared_by, agent,
                version, turns_json, tools_included, updated_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM outbox JOIN team_accounts USING(workspace,server)
+                 WHERE workspace=?2 AND want='removed' AND json_extract(sent_json,'$.snapshot')=?1
+             )
              ON CONFLICT(id) DO UPDATE SET
                workspace = excluded.workspace,
                title = excluded.title,
@@ -2446,6 +2477,25 @@ mod tests {
         assert!(st.search("abandoned", None, 10, true).unwrap().is_empty());
         let reply = st.session_items(&sid, false).unwrap().into_iter().find(|row| row.kind == ItemKind::Assistant).unwrap();
         assert_eq!(reply.text.as_deref(), Some("replacement reply"));
+    }
+
+    #[test]
+    fn private_segment_cannot_enter_shared_dialog() -> Result<()> {
+        let st = Store::open_in_memory()?;
+        let seg = st.upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &SegmentMeta::default(),
+        })?;
+        st.insert_items(&seg, &[item("1", ItemKind::User, "private text", true)])?;
+        let from = st.ensure_session_for_segment(&seg)?;
+        st.set_session_workspace(&from, "eng", "private")?;
+        let shared = st.create_session_in("shared", "/w", "frag", "eng", "ro")?;
+        crate::sync::test_share(&st, &shared, "eng");
+        assert!(st.attach_segment(&seg, &shared).is_err());
+        assert_eq!(st.segment(&seg)?.unwrap().session_id, Some(from));
+        // Even a misplaced segment without a share must not reach the upload.
+        st.conn.execute("UPDATE segments SET session_id=?1 WHERE id=?2", [&shared, &seg])?;
+        assert!(crate::workspace::build_session_turns_from_store(&st, &shared)?.2.is_empty());
+        Ok(())
     }
 
     #[test]

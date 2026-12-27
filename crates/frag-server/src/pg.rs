@@ -191,7 +191,7 @@ impl PgStore {
             .build()
             .context("building PostgreSQL connection pool")?;
 
-        let client = pool
+        let mut client = pool
             .get()
             .await
             .context("connecting to PostgreSQL for initial migration")?;
@@ -215,6 +215,20 @@ impl PgStore {
             .batch_execute(MIGRATION_005)
             .await
             .context("running 005_server_identity.sql migration")?;
+        // Older databases have dialogs but no chunks. Lock each missing dialog while rebuilding
+        // it with the same tokenizer and normalization used by new writes.
+        let tx = client.transaction().await?;
+        let missing = tx.query(
+            "SELECT id, turns FROM shared_sessions s
+             WHERE crew->>'format' IS DISTINCT FROM '1' AND jsonb_array_length(turns) > 0
+               AND NOT EXISTS (SELECT 1 FROM session_chunks c WHERE c.session_id = s.id)
+             ORDER BY id FOR UPDATE", &[],
+        ).await?;
+        for row in missing {
+            let turns: Vec<SessionTurn> = serde_json::from_value(row.get("turns"))?;
+            Self::replace_session_chunks_tx(&tx, row.get("id"), 0, &turns).await?;
+        }
+        tx.commit().await?;
         let server_id: String = client
             .query_one("SELECT id FROM server_identity", &[])
             .await
@@ -1019,7 +1033,7 @@ impl HubStore for PgStore {
         } else {
             (filter.limit as i64).clamp(1, 1000)
         };
-        let order_clause = if filter.since.is_some() {
+        let order_clause = if filter.ascending || filter.since.is_some() {
             "ORDER BY updated_at ASC, id ASC"
         } else {
             "ORDER BY updated_at DESC, id ASC"
@@ -1035,7 +1049,7 @@ impl HubStore for PgStore {
                    OR status = $2
                )
                AND ($3::text IS NULL OR $3 = ANY(topics))
-               AND ($4::timestamptz IS NULL OR updated_at > $4)
+               AND ($4::timestamptz IS NULL OR updated_at > $4 OR (updated_at = $4 AND id > $7::text))
                AND (
                    $5::text IS NULL
                    OR title ILIKE $5
@@ -1051,7 +1065,7 @@ impl HubStore for PgStore {
         let rows = client
             .query(
                 &sql,
-                &[&ws_id, &status_mode, &topic, &filter.since, &q_like, &limit_i64],
+                &[&ws_id, &status_mode, &topic, &filter.since, &q_like, &limit_i64, &filter.since_id],
             )
             .await
             .map_err(Self::map_pg_err)?;
@@ -1626,7 +1640,7 @@ impl HubStore for PgStore {
                         COUNT(*) AS session_count,
                         MAX(s.updated_at) AS latest_updated_at
                  FROM shared_sessions s, unnest(s.topics) AS t
-                 WHERE s.workspace_id = $1
+                 WHERE s.workspace_id = $1 AND s.crew->>'format' IS DISTINCT FROM '1'
                  GROUP BY t",
                 &[&ws_id],
             )
@@ -1715,6 +1729,7 @@ impl HubStore for PgStore {
                         created_at, updated_at
                  FROM shared_sessions
                  WHERE workspace_id = $1
+                   AND crew->>'format' IS DISTINCT FROM '1'
                    AND ($2::text IS NULL OR $2 = ANY(topics))
                  ORDER BY updated_at DESC",
                 &[&ws_id, &topic],
@@ -1851,6 +1866,7 @@ impl HubStore for PgStore {
                      updated_at = now()
                  WHERE id = $6
                    AND workspace_id = $7
+                   AND (source_id IS NULL OR ($4::jsonb IS NULL AND $12::jsonb IS NULL))
                    AND (crew IS NULL) = ($12::jsonb IS NULL)
                    AND ($11::boolean = TRUE OR ($10::boolean = TRUE AND shared_by = $8))
                    AND ($9::bigint IS NULL OR version = $9)
@@ -1885,7 +1901,7 @@ impl HubStore for PgStore {
 
         let current = tx
             .query_opt(
-                "SELECT shared_by, version
+                "SELECT shared_by, version, source_id
                  FROM shared_sessions
                  WHERE id = $1 AND workspace_id = $2",
                 &[&session_id, &ws_id],
@@ -1903,6 +1919,9 @@ impl HubStore for PgStore {
             return Err(StoreError::Forbidden(
                 "only the session owner or an admin can update a session".into(),
             ));
+        }
+        if r.get::<_, Option<String>>("source_id").is_some() && (turns_val.is_some() || update.crew.is_some()) {
+            return Err(StoreError::Forbidden("edit synchronized dialog by source".into()));
         }
         Err(StoreError::VersionConflict {
             current_version: r.get("version"),
@@ -1992,6 +2011,9 @@ impl HubStore for PgStore {
                 });
             }
 
+            if input.from_turn > 0 && input.base_rev != Some(existing_rev) {
+                return Err(StoreError::TurnGap { have: 0 });
+            }
             merged_turns.truncate(input.from_turn);
             merged_turns.extend(input.turns);
             let new_turns_val = serde_json::to_value(&merged_turns)
@@ -2273,12 +2295,14 @@ impl HubStore for PgStore {
                      WHERE s.workspace_id = $1
                        AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM unnest(s.topics) AS t WHERE lower(t) = lower($2)))
                        AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM unnest(s.projects) AS p WHERE lower(p) = lower($3)))
+                       AND ($6::text IS NULL OR s.id = $6)
+                       AND s.crew->>'format' IS DISTINCT FROM '1'
                        AND c.tsv @@ plainto_tsquery('simple', $4)
                      ORDER BY s.id, rank DESC, c.turn ASC
                  ) best
                  ORDER BY rank DESC, updated_at DESC, id ASC
                  LIMIT $5",
-                &[&ws_id, &topic, &project, &normalized_query, &limit_i64],
+                &[&ws_id, &topic, &project, &normalized_query, &limit_i64, &query.session_id],
             )
             .await
             .map_err(Self::map_pg_err)?;
@@ -2393,6 +2417,7 @@ impl HubStore for PgStore {
                         (turns -> -1 ->> 'text') AS last_turn_text
                  FROM shared_sessions
                  WHERE workspace_id = $1
+                   AND crew->>'format' IS DISTINCT FROM '1'
                    AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM unnest(projects) AS p WHERE lower(p) = lower($2)))
                  ORDER BY updated_at DESC, id DESC
                  LIMIT $3",

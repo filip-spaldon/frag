@@ -215,6 +215,8 @@ pub struct RemoteSessionSummary {
 #[derive(Clone, Debug, Deserialize)]
 pub struct RemoteSessionRecord {
     pub id: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub summary: String,
@@ -324,6 +326,7 @@ pub struct WorkspaceRuntimeMeta {
     pub auto_publish: String,
     pub extra_patterns: Vec<CustomRule>,
     pub last_notes_cursor: Option<String>,
+    pub last_notes_id: Option<String>,
     pub actor: Option<String>,
     pub last_synced_at: Option<i64>,
     /// Why the server rejected the token; automatic sync waits before probing again.
@@ -678,6 +681,20 @@ fn curl_request(
     curl_request_with_headers(target, method, path_and_query, body, &[])
 }
 
+#[cfg(test)]
+type TestReply = dyn FnMut(&str, &str, Option<&Value>, Option<Instant>) -> Result<(u16, String)>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REPLY: RefCell<Option<Box<TestReply>>> = const { RefCell::new(None) };
+}
+
+/// A synchronous transport for tests of multi-request operations without sockets.
+#[cfg(test)]
+pub(crate) fn test_http(reply: impl FnMut(&str, &str, Option<&Value>, Option<Instant>) -> Result<(u16, String)> + 'static) {
+    TEST_REPLY.with(|slot| slot.replace(Some(Box::new(reply))));
+}
+
 fn curl_request_with_headers(
     target: HttpTarget<'_>,
     method: &str,
@@ -685,6 +702,13 @@ fn curl_request_with_headers(
     body: Option<&Value>,
     extra_headers: &[(&str, &str)],
 ) -> Result<(u16, String)> {
+    #[cfg(test)]
+    if let Some(result) = TEST_REPLY.with(|slot| slot.borrow_mut().as_mut().map(|reply| {
+        let deadline = REQUEST_CONTROL.with(|c| c.borrow().as_ref().and_then(|c| c.deadline));
+        reply(method, path_and_query, body, deadline)
+    })) {
+        return result;
+    }
     let base = validate_server_url(target.url, target.allow_insecure_http)?;
     let token = target.token.trim();
     if token.is_empty() {
@@ -1325,6 +1349,7 @@ pub fn join_workspace(
             auto_publish: summary.auto_publish,
             extra_patterns: summary.extra_patterns,
             last_notes_cursor: None,
+            last_notes_id: None,
             actor: Some(actor.clone()),
             last_synced_at: None,
             auth_error: None,
@@ -1444,16 +1469,12 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
     // Fetch notes (either per subscribed topic or full workspace), paginating forward.
     let mut seen_note_ids = HashSet::new();
     let mut notes_synced = 0usize;
-    let mut max_cursor = runtime.last_notes_cursor.clone();
-
+    // A timestamp alone may have skipped older notes on the first pull. Replay it once.
+    let start = runtime.last_notes_cursor.as_deref().zip(runtime.last_notes_id.as_ref())
+        .and_then(|(ts, id)| Some((DateTime::parse_from_rfc3339(ts).ok()?, id.clone())));
+    let mut max_cursor = start.clone();
     for topic in topic_filters {
-        let mut page_since = runtime
-            .last_notes_cursor
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
+        let mut page_since = start.clone();
         loop {
             let mut path = format!(
                 "/v1/workspaces/{}/notes?status=all&order=asc&limit={NOTES_PAGE_LIMIT}",
@@ -1462,8 +1483,9 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
             if let Some(t) = topic {
                 path.push_str(&format!("&topic={}", pct_encode(t)));
             }
-            if let Some(ref cur) = page_since {
-                path.push_str(&format!("&since={}", pct_encode(cur)));
+            if let Some((ts, id)) = &page_since {
+                let since = ts.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+                path.push_str(&format!("&since={}&since_id={}", pct_encode(&since), pct_encode(id)));
             }
             let (st, body) = curl_request(target, "GET", &path, None)?;
             ensure_pull_success(st, &body)?;
@@ -1476,35 +1498,20 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
                 .transpose()?
                 .unwrap_or_default();
 
-            let mut batch_max_updated: Option<String> = None;
+            let mut next = page_since.clone();
             for note in &notes {
-                batch_max_updated = pick_newer_rfc3339(batch_max_updated, &note.updated_at);
+                let ts = DateTime::parse_from_rfc3339(&note.updated_at).context("invalid note update time")?;
+                next = next.max(Some((ts, note.id.clone())));
                 if seen_note_ids.insert(note.id.clone()) {
                     cache_remote_note(store, &ws_id, note)?;
                     notes_synced += 1;
                 }
             }
-            if let Some(ref bm) = batch_max_updated {
-                max_cursor = pick_newer_rfc3339(max_cursor, bm);
-            }
-            if let Some(cur) = resp.get("cursor").and_then(Value::as_str) {
-                max_cursor = pick_newer_rfc3339(max_cursor, cur);
-            }
-
-            if notes.len() < NOTES_PAGE_LIMIT {
+            max_cursor = max_cursor.max(next.clone());
+            if notes.len() < NOTES_PAGE_LIMIT || next == page_since {
                 break;
             }
-            let Some(next_since) = batch_max_updated else {
-                break;
-            };
-            let advanced = match page_since.as_deref() {
-                None => true,
-                Some(prev) => parse_rfc3339_gt(&next_since, prev),
-            };
-            if !advanced {
-                break;
-            }
-            page_since = Some(next_since);
+            page_since = next;
         }
     }
 
@@ -1575,7 +1582,8 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
 
     let assets_updated = sync_workspace_assets_inner(paths, &ws_id, target, true)?;
 
-    runtime.last_notes_cursor = max_cursor;
+    (runtime.last_notes_cursor, runtime.last_notes_id) = max_cursor
+        .map(|(ts, id)| (ts.to_rfc3339_opts(SecondsFormat::AutoSi, true), id)).unzip();
     runtime.last_synced_at = Some(now_ms());
     runtime.clear_auth_failure();
     save_workspace_state(paths, &ws_id, runtime)?;
@@ -1607,6 +1615,7 @@ pub(crate) fn remove_workspace_confirmed(
     if trimmed.is_empty() {
         bail!("workspace name cannot be empty");
     }
+    anyhow::ensure!(!trimmed.eq_ignore_ascii_case("personal"), "the workspace name 'personal' is reserved for local sessions");
     let lock = sync::workspace_lock(paths, trimmed)?;
     lock.try_lock().context("workspace sync is running; retry leave after it finishes")?;
     let tx = store.immediate_tx()?;
@@ -1655,6 +1664,13 @@ pub(crate) fn remove_workspace_confirmed(
     clear_cached_briefs(&tx, trimmed)?;
     tx.execute("DELETE FROM memory_pages WHERE workspace = ?1", [trimmed])?;
     tx.execute("DELETE FROM shared_sessions_cache WHERE workspace = ?1", [trimmed])?;
+    // Forget the queue, but remember which copies the user chose to leave with the team.
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value)
+         SELECT 'retained:' || json_array(workspace,server,actor,key), rev FROM outbox
+         WHERE workspace=?1 AND (want='shared' OR COALESCE(json_extract(sent_json,'$.rev'),0)<rev)",
+        [trimmed],
+    )?;
     tx.execute("DELETE FROM outbox WHERE workspace = ?1", [trimmed])?;
     sync::set_here(&tx, trimmed, None)?;
     tx.execute(
@@ -1673,6 +1689,10 @@ pub(crate) fn remove_workspace_confirmed(
 /* ==================== NOTE CACHE, PUBLISH, SEARCH, TOPICS ==================== */
 
 pub fn cache_remote_note(store: &Store, ws_name: &str, note: &RemoteNoteRecord) -> Result<()> {
+    cache_note_from(store, ws_name, note, None)
+}
+
+fn cache_note_from(store: &Store, ws_name: &str, note: &RemoteNoteRecord, server: Option<&str>) -> Result<()> {
     let path = format!("remote/{ws_name}/{}", note.id);
     let scope = if note.projects.is_empty() {
         format!("ws:{ws_name}")
@@ -1696,6 +1716,10 @@ pub fn cache_remote_note(store: &Store, ws_name: &str, note: &RemoteNoteRecord) 
     let folded_text = frontmatter::fold_text(&semantic_text);
 
     let tx = store.immediate_tx()?;
+    // A reply to a request made before a rejoin cannot repopulate the new team's cache.
+    if let Some(server) = server && sync::here(&tx, ws_name)?.is_none_or(|here| here.server != server) {
+        return Ok(());
+    }
     tx.execute(
         "INSERT INTO memory_pages (
            path, id, tier, title, description, kind, scope, agent, status, pinned, is_index,
@@ -1784,12 +1808,27 @@ pub fn cache_remote_note(store: &Store, ws_name: &str, note: &RemoteNoteRecord) 
     Ok(())
 }
 
+// Standalone list and detail requests can also discover the id of an unanswered PUT.
+// These reads do not verify the server, so they cannot confirm revisions or queue a withdrawal.
+fn observe_snapshot(store: &Store, ws: &str, actor: &str, source: Option<&str>, snapshot: &str) -> Result<()> {
+    if let Some(key) = source {
+        store.conn.execute(
+            "UPDATE outbox SET sent_json=json_set(sent_json,'$.snapshot',?4)
+             WHERE workspace=?1 AND actor=?2 AND key=?3 AND server=(SELECT server FROM team_accounts WHERE workspace=?1)
+               AND json_extract(sent_json,'$.put_sent') AND json_extract(sent_json,'$.snapshot') IS NULL",
+            params![ws, actor, key, snapshot],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn cache_remote_session_record(
     store: &Store,
     ws_name: &str,
     rec: &RemoteSessionRecord,
 ) -> Result<()> {
     if rec.crew.as_ref().is_some_and(crate::crew::snapshot::is_legacy) {
+        store.conn.execute("DELETE FROM shared_sessions_cache WHERE workspace=?1 AND id=?2 AND version=0", [ws_name, &rec.id])?;
         return Ok(());
     }
     let row = SharedSessionCacheRow {
@@ -1805,7 +1844,11 @@ pub fn cache_remote_session_record(
         tools_included: rec.tools_included,
         updated_at: parse_rfc3339_ms(&rec.updated_at).unwrap_or_else(now_ms),
     };
-    store.upsert_shared_session_cache(&row)
+    let tx = store.immediate_tx()?;
+    observe_snapshot(store, ws_name, &rec.shared_by, rec.source_id.as_deref(), &rec.id)?;
+    store.upsert_shared_session_cache(&row)?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn publish_note(
@@ -1854,12 +1897,13 @@ pub fn publish_note(
     let ws_id = validate_path_segment("workspace", &ws.name)?;
     let path = format!("/v1/workspaces/{}/notes", pct_encode(&ws_id));
     binding.verify()?;
-    let (status, resp_body) = binding.request("POST", &path, Some(&req_body))?;
+    let (status, resp_body) = binding.request("POST", &path, Some(&req_body))
+        .context("no publication receipt, the note may have been saved. Check the workspace before retrying")?;
     ensure_success(status, &resp_body)?;
 
     let note: RemoteNoteRecord =
         serde_json::from_str(&resp_body).context("parsing created note response")?;
-    cache_remote_note(store, &ws_id, &note)?;
+    cache_note_from(store, &ws_id, &note, Some(&binding.destination.server))?;
 
     Ok(PublishOutcome {
         dry_run: false,
@@ -2072,8 +2116,8 @@ pub(crate) fn search_workspace(
 }
 
 /// Searches the turns of the team's shared sessions on the server.
-pub(crate) fn search_remote_sessions(binding: &Binding, query: &TeamWords, limit: usize) -> Result<Vec<RemoteSessionHit>> {
-    let req_body = json!({ "query": query.0, "kinds": ["session"], "limit": limit.clamp(1, 100) });
+pub(crate) fn search_remote_sessions(binding: &Binding, query: &TeamWords, session: Option<&str>, limit: usize) -> Result<Vec<RemoteSessionHit>> {
+    let req_body = json!({ "query": query.0, "kinds": ["session"], "session_id": session, "limit": limit.clamp(1, 100) });
     post_search(binding, &req_body)
 }
 
@@ -2148,7 +2192,7 @@ fn fetch_topic_brief(store: &Store, binding: &Binding, topic: &TeamWords) -> Res
         .chain(&brief.procedures)
         .chain(&brief.facts)
     {
-        let _ = cache_remote_note(store, &ws_id, n);
+        let _ = cache_note_from(store, &ws_id, n, Some(&binding.destination.server));
     }
     Ok(brief)
 }
@@ -2753,9 +2797,12 @@ pub fn list_remote_sessions(
     topic: Option<&str>,
 ) -> Result<Vec<RemoteSessionSummary>> {
     let ws_id = validate_path_segment("workspace", ws_name)?;
+    let lock = sync::workspace_lock(paths, &ws_id)?;
+    if !lock.wait()? { return Err(SyncBusy.into()); }
     let sessions = list_remote_sessions_readonly(paths, ws_name, topic)?;
-
+    let tx = store.immediate_tx()?;
     for sum in &sessions {
+        observe_snapshot(store, &ws_id, &sum.shared_by, sum.source_id.as_deref(), &sum.id)?;
         if let Some(mut existing) = store.get_shared_session_cache(&sum.id)? {
             let has_turns = existing.workspace == ws_id && !existing.is_crew()
                 && !turns_json_is_empty(&existing.turns_json);
@@ -2788,7 +2835,8 @@ pub fn list_remote_sessions(
             })?;
         }
     }
-    sync::forget_withdrawn(&store.conn)?;
+    sync::forget_withdrawn(&tx)?;
+    tx.commit()?;
 
     Ok(sessions)
 }
@@ -2825,6 +2873,8 @@ pub fn fetch_remote_session(
     snap_id: &str,
 ) -> Result<RemoteSessionRecord> {
     let ws_id = validate_path_segment("workspace", ws_name)?;
+    let lock = sync::workspace_lock(paths, &ws_id)?;
+    if !lock.wait()? { return Err(SyncBusy.into()); }
     let rec = fetch_remote_session_readonly(paths, ws_name, snap_id)?;
     cache_remote_session_record(store, &ws_id, &rec)?;
     Ok(rec)
@@ -3631,8 +3681,8 @@ pub fn server_init(dir: &Path, external_pg: bool) -> Result<ServerInitReport> {
         (deploy.join("restore.sh"), include_str!("../crates/frag-server/deploy/restore.sh")),
     ];
 
-    for existing in [&compose_file, &env_file, &scripts[0].0, &scripts[1].0] {
-        if existing.exists() {
+    for existing in [&compose_file, &env_file, &readme_file, &scripts[0].0, &scripts[1].0] {
+        if existing.symlink_metadata().is_ok() {
             bail!(
                 "refusing to overwrite existing {} (pick an empty directory or remove it first)",
                 existing.display()
@@ -3695,16 +3745,18 @@ pub fn server_init(dir: &Path, external_pg: bool) -> Result<ServerInitReport> {
     );
 
     fs::create_dir_all(&deploy).with_context(|| format!("creating {}", deploy.display()))?;
+    let create = |path: &Path, text: &str, mode| -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .with_context(|| format!("creating {}", path.display()))
+    };
     for (path, text) in &scripts {
-        fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
-        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).with_context(|| format!("making {} executable", path.display()))?;
+        create(path, text, 0o755)?;
     }
-
-    fs::write(&compose_file, compose)
-        .with_context(|| format!("writing {}", compose_file.display()))?;
-    write_private_0600(&env_file, &env_text)?;
-    fs::write(&readme_file, readme)
-        .with_context(|| format!("writing {}", readme_file.display()))?;
+    create(&compose_file, &compose, 0o644)?;
+    create(&env_file, &env_text, 0o600)?;
+    create(&readme_file, &readme, 0o644)?;
 
     Ok(ServerInitReport {
         dir: dir.to_path_buf(),
@@ -3729,34 +3781,6 @@ fn turns_json_is_empty(turns_json: &str) -> bool {
         || (trimmed.starts_with('[')
             && trimmed.ends_with(']')
             && trimmed[1..trimmed.len() - 1].trim().is_empty())
-}
-
-fn parse_rfc3339_gt(candidate: &str, current: &str) -> bool {
-    match (
-        DateTime::parse_from_rfc3339(candidate.trim()),
-        DateTime::parse_from_rfc3339(current.trim()),
-    ) {
-        (Ok(c), Ok(p)) => c > p,
-        _ => false,
-    }
-}
-
-fn pick_newer_rfc3339(current: Option<String>, candidate: &str) -> Option<String> {
-    let cand = candidate.trim();
-    if cand.is_empty() {
-        return current;
-    }
-    let Ok(cand_dt) = DateTime::parse_from_rfc3339(cand) else {
-        return current;
-    };
-    match current {
-        None => Some(cand.to_string()),
-        Some(ref prev) => match DateTime::parse_from_rfc3339(prev.trim()) {
-            Ok(prev_dt) if cand_dt > prev_dt => Some(cand.to_string()),
-            Ok(_) => current,
-            Err(_) => Some(cand.to_string()),
-        },
-    }
 }
 
 fn ms_to_rfc3339(ms: i64) -> String {
@@ -3994,6 +4018,85 @@ mod tests {
         assert!(!out.sanitized_body.contains("origin_session"));
         assert!(out.sanitized_body.contains("[REDACTED:anthropic_key]"));
         assert!(out.sanitized_body.contains("<home>/Projects/frag"));
+    }
+
+    #[test]
+    fn init_preserves_existing_readme() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("README.md");
+        fs::write(&file, "existing").unwrap();
+        assert!(server_init(dir.path(), false).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "existing");
+        assert!(!dir.path().join(".env").exists());
+    }
+
+    #[test]
+    fn notes_use_id_at_page_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(dir.path());
+        paths.ensure()?;
+        let store = Store::open_in_memory()?;
+        let ws = RemoteWorkspaceCfg { name: "eng".into(), url: "https://team.example".into(), ..Default::default() };
+        config::save_remote_workspace(&paths, &ws)?;
+        test_join(&paths, "eng", "server", "ann");
+        let mut state = load_workspace_state(&paths, "eng");
+        state.last_notes_cursor = Some("2026-01-02T00:00:00Z".into());
+        save_workspace_state(&paths, "eng", state)?;
+        let mut page = 0;
+        test_http(move |_, path, _, _| {
+            let body = if path.ends_with("workspaces") {
+                json!({"server_id":"server"})
+            } else if path.contains("/notes?") {
+                page += 1;
+                match page {
+                    1 => assert!(!path.contains("since="), "reset the old timestamp-only cursor"),
+                    2 => assert!(path.contains("since_id=n0999")),
+                    3 => assert!(path.contains("since_id=n1000")),
+                    _ => panic!("unexpected page"),
+                }
+                let notes: Vec<_> = (if page == 1 { 0..1000 } else if page == 2 { 1000..1001 } else { 0..0 })
+                    .map(|n| json!({"id":format!("n{n:04}"),"workspace_id":"eng","title":"Note","kind":"fact","status":"active",
+                        "body":"text","updated_at":"2026-01-01T00:00:00Z"})).collect();
+                json!({"notes":notes})
+            } else if path.ends_with("/sessions") {
+                json!({"sessions":[]})
+            } else { return Ok((404, "{}".into())) };
+            Ok((200, body.to_string()))
+        });
+        for count in [1001, 0] {
+            let report = pull_with(&store, &paths, &Binding::load(&paths, "eng")?)?;
+            assert_eq!(report.notes_synced, count);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn binding_cannot_clear_personal_memory() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let note = serde_json::from_value(json!({"id":"n","workspace_id":"personal","title":"Note","kind":"fact","status":"active","body":"mine"}))?;
+        cache_remote_note(&store, "personal", &note)?;
+        let to = sync::Destination { server: "first".into(), actor: "alice".into(), url: "old".into() };
+        assert!(sync::set_here(&store.conn, "personal", Some(&to)).is_err());
+        assert_eq!(store.conn.query_row("SELECT COUNT(*) FROM memory_pages WHERE workspace='personal'", [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn server_change_invalidates_remote_cache() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let mut to = sync::Destination { server: "first".into(), actor: "alice".into(), url: "old".into() };
+        sync::set_here(&store.conn, "eng", Some(&to))?;
+        let note = serde_json::from_value(json!({"id":"n","workspace_id":"eng","title":"Note","kind":"fact","status":"active","body":"old"}))?;
+        cache_remote_note(&store, "eng", &note)?;
+        let count = || store.conn.query_row("SELECT COUNT(*) FROM memory_pages WHERE workspace='eng'", [], |r| r.get::<_, i64>(0));
+        to.url = "new".into();
+        sync::set_here(&store.conn, "eng", Some(&to))?;
+        assert_eq!(count()?, 1);
+        to.server = "second".into();
+        sync::set_here(&store.conn, "eng", Some(&to))?;
+        cache_note_from(&store, "eng", &note, Some("first"))?;
+        assert_eq!(count()?, 0);
+        Ok(())
     }
 
     #[test]
@@ -4425,7 +4528,7 @@ mod tests {
         let binding = Binding::load(&paths, "eng").unwrap();
         let store = Store::open_in_memory().unwrap();
         let words = |text: &str| TeamWords::pass(&store, &paths, &cfg, &binding, dir.path(), text, now_ms());
-        let hits = search_remote_sessions(&binding, &words("lock").unwrap(), 5).unwrap();
+        let hits = search_remote_sessions(&binding, &words("lock").unwrap(), None, 5).unwrap();
         assert_eq!((hits[0].id.as_str(), hits[0].turn, hits[0].author.as_str()), ("snap-1", 4, "bob"));
         assert!(search_workspace(&binding, &words("lock").unwrap(), None, None, 5).unwrap().is_empty());
         // No word passes with a secret in it, and none from a folder with a private run.
@@ -5065,6 +5168,19 @@ mod tests {
         assert_eq!(inm_seen[0], None);
         assert_eq!(inm_seen[1].as_deref(), Some("\"etag-v1\""));
         let _ = server.finish();
+    }
+
+    #[test]
+    fn legacy_placeholder_is_pruned() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let mut record: RemoteSessionRecord = serde_json::from_value(json!({
+            "id":"old","title":"legacy","version":0,"updated_at":"2026-01-01T00:00:00Z"
+        }))?;
+        cache_remote_session_record(&store, "eng", &record)?;
+        record.crew = Some(json!({"format":1}));
+        cache_remote_session_record(&store, "eng", &record)?;
+        assert!(store.get_shared_session_cache("old")?.is_none());
+        Ok(())
     }
 
     #[test]

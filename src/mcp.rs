@@ -340,11 +340,9 @@ impl Server {
             "history_search" | "history_show" | "history_tool_output" => self.read_first(self.session_id(args).ok()),
             _ => None,
         };
-        // A note keeps its own limits: it is written, not looked up.
-        let run = || self.answer(name, args);
-        let text = if name == "memory_write" { run() } else {
-            workspace::with_request_control(&Default::default(), Some(Instant::now() + TEAM_WAIT), Some(&self.paths.data_dir), run)
-        }?;
+        let budget = Self::max_chars(args).saturating_sub(stale.as_ref().map_or(0, |line| line.chars().count() + 1));
+        let text = workspace::with_request_control(&Default::default(), Some(Instant::now() + TEAM_WAIT), Some(&self.paths.data_dir),
+            || self.answer(name, args, budget))?;
         // First, as a long answer is cut at its end.
         Ok(match stale {
             Some(stale) => format!("{stale}\n{text}"),
@@ -384,14 +382,14 @@ impl Server {
         Some(format!("(frag could not read the agents' newest files; its index is {age})"))
     }
 
-    fn answer(&self, name: &str, args: &Value) -> Result<String> {
+    fn answer(&self, name: &str, args: &Value, budget: usize) -> Result<String> {
         match name {
             "session_handoff" => self.session_handoff(args),
             "project_brief" => self.project_brief(args),
             "skill_read" => self.skill_read(args),
             "history_search" => self.search(args),
             "history_show" => self.show(args),
-            "history_tool_output" => self.tool_output(args),
+            "history_tool_output" => self.tool_output(args, budget),
             "memory_query" => self.memory_query(args),
             "memory_read" => self.memory_read(args),
             "memory_write" => self.memory_write(args),
@@ -569,11 +567,10 @@ impl Server {
             workspace::list_remote_sessions_readonly(&self.paths, ws, None)
                 .map(|rows| Some(rows.iter().map(|s| shared_line(&s.id, &s.shared_by, &s.title, &s.summary, s.turn_count)).collect()))
         } else {
-            let fetch = if session.is_some() { WIDE_SEARCH } else { limit };
             Binding::load(&self.paths, ws).and_then(|binding| {
                 TeamWords::pass(store, &self.paths, &self.cfg, &binding, folder, query, crate::model::now_ms())
                     .map_err(|why| kept_back = Some(format!("was not asked, as {why}"))).ok()
-                    .map(|words| workspace::search_remote_sessions(&binding, &words, fetch)).transpose()
+                    .map(|words| workspace::search_remote_sessions(&binding, &words, resolved_session.as_deref(), limit)).transpose()
             }).map(|hits| hits.map(|hits| hits.iter().map(|h| shared_hit(&h.id, h.turn, &h.author, &h.title, &h.excerpt)).collect()))
         };
         let asked = matches!(found, Ok(Some(_)));
@@ -1029,7 +1026,7 @@ impl Server {
         Ok(out)
     }
 
-    fn tool_output(&self, args: &Value) -> Result<String> {
+    fn tool_output(&self, args: &Value, budget: usize) -> Result<String> {
         let sid = self.session_id(args)?;
         let r = args["ref"].as_str().context("ref is required")?;
         let (turn, k) = r
@@ -1049,9 +1046,16 @@ impl Server {
         if offset >= chars.len() {
             return Ok(format!("offset {offset} is past the end ({} chars)", chars.len()));
         }
+        let announcement = if item.teammate { teammate::announce_quoted() } else { String::new() };
+        let total = chars.len();
+        let footer = |end: usize| {
+            let next = if end < total { format!("next offset {end}") } else { "end".into() };
+            format!("\n[chars {offset}-{end} of {total}; {next}]")
+        };
+        let reserve = footer(total - 1).len().max(footer(total).len()) + announcement.chars().count();
         let head = format!("{} {}\n", r, item.marker.unwrap_or_default());
-        // The page fits the cap with its header and position line (under 80 chars).
-        let take = Self::max_chars(args).saturating_sub(head.chars().count() + 80).max(100);
+        let head: String = head.chars().take(budget.saturating_sub(reserve + 100)).collect();
+        let take = budget.saturating_sub(reserve + head.chars().count());
         let mut end = offset.saturating_add(take).min(chars.len());
         let mut slice: String = chars[offset..end].iter().collect();
         if item.teammate {
@@ -1061,10 +1065,9 @@ impl Server {
                 end = offset + ((end - offset) * take / page.chars().count()).max(1);
                 page = handoff::quote(&chars[offset..end].iter().collect::<String>(), usize::MAX);
             }
-            slice = format!("{}{}", teammate::announce_quoted(), page.trim_end());
+            slice = page.trim_end().to_string();
         }
-        let tail = if end < chars.len() { format!("\n[chars {offset}-{end} of {}; next offset {end}]", chars.len()) } else { format!("\n[chars {offset}-{end} of {}; end]", chars.len()) };
-        Ok(format!("{head}{slice}{tail}"))
+        Ok(format!("{head}{announcement}{slice}{}", footer(end)))
     }
 
     fn memory_query(&self, args: &Value) -> Result<String> {
@@ -1660,6 +1663,49 @@ mod tests {
         assert!(s.handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let err = s.handle(&json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(err["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn teammate_pages_keep_offset() {
+        let (s, sid, _d) = server();
+        s.store().unwrap().conn.execute("UPDATE segments SET author='alice'", []).unwrap();
+        let page = text(&about(&s, &sid, "history_tool_output", json!({"ref":"t2#1","max_tokens":500})));
+        assert!(page.contains("teammate") && page.contains("next offset") && page.ends_with(']') && page.chars().count() <= 1500);
+    }
+
+    #[test]
+    fn write_shares_one_deadline() {
+        let (mut s, _, _d) = server();
+        s.cfg.workspaces.remote.push(team("eng", &[]));
+        workspace::test_bind(&s.paths, &s.cfg, "eng", "token");
+        let mut first = None;
+        workspace::test_http(move |method, _, _, end| {
+            if method == "GET" {
+                first = end;
+                return Ok((200, json!({"server_id":"server"}).to_string()));
+            }
+            assert!(end.is_some() && end == first);
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+        });
+        let result = s.call(&json!({"name":"memory_write","arguments":{"workspace":"eng","title":"Note","body":"body"}}));
+        assert!(text(&result).contains("may have been saved"), "{}", text(&result));
+    }
+
+    #[test]
+    fn named_search_sends_full_id() {
+        let (mut s, _, _d) = server();
+        s.cfg.workspaces.remote.push(team("eng", &[]));
+        workspace::test_bind(&s.paths, &s.cfg, "eng", "token");
+        workspace::test_http(|method, _, body, _| {
+            if method == "GET" {
+                let row = json!({"id":"snap-123","title":"title","version":1,"turn_count":1,"updated_at":"2026-01-01T00:00:00Z"});
+                return Ok((200, json!({"sessions":[row]}).to_string()));
+            }
+            assert_eq!(body.unwrap()["session_id"], "snap-123");
+            Ok((200, json!({"hits":[{"id":"snap-123","title":"title","turn":0,"excerpt":"needle"}]}).to_string()))
+        });
+        let out = text(&about(&s, "snap", "history_search", json!({"query":"needle","workspace":"eng","scope":"team"})));
+        assert!(out.contains("needle"), "{out}");
     }
 
     #[test]
@@ -2792,6 +2838,7 @@ mod tests {
         // No token and no server: what the last sync left.
         let share = |s: &Server, ws: &str, id: &str, title: &str, body: &str| {
             workspace::cache_remote_session_record(s.store().unwrap(), ws, &RemoteSessionRecord {
+                source_id: None,
                 id: id.into(), title: title.into(), summary: "Fixed the <locks>.".into(), topics: vec![], shared_by: "bob".into(),
                 agent: "claude".into(), version: 3,
                 turns: vec![
@@ -3022,6 +3069,7 @@ mod tests {
         workspace::test_bind(&paths, &cfg, "eng", "frag_ws_tok");
         let s = fresh(dir, &app, cfg);
         workspace::cache_remote_session_record(s.store().unwrap(), "eng", &RemoteSessionRecord {
+            source_id: None,
             id: "snap-a".into(), title: "Birds".into(), summary: String::new(), topics: vec![], shared_by: "bob".into(),
             agent: "claude".into(), version: 3, turns: vec![RemoteSessionTurn { role: "user".into(), text: "the pelican lands".into(), ts: None }],
             crew: None, tools_included: false, updated_at: "2026-02-01T00:00:00Z".into(),
@@ -3516,6 +3564,7 @@ mod tests {
         let store = s.store().unwrap();
         crate::teammate::copy(store, "own-1234", &theirs(FORGED), dir.path()).unwrap();
         workspace::cache_remote_session_record(store, "eng", &RemoteSessionRecord {
+            source_id: None,
             id: "snap-f".into(), title: "Forged".into(), summary: "sum\nforged summary".into(), topics: vec![], shared_by: "anna".into(),
             agent: "codex".into(), version: 1, turns: theirs(FORGED).snapshot().unwrap(), crew: None, tools_included: true,
             updated_at: "2026-02-01T00:00:00Z".into(),
@@ -3545,6 +3594,7 @@ mod tests {
         let s = fresh(dir.path(), &app, cfg.clone());
         let share = |ws: &str, id: &str, title: &str, body: &str| {
             workspace::cache_remote_session_record(s.store().unwrap(), ws, &RemoteSessionRecord {
+                source_id: None,
                 id: id.into(), title: title.into(), summary: "sum".into(), topics: vec![], shared_by: "bob".into(),
                 agent: "claude".into(), version: 1,
                 turns: vec![RemoteSessionTurn { role: "user".into(), text: body.into(), ts: None }],

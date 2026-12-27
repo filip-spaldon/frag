@@ -977,25 +977,16 @@ fn draw_detail(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
 
 /// The state of a team workspace's session, with the reason when the filter keeps it here.
 fn sharing_line(app: &App, s: &SessionRow) -> Option<Line<'static>> {
-    if s.workspace == "personal" {
-        return None;
-    }
-    Some(match s.share_mode.as_str() {
-        "private" => match crate::sync::removal_state(&app.ctx.store, &app.ctx.paths, &s.workspace, &s.id).ok().flatten() {
-            Some(crate::sync::RemovalState::Pending) => {
-                Line::styled("Private here, still on the server until sync removes it.", theme::warn())
-            }
-            Some(crate::sync::RemovalState::Failed(reason)) => Line::styled(
-                format!("Private here, still shared on the server: {}.", reason.trim_end_matches('.')),
-                theme::err(),
-            ),
-            None if let Some(by) = s.held => {
-                let key = app.ctx.cfg.keys.get(KeyAction::Share);
-                let why = if by == crate::private_start::ORIGIN { "frag does not know yet what it continues" } else { "may be the one you started as private" };
-                Line::styled(format!("private · {why} · {key} shares it"), theme::warn())
-            }
-            None => Line::styled("private · this session stays on this machine", theme::dim()),
-        },
+    let removals = crate::sync::session_removals(&app.ctx.store, &app.ctx.paths, &s.id).ok().flatten();
+    let mut line = match s.share_mode.as_str() {
+        "private" if removals.is_some() => Line::styled("Private here, still shared", theme::warn()),
+        _ if s.workspace == "personal" => return None,
+        "private" if let Some(by) = s.held => {
+            let key = app.ctx.cfg.keys.get(KeyAction::Share);
+            let why = if by == crate::private_start::ORIGIN { "frag does not know yet what it continues" } else { "may be the one you started as private" };
+            Line::styled(format!("private · {why} · {key} shares it"), theme::warn())
+        }
+        "private" => Line::styled("private · this session stays on this machine", theme::dim()),
         _ if s.sync_status == "secret_blocked" => {
             let reason = crate::sync::last_error(&app.ctx.store, &s.workspace, &s.id).ok().flatten();
             let reason = reason.map(|r| format!(" · {r}")).unwrap_or_default();
@@ -1005,14 +996,13 @@ fn sharing_line(app: &App, s: &SessionRow) -> Option<Line<'static>> {
             let key = app.ctx.cfg.keys.get(KeyAction::Share);
             Line::styled(format!("not shared here · was for another server or account · {key} shares it"), theme::dim())
         }
-        // Made private before with an account or server that is not joined now, and shared again since.
-        _ => match crate::sync::removal_state(&app.ctx.store, &app.ctx.paths, &s.workspace, &s.id).ok().flatten() {
-            Some(crate::sync::RemovalState::Failed(why)) => {
-                Line::styled(format!("team · {} · an earlier copy is still to be removed: {why}", s.workspace), theme::warn())
-            }
-            _ => Line::styled(format!("team · {}", s.workspace), theme::ok()),
-        },
-    })
+        _ => Line::styled(format!("team · {}", s.workspace), theme::ok()),
+    };
+    if let Some((state, copies)) = removals {
+        let style = if matches!(state, crate::sync::RemovalState::Failed(_)) { theme::err() } else { theme::warn() };
+        line.spans.push(Span::styled(format!(" · {copies}"), style));
+    }
+    Some(line)
 }
 
 fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detail) -> (Rect, Block<'static>, bool) {
@@ -1057,7 +1047,8 @@ fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detai
         body
     } else {
         let lines: Vec<Line> = about.iter().flat_map(|line| wrap_line(line, (body.width as usize).saturating_sub(2))).collect();
-        let [state, rest] = Layout::vertical([Constraint::Length(lines.len().min(3) as u16), Constraint::Min(1)]).areas(body);
+        let height = lines.len().min(body.height.saturating_sub(3) as usize) as u16;
+        let [state, rest] = Layout::vertical([Constraint::Length(height), Constraint::Min(1)]).areas(body);
         let lines: Vec<Line> = lines.into_iter().map(|mut l| { l.spans.insert(0, Span::raw("  ")); l }).collect();
         f.render_widget(Paragraph::new(lines), state);
         rest

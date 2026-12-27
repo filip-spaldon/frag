@@ -360,7 +360,7 @@ impl From<StoreError> for ApiError {
                 status: StatusCode::CONFLICT,
                 body: json!({
                     "error": "turn_gap",
-                    "message": format!("from_turn exceeds stored turn count (have: {have})"),
+                    "message": format!("stored prefix does not match, retry from turn {have}"),
                     "have": have
                 }),
                 retry_after: None,
@@ -1299,6 +1299,8 @@ async fn reindex_handler(
 
 #[derive(Deserialize)]
 struct ListNotesQuery {
+    order: Option<String>,
+    since_id: Option<String>,
     #[serde(default)]
     topic: Option<String>,
     #[serde(default)]
@@ -1340,6 +1342,8 @@ async fn list_notes_handler(
                 topic: q.topic,
                 status: q.status,
                 since,
+                ascending: q.order.as_deref() == Some("asc"),
+                since_id: q.since_id,
                 q: q.q,
                 limit: q.limit.unwrap_or(default_limit).clamp(1, 1000),
             },
@@ -1818,6 +1822,7 @@ async fn delete_note_handler(
 
 #[derive(Deserialize)]
 struct SearchRequest {
+    session_id: Option<String>,
     #[serde(default)]
     query: String,
     #[serde(default)]
@@ -1901,6 +1906,7 @@ async fn search_notes_handler(
             .search_sessions(
                 &ws,
                 SessionSearchQuery {
+                    session_id: req.session_id,
                     query: req.query,
                     topic: req.topic,
                     project: req.project,
@@ -2227,6 +2233,7 @@ async fn project_brief_handler(
             .search_sessions(
                 &ws,
                 SessionSearchQuery {
+                    session_id: None,
                     query: goal_trimmed.to_string(),
                     topic: None,
                     project: project_opt.map(str::to_string),
@@ -2813,6 +2820,7 @@ async fn update_session_handler(
 
 #[derive(Deserialize)]
 struct UpsertSessionBySourceRequest {
+    base_rev: Option<i64>,
     rev: i64,
     title: String,
     #[serde(default)]
@@ -2885,6 +2893,7 @@ async fn upsert_session_by_source_handler(
             summary: scanned.summary,
             agent: scanned.agent,
             projects: scanned.projects,
+            base_rev: req.base_rev,
             from_turn: req.from_turn,
             turns: scanned.turns,
             crew: scanned.crew,
@@ -3911,9 +3920,7 @@ mod tests {
         assert!(payload.contains("<home>/project") && !payload.contains("/home/alice"));
         let (status, _, listed) = send(&app, Method::GET, list, Some(&member), None, None).await;
         assert_eq!(status, StatusCode::OK);
-        let summary = &listed["sessions"][0];
-        assert_eq!(summary["is_crew"], true);
-        assert!(summary.get("crew").is_none());
+        assert_eq!(listed["sessions"], json!([]), "legacy crews have no team listing");
         let (_, _, read) = send(&app, Method::GET, detail, Some(&member), None, None).await;
         assert_eq!(read["crew"], created["crew"]);
 
@@ -4855,6 +4862,12 @@ mod tests {
                 .await
                 .unwrap();
         }
+
+        let (_, _, first) = send(&app, Method::GET, "/v1/workspaces/sync/notes?order=asc&limit=1", Some(&ro_auth), None, None).await;
+        assert_eq!(first["notes"][0]["id"], "n1");
+        let tied = format!("/v1/workspaces/sync/notes?since={}&since_id=n1&limit=1", t2.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
+        let (_, _, page) = send(&app, Method::GET, &tied, Some(&ro_auth), None, None).await;
+        assert_eq!(page["notes"][0]["id"], "n2");
 
         // Page 1 with since=base & limit=2 returns oldest two (n1, n2) in ASC order
         let url1 = format!(
@@ -5866,6 +5879,10 @@ mod tests {
         assert_eq!(first["version"], 1);
         assert_eq!(first["turns"], 2);
 
+        let edit = json!({"expected_version":1,"turns":[{"role":"user","text":"Replacement"}]});
+        let (st, _, _) = send(&app, Method::PUT, &format!("/v1/workspaces/{ws}/sessions/{id}"), Some(&alice), None, Some(edit)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
         // Same rev again is a repeated send -> 200 with stored {id, version, turns}, nothing changes.
         let (st, _, replay) = send(
             &app,
@@ -5980,6 +5997,13 @@ mod tests {
         assert_eq!(r1["version"], 1);
         assert_eq!(r1["turns"], 2);
 
+        for base in [json!(0), Value::Null] {
+            let body = json!({"rev":2, "base_rev":base, "title":"Divergent", "from_turn":2, "turns":[]});
+            let (st, _, reply) = send(&app, Method::PUT, &path, Some(&alice), None, Some(body)).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{reply}");
+            assert_eq!(reply["have"], 0, "retry from the beginning");
+        }
+
         // Append turns 2 and 3.
         let (st, _, r2) = send(
             &app,
@@ -5993,6 +6017,7 @@ mod tests {
                 "summary": "Implemented fix",
                 "agent": "codex",
                 "projects": ["frag"],
+                "base_rev": 1,
                 "from_turn": 2,
                 "turns": [
                     { "role": "user", "text": "Please patch oldtailmarker", "ts": 30 },
@@ -6034,6 +6059,7 @@ mod tests {
                 "summary": "Rewound and fixed cleanly",
                 "agent": "codex",
                 "projects": ["frag"],
+                "base_rev": 2,
                 "from_turn": 2,
                 "turns": [
                     { "role": "user", "text": "Use newtailmarker instead", "ts": 50 }
@@ -6161,6 +6187,7 @@ mod tests {
                 "summary": "",
                 "agent": "claude",
                 "projects": ["frag"],
+                "base_rev": 1,
                 "from_turn": 2,
                 "turns": [{ "role": "user", "text": "t2" }]
             })),
@@ -6391,6 +6418,11 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "session: {sess}");
         let sess_id = sess["id"].as_str().unwrap().to_string();
+
+        let wrong_id = json!({"query":"quuxneedle42","kinds":["session"],"session_id":"some-other-id","limit":1});
+        let (st, _, hits) = send(&app, Method::POST, &format!("/v1/workspaces/{ws}/search"), Some(&reader), None, Some(wrong_id)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hits["hits"], json!([]));
 
         // Written spelling of project is preserved on GET.
         let (st, _, fetched) = send(
@@ -7371,6 +7403,27 @@ mod tests {
                 .await
                 .expect("connect PgStore using FRAG_TEST_DATABASE_URL");
             Arc::new(store)
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FRAG_TEST_DATABASE_URL"]
+        async fn migration_indexes_preexisting_dialog() {
+            let store = pg_store().await;
+            let ws = setup_isolated_ws(&store, "backfill").await;
+            let alice = issue_test_token(&store, &ws, "alice", Role::Rw).await;
+            let url = std::env::var("FRAG_TEST_DATABASE_URL").unwrap();
+            let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            let id = Uuid::now_v7().to_string();
+            let turns = json!([{"role":"user","text":"backfillneedle"}]);
+            client.execute("INSERT INTO shared_sessions(id, workspace_id, title, shared_by, turns) VALUES ($1,$2,'prior','alice',$3)",
+                &[&id, &ws, &turns]).await.unwrap();
+            for _ in 0..2 {
+                let app = build_router(test_state_with_store(pg_store().await));
+                let query = json!({"query":"backfillneedle","kinds":["session"]});
+                let (_, _, hits) = send(&app, Method::POST, &format!("/v1/workspaces/{ws}/search"), Some(&alice), None, Some(query)).await;
+                assert_eq!(hits["hits"][0]["id"], id);
+            }
         }
 
         #[tokio::test]

@@ -1328,35 +1328,32 @@ fn workspace_sync_io(ctx: &Ctx, name: Option<String>, out: &mut impl std::io::Wr
     if names.is_empty() {
         writeln!(out, "no remote workspaces configured")?;
     }
-    let mut busy = Vec::new();
+    let mut errors = Vec::new();
     for ws in names {
-        let reports = match workspace::sync_all_workspaces(&ctx.store, &ctx.paths, &ctx.cfg, Some(&ws)) {
-            // Another process does it; the other workspaces still get their turn.
-            Err(e) if e.is::<workspace::SyncBusy>() => {
-                busy.push(ws);
-                continue;
+        match workspace::sync_all_workspaces(&ctx.store, &ctx.paths, &ctx.cfg, Some(&ws)) {
+            Ok(reports) => for r in reports {
+                writeln!(out, "{:<16} notes_synced={}  sessions_synced={}", plain(&r.workspace), r.notes_synced, r.sessions_synced)?;
+            },
+            Err(e) => {
+                errors.push(format!("{ws}: {e:#}"));
+                if e.is::<workspace::SyncBusy>() {
+                    continue;
+                }
             }
-            reports => reports?,
-        };
-        for r in reports {
-            writeln!(
-                out,
-                "{:<16} notes_synced={}  sessions_synced={}",
-                plain(&r.workspace),
-                r.notes_synced,
-                r.sessions_synced,
-            )?;
-            let queue = sync::flush_now(&ctx.store, &ctx.paths, &r.workspace)?;
-            if queue.busy {
-                busy.push(r.workspace);
-            }
-            for problem in queue.stopped.iter().chain(&queue.problems) {
-                writeln!(out, "  {}", plain(problem))?;
+        }
+        // An unrelated read failure must not hold back a withdrawal. The flush verifies its own destination.
+        match sync::flush_now(&ctx.store, &ctx.paths, &ws) {
+            Err(e) => errors.push(format!("{ws}: {e:#}")),
+            Ok(queue) if queue.busy => errors.push(format!("{ws}: {}", workspace::SyncBusy)),
+            Ok(queue) => {
+                for problem in queue.stopped.iter().chain(&queue.problems) {
+                    errors.push(format!("{ws}: {problem}"));
+                }
             }
         }
     }
-    if !busy.is_empty() {
-        bail!("{}: {}", plain(&busy.join(", ")), workspace::SyncBusy);
+    if !errors.is_empty() {
+        bail!("{}", plain(&errors.join("; ")));
     }
     Ok(())
 }
@@ -2040,6 +2037,35 @@ mod tests {
     }
 
     #[test]
+    fn sync_flushes_after_failed_pull() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(dir.path());
+        paths.ensure()?;
+        let mut cfg = Config::default();
+        for ws in ["eng", "ops"] {
+            cfg.workspaces.remote.push(config::RemoteWorkspaceCfg { name: ws.into(), url: "https://hub.example".into(), ..Default::default() });
+            workspace::test_bind(&paths, &cfg, ws, "test");
+        }
+        let ctx = Ctx { paths, cfg, store: Store::open_in_memory()? };
+        sync::refresh_here(&ctx.store, &ctx.paths, &ctx.cfg)?;
+        ctx.store.conn.execute("INSERT INTO outbox (workspace,server,actor,url,key,want,rev,sent_json)
+            SELECT workspace,server,actor,url,'s','removed',2,json_object('rev',1) FROM team_accounts", [])?;
+        workspace::test_http(|method, path, _, _| {
+            if method == "DELETE" {
+                return Ok((200, json!({"server_id":"server","ok":true,"rev":2,"deleted":true}).to_string()));
+            }
+            if path.ends_with("workspaces") { return Ok((200, json!({"server_id":"server"}).to_string())) }
+            Ok((404, "{}".into()))
+        });
+        let why = workspace_sync_io(&ctx, None, &mut Vec::new()).unwrap_err().to_string();
+        for ws in ["eng", "ops"] {
+            assert_eq!(sync::pending_removals(&ctx.store, ws)?, 0);
+            assert!(why.contains(ws), "{why}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workspace_rm_warns_and_blocks_when_removals_wait() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(dir.path());
@@ -2090,7 +2116,7 @@ mod tests {
         let err = workspace_sync_io(&two, Some("eng".into()), &mut out).unwrap_err().to_string();
         assert!(err.contains("eng: workspace sync is already running"), "{err}");
         let err = workspace_sync_io(&two, None, &mut out).unwrap_err().to_string();
-        assert!(!err.contains("already running"), "ops was not asked: {err}");
+        assert!(err.contains("eng: workspace sync is already running") && err.contains("ops:"), "{err}");
         drop(lock);
 
         // Non-interactive: refuses, names count + stays on server + what to do; leaves workspace untouched.

@@ -1700,7 +1700,7 @@
 
   async function loadWorkspaces() {
     let list = [];
-    if (isGlobalAdmin()) {
+    if (isAdmin()) {
       try {
         const res = await apiFetch('/admin/api/workspaces');
         list = pickArray(res, ['workspaces', 'items', 'data']);
@@ -2727,11 +2727,22 @@
   }
 
   /* ==================== SECRET FILTER ==================== */
+  function loadedPolicy() {
+    const ws = activeWorkspaceObj();
+    return isAdmin() && ws && ws.secret_policy && ws.auto_publish && Array.isArray(ws.extra_patterns) ? ws : null;
+  }
+
   async function loadFirewallView() {
-    if (!state.activeWs || !isAdmin()) return;
-    const wsObj = activeWorkspaceObj() || {};
-    $('fw-policy-sel').value = wsObj.secret_policy || 'strict';
-    $('fw-autopub-sel').value = wsObj.auto_publish || 'live';
+    const ws = loadedPolicy();
+    for (const id of ['fw-policy-sel', 'fw-autopub-sel', 'fw-save-policy-btn', 'custom-rx-add-btn']) {
+      $(id).disabled = !ws;
+    }
+    if (!ws) {
+      $('custom-rules-list').textContent = 'Workspace settings unavailable. Reload before editing.';
+      return;
+    }
+    $('fw-policy-sel').value = ws.secret_policy;
+    $('fw-autopub-sel').value = ws.auto_publish;
     renderCustomRules();
   }
 
@@ -2759,26 +2770,21 @@
   }
 
   async function saveWorkspacePolicy(overridePatterns) {
-    if (!isAdmin() || !state.activeWs) return;
-    const wsObj = activeWorkspaceObj() || {};
-    const secret_policy = $('fw-policy-sel').value;
-    const auto_publish = $('fw-autopub-sel').value;
-    const extra_patterns = overridePatterns !== undefined
-      ? overridePatterns
-      : (Array.isArray(wsObj.extra_patterns) ? wsObj.extra_patterns : []);
-
+    const wsObj = loadedPolicy();
+    if (!wsObj) return;
+    const body = {};
+    if (overridePatterns !== undefined) {
+      body.extra_patterns = overridePatterns;
+    } else {
+      const policy = $('fw-policy-sel').value;
+      const publish = $('fw-autopub-sel').value;
+      if (policy !== wsObj.secret_policy) body.secret_policy = policy;
+      if (publish !== wsObj.auto_publish) body.auto_publish = publish;
+    }
+    if (!Object.keys(body).length) return;
     try {
-      const updated = await apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}`, {
-        method: 'PATCH',
-        body: { secret_policy, auto_publish, extra_patterns }
-      });
-      if (updated && typeof updated === 'object') {
-        Object.assign(wsObj, updated);
-      } else {
-        wsObj.secret_policy = secret_policy;
-        wsObj.auto_publish = auto_publish;
-        wsObj.extra_patterns = extra_patterns;
-      }
+      const updated = await apiFetch(`/admin/api/workspaces/${encodeURIComponent(wsObj.id)}`, { method: 'PATCH', body });
+      Object.assign(wsObj, updated && typeof updated === 'object' ? updated : body);
       updateWorkspaceLabels();
       renderCustomRules();
       toast('Workspace policy saved');

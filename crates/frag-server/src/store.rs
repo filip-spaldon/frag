@@ -81,6 +81,8 @@ pub struct WorkspacePatch {
 
 #[derive(Clone, Debug, Default)]
 pub struct NoteFilter {
+    pub ascending: bool,
+    pub since_id: Option<String>,
     pub topic: Option<String>,
     pub status: Option<String>,
     pub since: Option<DateTime<Utc>>,
@@ -147,6 +149,7 @@ pub struct SessionUpdateInput {
 
 #[derive(Clone, Debug)]
 pub struct UpsertSessionBySourceInput {
+    pub base_rev: Option<i64>,
     pub id: String,
     pub workspace_id: String,
     pub actor: String,
@@ -175,6 +178,7 @@ pub struct DeleteSessionBySourceInput {
 
 #[derive(Clone, Debug)]
 pub struct SessionSearchQuery {
+    pub session_id: Option<String>,
     pub query: String,
     pub topic: Option<String>,
     pub project: Option<String>,
@@ -381,6 +385,10 @@ pub trait HubStore: Send + Sync {
         actor: &str,
     ) -> Result<WorkspaceSkill, StoreError>;
     async fn delete_workspace_skill(&self, ws_id: &str, name: &str) -> Result<bool, StoreError>;
+}
+
+fn supported_session(session: &StoredSharedSession) -> bool {
+    session.crew.as_ref().is_none_or(|crew| crew["format"] != 1)
 }
 
 /// Shared helper: builds a grouped `TopicBrief` from active notes for a topic slug.
@@ -1056,7 +1064,9 @@ impl HubStore for InMemoryStore {
                     .as_deref()
                     .is_none_or(|t| n.topics.iter().any(|nt| nt.eq_ignore_ascii_case(t)))
             })
-            .filter(|n| filter.since.is_none_or(|since| n.updated_at > since))
+            .filter(|n| filter.since.is_none_or(|since| {
+                n.updated_at > since || (n.updated_at == since && filter.since_id.as_ref().is_some_and(|id| n.id > *id))
+            }))
             .filter(|n| {
                 q_lower.as_deref().is_none_or(|q| {
                     n.title.to_ascii_lowercase().contains(q)
@@ -1069,7 +1079,7 @@ impl HubStore for InMemoryStore {
             .cloned()
             .collect();
 
-        if filter.since.is_some() {
+        if filter.ascending || filter.since.is_some() {
             notes.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)));
         } else {
             notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
@@ -1401,7 +1411,7 @@ impl HubStore for InMemoryStore {
         }
 
         for sess in state.sessions.values() {
-            if sess.workspace_id != ws_id {
+            if sess.workspace_id != ws_id || !supported_session(sess) {
                 continue;
             }
             for slug in &sess.topics {
@@ -1460,7 +1470,7 @@ impl HubStore for InMemoryStore {
         let mut list: Vec<&StoredSharedSession> = state
             .sessions
             .values()
-            .filter(|s| s.workspace_id == ws_id)
+            .filter(|s| s.workspace_id == ws_id && supported_session(s))
             .filter(|s| {
                 topic_filter.is_none_or(|t| s.topics.iter().any(|st| st.eq_ignore_ascii_case(t)))
             })
@@ -1528,6 +1538,9 @@ impl HubStore for InMemoryStore {
             .filter(|s| s.workspace_id == ws_id)
             .ok_or_else(|| StoreError::NotFound(format!("session '{session_id}' not found")))?;
 
+        if sess.source_id.is_some() && (update.turns.is_some() || update.crew.is_some()) {
+            return Err(StoreError::Forbidden("edit synchronized dialog by source".into()));
+        }
         if sess.crew.is_some() != update.crew.is_some() {
             return Err(StoreError::Forbidden("session snapshot kind cannot be changed".into()));
         }
@@ -1646,6 +1659,9 @@ impl HubStore for InMemoryStore {
                 });
             }
 
+            if input.from_turn > 0 && input.base_rev != Some(sess.rev) {
+                return Err(StoreError::TurnGap { have: 0 });
+            }
             let sess = state.sessions.get_mut(&sid).expect("existing session mut");
             sess.turns.truncate(input.from_turn);
             sess.turns.extend(input.turns);
@@ -1846,7 +1862,9 @@ impl HubStore for InMemoryStore {
         let mut best_per_session: Vec<(&StoredSharedSession, &StoredSessionChunk, f64)> = Vec::new();
 
         for sess in state.sessions.values() {
-            if sess.workspace_id != ws_id {
+            if sess.workspace_id != ws_id || !supported_session(sess)
+                || query.session_id.as_ref().is_some_and(|id| id != &sess.id)
+            {
                 continue;
             }
             if let Some(ref t) = topic_filter
@@ -1985,7 +2003,7 @@ impl HubStore for InMemoryStore {
         let mut sessions: Vec<&StoredSharedSession> = state
             .sessions
             .values()
-            .filter(|s| s.workspace_id == ws_id)
+            .filter(|s| s.workspace_id == ws_id && supported_session(s))
             .filter(|s| {
                 project_filter
                     .as_deref()

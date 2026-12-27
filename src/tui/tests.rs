@@ -3541,6 +3541,25 @@ fn a_session_shared_with_another_server_says_so_and_p_shares_it() {
 }
 
 #[test]
+fn detail_names_withdrawals_from_previous_workspace() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    let sid = team_session(&mut f.app, "t2", "Moved session", "private");
+    f.app.ctx.store.conn.execute(
+        "INSERT INTO outbox (workspace,server,actor,url,key,want,rev,sent_json)
+         VALUES ('ops','previous','bob','https://old',?1,'removed',2,json_object('rev',1))", [&sid],
+    ).unwrap();
+    f.app.on_key(ch('w'));
+    select_team_row(&mut f.app, &sid);
+    f.app.on_key(ch('v'));
+    for (w, h) in [(120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("1 pending") && out.contains("ops") && out.contains("bob") && out.contains("previous"), "{out}");
+        assert!(!out.contains("stays on this machine"));
+    }
+}
+
+#[test]
 fn list_and_detail_name_the_state_and_the_reason() {
     let mut f = fx();
     add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
@@ -5782,6 +5801,7 @@ fn teammate_sees_shared_crew_in_list_and_read_only_view() {
     let (mut f, _, _) = login_flow();
     add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "ro");
     let rec = crate::workspace::RemoteSessionRecord {
+        source_id: None,
         id: "snap-crew-1".into(),
         title: "Add dark mode".into(),
         summary: "crew default: Add dark mode (1 turns)".into(),

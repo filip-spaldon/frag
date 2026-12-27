@@ -1193,7 +1193,7 @@ pub struct App {
     /// What is being stopped, by the id of what runs it.
     stops: HashMap<String, Stop>,
     /// The stops that turning crews off waits for.
-    crews_off: Vec<String>,
+    pub(super) crews_off: Vec<String>,
     leaving: Option<Leave>,
     after_stop: Option<AfterStop>,
     /// The dialog behind the agent that starts now. It comes back when the start fails.
@@ -3493,7 +3493,11 @@ impl App {
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char(',') => return,
             KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewSwitch)) => {
-                if self.ctx.cfg.frag.crew { self.turn_crews_off(&mut f, false) } else { self.turn_crews_on(&mut f) }
+                // One that shows what the file no longer says only shows it anew.
+                let shown = self.ctx.cfg.frag.crew;
+                if self.crews_on() != shown { f.reload(&self.ctx); }
+                else if shown { self.turn_crews_off(&mut f, false) }
+                else { self.turn_crews_on(&mut f) }
             }
             KeyCode::Char('m') if f.tab == Tab::Crew => self.next_mode(&mut f),
             KeyCode::Char('n') if f.tab == Tab::Crew => self.name_role(&mut f),
@@ -3512,11 +3516,13 @@ impl App {
             }
             KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
                 f.tab = tab_at(1);
+                self.crews_on();
                 f.sel = self.first_row(f.tab);
                 f.reload(&self.ctx);
             }
             KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') => {
                 f.tab = tab_at(-1);
+                self.crews_on();
                 f.sel = self.first_row(f.tab);
                 f.reload(&self.ctx);
             }
@@ -3715,7 +3721,7 @@ impl App {
     }
 
     /// Where the cursor starts on a tab. One enter too many must not turn crews off, so there it starts below the switch.
-    fn first_row(&self, tab: Tab) -> usize { usize::from(tab == Tab::Crew && self.ctx.cfg.frag.crew) }
+    pub(super) fn first_row(&self, tab: Tab) -> usize { usize::from(tab == Tab::Crew && self.ctx.cfg.frag.crew) }
 
     /// Whether crews are on, as config.toml says now: another frag may have changed it.
     pub(super) fn crews_on(&mut self) -> bool {

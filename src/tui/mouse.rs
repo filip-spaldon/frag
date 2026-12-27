@@ -318,9 +318,11 @@ impl App {
                 self.change_view(view);
             }
             Target::Settings(index) => {
+                let tab = crate::settings::Tab::ALL[index];
+                self.crews_on();
+                let sel = self.first_row(tab);
                 if let Some(Dialog::Settings(st)) = &mut self.dialog {
-                    st.tab = crate::settings::Tab::ALL[index];
-                    st.sel = 0;
+                    (st.tab, st.sel) = (tab, sel);
                     st.reload(&self.ctx);
                 }
             }

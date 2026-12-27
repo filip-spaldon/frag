@@ -10,6 +10,9 @@ const MAX_SIDE: NonZeroU16 = NonZeroU16::new(1000).unwrap();
 const MAX_SEQ_BUF: usize = 32 * 1024;
 const CLEAR_ALT_HOME: &[u8] = b"\x1b[2J\x1b[H";
 
+/// Takes back what `Tracker::restore` and `vt100` only ever turn on: the terminal may have it from an earlier paint.
+const MODES_OFF: &[u8] = b"\x1b[<99u\x1b[=0;1u\x1b[>4m\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1004l\x1b]7501;state=clear\x1b\\";
+
 /// Terminal state `vt100` does not keep: the kitty keyboard flags, modifyOtherKeys and focus reporting, plus
 /// whether the agent rang the bell and the answers to its terminal queries.
 #[derive(Default)]
@@ -266,7 +269,7 @@ impl Screen {
 
     /// The bytes that paint the committed screen and restore the program's terminal modes.
     pub(super) fn paint(&self) -> Vec<u8> {
-        let mut out = b"\x1b[r\x1b[0m\x1b[H\x1b[2J".to_vec();
+        let mut out = [MODES_OFF, b"\x1b[r\x1b[0m\x1b[H\x1b[2J"].concat();
         // vt100 formats screen contents and modes, but does not emit alternate-screen switches.
         out.extend_from_slice(self.parser.screen().state_formatted().as_bytes());
         out.extend(self.parser.callbacks().restore());
@@ -405,11 +408,27 @@ mod tests {
     }
 
     #[test]
+    fn a_new_paint_on_the_same_terminal_leaves_no_mode_behind() {
+        let (mut screen, mut outer) = (Screen::new(24, 80), Screen::new(24, 80));
+        for chunk in [&b"\x1b[?1049h\x1b[>1u\x1b[>4;2m\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b]7501;state=working\x1b\\"[..], b"\x1b[?1049l",
+            b"\x1b[>4m\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b]7501;state=clear\x1b\\", b"\x1b[?1049h"] {
+            let shown = screen.output(chunk).2;
+            outer.feed(&if screen.returned() { screen.paint() } else { shown });
+        }
+        let mouse = |s: &Screen| (s.parser.screen().mouse_protocol_mode(), s.parser.screen().mouse_protocol_encoding());
+        assert_eq!(outer.parser.callbacks().kitty_stack, [1]);
+        assert_eq!((outer.parser.callbacks().other_keys, outer.reports_focus(), outer.said()), (0, false, None));
+        assert_eq!(mouse(&outer), mouse(&screen));
+        outer.feed(&screen.output(b"\x1b[<u").2);
+        assert_eq!(outer.parser.callbacks().kitty_flags(), 0);
+    }
+
+    #[test]
     fn tracks_modify_other_keys_for_reattach() {
         let mut screen = Screen::new(24, 80);
         let mut ends = |input: &[u8], with: &str| {
             screen.feed(input);
-            let paint = String::from_utf8_lossy(&screen.paint()).into_owned();
+            let paint = String::from_utf8_lossy(&screen.paint()[MODES_OFF.len()..]).into_owned();
             assert!(paint.ends_with(with) && paint.contains("\x1b[>4") == with.contains("\x1b[>4"), "{paint:?}");
         };
         ends(b"\x1b[>5u\x1b[>4;2m", "\x1b[>5u\x1b[>4;2m");
@@ -466,7 +485,7 @@ mod tests {
             assert_eq!(screen.said(), Some(RunState::Idle));
         }
         screen.output(b"\x1b]7501;state=clear\x07");
-        assert!(screen.said().is_none() && !String::from_utf8(screen.paint()).unwrap().contains("7501"));
+        assert!(screen.said().is_none() && !String::from_utf8(screen.paint()[MODES_OFF.len()..].to_vec()).unwrap().contains("7501"));
     }
 
     #[test]

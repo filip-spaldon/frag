@@ -306,9 +306,9 @@ pub fn own_process() -> Result<(i32, u64)> {
 /// When a process started; `None` when it is gone, also if nobody has waited for it yet.
 #[cfg(target_os = "linux")]
 fn start_ticks(pid: i32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name in parentheses can contain anything; the state follows it, the start is field 22.
-    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // The name in parentheses can contain anything, also bytes that are no text; the state follows it, the start is field 22.
+    let mut fields = std::str::from_utf8(stat.rsplit(|b| *b == b')').next()?).ok()?.split_ascii_whitespace();
     if matches!(fields.next()?, "Z" | "X") {
         return None;
     }
@@ -967,6 +967,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_with_any_name_is_alive() {
+        use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+        let dir = tempfile::tempdir().unwrap();
+        // Linux cuts a name after 15 bytes, also within a character.
+        let program = dir.path().join(std::ffi::OsStr::from_bytes(b"a) \xc5"));
+        std::os::unix::fs::symlink("/usr/bin/sleep", &program).unwrap();
+        let mut child = Command::new(&program).arg0("sleep").arg("60").spawn().unwrap();
+        let found = start_ticks(child.id() as i32);
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(found.is_some());
     }
 
     /// Ends every host in the directory, also when a test fails.

@@ -469,7 +469,7 @@ pub fn upgrade_lock(data: &Path, hosts: &Path) -> Result<File> {
 /// For `frag reset`: refuses at once while a host or an upgrade holds it.
 pub(crate) fn reset_lock(data: &Path) -> Result<File> {
     let file = open_upgrade_lock(data)?;
-    file.try_lock().context("a frag host or a database upgrade is running")?;
+    file.try_lock().context("a frag host or a database upgrade is running, or an agent of /btw, which ends two minutes after its last answer")?;
     Ok(file)
 }
 

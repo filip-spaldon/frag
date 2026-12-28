@@ -729,6 +729,11 @@ fn a_thread_never_leaves_bypass() -> Result<()> {
     let (method, params) = thread_start(&role, role.cwd, &RoleServers { program: "/stub/frag".into() }, &json!({"mcp_servers":{"thr":{}}}))?;
     assert_eq!((method, &params["approvalPolicy"]), ("thread/resume", &json!("untrusted")));
     assert!(!params.to_string().contains("default_tools_approval_mode"));
+    assert!(!params.to_string().contains("memory_write"));
+    // Beside a crew an agent only reads, whatever the user allowed their own sessions.
+    let role = RoleStart { driver_id: "", ..role };
+    let (_, params) = thread_start(&role, role.cwd, &RoleServers { program: "/stub/frag".into() }, &json!({"mcp_servers":{"frag":{}}}))?;
+    assert_eq!(params["config"]["mcp_servers.frag.tools.memory_write.approval_mode"], "prompt");
     let mut driver = working()?;
     driver.frame(serde_json::from_str(include_str!("../../../../tests/fixtures/crew/task23-codex-requests.jsonl").lines().last().unwrap())?)?;
     assert_eq!(requests(&driver)[0].0, OwnedKind::Tool { server: "thr".into(), name: "read_thing".into() });

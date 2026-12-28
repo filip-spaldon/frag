@@ -231,7 +231,9 @@ impl View {
             let written = event.payload["written"].as_i64().filter(|at| event.at - at >= 60_000 && added.is_none());
             let split = event.payload["split"] == true;
             let message = Message { id: event.id, at: event.at, images: db::numbered_images(&event), text: event.text, dropped: false, comes, added, written, split };
-            if message.added.is_some() && let Some(turn) = self.turns.get_mut(self.now) { return turn.messages.push(message); }
+            // It stands with the work of the turn that got it, which need not be what the Coordinator does now.
+            let to = event.payload["turn"].as_i64().and_then(|id| self.turns.iter().position(|turn| turn.events.iter().any(|event| event.id == id))).unwrap_or(self.now);
+            if message.added.is_some() && let Some(turn) = self.turns.get_mut(to) { return turn.messages.push(message); }
             return self.turns.push(Turn { messages: vec![message], ..Turn::default() });
         }
         if event.kind == Kind::NotSent {

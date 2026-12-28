@@ -6,6 +6,7 @@ use super::*;
 use crate::crew::calls;
 use crate::crew::db::{Card, Decision};
 use crate::crew::flow::Input;
+use crate::crew::queue::Held;
 use crate::crew::report;
 use anyhow::Context;
 use std::time::Instant;
@@ -185,6 +186,7 @@ impl Runner {
         if give_up && role == COORDINATOR && self.runtime.todo.take().is_some() {
             self.event(Entry::new(Kind::Error, "The Coordinator has no quota left. It did not answer.").role(role))?;
             self.flow.apply(Input::CoordinatorDone)?;
+            self.runtime.queue.hold(Held::Failed);
             self.hold_goal("the Coordinator has no quota left")?;
         }
         Ok(())
@@ -251,6 +253,10 @@ impl Runner {
     /// The user stops everything: nothing that waits will run, also no message the Coordinator has not got yet. The
     /// caller ends the running turns.
     pub(super) fn stop(&mut self) -> Result<()> {
+        self.hear_added()?;
+        if db::asked(&self.store.conn, &self.session)? {
+            self.event(Entry::new(Kind::Notice, "The question of the Coordinator is dropped.").with(serde_json::json!({"closes": true})))?;
+        }
         for message in db::waiting_messages(&self.store.conn, &self.session)? {
             self.event(Entry::new(Kind::NotSent, &message.text).parent(message.id))?;
         }

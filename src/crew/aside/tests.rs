@@ -193,3 +193,62 @@ fn news_has_job_files_and_live_activity_but_no_thinking_or_tool_output() -> Resu
     assert!(!text.contains("private"));
     Ok(())
 }
+
+#[test]
+fn a_first_question_that_failed_begins_a_new_native_session() -> Result<()> {
+    let (_dir, paths, store, session, agents) = fixture()?;
+    let id = enqueue(&store, &session, None, "why?", &Config::default())?;
+    let agent = list(&store.conn, &session)?[0].agent;
+    agents.turn("btw", [Step::Event(DriverEvent::Exited { code: Some(1), error: Some("no login".into()) })]);
+    work(&store, &paths, id, Duration::ZERO, |role| agents.start(role))?;
+    assert!(messages(&store.conn, id)?[0].error.contains("no login"));
+    // The transcript of the first try stays out of the list.
+    let first = agents.world().started.len();
+    assert!(store.is_crew_native(agent, "mock-btw-1")?);
+    enqueue(&store, &session, Some(id), "again?", &Config::default())?;
+    agents.turn("btw", [done("because")]);
+    work(&store, &paths, id, Duration::ZERO, |role| agents.start(role))?;
+    assert_eq!(agents.world().started[first].resume, None);
+    // One that has answered goes on, also after a failure.
+    enqueue(&store, &session, Some(id), "and?", &Config::default())?;
+    agents.turn("btw", [Step::Event(DriverEvent::Exited { code: Some(1), error: None })]);
+    work(&store, &paths, id, Duration::ZERO, |role| agents.start(role))?;
+    enqueue(&store, &session, Some(id), "so?", &Config::default())?;
+    agents.turn("btw", [done("so")]);
+    work(&store, &paths, id, Duration::ZERO, |role| agents.start(role))?;
+    assert!(agents.world().started.last().unwrap().resume.is_some());
+    Ok(())
+}
+
+#[test]
+fn the_agent_leaves_with_its_crew_and_its_transcript_stays_hidden() -> Result<()> {
+    let (_dir, paths, store, session, agents) = fixture()?;
+    let id = enqueue(&store, &session, None, "why?", &Config::default())?;
+    let agent = list(&store.conn, &session)?[0].agent;
+    let other = Store::open(&paths.db)?;
+    // Deleted while the agent starts: the worker does not wait for more questions.
+    let ended = work(&store, &paths, id, Duration::from_secs(60), |role| {
+        other.conn.execute("DELETE FROM asides", [])?;
+        agents.start(role)
+    });
+    ended?;
+    assert!(store.is_crew_native(agent, "mock-btw-1")?);
+    Ok(())
+}
+
+#[test]
+fn a_worker_that_cannot_start_says_why_and_old_databases_have_none() -> Result<()> {
+    let (_dir, paths, store, session, _) = fixture()?;
+    let id = enqueue(&store, &session, None, "why?", &Config::default())?;
+    let lock = owner(&paths, id)?;
+    no_worker(&paths, id, "Error: nothing")?;
+    assert_eq!(messages(&store.conn, id)?[0].state, "waiting");
+    drop(lock);
+    no_worker(&paths, id, "Error: nothing")?;
+    assert_eq!((&*messages(&store.conn, id)?[0].state, &*messages(&store.conn, id)?[0].error), ("failed", "Error: nothing"));
+    store.conn.execute_batch("DELETE FROM aside_messages")?;
+    assert_eq!(list(&store.conn, &session)?[0].first, "");
+    store.conn.execute_batch("DROP TABLE aside_messages; DROP TABLE asides")?;
+    assert!(!recover(&store, &paths, id)?);
+    work(&store, &paths, id, Duration::ZERO, |_| panic!("nothing to answer"))
+}

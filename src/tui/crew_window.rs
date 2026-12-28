@@ -603,6 +603,10 @@ impl CrewWindow {
         let list = if self.alone { "Close" } else { "List" };
         match &self.page {
             Page::Aside(aside) if aside.listing => vec![hint("enter", "Open", 0), hint("↑↓", "Move", 1), hint("esc", "Crew", 0)],
+            Page::Talk | Page::Aside(_) if self.names_visible() => {
+                let enter = match (&self.page, self.names.as_ref().is_some_and(Names::takes)) { (_, true) => "Take", (Page::Talk, _) => "Send", _ => "Ask" };
+                vec![hint("enter", enter, 0), hint("tab", "Complete", 0), hint("↑↓", "Select", 1), hint("esc", "Close", 0)]
+            }
             Page::Aside(aside) => vec![hint("enter", if aside.retry().is_some() && self.input.text().is_empty() { "Retry" } else { "Ask" }, 0),
                 hint("ctrl+s", if width >= 58 { "Send to the crew" } else { "Send" }, 0), hint("ctrl+n", "New", 0), hint("esc", "Crew", 0)],
             Page::Roles(Roles { form: Some(form), .. }) if form.field == Field::Job =>
@@ -637,10 +641,6 @@ impl CrewWindow {
                 vec![hint("enter", "Choose", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)],
             Page::Talk if self.slash_visible() =>
                 vec![hint("enter", "Run", 0), hint("tab", "Complete", 0), hint("↑↓", "Select", 1), hint("esc", "Close", 0)],
-            Page::Talk if self.names_visible() => {
-                let enter = if self.names.as_ref().is_some_and(Names::takes) { "Take" } else { "Send" };
-                vec![hint("enter", enter, 0), hint("tab", "Complete", 0), hint("↑↓", "Select", 1), hint("esc", "Close", 0)]
-            }
             Page::Talk if self.confirms() =>
                 vec![hint("enter", "Turn bypass on", 0), hint("shift+tab", "Next mode", 1), hint("esc", "Leave it", 0)],
             Page::Talk if self.refusal_gone() => vec![hint("tab", "Make it a message", 0), hint("esc", "Drop it", 0)],
@@ -969,7 +969,7 @@ impl App {
         let mut again = false;
         let fates = window.read(store, self.hosts.as_deref()).and_then(|new| {
             if let Page::Aside(aside) = &mut window.page {
-                aside.refresh(store, &self.ctx.paths, new)?;
+                aside.refresh(store, &self.ctx.paths, &window.session, new)?;
             }
             again = new;
             window.post.sent.iter().map(|sent| db::fate(&store.conn, sent.id)).collect::<Result<Vec<_>>>()
@@ -1693,7 +1693,7 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     window.shows(card);
     window.bypass.shows((free && matches!(window.page, Page::Talk) && window.confirms()).then_some(0));
     // Some air above the keys.
-    let body = if matches!(window.page, Page::Talk) || body.height < AIR { body } else { Rect { height: body.height - 1, ..body } };
+    let body = if window.writing() || body.height < AIR { body } else { Rect { height: body.height - 1, ..body } };
     match &window.page {
         Page::Aside(aside) if aside.listing => aside.draw_list(f, body),
         Page::Talk | Page::Aside(_) => draw_talk(f, body, window, free),

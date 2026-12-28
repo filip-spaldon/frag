@@ -143,8 +143,9 @@ impl CodexDriver {
         ensure!(role.resume.is_none_or(|id| id == thread), "Codex resumed another thread");
         // A resumed thread keeps its name: it can be one of the user's.
         if role.resume.is_none() {
-            rpc.call("thread/name/set", json!({"threadId":thread,"name":format!("crew {} · {}", role.session, role.role)}),
-                CONTROL_TIMEOUT)?;
+            // Without the name the thread works, too. Nobody would hide it if this ended the start.
+            let _ = rpc.call("thread/name/set", json!({"threadId":thread,"name":format!("crew {} · {}", role.session, role.role)}),
+                CONTROL_TIMEOUT);
         }
         let mut driver = Self::new(rpc, thread.into(), cwd, role);
         if role.resume.is_some() { driver.resume_prompt = role.prompt.into(); }
@@ -929,7 +930,8 @@ impl Driver for CodexDriver {
 
     fn add(&mut self, more: &TurnInput) -> Result<bool> {
         let open = self.turn.as_ref().filter(|turn| turn.start.is_none() && !turn.interrupt && turn.root.is_none() && !turn.room && !turn.review);
-        let Some(id) = open.and_then(|turn| turn.id.clone()).filter(|_| self.reviews.done.is_none() && self.added.len() < MAX_PENDING) else { return Ok(false) };
+        // One at a time: `Added` does not say which one it is about.
+        let Some(id) = open.and_then(|turn| turn.id.clone()).filter(|_| self.reviews.done.is_none() && self.added.is_empty()) else { return Ok(false) };
         let mut input = local_images(&more.images)?;
         input.push(json!({"type":"text","text":more.text,"text_elements":[]}));
         self.added.insert(self.rpc.request("turn/steer", json!({"threadId":self.thread,"expectedTurnId":id,"input":input}))?);
@@ -1176,6 +1178,8 @@ fn thread_start(role: &RoleStart<'_>, cwd: &Path, servers: &RoleServers, effecti
     if effective["mcp_servers"].get("frag").is_none() {
         config["mcp_servers.frag"] = entries["frag"].clone();
     }
+    // The user's yes to this tool is for their own sessions. Here frag gets the question and refuses.
+    if !role.in_crew() { config["mcp_servers.frag.tools.memory_write.approval_mode"] = json!("prompt"); }
     if role.def.is_lean() {
         config["features.plugins"] = json!(false);
         config["features.apps"] = json!(false);

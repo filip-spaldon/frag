@@ -3221,6 +3221,14 @@ fn o_shows_the_chosen_file_of_the_changes() {
     let at = locate(&mut c.f.app, "Show in folder");
     click(&mut c.f.app, at);
     assert_eq!(got(), c.folder.join("quota.rs"));
+    // The list behind the diff gets one more file before this one.
+    let other = c.folder.join("a.txt");
+    std::fs::write(&other, "old\n").unwrap();
+    let turn = c.asks("more");
+    changed(&c, turn, &other);
+    c.see(100, 30);
+    c.press('o');
+    assert_eq!(got(), c.folder.join("quota.rs"));
 }
 
 #[test]
@@ -3290,6 +3298,14 @@ fn btw_conversation_list_keys_and_sizes() {
     }
     control(&mut c, 'n');
     assert!(!c.see(120, 30).contains("priority"));
+    // Esc closes the list of files first and keeps the question.
+    std::fs::create_dir_all(c.f.app.ctx.paths.home.join("src")).unwrap();
+    type_str(&mut c.f.app, "why @~/s");
+    let out = c.see(120, 30);
+    assert!(out.contains("tab Complete") && !out.contains("ctrl+n New"), "{out}");
+    c.key(KeyCode::Esc);
+    let out = c.see(120, 30);
+    assert!(out.contains("why @~/s") && out.contains("ctrl+n New"), "{out}");
     c.key(KeyCode::Esc);
     type_str(&mut c.f.app, "/btw list");
     c.key(KeyCode::Enter);
@@ -3306,6 +3322,31 @@ fn btw_conversation_list_keys_and_sizes() {
     c.key(KeyCode::Enter);
     c.key(KeyCode::Esc);
     assert!(!c.see(120, 30).contains("why store?"));
+}
+
+#[test]
+fn btw_names_what_its_agent_runs_unasked_and_the_list_shows_times() {
+    use crate::crew::aside;
+    let mut c = crew();
+    let rules = c.f.app.ctx.paths.home.join(".codex/rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("default.rules"), "prefix_rule(pattern=[\"git\", \"tag\"], decision=\"allow\")\n").unwrap();
+    let mut cfg = crate::config::Config::default();
+    cfg.btw = Some(aside::Settings { agent: AgentKind::Codex, model: String::new(), effort: String::new() });
+    let id = aside::enqueue(&c.runner, &c.sid, None, &"a long question ".repeat(20), &cfg).unwrap();
+    c.runner.conn.execute("UPDATE aside_messages SET state='done' WHERE aside_id=?1", [id]).unwrap();
+    type_str(&mut c.f.app, "/btw list");
+    c.key(KeyCode::Enter);
+    let time = crate::model::local_time(aside::list(&c.runner.conn, &c.sid).unwrap()[0].at);
+    for width in [50, 120] { assert!(c.see(width, 16).contains(&time)); }
+    // Another window adds one: the chosen one stays chosen.
+    aside::enqueue(&c.runner, &c.sid, None, "newer", &cfg).unwrap();
+    db::event(&c.runner.conn, &c.sid, db::Entry::new(Kind::Notice, "news")).unwrap();
+    let out = c.see(120, 16);
+    assert!(out.contains("newer") && out.contains("❯ a long"), "{out}");
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 30);
+    assert!(out.contains("Codex runs this without asking frag, also here: command(git tag)"), "{out}");
 }
 
 #[test]

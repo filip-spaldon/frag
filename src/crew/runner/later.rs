@@ -26,7 +26,6 @@ impl Runner {
             }
             return Ok(true);
         }
-        if self.next_is_due()? { return self.begin_next().map(|()| true); }
         let now = (self.clock)();
         let due = self.runtime.timers.iter().position(|timer| timer.at <= now);
         if due.is_none() && !self.goal_goes_on() || !self.flow.waits().is_empty() { return Ok(false); }

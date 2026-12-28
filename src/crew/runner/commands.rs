@@ -62,8 +62,6 @@ impl Runner {
     pub(super) fn not_done(&self, why: &anyhow::Error) -> Result<()> { self.event(Entry::new(Kind::Error, &format!("What was due now was not done: {why:#}"))).map(drop) }
 
     fn apply(&mut self, command: Command) -> Result<()> {
-        // The user is there: all limits of the goal count from now.
-        if matches!(command, Command::Message(_) | Command::Images { .. }) { self.renew_goal(); }
         self.carry_out(command, None)
     }
 
@@ -278,6 +276,8 @@ impl Runner {
     }
 
     pub(super) fn message(&mut self, text: &str, images: serde_json::Value) -> Result<()> {
+        // Asked first: with the message in the log, no question is open any more.
+        if !self.is_at_work()? { self.runtime.queue.work += 1; }
         self.event(Entry::new(Kind::User, text).with(images))?;
         if self.halted == Some(State::Paused) || self.runtime.todo.as_ref().is_some_and(|todo| todo.job.is_some()) {
             self.set_aside()?;

@@ -96,7 +96,7 @@ struct Runtime {
     goal: Option<super::later::Goal>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     timers: Vec<super::later::Timer>,
-    #[serde(skip_serializing_if = "super::queue::Queue::is_empty")]
+    #[serde(skip_serializing_if = "super::queue::Queue::is_new")]
     queue: super::queue::Queue,
     /// The segments of the native sessions that the Coordinator made (`store::made_by_crew` reads this).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -329,7 +329,7 @@ impl Runner {
     pub fn step(&mut self) -> Result<Progress> {
         let mut moved = self.obey()?;
         moved |= self.atomic(Self::take_summaries)?;
-        moved |= self.atomic(Self::sort_arrived)?;
+        while self.atomic(Self::sort_arrived)? { moved = true; }
         moved |= self.listen()?;
         moved |= self.atomic(Self::watch)?;
         // All of them before the next turn starts.

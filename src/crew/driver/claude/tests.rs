@@ -260,6 +260,21 @@ fn more_for_a_turn_is_read_in_it_or_in_one_right_after() {
 }
 
 #[test]
+fn claude_repeats_the_answers_of_frag() {
+    let mut driver = echo();
+    let hook = frames(REQUESTS).find(|frame| frame["request"]["subtype"] == "hook_callback").unwrap();
+    driver.frame(&hook).unwrap();
+    let id = requested(&mut driver).pop().unwrap().0;
+    driver.decide(&id, Decision::Allow).unwrap();
+    let Some(Item::Json(answer)) = driver.child.read_until(Instant::now() + CONTROL_TIMEOUT) else { panic!("no answer") };
+    let broken = |driver: &mut ClaudeDriver| matches!(driver.poll().unwrap(), Some(DriverEvent::Exited { .. } | DriverEvent::ProtocolError(_)));
+    driver.frame(&answer).unwrap();
+    assert!(!broken(&mut driver));
+    driver.frame(&json!({"type":"control_response","response":{"request_id":"nobody's","subtype":"success"}})).unwrap();
+    assert!(broken(&mut driver));
+}
+
+#[test]
 fn a_role_never_follows_another_session() {
     let mut driver = parser();
     driver.frame(&json!({"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000002"})).unwrap();

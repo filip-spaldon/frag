@@ -38,6 +38,8 @@ fn hunk(line: &str) -> Option<(usize, usize)> {
 /// A diff on the screen.
 pub(super) struct Diff {
     pub title: String,
+    /// The file. The list behind it can change meanwhile.
+    path: PathBuf,
     pub lines: Vec<Line<'static>>,
     pending: mpsc::Receiver<Result<Vec<Line<'static>>>>,
 }
@@ -116,12 +118,15 @@ impl Changes {
     fn chosen(&self) -> Option<&File> { self.files.get(self.sel.min(self.files.len().saturating_sub(1))) }
 
     /// The chosen file on the disk.
-    pub fn path(&self) -> Option<PathBuf> { self.chosen().map(|file| self.recorder.project().join(&file.path)) }
+    pub fn path(&self) -> Option<PathBuf> {
+        let path = self.diff.as_ref().map(|diff| &diff.path).or_else(|| self.chosen().map(|file| &file.path))?;
+        Some(self.recorder.project().join(path))
+    }
 
     /// Shows the diff of the chosen file.
     pub fn enter(&mut self, shown: impl Fn(&Path) -> String) -> Result<()> {
         let Some(file) = self.chosen() else { return Ok(()) };
-        let (title, path) = (shown(&file.path), file.path.clone());
+        let (title, path, of) = (shown(&file.path), file.path.clone(), file.path.clone());
         let turns: Vec<_> = file.by.iter().map(|(turn, role, when, _)| (*turn, role.clone(), *when)).collect();
         let (recorder, scan) = (self.recorder.clone(), self.scan.clone());
         let (send, pending) = mpsc::channel();
@@ -136,7 +141,7 @@ impl Changes {
                 if send.send(part).is_err() { break; }
             }
         })?;
-        self.diff = Some(Diff { title, lines: Vec::new(), pending });
+        self.diff = Some(Diff { title, path: of, lines: Vec::new(), pending });
         Ok(())
     }
 

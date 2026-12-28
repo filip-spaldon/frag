@@ -45,6 +45,8 @@ pub(super) struct AgyDriver {
     active: Option<u64>,
     /// The prompt that `active` was added to. Agy ends it as soon as it goes on with the new one.
     before: Option<u64>,
+    /// How that one ended, if it did not simply go on with the newer one.
+    broke: Option<Value>,
     /// The user stopped the turn, and Agy has not ended it yet.
     cancelling: bool,
     latest_usage: Option<Tokens>,
@@ -129,7 +131,7 @@ impl AgyDriver {
         let mut driver = Self {
             rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
             preamble: role.prompt.into(),
-            active: None, before: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
+            active: None, before: None, broke: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
             text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), makes_room: false, paths: paths.clone(), permissions: BTreeMap::new(),
             seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
@@ -153,6 +155,11 @@ impl AgyDriver {
             }
             None if self.before.is_some_and(|id| frame["id"] == id) => {
                 self.before = None;
+                // An error or a cancel says nothing about the newer one: its own reply does.
+                if !frame["error"].is_null() || frame["result"]["stopReason"] != "end_turn" {
+                    self.broke = Some(frame);
+                    return Ok(());
+                }
                 self.events.extend(usage(&frame["result"]["usage"]).map(DriverEvent::from));
                 self.events.push_back(DriverEvent::Added(true));
                 Ok(())
@@ -164,7 +171,14 @@ impl AgyDriver {
                 Ok(())
             }
             None if self.active.is_some_and(|id| frame["id"] == id) => {
-                self.finish(&frame);
+                let Some(broke) = self.broke.take() else {
+                    self.finish(&frame);
+                    return Ok(());
+                };
+                let has = frame["error"].is_null() && frame["result"]["stopReason"] == "end_turn";
+                self.events.push_back(DriverEvent::Added(has));
+                // What the turn of one it did not take came to is what the first one came to.
+                self.finish(if has { &frame } else { &broke });
                 Ok(())
             }
             None if frame.get("id").is_some() => {
@@ -442,7 +456,7 @@ impl AgyDriver {
     }
 
     fn finish(&mut self, frame: &Value) {
-        (self.active, self.before) = (None, None);
+        (self.active, self.before, self.broke) = (None, None, None);
         self.rpc.child.set_deadline(None);
         self.events.extend(std::mem::take(&mut self.permissions).into_keys()
             .map(|id| DriverEvent::PermissionCancelled { id }));
@@ -560,7 +574,7 @@ impl Driver for AgyDriver {
 
     fn add(&mut self, more: &TurnInput) -> Result<bool> {
         // Agy refuses it while a permission is open, and one at a time is told apart from the prompt before.
-        if self.active.is_none() || self.before.is_some() || self.cancelling || self.makes_room || !self.permissions.is_empty()
+        if self.active.is_none() || self.before.is_some() || self.broke.is_some() || self.cancelling || self.makes_room || !self.permissions.is_empty()
             || !more.images.is_empty() && !self.images { return Ok(false); }
         let new = self.request_prompt(&more.text, &more.images)?;
         self.before = self.active.replace(new);

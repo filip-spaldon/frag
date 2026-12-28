@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
+/// The agent waits this long for one more question. A reset or an upgrade of the database has to wait for it.
+const IDLE: Duration = Duration::from_secs(120);
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Settings {
     pub agent: AgentKind,
@@ -70,7 +73,7 @@ fn agent(row: &rusqlite::Row, at: usize) -> rusqlite::Result<AgentKind> {
 
 pub fn list(conn: &Connection, session: &str) -> Result<Vec<Conversation>> {
     if !installed(conn)? { return Ok(Vec::new()); }
-    let mut query = conn.prepare("SELECT id,agent,created_at,(SELECT text FROM aside_messages WHERE aside_id=a.id ORDER BY id LIMIT 1)
+    let mut query = conn.prepare("SELECT id,agent,created_at,COALESCE((SELECT text FROM aside_messages WHERE aside_id=a.id ORDER BY id LIMIT 1),'')
         FROM asides a WHERE session_id=?1 ORDER BY id DESC")?;
     Ok(query.query_map([session], |r| Ok(Conversation { id: r.get(0)?, agent: agent(r, 1)?, at: r.get(2)?, first: r.get(3)? }))?
         .collect::<rusqlite::Result<_>>()?)
@@ -130,19 +133,50 @@ fn waiting(conn: &Connection, id: i64) -> Result<Option<(i64, String)>> {
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
 }
 
+/// The agent may keep the native session, but nothing of it counts: the next question begins a new one.
+fn forget(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("INSERT OR IGNORE INTO crew_native_sessions(agent,native_id,crew_session_id,role)
+        SELECT agent,native_id,session_id,'btw' FROM asides WHERE id=?1 AND native_id IS NOT NULL", [id])?;
+    conn.execute("UPDATE asides SET native_id=NULL,seen_event=0 WHERE id=?1", [id])?;
+    Ok(())
+}
+
+fn answered(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM aside_messages WHERE aside_id=?1 AND kind='answer')", [id], |r| r.get(0))?)
+}
+
+/// Says why nobody answers what waits, unless somebody does.
+fn no_worker(paths: &Paths, id: i64, why: &str) -> Result<()> {
+    let store = Store::open(&paths.db)?;
+    let Some(_lock) = owner(paths, id)? else { return Ok(()) };
+    let why = Scrubber::new(&Config::load(paths).unwrap_or_default().memory.redact_patterns).redact(why).0;
+    store.conn.execute("UPDATE aside_messages SET state='failed',error=?2 WHERE aside_id=?1 AND state='waiting'", params![id, super::report::clip(&why, 300)])?;
+    Ok(())
+}
+
 /// An unlocked conversation cannot still be answering. Only untouched questions may start automatically.
 pub fn recover(store: &Store, paths: &Paths, id: i64) -> Result<bool> {
+    if !installed(&store.conn)? { return Ok(false); }
     let Some(lock) = owner(paths, id)? else { return Ok(false) };
     interrupted(&store.conn, id)?;
     let queued = waiting(&store.conn, id)?.is_some();
     drop(lock);
     if queued {
         let mut cmd = Command::new(crate::launch::frag_exe()?);
-        cmd.arg("aside").arg(id.to_string()).current_dir(&paths.data_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.arg("aside").arg(id.to_string()).current_dir(&paths.data_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         // SAFETY: setsid is async-signal-safe. No terminal or host registry entry belongs to this process.
         unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }); }
         match cmd.spawn() {
-            Ok(mut child) => { std::thread::spawn(move || child.wait()); }
+            Ok(child) => {
+                let paths = paths.clone();
+                std::thread::spawn(move || {
+                    let Ok(out) = child.wait_with_output() else { return };
+                    // One that was killed can be started again.
+                    if out.status.code().is_none_or(|code| code == 0) { return; }
+                    let said = String::from_utf8_lossy(&out.stderr);
+                    let _ = no_worker(&paths, id, said.lines().rfind(|line| !line.trim().is_empty()).unwrap_or("the answer process ended"));
+                });
+            }
             Err(e) => {
                 store.conn.execute("UPDATE aside_messages SET state='failed',error=?2 WHERE aside_id=?1 AND state='waiting'", params![id, e.to_string()])?;
                 return Err(e.into());
@@ -155,18 +189,22 @@ pub fn recover(store: &Store, paths: &Paths, id: i64) -> Result<bool> {
 pub fn run(paths: &Paths, id: i64) -> Result<()> {
     let _guard = crate::host::upgrade_guard(&paths.data_dir)?;
     let store = Store::open(&paths.db)?;
-    work(&store, paths, id, Duration::from_secs(300), driver::start)
+    work(&store, paths, id, IDLE, driver::start)
 }
 
 fn work(store: &Store, paths: &Paths, id: i64, idle: Duration, start: impl Fn(RoleStart<'_>) -> Result<Box<dyn Driver>>) -> Result<()> {
     let Some(lock) = owner(paths, id)? else { return Ok(()) };
     let conn = &store.conn;
+    if !installed(conn)? { return Ok(()); }
     interrupted(conn, id)?;
     let mut driver: Option<Box<dyn Driver>> = None;
     let mut since = Instant::now();
     loop {
         let Some((question, text)) = waiting(conn, id)? else {
-            if since.elapsed() >= idle {
+            let gone = || -> Result<bool> {
+                Ok(!Config::load(paths)?.frag.crew || !conn.query_row("SELECT EXISTS(SELECT 1 FROM asides WHERE id=?1)", [id], |r| r.get(0))?)
+            };
+            if since.elapsed() >= idle || gone()? {
                 if let Some(old) = driver.take() { let _ = old.shutdown(); }
                 // A question arriving during shutdown saw the lock. Check once more before releasing it.
                 let tx = store.immediate_tx()?;
@@ -213,11 +251,14 @@ fn work(store: &Store, paths: &Paths, id: i64, idle: Duration, start: impl Fn(Ro
                 let native = new.native_id().context("agent gave no session id")?;
                 ensure!(resume.as_deref().is_none_or(|old| old == native), "agent resumed another conversation");
                 // Register before sending any text, including the first prompt.
-                ensure!(conn.execute("UPDATE asides SET native_id=?2 WHERE id=?1", params![id, native])? == 1, "conversation gone");
+                if conn.execute("UPDATE asides SET native_id=?2 WHERE id=?1", params![id, native])? != 1 {
+                    // Its crew was deleted meanwhile, and with it what hides the transcript.
+                    db::hide_native(conn, &session, "btw", choice.agent, native)?;
+                    bail!("conversation gone");
+                }
                 *driver = Some(new);
             }
-            let first = seen == 0 && !conn.query_row("SELECT EXISTS(SELECT 1 FROM aside_messages WHERE aside_id=?1 AND kind='answer')",
-                [id], |r| r.get::<_, bool>(0))?;
+            let first = seen == 0 && !answered(conn, id)?;
             let (news, last) = context(store, &session, seen, first, &scrubber)?;
             let paths_note = super::mentions::files(paths, cwd, &text).map_or(String::new(), |note| {
                 format!("{}\n\n", crate::noise::crew_note(&scrubber.redact(&note).0))
@@ -241,6 +282,8 @@ fn work(store: &Store, paths: &Paths, id: i64, idle: Duration, start: impl Fn(Ro
                 conn.execute("UPDATE aside_messages SET state='failed',error=?2 WHERE id=?1 AND aside_id=?3",
                     params![question, super::report::clip(&why, 300), id])?;
                 if let Some(old) = driver.take() { let _ = old.shutdown(); }
+                // Claude has written no session yet when the first turn fails, and could never resume it.
+                if !answered(conn, id)? { forget(conn, id)?; }
             }
         }
         since = Instant::now();

@@ -12,26 +12,37 @@ pub(super) struct Aside {
     id: Option<i64>,
     agent: AgentKind,
     history: Vec<Message>,
+    /// What this agent runs without asking frag, by the user's own rules: frag cannot refuse it.
+    unasked: Vec<String>,
+    /// When frag looked last whether somebody answers.
+    looked: Option<Instant>,
     pub top: Option<usize>,
 }
+
+/// So often frag looks whether somebody answers, and starts an agent if not.
+const LOOKS: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 
 impl Aside {
     fn open(window: &CrewWindow, store: &Store, paths: &Paths, cfg: &Config, args: &str) -> Result<Self> {
         let listing = args == "list";
-        let conversations = aside::list(&store.conn, &window.session)?;
-        let mut page = Self { listing, conversations, index: 0, id: None, agent: default_agent(window, cfg), history: vec![], top: None };
+        let mut page = Self { listing, conversations: aside::list(&store.conn, &window.session)?, ..Self::new(default_agent(window, cfg), paths) };
         if !listing {
-            page.choose();
-            if args.is_empty() { page.refresh(store, paths, true)?; }
+            page.choose(paths);
+            if args.is_empty() { page.refresh(store, paths, &window.session, true)?; }
             else { page.ask(store, paths, &window.session, cfg, args)?; }
         }
         Ok(page)
     }
 
-    fn choose(&mut self) {
+    fn new(agent: AgentKind, paths: &Paths) -> Self {
+        Self { listing: false, conversations: vec![], index: 0, id: None, agent, history: vec![],
+            unasked: crate::adapters::own_allow_rules(agent, paths), looked: None, top: None }
+    }
+
+    fn choose(&mut self, paths: &Paths) {
         if let Some(item) = self.conversations.get(self.index) {
             self.id = Some(item.id);
-            self.agent = item.agent;
+            if self.agent != item.agent { (self.agent, self.unasked) = (item.agent, crate::adapters::own_allow_rules(item.agent, paths)); }
             self.listing = false;
         }
     }
@@ -42,16 +53,22 @@ impl Aside {
             self.agent = aside::list(&store.conn, session)?.iter().find(|c| c.id == id).context("conversation gone")?.agent;
         }
         self.id = Some(id);
-        self.top = None;
-        self.refresh(store, paths, true)
+        (self.top, self.looked) = (None, None);
+        self.refresh(store, paths, session, true)
     }
 
     pub fn busy(&self) -> bool { self.history.iter().any(|m| matches!(m.state.as_str(), "waiting" | "running")) }
 
-    pub fn refresh(&mut self, store: &Store, paths: &Paths, changed: bool) -> Result<()> {
+    pub fn refresh(&mut self, store: &Store, paths: &Paths, session: &str, changed: bool) -> Result<()> {
+        if self.listing && changed {
+            // The chosen one stays chosen when another window adds one above it.
+            let chosen = self.conversations.get(self.index).map(|item| item.id);
+            self.conversations = aside::list(&store.conn, session)?;
+            self.index = self.conversations.iter().position(|item| Some(item.id) == chosen).unwrap_or(0);
+        }
         let Some(id) = self.id else { return Ok(()) };
         if changed { self.history = aside::messages(&store.conn, id)?; }
-        if self.busy() && aside::recover(store, paths, id)? {
+        if self.busy() && self.looked.is_none_or(|at| at.elapsed() >= LOOKS) && { self.looked = Some(Instant::now()); aside::recover(store, paths, id)? } {
             self.history = aside::messages(&store.conn, id)?;
         }
         Ok(())
@@ -74,7 +91,7 @@ impl Aside {
                 .map_or(COORDINATOR, |job| job.job.role.as_str());
             let step = crew_motion::step();
             right.push(Span::styled(format!("{} ", crew_motion::mark(step)), accent()));
-            let room = width.saturating_sub(left.iter().map(Span::width).sum::<usize>() + 10);
+            let room = width.saturating_sub(left.iter().map(Span::width).sum::<usize>() + 11);
             right.extend(crew_motion::lit(&ui::head_fit(&crew_talk::role_name(role), room), step));
         } else {
             right.push(Span::raw(window.word()));
@@ -91,7 +108,7 @@ impl Aside {
             let time = crate::model::local_time(item.at);
             let question = crate::noise::one_line(&crate::cli::plain(&item.first), width);
             let mark = if i == self.index { " ❯ " } else { "   " };
-            let left = vec![Span::raw(mark), Span::raw(ui::head_fit(&question, width.saturating_sub(time.len() + 4)))];
+            let left = vec![Span::raw(mark), Span::raw(ui::head_fit(&question, width.saturating_sub(time.len() + 5)))];
             let line = ui::spread(left, vec![Span::styled(time, dim())], width);
             let row = mouse::row(body, i - first);
             mouse::hit(row, Target::Row(i, format!("btw-{}", item.id)));
@@ -101,6 +118,10 @@ impl Aside {
 
     pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
+        if !self.unasked.is_empty() {
+            let text = format!("By your own rules {} runs this without asking frag, also here: {}", self.agent.name(), self.unasked.join(", "));
+            lines.extend(crew_talk::marked("· ", &crate::cli::plain(&text), dim(), width, 3));
+        }
         for m in &self.history {
             let text = crate::cli::plain(&m.text);
             if m.question {
@@ -163,21 +184,21 @@ impl App {
         let (store, paths) = (&self.ctx.store, &self.ctx.paths);
         let ctrl = k.modifiers == KeyModifiers::CONTROL;
         match k.code {
-            KeyCode::Esc => {
+            // The list of files closes first.
+            KeyCode::Esc if !names => {
                 window.clear_aside();
                 window.page = Page::Talk;
             }
             KeyCode::Enter if page.listing => {
-                page.choose();
-                if let Err(e) = page.refresh(store, paths, true) { self.error(format!("{e:#}")); }
+                page.choose(paths);
+                if let Err(e) = page.refresh(store, paths, &window.session, true) { self.error(format!("{e:#}")); }
             }
             KeyCode::Up | KeyCode::Down if !names => window.scroll(k.code == KeyCode::Down, 1),
             _ if page.listing => {}
             KeyCode::Char('n') if ctrl => {
                 let cfg = match config(paths) { Ok(cfg) => cfg, Err(e) => return self.error(format!("{e:#}")) };
                 window.clear_aside();
-                window.page = Page::Aside(Aside { listing: false, conversations: vec![], index: 0, id: None,
-                    agent: default_agent(window, &cfg), history: vec![], top: None });
+                window.page = Page::Aside(Aside::new(default_agent(window, &cfg), paths));
             }
             KeyCode::Char('s') if ctrl => {
                 let text = if window.input.text().trim().is_empty() {

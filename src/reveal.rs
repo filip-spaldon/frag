@@ -36,17 +36,16 @@ impl Desktop<'_> {
         if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].into_iter().any(set) || !mac && !set("WAYLAND_DISPLAY") && !set("DISPLAY") { return Ok(Shown::NoDesktop); }
         // Absolute, so that no program takes it for an option.
         let path = std::path::absolute(path)?;
-        if path.symlink_metadata().is_err() {
+        // Not what a link points to: the link is what changed.
+        let Ok(found) = path.symlink_metadata() else {
             let folder = path.ancestors().skip(1).find(|folder| folder.is_dir()).context("no folder of it is left")?.to_owned();
             self.open(&folder)?;
             return Ok(Shown::Folder(folder));
-        }
-        if mac {
-            // A folder with an extension can be a program: it is only marked.
-            if path.is_dir() && path.extension().is_none() { self.open(&path)?; }
-            else { self.start("open", &[OsStr::new("-R"), path.as_os_str()]).context("cannot start open")?; }
-        } else if path.is_dir() {
+        };
+        if found.is_dir() {
             self.open(&path)?;
+        } else if mac {
+            self.mark(&path)?;
         } else {
             self.select(&path)?;
         }
@@ -54,9 +53,15 @@ impl Desktop<'_> {
     }
 
     fn open(&self, folder: &Path) -> Result<()> {
-        let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-        self.start(program, &[folder.as_os_str()]).with_context(|| format!("cannot start {program}"))
+        // On macOS a folder with an extension can be a program, also one around a file that is gone: it is only marked.
+        if cfg!(target_os = "macos") {
+            return if folder.extension().is_some() { self.mark(folder) } else { self.start("open", &[folder.as_os_str()]).context("cannot start open") };
+        }
+        self.start("xdg-open", &[folder.as_os_str()]).context("cannot start xdg-open")
     }
+
+    /// Of macOS: shows it in its folder.
+    fn mark(&self, path: &Path) -> Result<()> { self.start("open", &[OsStr::new("-R"), path.as_os_str()]).context("cannot start open") }
 
     /// The default manager is asked itself where its way is known: more than one can answer the name on the bus.
     fn select(&self, path: &Path) -> Result<()> {
@@ -195,6 +200,16 @@ mod tests {
             assert_eq!(stubs.got("xdg-open"), [dir.path().to_str().unwrap()]);
             assert!(!stubs.ran("flea"));
         }
+    }
+
+    #[test]
+    fn a_link_to_a_folder_is_marked_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let stubs = Stubs::new("com.thisisgm.flea.desktop", &[("flea", 0), ("xdg-open", 0)]);
+        assert_eq!(stubs.show(&["DISPLAY"], &link), Shown::File);
+        assert_eq!(stubs.got("flea"), ["--gui", "--select", link.to_str().unwrap()]);
     }
 
     #[test]

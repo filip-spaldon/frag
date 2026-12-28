@@ -38,7 +38,13 @@ pub enum Place {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Arrived { pub task: Task, pub place: Place }
+pub struct Arrived {
+    pub task: Task,
+    pub place: Place,
+    /// The work it came into (`Queue::work`). None: it came to a crew at rest, behind others that had no place yet.
+    #[serde(default)]
+    pub work: Option<i64>,
+}
 
 /// Why nothing of the queue begins until the user says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,11 +58,16 @@ pub struct Queue {
     pub held: Option<Held>,
     /// Oldest first.
     pub arrived: VecDeque<Arrived>,
+    /// The number of what the crew works on. Each message to a crew at rest begins another one.
+    pub work: i64,
     last: i64,
 }
 
 impl Queue {
     pub fn is_empty(&self) -> bool { self.tasks.is_empty() && self.arrived.is_empty() }
+
+    /// Nothing of it has to be kept, also not the numbers it gave.
+    pub fn is_new(&self) -> bool { *self == Self::default() }
 
     pub fn task(&mut self, text: &str, at: i64, mut info: Value) -> Result<Task> {
         ensure!(self.tasks.len() + self.arrived.len() < MAX_TASKS, "{MAX_TASKS} tasks wait already");
@@ -73,6 +84,12 @@ impl Queue {
 
     pub fn first(&mut self) -> Option<Task> { self.remove(0) }
 
+    /// Puts a task behind those that were written before it.
+    pub fn add(&mut self, task: Task) {
+        let at = self.tasks.iter().rposition(|before| before.id < task.id).map_or(0, |before| before + 1);
+        self.tasks.insert(at, task);
+    }
+
     fn remove(&mut self, at: usize) -> Option<Task> {
         let task = self.tasks.remove(at);
         if self.is_empty() { self.held = None; }
@@ -87,11 +104,12 @@ impl Queue {
     }
 
     /// Nothing of it begins by itself any more.
-    pub fn hold(&mut self, why: Held) { if !self.is_empty() { self.held = Some(why); } }
+    /// Only the user ends what their stop began.
+    pub fn hold(&mut self, why: Held) { if !self.is_empty() && self.held != Some(Held::Stopped) { self.held = Some(why); } }
 
     /// The work it came into has ended with the user's stop. Nothing of what they wrote is lost.
     pub fn stop(&mut self) {
-        self.tasks.extend(std::mem::take(&mut self.arrived).into_iter().map(|arrived| arrived.task));
+        for arrived in std::mem::take(&mut self.arrived) { self.add(arrived.task); }
         self.hold(Held::Stopped);
     }
 }
@@ -169,7 +187,7 @@ mod tests {
     fn a_hold_ends_with_the_last_task_and_a_stop_loses_none() {
         let mut queue = queue(&["a"]);
         let task = queue.task("came", 6, json!({})).unwrap();
-        queue.arrived.push_back(Arrived { task, place: Place::Given("executor".into()) });
+        queue.arrived.push_back(Arrived { task, place: Place::Given("executor".into()), work: None });
         queue.stop();
         assert_eq!((texts(&queue), queue.held), (vec!["a", "came"], Some(Held::Stopped)));
         queue.first();

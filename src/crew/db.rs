@@ -424,9 +424,12 @@ pub fn open_turns(conn: &Connection, session: &str) -> Result<Vec<Event>> {
 }
 
 /// Writes down that a turn, and what comes of it, is also about this message: the text of the turn for whoever has to go on
-/// with it, the message for its job and for the jobs the Coordinator still gives.
-pub(super) fn add_message(conn: &Connection, session: &str, turn: i64, job: Option<JobId>, text: &str) -> Result<()> {
-    conn.execute("UPDATE crew_events SET text=text||char(10,10)||?2 WHERE id=?1", params![turn, text])?;
+/// with it (`given`) and its images, the message for its job and for the jobs the Coordinator still gives.
+pub(super) fn add_message(conn: &Connection, session: &str, turn: i64, job: Option<JobId>, given: &str, text: &str, images: &[PathBuf]) -> Result<()> {
+    conn.execute("UPDATE crew_events SET text=text||char(10,10)||?2 WHERE id=?1", params![turn, given])?;
+    for image in images {
+        conn.execute("UPDATE crew_events SET payload_json=json_insert(payload_json,'$.images[#]',?2) WHERE id=?1", params![turn, image.to_string_lossy()])?;
+    }
     conn.execute("UPDATE crew_events SET payload_json=json_set(payload_json,'$.message',json_extract(payload_json,'$.message')||char(10,10)||?4)
         WHERE session_id=?1 AND json_type(payload_json,'$.message')='text' AND (id=?2 OR kind='job' AND task_id=?3
             OR id=(SELECT MAX(id) FROM crew_events WHERE session_id=?1 AND kind='turn' AND json_extract(payload_json,'$.takes')))",
@@ -449,10 +452,10 @@ pub fn message(conn: &Connection, session: &str, job: Option<JobId>) -> Result<S
         ORDER BY id DESC LIMIT 1", params![session, job], |row| row.get(0)).optional()?.unwrap_or_default())
 }
 
-/// The Coordinator asked something and the user has not written since.
+/// The Coordinator asked something, and since then the user has neither written nor stopped the crew.
 pub fn asked(conn: &Connection, session: &str) -> Result<bool> {
-    let last: Option<String> = conn.query_row("SELECT kind FROM crew_events WHERE session_id=?1 AND kind IN ('question','user')
-        ORDER BY id DESC LIMIT 1", [session], |row| row.get(0)).optional()?;
+    let last: Option<String> = conn.query_row("SELECT kind FROM crew_events WHERE session_id=?1
+        AND (kind IN ('question','user') OR kind='notice' AND json_extract(payload_json,'$.closes')) ORDER BY id DESC LIMIT 1", [session], |row| row.get(0)).optional()?;
     Ok(last.as_deref() == Some("question"))
 }
 

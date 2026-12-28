@@ -38,7 +38,8 @@ pub(super) struct Todo {
     pub images: Vec<PathBuf>,
     /// `takes`: the last message of the user it answers. `message`: the text of those messages. `results`: the jobs
     /// it is about. `command`: a slash command instead of a text. `room`: only the session is to be summed up.
-    /// `bare`: the length of the text without the open items at its end.
+    /// `bare`: the length of the text without the open items at its end. `split`: the message is a part of an earlier one.
+    /// `later`: what a turn before this one put into the queue already.
     pub info: Value,
     /// Why it goes on.
     pub why: Option<String>,
@@ -72,7 +73,12 @@ impl Todo {
         let message = |todo: &Value| todo["message"].as_str().unwrap_or_default().to_owned();
         let (before, now) = (message(&earlier.info), message(&self.info));
         // A turn for results names the last message again.
-        if !before.trim().is_empty() && before != now { self.info["message"] = json!(format!("{before}\n\n{now}")); }
+        if !before.trim().is_empty() && before != now {
+            self.info["message"] = json!(if now.trim().is_empty() { before } else { format!("{before}\n\n{now}") });
+        }
+        if self.info["takes"].is_null() && self.info["results"].is_null() { self.info["takes"] = earlier.info["takes"].take(); }
+        if earlier.info["split"] == true { self.info["split"] = json!(true); }
+        if earlier.info["later"].is_array() { self.info["later"] = earlier.info["later"].take(); }
         self
     }
 }
@@ -189,7 +195,8 @@ impl Runner {
         if self.roles.values().any(Live::speaks_first) { return Ok(true); }
         if self.runtime.todo.is_none() {
             if self.flow.ready().is_some_and(|job| self.begins_itself(job)) { return Ok(false); }
-            self.runtime.todo = match self.flow.next() {
+            let action = match self.flow.next() { Action::Idle => self.next_of_queue()?, action => action };
+            self.runtime.todo = match action {
                 Action::Idle => return self.goes_further(),
                 Action::AskRounds => return self.ask_rounds(),
                 Action::Coordinator(turn) => Some(self.lead_turn(turn)?),
@@ -479,6 +486,11 @@ impl Runner {
                 tools you called in a turn that was interrupted. This is what you were given:\n\n{}", todo.text)),
             None => todo.text.clone(),
         };
+        let later: Vec<&str> = todo.info["later"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let text = if later.is_empty() { text } else {
+            let note = format!("What you gave to crew_later before is in the queue. Do not do it now, and do not give it again:\n- {}", later.join("\n- "));
+            format!("{text}\n\n{}", noise::crew_note(&note))
+        };
         process.driver.send(TurnInput { text: prefaced(self.runtime.prefaces.get(role), text), images: todo.images.clone(), writable })?;
         self.preface_sent(role)
     }
@@ -759,6 +771,7 @@ impl Runner {
 
     fn end_lead(&mut self, mut turn: Turn, end: End) -> Result<()> {
         let stopped = self.flow.stopped();
+        self.divided(&mut turn)?;
         let failure = match &end { End::Broken(why) => why, _ => &turn.failure };
         if !stopped && !failure.is_empty() { self.runtime.coordinator.interrupted = failure.clone(); }
         let later = match (&end, turn.limit) {
@@ -817,13 +830,7 @@ impl Runner {
                         self.judged_goal(status, &why)?;
                         continue;
                     }
-                    Call::Later { task } => {
-                        if let Err(error) = self.comes_next(&task, json!({"images": [], "split": true})) {
-                            self.notice(&format!("A part of your message was not put into the queue, because {error:#}: {task}"))?;
-                        }
-                        continue;
-                    }
-                    Call::Report(_) | Call::Diff { .. } => continue,
+                    Call::Later { .. } | Call::Report(_) | Call::Diff { .. } => continue,
                 }
                 // The answer comes with the results, or after the user's.
                 kind = Kind::Said;
@@ -863,6 +870,21 @@ impl Runner {
             self.runtime.todo = Some(turn.todo);
         } else {
             self.flow.apply(Input::CoordinatorDone)?;
+        }
+        Ok(())
+    }
+
+    /// Puts what the Coordinator gave to crew_later into the queue, however its turn ended: it was told that this is done.
+    fn divided(&mut self, turn: &mut Turn) -> Result<()> {
+        for (_, call) in calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())? {
+            let Call::Later { task } = call else { continue };
+            if let Err(error) = self.comes_next(&task, json!({"images": [], "split": true})) {
+                self.notice(&format!("A part of your message was not put into the queue, because {error:#}: {task}"))?;
+                continue;
+            }
+            if self.flow.stopped() { self.runtime.queue.hold(Held::Stopped); }
+            if !turn.todo.info["later"].is_array() { turn.todo.info["later"] = json!([]); }
+            if let Some(later) = turn.todo.info["later"].as_array_mut() { later.push(json!(task)); }
         }
         Ok(())
     }

@@ -296,13 +296,16 @@ impl ClaudeDriver {
             }
             Some("control_response") => {
                 let id = strings(&frame["response"]["request_id"]);
-                if self.unanswered.iter().any(|given_up| given_up == id) { return Ok(()); }
+                // Its replies that came too late, and those of frag, which it repeats like the user's messages.
+                if self.unanswered.iter().chain(&self.seen_requests).any(|known| known == id) { return Ok(()); }
                 let why = if self.seen_responses.iter().any(|previous| previous == id) { "duplicate" } else { "unexpected" };
                 self.protocol(format!("{why} Claude control response"));
             }
             Some("user") if frame["isReplay"] == true => {
                 let Some(at) = self.added.iter().position(|id| frame["uuid"] == id.as_str()) else { return Ok(()) };
                 self.added.remove(at);
+                // Also the turn for one that came late has begun with it.
+                self.begins = None;
                 self.events.push_back(DriverEvent::Added(true));
             }
             Some("assistant" | "user") => self.message(frame),

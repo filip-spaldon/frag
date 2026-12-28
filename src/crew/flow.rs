@@ -219,6 +219,9 @@ impl Flow {
         Some(Turn::Message(std::mem::take(&mut self.notices)))
     }
 
+    /// Whether a message holds jobs or checks until the Coordinator lets them go on.
+    pub fn holds(&self) -> bool { self.held }
+
     /// Whether the question about a further round is open.
     pub fn asks(&self) -> bool { self.asking }
 

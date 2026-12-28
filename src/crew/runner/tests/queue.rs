@@ -1,5 +1,8 @@
 //! Messages that come while the crew works: to the work, or behind it.
 
+#[path = "queue_order.rs"]
+mod order;
+
 use super::*;
 use crate::crew::db::Queued;
 use crate::crew::queue::{Held, Queue};

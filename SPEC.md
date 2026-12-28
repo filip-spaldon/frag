@@ -729,7 +729,7 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
   or is on its way goes on in its order.
 - A question of a role is a card above the line: who wants what, then in one short English sentence what the command does, then dim at most two rows of the command and of the reason, then
-  the keys as buttons, each part apart. The plain words come from a small model without tools (`explain::explain`, asked as `Config::small_models` says: `[memory] llm_command`, its fallback, then each other agent that is turned on, until one answers, all within a minute; never an agent that is turned off), in every mode, a few seconds after the card, which does not wait for them.
+  the keys as buttons, each part apart. The plain words come from a small model without tools (`explain::explain`, asked as `Config::small_models` says: `[memory] llm_command`, its fallback, then each other agent that is turned on, until one answers, all within a minute, of which one that hangs takes at most half of what is left; never an agent that is turned off), in every mode, a few seconds after the card, which does not wait for them.
   The model gets the command and the folder, without secrets, and decides nothing. Without an answer the card stands
   without them. In a small window they give way before the reason and the command. How many rows are hidden always shows; `enter` shows the whole question, which takes the same keys. It is answered with `1` once, `2` until the crew ends (not in Auto), `3`
   no with a reason. A digit or a click counts only on an empty line, when the card has been in sight for 300 ms and

@@ -153,10 +153,17 @@ fn a_new_session_keeps_the_helpers_it_was_made_with() {
     let helps = |crew: &Crew| db::definition(&crew.store.conn, &crew.session).unwrap().roles.contains_key("agy");
     crew.restore();
     assert!(!helps(&crew));
+    // Codex is turned off before anything was said.
+    turned_on(&crew, &["claude", "agy"]);
+    crew.restore();
+    assert_eq!(agents_of(&crew), [AgentKind::Claude, AgentKind::Agy]);
+    turned_on(&crew, &["claude", "codex", "agy"]);
+    crew.restore();
+    assert_eq!(agents_of(&crew), [AgentKind::Claude, AgentKind::Agy], "one that helps is enough");
     crew.agents.turn(COORDINATOR, [done("one")]);
     crew.say("one");
     crew.restore();
-    assert!(helps(&crew), "a later start looks again");
+    assert_eq!(agents_of(&crew), [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy], "a later start looks again");
 }
 
 fn crew_again() -> Command { Command::Become { name: "default".into(), def: Box::new(CrewDef::built_in()) } }

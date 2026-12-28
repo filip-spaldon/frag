@@ -369,14 +369,15 @@ impl std::error::Error for AllCommandsFailed {
 }
 
 /// Asks a small question of frag's own: the small models in turn (`Config::small_models`), locked down as in `run_prompt`, until one
-/// answers. All of them together have this long.
+/// answers. All of them together have this long: one that hangs takes at most half of what is left, unless it is the last one.
 pub fn run_small(paths: &Paths, cfg: &Config, prompt: &str, timeout: Duration, cancel: &AtomicBool) -> Result<String> {
     let dir = paths.data_dir.join("summaries");
     std::fs::create_dir_all(&dir)?;
     let end = Instant::now() + timeout;
     let mut failed = None;
-    for command in cfg.small_models() {
-        let left = end.saturating_duration_since(Instant::now());
+    let mut commands = cfg.small_models().into_iter().peekable();
+    while let Some(command) = commands.next() {
+        let left = end.saturating_duration_since(Instant::now()) / if commands.peek().is_some() { 2 } else { 1 };
         if left.is_zero() { break; }
         // A test names its own program by its path.
         #[cfg(test)]
@@ -668,6 +669,10 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"It del
         assert_eq!(ask(&cfg).unwrap(), "It builds.");
         let told = |name: &str| std::fs::read_to_string(home.path().join(format!("{name}.told"))).unwrap();
         assert!(told("my-first").contains("--strict-mcp-config") && told("my-second").contains("read-only"));
+        // One that hangs leaves time for the next.
+        let hangs = program("my-first", "exec sleep 60");
+        assert_eq!(run_small(&paths, &cfg, "what does it do", Duration::from_secs(4), &AtomicBool::new(false)).unwrap(), "It builds.", "{hangs}");
+        program("my-first", "echo 'no quota' >&2; exit 1");
         cfg.frag.agents.pop();
         assert!(ask(&cfg).unwrap_err().to_string().contains("no quota"));
         cfg.frag.agents.clear();

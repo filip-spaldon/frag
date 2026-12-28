@@ -454,8 +454,6 @@ impl Runner {
 
     /// The helpers of Solo are the agents that are turned on now: since the session last ran others may have come or gone.
     pub(super) fn take_helpers(&mut self, cfg: &Config) -> Result<()> {
-        // Whoever made the session has just chosen them, and left out an agent nobody is signed in to.
-        if db::events(&self.store.conn, &self.session, 0)?.is_empty() { return Ok(()); }
         // A table that cannot be read changes nothing. Settings say what is wrong with it.
         let Some(now) = CrewDef::solo(cfg).ok().filter(|_| self.def.solo) else { return Ok(()) };
         let now = now.led_by(self.def.roles[COORDINATOR].agent);
@@ -463,7 +461,9 @@ impl Runner {
         let now: BTreeMap<&String, &RoleDef> = now.helpers().filter(|(name, _)| cfg.enabled_agents().iter().any(|agent| agent.as_str() == *name)).collect();
         if now.is_empty() { return Ok(()); }
         self.runtime.next_roles.retain(|name, role| name == COORDINATOR || role.as_ref().is_none_or(|role| cfg.agent_enabled(role.agent)));
-        for (name, role) in &now { if !self.def.roles.contains_key(*name) { self.change_role(name, Some((*role).clone()))?; } }
+        // Whoever made the session has just chosen them, and left out an agent nobody is signed in to: one that is still here is enough.
+        let chosen = db::events(&self.store.conn, &self.session, 0)?.is_empty() && now.keys().any(|name| self.def.roles.contains_key(*name));
+        if !chosen { for (name, role) in &now { if !self.def.roles.contains_key(*name) { self.change_role(name, Some((*role).clone()))?; } } }
         let gone: Vec<String> = self.def.roles.keys().filter(|name| *name != COORDINATOR && !now.contains_key(name)).cloned().collect();
         gone.iter().try_for_each(|name| self.change_role(name, None))
     }

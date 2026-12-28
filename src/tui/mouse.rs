@@ -162,12 +162,13 @@ pub(super) fn hover(buffer: &mut Buffer, mouse: &Mouse) {
             for row in hit.rect.intersection(buffer.area).rows() {
                 let blank = |cell: &ratatui::buffer::Cell| cell.symbol().trim().is_empty();
                 let filled = |cell: &ratatui::buffer::Cell| cell.modifier.contains(Modifier::REVERSED);
-                // The line goes on below the spaces between the words, but not beside them, nor beside a button.
-                let Some(last) = row.columns().map(|at| at.x).rfind(|&x| !blank(&buffer[(x, row.y)])) else { continue };
+                // The line goes on below the spaces between the words, but not beside them, nor beside a button. A button changes with its spaces.
+                let whole = |cell: &ratatui::buffer::Cell| filled(cell) && theme::colored();
+                let Some(last) = row.columns().map(|at| at.x).rfind(|&x| !blank(&buffer[(x, row.y)]) || whole(&buffer[(x, row.y)])) else { continue };
                 let mut begun = false;
                 for x in row.x..=last {
                     let cell = &mut buffer[(x, row.y)];
-                    if blank(cell) && (!begun || filled(cell)) { continue; }
+                    if blank(cell) && !whole(cell) && (!begun || filled(cell)) { continue; }
                     begun = !filled(cell);
                     cell.set_style(if begun { theme::hover() } else { theme::hover_button() });
                 }

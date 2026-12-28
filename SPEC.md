@@ -1584,7 +1584,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   runs in the process that job would be started on, and no question, quota or pause holds the job. Such a job is not sent for
   10 s, so that Claude can begin itself. When an agent has begun a turn, or said how a command or task ended, before it got
   frag's next text, that comes first: frag's turn ends as `unsent`, goes back to the queue with the same text and is sent
-  after it, in the same process. Stop marks its message as not sent. A turn Claude began for a task is never the Coordinator's answer to the user, also
+  after it, in the same process. Stop marks its message as not sent. A turn an agent began for a task is never the Coordinator's answer to the user
+  (in Solo it is one: the user talks with the agent itself, which may have promised to tell), also
   when the user's own turn then fails: its words are progress text, and the failure is shown. A turn an agent began itself that
   breaks off has no answer either. One that begins in a paused crew is interrupted.
 - **Nothing the Coordinator was given is lost.** A turn of the user's that fails before its agent did or said anything, for example because the agent

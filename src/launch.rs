@@ -39,12 +39,15 @@ pub fn role_env(command: &mut std::process::Command) {
 
 /// Over SSH Agy reads its sign-in from a file and else from the desktop's keyring, so that somebody signed in at the
 /// computer is signed out on the phone. Where the keyring runs, every Agy of frag uses that.
-pub fn agy_sign_in(command: &mut std::process::Command) {
+/// True there: then it finds its sign-in from any home folder.
+pub fn agy_sign_in(command: &mut std::process::Command) -> bool {
     use std::os::unix::fs::FileTypeExt;
     let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
     let keyring = set("XDG_RUNTIME_DIR").map(|dir| Path::new(&dir).join("keyring/control"));
     let runs = keyring.and_then(|socket| socket.symlink_metadata().ok()).is_some_and(|found| found.file_type().is_socket());
-    agy_sign_in_with(command, runs && set("DBUS_SESSION_BUS_ADDRESS").is_some());
+    let keyring = runs && set("DBUS_SESSION_BUS_ADDRESS").is_some();
+    agy_sign_in_with(command, keyring);
+    keyring
 }
 
 fn agy_sign_in_with(command: &mut std::process::Command, keyring: bool) {

@@ -295,6 +295,7 @@ pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
     let paths = Paths::from_env()?;
     let cfg = Config::load(&paths)?;
     let binary = &cfg.agent(role.def.agent).binary;
+    ensure!(cfg.is_installed(&paths, role.def.agent), "{} is not installed on this computer: no program `{binary}`", role.def.agent.name());
     let (mut command, servers) = crate::adapters::role_command(binary, &role)?;
     process::supervise(&mut command, &paths, role.session)?;
     match role.def.agent {

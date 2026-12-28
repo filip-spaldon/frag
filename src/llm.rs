@@ -51,10 +51,13 @@ fn label_of(cmd: &[String]) -> String {
 const CODEX_OFF: [&str; 10] =
     ["shell_tool", "unified_exec", "apps", "plugins", "hooks", "memories", "browser_use", "computer_use", "image_generation", "view_image"];
 
+/// The actions of Agy, each denied to the runner.
+const AGY_OFF: [&str; 8] = ["command", "read_file", "write_file", "edit_file", "read_url", "execute_url", "mcp", "unsandboxed"];
+
 /// Flags that keep the runner from acting on untrusted prompt input.
 /// Claude runs without tools, MCP servers, skills, hooks and plugins, and Codex runs in a
-/// read-only sandbox without the user's config, its shell and connectors, and web search. A
-/// flag the configured command already sets is left to it.
+/// read-only sandbox without the user's config, its shell and connectors, and web search. Agy only plans, in
+/// its sandbox, and every action is denied. A flag the configured command already sets is left to it.
 fn lockdown(base: &str, rest: &[String]) -> Vec<String> {
     let has = |f: &str| rest.iter().any(|a| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')));
     let mut out: Vec<String> = Vec::new();
@@ -95,9 +98,41 @@ fn lockdown(base: &str, rest: &[String]) -> Vec<String> {
                 add(&["-c", r#"web_search="disabled""#]);
             }
         }
+        "agy" => {
+            if !has("--settings") {
+                let deny: Vec<String> = AGY_OFF.iter().map(|action| format!("{action}(*)")).collect();
+                add(&["--settings", &serde_json::json!({"permissions": {"allow": [], "deny": deny}}).to_string()]);
+            }
+            if !has("--mode") {
+                add(&["--mode", "plan"]);
+            }
+            for f in ["--sandbox", "--disable-slash-commands", "--no-server"] {
+                if !has(f) {
+                    add(&[f]);
+                }
+            }
+            // The prompt comes over stdin: everybody can read a command line.
+            add(&["--input-format", "stream-json", "--output-format", "stream-json", "-p="]);
+        }
         _ => {}
     }
     out
+}
+
+/// A home folder of its own for one run, gone with it.
+struct Home(std::path::PathBuf);
+
+impl Home {
+    fn new(dir: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let home = dir.join(format!("home-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&home)?;
+        Ok(Self(home))
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
 /// One stdout record at most; the rest of a longer line is dropped.
@@ -163,7 +198,9 @@ fn run_command(
     c.args(rest);
     let base = Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or("");
     c.args(lockdown(base, rest));
-    if base == "agy" { crate::launch::agy_sign_in(&mut c); }
+    // Agy keeps every conversation in its home. Where it finds its sign-in without that, it gets another one.
+    let home = if base == "agy" && crate::launch::agy_sign_in(&mut c) { Some(Home::new(dir)?) } else { None };
+    if let Some(home) = &home { c.env("HOME", &home.0); }
     let mut stream =
         rest.iter().any(|a| a == "--output-format=stream-json") || rest.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json");
     if base == "claude" && !rest.iter().any(|a| a.starts_with("--output-format")) {
@@ -178,7 +215,9 @@ fn run_command(
         libc::kill(-group, libc::SIGKILL);
     };
     let mut stdin = child.stdin.take().unwrap();
-    let p = prompt.to_string();
+    let agy = base == "agy";
+    stream |= agy;
+    let p = if agy { format!("{}\n", serde_json::json!({"event": "user", "message": {"content": prompt}})) } else { prompt.to_string() };
     // The writer and the readers are not joined: a process that left the group could keep a
     // pipe open; they end when the pipes close.
     std::thread::spawn(move || {
@@ -214,6 +253,18 @@ fn run_command(
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(&line) else { return };
+        if agy {
+            let word = |at: &str| v.pointer(at).and_then(Value::as_str).unwrap_or_default();
+            match word("/event") {
+                "step_update" if word("/step_update/step_type") == "agent_response" && text.len() < MAX_TEXT => text.push_str(word("/step_update/text_delta")),
+                "result" => {
+                    let failed = word("/result/status") != "SUCCESS";
+                    result = Some((word(if failed { "/result/error" } else { "/result/response" }).to_string(), failed));
+                }
+                _ => {}
+            }
+            return;
+        }
         match v.get("type").and_then(Value::as_str) {
             Some("stream_event") => {
                 let d = v.pointer("/event/delta");
@@ -396,6 +447,32 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"T
         let err = r#"cat >/dev/null; printf '%s\n' '{"type":"result","is_error":true,"result":"usage limit reached"}'"#;
         let e = run(&["sh", "-c", err, "sh", "--output-format", "stream-json"], Duration::from_secs(5), &no, &mut seen).unwrap_err();
         assert!(format!("{e:#}").contains("usage limit reached"), "{e:#}");
+    }
+
+    #[test]
+    fn agy_answers_from_another_home_and_may_do_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let agy = d.path().join("agy");
+        std::fs::write(&agy, r#"#!/bin/sh
+read -r line
+printf '%s\n' "$HOME" "$*" "$line" >"$0.told"
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"It "}}'
+[ -e "$0.fail" ] && printf '%s\n' '{"event":"result","result":{"status":"ERROR","response":"","error":"quota reached"}}' && exit 0
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"It deletes build.\n"}}'
+"#).unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ask = || run_command(&[agy.display().to_string(), "--effort".into(), "low".into()], "what does\n\"rm\" do", d.path(), Duration::from_secs(5), &AtomicBool::new(false), &mut |_, _| {});
+        assert_eq!(ask().unwrap(), "It deletes build.");
+        let told = std::fs::read_to_string(d.path().join("agy.told")).unwrap();
+        let (home, rest) = told.split_once('\n').unwrap();
+        let own = Path::new(home).starts_with(d.path());
+        assert!(own && !Path::new(home).exists() || Some(home) == std::env::var("HOME").ok().as_deref(), "{home}");
+        for part in ["--effort low", r#""deny":["command(*)","read_file(*)""#, "--mode plan", "--sandbox", "-p=\n", r#""content":"what does\n\"rm\" do""#] {
+            assert!(rest.contains(part), "{part}: {rest}");
+        }
+        std::fs::write(d.path().join("agy.fail"), "").unwrap();
+        assert!(format!("{:#}", ask().unwrap_err()).contains("quota reached"));
     }
 
     #[test]

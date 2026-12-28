@@ -3,8 +3,7 @@
 use super::report::{clip, flat};
 use crate::config::{Config, Paths};
 use crate::llm;
-use crate::model::AgentKind;
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -50,17 +49,12 @@ impl Drop for Asked {
 
 pub struct Explaining { pub card: i64, asked: Asked }
 
-/// The model of the memory, if that is one of Claude, else Haiku. No other agent stands in for it, and who has turned Claude off
-/// gets no explanation.
-pub fn asks_claude(paths: &Paths) -> Ask {
+/// The small model of the memory, or of an agent that is turned on (`Config::small_model`).
+pub fn asks(paths: &Paths) -> Ask {
     let paths = paths.clone();
     Arc::new(move |prompt, cancel| {
         let cfg = Config::load(&paths)?;
-        ensure!(cfg.enabled_agents().contains(&AgentKind::Claude), "Claude is turned off");
-        let own = &cfg.memory.llm_command;
-        let claude = own.first().is_some_and(|program| Path::new(program).file_name().is_some_and(|name| name == "claude"));
-        let command = if claude { own.clone() } else { ["claude", "-p", "--model", "haiku"].map(String::from).to_vec() };
-        llm::run_once(&paths, &command, prompt, TIMEOUT, cancel)
+        llm::run_once(&paths, &cfg.small_model().context(Config::NO_AGENT)?, prompt, TIMEOUT, cancel)
     })
 }
 

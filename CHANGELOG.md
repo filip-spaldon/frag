@@ -14,6 +14,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   The dialog has a field to a row and choices side by side, for keys and the mouse. Its folder is searched as with fzf-tab: a few letters find
   a folder of an earlier session or one below the typed path, and a folder that is not there is offered as a new one.
   `frag open [session] --agent claude|codex|agy` does the same from the shell.
+- **Any one agent is enough.** The built-in crew, the small models behind cards, names and memory, and Solo use the agents you have. A preset with an agent that is not
+  here starts with another one in its roles, and the dialog says which. An agent nobody is signed in to is marked, and frag does not choose it by itself.
 - **Agents keep working after frag closes.** `ctrl+]` (`[keys] detach`) returns to the list, `enter` switches back, `x`
   stops an agent, `q` closes only the list and says what goes on. The column State of the list says `works`, `needs you`, `idle`,
   `done` or `open` (in another window). The New session dialog shows the cursor only in the field that takes the keys. An agent that only rests starts again when it has to get news or a

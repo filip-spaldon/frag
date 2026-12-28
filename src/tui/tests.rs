@@ -6315,3 +6315,51 @@ fn a_crew_that_does_not_stop_leaves_crews_on() {
     let _ = stubborn.kill();
     let _ = stubborn.wait();
 }
+
+#[test]
+fn an_agent_without_a_sign_in_is_marked_and_not_chosen() {
+    let mut f = fx();
+    let fake = live_fixture(&mut f);
+    f.app.ctx.cfg.frag.agents = AgentKind::ALL.map(|agent| agent.as_str().to_owned()).to_vec();
+    fake.set(AgentKind::Claude, Err("not signed in (run `claude auth login`)"));
+    fake.set(AgentKind::Agy, Err("HTTP 500"));
+    f.app.dialog = Some(Dialog::Usage(Box::new(crate::tui::app::UsageForm::new(&f.app.ctx))));
+    settle_live(&mut f.app, 1_000_000);
+    f.app.dialog = None;
+    f.app.on_key(ch('n'));
+    assert_eq!(opener(&f.app), "Codex", "the first one somebody is signed in to");
+    open_in(&mut f.app, "Solo");
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("can call Agy") && !out.contains("can call Claude"), "{out}");
+    open_in(&mut f.app, "Crew");
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Codex coordinator, executor, planner, tester · Agy reviewer"), "{out}");
+    // The user can choose it, and it asks for the sign-in itself.
+    open_in(&mut f.app, "Claude");
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("not signed in: Claude asks you to · new session"), "{out}");
+    f.app.on_key(code(KeyCode::Esc));
+    // Signed in meanwhile: the list asks again after a minute.
+    fake.set(AgentKind::Claude, Ok(0.1));
+    settle_live(&mut f.app, 1_030_000);
+    assert!(f.app.live.signed_out(AgentKind::Claude));
+    settle_live(&mut f.app, 1_061_000);
+    f.app.on_key(ch('n'));
+    let Some(Dialog::Open(form)) = &f.app.dialog else { panic!() };
+    assert_eq!(form.here.usable, AgentKind::ALL);
+}
+
+#[test]
+fn without_any_agent_the_list_says_what_to_do() {
+    let mut f = fx();
+    f.app.ctx.cfg.frag.agents.clear();
+    f.app.ctx.store.conn.execute("DELETE FROM sessions", []).unwrap();
+    f.app.reload();
+    for (w, h) in [(120, 30), (60, 16), (50, 30), (160, 8)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("No agent is here yet"), "{out}");
+        if h > 8 { assert!(out.contains("Claude Code") && out.contains("codex login") && out.contains("One is enough"), "{out}"); }
+    }
+    f.app.on_key(ch('n'));
+    assert!(render(&mut f.app, 120, 30).contains("no agent is here: install"));
+}

@@ -28,6 +28,8 @@ const EXPIRE_MS: i64 = 2 * INTERVAL_MS;
 const QUOTA_INTERVAL_MS: i64 = 5 * 60_000;
 /// Longest wait a `Retry-After` can ask for, and the life of a window without a reset time.
 const QUOTA_MAX_MS: i64 = 30 * 60_000;
+/// Where nobody is signed in no service is asked, and the user can sign in any time.
+const SIGN_IN_MS: i64 = 60_000;
 
 /// One model an agent offers now.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -223,6 +225,7 @@ impl QuotaSlot {
                 self.failures += 1;
                 self.next = now + match error.retry_after_secs {
                     Some(seconds) => seconds.saturating_mul(1000).clamp(QUOTA_INTERVAL_MS, QUOTA_MAX_MS),
+                    None if error.reason.starts_with("not signed in") => SIGN_IN_MS,
                     None => QUOTA_INTERVAL_MS * i64::from(self.failures.min(3)),
                 };
                 if error.retry_after_secs.is_some() { self.hold = self.next; }
@@ -315,6 +318,9 @@ impl Live {
         }
         State::Ready(current, quota.fetched_at_ms)
     }
+
+    /// Whether the agent said that nobody is signed in to it.
+    pub fn signed_out(&self, agent: AgentKind) -> bool { self.quotas[&agent].error.as_deref().is_some_and(usage::signed_out) }
 
     /// How old the value of a window is: `now`, `40s`, `4m`.
     pub fn window_age(&self, agent: AgentKind) -> String {

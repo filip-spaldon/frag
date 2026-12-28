@@ -188,6 +188,12 @@ pub struct Config {
     /// `config.toml` still has the `[crew]` table of earlier versions.
     #[serde(skip)]
     old_crew: bool,
+    /// Agents that `[frag] agents` names and whose program is not here. None of them runs.
+    #[serde(skip)]
+    missing: Vec<AgentKind>,
+    /// `[frag] agents` is not set: the list holds what is installed.
+    #[serde(skip)]
+    found: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -814,6 +820,7 @@ impl Config {
         if fs::metadata(&file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             let mut cfg = Config::default();
             cfg.find_agents(paths);
+            cfg.find_small_models([false; 2]);
             return Ok(cfg);
         }
         let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
@@ -821,15 +828,17 @@ impl Config {
         let table: toml::Table = toml::from_str(&text).with_context(parse_context)?;
         let mut cfg: Config = toml::from_str(&text).with_context(parse_context)?;
         let memory = table.get("memory").and_then(toml::Value::as_table);
+        let mut own = LEGACY_MEMORY_COMMAND_KEYS.map(|(_, new)| memory.is_some_and(|m| m.contains_key(new)));
         if let Some(transfer) = table.get("transfer").and_then(toml::Value::as_table) {
-            for ((old, new), command) in LEGACY_MEMORY_COMMAND_KEYS.into_iter().zip([
+            for (((old, _), command), own) in LEGACY_MEMORY_COMMAND_KEYS.into_iter().zip([
                 &mut cfg.memory.llm_command,
                 &mut cfg.memory.llm_fallback_command,
-            ]) {
-                if !memory.is_some_and(|m| m.contains_key(new)) && let Some(value) = transfer.get(old) {
+            ]).zip(&mut own) {
+                if !*own && let Some(value) = transfer.get(old) {
                     *command = value.clone().try_into().with_context(|| {
                         format!("parsing [transfer] {old} in {}", file.display())
                     })?;
+                    *own = true;
                 }
             }
         }
@@ -841,8 +850,55 @@ impl Config {
         fill_agent(&mut cfg.agents.agy, &defaults.agy, &table, "agy");
         if table.get("frag").and_then(|frag| frag.get("agents")).is_none() {
             cfg.find_agents(paths);
+        } else {
+            cfg.find_missing(paths);
         }
+        cfg.find_small_models(own);
         Ok(cfg)
+    }
+
+    /// What to say where a session needs an agent and there is none.
+    pub const NO_AGENT: &str = "no agent is here: install Claude Code, Codex or Antigravity (agy), or name it in [frag] agents of config.toml";
+
+    /// The user's own list can name an agent that is not on this computer.
+    fn find_missing(&mut self, paths: &Paths) {
+        let named = self.enabled_agents();
+        self.missing = named.into_iter().filter(|&agent| !self.is_installed(paths, agent)).collect();
+    }
+
+    /// Whether the program of an agent is there.
+    pub fn is_installed(&self, paths: &Paths, agent: AgentKind) -> bool {
+        paths.programs.as_ref().is_none_or(|path| installed(&self.agent(agent).binary, path))
+    }
+
+    /// The commands for small questions that `[memory]` does not set: those of the first two agents that are turned on.
+    fn find_small_models(&mut self, own: [bool; 2]) {
+        let mut small: std::collections::VecDeque<_> = self.enabled_agents().into_iter().map(|agent| self.small_command(agent)).collect();
+        if !own[0] { self.memory.llm_command = small.pop_front().unwrap_or_default(); }
+        if !own[1] {
+            let program = |command: &[String]| command.first().and_then(|program| Some(Path::new(program).file_name()?.to_owned()));
+            let first = program(&self.memory.llm_command);
+            self.memory.llm_fallback_command = small.into_iter().find(|command| program(command) != first).unwrap_or_default();
+        }
+    }
+
+    /// How an agent answers one small question at a low price. `llm::run_command` takes its tools away.
+    fn small_command(&self, agent: AgentKind) -> Vec<String> {
+        let words: &[&str] = match agent {
+            AgentKind::Claude => &["-p", "--model", "haiku"],
+            AgentKind::Codex => &["exec", "--ephemeral", "--skip-git-repo-check", "-c", "model_reasoning_effort=\"low\""],
+            AgentKind::Agy => &["--effort", "low"],
+        };
+        std::iter::once(self.agent(agent).binary.as_str()).chain(words.iter().copied()).map(String::from).collect()
+    }
+
+    /// The command for a small question of frag's own: that of the memory, if its agent is not turned off, else that of the first
+    /// agent that is turned on.
+    pub fn small_model(&self) -> Option<Vec<String>> {
+        let off = |command: &[String]| Path::new(&command[0]).file_name().and_then(|name| AgentKind::parse(name.to_str()?))
+            .is_some_and(|agent| !self.agent_enabled(agent));
+        [&self.memory.llm_command, &self.memory.llm_fallback_command].into_iter().find(|command| !command.is_empty() && !off(command)).cloned()
+            .or_else(|| self.enabled_agents().first().map(|&agent| self.small_command(agent)))
     }
 
     /// Without `[frag] agents` frag offers every agent whose program is installed.
@@ -850,6 +906,7 @@ impl Config {
         let Some(path) = &paths.programs else { return };
         self.frag.agents = AgentKind::ALL.into_iter().filter(|&agent| installed(&self.agent(agent).binary, path))
             .map(|agent| agent.as_str().to_string()).collect();
+        self.found = true;
     }
 
     /// What to tell the user once about `config.toml`.
@@ -905,9 +962,14 @@ impl Config {
         }
     }
 
-    /// Whether frag runs this agent (`[frag] agents`).
+    /// Whether frag runs this agent (`[frag] agents`), and its program is there.
     pub fn agent_enabled(&self, kind: AgentKind) -> bool {
-        self.frag.agents.iter().any(|a| a == kind.as_str())
+        self.frag.agents.iter().any(|a| a == kind.as_str()) && !self.missing.contains(&kind)
+    }
+
+    /// Why frag does not run an agent, behind its name.
+    pub fn why_off(&self, kind: AgentKind) -> &'static str {
+        if self.missing.contains(&kind) || !self.frag.agents.iter().any(|a| a == kind.as_str()) && self.found { "is not installed" } else { "is turned off" }
     }
 
     pub fn enabled_agents(&self) -> Vec<AgentKind> {
@@ -1039,7 +1101,7 @@ pub fn save_solo(paths: &Paths, solo: &CrewDef, original: &CrewDef) -> Result<()
     edit_config(paths, |doc| {
         let mut cfg: Config = toml::from_str(&doc.to_string())?;
         // As `Config::load` does.
-        if doc.get("frag").and_then(|frag| frag.get("agents")).is_none() { cfg.find_agents(paths); }
+        if doc.get("frag").and_then(|frag| frag.get("agents")).is_none() { cfg.find_agents(paths); } else { cfg.find_missing(paths); }
         anyhow::ensure!(CrewDef::solo(&cfg)? == *original, "config.toml changed [solo] meanwhile; esc and open it again");
         let table = doc.entry(SOLO).or_insert_with(toml_edit::table).as_table_like_mut().context("solo is not a table")?;
         let write = |table: &mut dyn toml_edit::TableLike, role: &RoleDef| {
@@ -1456,10 +1518,39 @@ mod tests {
         write(format!("[frag]\nmouse = false\n[agents.codex]\nbinary = '{}'\n[workspaces]\nactive = 'eng'\n[skills.caveman]\nagents = ['codex']\n",
             bin.join("claude").display()));
         assert_eq!(offered(), AgentKind::ALL);
-        for (list, agents) in [("['codex']", vec![AgentKind::Codex]), ("[]", vec![])] {
+        for (list, agents) in [("['claude']", vec![AgentKind::Claude]), ("['claude', 'codex']", vec![AgentKind::Claude]), ("[]", vec![])] {
             write(format!("[frag]\nagents = {list}\n"));
-            assert_eq!(offered(), agents, "the user's own list stays");
+            assert_eq!(offered(), agents, "the user's own list, as far as it is there");
         }
+        write("[frag]\nagents = ['claude', 'codex']\n".into());
+        let cfg = Config::load(&paths).unwrap();
+        assert_eq!([AgentKind::Codex, AgentKind::Agy].map(|agent| cfg.why_off(agent)), ["is not installed", "is turned off"]);
+        write(String::new());
+        assert_eq!(Config::load(&paths).unwrap().why_off(AgentKind::Codex), "is not installed");
+    }
+
+    #[test]
+    fn small_questions_go_to_an_agent_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let load = |text: &str| {
+            fs::write(paths.config_dir.join("config.toml"), text).unwrap();
+            Config::load(&paths).unwrap()
+        };
+        let programs = |cfg: &Config| [&cfg.memory.llm_command, &cfg.memory.llm_fallback_command].map(|command| command.first().cloned().unwrap_or_default());
+        for (agents, first, second) in [("'claude', 'codex', 'agy'", "claude", "codex"), ("'codex', 'agy'", "codex", "agy"), ("'agy'", "agy", ""), ("", "", "")] {
+            let cfg = load(&format!("[frag]\nagents = [{agents}]\n"));
+            assert_eq!(programs(&cfg), [first, second], "{agents}");
+            assert_eq!(cfg.small_model().map(|command| command[0].clone()).unwrap_or_default(), first);
+        }
+        // What the user wrote stays. Only an agent that is turned off is not asked for frag's own questions.
+        let cfg = load("[frag]\nagents = ['codex']\n[memory]\nllm_command = ['claude', '-p']\n");
+        assert_eq!((programs(&cfg), cfg.small_model().unwrap()[0].as_str()), (["claude".into(), "codex".into()], "codex"));
+        let cfg = load("[frag]\nagents = ['claude']\n[memory]\nllm_command = ['ollama', 'run', 'x']\n");
+        assert_eq!((programs(&cfg), cfg.small_model().unwrap()[0].as_str()), (["ollama".into(), "claude".into()], "ollama"));
+        let cfg = load("[frag]\nagents = ['codex']\n[memory]\nllm_command = []\nllm_fallback_command = []\n");
+        assert_eq!((programs(&cfg), cfg.small_model().unwrap()[0].as_str()), ([String::new(), String::new()], "codex"));
     }
 
     #[test]

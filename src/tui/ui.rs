@@ -603,7 +603,16 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         (true, true) => block.title(edge(range).right_aligned()),
     };
     f.render_widget(block, area);
-    if n == 0 && inner.height > 0 {
+    if n == 0 && inner.height > 0 && app.ctx.cfg.enabled_agents().is_empty() {
+        let mut lines = vec![Line::raw("No agent is here yet. Install at least one, sign in to it, then start frag again:"), Line::default()];
+        lines.extend(AgentKind::ALL.map(|agent| Line::from(vec![Span::styled(format!("  {:<19}", agent.product()), theme::agent(agent)),
+            Span::styled("sign in: ", theme::dim()), Span::raw(agent.sign_in())])));
+        lines.extend([Line::default(), Line::styled("One is enough. If it is installed, look at [frag] agents in config.toml.", theme::dim())]);
+        let lines: Vec<Line> = lines.into_iter().flat_map(|line| wrap_line(&line, usize::from(inner.width).max(1))).collect();
+        // The columns above the rows mean nothing here.
+        f.render_widget(Clear, inner);
+        f.render_widget(Paragraph::new(lines), inner);
+    } else if n == 0 && inner.height > 0 {
         let y = inner.y + 3.min(inner.height - 1);
         let mut l = vec![Span::raw("No sessions in this view.   ")];
         l.extend(hints(&[("tab", "Other views"), ("f", "Filter")]));

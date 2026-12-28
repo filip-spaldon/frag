@@ -728,8 +728,8 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
   or is on its way goes on in its order.
 - A question of a role is a card above the line: who wants what, then in one short English sentence what the command does, then dim at most two rows of the command and of the reason, then
-  the keys as buttons, each part apart. The plain words come from a small model without tools (`explain::explain`: `[memory] llm_command` if that is Claude, else `claude -p --model haiku`), in every mode, a few seconds after the card, which does not wait for them.
-  The model gets the command and the folder, without secrets, and decides nothing. Without an answer, or with Claude turned off, the card stands
+  the keys as buttons, each part apart. The plain words come from a small model without tools (`explain::explain`, asked as `Config::small_model` says: `[memory] llm_command`, else its fallback, else the first agent that is turned on; never an agent that is turned off), in every mode, a few seconds after the card, which does not wait for them.
+  The model gets the command and the folder, without secrets, and decides nothing. Without an answer the card stands
   without them. In a small window they give way before the reason and the command. How many rows are hidden always shows; `enter` shows the whole question, which takes the same keys. It is answered with `1` once, `2` until the crew ends (not in Auto), `3`
   no with a reason. A digit or a click counts only on an empty line, when the card has been in sight for 300 ms and
   when it came alone: other keys within 30 ms, or a text within 100 ms before it, make it text of the line. So a line pasted as keys, as a phone does it, answers nothing.
@@ -1072,6 +1072,9 @@ Setup registers frag once in the active home of each enabled agent. It adds only
 - **Left alone**: a skill folder or link of the user's own, and rules files. Setup names each agent
   whose rules file does not lead to `~/.agents/AGENTS.md` and shows the command that links it (for Agy
   in its global folder, `~/.gemini/config/AGENTS.md`). An agent whose home does not exist is skipped.
+- **Any one agent is enough.** Without any, the empty list names the three and how to sign in to each. An agent that says nobody is signed in to it (`claude auth status`, `codex login status`,
+  `agy login --status`, asked when it gives no quota) is dim in the open dialog, which says so; frag chooses it neither for a new session nor for Solo or a role by itself, as long as
+  there is another one. The user can: its window asks for the sign-in. frag asks again every minute while it runs. Signed in by the key of an API is signed in.
 - **TUI**: the dialog opens on the first start if there is something to set up, once per store
   (`meta.setup_offered`), and from Settings → Config. `y` writes, `esc` closes. `frag doctor` shows
   which agents are set up.
@@ -1160,8 +1163,9 @@ agent hooks (N1):
   used only by `frag memory capture --llm`, for sessions with at least `min_llm_turns` (default 4), and by
   `frag memory consolidate --llm`. Extraction and consolidation try `memory.llm_command` first and
   `memory.llm_fallback_command` if it fails. An empty command is skipped. The runner uses the agents'
-  active homes, bounded output and a timeout. By default it runs Claude and Codex
-  without agent tools, user MCP servers or session persistence.
+  active homes, bounded output and a timeout. Where a key is not set, the two commands are those of the first two agents that are turned on: `claude -p --model haiku`,
+  `codex exec --ephemeral` and `agy`, the last two with low effort. They run without agent tools and user MCP servers, and Claude and Codex keep no session.
+  Agy always keeps one: where it finds its sign-in in the keyring of the desktop it runs in an empty home folder that goes with the answer, else the conversation stays in its own home and out of frag's list.
   `frag memory consolidate` deduplicates or LLM-promotes active episodes into curated notes. Episodes go whole into as many prompts as
   they need, and only those of an answered prompt are archived. The model may supersede only a note it was shown, by its id, in its own project or global.
   `frag memory sweep` evaluates decay/expiry in dry-run mode by default
@@ -1402,7 +1406,10 @@ role without `write`). Unknown keys are errors. A crew needs the role `coordinat
 `after_changes` with `write` is refused (it could loop); `subagents = false` works only for Claude.
 Without a `[crews.default]` table the built-in crew `default` applies: coordinator (Claude), planner
 (Claude, read), executor (Codex, write), tester (Claude, tests, after changes) and reviewer (Agy,
-read, after changes). The `[crew]` table of earlier versions is ignored; the TUI says so at start.
+read, after changes). If one of the three is not there, its roles go to another one (`CrewDef::built_in_for`), so that who changes files and who reviews them
+are two agents as long as there are two. A crew of the user's own keeps its agents in the file; where one of them is not there, a new crew starts with another one in its
+roles, with that one's default model and effort (`CrewDef::standing_in`: for a role that writes the Coordinator's, for the others an agent that changes no files if there is one). The dialog
+and `frag crew new` say which roles go to whom, and why. A role of a crew that exists already and whose agent is gone fails with that reason; `/roles` gives it another one. The `[crew]` table of earlier versions is ignored; the TUI says so at start.
 
 Role drivers (`src/crew/driver/`) run Claude stream JSON, Codex app-server or Agy ACP in the
 project directory. They report structured permission requests to the runner, including unknown
@@ -2130,7 +2137,7 @@ binary, installed with `cargo install --path .` first and a PKGBUILD later.
 ```toml
 # ~/.config/frag/config.toml
 # [frag]
-# agents = ["claude", "codex", "agy"]   # without this key: every one whose program is installed
+# agents = ["claude", "codex", "agy"]   # without this key: every one whose program is installed; one that is not here never runs
 # crew = true                           # false: no crews
 # [btw]                                 # without it: the Coordinator's agent
 # agent = "claude"
@@ -2154,8 +2161,9 @@ purge_after_days = 30
 [memory]
 auto_capture = true
 llm_extract = "auto"          # auto | manual | off: only auto lets the memory pass of a crew run
+# Without these keys: the small models of the first two agents that are turned on.
 llm_command = ["claude", "-p", "--model", "haiku"]
-llm_fallback_command = ["codex", "exec", "--ephemeral", "--skip-git-repo-check"]
+llm_fallback_command = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "-c", "model_reasoning_effort=\"low\""]
 min_turns = 2
 min_llm_turns = 4
 half_life_days = 45.0

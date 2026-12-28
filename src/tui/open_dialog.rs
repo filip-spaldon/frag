@@ -8,7 +8,7 @@ use super::input::Input;
 use super::theme::{self, accent, bold, dim, plain};
 use super::ui;
 use crate::crew::db::Command as CrewCommand;
-use crate::crew::def::{COORDINATOR, CrewDef, Mode, SOLO};
+use crate::crew::def::{COORDINATOR, CrewDef, Mode, SOLO, stand_ins};
 use crate::model::{AgentKind, now_ms};
 use crate::running::{self, Place, Running};
 use crate::cli::Ctx;
@@ -83,6 +83,8 @@ pub struct CrewRow {
     pub mode: Mode,
     /// Which roles each agent plays in the chosen one, or why it cannot be read.
     roles: Vec<String>,
+    /// Which of them another agent takes, since their own is not here.
+    changed: Vec<String>,
     /// The session has a crew: its state, also that of Solo. `names` of a crew is then the one name.
     pub state: Option<&'static str>,
 }
@@ -108,6 +110,7 @@ pub struct OpenForm {
     /// A new agent gets a handoff.
     pub handoff: bool,
     pub rows: Vec<AgentRow>,
+    pub here: Here,
     pub crew: CrewRow,
     /// Crews are on: the row of the crew is there.
     pub crews: bool,
@@ -132,11 +135,31 @@ pub struct OpenForm {
     clicked: Option<Spot>,
 }
 
+/// Which agents can do something now.
+#[derive(Clone, Debug, Default)]
+pub struct Here {
+    pub usable: Vec<AgentKind>,
+    /// Turned on, but nobody is signed in to them.
+    signed_out: Vec<AgentKind>,
+}
+
+impl Here {
+    fn why(&self, cfg: &crate::config::Config, agent: AgentKind) -> &'static str {
+        if self.signed_out.contains(&agent) { "is not signed in" } else { cfg.why_off(agent) }
+    }
+
+    /// A crew as it starts here, and what is not as `config.toml` has it.
+    pub fn crew(&self, cfg: &crate::config::Config, name: &str) -> anyhow::Result<(CrewDef, Vec<String>)> {
+        let (def, changed) = CrewDef::load_for(cfg, name, &self.usable)?.standing_in(&self.usable);
+        Ok((def, stand_ins(&changed, |agent| self.why(cfg, agent))))
+    }
+}
+
 impl CrewRow {
-    fn take(&mut self, cfg: &crate::config::Config) {
-        (self.mode, self.roles) = match CrewDef::load(cfg, &self.names[self.at]) {
-            Ok(def) => (def.mode, roles_by_agent(&def)),
-            Err(error) => (Mode::default(), vec![format!("{error:#}")]),
+    fn take(&mut self, cfg: &crate::config::Config, here: &Here) {
+        (self.mode, self.roles, self.changed) = match here.crew(cfg, &self.names[self.at]) {
+            Ok((def, changed)) => (def.mode, roles_by_agent(&def), changed),
+            Err(error) => (Mode::default(), vec![format!("{error:#}")], Vec::new()),
         };
     }
 }
@@ -235,7 +258,7 @@ impl OpenForm {
             Focus::Lead => if let Ok(def) = &mut self.solo { *def = def.clone().led_by(self.rows[at].agent) },
             Focus::Preset => {
                 self.crew.at = at;
-                self.crew.take(cfg);
+                self.crew.take(cfg, &self.here);
             }
             Focus::Mode if self.on_solo() => if let Ok(def) = &mut self.solo { def.mode = Mode::ALL[at] },
             Focus::Mode => self.crew.mode = Mode::ALL[at],
@@ -534,7 +557,7 @@ impl App {
             })
         }).collect::<anyhow::Result<Vec<_>>>()?;
         self.read_running(session, &mut rows);
-        anyhow::ensure!(!rows.is_empty(), "no agent is installed, or [frag] agents in config.toml names none");
+        anyhow::ensure!(!rows.is_empty(), "{}", crate::config::Config::NO_AGENT);
         let last = match session {
             Some(sid) => self.agents.get(sid).and_then(|a| a.first().copied()),
             None => self.ctx.store.last_agent()?,
@@ -544,18 +567,20 @@ impl App {
         let preset = session.filter(|_| has == Some(false)).and_then(|sid| self.crew_names.get(sid));
         let mut crew = CrewRow {
             names: preset.map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: Mode::default(),
-            roles: Vec::new(), state,
+            roles: Vec::new(), changed: Vec::new(), state,
         };
-        crew.take(&self.ctx.cfg);
+        let here = self.here();
+        crew.take(&self.ctx.cfg, &here);
         let solo = match (session, has) {
             (Some(sid), Some(true)) => crate::crew::db::definition(&self.ctx.store.conn, sid),
-            _ => CrewDef::solo(&self.ctx.cfg),
+            _ => CrewDef::solo_for(&self.ctx.cfg, &here.usable),
         }.map_err(|error| format!("{:#}", error.root_cause()));
         let crews = self.ctx.cfg.frag.crew;
         let sel = match has {
             Some(true) => rows.len(),
             Some(false) if crews => rows.len() + 1,
-            _ => rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0),
+            _ => rows.iter().position(|r| Some(r.agent) == last && here.usable.contains(&r.agent))
+                .or_else(|| rows.iter().position(|r| here.usable.contains(&r.agent))).unwrap_or(0),
         };
         let place = row.as_ref().map_or(String::new(), |s| crate::cli::home_rel(&self.ctx.paths, &s.cwd));
         let mut form = OpenForm {
@@ -571,6 +596,7 @@ impl App {
             private: false,
             handoff: row.as_ref().is_some_and(|s| !s.chain.is_empty()),
             rows,
+            here,
             crew,
             crews,
             has,
@@ -587,6 +613,12 @@ impl App {
         };
         form.set_team(&self.ctx);
         Ok(form)
+    }
+
+    /// Without anybody signed in every agent that is turned on counts: its window asks for the sign-in.
+    pub(super) fn here(&self) -> Here {
+        let (signed_out, usable): (Vec<_>, Vec<_>) = self.ctx.cfg.enabled_agents().into_iter().partition(|agent| self.live.signed_out(*agent));
+        Here { usable: if usable.is_empty() { signed_out.clone() } else { usable }, signed_out }
     }
 
     /// Which of the agents run this session now.
@@ -909,7 +941,7 @@ impl App {
 /// The definition that the chosen one of Solo and Crew starts with.
 fn window_def(f: &OpenForm, cfg: &crate::config::Config) -> anyhow::Result<CrewDef> {
     if f.on_solo() { return f.solo.clone().map_err(anyhow::Error::msg); }
-    Ok(CrewDef { mode: f.crew.mode, ..CrewDef::load(cfg, &f.crew.names[f.crew.at])? })
+    Ok(CrewDef { mode: f.crew.mode, ..f.here.crew(cfg, &f.crew.names[f.crew.at])?.0 })
 }
 
 /// Where the fields begin, behind their names.
@@ -1083,13 +1115,14 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
     // A dot marks who has a session of its own in this one, and the mark of work who is busy in it.
     let mut names: Vec<(String, Style)> = f.rows.iter().map(|row| {
         let mark = if row.working { format!(" {}", crew_motion::mark(crew_motion::step())) } else if row.native.is_some() { "•".into() } else { String::new() };
-        (format!("{}{mark}", row.agent.name()), theme::agent(row.agent))
+        (format!("{}{mark}", row.agent.name()), if f.here.signed_out.contains(&row.agent) { dim() } else { theme::agent(row.agent) })
     }).collect();
     if f.offers_solo() { names.push((if f.has == Some(true) { "Solo•" } else { "Solo" }.into(), bold())); }
     if f.crews { names.push((if f.has == Some(false) { "Crew•" } else { "Crew" }.into(), bold())); }
     rows.choices(Focus::Agent, on(Focus::Agent), &names, f.sel, iw, 0);
     let state = f.crew.state.filter(|state| !state.is_empty()).map_or_else(String::new, |state| format!(" · {state}"));
     let text = match f.rows.get(f.sel) {
+        Some(row) if f.here.signed_out.contains(&row.agent) => format!("not signed in: {} asks you to · {}", row.agent.name(), told(f, row)),
         Some(row) => told(f, row),
         None if f.on_solo() => match &f.solo {
             Err(error) => error.clone(),
@@ -1120,6 +1153,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         let names: Vec<_> = f.crew.names.iter().map(|name| (name.clone(), plain())).collect();
         rows.choices(Focus::Preset, on(Focus::Preset), &names, f.crew.at, iw, if on(Focus::Preset) { 0 } else { 3 });
         rows.below(&f.crew.roles.join(" · "), dim(), iw, Focus::Preset, 6);
+        for line in &f.crew.changed { rows.below(line, theme::warn(), iw, Focus::Preset, 0); }
         rows.gap();
         modes(&mut rows);
     }

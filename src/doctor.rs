@@ -241,6 +241,8 @@ pub fn run(protected_only: bool) -> Result<()> {
     if let Some(warning) = obsolete_launch_keys(&ctx.paths) {
         println!("  warning: {warning}");
     }
+    let agents = AgentKind::ALL.map(|agent| format!("{} {}", agent.product(), if ctx.cfg.agent_enabled(agent) { "is on" } else { ctx.cfg.why_off(agent) }));
+    println!("agents: {}", agents.join(" · "));
     for line in crate::setup::report(&ctx.paths, &ctx.cfg.enabled_agents()) {
         println!("{line}");
     }

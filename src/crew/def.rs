@@ -183,6 +183,16 @@ pub fn listed(names: &[String]) -> String {
     }
 }
 
+/// `Agy is not installed: reviewer and tester go to Claude`, for each agent and who stands in for it. `why` stands behind the name.
+pub fn stand_ins(changed: &[(String, AgentKind, AgentKind)], why: impl Fn(AgentKind) -> &'static str) -> Vec<String> {
+    let mut pairs: Vec<(AgentKind, AgentKind)> = Vec::new();
+    for (_, old, new) in changed { if !pairs.contains(&(*old, *new)) { pairs.push((*old, *new)); } }
+    pairs.into_iter().map(|(old, new)| {
+        let roles: Vec<String> = changed.iter().filter(|(_, was, is)| (*was, *is) == (old, new)).map(|(role, ..)| role.clone()).collect();
+        format!("{} {}: {} {} to {}", old.name(), why(old), listed(&roles), if roles.len() == 1 { "goes" } else { "go" }, new.name())
+    }).collect()
+}
+
 /// A role as the user reads it: `Executor`.
 pub fn role_name(role: &str) -> String {
     let mut chars = role.chars();
@@ -190,19 +200,24 @@ pub fn role_name(role: &str) -> String {
 }
 
 impl CrewDef {
-    /// The crew `default` when `config.toml` does not define one.
-    pub fn built_in() -> Self {
+    /// The crew `default` when `config.toml` does not define one, with all agents.
+    pub fn built_in() -> Self { Self::built_in_for(&AgentKind::ALL) }
+
+    /// The same with these agents: each role has the first of its own that is there. Who changes files and who checks them
+    /// are two agents as long as there are two.
+    pub fn built_in_for(on: &[AgentKind]) -> Self {
         use Access::{Read, Tests, Write};
         use AgentKind::{Agy, Claude, Codex};
         use RunRule::{AfterChanges, OnRequest};
         let roles = [
-            (COORDINATOR, Claude, Write, OnRequest, ""),
-            ("planner", Claude, Read, OnRequest, "Plans larger work: what to change, in which order, and what could go wrong."),
-            ("executor", Codex, Write, OnRequest, "Implements a change and verifies it."),
-            ("tester", Claude, Tests, AfterChanges, "Runs the checks for the change and reports what failed."),
-            ("reviewer", Agy, Read, AfterChanges, "Reviews the diff for bugs and security problems."),
+            (COORDINATOR, [Claude, Codex, Agy], Write, OnRequest, ""),
+            ("planner", [Claude, Codex, Agy], Read, OnRequest, "Plans larger work: what to change, in which order, and what could go wrong."),
+            ("executor", [Codex, Claude, Agy], Write, OnRequest, "Implements a change and verifies it."),
+            ("tester", [Claude, Codex, Agy], Tests, AfterChanges, "Runs the checks for the change and reports what failed."),
+            ("reviewer", [Agy, Claude, Codex], Read, AfterChanges, "Reviews the diff for bugs and security problems."),
         ]
-        .map(|(name, agent, access, run, job)| {
+        .map(|(name, agents, access, run, job)| {
+            let agent = agents.into_iter().find(|agent| on.contains(agent)).unwrap_or(agents[0]);
             let role = RoleDef { agent, model: String::new(), effort: String::new(), job: job.into(),
                 access, run, subagents: true, lean: None };
             (name.to_string(), role)
@@ -210,12 +225,35 @@ impl CrewDef {
         CrewDef { solo: false, mode: Mode::Auto, roles: roles.into() }
     }
 
+    /// The crew with agents that are there. A role whose own is not gets another one: a role that changes files that of the
+    /// Coordinator, one that only looks or tests an agent that changes none, if there is one. Also the names of those roles, with the
+    /// agent each had and the one it has now.
+    pub fn standing_in(mut self, on: &[AgentKind]) -> (Self, Vec<(String, AgentKind, AgentKind)>) {
+        let mut changed = Vec::new();
+        let Some(&first) = on.first().filter(|_| !self.solo) else { return (self, changed) };
+        let mut names: Vec<String> = self.roles.keys().cloned().collect();
+        names.sort_by_key(|name| (name != COORDINATOR, self.roles[name].access != Access::Write));
+        for name in names {
+            let role = &self.roles[&name];
+            if on.contains(&role.agent) { continue; }
+            let lead = Some(self.roles[COORDINATOR].agent).filter(|lead| on.contains(lead)).unwrap_or(first);
+            let writes = |agent: &AgentKind| self.roles.values().any(|role| role.access == Access::Write && role.agent == *agent);
+            let new = if role.access == Access::Write { lead } else { on.iter().copied().find(|agent| !writes(agent)).unwrap_or(lead) };
+            changed.push((name.clone(), role.agent, new));
+            let role = role.clone().of(new);
+            self.roles.insert(name, role);
+        }
+        (self, changed)
+    }
+
     /// Solo as `config.toml` has it: one agent, Claude if nothing else is said, and every other one that is turned on as its helper.
     /// A helper has the name of its agent. With only one agent turned on that one helps itself.
-    pub fn solo(cfg: &Config) -> Result<Self> {
+    pub fn solo(cfg: &Config) -> Result<Self> { Self::solo_for(cfg, &cfg.enabled_agents()) }
+
+    /// The same with only these of the agents that are turned on.
+    pub fn solo_for(cfg: &Config, on: &[AgentKind]) -> Result<Self> {
         let table: SoloTable = cfg.solo.clone().try_into().context("[solo] in config.toml")?;
-        let on = cfg.enabled_agents();
-        ensure!(!on.is_empty(), "no agent is turned on; turn one on in Settings, Config");
+        ensure!(!on.is_empty(), "{}", Config::NO_AGENT);
         let role = |agent: AgentKind, SoloHelper { model, effort }: SoloHelper|
             RoleDef { agent, model, effort, job: String::new(), access: Access::Write, run: RunRule::OnRequest, subagents: true, lean: None };
         let wanted = table.agent.unwrap_or(AgentKind::Claude);
@@ -350,10 +388,13 @@ impl CrewDef {
         std::iter::once("default".to_string()).chain(others).collect()
     }
 
-    pub fn load(cfg: &Config, name: &str) -> Result<Self> {
+    pub fn load(cfg: &Config, name: &str) -> Result<Self> { Self::load_for(cfg, name, &cfg.enabled_agents()) }
+
+    /// A crew as `config.toml` has it, whoever is there. Only the built-in one looks at these agents.
+    pub fn load_for(cfg: &Config, name: &str, on: &[AgentKind]) -> Result<Self> {
         let Some(value) = cfg.crews.get(name) else {
             ensure!(name == "default", "no crew named '{name}' in config.toml");
-            return Ok(Self::built_in());
+            return Ok(Self::built_in_for(on));
         };
         let parse = || -> Result<Self> {
             let table: CrewTable = value.clone().try_into()?;
@@ -496,12 +537,47 @@ job = "Reviews the diff for bugs and security problems."
     fn built_in_crew_is_valid_and_used_without_a_table() {
         let crew = CrewDef::built_in();
         crew.validate().unwrap();
-        assert_eq!(CrewDef::load(&Config::default(), "default").unwrap(), crew);
+        assert_eq!(CrewDef::load(&config("[frag]\nagents = ['claude', 'codex', 'agy']"), "default").unwrap(), crew);
         assert_eq!(crew.mode, Mode::Auto);
         assert_eq!(crew.roles.keys().collect::<Vec<_>>(), ["coordinator", "executor", "planner", "reviewer", "tester"]);
         let planner = &crew.roles["planner"];
         assert_eq!((planner.access, planner.run), (Access::Read, RunRule::OnRequest));
         assert!(CrewDef::load(&Config::default(), "other").is_err());
+    }
+
+    #[test]
+    fn the_built_in_crew_takes_the_agents_that_are_there() {
+        use AgentKind::{Agy, Claude, Codex};
+        for (on, coordinator, executor, reviewer) in [
+            (&[Claude][..], Claude, Claude, Claude), (&[Codex], Codex, Codex, Codex), (&[Agy], Agy, Agy, Agy),
+            (&[Claude, Codex], Claude, Codex, Claude), (&[Claude, Agy], Claude, Claude, Agy), (&[Codex, Agy], Codex, Codex, Agy),
+            (&[Claude, Codex, Agy], Claude, Codex, Agy),
+        ] {
+            let names: Vec<_> = on.iter().map(|agent| agent.as_str()).collect();
+            let crew = CrewDef::load(&config(&format!("[frag]\nagents = {names:?}")), "default").unwrap();
+            crew.validate().unwrap();
+            assert!(crew.roles.values().all(|role| on.contains(&role.agent)), "{on:?}");
+            assert_eq!(["coordinator", "executor", "reviewer"].map(|role| crew.roles[role].agent), [coordinator, executor, reviewer], "{on:?}");
+            assert_eq!(CrewDef::built_in().standing_in(on).0.roles.values().filter(|role| !on.contains(&role.agent)).count(), 0);
+        }
+        assert_eq!(CrewDef::load(&config("[frag]\nagents = []"), "default").unwrap(), CrewDef::built_in());
+    }
+
+    #[test]
+    fn another_agent_takes_the_roles_of_one_that_is_not_here() {
+        use AgentKind::{Agy, Claude, Codex};
+        let mut crew = CrewDef::built_in();
+        for (role, model) in [("reviewer", "gemini"), ("tester", "haiku")] { crew.roles.get_mut(role).unwrap().model = model.into(); }
+        crew.roles.get_mut("tester").unwrap().subagents = false;
+        assert_eq!(crew.clone().standing_in(&AgentKind::ALL), (crew.clone(), Vec::new()));
+        let (now, changed) = crew.clone().standing_in(&[Codex, Agy]);
+        now.validate().unwrap();
+        assert_eq!(["coordinator", "planner", "executor", "tester", "reviewer"].map(|role| now.roles[role].agent), [Codex, Agy, Codex, Agy, Agy]);
+        assert_eq!((now.roles["tester"].model.as_str(), now.roles["reviewer"].model.as_str()), ("", "gemini"), "a model goes with its agent");
+        assert_eq!(stand_ins(&changed, |_| "is not installed"), ["Claude is not installed: coordinator goes to Codex", "Claude is not installed: planner and tester go to Agy"]);
+        let (alone, changed) = crew.standing_in(&[Claude]);
+        assert_eq!(stand_ins(&changed, |_| "is turned off"), ["Codex is turned off: executor goes to Claude", "Agy is turned off: reviewer goes to Claude"]);
+        assert!(alone.roles["tester"].model == "haiku" && !alone.roles["tester"].subagents);
     }
 
     #[test]
@@ -550,7 +626,7 @@ job = "Reviews the diff for bugs and security problems."
         let file = paths.config_dir.join("config.toml");
         std::fs::write(&file, "[crew]\napprovals = \"ask\"\n[crew.roles.tester]\nagent = \"codex\"\n").unwrap();
         let cfg = Config::load(&paths).unwrap();
-        assert_eq!(CrewDef::load(&cfg, "default").unwrap(), CrewDef::built_in());
+        assert_eq!(CrewDef::load(&cfg, "default").unwrap(), CrewDef::built_in_for(&cfg.enabled_agents()));
         assert!(cfg.crew_notice().unwrap().contains("[crew]"));
         assert_eq!(Config::default().crew_notice(), None);
 

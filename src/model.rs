@@ -31,6 +31,24 @@ impl AgentKind {
         }
     }
 
+    /// The product, for somebody who has none of them yet.
+    pub fn product(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "Claude Code",
+            AgentKind::Codex => "Codex",
+            AgentKind::Agy => "Antigravity (agy)",
+        }
+    }
+
+    /// The command that signs the user in to it.
+    pub fn sign_in(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude auth login",
+            AgentKind::Codex => "codex login",
+            AgentKind::Agy => "agy login",
+        }
+    }
+
     /// One-letter tag used in compact agent chains, e.g. `C→X`, and in the session list.
     pub fn short(self) -> char {
         match self {

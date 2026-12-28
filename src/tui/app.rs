@@ -4271,6 +4271,8 @@ impl App {
             }
         }
         if let Screen::Crew(window) = &self.screen { need.models.extend(window.model_agents().into_iter().filter(|agent| enabled.contains(agent) || window.form_agent() == Some(*agent))); }
+        // Somebody may have signed in meanwhile.
+        need.quota.extend(enabled.iter().copied().filter(|&agent| self.live.signed_out(agent)));
         need.quota.retain(|agent| enabled.contains(agent));
         self.live.tick(&self.ctx.paths, &self.ctx.cfg, &need, now);
         if let State::Ready(models, _) = self.live.models(agy) {

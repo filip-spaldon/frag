@@ -864,7 +864,7 @@ impl App {
 
     pub(super) fn new_crew(&mut self, new: NewCrew) {
         if !self.crews_on() && new.solo.is_none() { return self.no_crew(new.form, CREWS_OFF.into()); }
-        let def = match new.solo.clone().map_or_else(|| CrewDef::load(&self.ctx.cfg, &new.name), Ok) {
+        let def = match new.solo.clone().map_or_else(|| self.here().crew(&self.ctx.cfg, &new.name).map(|(def, _)| def), Ok) {
             Ok(def) => CrewDef { mode: new.mode, ..def },
             Err(e) => return self.no_crew(new.form, format!("{e:#}")),
         };

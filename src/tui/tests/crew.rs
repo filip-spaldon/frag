@@ -2857,11 +2857,12 @@ fn roles_are_saved_as_a_preset() {
     c.f.app.on_key(super::ch('n'));
     super::open_in(&mut c.f.app, "Crew");
     let out = c.see(120, 30);
-    assert!(out.contains("Preset    default   two-claudes") && out.contains("Claude coordinator, planner, tester · Codex executor · Agy"), "{out}");
+    assert!(out.contains("Preset    default   two-claudes") && out.contains("Claude coordinator, planner, reviewer, tester · Codex executor"), "{out}");
     let at = locate(&mut c.f.app, "two-claudes ");
     click(&mut c.f.app, at);
+    // The preset names an agent that is not turned on.
     let out = c.see(120, 30);
-    assert!(out.contains("Claude coordinator, executor (sonnet), planner · Agy reviewer"), "{out}");
+    assert!(out.contains("Claude coordinator, executor (sonnet), planner · Codex ") && out.contains("Agy is turned off: reviewer goes to Codex"), "{out}");
     let at = locate(&mut c.f.app, "optional, just type");
     click(&mut c.f.app, at);
     type_str(&mut c.f.app, "go");

@@ -519,7 +519,7 @@ fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
                 detail: parts.join(" · "),
                 path: None,
                 kind: Kind::CrewRole { crew: name.clone(), role: role.clone(), agent: def.agent, model: def.model.clone(), effort: def.effort.clone() },
-                note: None,
+                note: (!cfg.agent_enabled(def.agent)).then(|| format!("{} {}, so another one does this", def.agent.name(), cfg.why_off(def.agent))),
             });
         }
     }

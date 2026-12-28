@@ -94,9 +94,14 @@ fn solo_is_started_written_to_and_listed_by_its_own_command() {
         assert_eq!(found, None, "{text}");
     };
     assert_eq!(solo(&["ls"]), "no Solo sessions\n");
+    let none = frag(&["solo", "new", "hello"]);
+    assert!(!none.status.success() && String::from_utf8_lossy(&none.stderr).contains("no agent is here: install Claude Code"), "{none:?}");
+    assert!(crews.pids().is_empty() && solo(&["ls"]) == "no Solo sessions\n", "nothing is made for it");
+    fs::write(root.path().join("config/frag/config.toml"),
+        "[frag]\nagents = [\"claude\", \"codex\"]\ncrew = false\n[agents.claude]\nbinary = \"/bin/false\"\n[agents.codex]\nbinary = \"/bin/false\"\n").unwrap();
     let out = solo(&["new", "hello"]);
     assert_eq!(crews.pids().len(), 1, "it has a process of its own");
-    assert!(out.contains("> hello") && out.contains("no-such-claude"), "{out}");
+    assert!(out.contains("> hello") && out.contains("Claude"), "{out}");
     speaks_of_neither(&out);
     let id = out.lines().next().unwrap().strip_prefix("session ").unwrap();
     let listed = solo(&["ls"]);

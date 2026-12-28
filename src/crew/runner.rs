@@ -336,7 +336,7 @@ impl Runner {
             quota_check: None,
             limits: BTreeMap::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, unasked: BTreeSet::new(), looked: 0, last_call: 0,
             scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start),
-            explain: super::explain::asks_claude(paths), explaining: Vec::new(), judging: Vec::new(), clock: Box::new(now_ms), locks })
+            explain: super::explain::asks(paths), explaining: Vec::new(), judging: Vec::new(), clock: Box::new(now_ms), locks })
     }
 
     pub fn session(&self) -> &str { &self.session }

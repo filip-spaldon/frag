@@ -132,15 +132,38 @@ fn default_source(agent: AgentKind) -> &'static str {
 }
 
 pub fn fetch_live(paths: &Paths, cfg: &Config, agent: AgentKind) -> LiveQuota {
-    match agent {
+    let mut live = match agent {
         AgentKind::Claude => fetch_claude_live(paths, cfg, &mut claude_usage_command(CLAUDE_USAGE_URL),
             Duration::from_secs(20)),
         AgentKind::Codex => fetch_codex_live(paths, cfg),
         AgentKind::Agy => fetch_agy_live(paths, cfg),
-    }
+    };
+    if live.limits.is_empty() { live.status = live.status.map(|why| sign_in(&cfg.agent(agent).binary, agent, why)); }
+    live
 }
 
 // ---------- Claude ----------
+
+/// Whether the reason for a missing quota is that nobody is signed in to the agent.
+pub fn signed_out(reason: &str) -> bool { reason.starts_with("not signed in") }
+
+/// Why there is no quota, as the agent itself knows it: it can be signed in without a subscription, by the key of an API for
+/// example, and then it works all the same. `why` stays when it does not say.
+fn sign_in(binary: &str, agent: AgentKind, why: String) -> String {
+    let words = match agent {
+        AgentKind::Claude => ["auth", "status"],
+        AgentKind::Codex => ["login", "status"],
+        AgentKind::Agy => ["login", "--status"],
+    };
+    let mut command = Command::new(binary);
+    command.args(words);
+    if agent == AgentKind::Agy { crate::launch::agy_sign_in(&mut command); }
+    match QueryChild::output(&mut command, &[], Instant::now() + Duration::from_secs(10)).ok().and_then(|output| output.status.code()) {
+        Some(1) => format!("not signed in (run `{}`)", agent.sign_in()),
+        Some(0) if signed_out(&why) => "no limits without a subscription".into(),
+        _ => why,
+    }
+}
 
 struct ClaudeLogin {
     token: String,

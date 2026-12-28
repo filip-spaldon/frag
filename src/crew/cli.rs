@@ -2,7 +2,7 @@
 //! is started when there is none; a message is then followed until the session rests.
 
 use super::db::{self, Command, Decision, Event, Fate, Kind, Scope, State};
-use super::def::{COORDINATOR, CrewDef, SOLO};
+use super::def::{COORDINATOR, CrewDef, SOLO, stand_ins};
 use super::runner::Runner;
 use crate::cli::{Ctx, home_rel, plain, relative_time, short, truncate};
 use crate::config::{CREWS_OFF, Paths};
@@ -220,7 +220,8 @@ fn go(mut ctx: Ctx, command: CrewCmd, solo: bool) -> Result<()> {
         CrewCmd::Ls => return show(&if solo { list_of(&ctx.store, &ctx.paths, true)? } else { list(&ctx.store, &ctx.paths)? }),
         CrewCmd::Log { session } => return show(&log(&ctx.store, &known(&ctx, &session)?)?),
         CrewCmd::New { message, crew, session, private } => {
-            let def = CrewDef::load(&ctx.cfg, &crew)?;
+            let (def, changed) = CrewDef::load(&ctx.cfg, &crew)?.standing_in(&ctx.cfg.enabled_agents());
+            for line in stand_ins(&changed, |agent| ctx.cfg.why_off(agent)) { eprintln!("{line}"); }
             let Some((session, message)) = make(&mut ctx, def, &crew, session, private, message)? else { return Ok(()) };
             (session, Some(Command::Message(message)))
         }

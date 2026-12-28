@@ -1,5 +1,5 @@
 use std::fs;
-use std::net::TcpListener;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -112,8 +112,9 @@ fn deploy_scripts_exist_and_validate_arguments() {
 #[test]
 fn healthcheck_flag_probes_live_server_and_fails_when_down() {
     let bin = Path::new(env!("CARGO_BIN_EXE_frag-server"));
-    // Not one the system gives to connections: the one that waits for the server below could get that port itself.
-    let port = (20_000..30_000).skip(std::process::id() as usize % 9_000).find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok()).unwrap();
+    // Not one the system gives to connections: the one that waits for the server below could get that port itself. And not
+    // tried with a listener: a process that another test starts at that moment has it, too, until its program begins.
+    let port = (20_000..30_000).skip(std::process::id() as usize % 9_000).find(|port| TcpStream::connect(("127.0.0.1", *port)).is_err()).unwrap();
     let bind = format!("127.0.0.1:{port}");
 
     let server = RunningServer(
@@ -127,7 +128,7 @@ fn healthcheck_flag_probes_live_server_and_fails_when_down() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if std::net::TcpStream::connect(&bind).is_ok() {
+        if TcpStream::connect(&bind).is_ok() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));

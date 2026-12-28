@@ -1553,12 +1553,26 @@ fn what_the_mouse_is_on_stands_out() {
     assert_eq!(bright(&mut c), "");
     let (x, y) = locate(&mut c.f.app, "until the crew ends");
     let move_to = |c: &mut Crew, x, y| c.f.app.drag_mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Moved, column: x, row: y, modifiers: crossterm::event::KeyModifiers::NONE });
-    assert!(move_to(&mut c, x, y) && bright(&mut c).trim_start_matches(['[', '2', ']']) == "until the crew ends");
+    assert!(move_to(&mut c, x, y) && bright(&mut c).trim_start_matches(['[', '2', ']', ' ']) == "until the crew ends");
     assert!(!move_to(&mut c, x + 1, y), "the same thing needs no new frame");
     assert!(move_to(&mut c, 50, 5) && bright(&mut c).is_empty());
     move_to(&mut c, x, y);
     c.f.app.mouse.cancel_press();
     assert_eq!(bright(&mut c), "", "a key takes over");
+}
+
+/// The spaces of a chosen tab change with its letters.
+#[test]
+fn a_button_below_the_mouse_changes_as_a_whole() {
+    let mut f = fx();
+    f.app.ctx.cfg.frag.mouse = true;
+    let (x, y) = locate(&mut f.app, "Active");
+    f.app.drag_mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Moved, column: x, row: y, modifiers: KeyModifiers::NONE });
+    let buffer = render_buffer(&mut f.app, 120, 30);
+    let tab: Vec<_> = (0..120).map(|x| &buffer[(x, y)]).filter(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED)).collect();
+    let text: String = tab.iter().map(|cell| cell.symbol()).collect();
+    assert!(text.starts_with(" Active ") && text.ends_with(' '), "{text:?}");
+    assert!(tab.iter().all(|cell| cell.fg == ratatui::style::Color::Reset), "{tab:?}");
 }
 
 #[test]

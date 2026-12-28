@@ -729,7 +729,7 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks after each `;` and before each `&&`, and at a pipe that does not fit.
 - The details of what still runs, the lists above the line and the states in the list move like the conversation. In the details each part stands apart.
 - **Mouse**: the text a click would act on takes the accent color below the mouse, everywhere in frag; its background
-  stays. A button is filled with the color of the text. A key press takes that away. In the conversation only what leads
+  stays. A button is filled with the color of the text, with its spaces. A key press takes that away. In the conversation only what leads
   somewhere is such a text: no message and no answer, but the `…` below a long message, which shows all of it. One click opens it;
   a background task, which `x` can stop, is chosen by the first click and opened by the second.
 - **Not finished**: what a job or the Coordinator left open (failed commands, refused permissions, what a role says it did

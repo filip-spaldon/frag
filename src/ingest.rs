@@ -67,6 +67,8 @@ fn file_stamp(agent: AgentKind, path: &Path) -> Result<FileStamp> {
             size = size.saturating_add(wal.len() as i64);
         }
     }
+    // The name the user gives a session of Copilot stands in a file beside its transcript.
+    if agent == AgentKind::Copilot && let Ok(about) = std::fs::metadata(path.with_file_name("workspace.yaml")) { revision = revision.max(mtime_ns(&about)); }
     Ok(FileStamp { inode: md.ino() as i64, size, mtime: revision.div_euclid(1_000_000), revision })
 }
 
@@ -1710,6 +1712,14 @@ mod tests {
         assert_eq!(listed.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["count the pelicans"]);
         assert_eq!(store.search("pelicans", None, 10, false).unwrap().len(), 2);
         assert!(store.segment(&segment_id(AgentKind::Copilot, &role)).unwrap().is_none());
+
+        // A new name does not touch the transcript.
+        let about = adapters::copilot::sessions(paths.agent_root(AgentKind::Copilot)).join(&own).join("workspace.yaml");
+        std::fs::write(&about, "name: Pelican census\nuser_named: true\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().append(true).open(&about).unwrap().set_times(std::fs::FileTimes::new().set_modified(later)).unwrap();
+        run(&store, &paths, &Config::default(), false).unwrap();
+        assert_eq!(store.list_sessions(&Default::default()).unwrap()[0].title, "Pelican census");
 
         let sid = store.segment(&segment_id(AgentKind::Copilot, &own)).unwrap().unwrap().session_id.unwrap();
         store.conn.execute("INSERT INTO agent_links(link, session_id, agent, created_at) VALUES('9c1e44d0', ?1, 'codex', 0)", [&sid]).unwrap();

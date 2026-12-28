@@ -227,7 +227,7 @@ thread again updates the answer.
 
 - **Sign-in** is Copilot's own (`copilot login`). frag never reads, copies or keeps its token; what it wants to know it asks `copilot`.
 - **Transcripts**: one folder for each session, `session-state/<uuid>/`, with `events.jsonl` (one event a line: `type`, `data`, `id`, `timestamp`) and `workspace.yaml` with
-  the name the user gave it. The text of a request is `user.message` → `content`; `transformedContent` is what Copilot made of it. Events with an `agentId` belong to a subagent. It goes on in the same file, also after `/compact`.
+  the name the user gave it. The text of a request is `user.message` → `content`; `transformedContent` is what Copilot made of it. Events with an `agentId` belong to a subagent. It goes on in the same file, also after `/compact`. A new name changes only `workspace.yaml`, so its time counts with that of the transcript.
   `copilot -p` leaves no sign in it, so such a run is hidden only by what it says (§13).
 - **Questions about itself**: `copilot --headless --stdio`, JSON-RPC in frames with `Content-Length` (`connect`, `auth.getStatus`, then `models.list` or `account.getQuota`). No model
   runs. An answer frag does not know fails with the words that frag or Copilot needs an update.
@@ -1436,7 +1436,7 @@ refusal; a turn that takes no words, such as a review, goes on without it. The r
 request does not end the role's turn; after another one, which ends the turn of Agy and of Copilot (there also the refusal of a subagent's request), the runner tells it to go on, at most 8 times a turn and never when the turn broke off, has no quota or left a call of the crew's tools without its end. A Codex request without a thread id is unknown, and a request
 of a foreign thread or session is refused and reported. An interrupt or the end of a turn answers or
 withdraws its open requests. A Codex or Agy request that arrives after that, without an open turn or (Codex) of
-another or already-ended turn (including early completions keyed by turn id before `turn/start` confirms, and tracked separately from completed items), is refused at once. Any `frag-crew` or `frag-work` tool call from a subagent (Claude `agent_id`, Codex child thread, Agy child tool call id) is refused by the driver with `"a subagent may not call this tool, only the agent that started it"`, while reading tools of `frag` stay allowed. The transport bounds frame size, kept output, writes and the output read at
+another or already-ended turn (including early completions keyed by turn id before `turn/start` confirms, and tracked separately from completed items), is refused at once. Any `frag-crew` or `frag-work` tool call from a subagent (Claude `agent_id`, Codex child thread, Agy child tool call id) is refused by the driver with `"a subagent may not call this tool, only the agent that started it"` (Copilot asks nobody about these tools, so there the call goes through and frag takes it back when its events name the subagent: `calls::take_back`), while reading tools of `frag` stay allowed. The transport bounds frame size, kept output, writes and the output read at
 once (allowing at most one bounded drain of ready stdout after a deadline expires so continuous output cannot defer timeouts), and reports malformed frames, duplicate replies, messageless ACP error objects (cutting the turn), and process exits. A turn has no time limit; a call the agent
 does not answer in time fails and leaves the role running. Only the start of a Codex turn has to be confirmed
 within 60 s, else the turn fails and the process starts again. Of an Agy answer the last 64 KiB are kept, with a
@@ -1533,7 +1533,7 @@ The flow (`src/crew/flow.rs`) runs one item at a time:
   process group. A task that may still run is an open item. A pause ends the turns but stops no task: the
   processes with tasks stay, a line in the log names the tasks, and a role that was interrupted goes on after
   its tasks have ended.
-- A Copilot command in the background outlives the turn, and its end wakes Copilot. Its protocol cannot stop one, and one that Copilot detached goes on also without Copilot. So before frag closes the process, it ends the process groups of all that runs below it (`host::groups_below`): `/stop` with the tasks closes that process, and the session goes on in a new one.
+- A Copilot command in the background outlives the turn, and its end wakes Copilot. Its protocol cannot stop one, and one that Copilot detached goes on also without Copilot. So before frag closes the process, it ends the process groups of all that runs below it (`host::groups_below`): `/stop` with the tasks closes that process and ends its turn, and the session goes on in a new one.
 - An Antigravity command stays inside the running turn. Its job remains working and stopping the task
   cancels the turn. `--leave-tasks` is refused while one runs, and a pause ends it. Antigravity roles are told to stop their
   programs before finishing.
@@ -1951,6 +1951,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     Such a card is a yes for once. frag keeps no list of dangers and no judge: what the agent lets through, also reading a login, runs.
   - **Never as root** (`policy::starts_root`): a command that starts `sudo`, `pkexec`, `doas`, `su` or `run0` is refused at once, for every agent and role, in every mode but `bypass`, and is never a card. It is found
     behind wrappers, in pipes, in `sh -c` and in here-documents that a shell runs; a word in a text is none. The prompt of every role says it too: write the exact command into the result, the user runs it.
+    Copilot's own rule knows only the first word of a command, so on Linux its roles run with `no_new_privs` as well: there none of these programs works, in no mode and no spelling.
     Known limit: frag sees only what it is asked, so not a script file, `ssh host sudo …`, or what Codex and Agy run in their sandbox, where it fails.
   - **A role for tests** hears that it may edit only tests. When its job ends and the changes hold other files, the Coordinator and the user are told which.
   - **A role that only reads** may in `auto` also run what only shows something (`policy::only_shows`, `policy/shows.rs`): a list of programs and options that change nothing, files that are no login, wherever they

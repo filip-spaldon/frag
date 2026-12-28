@@ -965,6 +965,16 @@ fn usage_dialog_opens_switches_tabs_and_renders_responsive() {
 }
 
 #[test]
+fn every_agent_of_the_usage_has_a_number() {
+    let mut f = fx();
+    f.app.ctx.cfg.frag.agents = AgentKind::ALL.map(|agent| agent.as_str().into()).to_vec();
+    f.app.on_key(ch('u'));
+    f.app.on_key(ch('5'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(matches!(&f.app.dialog, Some(Dialog::Usage(u)) if u.tab == UsageTab::all(&f.app.ctx.cfg)[4]) && out.contains("1-5"), "{out}");
+}
+
+#[test]
 fn settings_keys_tab_rebinds_and_resets_keybinding() {
     let mut f = fx();
     f.app.on_key(ch(','));

@@ -3399,7 +3399,7 @@ impl App {
         match k.code {
             KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => f.tab = tab_at(1),
             KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') => f.tab = tab_at(-1),
-            KeyCode::Char(c @ ('1'..='4')) => {
+            KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as u8 - b'1') as usize;
                 if let Some(&t) = tabs.get(idx) {
                     f.tab = t;

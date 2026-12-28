@@ -275,7 +275,7 @@ impl Driver for MockDriver {
                 Some(Step::Ask(kind, then)) => return Ok(Some(self.ask(kind, then, false))),
                 Some(Step::Escalate(kind, then)) => return Ok(Some(self.ask(kind, then, true))),
                 Some(Step::Call(name, args)) => {
-                    let reply = calls::call(&Store::open(&self.agents.db)?, &self.caller, name, &args);
+                    let reply = calls::call(&Store::open(&self.agents.db)?, &self.caller, name, &args, None);
                     self.agents.world().replies.push(reply.map_err(|error| format!("{error:#}")));
                 }
                 Some(Step::Do(act)) => act(),

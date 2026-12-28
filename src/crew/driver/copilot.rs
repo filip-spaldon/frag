@@ -168,6 +168,8 @@ impl CopilotDriver {
                 self.prompt = None;
                 // It was done, and says so once more. What was added to it decides whether the turn goes on.
                 if self.held || self.goes_on.is_some() { return Ok(()); }
+                // The same when that is all it says. What was added may still have come through.
+                if self.steering.is_some() && !self.cancelling && frame["error"].is_null() && frame["result"]["stopReason"] != "cancelled" { self.held = true; return Ok(()); }
                 let error = (!frame["error"].is_null()).then(|| nonempty(&frame["error"]["message"]).unwrap_or("Copilot's turn failed").to_owned());
                 self.finish(error, strings(&frame["result"]["stopReason"]));
                 Ok(())
@@ -194,7 +196,8 @@ impl CopilotDriver {
                 }
                 (self.begun, self.goes_on) = (true, None);
             }
-            ("assistant.idle", None) if self.active && self.begun => {
+            // One that failed or was interrupted before its first step says no more than that.
+            ("assistant.idle", None) if self.active && (self.begun || self.cancelling || self.failed.is_some()) => {
                 if self.steering.is_some() && !self.cancelling && data["aborted"] != true { self.held = true; } else { self.finish(None, if data["aborted"] == true { "cancelled" } else { "" }); }
             }
             ("assistant.usage", child) => {
@@ -216,6 +219,7 @@ impl CopilotDriver {
             }
             (kind @ ("subagent.completed" | "subagent.failed"), Some(id)) if self.children.remove(id).is_some() => {
                 self.news |= !self.active;
+                self.child_speaks &= !self.children.is_empty();
                 let ok = (data["cancelled"] != true).then_some(kind == "subagent.completed");
                 self.events.push_back(DriverEvent::SubagentEnded { native_id: id.into(), ok, tokens: None });
             }
@@ -315,7 +319,8 @@ impl CopilotDriver {
         if output["code"] == "denied" {
             let root = tool.line.as_deref().is_some_and(crate::crew::policy::starts_root);
             let what = tool.line.clone().unwrap_or_else(|| tool.name.clone());
-            let reason = if root { crate::crew::policy::NO_ROOT } else { strings(&output["message"]) };
+            let reads = self.access == Access::Read && strings(&output["message"]).contains("`write`");
+            let reason = if root { crate::crew::policy::NO_ROOT } else if reads { crate::crew::policy::READ_ONLY } else { strings(&output["message"]) };
             self.events.push_back(DriverEvent::Refused { what: clipped_tail(&what).into(), reason: clipped_tail(reason).into() });
         }
         if ok {
@@ -425,6 +430,7 @@ impl CopilotDriver {
 
     fn begin(&mut self) {
         self.active = true;
+        self.child_speaks = false;
         (self.begun, self.held, self.goes_on, self.refused, self.makes_room, self.failed) = (false, false, None, false, false, None);
         self.message.clear();
         self.words.take();
@@ -455,7 +461,12 @@ impl CopilotDriver {
             self.events.push_back(DriverEvent::Added(false));
         }
         self.rpc.child.set_deadline(None);
-        self.events.extend(std::mem::take(&mut self.permissions).into_keys().map(|id| DriverEvent::PermissionCancelled { id }));
+        // A subagent can go on without the turn, and waits for its answer.
+        for (id, permission) in std::mem::take(&mut self.permissions) {
+            // One that cannot be told has ended, and says so itself.
+            let _ = self.withdraw(&permission.raw_id, permission.native_permission);
+            self.events.push_back(DriverEvent::PermissionCancelled { id });
+        }
         let failed = self.failed.take();
         let kind = failed.as_ref().map(|(kind, _)| kind.clone()).unwrap_or_default();
         let error = error.or(failed.map(|(_, text)| text)).filter(|_| !self.cancelling && !self.refused);
@@ -482,7 +493,7 @@ impl CopilotDriver {
     fn read_commands(&mut self) -> Result<()> {
         self.drain_ready()?;
         let end = Instant::now() + Duration::from_secs(2);
-        while !self.commands_seen && let Some(item) = self.rpc.child.read_until(end) {
+        while !self.commands_seen && let Some(item) = self.rpc.read_until(end) {
             match item {
                 Item::Json(frame) => self.frame(frame)?,
                 other => { self.events.extend(child_event(other)); break; }
@@ -509,6 +520,8 @@ impl CopilotDriver {
         // A prompt whose reply still waits for a command is replaced by this one. The command goes on.
         self.prompt = Some(self.rpc.request("session/prompt", json!({"sessionId":self.session, "prompt":blocks(text, images)?}))?);
         self.begin();
+        // A step that Copilot had begun by itself gives way to the prompt, which hears of the same end.
+        self.news = false;
         Ok(())
     }
 }

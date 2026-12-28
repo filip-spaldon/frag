@@ -210,7 +210,7 @@ fn close(conn: &Connection, session: &str) -> Result<()> {
 /// The calls of a turn in order, with their inbox ids.
 pub fn of_turn(conn: &Connection, session: &str, turn: &str) -> Result<Vec<(i64, Call)>> {
     let mut query = conn.prepare(
-        "SELECT id,payload_json FROM crew_inbox WHERE session_id=?1 AND turn_id=?2 AND kind='call' ORDER BY id")?;
+        "SELECT id,json_remove(payload_json,'$.native') FROM crew_inbox WHERE session_id=?1 AND turn_id=?2 AND kind='call' AND status='open' ORDER BY id")?;
     let rows = query.query_map([session, turn], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
     rows.map(|row| {
         let (id, call) = row?;
@@ -249,8 +249,14 @@ pub fn report(calls: &[(i64, Call)], last_message: &str) -> Report {
     report
 }
 
-/// Takes a call from a role's process, if its turn still runs, and answers it.
-pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<String> {
+/// Takes back a call by the id its agent gave it. In Copilot a subagent has the same tools, and only the events tell whose a call was.
+pub fn take_back(conn: &Connection, session: &str, native: &str) -> Result<()> {
+    conn.execute("UPDATE crew_inbox SET status='dropped' WHERE session_id=?1 AND kind='call' AND status='open' AND json_extract(payload_json,'$.native')=?2", [session, native])?;
+    Ok(())
+}
+
+/// Takes a call from a role's process, if its turn still runs, and answers it. `native`: the id the agent gave the call, if it tells one.
+pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value, native: Option<&str>) -> Result<String> {
     let tx = store.immediate_tx()?;
     let turn: Option<String> = tx.query_row(
         "SELECT i.turn_id FROM crew_inbox i JOIN sessions s ON s.id=i.session_id
@@ -273,8 +279,9 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<
         args.insert("role".into(), agent);
     }
     let payload = json!({"tool": name, "args": args});
-    let text = payload.to_string();
-    ensure!(text.len() <= ARGS, "the arguments are longer than 64 KiB");
+    ensure!(payload.to_string().len() <= ARGS, "the arguments are longer than 64 KiB");
+    let mut kept = payload.clone();
+    if let Some(native) = native.filter(|id| id.len() <= 256) { kept["native"] = json!(native); }
     // Solo knows no roles, so its agent does not hear of the field either.
     let call: Call = serde_json::from_value(payload).map_err(|e| anyhow::Error::msg(if caller.solo { e.to_string().replace("`role`", "`agent`") } else { e.to_string() }))?;
     let filled = |field: &str, text: &str| {
@@ -347,7 +354,7 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<
     };
     tx.execute(
         "INSERT INTO crew_inbox(session_id,role,turn_id,kind,payload_json,status,created_at) VALUES(?1,?2,?3,'call',?4,'open',?5)",
-        params![caller.session, caller.role, turn, text, now_ms()],
+        params![caller.session, caller.role, turn, kept.to_string(), now_ms()],
     )?;
     tx.commit()?;
     Ok(reply.into())
@@ -421,7 +428,7 @@ mod tests {
         }
 
         fn call(&self, caller: &Caller, name: &str, args: Value) -> std::result::Result<String, String> {
-            call(&self.store, caller, name, &args).map_err(|e| format!("{e:#}"))
+            call(&self.store, caller, name, &args, None).map_err(|e| format!("{e:#}"))
         }
 
         fn calls(&self, turn: &str) -> Vec<Call> {

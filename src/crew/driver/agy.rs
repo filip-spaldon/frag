@@ -497,7 +497,7 @@ impl AgyDriver {
         self.drain_ready()?;
         // Meanwhile no role gets an answer, and Claude waits four seconds for one.
         let end = Instant::now() + Duration::from_secs(2);
-        while !self.commands_seen && let Some(item) = self.rpc.child.read_until(end) {
+        while !self.commands_seen && let Some(item) = self.rpc.read_until(end) {
             match item {
                 Item::Json(frame) => self.frame(frame)?,
                 other => { self.events.extend(child_event(other)); break; }

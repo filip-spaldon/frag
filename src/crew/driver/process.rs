@@ -180,8 +180,11 @@ impl JsonChild {
         while Instant::now() < until {
             let groups = below();
             end(&groups.difference(&asked).copied().collect(), libc::SIGTERM);
-            if groups.is_empty() { break; }
+            // One that lost its first process is no longer below the agent, but may still be cleaning up.
+            // SAFETY: signal 0 only asks whether the group is there.
+            asked.retain(|group| unsafe { libc::kill(-group, 0) } == 0);
             asked.extend(groups);
+            if asked.is_empty() { break; }
             std::thread::sleep(PIPE_SLICE);
         }
         // One that was asked may have lost its first process, and with it the way to the agent.

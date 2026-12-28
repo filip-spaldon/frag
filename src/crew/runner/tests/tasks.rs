@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::crew::calls::{self, Caller};
+use crate::crew::policy;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -319,7 +320,7 @@ for raw in sys.stdin:
     let caller = Caller { solo: false, session: crew.session.clone(), role: "executor".into(),
         driver: crew.runner.as_ref().unwrap().roles["executor"].process.as_ref().unwrap().id.clone() };
     let waits = json!({"status":"partial","did":"Started.","why":"It runs.","waits_for":["codex/31770"]});
-    calls::call(&crew.store, &caller, "crew_report", &waits).unwrap();
+    calls::call(&crew.store, &caller, "crew_report", &waits, None).unwrap();
     fs::write(wire.with_extension("go"), "").unwrap();
     crew.until("the answer", |crew| crew.answers().len() == 1);
     let row = &crew.rows()[0];
@@ -486,6 +487,54 @@ fn review28_8_a_task_that_does_not_stop_is_told_to_the_caller() {
     let why = crew.refused(Command::StopWithTasks { stop_tasks: Some(true) });
     assert!(why.contains("npm run dev") && why.contains("it does not stop"), "{why}");
     assert_eq!((crew.job(1).state, crew.runner.as_ref().unwrap().in_turn()), (JobState::Stopped, false), "the rest is stopped");
+}
+
+/// Copilot cannot stop what it left running, so its process ends, and nobody tells of the end of its turn.
+#[test]
+fn a_stop_that_ends_copilot_ends_its_turn() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut("executor").unwrap().agent = AgentKind::Copilot;
+    let mut crew = Crew::with(def);
+    crew.agents.world().stuck.insert("b1".into());
+    crew.agents.turn(COORDINATOR, [give("executor", "serve it")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "npm run dev")]).into_iter().chain([Step::Wait]));
+    crew.say("go");
+    crew.tell(Command::StopWithTasks { stop_tasks: Some(true) });
+    assert_eq!((crew.job(1).state, crew.runner.as_ref().unwrap().in_turn()), (JobState::Stopped, false));
+    crew.agents.turn(COORDINATOR, [done("Here.")]);
+    crew.say("still there?");
+    assert_eq!(crew.answers(), ["Here."]);
+}
+
+/// In Copilot a subagent has the tools of the crew, too.
+#[test]
+fn a_subagent_reports_no_job() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+    let (store, session) = (crew.paths.db.clone(), crew.session.clone());
+    let named = Step::Do(Box::new(move || {
+        let store = crate::store::Store::open(&store).unwrap();
+        assert_eq!(store.conn.execute("UPDATE crew_inbox SET payload_json=json_set(payload_json,'$.native','call_1') WHERE session_id=?1 AND kind='call' AND role='executor'", [&session]).unwrap(), 1);
+    }));
+    let tool = DriverEvent::ToolStart { id: "call_1".into(), name: "mcp__frag-crew__crew_report".into(), summary: "report".into(), agent: Some("child".into()) };
+    crew.agents.turn(COORDINATOR, [give("executor", "look")]);
+    crew.agents.turn("executor", [Step::Event(tool), report("done", "The child is done."), named,
+        Step::Event(DriverEvent::ToolEnd { id: "call_1".into(), ok: true, summary: "Reported.".into() }), report("partial", "Half of it.")]);
+    crew.agents.turn(COORDINATOR, [done("Ok.")]);
+    crew.say("go");
+    assert_eq!(calls::of_turn(&crew.store.conn, &crew.session, &crew.store.conn.query_row("SELECT turn_id FROM crew_inbox WHERE kind='call' AND role='executor'", [], |row| row.get::<_, String>(0)).unwrap()).unwrap().len(), 1);
+}
+
+/// What Copilot refuses by a rule of frag counts as one of frag.
+#[test]
+fn a_rule_of_frag_is_no_refusal_of_the_agent() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+    crew.agents.turn(COORDINATOR, [give("executor", "look")]);
+    let refused = |what: &str, reason: &str| Step::Event(DriverEvent::Refused { what: what.into(), reason: reason.into() });
+    crew.agents.turn("executor", [refused("Edit x", policy::READ_ONLY), refused("sudo ls", policy::NO_ROOT), refused("odd", "its own"), report("done", "Looked.")]);
+    crew.agents.turn(COORDINATOR, [done("Ok.")]);
+    crew.say("go");
+    let by: Vec<serde_json::Value> = db::events(&crew.store.conn, &crew.session, 0).unwrap().into_iter().filter(|event| event.kind == Kind::Refused).map(|event| event.payload["by"].clone()).collect();
+    assert_eq!(by, [json!("Access"), json!({"Frag": policy::NO_ROOT}), json!({"Agent": "its own"})]);
 }
 
 #[test]

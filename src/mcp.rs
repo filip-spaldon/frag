@@ -319,7 +319,7 @@ impl Server {
         let empty = json!({});
         let args = p.get("arguments").unwrap_or(&empty);
         let r = match &self.caller {
-            Some(caller) => self.store().and_then(|store| calls::call(store, caller, name, args)),
+            Some(caller) => self.store().and_then(|store| calls::call(store, caller, name, args, p["_meta"]["com.github.copilot/toolCallId"].as_str())),
             None => self.call_tool(name, args),
         };
         // The handoff, project brief and the crew's tools keep their own limits.
@@ -1198,7 +1198,7 @@ impl Server {
             Some(raw) => {
                 let lower = raw.to_ascii_lowercase();
                 if !matches!(lower.as_str(), "any" | "claude" | "codex" | "agy" | "copilot") {
-                    bail!("invalid agent '{raw}' (expected any, claude, codex, or agy)");
+                    bail!("invalid agent '{raw}' (expected any, claude, codex, agy or copilot)");
                 }
                 Some(lower)
             }
@@ -2689,6 +2689,13 @@ mod tests {
         assert!(refused["isError"] == true && refused.to_string().contains("your turn has ended"), "{refused}");
         calls::begin_turn(store, &caller, "t1").unwrap();
         assert!(ask().get("isError").is_none());
+        // Copilot tells which of its calls that is.
+        let diff = s.call(&json!({"name": "crew_report", "arguments": {"status": "done", "did": "It."}, "_meta": {"com.github.copilot/toolCallId": "call_1"}}));
+        assert!(diff.get("isError").is_none(), "{diff}");
+        let calls = || calls::of_turn(&store.conn, "s1", "t1").unwrap().len();
+        assert_eq!(calls(), 2);
+        calls::take_back(&store.conn, "s1", "call_1").unwrap();
+        assert_eq!(calls(), 1);
         // A role has the shared tools from the other server.
         let shared = s.call(&json!({"name": "memory_read", "arguments": {"id": "x"}}));
         assert!(shared["isError"] == true && shared.to_string().contains("yours are crew_report"), "{shared}");

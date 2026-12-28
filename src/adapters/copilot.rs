@@ -249,6 +249,24 @@ fn user_name(folder: &Path) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Its rule knows `sudo` only as the first word of a command, not in `env sudo` or `sh -c "sudo …"`. So the system takes the way to
+/// more rights from Copilot and all it starts.
+#[cfg(target_os = "linux")]
+fn never_root(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let set = || {
+        // SAFETY: a plain system call that takes only numbers.
+        let done = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) };
+        if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    };
+    // SAFETY: the hook makes one system call and allocates nothing.
+    unsafe { command.pre_exec(set); }
+}
+
+/// Known limit: elsewhere only the rule and Copilot's own check hold it back.
+#[cfg(not(target_os = "linux"))]
+fn never_root(_: &mut std::process::Command) {}
+
 /// Copilot as an ACP server. Its own switch for everything (`COPILOT_ALLOW_ALL`) does not reach a role: frag sets the mode.
 /// A rule given here refuses without ending the turn, which a no to a question does.
 pub(crate) fn role_command(command: &mut std::process::Command, role: &crate::crew::driver::RoleStart<'_>) {
@@ -256,6 +274,7 @@ pub(crate) fn role_command(command: &mut std::process::Command, role: &crate::cr
     if role.in_crew() { command.arg(format!("--allow-tool={}", role.server())); }
     if role.def.access == crate::crew::def::Access::Read { command.arg("--deny-tool=write"); }
     if !role.def.subagents { command.arg("--excluded-tools=task"); }
+    never_root(command);
     command.env_remove("COPILOT_ALLOW_ALL").env_remove("COPILOT_ASSISTED_APPROVAL");
     if !role.def.model.is_empty() { command.args(["--model", &role.def.model]); }
     if !role.def.effort.is_empty() { command.args(["--reasoning-effort", &role.def.effort]); }
@@ -371,6 +390,15 @@ mod tests {
             assert_eq!((rest.new_offset, rest.meta.native_id), (whole.new_offset, whole.meta.native_id.clone()));
             assert!(rest.meta.start_cwd.is_none());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_below_a_role_gets_more_rights() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "grep NoNewPrivs /proc/self/status"]);
+        never_root(&mut command);
+        assert_eq!(String::from_utf8(command.output().unwrap().stdout).unwrap(), "NoNewPrivs:\t1\n");
     }
 
     #[test]

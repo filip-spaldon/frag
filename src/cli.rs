@@ -654,6 +654,8 @@ pub fn watch() -> Result<()> {
                         pending.insert(p);
                     } else if let Some(name) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".db-wal")) {
                         pending.insert(p.with_file_name(format!("{name}.db")));
+                    } else if p.file_name().is_some_and(|name| name == "workspace.yaml") {
+                        pending.insert(p.with_file_name("events.jsonl"));
                     }
                 }
                 continue;

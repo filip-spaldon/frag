@@ -288,6 +288,28 @@ pub(super) fn facts(events: &mut std::collections::VecDeque<DriverEvent>) -> Vec
     })).collect()
 }
 
+/// A command whose first process is gone still gets its time to clean up.
+#[test]
+fn what_the_agent_left_running_may_clean_up() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut command = Command::new("python3");
+    command.current_dir(dir.path()).args(["-c", r#"
+import json, subprocess, sys
+line = "sh -c \"trap 'sleep 0.1; echo x > clean; exit' TERM; echo ready; while :; do sleep 0.01; done\" & wait"
+one = subprocess.Popen(["sh", "-c", line], stdout=subprocess.PIPE, start_new_session=True)
+one.stdout.readline()
+print(json.dumps(dict(ready=True)), flush=True)
+one.wait()
+sys.stdin.read()
+"#]);
+    let mut child = process::JsonChild::spawn(&mut command)?;
+    child.shells = true;
+    assert!(matches!(child.read_until(Instant::now() + Duration::from_secs(10)), Some(process::Item::Json(_))));
+    child.shutdown()?;
+    assert!(dir.path().join("clean").exists());
+    Ok(())
+}
+
 /// The second group loses its first process by a `SIGTERM`, and what is left of it does not listen to one.
 #[test]
 fn what_the_agent_left_running_ends_with_it() -> anyhow::Result<()> {

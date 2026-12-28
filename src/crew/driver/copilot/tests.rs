@@ -241,6 +241,42 @@ fn more_for_a_turn_is_never_lost() -> Result<()> {
     driver.frame(json!({"id":frame["id"],"result":{"outcome":"injected"}}))?;
     driver.goes_on = Some(Instant::now());
     while !matches!(driver.poll()?, Some(DriverEvent::TurnDone { .. })) {}
+    // Its reply says that it is done before it says what came of the text.
+    let prompt = turn(&mut driver, "work");
+    says(&mut driver, "m3", "One.");
+    assert!(driver.add(&"two".into())?);
+    let frame = got(&mut driver);
+    driver.frame(json!({"id":prompt,"result":{"stopReason":"end_turn"}}))?;
+    driver.frame(json!({"id":frame["id"],"result":{"outcome":"injected"}}))?;
+    assert_eq!(told(&mut driver), ["begins", "added true"]);
+    event(&mut driver, "assistant.turn_start", None, json!({}));
+    says(&mut driver, "m4", "Two.");
+    event(&mut driver, "assistant.idle", None, json!({}));
+    assert_eq!(told(&mut driver), ["done 'One.\n\nTwo.'"]);
+    Ok(())
+}
+
+#[test]
+fn a_turn_ends_also_before_its_first_step_and_answers_its_questions() -> Result<()> {
+    let mut driver = stub()?;
+    driver.send("work".into())?;
+    got(&mut driver);
+    event(&mut driver, "session.error", None, json!({"errorType":"query","message":"no such model"}));
+    event(&mut driver, "assistant.idle", None, json!({}));
+    assert_eq!(told(&mut driver), ["begins", "error no such model", "done 'no such model' cut"]);
+    driver.send("work".into())?;
+    got(&mut driver);
+    driver.interrupt()?;
+    got(&mut driver);
+    event(&mut driver, "assistant.idle", None, json!({"aborted":true}));
+    assert_eq!(told(&mut driver), ["begins", "done '' cut"]);
+    // A subagent in the background still waits for an answer.
+    turn(&mut driver, "work");
+    ask(&mut driver, 7, json!({"toolCallId":"c","title":"ls","kind":"execute","rawInput":{"command":"ls"}}));
+    event(&mut driver, "assistant.idle", None, json!({}));
+    let answer = got(&mut driver);
+    assert_eq!((&answer["id"], &answer["result"]["outcome"]["outcome"]), (&json!(7), &json!("cancelled")));
+    assert_eq!(told(&mut driver), ["begins", "withdrawn", "done ''"]);
     Ok(())
 }
 
@@ -330,6 +366,18 @@ fn a_rule_that_refuses_does_not_end_the_turn() -> Result<()> {
 }
 
 #[test]
+fn a_role_that_only_reads_hears_so() -> Result<()> {
+    let mut driver = stub_as("reader", Mode::Ask, Access::Read, None, [AGENT_MODE, "off"], false)?;
+    driver.events.clear();
+    turn(&mut driver, "work");
+    let denied = json!({"message":"Permission to run this tool was denied due to the following rules: `write`","code":"denied"});
+    update(&mut driver, json!({"sessionUpdate":"tool_call","toolCallId":"e","title":"Edit x","kind":"edit","rawInput":{"path":"/fixture/x"}}));
+    update(&mut driver, json!({"sessionUpdate":"tool_call_update","toolCallId":"e","status":"failed","rawOutput":denied}));
+    assert!(told(&mut driver).last().unwrap().ends_with(crate::crew::policy::READ_ONLY));
+    Ok(())
+}
+
+#[test]
 fn a_subagent_has_its_own_words_and_tokens() -> Result<()> {
     let mut driver = stub()?;
     turn(&mut driver, "work");
@@ -347,10 +395,11 @@ fn a_subagent_has_its_own_words_and_tokens() -> Result<()> {
     event(&mut driver, "assistant.usage", Some(CHILD), json!({"inputTokens":50,"cacheReadTokens":0,"outputTokens":1}));
     event(&mut driver, "assistant.idle", Some(CHILD), json!({}));
     event(&mut driver, "subagent.completed", Some(CHILD), json!({}));
+    update(&mut driver, json!({"sessionUpdate":"usage_update","used":5_000,"size":9_000}));
     event(&mut driver, "assistant.turn_start", None, json!({}));
     says(&mut driver, "m", "Done.");
     event(&mut driver, "assistant.idle", None, json!({}));
-    assert_eq!(told(&mut driver), ["begins", "usage 40 60 5", "child marker", "tool Bash touch x of a child", "child usage 50", "child ended Some(true)", "done 'Done.'"]);
+    assert_eq!(told(&mut driver), ["begins", "usage 40 60 5", "child marker", "tool Bash touch x of a child", "child usage 50", "child ended Some(true)", "context 5000", "done 'Done.'"]);
     Ok(())
 }
 

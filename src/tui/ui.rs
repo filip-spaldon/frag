@@ -2604,7 +2604,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
     if ih > 8 {
         v.push(Line::raw(""));
     }
-    let hints_line = fit_hints(&[("←→", "Tab", 1), ("1-4", "Agent", 2), ("r", "Refresh", 0), ("esc", "Close", 0)], w);
+    let hints_line = fit_hints(&[("←→", "Tab", 1), (&format!("1-{}", tabs.len()), "Agent", 2), ("r", "Refresh", 0), ("esc", "Close", 0)], w);
     let line = Line::from(hints_line);
     mouse::hints(mouse::row(inner, v.len()), &line);
     mouse::hit(inner, Target::Cycle(tabs.iter().position(|t| t == &u.tab).unwrap_or(0), tabs.len()));
@@ -2632,6 +2632,10 @@ fn short_window_label(label: &str) -> &str {
         "CG"
     } else if l.contains("7d") || l.contains("week") {
         "7d"
+    } else if l.contains("chat") {
+        "Chat"
+    } else if l.contains("premium") {
+        "Prem"
     } else {
         "Lim"
     }

@@ -457,14 +457,18 @@ impl Rpc {
         anyhow::bail!("{method} got no reply in time")
     }
 
-    fn poll(&mut self) -> Option<Item> {
+    fn poll(&mut self) -> Option<Item> { self.next(JsonChild::poll) }
+
+    fn read_until(&mut self, end: Instant) -> Option<Item> { self.next(|child| child.read_until(end)) }
+
+    fn next(&mut self, read: impl Fn(&mut JsonChild) -> Option<Item>) -> Option<Item> {
         loop {
             let item = match self.backlog.pop_front() {
                 Some((item, bytes)) => {
                     self.backlog_bytes -= bytes;
                     item
                 }
-                None => self.child.poll()?,
+                None => read(&mut self.child)?,
             };
             match &item {
                 Item::Json(frame) if frame.get("method").is_none()

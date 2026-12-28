@@ -134,6 +134,7 @@ pub enum Verdict {
 /// Programs that run a command as root.
 pub(crate) const ROOT: &[&str] = &["sudo", "pkexec", "doas", "su", "run0"];
 pub const NO_ROOT: &str = "frag never runs a command as root. Do not try another way: write the exact command and what it is for into your result, and the user will run it";
+pub const READ_ONLY: &str = "you have read-only access";
 pub const NO_WATCH: &str = "frag cannot see what this tool runs later. Use a plain command, and wait for it";
 const NO_SUBAGENTS: &str = "subagents are disabled here";
 
@@ -172,7 +173,7 @@ pub fn classify(request: &Request) -> Class {
 pub fn decide(mode: Mode, access: Access, class: Class) -> Verdict {
     match (class, access, mode) {
         (Class::Read | Class::OwnTool | Class::Delegate, ..) => Verdict::Allow,
-        (_, Access::Read, _) => Verdict::Refuse("you have read-only access"),
+        (_, Access::Read, _) => Verdict::Refuse(READ_ONLY),
         (_, _, Mode::Plan) => Verdict::Refuse("plan mode is on, so nothing may change"),
         (_, _, Mode::Bypass) => Verdict::Allow,
         (Class::EditInside, _, Mode::Edits) => Verdict::Allow,

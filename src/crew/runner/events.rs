@@ -168,7 +168,10 @@ impl Runner {
             }
             DriverEvent::ToolEnd { id, ok, summary } => {
                 match self.live(role).their_tools.remove(&id) {
-                    Some((agent, origin)) => self.at_origin(role, origin, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok, "agent": agent}))?,
+                    Some((agent, origin)) => {
+                        crate::crew::calls::take_back(&self.store.conn, &self.session, &id)?;
+                        self.at_origin(role, origin, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok, "agent": agent}))?;
+                    }
                     None => log(self, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok}))?,
                 }
                 if let Some(turn) = &mut self.live(role).turn {
@@ -212,7 +215,9 @@ impl Runner {
                 if let Some(at) = turn.told.iter().position(|told| *told == reason) {
                     turn.told.remove(at);
                 } else {
-                    self.refused(role, &what, RefusedBy::Agent(reason))?;
+                    // Copilot holds to these two rules of frag itself.
+                    let by = match &*reason { policy::NO_ROOT => RefusedBy::Frag(reason), policy::READ_ONLY => RefusedBy::Access, _ => RefusedBy::Agent(reason) };
+                    self.refused(role, &what, by)?;
                 }
             }
             DriverEvent::Usage { new, cached, out } => {
@@ -627,7 +632,8 @@ impl Runner {
     /// Whether a file outside the project is only a help for the work: one in a folder for temporary files, or in an agent's
     /// home. The settings of an agent are no such thing.
     fn is_helper(&self, path: &Path) -> bool {
-        const SETTINGS: &[&str] = &["settings.json", "settings.local.json", "config.toml", "mcp_config.json", "hooks.json", "CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+        const SETTINGS: &[&str] = &["settings.json", "settings.local.json", "config.toml", "mcp_config.json", "hooks.json", "CLAUDE.md", "AGENTS.md", "GEMINI.md",
+            "config.json", "mcp-config.json", "permissions-config.json", "copilot-instructions.md"];
         let settings = || path.file_name().and_then(|name| name.to_str()).is_some_and(|name| SETTINGS.contains(&name));
         let agents = || AgentKind::ALL.into_iter().any(|agent| path.starts_with(self.paths.agent_root(agent))) && !settings();
         let temporary = || !path.starts_with(&self.paths.home) && (path.starts_with("/tmp") || path.starts_with(std::env::temp_dir()));

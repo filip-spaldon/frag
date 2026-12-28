@@ -555,7 +555,7 @@ fn destination(paths: &Paths, file: &Path) -> Result<PathBuf> {
     kept.extend(Some(paths.home.join(".claude.json")).filter(|config| config != file));
     for (agent, homes) in homes {
         for home in homes {
-            kept.extend(["CLAUDE.md", "AGENTS.md", "GEMINI.md", "config/AGENTS.md", "config/GEMINI.md"].map(|rules| home.join(rules)));
+            kept.extend(["CLAUDE.md", "AGENTS.md", "GEMINI.md", "config/AGENTS.md", "config/GEMINI.md", "copilot-instructions.md"].map(|rules| home.join(rules)));
             kept.extend(crate::homes::transcripts_in(&home, agent));
             kept.push(home);
         }

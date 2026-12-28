@@ -305,39 +305,43 @@ pub fn own_process() -> Result<(i32, u64)> {
 }
 
 /// When a process started; `None` when it is gone, also if nobody has waited for it yet.
-fn start_ticks(pid: i32) -> Option<u64> { parent_and_start(pid).map(|(_, start)| start) }
+fn start_ticks(pid: i32) -> Option<u64> { about(pid).map(|process| process.start) }
+
+struct About { parent: i32, group: i32, start: u64 }
 
 /// The process groups of what `root` started, without its own. A process whose parent ended is not found.
 pub(crate) fn groups_below(root: i32) -> Vec<i32> {
-    let parents: BTreeMap<i32, i32> = agent::process_ids().into_iter().filter_map(|pid| Some((pid, parent_and_start(pid)?.0))).collect();
-    // SAFETY: plain syscalls. One that fails gives -1.
-    let own = unsafe { [libc::getpgid(root), libc::getpgrp()] };
-    let groups: BTreeSet<i32> = parents.keys().filter(|&&pid| {
-        std::iter::successors(parents.get(&pid), |parent| parents.get(parent)).take(parents.len()).any(|parent| *parent == root)
-    }).map(|&pid| unsafe { libc::getpgid(pid) }).filter(|group| *group > 1 && !own.contains(group)).collect();
+    let all: BTreeMap<i32, About> = agent::process_ids().into_iter().filter_map(|pid| Some((pid, about(pid)?))).collect();
+    let Some(top) = all.get(&root) else { return Vec::new() };
+    // SAFETY: a plain syscall that cannot fail.
+    let own = [top.group, unsafe { libc::getpgrp() }];
+    let groups: BTreeSet<i32> = all.values().filter(|process| {
+        std::iter::successors(Some(process.parent), |parent| all.get(parent).map(|process| process.parent)).take(all.len()).any(|parent| parent == root)
+    }).map(|process| process.group).filter(|group| *group > 1 && !own.contains(group)).collect();
     groups.into_iter().collect()
 }
 
 #[cfg(target_os = "linux")]
-fn parent_and_start(pid: i32) -> Option<(i32, u64)> {
+fn about(pid: i32) -> Option<About> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
     // The name in parentheses can contain anything, also bytes that are no text; the state follows it, the start is field 22.
     let mut fields = std::str::from_utf8(stat.rsplit(|b| *b == b')').next()?).ok()?.split_ascii_whitespace();
     if matches!(fields.next()?, "Z" | "X") {
         return None;
     }
-    Some((fields.next()?.parse().ok()?, fields.nth(17)?.parse().ok()?))
+    let mut number = |skip| fields.nth(skip)?.parse::<u64>().ok();
+    Some(About { parent: number(0)? as i32, group: number(0)? as i32, start: number(16)? })
 }
 
 #[cfg(target_os = "macos")]
-fn parent_and_start(pid: i32) -> Option<(i32, u64)> {
+fn about(pid: i32) -> Option<About> {
     let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: an all-zero `proc_bsdinfo` is valid, and the call writes at most `size` bytes to it.
     let (got, info) = unsafe {
         let mut info: libc::proc_bsdinfo = std::mem::zeroed();
         (libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size), info)
     };
-    (got == size && info.pbi_status != libc::SZOMB).then(|| (info.pbi_ppid as i32, info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec))
+    (got == size && info.pbi_status != libc::SZOMB).then(|| About { parent: info.pbi_ppid as i32, group: info.pbi_pgid as i32, start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec })
 }
 
 fn file(dir: &Path, id: &str, ext: &str) -> PathBuf {

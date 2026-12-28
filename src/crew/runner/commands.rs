@@ -120,6 +120,8 @@ impl Runner {
                     // A task of Copilot ends only with its process, which begins again with the next message.
                     for role in left.iter().map(|((role, ..), _)| role.clone()).filter(|role| this.agent(role) == AgentKind::Copilot).collect::<BTreeSet<_>>() {
                         this.close(&role)?;
+                        // Nobody is left who could tell that the turn has ended.
+                        this.end_turn(&role, End::Interrupted)?;
                         left.retain(|((of, ..), _)| *of != role);
                     }
                     this.end_command(command, if left.is_empty() { Ok(()) } else {

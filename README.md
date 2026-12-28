@@ -158,6 +158,17 @@ install another agent.
 Outside setup frag never writes the configuration of an agent, and it never changes an agent's transcripts or databases. Rules files are
 yours: setup only names the agents that do not read `~/.agents/AGENTS.md`.
 
+### A skill for your agents
+
+[skills/frag](skills/frag/SKILL.md) teaches an agent to help you with frag: installing, setup and updates, finding and continuing sessions, crews and
+`config.toml`, shared memory, and a `frag-server`. Put it where all agents find it, then ask any of them, for example "bring my notes together with frag":
+
+```sh
+git clone --depth 1 https://github.com/filip-spaldon/frag /tmp/frag-skill
+mkdir -p ~/.agents/skills && cp -r /tmp/frag-skill/skills/frag ~/.agents/skills/
+frag setup    # links it for Claude and Agy
+```
+
 ### Completion for zsh
 
 ```sh

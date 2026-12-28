@@ -31,6 +31,8 @@ and memory are shared through `~/.agents`.
 - `src/tui/`: `app.rs` (state, keys), `ui.rs` (drawing), `open_dialog.rs`, `crew_*.rs` (crew window),
   `theme.rs` (16 ANSI colors only, but for the soft OSC 11 background in `theme::chat_user()`), `tests`.
 
+- `skills/frag/`: the skill that teaches agents to use frag. A change of a command, a path or `config.toml` belongs there too.
+
 ## Hard rules
 - Never write to the user's own agent dirs: `~/.claude`, `~/.codex`, `~/.gemini`, `~/.agents`.
   Exceptions in the product: `frag setup` (after a shown diff and a yes) and notes in `~/.agents/memory`.

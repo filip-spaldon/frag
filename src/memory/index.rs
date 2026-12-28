@@ -595,6 +595,7 @@ fn parse_page(file: &DiscoveredFile, doc: frontmatter::ParsedDoc, file_hash: Str
             "tools/claude.md" => "claude".to_string(),
             "tools/codex.md" => "codex".to_string(),
             "tools/agy.md" => "agy".to_string(),
+            "tools/copilot.md" => "copilot".to_string(),
             _ => "any".to_string(),
         });
 

@@ -207,15 +207,21 @@ fn close(conn: &Connection, session: &str) -> Result<()> {
     Ok(())
 }
 
-/// The calls of a turn in order, with their inbox ids.
-pub fn of_turn(conn: &Connection, session: &str, turn: &str) -> Result<Vec<(i64, Call)>> {
+/// The calls of a turn in order, with their inbox ids. `own`: the tools the role itself has called, as far as its agent tells who
+/// called. A call with an id that is not among them is one of a subagent, or of nobody frag knows.
+pub fn of_turn(conn: &Connection, session: &str, turn: &str, own: Option<&std::collections::BTreeSet<String>>) -> Result<Vec<(i64, Call)>> {
     let mut query = conn.prepare(
-        "SELECT id,json_remove(payload_json,'$.native') FROM crew_inbox WHERE session_id=?1 AND turn_id=?2 AND kind='call' AND status='open' ORDER BY id")?;
+        "SELECT id,payload_json FROM crew_inbox WHERE session_id=?1 AND turn_id=?2 AND kind='call' AND status='open' ORDER BY id")?;
     let rows = query.query_map([session, turn], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
-    rows.map(|row| {
+    let mut calls = Vec::new();
+    for row in rows {
         let (id, call) = row?;
-        Ok((id, serde_json::from_str(&call)?))
-    }).collect()
+        let mut call: Value = serde_json::from_str(&call)?;
+        let native = call.as_object_mut().and_then(|call| call.remove("native"));
+        let foreign = native.as_ref().and_then(Value::as_str).is_some_and(|native| own.is_some_and(|own| !own.contains(native)));
+        if !foreign { calls.push((id, serde_json::from_value(call)?)); }
+    }
+    Ok(calls)
 }
 
 /// What a role's turn reports: its last `crew_report`, else its last message. A question is an open item,
@@ -308,7 +314,7 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value, native: Op
             ensure!(question.chars().count() <= QUESTION, "'question' has more than {QUESTION} characters");
             ensure!(options.len() <= OPTIONS && options.iter().all(|option| (1..=OPTION).contains(&option.chars().count())),
                 "'options' are at most {OPTIONS} answers of 1 to {OPTION} characters");
-            let asked = of_turn(&tx, &caller.session, &turn)?.iter().any(|(_, call)| matches!(call, Call::Ask { .. }));
+            let asked = of_turn(&tx, &caller.session, &turn, None)?.iter().any(|(_, call)| matches!(call, Call::Ask { .. }));
             ensure!(!asked, "you have asked already: end your turn now");
             if caller.role == COORDINATOR {
                 "The user sees the question. End your turn now; the answer is their next message."
@@ -432,7 +438,7 @@ mod tests {
         }
 
         fn calls(&self, turn: &str) -> Vec<Call> {
-            of_turn(&self.store.conn, &self.session, turn).unwrap().into_iter().map(|(_, call)| call).collect()
+            of_turn(&self.store.conn, &self.session, turn, None).unwrap().into_iter().map(|(_, call)| call).collect()
         }
     }
 
@@ -518,7 +524,7 @@ mod tests {
     fn a_role_reports_or_asks() {
         let crew = Crew::new();
         let result = |turn: &str| JobResult { role: "executor".into(), facts: Facts::default(), tokens: Default::default(),
-            report: report(&of_turn(&crew.store.conn, &crew.session, turn).unwrap(), "Last words.") };
+            report: report(&of_turn(&crew.store.conn, &crew.session, turn, None).unwrap(), "Last words.") };
 
         let role = crew.turn("executor", "t1");
         for (args, says) in [

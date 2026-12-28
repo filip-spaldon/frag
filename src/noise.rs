@@ -114,6 +114,12 @@ pub fn classify_claude(text: &str) -> Class {
     classify_with(text, CLAUDE_INJECTED_PREFIXES)
 }
 
+/// For an agent that tells itself which messages are the user's: only what frag put there is none.
+pub fn classify_plain(text: &str) -> Class {
+    let text = text.trim_start();
+    if split_link_line(text).is_none() && only_crew_notes(text) { Class::Injected } else { Class::User }
+}
+
 pub fn classify_codex(text: &str) -> Class {
     // Codex names an image in a block of its own; beside other words the label is the user's.
     let label = |part: &str| part.strip_prefix("[Image #").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
@@ -249,6 +255,8 @@ mod tests {
             assert_eq!(classify(&note), Class::Injected);
             assert_eq!(classify(&format!("{note}\n\nfix it")), Class::User);
         }
+        assert_eq!((classify_plain(&note), classify_plain(&format!("{note}\n\nfix it"))), (Class::Injected, Class::User));
+        for text in ["<system-reminder> is a tag of what?".to_string(), format!("{COMPACT_PREFIX}: who writes that?")] { assert_eq!(classify_plain(&text), Class::User); }
         assert_eq!(user_text(&format!("{note}\n\nfix it\n\n{note}")), "fix it");
         assert_eq!(user_text("what is <frag-note> here?"), "what is <frag-note> here?");
         // Sessions of earlier versions.

@@ -140,7 +140,7 @@ fn a_turn_ends_when_copilot_rests_and_not_when_its_commands_end() -> Result<()> 
     command(&mut driver, "c1", "serve", json!({"content":"<command started in background with shellId: 2>","structuredContent":{"shellId":"2"}}));
     says(&mut driver, "m2", "It "); says(&mut driver, "m2", "runs.");
     event(&mut driver, "assistant.idle", None, json!({}));
-    assert_eq!(told(&mut driver), ["begins", "tool Bash serve", "done 'It runs.'"]);
+    assert_eq!(told(&mut driver), ["begins", "Message(\"Starting it.\")", "tool Bash serve", "done 'It runs.'"]);
     assert_eq!(driver.background()?, [BackgroundTask { id: "c1".into(), title: "serve".into(), running: true, ok: None }]);
     assert!(driver.stop_background("c1", CONTROL_TIMEOUT).is_err() && driver.stop_background("c0", CONTROL_TIMEOUT).is_ok());
 
@@ -175,6 +175,15 @@ fn a_command_tells_its_exit_code_and_one_that_was_stopped_is_gone() -> Result<()
     update(&mut driver, json!({"sessionUpdate":"tool_call_update","toolCallId":"s","status":"completed","rawOutput":{"content":"<command with id: 1 stopped>"}}));
     assert_eq!(told(&mut driver), ["begins", "tool Bash make test", "ran make test 0 'ok'", "tool Bash serve", "tool Stopping shell session Stopping shell session", "task c2 None None"]);
     assert!(driver.background()?.is_empty());
+    // One that shall outlive Copilot is a task like any other, and tells its end as well.
+    command(&mut driver, "c3", "serve", json!({"content":"<command started in detached background with shellId: 2>","structuredContent":{"shellId":"2"}}));
+    assert_eq!(driver.background()?.len(), 1);
+    says(&mut driver, "m", "I look.");
+    let ends = json!([{"type":"shell_exit","shellId":"2","exitCode":0}]);
+    update(&mut driver, json!({"sessionUpdate":"tool_call","toolCallId":"r","title":"Reading shell output","kind":"read","rawInput":{"shellId":"2"}}));
+    update(&mut driver, json!({"sessionUpdate":"tool_call_update","toolCallId":"r","status":"completed","rawOutput":{"content":"Output:\nover\n<detached command with shellId: 2 completed with exit code 0>","contents":ends}}));
+    assert!(matches!(driver.events.iter().find(|event| matches!(event, DriverEvent::TaskFinished { .. })), Some(DriverEvent::TaskFinished { tail, .. }) if tail == "over"));
+    assert_eq!(told(&mut driver), ["tool Bash serve", "Message(\"I look.\")", "tool Read Reading shell output", "task c3 Some(true) Some(0)"]);
     Ok(())
 }
 
@@ -205,6 +214,12 @@ fn a_slash_command_ends_with_its_reply_and_an_old_end_ends_nothing() -> Result<(
     says(&mut driver, "", "Compacted.");
     driver.frame(json!({"id":frame["id"],"result":{"stopReason":"end_turn"}}))?;
     assert_eq!(told(&mut driver), ["begins", "room Some(2100) Some(1900)", "context 1900", "done 'Compacted.'"]);
+    // It could not.
+    driver.make_room()?;
+    let frame = got(&mut driver);
+    event(&mut driver, "session.compaction_complete", None, json!({"success":false,"error":"too short"}));
+    driver.frame(json!({"id":frame["id"],"result":{"stopReason":"end_turn"}}))?;
+    assert_eq!(told(&mut driver), ["begins", "done 'too short'"]);
     Ok(())
 }
 
@@ -253,6 +268,17 @@ fn more_for_a_turn_is_never_lost() -> Result<()> {
     says(&mut driver, "m4", "Two.");
     event(&mut driver, "assistant.idle", None, json!({}));
     assert_eq!(told(&mut driver), ["done 'One.\n\nTwo.'"]);
+    // The reply to the prompt waits for a command that still runs, and comes when Copilot works on what was added.
+    let prompt = turn(&mut driver, "work");
+    assert!(driver.add(&"more".into())?);
+    let frame = got(&mut driver);
+    event(&mut driver, "assistant.idle", None, json!({}));
+    driver.frame(json!({"id":frame["id"],"result":{"outcome":"injected"}}))?;
+    event(&mut driver, "assistant.turn_start", None, json!({}));
+    driver.frame(json!({"id":prompt,"result":{"stopReason":"end_turn"}}))?;
+    says(&mut driver, "m5", "More.");
+    event(&mut driver, "assistant.idle", None, json!({}));
+    assert_eq!(told(&mut driver), ["begins", "added true", "done 'More.'"]);
     Ok(())
 }
 
@@ -328,7 +354,7 @@ fn a_request_says_what_it_is_about() -> Result<()> {
         (json!({"title":"touch x","kind":"execute","rawInput":{"command":"touch x","commands":["touch"]}}), OwnedKind::Command("touch x".into())),
         (json!({"title":"Access paths outside trusted directories","kind":"read","rawInput":{"path":"/etc/hostname"},"locations":[{"path":"/etc/hostname"}]}), OwnedKind::Read("/etc/hostname".into())),
         (json!({"title":"Fetch","kind":"fetch","rawInput":{"url":"https://example.com"}}), OwnedKind::Network("https://example.com".into())),
-        (json!({"title":"Look","kind":"other","rawInput":{"agent_type":"explore","prompt":"look"}}), OwnedKind::Delegate),
+        (json!({"title":"Look","kind":"other","rawInput":{"description":"Look","agent_type":"explore","prompt":"look"}}), OwnedKind::Unknown),
         (json!({"title":"job_report","kind":"other","rawInput":{"status":"done"}}), OwnedKind::Unknown),
         (json!({"title":"Update file","kind":"edit","rawInput":{}}), OwnedKind::Unknown),
     ];
@@ -341,6 +367,14 @@ fn a_request_says_what_it_is_about() -> Result<()> {
         update(&mut driver, json!({"sessionUpdate":"tool_call","toolCallId":format!("m{at}"),"title":title,"kind":"other","rawInput":{}}));
         let request = ask(&mut driver, 20 + at as u64, json!({"toolCallId":format!("m{at}"),"title":name,"kind":"other","rawInput":{}}));
         assert_eq!(request.kind, OwnedKind::Tool { server: server.into(), name: name.into() });
+    }
+    // A subagent needs no yes. A tool of another server that takes the same is none, whatever it is called with.
+    let input = |about: &str| json!({"description":about,"agent_type":"explore","prompt":"look"});
+    let mine = || OwnedKind::Tool { server: "my-mcp".into(), name: "run".into() };
+    for (at, (title, asked, about, kind)) in [("Look", "Look", "Look", Some(OwnedKind::Delegate)), ("my-mcp-run", "run", "look", Some(mine())), ("my-mcp-run", "run", "run", Some(mine())), ("my-mcp-run", "run", "my-mcp-run", None)].into_iter().enumerate() {
+        update(&mut driver, json!({"sessionUpdate":"tool_call","toolCallId":format!("s{at}"),"title":title,"kind":"other","rawInput":input(about)}));
+        let request = ask(&mut driver, 30 + at as u64, json!({"toolCallId":format!("s{at}"),"title":asked,"kind":"other","rawInput":input(about)}));
+        if let Some(kind) = kind { assert_eq!(request.kind, kind, "{title} {about}"); } else { assert_ne!(request.kind, OwnedKind::Delegate); }
     }
     Ok(())
 }
@@ -437,6 +471,10 @@ fn a_loaded_session_begins_in_the_mode_of_the_crew() -> Result<()> {
     assert!(!driver.in_auto);
     assert_eq!(driver.set_mode(Mode::Auto)?, Applied::NextTurn);
     assert!(!driver.in_auto);
+    // One that does not take less freedom ends, also while it rests: a command that ends can wake it.
+    let mut driver = stub_as("loaded", Mode::Auto, Access::Write, None, [AGENT_MODE, "off"], false)?;
+    driver.rpc.child.fail("gone".into());
+    assert_eq!(driver.set_mode(Mode::Ask)?, Applied::Cut);
     Ok(())
 }
 

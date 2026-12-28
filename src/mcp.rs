@@ -2692,7 +2692,7 @@ mod tests {
         // Copilot tells which of its calls that is.
         let diff = s.call(&json!({"name": "crew_report", "arguments": {"status": "done", "did": "It."}, "_meta": {"com.github.copilot/toolCallId": "call_1"}}));
         assert!(diff.get("isError").is_none(), "{diff}");
-        let calls = || calls::of_turn(&store.conn, "s1", "t1").unwrap().len();
+        let calls = || calls::of_turn(&store.conn, "s1", "t1", None).unwrap().len();
         assert_eq!(calls(), 2);
         calls::take_back(&store.conn, "s1", "call_1").unwrap();
         assert_eq!(calls(), 1);

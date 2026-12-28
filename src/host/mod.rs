@@ -315,9 +315,10 @@ pub(crate) fn groups_below(root: i32) -> Vec<i32> {
     let Some(top) = all.get(&root) else { return Vec::new() };
     // SAFETY: a plain syscall that cannot fail.
     let own = [top.group, unsafe { libc::getpgrp() }];
-    let groups: BTreeSet<i32> = all.values().filter(|process| {
-        std::iter::successors(Some(process.parent), |parent| all.get(parent).map(|process| process.parent)).take(all.len()).any(|parent| parent == root)
-    }).map(|process| process.group).filter(|group| *group > 1 && !own.contains(group)).collect();
+    let below = |process: &&About| std::iter::successors(Some(process.parent), |parent| all.get(parent).map(|process| process.parent)).take(all.len()).any(|parent| parent == root);
+    // A group that another process leads is not one that `root` made, even if something below it went there.
+    let groups: BTreeSet<i32> = all.values().filter(below).map(|process| process.group)
+        .filter(|group| *group > 1 && !own.contains(group) && all.get(group).as_ref().is_none_or(below)).collect();
     groups.into_iter().collect()
 }
 

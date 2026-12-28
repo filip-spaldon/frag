@@ -152,6 +152,7 @@ impl Runner {
             DriverEvent::Notice(text) => log(self, Kind::Notice, &text, json!({}))?,
             DriverEvent::ToolStart { id, name, summary, agent } => {
                 self.said_so_far(role)?;
+                let own = agent.is_none();
                 match agent {
                     Some(agent) => {
                         self.of_subagent(role, &agent, Kind::Tool, &summary, json!({"id": id, "name": name, "agent": agent}))?;
@@ -163,6 +164,7 @@ impl Runner {
                 }
                 if let Some(turn) = &mut self.live(role).turn {
                     if crate::crew::calls::is_tool(&name) { turn.crew_calls.insert(id.clone()); }
+                    if own { turn.own_tools.insert(id.clone()); }
                     turn.tools.insert(id);
                 }
             }

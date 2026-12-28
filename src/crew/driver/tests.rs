@@ -310,6 +310,31 @@ sys.stdin.read()
     Ok(())
 }
 
+/// Something below an agent can go into the group of another one, which is not ended for that.
+#[test]
+fn a_group_that_another_process_leads_is_not_its_own() -> anyhow::Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    let mut other = Command::new("sleep").arg("30").process_group(0).spawn()?;
+    let mut root = Command::new("python3").args(["-c", r#"
+import os, subprocess, sys
+went = subprocess.Popen(["sleep", "30"], process_group=int(sys.argv[1]))
+own = subprocess.Popen(["sleep", "30"], process_group=0)
+print(own.pid, flush=True)
+sys.stdin.read()
+went.kill(); own.kill()
+"#]).arg(other.id().to_string()).process_group(0).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
+    let mut own = String::new();
+    BufReader::new(root.stdout.take().unwrap()).read_line(&mut own)?;
+    let found = crate::host::groups_below(root.id() as i32);
+    drop(root.stdin.take());
+    root.wait()?;
+    other.kill()?;
+    other.wait()?;
+    assert_eq!(found, [own.trim().parse::<i32>()?]);
+    Ok(())
+}
+
 /// The second group loses its first process by a `SIGTERM`, and what is left of it does not listen to one.
 #[test]
 fn what_the_agent_left_running_ends_with_it() -> anyhow::Result<()> {

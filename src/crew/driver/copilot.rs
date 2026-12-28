@@ -43,8 +43,6 @@ struct Tool {
     agent: Option<String>,
     /// The shell that the tool reads or stops.
     shell: Option<String>,
-    /// It starts a command that shall outlive Copilot.
-    detached: bool,
     ended: bool,
 }
 
@@ -198,7 +196,11 @@ impl CopilotDriver {
             }
             // One that failed or was interrupted before its first step says no more than that.
             ("assistant.idle", None) if self.active && (self.begun || self.cancelling || self.failed.is_some()) => {
-                if self.steering.is_some() && !self.cancelling && data["aborted"] != true { self.held = true; } else { self.finish(None, if data["aborted"] == true { "cancelled" } else { "" }); }
+                if self.steering.is_some() && !self.cancelling && data["aborted"] != true {
+                    self.held = true;
+                    // Its reply can come only when a command ends, long after Copilot took what was added.
+                    self.old_prompts.extend(self.prompt.take());
+                } else { self.finish(None, if data["aborted"] == true { "cancelled" } else { "" }); }
             }
             ("assistant.usage", child) => {
                 let cached = data["cacheReadTokens"].as_u64().unwrap_or_default();
@@ -230,6 +232,10 @@ impl CopilotDriver {
                 let (before, after) = (data["preCompactionTokens"].as_u64(), data["postCompactionTokens"].as_u64());
                 let made = self.room.made();
                 self.events.push_back(if before.is_some() && after.is_some() { DriverEvent::Compacted { before, after } } else { made });
+            }
+            ("session.compaction_complete", None) => {
+                self.room.before = None;
+                if std::mem::take(&mut self.makes_room) && self.words.is_blank() { self.words.push(nonempty(&data["error"]).unwrap_or("Copilot could not sum up its session")); }
             }
             _ => {}
         }
@@ -294,19 +300,22 @@ impl CopilotDriver {
                 };
                 self.tools.remove(&ended);
             }
-            if child.is_none() && !self.words.is_blank() { self.progress = self.words.take(); }
+            if child.is_none() && !self.words.is_blank() {
+                self.progress = self.words.take();
+                self.events.push_back(DriverEvent::Message(self.progress.clone()));
+            }
             let (name, summary) = describe(update, self.server);
             let input = raw_input(update);
             let tool = Tool {
                 name: clipped_tail(&name).into(), line: command_line(update).map(str::to_owned), agent: child.map(str::to_owned),
-                shell: nonempty(&input["shellId"]).map(str::to_owned), detached: input["detach"] == true, ended: false,
+                shell: nonempty(&input["shellId"]).map(str::to_owned), ended: false,
             };
             if tool.line.as_ref().is_some_and(|line| line.len() > MAX_TOOL_BYTES) {
                 self.rpc.child.fail("ACP command exceeds retained tool limit".into());
                 return;
             }
             self.events.push_back(DriverEvent::ToolStart {
-                id: id.into(), name: tool.name.clone(), summary: clipped_tail(&summary).into(), agent: tool.agent.clone().filter(|child| self.children.contains_key(child)),
+                id: id.into(), name: tool.name.clone(), summary: clipped_tail(&summary).into(), agent: tool.agent.clone(),
             });
             self.tools.insert(id.into(), tool);
         }
@@ -333,7 +342,7 @@ impl CopilotDriver {
             (Some(line), Some(end)) => if let Some(exit) = end["exitCode"].as_i64().and_then(|code| i32::try_from(code).ok()) {
                 self.events.push_back(DriverEvent::CommandEnd { line: line.clone(), exit, tail: clipped_tail(&text).into() });
             },
-            (Some(line), None) => if ok && !tool.detached && let Some(number) = number && self.shells.len() < MAX_PENDING {
+            (Some(line), None) => if ok && let Some(number) = number && self.shells.len() < MAX_PENDING {
                 self.shells.insert(number.into(), Shell { id: id.into(), line: line.clone() });
                 self.events.push_back(DriverEvent::BackgroundChanged);
             },
@@ -598,10 +607,11 @@ impl Driver for CopilotDriver {
         self.wants_auto = wants_auto(mode, self.access);
         let looser = self.wants_auto && !self.in_auto && self.no_auto.is_none();
         let stricter = !self.wants_auto && self.in_auto;
+        // Also without a turn a command that ends can wake Copilot, which would then work by the old mode.
         // A turn that runs gets more freedom only with the next one. What takes freedom away is sent at once, but nobody
         // has seen whether Copilot holds to it before the turn ends.
         if self.active && looser { return Ok(Applied::NextTurn); }
-        if let Err(error) = self.sync_mode() { return if self.active && stricter { Ok(Applied::Cut) } else { Err(error) }; }
+        if let Err(error) = self.sync_mode() { return if stricter { Ok(Applied::Cut) } else { Err(error) }; }
         Ok(if self.active && stricter { Applied::NextTurn } else { Applied::Now })
     }
 
@@ -689,7 +699,10 @@ fn command_line(tool: &Value) -> Option<&str> { if tool["kind"] == "execute" { n
 fn shell_text(output: &Value) -> String {
     let text = field_string(output, &["content", "message"]).unwrap_or_else(|| strings(output));
     let last = text.trim_end().rsplit_once('\n').map_or(text.trim_end(), |(_, last)| last);
-    if last.starts_with("<shellId: ") && last.ends_with('>') { text.trim_end()[..text.trim_end().len() - last.len()].trim_end().into() } else { text.into() }
+    let detached = last.starts_with("<detached command with shellId: ");
+    if !(detached || last.starts_with("<shellId: ")) || !last.ends_with('>') { return text.into(); }
+    let text = text.trim_end()[..text.trim_end().len() - last.len()].trim_end();
+    if detached { text.strip_prefix("Output:\n").unwrap_or(text).into() } else { text.into() }
 }
 
 /// The name of a tool as the other agents call theirs, and what it works on. ACP has only a title for both.
@@ -711,7 +724,11 @@ fn describe(tool: &Value, server: &str) -> (String, String) {
     (word.into(), title.into())
 }
 
-fn is_delegate(tool: &Value) -> bool { tool["rawInput"]["agent_type"].is_string() && tool["rawInput"]["prompt"].is_string() }
+/// Its title is the description it was given; that of an MCP tool is the name of the tool.
+fn is_delegate(tool: &Value) -> bool {
+    let input = &tool["rawInput"];
+    input["agent_type"].is_string() && input["prompt"].is_string() && nonempty(&input["description"]).is_some_and(|about| tool["title"] == about)
+}
 
 /// The files an edit is about: the one it names, those in its diff and those in a patch.
 fn edited(tool: &Value) -> BTreeSet<PathBuf> {
@@ -743,7 +760,8 @@ fn tool_kind(asked: &Value, known: Option<&Tool>, cwd: &Path) -> OwnedKind {
             if !files.is_empty() && (asked["kind"] != "move" || files.len() >= 2) { return OwnedKind::Edit(files.into_iter().collect()); }
         }
         Some("fetch") => if let Some(url) = nonempty(&input["url"]) { return OwnedKind::Network(url.into()); },
-        _ if is_delegate(asked) => return OwnedKind::Delegate,
+        // Both times: this needs no yes, and an MCP tool may take the same fields.
+        _ if is_delegate(asked) && known.is_some_and(|tool| tool.name == "Task") => return OwnedKind::Delegate,
         _ => if let Some(name) = known.map(|tool| &*tool.name) {
             if let Some((server, name)) = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) { return OwnedKind::Tool { server: server.into(), name: name.into() }; }
             let tool = strings(&asked["title"]);

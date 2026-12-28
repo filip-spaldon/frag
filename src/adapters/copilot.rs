@@ -126,7 +126,7 @@ fn record(ty: &str, data: &Value, id: String, ts: Option<i64>, out: &mut ParseOu
             // Skills, other agents and autopilot write in the user's place.
             let own = data["source"].as_str().is_none_or(|source| source == "user")
                 && data["agentAuthored"] != true && data["isAutopilotContinuation"] != true;
-            let class = if own { noise::classify_claude(&content) } else { Class::Injected };
+            let class = if own { noise::classify_plain(&content) } else { Class::Injected };
             out.items.push(match class {
                 Class::User => item(id, ItemKind::User, noise::user_text(&content)),
                 Class::Compact => item(id, ItemKind::CompactSummary, content),

@@ -118,6 +118,8 @@ pub(super) struct Turn {
     pub tools: BTreeSet<String>,
     /// Those of `tools` that are frag's own for the crew.
     pub crew_calls: BTreeSet<String>,
+    /// All it has called itself, without its subagents.
+    pub own_tools: BTreeSet<String>,
     /// An interrupt or an error ended it.
     pub cut: bool,
     /// Background tasks that ended meanwhile, by their native ids.
@@ -833,7 +835,7 @@ impl Runner {
             self.event(Entry::new(Kind::Error, &format!("{} broke off: {reason}", self.def.lead_first())).role(COORDINATOR).parent(turn.id))?;
             if !unheard { self.flow.apply(Input::Notice(format!("Your last turn broke off: {failure}")))?; }
         } else if !stopped && !failed {
-            for (_, call) in calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())? {
+            for (_, call) in calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string(), Some(&turn.own_tools))? {
                 gave = true;
                 match call {
                     // The user can turn a role off meanwhile.
@@ -906,7 +908,7 @@ impl Runner {
     /// Puts what the Coordinator gave to crew_later into the queue, however its turn ended: it was told that this is done.
     fn divided(&mut self, turn: &mut Turn) -> Result<()> {
         let mut known: Vec<String> = turn.todo.info["later"].as_array().into_iter().flatten().filter_map(Value::as_str).map(report::flat).collect();
-        for (_, call) in calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())? {
+        for (_, call) in calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string(), Some(&turn.own_tools))? {
             let Call::Later { task } = call else { continue };
             // Once is enough, also when it goes on with a turn that gave this part already.
             let flat = report::flat(&task);
@@ -930,7 +932,7 @@ impl Runner {
 
     fn end_job_turn(&mut self, role: &str, id: JobId, mut turn: Turn, end: End, changed: bool) -> Result<()> {
         turn.seen.tokens += turn.tokens;
-        let calls = calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())?;
+        let calls = calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string(), Some(&turn.own_tools))?;
         let reported = calls.iter().any(|(_, call)| matches!(call, Call::Report(_)));
         // What broke a turn counts also after a report, but not when the job gets another turn for the same text.
         let again = matches!(end, End::Later(_)) || turn.limit.is_some();

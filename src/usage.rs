@@ -635,7 +635,8 @@ fn fetch_copilot_live(cfg: &Config) -> LiveQuota {
     use crate::adapters::copilot::live;
     let mut out = LiveQuota { source: default_source(AgentKind::Copilot).into(), ..LiveQuota::default() };
     let asked = tempfile::tempdir().map_err(anyhow::Error::from).and_then(|cwd| live::ask(
-        live::query_command(&cfg.agent(AgentKind::Copilot).binary).current_dir(cwd.path()), "account.getQuota", Instant::now() + Duration::from_secs(18)));
+        live::query_command(&cfg.agent(AgentKind::Copilot).binary).current_dir(cwd.path()), "account.getQuota", Instant::now() + Duration::from_secs(18)))
+        .and_then(|(who, quota)| { anyhow::ensure!(quota["quotaSnapshots"].is_object(), live::OTHER); Ok((who, quota)) });
     match asked {
         Ok((who, quota)) => {
             out.account = who["login"].as_str().map(str::to_owned);

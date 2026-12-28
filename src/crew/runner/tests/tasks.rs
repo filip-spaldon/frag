@@ -506,22 +506,25 @@ fn a_stop_that_ends_copilot_ends_its_turn() {
     assert_eq!(crew.answers(), ["Here."]);
 }
 
-/// In Copilot a subagent has the tools of the crew, too.
+/// In Copilot a subagent has the tools of the crew, too. `ends`: whether its call still ends before the turn does.
 #[test]
 fn a_subagent_reports_no_job() {
-    let mut crew = Crew::with(crew_without_checks(Mode::Auto));
-    let (store, session) = (crew.paths.db.clone(), crew.session.clone());
-    let named = Step::Do(Box::new(move || {
-        let store = crate::store::Store::open(&store).unwrap();
-        assert_eq!(store.conn.execute("UPDATE crew_inbox SET payload_json=json_set(payload_json,'$.native','call_1') WHERE session_id=?1 AND kind='call' AND role='executor'", [&session]).unwrap(), 1);
-    }));
-    let tool = DriverEvent::ToolStart { id: "call_1".into(), name: "mcp__frag-crew__crew_report".into(), summary: "report".into(), agent: Some("child".into()) };
-    crew.agents.turn(COORDINATOR, [give("executor", "look")]);
-    crew.agents.turn("executor", [Step::Event(tool), report("done", "The child is done."), named,
-        Step::Event(DriverEvent::ToolEnd { id: "call_1".into(), ok: true, summary: "Reported.".into() }), report("partial", "Half of it.")]);
-    crew.agents.turn(COORDINATOR, [done("Ok.")]);
-    crew.say("go");
-    assert_eq!(calls::of_turn(&crew.store.conn, &crew.session, &crew.store.conn.query_row("SELECT turn_id FROM crew_inbox WHERE kind='call' AND role='executor'", [], |row| row.get::<_, String>(0)).unwrap()).unwrap().len(), 1);
+    for (agent, ends, reported) in [(Some("child"), true, false), (Some("child"), false, false), (None, true, true), (None, false, true)] {
+        let mut crew = Crew::with(crew_without_checks(Mode::Auto));
+        let (store, session) = (crew.paths.db.clone(), crew.session.clone());
+        let named = Step::Do(Box::new(move || {
+            let store = crate::store::Store::open(&store).unwrap();
+            assert_eq!(store.conn.execute("UPDATE crew_inbox SET payload_json=json_set(payload_json,'$.native','call_1') WHERE session_id=?1 AND kind='call' AND role='executor'", [&session]).unwrap(), 1);
+        }));
+        let begin = Step::Event(DriverEvent::ToolStart { id: "call_1".into(), name: "mcp__frag-crew__crew_report".into(), summary: "report".into(), agent: agent.map(str::to_owned) });
+        let end = Step::Event(DriverEvent::ToolEnd { id: "call_1".into(), ok: true, summary: "Reported.".into() });
+        crew.agents.turn(COORDINATOR, [give("executor", "look")]);
+        crew.agents.turn("executor", [begin, report("done", "It is all done."), named].into_iter().chain(ends.then_some(end)).chain([done("Half of it.")]));
+        crew.agents.turn(COORDINATOR, [done("Ok.")]);
+        crew.say("go");
+        let result = crew.texts(Kind::Result).join("\n");
+        assert_eq!((result.contains("It is all done."), result.contains("Half of it.")), (reported, !reported), "{agent:?} {ends}: {result}");
+    }
 }
 
 /// What Copilot refuses by a rule of frag counts as one of frag.

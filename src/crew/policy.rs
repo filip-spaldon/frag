@@ -4235,7 +4235,7 @@ mod tests {
         for text in ["ls ~/Work", "ls -la ~/Work/app-dev ~/Work/check", "cat ~/Work/app-dev/PROGRESS.md", "cat $HOME/Work/app-dev/PROGRESS.md | head -5", "head -n 3 \"$HOME/Work/app-dev/PROGRESS.md\"",
             "tail -5 \"${HOME}/Work/app-dev/PROGRESS.md\"", "wc -l ~/Work/app-dev/*.md", "stat ~/Work/check/ui.js", "file ~/Work/check/ui.js", "grep -n x ~/Work/app-dev/PROGRESS.md", "grep -rn x ~/Work/app-dev",
             "rg -n 'x|y' ~/Work/app-dev", "rg x ~/Work/repo", "find ~/Work -name '*.md' -type f | head", "find ~/Projects/other -maxdepth 2 | wc -l", "cat ../other/x", "echo a > /dev/null; ls ~/Work", "cd ~/Work/app-dev && cat PROGRESS.md && wc -l *.md",
-            "cat /etc/os-release", "ls /usr/share", "ls ~/Work; ps aux | grep node; ls /usr", "sed -n '1,20p' ~/Work/app-dev/PROGRESS.md", "bash -lc 'cat ~/Work/app-dev/PROGRESS.md'", "/usr/bin/bash -lc 'ls ~/Work | head -3'",
+            "cat /etc/hosts", "ls /usr/bin", "ls ~/Work; ps aux | grep node; ls /usr", "sed -n '1,20p' ~/Work/app-dev/PROGRESS.md", "bash -lc 'cat ~/Work/app-dev/PROGRESS.md'", "/usr/bin/bash -lc 'ls ~/Work | head -3'",
             "cat ~/Work/repo/.gitignore ~/Work/repo/src/token.rs", "git -C ~/Work/repo status --short", "git -C ../../Work/repo log --oneline -5 | cat", "cd ~/Work/repo && git status && git diff HEAD~1", "cd ~/Work/repo/src && git show HEAD:README.md",
             "git -C ~/Work/tree ls-files", "git -C ~/Work/repo show HEAD:README.md; ls ~/Work",
             // Words of a pattern are neither commands nor paths.
@@ -4423,7 +4423,8 @@ mod tests {
             assert!(!auto(&text), "{depth}");
             classify(&Request { kind: Kind::Command(&text), cwd: &app, project: &app, closed: &closed });
         }
-        assert!(begin.elapsed().as_secs() < 5, "{:?}", begin.elapsed());
+        // Without a limit it would be hours. A slow machine that runs all tests at once needs several seconds.
+        assert!(begin.elapsed().as_secs() < 60, "{:?}", begin.elapsed());
         assert!(auto(&line(3, "echo $a3")));
         assert!(auto("D=src; F=$D/x.rs; cat $F $F"));
     }

@@ -2,7 +2,7 @@
 
 Notable changes per release. The design and current behavior are in [SPEC.md](SPEC.md).
 
-## Unreleased
+## v0.11.0 (2026-12-28)
 
 This version starts with an empty database. The old one stays untouched beside it, and `frag import` brings single
 sessions over. Update `frag-server` first, then join each workspace again.

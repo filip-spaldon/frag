@@ -483,7 +483,9 @@ fn a_process_in_a_listed_place_stops_the_reset() {
     let sh = || Command::new("sh");
     let refused = || {
         f.refused(&backup, "sh (process ");
-        assert!(f.plan().unwrap().contains("Not possible now: sh (process "));
+        // The sh of macOS calls itself bash.
+        let plan = f.plan().unwrap();
+        assert!(plan.contains("Not possible now: ") && plan.contains("sh (process "), "{plan}");
     };
     while_running(sh().env("LOG", &log), "exec 3>>\"$LOG\"", refused);
     while_running(sh().current_dir(env.join("claude")), "", refused);

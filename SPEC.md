@@ -229,7 +229,7 @@ frag does not own private agent homes and does not render or sync shared rules, 
 subagents, hooks, themes or third-party MCP servers into any agent directory. Agents load rules
 and their own configuration themselves.
 
-`launch::role_injection(frag_bin)` supplies the per-role MCP commands for `frag` and `frag-crew`.
+`launch::role_injection(frag_bin)` supplies the per-role MCP commands for `frag` and `frag-crew` (`frag-work` in Solo).
 `launch::role_env(command)` strips the `HERDR_*` environment and shell, Git and ripgrep overrides
 that could make a command act differently from what the permission policy classified. Home
 variables stay as inherited. `launch::write_private_file` writes
@@ -643,7 +643,10 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   files so far; a role that waits says for whom, or that it waits for the user. When the turn is over: its files with the lines added and removed (as git counted them, summed
   over its jobs, without files that came and went), how its tests ended, and the commits on branches; `only read` for a role that cannot write. The
   names of the files take two rows at most, then `and 7 more`. The rule has the time so far, then the sum of all files. The Coordinator has a row once it changed
-  or tested something, or while it works beside roles. Without notes and work the answer stands right below the message.
+  or tested something, started a subagent, or while it works beside roles. Without notes and work the answer stands right below the message.
+  Below a role stand its **subagents** (`src/crew/subagents.rs`), one row each: the name its agent gave it, what it does now, how long, and its tokens if the
+  agent reports them; then `done`, `failed` or, if its agent does not say how, `ended`. Four rows at most, those that work first, then `8 more subagents`. The details of the
+  role name all of them, each where it began. A tool that a subagent runs is not told as the work of its role: that `works with a subagent`.
 - **Answer.** A rule in the accent color with `Answer` (or `Question`) sets it apart from the notes and the work.
 - **Next.** Below what runs, under a rule with their number, stand the tasks that wait: a number, the text, the time it was written. Above it a message frag still
   finds a place for (`└ looks whether it belongs to this work`, `└ goes to this work: Executor`). One that went to the work stands with that work: `└ added to the current work: Executor`.
@@ -1401,7 +1404,7 @@ refusal; a turn that takes no words, such as a review, goes on without it. The r
 request does not end the role's turn; after another one, which ends Agy's turn, the runner tells it to go on, at most 8 times a turn and never when the turn broke off, has no quota or left a call of the crew's tools without its end. A Codex request without a thread id is unknown, and a request
 of a foreign thread or session is refused and reported. An interrupt or the end of a turn answers or
 withdraws its open requests. A Codex or Agy request that arrives after that, without an open turn or (Codex) of
-another or already-ended turn (including early completions keyed by turn id before `turn/start` confirms, and tracked separately from completed items), is refused at once. Any `frag-crew` tool call from a subagent (Claude `agent_id`, Codex child thread, Agy child tool call id) is refused by the driver with `"only the role itself may call the crew's tools"`, while reading tools of `frag` stay allowed. The transport bounds frame size, kept output, writes and the output read at
+another or already-ended turn (including early completions keyed by turn id before `turn/start` confirms, and tracked separately from completed items), is refused at once. Any `frag-crew` or `frag-work` tool call from a subagent (Claude `agent_id`, Codex child thread, Agy child tool call id) is refused by the driver with `"a subagent may not call this tool, only the agent that started it"`, while reading tools of `frag` stay allowed. The transport bounds frame size, kept output, writes and the output read at
 once (allowing at most one bounded drain of ready stdout after a deadline expires so continuous output cannot defer timeouts), and reports malformed frames, duplicate replies, messageless ACP error objects (cutting the turn), and process exits. A turn has no time limit; a call the agent
 does not answer in time fails and leaves the role running. Only the start of a Codex turn has to be confirmed
 within 60 s, else the turn fails and the process starts again. Of an Agy answer the last 64 KiB are kept, with a
@@ -1424,7 +1427,7 @@ fails. The end of a Claude task waits 1 s for the notification with its output. 
 still runs for frag until its result comes or, at least a second later, another list lacks it too. Subagent requests carry the subagent's identity and belong to
 the parent role. Claude reports deltas of cumulative `modelUsage`. Codex adds the deltas of its
 thread and its child threads. Agy reports its ACP turn usage once. Read and test roles default to lean
-startup: no plugins, no hooks of the user and no MCP servers but `frag` and `frag-crew`, for this
+startup: no plugins, no hooks of the user and no MCP servers but `frag` and `frag-crew` (`frag-work`), for this
 process only. Rules, permissions and environment stay the user's. Agy ACP has no measured way to disable
 foreign servers, so Agy roles keep their native servers.
 
@@ -1586,7 +1589,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   What another role does or is refused in a turn without a job is open on its last job.
 - **What the user sees** of a Coordinator turn is its last message, once. A turn that gave jobs or asked has no answer; the
   answer comes with the results, which reach the Coordinator in one text. frag marks its own texts to a role with
-  `<frag-crew>`, so the history, titles and the team see only the user's words.
+  `<frag-note>` (`<frag-crew>` in earlier versions, still known), so the history, titles and the team see only the user's words.
 - **A request** goes to the policy, then to the user if it is a card. The order of an answer to a card: the
   request is still open and the crew not stopped, the card is `answering`, the agent is told, and only when
   the agent has it the outcome is written: the card's text, the permission for the crew, the earlier refusal that is solved now,
@@ -1741,6 +1744,35 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 has done it. When the process ends after it took a command, the outcome is unknown and nothing is repeated.
 `tests/live_crew.rs` checks the limits with the real agents, judged by the disk; it is only run by hand and refuses to start
 without test homes for all three agents and all XDG folders.
+
+**Subagents** of a role are told by its agent: Claude names the start (`task_started`, `local_agent`), every message and tool call of one (`agent_id`) and its
+end with a status; its tokens are the sum of its messages. Codex names the start and the end (`subAgentActivity`) and the tokens of its thread. Agy names only the
+role it gave it and its tool calls (`<conversation>:call_…`), so the end of the turn stands for its end, and one that does something later goes on. The driver tells
+`SubagentStarted` and `SubagentEnded` (a `subagent` event each, the second with `ended`), and `ToolStart` names the subagent that calls.
+
+#### Solo
+
+Solo is a session in which one agent works alone, like in its own window, and a second one is its **helper**. It is for whoever wants no
+division of work, but the queue, `/btw`, `/goal`, cards, notes and work in the background, and another agent at hand.
+
+It runs on the engine of the crew: the same process, runner, tables, modes and window. In the database it is a crew with the name `solo` whose definition
+has `"solo": true`, with the role `coordinator` for the agent and `helper` for the helper. `db::is_solo` and `db::solos` tell them apart, never the name.
+`CrewDef::validate` lets Solo have exactly these two, both with `write` and `on_request`.
+
+- **Words.** Coordinator, crew and role never appear in Solo: not for the user and not for its agents. Texts take their words from `CrewDef` (`whole`, `lead`,
+  `title`, `called`, `speaker`, `item`): the agent goes by its name (`Claude`), the other is `Helper`. What was done keeps the name of the agent that did it, also once another
+  one took its place (`View::title_in`). Tests render the window and collect every text of a run, and fail on such a word.
+- **Tools.** The same calls under other names, from the server `frag-work`: `helper_run`, `helper_continue`, `helper_cancel`, `ask`, `do_later`, `goal` for the agent,
+  `report`, `ask`, `changes` for the helper (`calls::NAMES`). `helper_run` takes no role.
+- **The helper** has no fixed job. The agent calls it by itself for a second look at large or risky changes, for what it is better at, or when the user asks for it.
+  It may read and write under the same mode, and it starts after the agent's turn, never beside it. Nothing starts by itself after changes.
+- **Definition.** `[solo]` in `config.toml` with `mode`, `agent`, `model`, `effort`, and `[solo.helper]` with `agent`, `model`, `effort`. Without it Claude with the helper Codex in
+  `auto`; when the agent is Codex and no helper is named, that is Claude. An agent that is turned off is replaced by one that is not, without its model and effort; with only one
+  turned on it is the helper too. A bad table breaks only Solo.
+- **The switch of the crews** (`[frag] crew = false`) does not touch Solo: it can be started, goes on and is not stopped by it.
+- **From one to the other** (`Command::Become`). A session at rest, without open jobs and background tasks, turns from Solo into a crew and back. All processes end,
+  the conversation of the agent the user talks to goes on in its native session unless the agent changes, the others begin anew, and what was allowed until the end is
+  gone. Into a crew only while crews are on.
 
 ### 16.6 Background processes
 
@@ -1953,7 +1985,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     Limits: a program copied to another name, a name held in a variable, text piped into a shell and the project's own
     code are not seen, and neither is committed private content in the output of `git diff` or `git log -p`.
   - **Tools** are known by exact server and name: the reading tools of `frag` and the `crew_*` tools of
-    `frag-crew` are `OwnTool`. `memory_write` and every unknown name are `Protected`; a foreign tool
+    `frag-crew`, or their Solo names of `frag-work`, are `OwnTool`. `memory_write` and every unknown name are `Protected`; a foreign tool
     whose name says that it only reads (`get_…`, `search_…`) is `Outside`.
     Claude's `Agent` is `Delegate` only with the fields `description`, `prompt`, `subagent_type`, `model`, `effort` and
     `run_in_background`; another one, such as `isolation`, makes it an unknown request. Its `TaskStop` is `OwnTool`: it stops only what this agent has started. `Glob` reads where its pattern begins.

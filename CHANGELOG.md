@@ -28,6 +28,10 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - **herdr-app**: agents and crews open in tabs beside frag, and the sidebar shows which of them work, are done or need you. Closing a tab stops
   nothing, `ctrl+]` goes back to frag. From a phone, or with the window closed, they open in frag's own window as before.
 - An agent that tells its terminal what it does (Claude Code, Codex and Agy can) is shown by that: `needs you` and `idle` come at once.
+- **Solo**: one agent works alone, like in its own window, and another one is its helper. It stands beside Claude, Codex, Agy and Crew in the dialog of a new
+  session. The agent calls the helper by itself for large or risky changes, or when you ask for it. The queue, `/btw`, `/goal`, questions, notes and work in the background are
+  those of the crew, without roles. `/agent` changes the agents at any time, `/model` and `/effort` change the agent's own with one line (`/model helper …` the helper's).
+  A Solo session at rest can go on as a crew and back. It is there also when crews are turned off. Settings → Solo has its start values, and `frag solo` works without the window.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
   Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
   your language, and the roles as lines with status, time and tokens; `enter` shows the details
@@ -40,7 +44,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
     is reported. `sudo` and the like never run, outside Bypass: the role writes down the command and you run it.
     The Coordinator finishes what follows from your request and asks at most once, at the end.
   - The conversation shows how the work goes: short notes of the roles with their times, and a row for each role with what it does now, its files with the lines added and
-    removed, tests and commits. A rule sets the answer apart from them, and your messages have their time. When you write again, the notes and the work of the earlier message fold to one line.
+    removed, tests and commits, and below it a row for each of its subagents. A rule sets the answer apart from them, and your messages have their time. When you write again, the notes and the work of the earlier message fold to one line.
     Notes and answer are in the language of your message.
   - Crews can be turned off in Settings, Crew (or `crew = false` under `[frag]`). Their sessions stay in the list and go on in an ordinary agent.
   - `c` shows what the crew changed in the git project, with diffs. Files outside git are not followed. The crew works on the current branch.

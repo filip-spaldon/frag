@@ -3384,11 +3384,12 @@ mod tests {
         set_up(&t);
         start(&t, &new_plan(&t, AgentKind::Codex), || ()).unwrap();
         assert_eq!(state(&codex(&t, 1, "app", now_ms())), ("eng", "private"));
+        let before = now_ms();
         // Its host is gone.
         crate::running::collect(&t.store, Some(&t.folder("hosts")), None).unwrap();
         assert_eq!(state(&codex(&t, 2, "app", now_ms() + 5_000)), ("eng", "ro"));
         // One from before that is found only now may still be it.
-        assert_eq!(state(&codex(&t, 3, "app", now_ms() - 10)), ("eng", "private"));
+        assert_eq!(state(&codex(&t, 3, "app", before - 10)), ("eng", "private"));
     }
 
     #[test]

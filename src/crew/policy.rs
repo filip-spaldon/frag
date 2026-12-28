@@ -3692,7 +3692,8 @@ mod tests {
                 assert!(classify(&command(&text, project())) >= Class::Unclear, "100 KB of {piece:?}");
             }
         }
-        assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+        // 3 s on Linux; the macOS runners need ten times as long.
+        assert!(started.elapsed() < Duration::from_secs(120), "took {:?}", started.elapsed());
     }
 
     #[test]

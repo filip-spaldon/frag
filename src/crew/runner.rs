@@ -67,6 +67,9 @@ struct Runtime {
     /// What the Coordinator was given in a turn that failed before it did anything. The next one begins with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     unheard: Option<Todo>,
+    /// The Coordinator waited for a job that came back undone, and has not answered the user yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    owes: bool,
     /// Jobs whose quota the user does not want to wait for.
     given_up: BTreeSet<JobId>,
     /// What a role's native session has to know with its next text.
@@ -312,6 +315,7 @@ impl Runner {
         let saved = db::load(&store.conn, session)?;
         let mut runner = Self::build(store, paths, &cfg, session.to_owned(), saved, locks)?;
         runner.recover()?;
+        runner.atomic(|runner| runner.take_helpers(&cfg))?;
         Ok(runner)
     }
 

@@ -5,8 +5,14 @@ use crate::crew::prompts;
 /// One of those that help Claude.
 const HELPER: &str = "codex";
 
+fn turned_on(crew: &Crew, agents: &[&str]) {
+    std::fs::create_dir_all(&crew.paths.config_dir).unwrap();
+    std::fs::write(crew.paths.config_dir.join("config.toml"), format!("[frag]\nagents = {agents:?}\n")).unwrap();
+}
+
 fn open() -> Crew {
     let mut crew = Crew::home();
+    turned_on(&crew, &["claude", "codex", "agy"]);
     let runner = Runner::create(Store::open(&crew.paths.db).unwrap(), &crew.paths, solo(), SOLO, None, &crew.project).unwrap();
     crew.hold(runner);
     crew
@@ -391,4 +397,116 @@ fn another_agent_hears_nothing_of_the_crew_before() {
     let told = crew.agents.sent(COORDINATOR).last().unwrap().clone();
     assert!(told.contains("remember 42") && told.contains("It is 42.") && told.contains("The background task 'cargo check' of Codex succeeded"), "{told}");
     assert_eq!(names_roles(&told), None, "{told}");
+}
+
+#[test]
+fn they_change_places_once_both_have_ended_their_work() {
+    use AgentKind::{Agy, Claude, Codex};
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, [help("x"), done("")]);
+    crew.agents.turn(HELPER, [Step::Ask(command("cargo install x"), vec![reports("done", "ok"), done("")])]);
+    assert_eq!(crew.say("one"), State::NeedsYou);
+    let native = db::native(&crew.store.conn, &crew.session, COORDINATOR).unwrap();
+    crew.tell(swap(Codex));
+    assert_eq!(agents_of(&crew), [Claude, Codex, Agy]);
+    // Wanted back before it came to it: nothing has happened.
+    crew.tell(swap(Claude));
+    assert_eq!(db::native(&crew.store.conn, &crew.session, COORDINATOR).unwrap(), native);
+    crew.tell(swap(Codex));
+    crew.agents.turn(COORDINATOR, [done("It is ok.")]);
+    crew.allow(Scope::Once);
+    assert_eq!((agents_of(&crew), crew.answers()), (vec![Codex, Claude, Agy], vec!["It is ok.".to_owned()]));
+    let last = crew.agents.world().started.last().cloned().unwrap();
+    assert!(last.def.agent == Codex && last.prompt.contains("can help you: claude, agy."), "{}", last.prompt);
+    tells_no_roles(&crew);
+}
+
+#[test]
+fn a_job_of_the_one_that_leads_now_is_done_by_it() {
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, [help("look at lib.rs"), Step::Ask(command("cargo install x"), vec![done("")])]);
+    assert_eq!(crew.say("check it"), State::NeedsYou);
+    crew.tell(swap(AgentKind::Codex));
+    crew.agents.turn(COORDINATOR, [done("I looked: it is fine.")]);
+    assert_eq!(crew.allow(Scope::Once), State::Idle);
+    assert_eq!(crew.answers(), ["I looked: it is fine."]);
+    let told = crew.agents.sent(COORDINATOR).last().unwrap().clone();
+    assert!(told.contains("Its job was not done: look at lib.rs") && told.contains("answer the user") && told.contains("check it"), "{told}");
+    tells_no_roles(&crew);
+}
+
+#[test]
+fn the_question_about_more_rounds_goes_with_its_job() {
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, [help("x"), done("")]);
+    for _ in 0..3 {
+        crew.agents.turn(HELPER, [reports("partial", "a part"), done("")]);
+        crew.agents.turn(COORDINATOR, [help("more"), done("")]);
+    }
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    assert!(crew.cards().iter().any(|(.., card)| matches!(card, Card::Rounds)));
+    crew.agents.turn(COORDINATOR, [done("The rest is done.")]);
+    assert_eq!(crew.tell(swap(AgentKind::Codex)), State::Idle);
+    assert!(crew.cards().is_empty(), "{:?}", crew.cards());
+    assert_eq!(crew.answers(), ["The rest is done."]);
+}
+
+#[test]
+fn it_goes_on_with_the_agents_that_are_turned_on_now() {
+    use AgentKind::{Agy, Claude, Codex};
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    let native = db::native(&crew.store.conn, &crew.session, COORDINATOR).unwrap();
+    for (on, helpers) in [(&["claude", "agy"][..], vec![Agy]), (&["claude"], vec![Claude]), (&["codex"], vec![Codex]), (&["claude", "codex", "agy"], vec![Codex, Agy])] {
+        turned_on(&crew, on);
+        crew.restore();
+        assert_eq!(agents_of(&crew), [vec![Claude], helpers].concat(), "{on:?}");
+        db::definition(&crew.store.conn, &crew.session).unwrap().validate().unwrap();
+    }
+    assert_eq!(db::native(&crew.store.conn, &crew.session, COORDINATOR).unwrap(), native, "who leads goes on as before");
+    // The one that led is turned off: another one takes its place and none that is off helps.
+    turned_on(&crew, &["codex", "agy"]);
+    crew.restore();
+    crew.tell(swap(Codex));
+    crew.restore();
+    assert_eq!(agents_of(&crew), [Codex, Agy]);
+    crew.agents.turn(COORDINATOR, [done("two")]);
+    crew.say("two");
+    tells_no_roles(&crew);
+}
+
+#[test]
+fn the_only_agent_and_its_second_session_both_make_room() {
+    let mut crew = open();
+    turned_on(&crew, &["codex"]);
+    let def = CrewDef::solo(&crate::config::Config::load(&crew.paths).unwrap()).unwrap();
+    let runner = Runner::create(Store::open(&crew.paths.db).unwrap(), &crew.paths, def, SOLO, None, &crew.project).unwrap();
+    crew.hold(runner);
+    crew.agents.turn(COORDINATOR, [help("x"), done("")]);
+    crew.agents.turn(HELPER, [reports("done", "ok"), done("")]);
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    let room = || [Step::Event(DriverEvent::Compacted { before: Some(90_000), after: Some(9_000) }), done("")];
+    crew.agents.turn(COORDINATOR, room());
+    crew.agents.turn(HELPER, room());
+    crew.tell(Command::MakeRoomAll);
+    let made: Vec<String> = crew.texts(Kind::Notice).into_iter().filter(|text| text.contains("made room")).collect();
+    assert!(made.len() == 2 && made.iter().any(|text| text.starts_with("Helper")), "{made:?}");
+    tells_no_roles(&crew);
+}
+
+#[test]
+fn what_was_not_heard_loses_the_words_of_the_crew() {
+    let mut crew = open();
+    crew.tell(crew_again());
+    crew.agents.turn(COORDINATOR, [give("executor", "add it"), done("")]);
+    crew.agents.turn("executor", [report("done", "Added."), done("")]);
+    crew.agents.turn(COORDINATOR, [Step::Event(DriverEvent::Exited { error: Some("it broke".into()), code: None })]);
+    crew.say("add the button");
+    crew.tell(Command::Become { name: SOLO.into(), def: Box::new(solo().led_by(AgentKind::Codex)) });
+    crew.agents.turn(COORDINATOR, [done("It is there.")]);
+    crew.say("and?");
+    let told = crew.agents.sent(COORDINATOR).last().unwrap().clone();
+    assert!(told.contains("add the button") && told.contains("Other agents have worked on it") && names_roles(&told).is_none(), "{told}");
 }

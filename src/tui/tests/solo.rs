@@ -521,6 +521,18 @@ fn settings_solo_keeps_what_the_user_did_not_change() {
     crate::config::save_solo(&paths, &was.clone().solo_with("agy", RoleDef { model: "gemini".into(), ..was.roles["agy"].clone() }), &was).unwrap();
     let now = std::fs::read_to_string(&file).unwrap();
     assert!(now.contains("agent = \"claude\"\nmodel = \"opus\" # mine\neffort = \"high\"") && now.contains("[solo.helpers.agy]\nmodel = \"gemini\""), "{now}");
+    // The one that stands in keeps its own model, and Claude keeps what it had also when another one is chosen to lead.
+    let was = CrewDef::solo(&Config::load(&paths).unwrap()).unwrap();
+    let lead = |agent, model: &str| RoleDef { agent, model: model.into(), ..was.roles[COORDINATOR].clone() };
+    crate::config::save_solo(&paths, &was.clone().solo_with(COORDINATOR, lead(AgentKind::Codex, "gpt-6")), &was).unwrap();
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert!(now.contains("agent = \"claude\"\nmodel = \"opus\" # mine\neffort = \"high\"") && now.contains("[solo.helpers.codex]\nmodel = \"gpt-6\""), "{now}");
+    let was = CrewDef::solo(&Config::load(&paths).unwrap()).unwrap();
+    assert_eq!(was.roles[COORDINATOR].model, "gpt-6");
+    crate::config::save_solo(&paths, &was.clone().solo_with(COORDINATOR, lead(AgentKind::Agy, "gemini")), &was).unwrap();
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert!(now.contains("agent = \"agy\"\nmodel = \"gemini\"") && now.contains("[solo.helpers.claude]\nmodel = \"opus\"\neffort = \"high\""), "{now}");
+    std::fs::write(&file, text).unwrap();
     // Bypass was asked for a mode that is not the one of the file any more.
     f.app.ctx.cfg = Config::load(&paths).unwrap();
     solo_settings(&mut f.app);
@@ -535,4 +547,62 @@ fn settings_solo_keeps_what_the_user_did_not_change() {
     std::fs::write(&file, &text).unwrap();
     f.app.on_key(ch('y'));
     assert_eq!(CrewDef::solo(&Config::load(&paths).unwrap()).unwrap().mode, Mode::Edits, "{}", render(&mut f.app, 120, 30));
+}
+
+#[test]
+fn another_agent_keeps_its_model_when_it_comes_to_the_first_place() {
+    let mut s = solo();
+    let mut def = db::definition(&s.runner.conn, &s.sid).unwrap();
+    (def.roles.get_mut("codex").unwrap().model, def.roles.get_mut("codex").unwrap().effort) = ("gpt-6".into(), "high".into());
+    s.runner.conn.execute("UPDATE crews SET def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &s.sid]).unwrap();
+    let sid = s.sid.clone();
+    s.f.app.show_crew(&sid, false);
+    s.types("/agent");
+    s.key(KeyCode::Enter);
+    s.key(KeyCode::Right);
+    s.key(KeyCode::Enter);
+    assert_eq!(s.set(), set(COORDINATOR, AgentKind::Codex, "gpt-6", "high"));
+}
+
+#[test]
+fn a_form_of_solo_changes_nothing_in_a_crew() {
+    let mut s = solo();
+    s.types("/agent");
+    s.key(KeyCode::Down);
+    s.key(KeyCode::Enter);
+    // Another window made a crew of it.
+    s.runner.conn.execute("UPDATE crews SET name='default',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&CrewDef::built_in()).unwrap(), &s.sid]).unwrap();
+    s.see(120, 30);
+    s.key(KeyCode::Enter);
+    assert!(s.said().contains("changed meanwhile"), "{}", s.said());
+    s.told_nothing();
+}
+
+#[test]
+fn a_pasted_model_gets_its_list_too() {
+    let mut s = solo();
+    if let Screen::Crew(window) = &mut s.f.app.screen { window.input.set("/model codex gpt-6"); }
+    s.key(KeyCode::Enter);
+    let end = Instant::now() + Duration::from_secs(10);
+    while s.said() != "Codex: gpt-6" {
+        assert!(Instant::now() < end, "{}", s.said());
+        s.f.app.tick_live(crate::model::now_ms());
+        s.f.app.tick_crew();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(s.set(), set("codex", AgentKind::Codex, "gpt-6", ""));
+}
+
+#[test]
+fn a_message_for_one_agent_does_not_go_to_another() {
+    let (mut f, sid, _) = solo_session();
+    f.app.open_dialog(Some(&sid));
+    type_str(&mut f.app, "go on");
+    let store = Store::open(&f.app.ctx.paths.db).unwrap();
+    let def = db::definition(&store.conn, &sid).unwrap().led_by(AgentKind::Codex);
+    store.conn.execute("UPDATE crews SET def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &sid]).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("changed meanwhile") && out.contains("continue · Codex") && out.contains("go on"), "{out}");
+    assert!(db::take(&store.conn, &sid).unwrap().is_none());
 }

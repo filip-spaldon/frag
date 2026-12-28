@@ -658,6 +658,7 @@ impl CrewWindow {
             }
             // A list that is chosen from, and one a typed model or effort is checked against.
             _ if self.picker.is_some() => self.form_agent().into_iter().collect(),
+            _ if !self.specs.is_empty() => self.specs.iter().filter_map(|(picker, ..)| Some(self.picked(*picker)?.wanted().0.agent)).collect(),
             _ if self.view.def.solo && ["/model", "/effort"].iter().any(|command| self.input.text().starts_with(command)) =>
                 self.view.def.roles.values().map(|role| role.agent).collect(),
             _ => Vec::new(),
@@ -1370,7 +1371,8 @@ impl App {
         let mut role: RoleDef = row.wanted().0.clone();
         let value = if value.eq_ignore_ascii_case("default") { String::new() } else { value };
         let catalog = self.live.models(role.agent);
-        if matches!(catalog, live::State::Loading) {
+        // Nobody asks an agent that is turned off for its list.
+        if matches!(catalog, live::State::Loading) && self.ctx.cfg.agent_enabled(role.agent) {
             window.specs.push((picker, value, typed));
             let who = crew_roles::wanted(&window.view, &window.roles()).title(&row.name);
             return self.info(format!("{who}: loading the models…"));
@@ -1407,7 +1409,7 @@ impl App {
         let Screen::Crew(window) = &mut self.screen else { return };
         if window.specs.is_empty() { return; }
         let (wait, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut window.specs).into_iter().partition(|(picker, ..)|
-            window.picked(*picker).is_some_and(|row| matches!(self.live.models(row.wanted().0.agent), live::State::Loading)));
+            window.picked(*picker).map(|row| row.wanted().0.agent).is_some_and(|agent| self.ctx.cfg.agent_enabled(agent) && matches!(self.live.models(agent), live::State::Loading)));
         window.specs = wait;
         for (picker, value, typed) in ready { self.set_spec(picker, value, typed); }
     }
@@ -1513,6 +1515,11 @@ impl App {
         let rows = window.roles();
         let solo = window.view.def.solo;
         let Page::Roles(roles) = &mut window.page else { return };
+        // Another window turned the session into a crew or into Solo: the form is about something else.
+        if roles.form.as_ref().is_some_and(|form| form.solo.is_some() != solo) {
+            roles.form = None;
+            return self.error("this session changed meanwhile: look, then choose again".to_owned());
+        }
         if let Some(form) = &mut roles.form {
             match k.code {
                 KeyCode::Esc => roles.form = None,

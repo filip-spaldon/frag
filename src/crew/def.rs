@@ -219,10 +219,11 @@ impl CrewDef {
         let role = |agent: AgentKind, SoloHelper { model, effort }: SoloHelper|
             RoleDef { agent, model, effort, job: String::new(), access: Access::Write, run: RunRule::OnRequest, subagents: true, lean: None };
         let wanted = table.agent.unwrap_or(AgentKind::Claude);
-        // The model of an agent that is turned off means nothing to the one that stands in for it.
-        let lead = if on.contains(&wanted) { wanted } else { on[0] };
-        let own = if lead == wanted { SoloHelper { model: table.model, effort: table.effort } } else { SoloHelper::default() };
         let mut helpers = table.helpers;
+        // The model of an agent that is turned off means nothing to the one that stands in for it, which keeps its own.
+        let lead = if on.contains(&wanted) { wanted } else { on[0] };
+        let own = if lead == wanted { SoloHelper { model: table.model, effort: table.effort } }
+            else if on.len() == 1 { helpers.get(&lead).cloned().unwrap_or_default() } else { helpers.remove(&lead).unwrap_or_default() };
         let mut roles = BTreeMap::from([(COORDINATOR.to_owned(), role(lead, own))]);
         roles.extend(on.iter().filter(|agent| **agent != lead || on.len() == 1)
             .map(|&agent| (agent.as_str().to_owned(), role(agent, helpers.remove(&agent).unwrap_or_default()))));
@@ -250,14 +251,15 @@ impl CrewDef {
         AgentKind::ALL.into_iter().filter(|_| self.solo).filter_map(|agent| self.roles.get_key_value(agent.as_str()))
     }
 
-    /// In Solo the user calls each by its agent: the place that one has.
+    fn leads(&self, agent: &str) -> bool { self.roles.get(COORDINATOR).is_some_and(|lead| lead.agent.as_str() == agent) }
+
+    /// In Solo the user calls each by its agent: the place that one has. Of the only one it is the helper.
     pub fn place<'a>(&self, name: &'a str) -> &'a str {
-        let leads = self.solo && self.roles.get(COORDINATOR).is_some_and(|lead| lead.agent.as_str() == name);
-        if leads { COORDINATOR } else { name }
+        if self.solo && !self.roles.contains_key(name) && self.leads(name) { COORDINATOR } else { name }
     }
 
     /// The only agent helps itself, so its name does not tell which of the two is meant.
-    fn helps_itself(&self, role: &str) -> bool { self.solo && role != COORDINATOR && self.roles.contains_key(role) && self.place(role) == COORDINATOR }
+    fn helps_itself(&self, role: &str) -> bool { self.solo && self.roles.contains_key(role) && self.leads(role) }
 
     /// What the user calls all of it, in the middle of a sentence.
     pub fn whole(&self) -> &'static str { if self.solo { "session" } else { "crew" } }
@@ -415,6 +417,8 @@ pub(crate) mod tests {
         let agy = solo.clone().solo_with(COORDINATOR, RoleDef { agent: Agy, model: "gemini".into(), ..solo.roles[COORDINATOR].clone() });
         assert_eq!(agents(&agy), [(Agy, "gemini"), (Claude, "opus"), (Codex, "gpt")]);
         assert_eq!((agy.place("agy"), agy.place("codex")), (COORDINATOR, "codex"));
+        // Only one agent: its name means the one that helps.
+        assert_eq!(CrewDef::solo(&config("[frag]\nagents = ['codex']")).unwrap().place("codex"), "codex");
     }
 
     #[test]

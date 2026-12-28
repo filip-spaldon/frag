@@ -688,8 +688,12 @@ impl App {
         // The dialog may have been open for a while.
         self.poll_running();
         self.read_running(f.session.as_deref(), &mut f.rows);
-        if let Some(sid) = f.session.clone() && self.has_window(&sid) != f.has {
-            // Another window made it a crew or Solo. The user looks at what it is now before anything is sent.
+        // Who gets the message in Solo.
+        let lead = |def: &CrewDef| def.roles.get(COORDINATOR).map(|role| role.agent);
+        let other = |sid: &str| f.on_solo() && f.has == Some(true)
+            && crate::crew::db::definition(&self.ctx.store.conn, sid).is_ok_and(|def| f.solo.as_ref().is_ok_and(|was| lead(was) != lead(&def)));
+        if let Some(sid) = f.session.clone() && (self.has_window(&sid) != f.has || other(&sid)) {
+            // Another window made it a crew or Solo, or gave it another agent. The user looks at what it is now before anything is sent.
             self.open_dialog(Some(&sid));
             if let Some(Dialog::Open(new)) = &mut self.dialog {
                 (new.message, new.focus) = (f.message, Focus::Message);

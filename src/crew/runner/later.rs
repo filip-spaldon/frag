@@ -96,8 +96,9 @@ impl Runner {
         let done = self.whole(|this| match timer.command {
             // Like the others: it is done in the next step.
             Command::MakeRoom { role } => {
-                ensure!(this.def.roles.contains_key(&role), "no role '{role}'");
-                this.runtime.rooms.push_back(role);
+                let role = this.def.place(&role);
+                ensure!(this.def.roles.contains_key(role), "{}", if this.def.solo { format!("{} is not here", this.def.title(role)) } else { format!("no role '{role}'") });
+                this.runtime.rooms.push_back(role.to_owned());
                 Ok(())
             }
             command => this.carry_out(command, Some(&rhythm)),

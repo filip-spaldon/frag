@@ -230,7 +230,8 @@ impl Runner {
 
     /// Lets the agent of a role sum up the session it has. The others may work meanwhile.
     pub(super) fn make_room(&mut self, role: &str) -> Result<()> {
-        let role = &self.def.place(role).to_owned();
+        let role = self.def.place(role).to_owned();
+        let role = role.as_str();
         if !self.def.roles.contains_key(role) {
             if self.def.solo { bail!("{} is not here: there is {}", self.def.title(role), self.def.roles.keys().map(|role| self.def.title(role)).collect::<Vec<_>>().join(", ")); }
             bail!("no role '{role}': this crew has {}", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
@@ -416,6 +417,9 @@ impl Runner {
     /// change, no two end as one. One that is there no more goes last, so that there is always one that helps.
     fn next_role(&self) -> Option<(String, Option<RoleDef>)> {
         let next = &self.runtime.next_roles;
+        // Those that change places do it together.
+        let swaps = self.def.solo && next.get(COORDINATOR).is_some_and(|role| role.as_ref().is_some_and(|role| role.agent != self.def.roles[COORDINATOR].agent));
+        if swaps && next.iter().any(|(name, role)| self.is_busy(name, role.is_none())) { return None; }
         let first = |name: &str, role: &Option<RoleDef>| !self.def.solo || name == COORDINATOR
             || !next.contains_key(COORDINATOR) && (role.is_some() || next.values().all(Option::is_none));
         next.iter().find(|(name, role)| first(name, role) && !self.is_busy(name, role.is_none())).map(|(name, role)| (name.clone(), role.clone()))
@@ -428,9 +432,15 @@ impl Runner {
                 && (self.begins_itself(id) || off && !self.is_limited(name, self.agent_for(name, Some(id)))))
     }
 
-    /// Changes a role that has ended its work since the user asked for it.
+    /// Changes a role that has ended its work since the user asked for it, in Solo all that can change.
     pub(super) fn change_roles(&mut self) -> Result<bool> {
         let Some((name, role)) = self.next_role() else { return Ok(false) };
+        self.change_waiting(name, role)?;
+        while self.def.solo && let Some((name, role)) = self.next_role() { self.change_waiting(name, role)?; }
+        Ok(true)
+    }
+
+    fn change_waiting(&mut self, name: String, role: Option<RoleDef>) -> Result<()> {
         if let Err(error) = self.change_role(&name, role) {
             if is_lost(&error) { return Err(error); }
             self.runtime.next_roles.remove(&name);
@@ -441,7 +451,21 @@ impl Runner {
             }
             self.event(Entry::new(Kind::Error, &format!("{} stays as it is: {error:#}", self.def.called_first(&name))).role(&name))?;
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// The helpers of Solo are the agents that are turned on now: since the session last ran others may have come or gone.
+    pub(super) fn take_helpers(&mut self, cfg: &Config) -> Result<()> {
+        // A table that cannot be read changes nothing. Settings say what is wrong with it.
+        let Some(now) = CrewDef::solo(cfg).ok().filter(|_| self.def.solo) else { return Ok(()) };
+        let now = now.led_by(self.def.roles[COORDINATOR].agent);
+        // The one that leads by the settings may be turned off by now, and none that is helps.
+        let now: BTreeMap<&String, &RoleDef> = now.helpers().filter(|(name, _)| cfg.enabled_agents().iter().any(|agent| agent.as_str() == *name)).collect();
+        if now.is_empty() { return Ok(()); }
+        self.runtime.next_roles.retain(|name, role| name == COORDINATOR || role.as_ref().is_none_or(|role| cfg.agent_enabled(role.agent)));
+        for (name, role) in &now { if !self.def.roles.contains_key(*name) { self.change_role(name, Some((*role).clone()))?; } }
+        let gone: Vec<String> = self.def.roles.keys().filter(|name| *name != COORDINATOR && !now.contains_key(name)).cloned().collect();
+        gone.iter().try_for_each(|name| self.change_role(name, None))
     }
 
     fn change_role(&mut self, name: &str, role: Option<RoleDef>) -> Result<()> {
@@ -548,6 +572,16 @@ impl Runner {
             })
         });
         self.notice(&text)?;
+        // What the last turn was to do still counts, but not in the words of the other kind.
+        if let Some(todo) = self.runtime.unheard.take() {
+            let message = todo.info["message"].as_str().unwrap_or_default().to_owned();
+            let worked = if todo.info["results"].is_array() { "\n\nOther agents have worked on it already: look at what they changed." } else { "" };
+            let mut info = serde_json::json!({"message": message, "takes": todo.info["takes"]});
+            for key in ["split", "later"] { if !todo.info[key].is_null() { info[key] = todo.info[key].clone(); } }
+            if !message.trim().is_empty() || !todo.images.is_empty() {
+                self.runtime.unheard = Some(super::turns::Todo { text: format!("{message}{worked}"), images: todo.images, info, ..Default::default() });
+            }
+        }
         self.runtime.turned = db::last_event(&self.store.conn, &self.session)?;
         if self.halted == Some(State::Done) { return Ok(()); }
         self.after_commit(|this| match this.wake() {
@@ -561,6 +595,8 @@ impl Runner {
     /// The jobs of a role that is turned off go back to the Coordinator.
     fn hand_back(&mut self, name: &str) -> Result<()> {
         let jobs: Vec<(JobId, String)> = self.flow.open().filter(|(_, job)| job.role == name).map(|(id, job)| (id, job.instruction.clone())).collect();
+        // Jobs that a message holds are no longer waited for: the Coordinator has answered since.
+        let owes = !jobs.is_empty() && !self.flow.holds();
         for (id, instruction) in jobs {
             self.flow.apply(Input::Cancel(id))?;
             if self.runtime.todo.as_ref().is_some_and(|todo| todo.job == Some(id)) {
@@ -571,6 +607,11 @@ impl Runner {
             self.drop_job(id)?;
             let gone = if self.def.solo { format!("{} is no helper any more.", self.def.title(name)) } else { format!("The user turned off the role {name}.") };
             self.notice(&format!("{gone} Its job was not done: {}", clip(&flat(&instruction), 1_000)))?;
+        }
+        self.runtime.owes |= owes;
+        if owes { self.notice("Do what is left of it yourself or give it to another one, and answer the user.")?; }
+        if !self.flow.asks() {
+            for (id, _, card) in db::cards(&self.store.conn, &self.session)? { if matches!(card, Card::Rounds) { self.settle(id, None, "withdrawn")?; } }
         }
         self.lift_all(name)
     }

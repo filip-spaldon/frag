@@ -195,7 +195,12 @@ impl Runner {
         if self.roles.values().any(Live::speaks_first) { return Ok(true); }
         if self.runtime.todo.is_none() {
             if self.flow.ready().is_some_and(|job| self.begins_itself(job)) { return Ok(false); }
-            let action = match self.flow.next() { Action::Idle => self.next_of_queue()?, action => action };
+            let action = match self.flow.next() {
+                // Nobody else answers what the user asked for.
+                Action::Idle if self.runtime.owes && self.flow.open().next().is_none() && self.runtime.rooms.is_empty() => self.flow.again().map_or(Action::Idle, Action::Coordinator),
+                Action::Idle => self.next_of_queue()?,
+                action => action,
+            };
             self.runtime.todo = match action {
                 Action::Idle => return self.goes_further(),
                 Action::AskRounds => return self.ask_rounds(),
@@ -282,6 +287,7 @@ impl Runner {
     }
 
     pub(super) fn lead_turn(&mut self, turn: flow::Turn) -> Result<Todo> {
+        self.runtime.owes = false;
         let mut todo = match turn {
             flow::Turn::Message(texts) => {
                 let messages = db::waiting_messages(&self.store.conn, &self.session)?;

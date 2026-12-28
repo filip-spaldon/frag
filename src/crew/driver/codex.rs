@@ -196,7 +196,11 @@ impl CodexDriver {
             }
             return self.server_request(method, id, params);
         }
-        if !valid_thread { return Ok(()); }
+        if !valid_thread {
+            // After a restart the total of a child can be told before the child is. What it used until then was counted.
+            if self.resume_usage && method == "thread/tokenUsage/updated" && self.totals.len() < MAX_PENDING && let Some(id) = thread { self.usage(id, params); }
+            return Ok(());
+        }
         let thread = thread.unwrap_or(&self.thread).to_owned();
         let own_turn = thread == self.thread;
         match method {

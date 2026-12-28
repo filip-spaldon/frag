@@ -1777,18 +1777,21 @@ has `"solo": true`, with the role `coordinator` for the agent and one role for e
 - **The helpers** have no fixed job. The agent calls one by itself for a second look at large or risky changes, for what it is better at, or when the user asks for it or names something
   the agent does not have and a helper does: a skill, a tool, a connection, a product of its maker. It then passes the wish on in the user's words. For that its instructions list the
   helpers and the skills only they have, read from the skill folders when its process starts (`prompts::theirs`); plugins and connections of another agent frag cannot list, and says so.
+  A Claude that frag runs has its skills, plugins and claude.ai connectors, but not artifacts (which Claude Design is now part of): Claude Code turns them off with `-p`. They need the
+  session opened in Claude itself.
   A helper may read and write under the same mode and starts with its full setup, after the agent's turn, never beside it. Nothing starts by itself after changes.
 - **Definition.** `[solo]` in `config.toml` with `mode`, `agent`, `model`, `effort`, and `[solo.helpers.<agent>]` with `model` and `effort` of one that helps. Without it Claude leads in `auto`.
   The helpers are all other agents that are turned on. An agent that is turned off is replaced by one that is not, without its model and effort; with only one turned on it
-  helps itself. A bad table breaks only Solo.
+  helps itself, and its name means the one that helps. An agent that stands in for one turned off keeps its own values, and the file keeps those of the other. Each time the process of a
+  session starts, the helpers become the agents that are turned on then. A bad table breaks only Solo.
 - **The switch of the crews** (`[frag] crew = false`) does not touch Solo: it can be started, goes on and is not stopped by it.
 - **From one to the other** (`Command::Become`). A session at rest, without open jobs and background tasks, turns from Solo into a crew and back. All processes end,
   the conversation of the agent the user talks to goes on in its native session unless the agent changes, the others begin anew, and what was allowed until the end is
   gone. Into a crew only while crews are on. Everything the agents have said until then is written first. What they still were to hear of the other kind is dropped or
   loses its names, and an agent that begins anew gets of the time before only what the user wrote and what it answered.
 - **Changing the agents.** `/agent` shows all, with the form of `/roles` cut down to agent, model and effort, for a helper to model and effort. Another agent in the first place changes places with the
-  one that was there, with one `Command::SetRole`, and both change or none: also when one of them works, both wait, the agent goes first, and if its session is held elsewhere the
-  other stays too. `/model` and `/effort` change the agent, with the name of an agent that one (`/model claude opus`); without a word they open the live list of the agent, with one they apply it. A word typed before the list is there waits for it; with no list to be had it is
+  one that was there, with one `Command::SetRole`, and both change or none: they wait until neither works, and if the session is held elsewhere both stay. A job that still
+  waited for the one that leads now goes back to it, and it does it or answers the user. `/model` and `/effort` change the agent, with the name of an agent that one (`/model claude opus`); without a word they open the live list of the agent, with one they apply it. A word typed before the list is there waits for it; with no list to be had it is
   taken as typed. A model in use that the list does not have stands first in it. An effort the new model does not have falls back to the default. All of it counts from the next turn.
 - **Commands.** Those of the crew without `/roles`, which is unknown here also when the agent has one of that name; `/compact` takes an agent or `all`.
 - **Two agents in one turn.** When another agent takes over within a message, the work, the notes, How it went and the tokens name each for its own part.

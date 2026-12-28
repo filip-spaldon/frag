@@ -1049,18 +1049,29 @@ pub fn save_solo(paths: &Paths, solo: &CrewDef, original: &CrewDef) -> Result<()
         // Only what was changed: an agent that stands in for one that is turned off does not take its place in the file.
         let changed = |name: &str| original.roles.get(name) != solo.roles.get(name);
         if solo.mode != original.mode { set_value(table, "mode", Some(solo.mode.as_str().into())); }
-        if changed(COORDINATOR) {
-            set_value(table, "agent", Some(solo.roles[COORDINATOR].agent.as_str().into()));
-            write(table, &solo.roles[COORDINATOR]);
-        }
-        // The one that led helps now, with what it had.
-        for (name, role) in solo.helpers().filter(|(name, _)| changed(name)) {
+        let help = |table: &mut dyn toml_edit::TableLike, name: &str, model: &str, effort: &str| -> Result<()> {
             let mut helpers = toml_edit::Table::new();
             helpers.set_implicit(true);
             let helpers = table.entry("helpers").or_insert(helpers.into()).as_table_like_mut().context("solo.helpers is not a table")?;
-            if helpers.get(name).is_none() && role.model.is_empty() && role.effort.is_empty() { continue; }
-            write(helpers.entry(name).or_insert_with(toml_edit::table).as_table_like_mut().with_context(|| format!("solo.helpers.{name} is not a table"))?, role);
+            if helpers.get(name).is_none() && model.is_empty() && effort.is_empty() { return Ok(()); }
+            let helper = helpers.entry(name).or_insert_with(toml_edit::table).as_table_like_mut().with_context(|| format!("solo.helpers.{name} is not a table"))?;
+            set_text(helper, "model", model);
+            set_text(helper, "effort", effort);
+            Ok(())
+        };
+        let text = |table: &dyn toml_edit::TableLike, key: &str| table.get(key).and_then(|value| value.as_str()).unwrap_or_default().to_owned();
+        let (lead, was) = (&solo.roles[COORDINATOR], original.roles[COORDINATOR].agent);
+        // Whom the file wants in the first place. When that one is turned off, another stands in for it, and it keeps what it has.
+        let wanted = AgentKind::parse(&text(table, "agent")).unwrap_or(AgentKind::Claude);
+        if changed(COORDINATOR) {
+            if lead.agent == was && was != wanted { help(table, was.as_str(), &lead.model, &lead.effort)?; } else {
+                if was != wanted { let (model, effort) = (text(table, "model"), text(table, "effort")); help(table, wanted.as_str(), &model, &effort)?; }
+                set_value(table, "agent", Some(lead.agent.as_str().into()));
+                write(table, lead);
+            }
         }
+        // The one that led helps now, with what it had.
+        for (name, role) in solo.helpers().filter(|(name, _)| changed(name)) { help(table, name, &role.model, &role.effort)?; }
         Ok(())
     })
 }

@@ -1426,6 +1426,23 @@ fn no_preserves_the_original_end_and_usage_while_waiting() -> Result<()> {
 }
 
 #[test]
+fn a_child_of_before_the_restart_is_counted_from_where_it_was() -> Result<()> {
+    let mut driver = working()?;
+    driver.resume_usage = true;
+    driver.events.clear();
+    let used = |driver: &mut CodexDriver, total: u64| driver.frame(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"old-child","turnId":"c",
+        "tokenUsage":{"total":{"inputTokens":total},"last":{"inputTokens":5}}}}));
+    used(&mut driver, 5)?;
+    driver.frame(json!({"method":"item/completed","params":{"threadId":"role-thread","turnId":"turn",
+        "item":{"id":"s","type":"subAgentActivity","kind":"started","agentThreadId":"old-child","agentPath":"/a/look"}}}))?;
+    used(&mut driver, 5)?;
+    used(&mut driver, 8)?;
+    let counted: Vec<u64> = driver.events.iter().filter_map(|event| if let DriverEvent::SubagentUsage { tokens, .. } = event { Some(tokens.new) } else { None }).collect();
+    assert_eq!(counted, [3]);
+    Ok(())
+}
+
+#[test]
 fn interrupt_cancels_both_open_and_unconfirmed_reviews() -> Result<()> {
     for ended in [true, false] {
         let mut driver = working()?;

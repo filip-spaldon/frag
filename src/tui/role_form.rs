@@ -288,10 +288,10 @@ impl RoleForm {
                     (def.agent, def.model, def.effort) = (agent, String::new(), String::new());
                     def.subagents |= agent != AgentKind::Claude;
                     // In Solo the other one comes over as it is, when the two change places.
-                    let swaps = |was: &&RoleDef| self.solo.as_ref().is_some_and(|_| was.agent == agent);
-                    let other = self.solo.as_ref().and_then(|solo| solo.roles.iter().find(|(name, _)| **name != self.role)).map(|(_, spec)| spec);
-                    if let Some(was) = self.original.as_ref().filter(swaps) { (def.model, def.effort) = (was.model.clone(), was.effort.clone()); }
-                    else if self.role == COORDINATOR && let Some(was) = other.filter(swaps) { (def.model, def.effort) = (was.model.clone(), was.effort.clone()); }
+                    if let Some(solo) = &self.solo {
+                        let was = self.original.as_ref().filter(|was| was.agent == agent).or_else(|| solo.roles.get(agent.as_str()));
+                        if let Some(was) = was { (def.model, def.effort) = (was.model.clone(), was.effort.clone()); }
+                    }
                 }
             }
             Field::Model if !models.is_empty() => {

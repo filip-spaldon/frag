@@ -175,7 +175,8 @@ impl AgyDriver {
                     self.finish(&frame);
                     return Ok(());
                 };
-                let has = frame["error"].is_null() && frame["result"]["stopReason"] == "end_turn";
+                // One that ended early, at a limit of tokens for example, was taken all the same.
+                let has = frame["error"].is_null() && frame["result"]["stopReason"] != "cancelled";
                 self.events.push_back(DriverEvent::Added(has));
                 // What the turn of one it did not take came to is what the first one came to.
                 self.finish(if has { &frame } else { &broke });

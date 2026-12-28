@@ -122,6 +122,7 @@ pub(super) struct CodexDriver {
     told: BTreeSet<u64>,
     /// Calls that gave the running turn more to read.
     added: BTreeSet<u64>,
+    added_until: Option<Instant>,
     resume_prompt: String,
     room: Room,
 }
@@ -162,7 +163,7 @@ impl CodexDriver {
             reviews: Reviews::default(), passed: BTreeMap::new(), requests: VecDeque::new(), completed: VecDeque::new(),
             completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
             terminals: BTreeMap::new(), ended: Vec::new(), next_terminal_check: Instant::now(), stopped: BTreeSet::new(),
-            told: BTreeSet::new(), added: BTreeSet::new(), resume_prompt: String::new(), room: Room::default() }
+            told: BTreeSet::new(), added: BTreeSet::new(), added_until: None, resume_prompt: String::new(), room: Room::default() }
     }
 
     fn frame(&mut self, frame: Value) -> Result<()> {
@@ -312,7 +313,7 @@ impl CodexDriver {
         } else if self.added.remove(&id) {
             // The turn may have ended meanwhile.
             self.events.push_back(DriverEvent::Added(frame["error"].is_null()));
-            Ok(())
+            self.finish_reviews()
         } else if self.told.remove(&id) || self.reviews.ignored.contains(&id) {
             // A review takes no words, and the turn may have ended. The refusal holds without them.
             Ok(())
@@ -637,7 +638,8 @@ impl CodexDriver {
     }
 
     fn finish_reviews(&mut self) -> Result<()> {
-        if !self.reviews.cards.is_empty() || !self.reviews.approving.is_empty() || self.turn.is_some() { return Ok(()); }
+        // Whether the turn has read what it was given last is said before its end.
+        if !self.reviews.cards.is_empty() || !self.reviews.approving.is_empty() || !self.added.is_empty() || self.turn.is_some() { return Ok(()); }
         let Some((_, done)) = self.reviews.done.take() else { return Ok(()) };
         let retry = std::mem::take(&mut self.reviews.retry);
         if retry.is_empty() {
@@ -935,6 +937,7 @@ impl Driver for CodexDriver {
         let mut input = local_images(&more.images)?;
         input.push(json!({"type":"text","text":more.text,"text_elements":[]}));
         self.added.insert(self.rpc.request("turn/steer", json!({"threadId":self.thread,"expectedTurnId":id,"input":input}))?);
+        self.added_until = Some(Instant::now() + super::CONTROL_TIMEOUT);
         Ok(true)
     }
 
@@ -1055,6 +1058,12 @@ impl Driver for CodexDriver {
         for id in expired {
             remember(&mut self.reviews.ignored, id);
             self.approval_reply(id, &json!({"error":{"message":"Codex did not confirm the approval in time"}}))?;
+        }
+        // The end of the turn does not wait for ever for the word about that.
+        if self.reviews.done.is_some() && !self.added.is_empty() && self.added_until.is_some_and(|end| end <= Instant::now()) {
+            for id in std::mem::take(&mut self.added) { remember(&mut self.reviews.ignored, id); }
+            self.events.push_back(DriverEvent::Added(false));
+            self.finish_reviews()?;
         }
         let late = self.turn.as_mut().and_then(|turn| turn.start.take_if(|(_, limit)| *limit <= Instant::now()));
         if late.is_some() {

@@ -876,9 +876,12 @@ impl Runner {
 
     /// Puts what the Coordinator gave to crew_later into the queue, however its turn ended: it was told that this is done.
     fn divided(&mut self, turn: &mut Turn) -> Result<()> {
+        let known: Vec<String> = turn.todo.info["later"].as_array().into_iter().flatten().filter_map(Value::as_str).map(report::flat).collect();
         for (_, call) in calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())? {
             let Call::Later { task } = call else { continue };
-            if let Err(error) = self.comes_next(&task, json!({"images": [], "split": true})) {
+            // It goes on with a turn that gave this part already.
+            if known.contains(&report::flat(&task)) { continue; }
+            if let Err(error) = self.waits_behind(&task, json!({"images": [], "split": true})) {
                 self.notice(&format!("A part of your message was not put into the queue, because {error:#}: {task}"))?;
                 continue;
             }

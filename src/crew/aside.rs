@@ -14,6 +14,8 @@ mod tests;
 
 /// The agent waits this long for one more question. A reset or an upgrade of the database has to wait for it.
 const IDLE: Duration = Duration::from_secs(120);
+/// An agent that says nothing at all for so long will not answer.
+const SILENT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Settings {
@@ -124,7 +126,8 @@ fn owner(paths: &Paths, id: i64) -> Result<Option<File>> {
 }
 
 fn interrupted(conn: &Connection, id: i64) -> Result<()> {
-    conn.execute("UPDATE aside_messages SET state='failed',error='answer process stopped' WHERE aside_id=?1 AND state='running'", [id])?;
+    let stopped = conn.execute("UPDATE aside_messages SET state='failed',error='answer process stopped' WHERE aside_id=?1 AND state='running'", [id])?;
+    if stopped > 0 && !answered(conn, id)? { forget(conn, id)?; }
     Ok(())
 }
 
@@ -199,11 +202,11 @@ fn work(store: &Store, paths: &Paths, id: i64, idle: Duration, start: impl Fn(Ro
     interrupted(conn, id)?;
     let mut driver: Option<Box<dyn Driver>> = None;
     let mut since = Instant::now();
+    let gone = || -> Result<bool> {
+        Ok(!Config::load(paths)?.frag.crew || !conn.query_row("SELECT EXISTS(SELECT 1 FROM asides WHERE id=?1)", [id], |r| r.get(0))?)
+    };
     loop {
         let Some((question, text)) = waiting(conn, id)? else {
-            let gone = || -> Result<bool> {
-                Ok(!Config::load(paths)?.frag.crew || !conn.query_row("SELECT EXISTS(SELECT 1 FROM asides WHERE id=?1)", [id], |r| r.get(0))?)
-            };
             if since.elapsed() >= idle || gone()? {
                 if let Some(old) = driver.take() { let _ = old.shutdown(); }
                 // A question arriving during shutdown saw the lock. Check once more before releasing it.
@@ -264,7 +267,7 @@ fn work(store: &Store, paths: &Paths, id: i64, idle: Duration, start: impl Fn(Ro
                 format!("{}\n\n", crate::noise::crew_note(&scrubber.redact(&note).0))
             });
             let input = format!("{}\n\n{paths_note}{text}", crate::noise::crew_note(&news));
-            let (reply, tokens) = ask(driver.as_mut().unwrap().as_mut(), input, paths, project)?;
+            let (reply, tokens) = ask(driver.as_mut().unwrap().as_mut(), input, paths, project, &gone)?;
             Ok((scrubber.redact(&reply).0, tokens, last))
         };
         match answer(&mut driver) {
@@ -290,13 +293,23 @@ fn work(store: &Store, paths: &Paths, id: i64, idle: Duration, start: impl Fn(Ro
     }
 }
 
-fn ask(driver: &mut dyn Driver, input: String, paths: &Paths, project: &std::path::Path) -> Result<(String, u64)> {
+fn ask(driver: &mut dyn Driver, input: String, paths: &Paths, project: &std::path::Path, gone: &dyn Fn() -> Result<bool>) -> Result<(String, u64)> {
     let closed = crate::fs_safe::closed_places(paths, project);
     driver.send(input.into())?;
     let mut tokens = 0;
     let mut refusal = String::new();
+    let (mut heard, mut looked) = (Instant::now(), Instant::now());
     loop {
-        let Some(event) = driver.poll()? else { std::thread::sleep(Duration::from_millis(20)); continue };
+        if looked.elapsed() >= Duration::from_secs(1) {
+            ensure!(!gone()?, "conversation gone");
+            looked = Instant::now();
+        }
+        let Some(event) = driver.poll()? else {
+            ensure!(heard.elapsed() < SILENT, "the agent has been silent for {} minutes", SILENT.as_secs() / 60);
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        heard = Instant::now();
         match event {
             DriverEvent::Request { id, request, escalated } => {
                 let req = request.as_request(project, &closed);

@@ -362,3 +362,158 @@ for line in sys.stdin:
     let second = wire_event(driver.as_mut());
     assert!(matches!(first, DriverEvent::Added(true)) && matches!(second, DriverEvent::Added(false)), "{first:?} {second:?}");
 }
+
+#[test]
+fn a_part_that_was_split_off_does_not_open_an_ended_crew() {
+    let mut c = Crew::new();
+    c.agents.turn(COORDINATOR, [Step::Call("crew_later", json!({"task":"docs"})), Step::Wait]);
+    c.say("work and docs");
+    assert_eq!(c.tell(Command::Finish), State::Done);
+    assert_eq!(waiting(&c), ["docs"]);
+}
+
+#[test]
+fn a_part_that_is_split_off_twice_waits_once() {
+    let mut c = Crew::new();
+    let later = || Step::Call("crew_later", json!({"task":"docs"}));
+    c.agents.turn(COORDINATOR, [later(), Step::Event(DriverEvent::RateLimited { resets_at: None }), done("")]);
+    c.say("work and docs");
+    let request = c.cards()[0].0;
+    c.agents.turn(COORDINATOR, [later(), done("one")]);
+    c.agents.turn(COORDINATOR, [done("docs")]);
+    c.tell(Command::Decide { request, decision: Decision::Allow, scope: Scope::Once });
+    assert_eq!(c.texts(Kind::User), ["work and docs", "docs"]);
+    assert_eq!(c.answers(), ["one", "docs"]);
+}
+
+#[test]
+fn stop_hears_also_after_much_talk_that_a_message_was_read() {
+    let (mut c, gate) = (Crew::new(), Gate::default());
+    c.agents.turn(COORDINATOR, [gate.step()].into_iter()
+        .chain((0..201).map(|_| Step::Event(DriverEvent::Thinking("x".into()))))
+        .chain([Step::Event(DriverEvent::Added(true)), Step::Wait]));
+    c.say("first");
+    model(&mut c, "WORK");
+    c.agents.world().adds = Some(true);
+    c.agents.world().adds_silently = true;
+    c.say("already read");
+    gate.open();
+    c.tell(Command::StopWithTasks { stop_tasks: Some(true) });
+    assert!(waiting(&c).is_empty());
+}
+
+#[test]
+fn a_late_correction_and_new_work_are_two_works() {
+    let (mut c, gate) = busy(done("one"));
+    c.tell(next("third"));
+    let answer = pending(&mut c, "WORK");
+    gate.open();
+    c.run();
+    c.agents.turn(COORDINATOR, [Step::Wait]);
+    model(&mut c, "NEXT");
+    c.say("other work");
+    answer();
+    c.run();
+    let sent = c.agents.sent(COORDINATOR);
+    assert!(sent[1].contains("unrelated") && !sent[1].contains("other work"), "{}", sent[1]);
+    assert_eq!(waiting(&c), ["third", "other work"]);
+}
+
+#[test]
+fn what_was_added_to_a_second_try_is_in_the_third_too() {
+    let fail = || Step::Event(DriverEvent::Exited { code: Some(1), error: None });
+    let (mut c, gate) = (Crew::new(), Gate::default());
+    c.agents.turn(COORDINATOR, [fail()]);
+    c.say("first task");
+    c.agents.turn(COORDINATOR, [gate.step(), fail()]);
+    c.say("continue");
+    model(&mut c, "WORK");
+    c.agents.world().adds = Some(true);
+    c.say("new detail");
+    c.tell(next("third"));
+    gate.open();
+    c.run();
+    c.agents.turn(COORDINATOR, [Step::Wait]);
+    c.tell(Command::Queue(Queued::Go));
+    let sent = c.agents.sent(COORDINATOR);
+    assert_eq!((sent[2].matches("new detail").count(), sent[2].matches("Your own open items").count()), (1, sent[1].matches("Your own open items").count()), "{}", sent[2]);
+}
+
+#[test]
+fn stop_puts_a_task_back_that_no_agent_has_got() {
+    let (mut c, gate) = busy(cut(""));
+    for text in ["second", "third"] { c.tell(next(text)); }
+    gate.open();
+    c.run();
+    assert_eq!(queue(&c).held, Some(Held::Failed));
+    db::send(&c.store.conn, &c.session, &Command::Queue(Queued::Go)).unwrap();
+    c.runner.as_mut().unwrap().step().unwrap();
+    assert_eq!(c.agents.sent(COORDINATOR).len(), 1);
+    c.tell(Command::Stop);
+    assert_eq!((waiting(&c), queue(&c).held), (vec!["second".into(), "third".into()], Some(Held::Stopped)));
+}
+
+#[test]
+fn a_correction_does_not_overtake_the_one_before() {
+    let (mut c, gate) = (Crew::new(), Gate::default());
+    c.agents.turn(COORDINATOR, [gate.step(), Step::Event(DriverEvent::Added(false)), done("done")]);
+    c.say("first");
+    model(&mut c, "WORK");
+    c.agents.world().adds = Some(true);
+    c.agents.world().adds_silently = true;
+    c.say("set color red");
+    model(&mut c, "invalid");
+    c.say("no, green");
+    c.agents.turn(COORDINATOR, [Step::Wait]);
+    gate.open();
+    c.run();
+    assert_eq!(c.texts(Kind::User), ["first", "set color red", "no, green"]);
+}
+
+#[test]
+fn codex_says_what_it_read_before_the_end_of_its_turn() {
+    let c = Crew::new();
+    let mut driver = wire_driver(&c, AgentKind::Codex, r#"
+import json,sys
+for line in sys.stdin:
+    f = json.loads(line)
+    if "id" not in f: continue
+    i,m = f["id"],f["method"]
+    if m == "turn/steer":
+        print(json.dumps(dict(method="turn/completed",params=dict(threadId="a",turn=dict(id="t",status="completed")))))
+        print(json.dumps(dict(id=i,result=dict(turnId="t"))))
+    else:
+        body = {"config/read":{"config":{}},"thread/start":{"thread":{"id":"a"}},"turn/start":{"turn":{"id":"t"}}}
+        print(json.dumps(dict(id=i,result=body.get(m,{}))))
+"#);
+    driver.send("go".into()).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !driver.add(&"extra".into()).unwrap() {
+        assert!(std::time::Instant::now() < until);
+        driver.poll().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let events: Vec<_> = (0..3).map(|_| wire_event(driver.as_mut())).filter(|event| !matches!(event, DriverEvent::BackgroundChanged)).collect();
+    assert!(matches!(events[..], [DriverEvent::Added(true), DriverEvent::TurnDone { .. }]), "{events:?}");
+}
+
+#[test]
+fn agy_has_taken_what_it_ends_early() {
+    let c = Crew::new();
+    let mut driver = wire_driver(&c, AgentKind::Agy, r#"
+import json,sys
+def read(): return json.loads(input())["id"]
+def send(i, **body): print(json.dumps(dict(jsonrpc="2.0",id=i,**body)))
+send(read(),result=dict(protocolVersion=1))
+session="11111111-1111-4111-8111-111111111111"
+send(read(),result=dict(sessionId=session,configOptions=[dict(id="mode",currentValue="default")]))
+first,second = read(),read()
+send(first,result=dict(stopReason="cancelled"))
+send(second,result=dict(stopReason="max_tokens",usage=dict(inputTokens=100,outputTokens=15)))
+sys.stdin.read()
+"#);
+    driver.send("first".into()).unwrap();
+    assert!(driver.add(&"second".into()).unwrap());
+    let added = (0..5).find_map(|_| if let DriverEvent::Added(has) = wire_event(driver.as_mut()) { Some(has) } else { None });
+    assert_eq!(added, Some(true));
+}

@@ -252,3 +252,31 @@ fn a_worker_that_cannot_start_says_why_and_old_databases_have_none() -> Result<(
     assert!(!recover(&store, &paths, id)?);
     work(&store, &paths, id, Duration::ZERO, |_| panic!("nothing to answer"))
 }
+
+#[test]
+fn an_agent_that_hangs_leaves_with_its_conversation() -> Result<()> {
+    let (_dir, paths, store, session, agents) = fixture()?;
+    let id = enqueue(&store, &session, None, "why?", &Config::default())?;
+    agents.turn("btw", [Step::Wait]);
+    let other = Store::open(&paths.db)?;
+    let begun = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other.conn.execute("DELETE FROM asides", []).unwrap();
+        });
+        work(&store, &paths, id, Duration::from_secs(60), |role| agents.start(role))
+    })?;
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    Ok(())
+}
+
+#[test]
+fn a_worker_killed_at_the_first_question_leaves_no_session_to_resume() -> Result<()> {
+    let (_dir, paths, store, session, _) = fixture()?;
+    let id = enqueue(&store, &session, None, "why?", &Config::default())?;
+    store.conn.execute_batch("UPDATE asides SET native_id='not_saved'; UPDATE aside_messages SET state='running'")?;
+    recover(&store, &paths, id)?;
+    assert_eq!(store.conn.query_row("SELECT native_id FROM asides", [], |r| r.get::<_, Option<String>>(0))?, None);
+    Ok(())
+}

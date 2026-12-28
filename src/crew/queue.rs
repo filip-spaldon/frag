@@ -90,6 +90,12 @@ impl Queue {
         self.tasks.insert(at, task);
     }
 
+    /// One that left it, and that nobody has got, comes first again.
+    pub fn back(&mut self, text: &str, at: i64, info: Value) {
+        self.last += 1;
+        self.tasks.push_front(Task { id: self.last, text: text.into(), at, info });
+    }
+
     fn remove(&mut self, at: usize) -> Option<Task> {
         let task = self.tasks.remove(at);
         if self.is_empty() { self.held = None; }

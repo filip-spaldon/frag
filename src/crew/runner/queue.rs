@@ -34,10 +34,15 @@ impl Runner {
 
     /// Puts a task at the end of the queue, whatever the crew does.
     pub(super) fn comes_next(&mut self, text: &str, info: Value) -> Result<()> {
-        let task = self.new_task(text, info)?;
-        self.runtime.queue.add(task);
+        self.waits_behind(text, info)?;
         // Also a crew that was ended is there for it.
         if self.halted == Some(State::Done) { self.halted = None; }
+        Ok(())
+    }
+
+    pub(super) fn waits_behind(&mut self, text: &str, info: Value) -> Result<()> {
+        let task = self.new_task(text, info)?;
+        self.runtime.queue.add(task);
         Ok(())
     }
 
@@ -74,6 +79,13 @@ impl Runner {
         self.judging.retain(|judging| queue.arrived.iter().any(|arrived| arrived.task.id == judging.id));
         if self.halted.is_some() { return Ok(false); }
         let Some(at) = queue.arrived.iter().position(|arrived| !matches!(arrived.place, Place::Given(_))) else { return Ok(false) };
+        if queue.arrived[at].place == Place::Work && queue.arrived[at].work.is_none() && self.is_at_work()? {
+            // It came to a crew at rest, and the one before it has given that one work.
+            let task = queue.arrived[at].task.clone();
+            let arrived = &mut self.runtime.queue.arrived[at];
+            (arrived.place, arrived.work) = (Place::Unknown, Some(self.runtime.queue.work));
+            return self.judge(&task).map(|()| true);
+        }
         if queue.arrived[at].place == Place::Work {
             // One after another: the word of an agent that it has one does not name it.
             if at > 0 { return Ok(false); }
@@ -95,6 +107,8 @@ impl Runner {
                 self.runtime.queue.arrived.remove(at);
                 self.runtime.queue.add(task);
             }
+            // Not before one that an agent has not taken yet: the Coordinator may get that one too.
+            None if at > 0 => return Ok(false),
             None => self.goes_to_coordinator(at)?,
         }
         Ok(true)
@@ -160,8 +174,10 @@ impl Runner {
         let given = attached(&task.info).map_or_else(|| task.text.clone(), |images| format!("{}\n\n{}", task.text, noise::crew_note(&images)));
         self.event(Entry::new(Kind::User, &task.text).with(task.info))?;
         if let Some(turn) = &mut self.live(role).turn {
-            // Whoever goes on with this turn has to know it too.
-            turn.todo.text = format!("{}\n\n{given}", turn.todo.text);
+            // Whoever goes on with this turn has to know it too. The open items stay at the end.
+            let end = turn.todo.info["bare"].as_u64().map_or(turn.todo.text.len(), |bare| bare as usize);
+            turn.todo.text.insert_str(end, &format!("\n\n{given}"));
+            if !turn.todo.info["bare"].is_null() { turn.todo.info["bare"] = json!(end + 2 + given.len()); }
             turn.todo.images.extend(images.iter().cloned());
             if let Some(message) = turn.todo.info["message"].as_str() { turn.todo.info["message"] = json!(format!("{message}\n\n{}", task.text)); }
             let (turn, job) = (turn.id, turn.todo.job);
@@ -177,7 +193,7 @@ impl Runner {
     pub(super) fn hear_added(&mut self) -> Result<()> {
         for role in self.roles.keys().cloned().collect::<Vec<_>>() {
             let live = self.live(&role);
-            live.read_ahead();
+            live.read_all();
             let (added, others) = std::mem::take(&mut live.events).into_iter().partition(|event| matches!(event, DriverEvent::Added(_)));
             live.events = others;
             let added: VecDeque<DriverEvent> = added;

@@ -257,8 +257,10 @@ impl Runner {
         if db::asked(&self.store.conn, &self.session)? {
             self.event(Entry::new(Kind::Notice, "The question of the Coordinator is dropped.").with(serde_json::json!({"closes": true})))?;
         }
+        let mut from_queue = Vec::new();
         for message in db::waiting_messages(&self.store.conn, &self.session)? {
             self.event(Entry::new(Kind::NotSent, &message.text).parent(message.id))?;
+            if let Some(at) = message.payload["written"].as_i64() { from_queue.push((message.text, at, message.payload)); }
         }
         let open: Vec<(JobId, String)> = self.flow.open()
             .map(|(id, job)| (id, format!("{id} {}: {}", job.role, report::clip(&report::flat(&job.instruction), 300)))).collect();
@@ -277,6 +279,7 @@ impl Runner {
             self.flow.apply(Input::Notice(format!("The user stopped the crew. These jobs did not end:\n- {jobs}")))?;
         }
         self.halted = None;
+        for (text, at, info) in from_queue.into_iter().rev() { self.runtime.queue.back(&text, at, info); }
         self.runtime.queue.stop();
         self.stop_further()?;
         self.end_requests()

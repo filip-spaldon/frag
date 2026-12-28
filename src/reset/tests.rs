@@ -487,7 +487,9 @@ fn a_process_in_a_listed_place_stops_the_reset() {
     };
     while_running(sh().env("LOG", &log), "exec 3>>\"$LOG\"", refused);
     while_running(sh().current_dir(env.join("claude")), "", refused);
-    for (var, place) in [("CLAUDE_CONFIG_DIR", env.join("claude")), ("CODEX_HOME", f.root().join("alias/env/codex")), ("HOME", env.join("agy"))] {
+    // macOS shows nobody the environment of its own programs, such as sh.
+    let homes = [("CLAUDE_CONFIG_DIR", env.join("claude")), ("CODEX_HOME", f.root().join("alias/env/codex")), ("HOME", env.join("agy"))];
+    for (var, place) in homes.into_iter().filter(|_| cfg!(target_os = "linux")) {
         while_running(sh().env(var, place), "", refused);
     }
     // One that comes between the last check and the renames is found before anything is deleted.

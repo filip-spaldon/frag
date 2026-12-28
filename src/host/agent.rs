@@ -742,7 +742,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_new_session_is_locked_once_it_is_known() {
-        let mut host = Running::start("while :; do /usr/bin/sleep 1; done", Some(AgentKind::Codex));
+        let mut host = Running::start("while :; do /bin/sleep 1; done", Some(AgentKind::Codex));
         let paths = Paths::with_home(host.here());
         let store = Store::open(&paths.db).unwrap();
         let segment = store.upsert_segment(&crate::store::SegmentUpsert {

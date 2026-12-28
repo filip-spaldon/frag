@@ -1039,26 +1039,28 @@ fn no_process(held: &Held) -> Result<Unknown> {
     let output = |cmd: &mut std::process::Command| {
         crate::query_child::QueryChild::output(cmd, &[], Instant::now() + Duration::from_secs(30)).context(failed)
     };
-    let open = output(std::process::Command::new("lsof").args(["-nP", "-a", "-u", &uid, "-Fpcn"]))?;
+    let open = output(std::process::Command::new("lsof").args(["-nP", "-a", "-u", &uid, "-Fpcfn"]))?;
     ensure!(!open.stdout.is_empty(), failed);
-    let (mut pid, mut name) = (String::new(), String::new());
+    let (mut pid, mut name, mut how) = (String::new(), String::new(), "has open");
     for line in String::from_utf8_lossy(&open.stdout).lines() {
         match line.split_at_checked(1) {
             Some(("p", rest)) => pid = rest.into(),
             Some(("c", rest)) => name = crate::cli::plain(rest).into_owned(),
+            Some(("f", rest)) => how = match rest { "cwd" => "works in", "txt" => "runs from", _ => "has open" },
             Some(("n", rest)) if pid != own && held.has(Path::new(rest)) =>
-                bail!("{name} (process {pid}) uses {}; close it first", crate::cli::plain(rest)),
+                bail!("{name} (process {pid}) {how} {}; close it first", crate::cli::plain(rest)),
             _ => {}
         }
     }
-    // ps shows the environment behind the command.
+    // ps shows the environment behind the command, but not that of the programs of macOS itself.
     let list = output(std::process::Command::new("ps").args(["-U", &uid, "-xEww", "-o", "pid=,command="]))?;
     ensure!(list.status.success(), failed);
     for line in String::from_utf8_lossy(&list.stdout).lines() {
         let (pid, rest) = line.trim_start().split_once(' ').unwrap_or_default();
+        let name = Path::new(rest.split(' ').next().unwrap_or_default()).file_name().unwrap_or_default().to_string_lossy();
         for word in rest.split(' ').filter(|_| pid != own) {
             if let Some((var, value)) = word.split_once('=') && HOMES.contains(&var) && !value.is_empty() && held.leads_to(Path::new(value)) {
-                bail!("process {pid} has {}; close it first", crate::cli::plain(word));
+                bail!("{} (process {pid}) has {}; close it first", crate::cli::plain(&name), crate::cli::plain(word));
             }
         }
     }

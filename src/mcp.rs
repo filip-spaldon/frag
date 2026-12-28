@@ -2918,6 +2918,8 @@ mod tests {
         }
     }
 
+    // A path of macOS has at most 1024 bytes.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_cut_skill_fits_the_smallest_budget_in_a_deep_folder() {
         let dir = tempfile::tempdir().unwrap();

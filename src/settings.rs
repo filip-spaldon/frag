@@ -3,7 +3,7 @@
 //! configs opens the dialog of `frag setup`.
 
 use crate::config::{Config, KeyAction, Paths};
-use crate::crew::def::{COORDINATOR, CrewDef, RunRule};
+use crate::crew::def::{COORDINATOR, CrewDef, HELPER, RunRule};
 use crate::memory::{self, MemoryTier};
 use crate::model::AgentKind;
 use crate::store::Store;
@@ -17,16 +17,18 @@ pub enum Tab {
     Memory,
     Workspaces,
     Crew,
+    Solo,
     Keys,
     Config,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Instructions,
         Tab::Memory,
         Tab::Workspaces,
         Tab::Crew,
+        Tab::Solo,
         Tab::Keys,
         Tab::Config,
     ];
@@ -37,6 +39,7 @@ impl Tab {
             Tab::Memory => "Memory",
             Tab::Workspaces => "Workspaces",
             Tab::Crew => "Crew",
+            Tab::Solo => "Solo",
             Tab::Keys => "Keys",
             Tab::Config => "Config",
         }
@@ -80,6 +83,9 @@ pub enum Kind {
     /// The switch that turns crews off and on.
     CrewSwitch,
     Btw,
+    /// Solo's agent (`coordinator`, which nobody calls so) or its helper; `enter` opens its form.
+    SoloAgent { role: &'static str, agent: AgentKind, model: String, effort: String },
+    SoloMode,
     /// A crew of `config.toml` or the built-in one, with its mode.
     Crew { crew: String },
     /// One role of a crew; `enter` opens its form.
@@ -531,6 +537,21 @@ fn crew_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
     out
 }
 
+/// Solo's agent, helper and mode. A `[solo]` that does not load shows why and opens `config.toml`.
+fn solo_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
+    let row = |name: &str, detail: String, kind: Kind| Entry { name: name.into(), detail, path: None, kind, note: None };
+    let def = match CrewDef::solo(cfg) {
+        Ok(def) => def,
+        Err(error) => return vec![Entry { path: Some(paths.config_dir.join("config.toml")), ..row("Solo", one_line(&format!("{:#}", error.root_cause())), Kind::File) }],
+    };
+    let mut out: Vec<Entry> = [("Agent", COORDINATOR), ("Helper", HELPER)].into_iter().filter_map(|(name, role)| {
+        let spec = def.roles.get(role)?;
+        Some(row(name, String::new(), Kind::SoloAgent { role, agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone() }))
+    }).collect();
+    out.push(row("Mode", def.mode.as_str().into(), Kind::SoloMode));
+    out
+}
+
 /// The rows of a tab.
 pub fn entries(paths: &Paths, cfg: &Config, tab: Tab) -> Vec<Entry> {
     let c = &paths.config_dir;
@@ -541,6 +562,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab) -> Vec<Entry> {
         Tab::Memory => raw_memory_entries(paths),
         Tab::Workspaces => Vec::new(),
         Tab::Crew => crew_entries(paths, cfg),
+        Tab::Solo => solo_entries(paths, cfg),
         Tab::Keys => KeyAction::ALL
             .into_iter()
             .map(|action| {

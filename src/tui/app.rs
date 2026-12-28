@@ -15,7 +15,7 @@ use crate::crew;
 use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
 use crate::setup;
-use super::role_form::{Ask, Field, NameForm, NewName, RoleForm};
+use super::role_form::{Ask, Field, NameForm, NewName, RoleForm, solo_with};
 use crate::herdr::Herdr;
 use crate::herdr_app::{self, HerdrApp};
 use crate::host::{self, AttachEnd, DetachKey, HostInfo, HostKind, RunState};
@@ -426,6 +426,7 @@ impl SettingsForm {
 
     fn select_role(&mut self, form: &RoleForm) {
         if form.btw { return self.select(|kind| *kind == settings::Kind::Btw); }
+        if form.solo.is_some() { return self.select(|kind| matches!(kind, settings::Kind::SoloAgent { role, .. } if *role == form.role)); }
         self.select(|kind| matches!(kind, settings::Kind::CrewRole { crew, role, .. } if *crew == form.crew && *role == form.role));
     }
 
@@ -1190,6 +1191,8 @@ pub struct App {
     /// What the crews do, by their session.
     pub crews: HashMap<String, crew::db::State>,
     pub(super) crew_names: HashMap<String, String>,
+    /// The sessions of frag's own window that are Solo. They are no crews.
+    pub(super) solos: HashSet<String>,
     pub(super) crew_calls: CrewCalls,
     /// Sessions whose agent went while nobody looked, and whether it was done then.
     pub finished: HashMap<String, bool>,
@@ -1258,6 +1261,7 @@ impl App {
             running: Vec::new(),
             crews: HashMap::new(),
             crew_names: HashMap::new(),
+            solos: HashSet::new(),
             crew_calls: CrewCalls::default(),
             finished: HashMap::new(),
             stops: HashMap::new(),
@@ -1834,7 +1838,7 @@ impl App {
                 self.show_crew(&session, false);
                 self.error(format!("no herdr tab: {e:#}"));
             }
-            HerdrNews::Crew(_, Ok(())) => self.info("the crew is in its herdr tab"),
+            HerdrNews::Crew(session, Ok(())) => self.info(format!("the {} is in its herdr tab", self.called(&session))),
             HerdrNews::Told => {}
             HerdrNews::Moved(moved) => self.segment_moved(moved),
             HerdrNews::Labelled(tabs) => for (pane, label, has) in tabs {
@@ -1860,7 +1864,7 @@ impl App {
             }
             HerdrNews::CrewHere(session) => {
                 self.not_in_a_tab();
-                if self.is_busy() { self.info(format!("the crew {READY}")); } else { self.show_crew(&session, false); }
+                if self.is_busy() { self.info(format!("the {} {READY}", self.called(&session))); } else { self.show_crew(&session, false); }
             }
         }
     }
@@ -2019,10 +2023,13 @@ impl App {
         }
         let seen = |r: &Running| (r.row_id(), r.id().to_string(), r.state, r.attached);
         let crews = crew::db::states(&self.ctx.store.conn)?;
-        let changed = !now.iter().map(seen).eq(self.running.iter().map(seen)) || crews != self.crews;
-        if crews.len() != self.crew_names.len() || crews.keys().any(|sid| !self.crew_names.contains_key(sid)) {
+        // A session can turn from a crew into Solo and back.
+        let solos = crew::db::solos(&self.ctx.store.conn)?;
+        let changed = !now.iter().map(seen).eq(self.running.iter().map(seen)) || crews != self.crews || solos != self.solos;
+        if solos != self.solos || crews.len() != self.crew_names.len() || crews.keys().any(|sid| !self.crew_names.contains_key(sid)) {
             self.crew_names = crew::db::names(&self.ctx.store.conn)?;
         }
+        self.solos = solos;
         (self.running, self.crews) = (now, crews);
         Ok(changed)
     }
@@ -2056,7 +2063,7 @@ impl App {
             else if self.herdr_app.is_some() && r.attached && r.state == Some(RunState::Idle) { "idle" } else { r.word() }
         } else if let Some(&done) = self.finished.get(row) {
             if done { "done in the background" } else { "stopped" }
-        } else if let Some(word) = self.crews.get(row).filter(|_| self.ctx.cfg.frag.crew).map(|&state| crew::cli::word(state, false)).filter(|word| !matches!(*word, "idle" | "done")) {
+        } else if let Some(word) = self.crews.get(row).filter(|_| self.ctx.cfg.frag.crew || self.solos.contains(row)).map(|&state| crew::cli::word(state, false)).filter(|word| !matches!(*word, "idle" | "done")) {
             word
         } else if self.active_sessions.contains(row) {
             "open in another window"
@@ -2067,10 +2074,25 @@ impl App {
 
     /// The agents that have a native session of this one, and its crew, as letters.
     pub(super) fn lives_in(&self, row: &str) -> Vec<ratatui::text::Span<'static>> {
-        theme::agent_letters(self.agents.get(row).map_or(&[][..], Vec::as_slice), self.crew_names.contains_key(row))
+        let window = self.crew_names.contains_key(row).then(|| if self.solos.contains(row) { "S" } else { "W" });
+        theme::agent_letters(self.agents.get(row).map_or(&[][..], Vec::as_slice), window)
     }
 
     /// What the crew of a session does, whatever else runs there.
+    /// What the user calls what frag's own window has of a session, as in `CrewDef::whole`.
+    pub(super) fn called(&self, row: &str) -> &'static str {
+        if self.solos.contains(row) || crew::db::is_solo(&self.ctx.store.conn, row).unwrap_or(false) { "session" } else { "crew" }
+    }
+
+    /// Why frag does not close or leave yet.
+    pub(super) fn still_reaching(&self) -> &'static str {
+        let solo = match &self.screen {
+            Screen::Crew(window) => self.solos.contains(&window.session),
+            _ => self.selected().is_some_and(|s| self.solos.contains(&s.id)),
+        };
+        if solo { "still reaching the session; try again in a moment" } else { STILL_REACHING }
+    }
+
     pub(super) fn crew_word(&self, row: &str) -> Option<&'static str> {
         let state = *self.crews.get(row)?;
         Some(self.crew_host(row).map_or_else(|| crew::cli::word(state, false), Running::word)).map(|word| if word == "done" { "" } else { word })
@@ -2095,7 +2117,7 @@ impl App {
             return;
         }
         self.stop_agents(resting);
-        let names: Vec<&str> = resting.iter().map(|r| if r.crew.is_some() { "the crew's process" } else { r.agent.name() }).collect();
+        let names: Vec<&str> = resting.iter().map(|r| if r.solo && r.crew.is_some() { "the session's process" } else if r.crew.is_some() { "the crew's process" } else { r.agent.name() }).collect();
         self.info(format!("ending {}…", names.join(" and ")));
         self.after_stop = Some(AfterStop { ids: resting.iter().map(|r| r.id().to_string()).collect(), plan, form });
     }
@@ -2250,7 +2272,7 @@ impl App {
             return self.info("still starting an agent; try again in a moment");
         }
         if self.crew_calls.under_way > 0 {
-            return self.info(STILL_REACHING);
+            return self.info(self.still_reaching());
         }
         // What waits for the stop can have a message.
         if !self.stops.is_empty() || self.after_stop.is_some() {
@@ -2543,7 +2565,7 @@ impl App {
         // An agent that rests may have missed what others did since: only the dialog can tell it.
         // While crews are off, nothing leads into a crew's window.
         let crews = self.crews_on();
-        let straight = |r: &Running| if r.crew.is_some() { crews } else {
+        let straight = |r: &Running| if r.crew.is_some() { crews || r.solo } else {
             r.busy() || !open::current(&self.ctx.paths, &self.ctx.store, &s.id, r.agent).is_ok_and(|n| n.is_some_and(|n| n.news))
         };
         if let [r] = self.running_in(&s.id)[..] && straight(r) {
@@ -2556,7 +2578,7 @@ impl App {
         if s.id.starts_with("new:") {
             return self.refresh_behind();
         }
-        if crews && self.crew_is_busy(&s.id) && self.running_in(&s.id).is_empty() {
+        if (crews || self.solos.contains(&s.id)) && self.crew_is_busy(&s.id) && self.running_in(&s.id).is_empty() {
             return self.open_crew(&s.id);
         }
         // The process of its own resting crew holds the session too.
@@ -3497,11 +3519,13 @@ impl App {
                 else { self.turn_crews_on(&mut f) }
             }
             KeyCode::Char('m') if f.tab == Tab::Crew => self.next_mode(&mut f),
+            KeyCode::Char('m') if f.tab == Tab::Solo => self.next_solo_mode(&mut f),
+            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::SoloMode)) => self.next_solo_mode(&mut f),
             KeyCode::Char('n') if f.tab == Tab::Crew => self.name_role(&mut f),
             KeyCode::Char('c') if f.tab == Tab::Crew => self.name_copy(&mut f),
             KeyCode::Char('x') if f.tab == Tab::Crew => self.ask_removal(&mut f),
             KeyCode::Char('x') if f.tab == Tab::Workspaces => self.ask_workspace_removal(&mut f),
-            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewRole { .. } | settings::Kind::Btw)) => {
+            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewRole { .. } | settings::Kind::SoloAgent { .. } | settings::Kind::Btw)) => {
                 self.open_role(&mut f);
             }
             KeyCode::Char('m') if f.tab == Tab::Config => {
@@ -3737,7 +3761,9 @@ impl App {
     /// The processes of crews that run now, of this frag and of every other.
     fn running_crews(&self) -> Vec<HostInfo> {
         let mut hosts = self.hosts.as_deref().map(host::list).unwrap_or_default();
-        hosts.retain(|host| host.kind == HostKind::Crew);
+        // Solo does not hang on the switch of the crews: it is neither counted nor stopped.
+        let solo = |session: &str| crew::db::is_solo(&self.ctx.store.conn, session).unwrap_or(false);
+        hosts.retain(|host| host.kind == HostKind::Crew && !host.session.as_deref().is_some_and(solo));
         hosts
     }
 
@@ -3805,6 +3831,33 @@ impl App {
             Ok(()) => {
                 f.reload(&self.ctx);
                 self.info(format!("{crew}: mode {}", mode.as_str()));
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    fn next_solo_mode(&mut self, f: &mut SettingsForm) {
+        if self.fresh_row(f).is_none() { return; }
+        match CrewDef::solo(&self.ctx.cfg) {
+            Ok(def) => {
+                let at = Mode::ALL.iter().position(|m| *m == def.mode).unwrap_or(0);
+                match Mode::ALL[(at + 1) % Mode::ALL.len()] {
+                    Mode::Bypass => f.ask = Some(Ask::SoloBypass),
+                    mode => self.set_solo_mode(f, mode),
+                }
+            }
+            Err(error) => self.error(format!("{:#}", error.root_cause())),
+        }
+    }
+
+    fn set_solo_mode(&mut self, f: &mut SettingsForm, mode: Mode) {
+        let saved = self.reload_config().and_then(|()| CrewDef::solo(&self.ctx.cfg))
+            .and_then(|was| crate::config::save_solo(&self.ctx.paths, &CrewDef { mode, ..was.clone() }, &was))
+            .and_then(|()| self.reload_config());
+        match saved {
+            Ok(()) => {
+                f.reload(&self.ctx);
+                self.info(format!("Solo: mode {}", mode.as_str()));
             }
             Err(error) => self.error(format!("{error:#}")),
         }
@@ -3902,6 +3955,8 @@ impl App {
             (Ask::CrewsOff(_), KeyCode::Char('y')) => self.turn_crews_off(f, true),
             (Ask::Bypass(crew), KeyCode::Char('y')) => self.set_mode(f, &crew, Mode::Bypass),
             (Ask::Bypass(crew), KeyCode::Char('n')) => self.set_mode(f, &crew, Mode::Ask),
+            (Ask::SoloBypass, KeyCode::Char('y')) => self.set_solo_mode(f, Mode::Bypass),
+            (Ask::SoloBypass, KeyCode::Char('n')) => self.set_solo_mode(f, Mode::Ask),
             (Ask::RemoveRole { crew, role }, KeyCode::Char('y')) => {
                 let removed = self.change_crew(&crew, |def| {
                     def.roles.remove(&role).with_context(|| format!("crew '{crew}' has no role '{role}' now"))?;
@@ -3961,6 +4016,16 @@ impl App {
             f.role = Some(form);
             return;
         }
+        if let Some(settings::Kind::SoloAgent { role, .. }) = row {
+            match CrewDef::solo(&self.ctx.cfg) {
+                Ok(def) => {
+                    self.live.retry_models();
+                    f.role = RoleForm::solo("Solo", role, def);
+                }
+                Err(error) => self.error(format!("{:#}", error.root_cause())),
+            }
+            return;
+        }
         let Some(settings::Kind::CrewRole { crew, role, .. }) = row else { return };
         match CrewDef::load(&self.ctx.cfg, &crew) {
             Ok(mut def) => match def.roles.remove(&role) {
@@ -3986,7 +4051,9 @@ impl App {
             // With `alt` or `shift` it is a line break in the job.
             KeyCode::Enter if k.modifiers.is_empty() => {
                 let (name, role, original) = (form.role.clone(), form.result(), form.original.clone());
-                let saved = if form.btw {
+                let saved = if let Some(was) = &form.solo {
+                    crate::config::save_solo(&self.ctx.paths, &solo_with((**was).clone(), &name, role), was).and_then(|()| self.reload_config())
+                } else if form.btw {
                     crate::config::save_btw(&self.ctx.paths, &role, original.as_ref()).and_then(|_| self.reload_config())
                 } else { self.change_crew(&form.crew, |def| {
                     anyhow::ensure!(def.roles.get(&name) == original.as_ref(),
@@ -3998,7 +4065,7 @@ impl App {
                     Ok(()) => {
                         f.reload(&self.ctx);
                         f.select_role(&form);
-                        self.info(if form.btw { "saved btw".to_owned() } else { format!("saved {} of crew {}", form.role, form.crew) });
+                        self.info(if form.btw { "saved btw".to_owned() } else if form.solo.is_some() { "saved Solo".to_owned() } else { format!("saved {} of crew {}", form.role, form.crew) });
                         return;
                     }
                     Err(error) => form.error = Some(format!("{}", error.root_cause())),
@@ -4197,7 +4264,7 @@ impl App {
             need.models.push(form.agent());
         } else if let Some(Dialog::Settings(form)) = &self.dialog {
             for entry in &form.entries {
-                if let settings::Kind::CrewRole { agent, .. } = entry.kind && enabled.contains(&agent) && !need.models.contains(&agent) { need.models.push(agent); }
+                if let settings::Kind::CrewRole { agent, .. } | settings::Kind::SoloAgent { agent, .. } = entry.kind && enabled.contains(&agent) && !need.models.contains(&agent) { need.models.push(agent); }
             }
         }
         if let Screen::Crew(window) = &self.screen { need.models.extend(window.model_agents().into_iter().filter(|agent| enabled.contains(agent) || window.form_agent() == Some(*agent))); }
@@ -4213,8 +4280,8 @@ impl App {
         self.auto = None;
         self.mouse.clipboard.shutdown();
         self.drop_unsent_images();
-        if let (Screen::Crew(_), Some(herdr)) = (&self.screen, &self.herdr) {
-            let _ = herdr.release_crew(now_ms());
+        if let (Screen::Crew(window), Some(herdr)) = (&self.screen, &self.herdr) {
+            let _ = herdr.release_crew(window.solo(), now_ms());
         }
     }
 

@@ -2,7 +2,7 @@
 
 use super::input::Input;
 use super::ui::grapheme_cells;
-use crate::crew::def::{Access, COORDINATOR, NAME_RULE, RoleDef, RunRule, valid_name};
+use crate::crew::def::{Access, COORDINATOR, CrewDef, HELPER, NAME_RULE, RoleDef, RunRule, valid_name};
 use crate::live::{ModelInfo, State, shown_spec};
 use crate::model::AgentKind;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -11,6 +11,8 @@ use std::cell::Cell;
 /// A step that waits for a yes.
 pub enum Ask {
     Bypass(String),
+    /// Bypass for Solo.
+    SoloBypass,
     RemoveRole { crew: String, role: String },
     RemoveCrew(String),
     /// Turning crews off stops this many that run.
@@ -105,8 +107,17 @@ pub enum Field {
     Job,
 }
 
+/// Solo with this agent, model and effort in one of its two places. An agent that the other one has changes places with it.
+pub fn solo_with(def: CrewDef, role: &str, new: RoleDef) -> CrewDef {
+    let mut def = if role == COORDINATOR { def.led_by(new.agent) } else { def.helped_by(new.agent) };
+    if let Some(spec) = def.roles.get_mut(role) { (spec.model, spec.effort) = (new.model, new.effort); }
+    def
+}
+
 pub struct RoleForm {
     pub btw: bool,
+    /// Of Solo's agent or helper: the definition as it was when the form opened.
+    pub solo: Option<Box<CrewDef>>,
     pub crew: String,
     pub role: String,
     def: RoleDef,
@@ -134,7 +145,22 @@ impl RoleForm {
     pub fn new(crew: String, role: String, def: RoleDef) -> Self {
         let job = Input::from(def.job.clone());
         let original = Some(def.clone());
-        Self { btw: false, crew, role, def, original, job, job_width: Cell::new(60), field: Field::Agent, error: None }
+        Self { btw: false, solo: None, crew, role, def, original, job, job_width: Cell::new(60), field: Field::Agent, error: None }
+    }
+
+    /// The form of Solo's agent or helper. `whose` stands behind the name: what a change is for.
+    pub fn solo(whose: &str, role: &str, def: CrewDef) -> Option<Self> {
+        let spec = def.roles.get(role)?.clone();
+        let mut form = Self::new(whose.into(), role.into(), spec);
+        form.solo = Some(Box::new(def));
+        Some(form)
+    }
+
+    pub fn title(&self) -> String {
+        if self.btw { return "btw · only reads".into(); }
+        if self.solo.is_some() { return format!("{} · {}", if self.role == HELPER { "Helper" } else { "Agent" }, self.crew); }
+        let new = if self.original.is_none() { "new · " } else { "" };
+        format!("{} · {new}crew {}", self.role, self.crew)
     }
 
     /// The form of a role that is not saved yet.
@@ -152,7 +178,7 @@ impl RoleForm {
     /// Claude's subagents can be switched off.
     pub fn fields(&self) -> Vec<Field> {
         use Field::*;
-        if self.btw { return vec![Agent, Model, Effort]; }
+        if self.btw || self.solo.is_some() { return vec![Agent, Model, Effort]; }
         let lead = self.role == COORDINATOR;
         [Agent, Model, Effort, Access, Run, Subagents, Lean, Job].into_iter().filter(|field| match field {
             Access | Run | Lean => !lead,
@@ -265,6 +291,11 @@ impl RoleForm {
                 if agent != def.agent {
                     (def.agent, def.model, def.effort) = (agent, String::new(), String::new());
                     def.subagents |= agent != AgentKind::Claude;
+                    // In Solo the other one comes over as it is, when the two change places.
+                    let swaps = |was: &&RoleDef| self.solo.as_ref().is_some_and(|_| was.agent == agent);
+                    let other = self.solo.as_ref().and_then(|solo| solo.roles.iter().find(|(name, _)| **name != self.role)).map(|(_, spec)| spec);
+                    if let Some(was) = self.original.as_ref().filter(swaps) { (def.model, def.effort) = (was.model.clone(), was.effort.clone()); }
+                    else if self.role == COORDINATOR && let Some(was) = other.filter(swaps) { (def.model, def.effort) = (was.model.clone(), was.effort.clone()); }
                 }
             }
             Field::Model if !models.is_empty() => {
@@ -293,7 +324,7 @@ impl RoleForm {
 }
 
 /// The default and the efforts of `model`, or of the agent's default model.
-fn efforts(models: &[ModelInfo], model: &str) -> Vec<String> {
+pub(super) fn efforts(models: &[ModelInfo], model: &str) -> Vec<String> {
     let found = models.iter().find(|m| if model.is_empty() { m.default } else { m.id == model });
     std::iter::once(String::new()).chain(found.into_iter().flat_map(|m| m.efforts.clone())).collect()
 }

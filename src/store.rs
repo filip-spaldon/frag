@@ -1232,6 +1232,9 @@ impl Store {
                 AND (SELECT COUNT(*) FROM segments WHERE session_id=?1)=1",
             [prev.as_deref(), Some(session_id)], |r| r.get(0))?;
         if last_of_crew {
+            if crate::crew::db::is_solo(&self.conn, prev.as_deref().unwrap_or_default())? {
+                bail!("this is the only part of a Solo session; it stays there, else what Solo did would be lost");
+            }
             bail!("this is the only part of a crew's session; it stays there, else the crew would be lost");
         }
         let pos: i64 = self.conn.query_row(

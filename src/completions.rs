@@ -59,6 +59,7 @@ enum Want {
     PutAway,
     Crews,
     CrewNames,
+    Solos,
     Agents,
     Workspaces,
     /// Workspaces, `personal` and `all`.
@@ -77,6 +78,9 @@ fn want(path: &[&str], arg: &Arg) -> Option<Want> {
         (["crew", "new"], "crew") => Want::CrewNames,
         (["crew", "new"], "session") => Want::Sessions,
         (["crew", ..], "session") => Want::Crews,
+        (["solo", "new"], "helper") => Want::Agents,
+        (["solo", "new"], "session") => Want::Sessions,
+        (["solo", ..], "session") => Want::Solos,
         (_, "session" | "sid") => Want::Sessions,
         (["ls"] | ["memory", "search"], "workspace") => Want::Scopes,
         (["workspace", "join"], "workspace") => return None,
@@ -161,16 +165,19 @@ fn live(paths: &Paths, want: Want) -> Vec<Offer> {
             let defined = Config::load(paths).map(|cfg| cfg.crews.keys().filter(|name| *name != "default").cloned().collect()).unwrap_or_else(|_| Vec::new());
             named(std::iter::once("default".to_owned()).chain(defined).collect())
         }
-        Want::Crews | Want::Sessions | Want::PutAway => stored(paths, want).unwrap_or_default(),
+        Want::Crews | Want::Solos | Want::Sessions | Want::PutAway => stored(paths, want).unwrap_or_default(),
     }
 }
 
 fn stored(paths: &Paths, want: Want) -> Result<Vec<Offer>> {
     let store = Store::open_to_read(&paths.db)?;
     let now = now_ms();
-    if want == Want::Crews {
-        return Ok(crew::db::crews(&store.conn)?.into_iter().take(SESSIONS).map(|crew| {
-            let about = format!("{}  {}, {}", truncate(&crew.title, 60), crew.name, relative_time(Some(crew.updated_at), now));
+    if matches!(want, Want::Crews | Want::Solos) {
+        let solos = crew::db::solos(&store.conn)?;
+        let solo = want == Want::Solos;
+        return Ok(crew::db::crews(&store.conn)?.into_iter().filter(|crew| solos.contains(&crew.session) == solo).take(SESSIONS).map(|crew| {
+            let name = if solo { String::new() } else { format!("{}, ", crew.name) };
+            let about = format!("{}  {name}{}", truncate(&crew.title, 60), relative_time(Some(crew.updated_at), now));
             (short(&crew.session), about)
         }).collect());
     }
@@ -397,7 +404,7 @@ mod tests {
         for (words, wanted) in [
             (&["open", ""][..], "<Sessions>"), (&["show", ""], "<Sessions>"), (&["rename", ""], "<Sessions>"), (&["attach", "x", ""], "<Sessions>"),
             (&["session", "share", ""], "<Sessions>"), (&["reopen", ""], "<PutAway>"), (&["search", "--session", ""], "<Sessions>"),
-            (&["crew", "open", ""], "<Crews>"), (&["crew", "say", ""], "<Crews>"), (&["crew", "new", "--session", ""], "<Sessions>"),
+            (&["crew", "open", ""], "<Crews>"), (&["solo", "open", ""], "<Solos>"), (&["solo", "new", "--helper", ""], "<Agents>"), (&["crew", "say", ""], "<Crews>"), (&["crew", "new", "--session", ""], "<Sessions>"),
             (&["crew", "new", "--crew", ""], "<CrewNames>"), (&["open", "--agent", ""], "<Agents>"), (&["open", "--agent=c"], "<Agents>"),
             (&["usage", ""], "<Agents>"), (&["ls", "--workspace", ""], "<Scopes>"), (&["workspace", "rm", ""], "<Workspaces>"),
             (&["session", "pull", "x", "--workspace", ""], "<Workspaces>"), (&["workspace", "skill", "push", ""], "<Folders>"),
@@ -421,7 +428,7 @@ mod tests {
     fn asking_makes_and_changes_nothing() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(home.path());
-        for want in [Want::Sessions, Want::Crews, Want::PutAway, Want::Workspaces] { assert!(live(&paths, want).is_empty()); }
+        for want in [Want::Sessions, Want::Crews, Want::Solos, Want::PutAway, Want::Workspaces] { assert!(live(&paths, want).is_empty()); }
         assert_eq!(live(&paths, Want::CrewNames), [("default".to_owned(), String::new())]);
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
         paths.ensure().unwrap();

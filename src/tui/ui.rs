@@ -1386,11 +1386,11 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 (k.get(KeyAction::Search).into(), "Search, live: enter opens, tab shows details"),
                 (k.get(KeyAction::Filter).into(), "Filter: all / agent / this folder"),
                 (sort_pair, "Sort by the next column / reverse the order"),
-                ("C X A W".into(), "Agents of a session: Claude, Codex, Agy, crew"),
+                ("C X A W S".into(), "Agents of a session: Claude, Codex, Agy, crew, Solo"),
                 (k.get(KeyAction::Usage).into(), "Usage & live quotas for every agent"),
                 (k.get(KeyAction::Workspace).into(), "Switch active workspace (process-local)"),
                 (k.get(KeyAction::Share).into(), "Make a session private or share it / recover after a secret"),
-                (k.get(KeyAction::Settings).into(), "Settings: instructions, memory, workspaces, crews, keys, config"),
+                (k.get(KeyAction::Settings).into(), "Settings: instructions, memory, workspaces, crews, Solo, keys, config"),
                 (view_pair, "Views: Active / Archived / Hidden / Trash"),
                 (k.get(KeyAction::Details).into(), "Details (o shows tool outputs)"),
                 (ar_pair, "Archive / reopen (reopen also restores trashed files"),
@@ -1798,12 +1798,13 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
 /// What stands beside a row. Of a role also its agent, model and effort, as `/roles` names them.
 fn told(app: &App, entry: &settings::Entry) -> String {
     if entry.kind == settings::Kind::CrewSwitch && !app.crews_off.is_empty() { return "stopping…".into(); }
-    let settings::Kind::CrewRole { agent, model, effort, .. } = &entry.kind else { return entry.detail.clone() };
+    let (settings::Kind::CrewRole { agent, model, effort, .. } | settings::Kind::SoloAgent { agent, model, effort, .. }) = &entry.kind else { return entry.detail.clone() };
     // Nobody asks an agent that is turned off for its models.
     let off = model.is_empty() && !app.ctx.cfg.enabled_agents().contains(agent);
     let none = State::Unavailable(String::new());
     let (model, effort) = shown_spec(if off { &none } else { app.live.models(*agent) }, model, effort);
-    format!("{} · {model} · {effort} · {}", agent.name(), entry.detail)
+    let more = if entry.detail.is_empty() { String::new() } else { format!(" · {}", entry.detail) };
+    format!("{} · {model} · {effort}{more}", agent.name())
 }
 
 fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
@@ -2030,6 +2031,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     if let Some(ask) = &st.ask {
         let question = match ask {
             Ask::Bypass(crew) => format!("{crew}: Bypass never asks. y set · n next · esc stay"),
+            Ask::SoloBypass => "Solo: Bypass never asks. y set · n next · esc stay".into(),
             Ask::RemoveRole { crew, role } => format!("Remove role {role} from {crew}? y · esc"),
             Ask::RemoveCrew(crew) if crew == "default" => "default: back to the built-in crew? y · esc".into(),
             Ask::RemoveCrew(crew) => format!("Remove crew {crew}? y · esc"),
@@ -2067,8 +2069,8 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         } else {
             vec![("←→", "Tab", 1), ("↑↓", "Move", 2)]
         };
-        // The Crew tab has more keys of its own than fit beside these.
-        if st.tab == settings::Tab::Crew {
+        // The Crew and Solo tabs have more keys of their own than fit beside these.
+        if matches!(st.tab, settings::Tab::Crew | settings::Tab::Solo) {
             keys = vec![("←→", "Tab", 3), ("↑↓", "Move", 2)];
         }
         if st.tab == settings::Tab::Config {
@@ -2113,6 +2115,17 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             }
         } else if sel.is_some_and(|e| e.kind == settings::Kind::Setup) {
             keys.push(("enter", "Show", 0));
+        } else if st.tab == settings::Tab::Solo {
+            if matches!(st.ask, Some(Ask::SoloBypass)) {
+                keys = vec![("y", "Set", 0), ("n", "Next", 0), ("esc", "Stay", 0)];
+            } else {
+                match sel.map(|e| &e.kind) {
+                    Some(settings::Kind::SoloAgent { .. }) => keys.extend([("enter", "Edit", 0), ("m", "Mode", 1)]),
+                    Some(settings::Kind::SoloMode) => keys.push(("enter", "Next", 0)),
+                    _ if sel.is_some_and(|e| e.path.is_some()) => keys.push(("enter", "Edit", 0)),
+                    _ => {}
+                }
+            }
         } else if st.tab == settings::Tab::Crew {
             if st.name.is_some() {
                 keys = vec![("enter", "Create", 0), ("esc", "Cancel", 0)];
@@ -2179,9 +2192,7 @@ pub(super) fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<Mode
     // The text gets what the other fields leave, and at least half of the rows.
     let text_h = rows.len().min(room.saturating_sub(fields.len()).max(room / 2));
     let list_h = if editing { room.saturating_sub(text_h).max(1) } else { room };
-    let new = if form.original.is_none() { "new · " } else { "" };
-    let title = if form.btw { "btw · only reads".into() } else { format!("{} · {new}crew {}", form.role, form.crew) };
-    let mut v = vec![Line::styled(truncate(&title, w), bold())];
+    let mut v = vec![Line::styled(truncate(&form.title(), w), bold())];
     v.extend(std::iter::repeat_n(Line::raw(""), gap));
     for &field in fields.iter().skip(at.saturating_sub(list_h - 1)).take(list_h) {
         let label = format!("{field:?}");

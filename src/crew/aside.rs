@@ -238,7 +238,7 @@ fn work(store: &Store, paths: &Paths, id: i64, idle: Duration, start: impl Fn(Ro
         ensure!(claimed == 1, "question gone");
         let answer = |driver: &mut Option<Box<dyn Driver>>| -> Result<_> {
             let cfg = Config::load(paths)?;
-            ensure!(cfg.frag.crew, CREWS_OFF);
+            ensure!(cfg.frag.crew || solo, CREWS_OFF);
             let scrubber = Scrubber::new(&cfg.memory.redact_patterns);
             let (session, choice, resume, seen): (String, Settings, Option<String>, i64) = conn.query_row(
                 "SELECT session_id,agent,model,effort,native_id,seen_event FROM asides WHERE id=?1", [id], |r| Ok((r.get(0)?,

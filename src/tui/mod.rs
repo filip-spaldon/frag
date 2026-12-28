@@ -266,8 +266,8 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
                 app.execute(p);
                 continue;
             }
-            if matches!(p, app::Pending::NewCrew(_)) {
-                app.busy = Some("making the crew…".to_string());
+            if let app::Pending::NewCrew(new) = &p {
+                app.busy = Some(if new.solo.is_some() { "starting the session…" } else { "making the crew…" }.to_string());
                 draw(term, app)?;
                 app.execute(p);
                 app.busy = None;

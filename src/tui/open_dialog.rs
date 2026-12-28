@@ -8,7 +8,7 @@ use super::input::Input;
 use super::theme::{self, accent, bold, dim, plain};
 use super::ui;
 use crate::crew::db::Command as CrewCommand;
-use crate::crew::def::{COORDINATOR, CrewDef, Mode};
+use crate::crew::def::{COORDINATOR, CrewDef, HELPER, Mode, SOLO};
 use crate::model::{AgentKind, now_ms};
 use crate::running::{self, Place, Running};
 use crate::cli::Ctx;
@@ -32,6 +32,9 @@ use unicode_width::UnicodeWidthStr;
 pub enum Focus {
     Folder,
     Agent,
+    /// Solo's agent.
+    Lead,
+    Helper,
     Preset,
     Mode,
     /// Whether the agent gets what changed since.
@@ -81,7 +84,7 @@ pub struct CrewRow {
     pub mode: Mode,
     /// Which roles each agent plays in the chosen one, or why it cannot be read.
     roles: Vec<String>,
-    /// The session has a crew: its state. `names` is then the one name.
+    /// The session has a crew: its state, also that of Solo. `names` of a crew is then the one name.
     pub state: Option<&'static str>,
 }
 
@@ -109,7 +112,11 @@ pub struct OpenForm {
     pub crew: CrewRow,
     /// Crews are on: the row of the crew is there.
     pub crews: bool,
-    /// Of the agents, then the crew.
+    /// The session has a window of frag, and it is Solo's (true) or a crew's.
+    pub has: Option<bool>,
+    /// Solo: as the session has it, else as config.toml says a new one is; else why that cannot be read.
+    pub solo: Result<CrewDef, String>,
+    /// Of the agents, then Solo, then the crew.
     pub sel: usize,
     pub focus: Focus,
     pub message: Input,
@@ -149,24 +156,39 @@ fn roles_by_agent(def: &CrewDef) -> Vec<String> {
 }
 
 impl OpenForm {
-    /// Chooses an agent, or the crew behind them.
+    /// Chooses an agent, or Solo or the crew behind them.
     #[cfg(test)]
     pub fn focus_row(&mut self, at: usize) { (self.sel, self.focus) = (at.min(self.choices() - 1), Focus::Agent); }
 
-    /// The agents and the crew.
-    fn choices(&self) -> usize { self.rows.len() + usize::from(self.crews) }
+    /// A crew cannot turn into Solo while crews are off: its process would not take the word.
+    fn offers_solo(&self) -> bool { self.crews || self.has != Some(false) }
 
-    fn on_crew(&self) -> bool { self.crews && self.sel == self.rows.len() }
+    /// The agents, Solo and the crew.
+    fn choices(&self) -> usize { self.rows.len() + usize::from(self.offers_solo()) + usize::from(self.crews) }
+
+    pub(super) fn on_solo(&self) -> bool { self.offers_solo() && self.sel == self.rows.len() }
+
+    fn on_crew(&self) -> bool { self.crews && self.sel == self.rows.len() + usize::from(self.offers_solo()) }
+
+    /// Solo's agent or helper, as a place among the agents.
+    fn solo_at(&self, role: &str) -> usize {
+        let agent = self.solo.as_ref().ok().and_then(|def| def.roles.get(role)).map(|role| role.agent);
+        self.rows.iter().position(|row| Some(row.agent) == agent).unwrap_or(0)
+    }
+
+    /// The mode of the chosen one of the two.
+    fn mode(&self) -> Mode { if self.on_solo() { self.solo.as_ref().map_or_else(|_| Mode::default(), |def| def.mode) } else { self.crew.mode } }
 
     /// The team that would read what the chosen row starts, where the user can still say no.
     fn reader(&self) -> Option<&String> {
-        self.team.as_ref().or_else(|| self.shared.as_ref().filter(|_| self.on_crew() && self.crew.state.is_none()).map(|share| &share.team))
+        self.team.as_ref().or_else(|| self.shared.as_ref().filter(|_| (self.on_solo() || self.on_crew()) && self.has.is_none()).map(|share| &share.team))
     }
 
     /// The fields that show now.
     fn fields(&self) -> Vec<Focus> {
-        let new_crew = self.on_crew() && self.crew.state.is_none();
-        [(Focus::Folder, self.session.is_none()), (Focus::Agent, true), (Focus::Preset, new_crew), (Focus::Mode, new_crew),
+        let new_crew = self.on_crew() && self.has != Some(false);
+        let new_solo = self.on_solo() && self.has != Some(true) && self.solo.is_ok();
+        [(Focus::Folder, self.session.is_none()), (Focus::Agent, true), (Focus::Lead, new_solo), (Focus::Helper, new_solo), (Focus::Preset, new_crew), (Focus::Mode, new_crew || new_solo),
             (Focus::Changes, self.gets_news()), (Focus::Team, self.reader().is_some()), (Focus::Message, true)]
             .into_iter().filter(|(_, shown)| *shown).map(|(field, _)| field).collect()
     }
@@ -182,8 +204,10 @@ impl OpenForm {
         let next = |at: usize, len: usize| (at + if right { 1 } else { len - 1 }) % len;
         let at = match self.focus {
             Focus::Agent => next(self.sel, self.choices()),
+            Focus::Lead => next(self.solo_at(COORDINATOR), self.rows.len()),
+            Focus::Helper => next(self.solo_at(HELPER), self.rows.len()),
             Focus::Preset => next(self.crew.at, self.crew.names.len()),
-            Focus::Mode => next(Mode::ALL.iter().position(|mode| *mode == self.crew.mode).unwrap_or(0), Mode::ALL.len()),
+            Focus::Mode => next(Mode::ALL.iter().position(|mode| *mode == self.mode()).unwrap_or(0), Mode::ALL.len()),
             Focus::Changes => usize::from(self.news),
             Focus::Team => usize::from(!self.private),
             Focus::Folder | Focus::Message => return,
@@ -196,8 +220,10 @@ impl OpenForm {
         // The same choice once more, as in a double click, changes nothing: a warning that stands there still counts.
         let same = match field {
             Focus::Agent => self.sel == at,
+            Focus::Lead => self.solo_at(COORDINATOR) == at,
+            Focus::Helper => self.solo_at(HELPER) == at,
             Focus::Preset => self.crew.at == at,
-            Focus::Mode => self.crew.mode == Mode::ALL[at],
+            Focus::Mode => self.mode() == Mode::ALL[at],
             Focus::Changes => self.news == (at == 0),
             Focus::Team => self.private == (at == 1),
             Focus::Folder | Focus::Message => false,
@@ -209,10 +235,14 @@ impl OpenForm {
         self.error = None;
         match field {
             Focus::Agent => self.sel = at,
+            // The agent that the other one has changes places with it.
+            Focus::Lead => if let Ok(def) = &mut self.solo { *def = def.clone().led_by(self.rows[at].agent) },
+            Focus::Helper => if let Ok(def) = &mut self.solo { *def = def.clone().helped_by(self.rows[at].agent) },
             Focus::Preset => {
                 self.crew.at = at;
                 self.crew.take(cfg);
             }
+            Focus::Mode if self.on_solo() => if let Ok(def) = &mut self.solo { def.mode = Mode::ALL[at] },
             Focus::Mode => self.crew.mode = Mode::ALL[at],
             Focus::Changes => self.news = at == 0,
             Focus::Team => self.private = at == 1,
@@ -437,7 +467,7 @@ impl App {
                 Ok(new) => {
                     (form.session, form.name, form.shared, form.rows) = (new.session, new.name, new.shared, new.rows);
                     // That one may have a crew, or an agent that runs.
-                    if new.crew.state.is_some() { form.crew = new.crew; }
+                    if new.has.is_some() { (form.has, form.crew, form.solo) = (new.has, new.crew, new.solo); }
                 }
                 Err(e) => form.error = Some(format!("{e:#}")),
             }
@@ -514,13 +544,24 @@ impl App {
             Some(sid) => self.agents.get(sid).and_then(|a| a.first().copied()),
             None => self.ctx.store.last_agent()?,
         };
+        let state = session.and_then(|sid| self.crew_word(sid));
+        let has = session.filter(|_| state.is_some()).map(|sid| self.solos.contains(sid));
+        let preset = session.filter(|_| has == Some(false)).and_then(|sid| self.crew_names.get(sid));
         let mut crew = CrewRow {
-            names: session.and_then(|sid| self.crew_names.get(sid)).map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: Mode::default(),
-            roles: Vec::new(), state: session.and_then(|sid| self.crew_word(sid)),
+            names: preset.map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: Mode::default(),
+            roles: Vec::new(), state,
         };
         crew.take(&self.ctx.cfg);
+        let solo = match (session, has) {
+            (Some(sid), Some(true)) => crate::crew::db::definition(&self.ctx.store.conn, sid),
+            _ => CrewDef::solo(&self.ctx.cfg),
+        }.map_err(|error| format!("{:#}", error.root_cause()));
         let crews = self.ctx.cfg.frag.crew;
-        let sel = if crews && crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
+        let sel = match has {
+            Some(true) => rows.len(),
+            Some(false) if crews => rows.len() + 1,
+            _ => rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0),
+        };
         let place = row.as_ref().map_or(String::new(), |s| crate::cli::home_rel(&self.ctx.paths, &s.cwd));
         let mut form = OpenForm {
             session: session.map(str::to_string),
@@ -537,6 +578,8 @@ impl App {
             rows,
             crew,
             crews,
+            has,
+            solo,
             sel,
             focus: Focus::Agent,
             message: Input::whole(),
@@ -647,7 +690,7 @@ impl App {
         // The dialog may have been open for a while.
         self.poll_running();
         self.read_running(f.session.as_deref(), &mut f.rows);
-        if f.on_crew() { return self.open_crew_row(f); }
+        if f.on_solo() || f.on_crew() { return self.open_crew_row(f); }
         let chosen = &f.rows[f.sel];
         let resting = chosen.running.clone().filter(|_| chosen.starts_again(&f));
         if let Some(r) = &chosen.running && resting.is_none() {
@@ -697,13 +740,10 @@ impl App {
         }
     }
 
-    /// The agent of the session that the crew's Coordinator would go on in.
+    /// The agent of the session that whom the user talks to in the window would go on in.
     fn in_the_way(&self, f: &OpenForm) -> anyhow::Result<Option<Running>> {
         let Some(sid) = f.session.as_deref().filter(|sid| self.crew_host(sid).is_none()) else { return Ok(None) };
-        let def = match f.crew.state {
-            Some(_) => crate::crew::db::load(&self.ctx.store.conn, sid)?.def,
-            None => CrewDef::load(&self.ctx.cfg, &f.crew.names[f.crew.at])?,
-        };
+        let def = if f.has == Some(f.on_solo()) { crate::crew::db::load(&self.ctx.store.conn, sid)?.def } else { window_def(f, &self.ctx.cfg)? };
         let agent = def.roles[COORDINATOR].agent;
         Ok(f.rows.iter().find(|row| row.agent == agent).and_then(|row| row.running.clone()))
     }
@@ -717,16 +757,23 @@ impl App {
     }
 
     fn open_crew_row(&mut self, mut f: Box<OpenForm>) {
-        // Turned off since the dialog was made.
-        if !self.crews_on() {
+        let solo = f.on_solo();
+        // Turned off since the dialog was made. A crew that would turn into Solo needs them too.
+        if (!solo || f.has == Some(false)) && !self.crews_on() {
             (f.crews, f.sel, f.error) = (false, f.sel.min(f.rows.len() - 1), Some(CREWS_OFF.into()));
+            self.dialog = Some(Dialog::Open(f));
+            return;
+        }
+        if solo && let Err(error) = &f.solo {
+            f.error = Some(error.clone());
             self.dialog = Some(Dialog::Open(f));
             return;
         }
         match self.in_the_way(&f) {
             Ok(None) => {}
             Ok(Some(r)) if !rests(&r) => {
-                f.error = Some(format!("{} runs in this session, and the crew's Coordinator needs it: end it there first", r.agent.name()));
+                let needs = if solo { "Solo" } else { "the crew's Coordinator" };
+                f.error = Some(format!("{} runs in this session, and {needs} needs it: end it there first", r.agent.name()));
                 self.dialog = Some(Dialog::Open(f));
                 return;
             }
@@ -743,7 +790,7 @@ impl App {
             }
         }
         let command = (!f.message.text().trim().is_empty()).then(|| CrewCommand::Message(f.message.text().to_owned()));
-        if let (Some(session), Some(_)) = (&f.session, f.crew.state) {
+        if let Some(session) = &f.session && f.has == Some(solo) {
             match command {
                 None => self.open_crew(session),
                 Some(command) => self.tell_crew(session.clone(), command),
@@ -751,26 +798,37 @@ impl App {
             return;
         }
         if f.from.is_some() {
-            f.error = Some("continue a teammate's session with an agent first, then start a crew in it".to_string());
+            let what = if solo { "Solo" } else { "a crew" };
+            f.error = Some(format!("continue a teammate's session with an agent first, then start {what} in it"));
             self.dialog = Some(Dialog::Open(f));
             return;
         }
-        let bypass = if f.crew.mode == Mode::Bypass { "bypass: the agents ask for nothing · " } else { "" };
+        let bypass = if f.mode() == Mode::Bypass { "bypass: the agents ask for nothing · " } else { "" };
         let warning = match f.rows.iter().find(|row| row.working) {
-            Some(row) => Some(format!("{bypass}{} is working in this session · enter again to start a crew too", row.agent.name())),
+            Some(row) => Some(format!("{bypass}{} is working in this session · enter again to start {} too", row.agent.name(), if solo { "Solo" } else { "a crew" })),
             None if !bypass.is_empty() => Some(format!("{bypass}enter again to start")),
             None => None,
         };
         // Another enter is a yes only to what stands there.
         if warning.is_some() && f.error != warning {
             f.error = warning;
+        } else if let Some(session) = f.session.clone().filter(|_| f.has.is_some()) {
+            // The session goes on as the other of the two.
+            match window_def(&f, &self.ctx.cfg) {
+                Ok(def) => {
+                    let name = if solo { SOLO.into() } else { f.crew.names[f.crew.at].clone() };
+                    return self.turn_session(f, session, def, name, command);
+                }
+                Err(e) => f.error = Some(format!("{e:#}")),
+            }
         } else {
-            match self.open_folder(&f).and_then(|cwd| self.make_folder(&f).map(|()| cwd)) {
-                Ok(cwd) => {
-                    let name = f.crew.names[f.crew.at].clone();
+            let made = window_def(&f, &self.ctx.cfg).and_then(|def| self.open_folder(&f).map(|cwd| (def, cwd)));
+            match made.and_then(|made| self.make_folder(&f).map(|()| made)) {
+                Ok((def, cwd)) => {
+                    let name = if solo { SOLO.into() } else { f.crew.names[f.crew.at].clone() };
                     let private = f.private && f.reader().is_some();
-                    let (session, mode) = (f.session.clone(), f.crew.mode);
-                    self.pending = Some(Pending::NewCrew(NewCrew { session, name, mode, cwd, command, private, form: Some(f) }));
+                    let (session, mode) = (f.session.clone(), def.mode);
+                    self.pending = Some(Pending::NewCrew(NewCrew { session, name, mode, cwd, command, private, solo: solo.then_some(def), form: Some(f) }));
                     return;
                 }
                 Err(e) => f.error = Some(format!("{e:#}")),
@@ -803,7 +861,8 @@ impl App {
         let (agent, again) = (chosen.agent, chosen.working);
         anyhow::ensure!(!again, "{} already runs this session", agent.name());
         let crew = f.session.as_deref().filter(|sid| self.crew_host(sid).is_some());
-        anyhow::ensure!(crew.is_none_or(|sid| !self.crew_is_busy(sid)), "the crew works in this session: let it finish, or stop it first");
+        let (who, whole) = if f.has == Some(true) { ("Solo", "session") } else { ("the crew", "crew") };
+        anyhow::ensure!(crew.is_none_or(|sid| !self.crew_is_busy(sid)), "{who} works in this session: let it finish, or stop it first");
         let cwd = self.open_folder(f)?;
         let message = Some(f.message.text());
         let mut plan = match &f.from {
@@ -818,7 +877,7 @@ impl App {
         let mut warning = f.rows.iter().find(|r| r.working)
             .map(|other| (other.agent.name().to_owned(), format!("{} is working in this session · enter again to open {} too", other.agent.name(), agent.name())));
         if tasks > 0 {
-            warning = Some((format!("{tasks} tasks"), format!("the crew pauses, and {} of it in the background {} · enter again to open {}",
+            warning = Some((format!("{tasks} tasks"), format!("the {whole} pauses, and {} of it in the background {} · enter again to open {}",
                 ui::plural(tasks, "task", "tasks"), if tasks == 1 { "ends" } else { "end" }, agent.name())));
         }
         // Outside herdr nobody can ask it whether its tab is still there.
@@ -834,6 +893,12 @@ impl App {
         }
         Ok(Some(plan))
     }
+}
+
+/// The definition that the chosen one of Solo and Crew starts with.
+fn window_def(f: &OpenForm, cfg: &crate::config::Config) -> anyhow::Result<CrewDef> {
+    if f.on_solo() { return f.solo.clone().map_err(anyhow::Error::msg); }
+    Ok(CrewDef { mode: f.crew.mode, ..CrewDef::load(cfg, &f.crew.names[f.crew.at])? })
 }
 
 /// Where the fields begin, behind their names.
@@ -899,6 +964,8 @@ fn label(field: Focus, on: bool) -> Vec<Span<'static>> {
     let name = match field {
         Focus::Folder => "Folder",
         Focus::Agent => "Open in",
+        Focus::Lead => "Agent",
+        Focus::Helper => "Helper",
         Focus::Preset => "Preset",
         Focus::Mode => "Mode",
         Focus::Changes => "Changes",
@@ -1008,25 +1075,45 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         let mark = if row.working { format!(" {}", crew_motion::mark(crew_motion::step())) } else if row.native.is_some() { "•".into() } else { String::new() };
         (format!("{}{mark}", row.agent.name()), theme::agent(row.agent))
     }).collect();
-    if f.crews { names.push((if f.crew.state.is_some() { "Crew•" } else { "Crew" }.into(), bold())); }
+    if f.offers_solo() { names.push((if f.has == Some(true) { "Solo•" } else { "Solo" }.into(), bold())); }
+    if f.crews { names.push((if f.has == Some(false) { "Crew•" } else { "Crew" }.into(), bold())); }
     rows.choices(Focus::Agent, on(Focus::Agent), &names, f.sel, iw, 0);
-    let text = match (f.rows.get(f.sel), f.crew.state) {
-        (Some(row), _) => told(f, row),
-        (None, None) => "new crew".into(),
-        (None, Some("")) => format!("continue · {}", f.crew.names[0]),
-        (None, Some(state)) => format!("continue · {} · {state}", f.crew.names[0]),
+    let state = f.crew.state.filter(|state| !state.is_empty()).map_or_else(String::new, |state| format!(" · {state}"));
+    let text = match f.rows.get(f.sel) {
+        Some(row) => told(f, row),
+        None if f.on_solo() => match &f.solo {
+            Err(error) => error.clone(),
+            Ok(def) if f.has == Some(true) => {
+                let [agent, helper] = [COORDINATOR, HELPER].map(|role| def.roles.get(role).map_or("", |role| role.agent.name()));
+                format!("continue · {agent} with {helper}{state}")
+            }
+            Ok(_) => if f.session.is_some() { "goes on in this session" } else { "new session" }.into(),
+        },
+        None if f.has == Some(false) => format!("continue · {}{state}", f.crew.names[0]),
+        None => "new crew".into(),
     };
     rows.below(&text, dim(), iw, Focus::Agent, 1);
     let fields = f.fields();
+    let modes = |rows: &mut Rows| {
+        let names: Vec<_> = Mode::ALL.iter().map(|mode| (mode.as_str().to_string(), plain())).collect();
+        let at = Mode::ALL.iter().position(|mode| *mode == f.mode()).unwrap_or(0);
+        rows.choices(Focus::Mode, on(Focus::Mode), &names, at, iw, if on(Focus::Mode) { 0 } else { 4 });
+    };
+    if fields.contains(&Focus::Lead) {
+        rows.gap();
+        let names: Vec<_> = f.rows.iter().map(|row| (row.agent.name().to_owned(), theme::agent(row.agent))).collect();
+        for (field, role, goes) in [(Focus::Lead, COORDINATOR, 3), (Focus::Helper, HELPER, 3)] {
+            rows.choices(field, on(field), &names, f.solo_at(role), iw, if on(field) { 0 } else { goes });
+        }
+        modes(&mut rows);
+    }
     if fields.contains(&Focus::Preset) {
         rows.gap();
         let names: Vec<_> = f.crew.names.iter().map(|name| (name.clone(), plain())).collect();
         rows.choices(Focus::Preset, on(Focus::Preset), &names, f.crew.at, iw, if on(Focus::Preset) { 0 } else { 3 });
         rows.below(&f.crew.roles.join(" · "), dim(), iw, Focus::Preset, 6);
         rows.gap();
-        let names: Vec<_> = Mode::ALL.iter().map(|mode| (mode.as_str().to_string(), plain())).collect();
-        let at = Mode::ALL.iter().position(|mode| *mode == f.crew.mode).unwrap_or(0);
-        rows.choices(Focus::Mode, on(Focus::Mode), &names, at, iw, if on(Focus::Mode) { 0 } else { 4 });
+        modes(&mut rows);
     }
     if fields.contains(&Focus::Changes) {
         rows.gap();
@@ -1058,7 +1145,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         Focus::Message => vec![("enter", "Open", 0), ("esc", "Close", 0), ("↑", "Fields", 1)],
         _ => vec![("enter", "Open", 0), ("esc", "Close", 0), ("←→", "Choose", 1), ("↑↓", "Field", 1)],
     };
-    if app.herdr.is_none() && !f.on_crew() && f.focus == Focus::Agent { keys.push((&detach, "Back from the agent", 2)); }
+    if app.herdr.is_none() && !f.on_crew() && !f.on_solo() && f.focus == Focus::Agent { keys.push((&detach, "Back from the agent", 2)); }
     rows.fit(usize::from(height).saturating_sub(3));
     rows.gap();
     let (mut lines, hits): (Vec<_>, Vec<_>) = rows.lines.into_iter().map(|(line, hits, _)| (line, hits)).unzip();

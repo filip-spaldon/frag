@@ -357,8 +357,8 @@ impl<'a> Outside<'a> {
             let private = |part: &str| part.starts_with('.') || part.starts_with("ssh-") || part.starts_with("systemd-private");
             !real.components().skip(temp.components().count()).any(|part| private(&part.as_os_str().to_string_lossy()))
         } else {
-            // Nobody but root can change these, and what is private there cannot be read.
-            ["/usr", "/etc", "/opt"].iter().any(|place| real.starts_with(place)) && !writable(real)
+            // Nobody but root can change these, and what is private there cannot be read. On macOS /etc leads to /private/etc.
+            ["/usr", "/etc", "/private/etc", "/opt"].iter().any(|place| real.starts_with(place)) && !writable(real)
         };
         if ordinary { Reach::Ordinary } else { Reach::Doubt }
     }

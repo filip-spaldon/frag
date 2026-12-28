@@ -316,7 +316,7 @@ for raw in sys.stdin:
     crew.say("test it");
     let wire = crew.wire();
     crew.until("the turn", |_| wire.exists());
-    let caller = Caller { session: crew.session.clone(), role: "executor".into(),
+    let caller = Caller { solo: false, session: crew.session.clone(), role: "executor".into(),
         driver: crew.runner.as_ref().unwrap().roles["executor"].process.as_ref().unwrap().id.clone() };
     let waits = json!({"status":"partial","did":"Started.","why":"It runs.","waits_for":["codex/31770"]});
     calls::call(&crew.store, &caller, "crew_report", &waits).unwrap();

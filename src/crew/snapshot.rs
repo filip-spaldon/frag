@@ -195,7 +195,7 @@ fn build_with(store: &Store, sid: &str, home: &Path, clean: Clean) -> Result<Bui
     let cwd = Path::new(&view.cwd);
 
     let role_entry = |name: &str, spec: &super::def::RoleDef| SnapshotRole {
-        role: name.to_owned(),
+        role: if view.def.solo && name == COORDINATOR { spec.agent.as_str().into() } else { name.to_owned() },
         agent: spec.agent,
         model: (!spec.model.is_empty()).then(|| spec.model.clone()),
         effort: (!spec.effort.is_empty()).then(|| spec.effort.clone()),
@@ -303,9 +303,10 @@ fn build_with(store: &Store, sid: &str, home: &Path, clean: Clean) -> Result<Bui
 
     let title = shorten_home(&shared_title(store, sid, &before, had_dialog, &turns)?, &home_str);
     let user_turns = turns.iter().filter(|t| t.role == "user").count();
+    let what = if view.def.solo { view.name.clone() } else { format!("crew {}", view.name) };
     let summary = match teammate {
-        Some(from) => shorten_home(&format!("{from} · crew {} ({user_turns} turns)", view.name), &home_str),
-        None => shorten_home(&format!("crew {}: {} ({user_turns} turns)", view.name, title), &home_str),
+        Some(from) => shorten_home(&format!("{from} · {what} ({user_turns} turns)"), &home_str),
+        None => shorten_home(&format!("{what}: {title} ({user_turns} turns)"), &home_str),
     };
     let agent = view.def.roles.get(COORDINATOR).map_or("", |spec| spec.agent.as_str());
     let last_activity = last_activity(&view, finished);

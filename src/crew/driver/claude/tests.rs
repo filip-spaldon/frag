@@ -17,7 +17,7 @@ fn def() -> RoleDef {
 }
 
 fn role<'a>(def: &'a RoleDef, resume: Option<&'static str>) -> RoleStart<'a> {
-    RoleStart { role: "tester", def, mode: Mode::Ask, cwd: Path::new("/project"),
+    RoleStart { solo: false, role: "tester", def, mode: Mode::Ask, cwd: Path::new("/project"),
         resume, prompt: "Check tests", driver_id: "driver", session: "crew" }
 }
 
@@ -467,7 +467,7 @@ fn a_refusal_goes_out_in_the_hook_with_its_reason() {
     driver.frame(&frames(HOOKS).nth(1).unwrap()).unwrap();
     assert_eq!(decide(&mut driver, Mode::Plan), Decided::Answered);
     let output = sent(&mut driver)["response"]["hookSpecificOutput"].clone();
-    assert_eq!((&output["permissionDecision"], &output["permissionDecisionReason"]), (&json!("deny"), &json!("crew is in plan mode")));
+    assert_eq!((&output["permissionDecision"], &output["permissionDecisionReason"]), (&json!("deny"), &json!("plan mode is on, so nothing may change")));
 }
 
 #[test]
@@ -658,9 +658,9 @@ fn a_subagent_cannot_call_the_crews_tools() {
     driver.frame(&hook).unwrap();
     let output = sent(&mut driver)["response"]["hookSpecificOutput"].clone();
     assert_eq!((&output["permissionDecision"], &output["permissionDecisionReason"]),
-        (&json!("deny"), &json!("only the role itself may call the crew's tools")));
+        (&json!("deny"), &json!("a subagent may not call this tool, only the agent that started it")));
     assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { reason, .. })
-        if reason == "only the role itself may call the crew's tools"));
+        if reason == "a subagent may not call this tool, only the agent that started it"));
     assert!(requested(&mut driver).is_empty());
 
     // Direct permission request from a subagent is refused too.
@@ -670,9 +670,9 @@ fn a_subagent_cannot_call_the_crews_tools() {
         "agent_id":"sub-2","input":{}}})).unwrap();
     let reply = sent(&mut driver);
     assert_eq!((&reply["request_id"], &reply["response"]),
-        (&json!("perm-sub"), &json!({"behavior":"deny","message":"only the role itself may call the crew's tools"})));
+        (&json!("perm-sub"), &json!({"behavior":"deny","message":"a subagent may not call this tool, only the agent that started it"})));
     assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { reason, .. })
-        if reason == "only the role itself may call the crew's tools"));
+        if reason == "a subagent may not call this tool, only the agent that started it"));
     assert!(requested(&mut driver).is_empty());
 
     // Reading tools of the ordinary frag server stay allowed for subagents.

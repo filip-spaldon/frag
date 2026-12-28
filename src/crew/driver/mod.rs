@@ -70,6 +70,8 @@ pub struct RoleStart<'a> {
     pub prompt: &'a str,
     pub driver_id: &'a str,
     pub session: &'a str,
+    /// It works in Solo.
+    pub solo: bool,
 }
 
 impl RoleStart<'_> {
@@ -80,9 +82,12 @@ impl RoleStart<'_> {
         [
             ("FRAG_CREW", self.session), ("FRAG_CREW_DRIVER", self.driver_id), ("FRAG_ROLE", self.role),
             ("FRAG_SESSION_ID", self.session), ("FRAG_CWD", self.cwd.to_str().unwrap_or_default()),
-            ("FRAG_AGENT", self.def.agent.as_str()),
-        ].into_iter().filter(|_| self.in_crew())
+            ("FRAG_AGENT", self.def.agent.as_str()), ("FRAG_SOLO", if self.solo { "1" } else { "" }),
+        ].into_iter().filter(|(name, _)| self.in_crew() && (*name != "FRAG_SOLO" || self.solo))
     }
+
+    /// The server with frag's tools for this session.
+    pub(crate) fn server(&self) -> &'static str { crate::crew::calls::server(self.solo) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,10 +282,10 @@ const MAX_PENDING: usize = 128;
 /// Other frames kept while a call waits for its reply.
 const MAX_BACKLOG: usize = 8 << 20;
 const MAX_TAIL: usize = 4096;
-const SUBAGENT_CREW_TOOL: &str = "only the role itself may call the crew's tools";
+const SUBAGENT_CREW_TOOL: &str = "a subagent may not call this tool, only the agent that started it";
 
 fn is_crew_tool(kind: &OwnedKind) -> bool {
-    matches!(kind, OwnedKind::Tool { server, .. } if server == "frag-crew")
+    matches!(kind, OwnedKind::Tool { server, .. } if crate::crew::calls::is_server(server))
 }
 
 pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
@@ -324,9 +329,8 @@ impl RoleServers {
         let env: std::collections::BTreeMap<_, _> = places.iter().map(|(name, value)| (*name, value.as_str())).chain(role.environment()).collect();
         let mut servers = json!({
             "frag": {"command": self.program, "args": ["mcp"], "env": env},
-            "frag-crew": {"command": self.program, "args": ["mcp", "--crew"], "env": env},
         });
-        if !role.in_crew() { servers.as_object_mut().unwrap().remove("frag-crew"); }
+        if role.in_crew() { servers[role.server()] = json!({"command": self.program, "args": ["mcp", "--crew"], "env": env}); }
         servers
     }
 }
@@ -362,7 +366,7 @@ fn request(kind: OwnedKind, cwd: &Path, note: Option<&str>, subagent: Option<&st
 fn broken(item: &Item) -> &str {
     match item {
         Item::Fault(error) | Item::Exited { error: Some(error), .. } => error,
-        _ => "the role process ended",
+        _ => "the process of the agent ended",
     }
 }
 

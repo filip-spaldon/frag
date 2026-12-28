@@ -18,7 +18,7 @@ const MARGIN: i64 = 30_000;
 const LONGEST: i64 = 15 * MINUTE;
 const SILENT: i64 = 10 * MINUTE;
 
-fn paused() -> End { End::Later("The crew was paused.".into()) }
+fn paused() -> End { End::Later("The work was paused.".into()) }
 
 pub(super) struct Limit {
     /// None: until the user says so.
@@ -50,7 +50,7 @@ impl Runner {
         }
         let Some(role) = quiet else { return Ok(!due.is_empty()) };
         self.pause()?;
-        self.event(Entry::new(Kind::Notice, &format!("{role} gave no sign of life for 10 minutes, so frag paused the crew.")).role(&role))?;
+        self.event(Entry::new(Kind::Notice, &format!("{} gave no sign of life for 10 minutes, so frag paused the {}.", self.def.called_first(&role), self.def.whole())).role(&role))?;
         Ok(true)
     }
 
@@ -60,8 +60,8 @@ impl Runner {
         // A command of Antigravity is a part of its turn.
         let tasks: Vec<_> = self.running_tasks().into_iter().filter(|(role, ..)| self.agent(role) != AgentKind::Agy).collect();
         if !tasks.is_empty() {
-            let text = format!("The crew is paused, but these background tasks go on: {}. An interrupted role goes on after its tasks have ended.",
-                Self::task_names(&tasks));
+            let text = format!("The {} is paused, but these background tasks go on: {}. What was interrupted goes on after they have ended.",
+                self.def.whole(), self.task_names(&tasks));
             self.event(Entry::new(Kind::Notice, &text))?;
         }
         let stay: BTreeSet<String> = tasks.into_iter().map(|(role, ..)| role).collect();
@@ -141,9 +141,11 @@ impl Runner {
             Some(_) => Some(MINUTE << (hits - 1).min(10)).filter(|wait| *wait <= LONGEST).map(|wait| now + wait),
             None => None,
         };
+        let called = self.def.called(role);
+        let who = if called == agent.name() { called } else { format!("{called} ({})", agent.name()) };
         let text = match until {
-            Some(until) => format!("The quota of {role} ({}) is used up. frag goes on at {}. Try now?", agent.name(), crate::model::local_time(until)),
-            None => format!("The quota of {role} ({}) is used up, and frag does not know until when. Try now?", agent.name()),
+            Some(until) => format!("The quota of {who} is used up. frag goes on at {}. Try now?", crate::model::local_time(until)),
+            None => format!("The quota of {who} is used up, and frag does not know until when. Try now?"),
         };
         let card = self.show(role, 0, &text, &Card::Quota { until, hits, agent: Some(agent) })?;
         self.limits.insert((role.into(), agent), Limit { until, card });
@@ -184,10 +186,10 @@ impl Runner {
             self.flow.apply(Input::TaskEnded { task })?;
         }
         if give_up && role == COORDINATOR && self.runtime.todo.take().is_some() {
-            self.event(Entry::new(Kind::Error, "The Coordinator has no quota left. It did not answer.").role(role))?;
+            self.event(Entry::new(Kind::Error, &format!("{} has no quota left. It did not answer.", self.def.lead_first())).role(role))?;
             self.flow.apply(Input::CoordinatorDone)?;
             self.runtime.queue.hold(Held::Failed);
-            self.hold_goal("the Coordinator has no quota left")?;
+            self.hold_goal(&format!("{} has no quota left", self.def.lead()))?;
         }
         Ok(())
     }
@@ -255,7 +257,7 @@ impl Runner {
     pub(super) fn stop(&mut self) -> Result<()> {
         self.hear_added()?;
         if db::asked(&self.store.conn, &self.session)? {
-            self.event(Entry::new(Kind::Notice, "The question of the Coordinator is dropped.").with(serde_json::json!({"closes": true})))?;
+            self.event(Entry::new(Kind::Notice, &format!("The question of {} is dropped.", self.def.lead())).with(serde_json::json!({"closes": true})))?;
         }
         let mut from_queue = Vec::new();
         for message in db::waiting_messages(&self.store.conn, &self.session)? {
@@ -276,7 +278,7 @@ impl Runner {
         }
         if !open.is_empty() {
             let jobs = open.into_iter().map(|(_, job)| job).collect::<Vec<_>>().join("\n- ");
-            self.flow.apply(Input::Notice(format!("The user stopped the crew. These jobs did not end:\n- {jobs}")))?;
+            self.flow.apply(Input::Notice(format!("The user stopped the {}. These jobs did not end:\n- {jobs}", self.def.whole())))?;
         }
         self.halted = None;
         self.runtime.queue.stop();

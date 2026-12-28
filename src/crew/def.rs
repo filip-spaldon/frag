@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 
 /// The role the user talks to; every crew has it.
 pub const COORDINATOR: &str = "coordinator";
+/// The second agent of Solo. The first one has the place of the Coordinator, but nobody calls it so.
+pub const HELPER: &str = "helper";
+/// The name of a Solo session where a crew has that of its preset.
+pub const SOLO: &str = "solo";
 pub const MAX_ROLES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -98,6 +102,12 @@ pub struct RoleDef {
 }
 
 impl RoleDef {
+    /// The same place with another agent, which has models of its own.
+    fn of(self, agent: AgentKind) -> Self {
+        if self.agent == agent { return self; }
+        RoleDef { agent, model: String::new(), effort: String::new(), subagents: true, ..self }
+    }
+
     pub fn is_lean(&self) -> bool {
         self.lean.unwrap_or(self.access != Access::Write)
     }
@@ -105,8 +115,30 @@ impl RoleDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrewDef {
+    /// One agent that does the work itself, with a helper. It runs like a crew, but there are no roles for the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub solo: bool,
     pub mode: Mode,
     pub roles: BTreeMap<String, RoleDef>,
+}
+
+/// An agent of Solo as `[solo]` or `[solo.helper]` has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SoloAgent {
+    agent: Option<AgentKind>,
+    model: String,
+    effort: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SoloTable {
+    mode: Mode,
+    agent: Option<AgentKind>,
+    model: String,
+    effort: String,
+    helper: SoloAgent,
 }
 
 /// A `[crews.<name>]` table as written.
@@ -169,10 +201,103 @@ impl CrewDef {
                 access, run, subagents: true, lean: None };
             (name.to_string(), role)
         });
-        CrewDef { mode: Mode::Auto, roles: roles.into() }
+        CrewDef { solo: false, mode: Mode::Auto, roles: roles.into() }
+    }
+
+    /// Solo as `config.toml` has it: Claude with Codex as its helper, unless one of them is turned off.
+    pub fn solo(cfg: &Config) -> Result<Self> {
+        let table: SoloTable = cfg.solo.clone().try_into().context("[solo] in config.toml")?;
+        let on = cfg.enabled_agents();
+        let one_of = |wanted: AgentKind, not: Option<AgentKind>| if on.contains(&wanted) { wanted } else {
+            on.iter().copied().find(|agent| Some(*agent) != not).or(on.first().copied()).unwrap_or(wanted)
+        };
+        let role = |agent: AgentKind, wanted: AgentKind, model: String, effort: String| {
+            let own = agent == wanted;
+            RoleDef { agent, model: if own { model } else { String::new() }, effort: if own { effort } else { String::new() },
+                job: String::new(), access: Access::Write, run: RunRule::OnRequest, subagents: true, lean: None }
+        };
+        let wanted = table.agent.unwrap_or(AgentKind::Claude);
+        let lead = one_of(wanted, None);
+        let helps = table.helper.agent.unwrap_or(if lead == AgentKind::Codex { AgentKind::Claude } else { AgentKind::Codex });
+        let helper = one_of(helps, Some(lead));
+        let roles = [(COORDINATOR, role(lead, wanted, table.model, table.effort)), (HELPER, role(helper, helps, table.helper.model, table.helper.effort))];
+        Ok(CrewDef { solo: true, mode: table.mode, roles: roles.map(|(name, role)| (name.to_string(), role)).into() })
+    }
+
+    /// Solo with this agent in its first place. If that was the helper, the two change places.
+    pub fn led_by(mut self, agent: AgentKind) -> Self {
+        let Some(old) = self.roles.get(COORDINATOR).cloned().filter(|old| old.agent != agent) else { return self };
+        let new = match self.roles.get(HELPER).filter(|helper| helper.agent == agent).cloned() {
+            Some(helper) => { self.roles.insert(HELPER.into(), old); helper }
+            None => old.of(agent),
+        };
+        self.roles.insert(COORDINATOR.into(), new);
+        self
+    }
+
+    /// Solo with this agent as the helper.
+    pub fn helped_by(mut self, agent: AgentKind) -> Self {
+        if let Some(helper) = self.roles.get_mut(HELPER) { *helper = helper.clone().of(agent); }
+        self
+    }
+
+    /// What the user calls all of it, in the middle of a sentence.
+    pub fn whole(&self) -> &'static str { if self.solo { "session" } else { "crew" } }
+
+    /// Whom the user talks to, in the middle of a sentence.
+    pub fn lead(&self) -> String {
+        if !self.solo { return "the Coordinator".into(); }
+        self.roles.get(COORDINATOR).map_or("the agent", |role| role.agent.name()).into()
+    }
+
+    /// The same at the start of a sentence.
+    pub fn lead_first(&self) -> String {
+        let lead = self.lead();
+        lead.strip_prefix("the ").map_or(lead.clone(), |rest| format!("The {rest}"))
+    }
+
+    /// A role in a text of frag. Solo has none: there it is the agent itself, or the helper.
+    pub fn called(&self, role: &str) -> String {
+        match role {
+            COORDINATOR if self.solo => self.lead(),
+            HELPER if self.solo => "the helper".into(),
+            role => role.into(),
+        }
+    }
+
+    /// The same at the start of a sentence.
+    pub fn called_first(&self, role: &str) -> String { if self.solo { self.title(role) } else { role.into() } }
+
+    /// The name of one of frag's tools for the agents.
+    pub fn tool<'a>(&self, name: &'a str) -> &'a str { super::calls::tool_name(self.solo, name) }
+
+    /// A role as the user reads it at the head of something: `Executor`, or in Solo `Claude` and `Helper`.
+    pub fn title(&self, role: &str) -> String { if self.solo && role == COORDINATOR { self.lead() } else { role_name(role) } }
+
+    /// The same with its agent.
+    pub fn speaker(&self, role: &str) -> String {
+        let title = self.title(role);
+        match self.roles.get(role) {
+            Some(spec) if title != spec.agent.name() => format!("{title} ({})", spec.agent.name()),
+            _ => title,
+        }
+    }
+
+    /// An open item for the user: it begins with the name of its role.
+    pub fn item(&self, item: &str) -> String {
+        match item.split_once(": ") {
+            Some((role @ (COORDINATOR | HELPER), rest)) if self.solo => format!("{}: {rest}", self.title(role)),
+            _ => item.into(),
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.solo {
+            let whole = self.roles.len() == 2 && [COORDINATOR, HELPER].iter().all(|name| self.roles.get(*name)
+                .is_some_and(|role| role.access == Access::Write && role.run == RunRule::OnRequest));
+            ensure!(whole, "Solo is one agent and its helper");
+            return Ok(());
+        }
         let lead = self.roles.get(COORDINATOR).context("a crew needs the role 'coordinator'")?;
         ensure!(lead.access == Access::Write, "the coordinator needs access 'write'");
         ensure!(lead.lean != Some(true), "the coordinator is never lean");
@@ -208,7 +333,7 @@ impl CrewDef {
                     access, run: role.run, subagents: role.subagents.unwrap_or(true), lean: role.lean };
                 (name, role)
             }).collect();
-            let crew = CrewDef { mode: table.mode, roles };
+            let crew = CrewDef { solo: false, mode: table.mode, roles };
             crew.validate()?;
             Ok(crew)
         };
@@ -217,10 +342,57 @@ impl CrewDef {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{Config, Paths};
     use crate::model::AgentKind;
+
+    /// The first word that tells of roles. Nothing the user or an agent reads in Solo has one.
+    pub(crate) fn names_roles(text: &str) -> Option<&str> {
+        text.split(|c: char| !c.is_alphanumeric()).find(|word| ["coordinator", "crew", "crews", "role", "roles"].contains(&word.to_lowercase().as_str()))
+    }
+
+    #[test]
+    fn solo_is_one_agent_and_a_helper() {
+        let agents = |def: &CrewDef| (def.roles[COORDINATOR].agent, def.roles[HELPER].agent);
+        let solo = |text: &str| CrewDef::solo(&config(text)).unwrap();
+        let built_in = solo("");
+        built_in.validate().unwrap();
+        assert_eq!((agents(&built_in), built_in.mode), ((AgentKind::Claude, AgentKind::Codex), Mode::Auto));
+        let own = solo("[solo]\nmode = 'ask'\nagent = 'codex'\nmodel = 'x'\n[solo.helper]\nagent = 'claude'\neffort = 'high'");
+        assert_eq!((agents(&own), own.mode), ((AgentKind::Codex, AgentKind::Claude), Mode::Ask));
+        assert_eq!((own.roles[COORDINATOR].model.as_str(), own.roles[HELPER].effort.as_str()), ("x", "high"));
+        assert_eq!(agents(&solo("[solo]\nagent = 'codex'")), (AgentKind::Codex, AgentKind::Claude));
+        // One that is turned off is never started, and its model means nothing to another.
+        let alone = solo("[frag]\nagents = ['codex']\n[solo]\nmodel = 'opus'");
+        assert_eq!((agents(&alone), alone.roles[COORDINATOR].model.as_str()), ((AgentKind::Codex, AgentKind::Codex), ""));
+        assert!(CrewDef::solo(&config("[solo]\nagents = 'x'")).is_err());
+        assert!(CrewDef::load(&config("[solo]\nagents = 'x'"), "default").is_ok(), "a bad table breaks only itself");
+    }
+
+    #[test]
+    fn the_agents_of_solo_change_places() {
+        let solo = CrewDef::solo(&config("[solo]\nmodel = 'opus'\n[solo.helper]\nmodel = 'gpt'")).unwrap();
+        let both = |def: &CrewDef| [COORDINATOR, HELPER].map(|name| (def.roles[name].agent, def.roles[name].model.clone()));
+        let (claude, codex) = ((AgentKind::Claude, "opus".to_owned()), (AgentKind::Codex, "gpt".to_owned()));
+        assert_eq!(both(&solo.clone().led_by(AgentKind::Codex)), [codex.clone(), claude.clone()]);
+        assert_eq!(both(&solo.clone().led_by(AgentKind::Agy)), [(AgentKind::Agy, String::new()), codex]);
+        assert_eq!(both(&solo.clone().helped_by(AgentKind::Claude)), [claude.clone(), (AgentKind::Claude, String::new())]);
+        assert_eq!(both(&solo.clone().led_by(AgentKind::Claude)), both(&solo));
+    }
+
+    #[test]
+    fn solo_has_its_own_words() {
+        let (solo, crew) = (CrewDef::solo(&Config::default()).unwrap(), CrewDef::built_in());
+        assert_eq!((solo.lead(), solo.lead_first(), solo.title(COORDINATOR), solo.speaker(COORDINATOR)), ("Claude".into(), "Claude".into(), "Claude".into(), "Claude".into()));
+        assert_eq!((solo.title(HELPER), solo.speaker(HELPER), solo.called(HELPER)), ("Helper".into(), "Helper (Codex)".into(), "the helper".into()));
+        assert_eq!((solo.item("coordinator: partial"), solo.item("helper: not done: x")), ("Claude: partial".into(), "Helper: not done: x".into()));
+        assert_eq!((crew.lead(), crew.lead_first(), crew.speaker("executor"), crew.item("coordinator: partial")),
+            ("the Coordinator".into(), "The Coordinator".into(), "Executor (Codex)".into(), "coordinator: partial".into()));
+        // An older frag reads what a crew has written, and a crew without the word is none of Solo.
+        assert!(!serde_json::to_string(&crew).unwrap().contains("solo"));
+        assert_eq!(serde_json::from_str::<CrewDef>(&serde_json::to_string(&solo).unwrap()).unwrap(), solo);
+    }
 
     /// Design 6.1, verbatim.
     const EXAMPLE: &str = r#"

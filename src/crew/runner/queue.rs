@@ -64,7 +64,7 @@ impl Runner {
         let part = |text: &str| report::clip(&self.scrubber.redact(text).0, PART);
         let now = match self.flow.running() {
             Some(Some(id)) => self.flow.job(id).map_or_else(String::new, |job| format!("{}: {}", job.role, if job.instruction.is_empty() { "checks the changes" } else { &job.instruction })),
-            _ => "the Coordinator works on it itself".into(),
+            _ => format!("{} works on it itself", self.def.lead()),
         };
         // What the Coordinator gets next belongs to this work, and is all of it when nothing runs yet.
         let mut task_now: Vec<String> = db::waiting_messages(&self.store.conn, &self.session)?.into_iter().map(|event| event.text).collect();
@@ -133,7 +133,9 @@ impl Runner {
         let Some(role) = self.takes_more().filter(|_| same && first) else { return self.goes_to_coordinator(at) };
         self.renew_goal();
         let task = &self.runtime.queue.arrived[at].task;
-        let mut note = String::from(if role == COORDINATOR {
+        let mut note = String::from(if role != COORDINATOR && self.def.solo {
+            "The user writes this while you do your job. Do what of it is part of your job, and name the rest in your report. The agent you help gets it too."
+        } else if role == COORDINATOR {
             "The user writes this while you work. It belongs to this work: take it into account in this turn."
         } else {
             "The user writes this while you do your job. Do what of it is part of your job, and name the rest in your report. The Coordinator gets it too."
@@ -188,7 +190,7 @@ impl Runner {
             db::add_message(&self.store.conn, &self.session, turn, job, &given, &task.text, &images)?;
         }
         if role != COORDINATOR {
-            self.flow.apply(Input::Notice(format!("The user wrote this while {role} worked, and {role} has got it: {}", task.text)))?;
+            self.flow.apply(Input::Notice(format!("The user wrote this while {0} worked, and {0} has got it: {1}", self.def.called(role), task.text)))?;
         }
         self.store.touch_session(&self.session)
     }
@@ -226,7 +228,7 @@ impl Runner {
             Queued::Shift { id, up } => queue.shift(id, up)?,
             Queued::Go => {
                 ensure!(!queue.tasks.is_empty(), "nothing waits");
-                ensure!(self.halted != Some(State::Paused), "the crew is paused; let it go on first");
+                ensure!(self.halted != Some(State::Paused), "the {} is paused; let it go on first", self.def.whole());
                 queue.held = None;
             }
         }

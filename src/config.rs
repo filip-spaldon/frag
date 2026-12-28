@@ -1,6 +1,6 @@
 //! XDG paths and `~/.config/frag/config.toml`.
 
-use crate::crew::def::{Access, COORDINATOR, CrewDef, RoleDef, RunRule};
+use crate::crew::def::{Access, COORDINATOR, CrewDef, HELPER, RoleDef, RunRule, SOLO};
 use crate::model::AgentKind;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -182,6 +182,8 @@ pub struct Config {
     pub workspaces: WorkspacesCfg,
     /// `[crews.<name>]` as written; `CrewDef::load` reads one, so a bad crew breaks only itself.
     pub crews: toml::Table,
+    /// `[solo]` as written; `CrewDef::solo` reads it.
+    pub solo: toml::Table,
     pub btw: Option<crate::crew::aside::Settings>,
     /// `config.toml` still has the `[crew]` table of earlier versions.
     #[serde(skip)]
@@ -1027,6 +1029,28 @@ pub const CREWS_OFF: &str = "crews are off; turn them on in Settings, Crew";
 
 /// Whether crews are on, as config.toml says now: a window can be older than the switch.
 pub fn crews_on(paths: &Paths) -> Result<bool> { Ok(Config::load(paths)?.frag.crew) }
+
+/// Whether a session of frag's own window may go on. Solo does not hang on the switch of the crews.
+pub fn goes_on(paths: &Paths, solo: bool) -> Result<bool> { Ok(solo || crews_on(paths)?) }
+
+/// Writes Solo to `[solo]`. `original`: what the form began with; the file may say something else by now.
+pub fn save_solo(paths: &Paths, solo: &CrewDef, original: &CrewDef) -> Result<()> {
+    solo.validate()?;
+    edit_config(paths, |doc| {
+        let cfg: Config = toml::from_str(&doc.to_string())?;
+        anyhow::ensure!(CrewDef::solo(&cfg)? == *original, "config.toml changed [solo] meanwhile; esc and open it again");
+        let table = doc.entry(SOLO).or_insert_with(toml_edit::table).as_table_like_mut().context("solo is not a table")?;
+        let write = |table: &mut dyn toml_edit::TableLike, role: &RoleDef| {
+            set_value(table, "agent", Some(role.agent.as_str().into()));
+            set_text(table, "model", &role.model);
+            set_text(table, "effort", &role.effort);
+        };
+        set_value(table, "mode", Some(solo.mode.as_str().into()));
+        write(table, &solo.roles[COORDINATOR]);
+        write(table.entry(HELPER).or_insert_with(toml_edit::table).as_table_like_mut().context("solo.helper is not a table")?, &solo.roles[HELPER]);
+        Ok(())
+    })
+}
 
 pub fn save_btw(paths: &Paths, role: &RoleDef, original: Option<&RoleDef>) -> Result<()> {
     edit_config(paths, |doc| {

@@ -31,7 +31,11 @@ impl Notifier {
             State::Paused if db::last_is(&store.conn, session, Kind::Notice)? => "is paused",
             _ => return Ok(()),
         };
-        if !shown() { self.send(&format!("frag crew {text}"), &store.session(session)?.title); }
+        if !shown() {
+            let def = db::definition(&store.conn, session)?;
+            let who = if def.solo { def.lead() } else { "frag crew".into() };
+            self.send(&format!("{who} {text}"), &store.session(session)?.title);
+        }
         Ok(())
     }
 

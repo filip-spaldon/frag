@@ -13,7 +13,7 @@ pub struct Doing {
 
 /// `events`: those of one role's job, or of the Coordinator itself, oldest first.
 pub fn doing<'a>(events: impl DoubleEndedIterator<Item = &'a Event> + Clone, cwd: &str, now: i64) -> Doing {
-    let tool = events.clone().rev().find(|event| event.kind == Kind::Tool && !event.payload["name"].as_str().is_some_and(|name| name.starts_with("mcp__frag-crew__")));
+    let tool = events.clone().rev().find(|event| event.kind == Kind::Tool && !event.payload["name"].as_str().is_some_and(super::calls::is_tool));
     let Some(tool) = tool else { return Doing { words: "thinks".into(), since: None } };
     let end = events.rev().find(|event| event.kind == Kind::ToolEnd && event.payload["id"] == tool.payload["id"] && event.id > tool.id);
     if end.is_some_and(|end| now - end.at > THINKS_AFTER) { return Doing { words: "thinks".into(), since: None }; }

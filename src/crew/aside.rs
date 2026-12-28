@@ -90,7 +90,7 @@ pub fn messages(conn: &Connection, id: i64) -> Result<Vec<Message>> {
 
 /// A draft becomes a conversation on the first question. The next id is reserved for its answer, even when more questions arrive first.
 pub fn enqueue(store: &Store, session: &str, id: Option<i64>, text: &str, cfg: &Config) -> Result<i64> {
-    ensure!(cfg.frag.crew, CREWS_OFF);
+    ensure!(cfg.frag.crew || db::is_solo(&store.conn, session)?, CREWS_OFF);
     ensure!(!text.trim().is_empty(), "empty question");
     let tx = store.immediate_tx()?;
     if !installed(&tx)? {
@@ -202,8 +202,10 @@ fn work(store: &Store, paths: &Paths, id: i64, idle: Duration, start: impl Fn(Ro
     interrupted(conn, id)?;
     let mut driver: Option<Box<dyn Driver>> = None;
     let mut since = Instant::now();
+    let solo: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM asides a JOIN crews c ON c.session_id=a.session_id
+        WHERE a.id=?1 AND json_extract(c.def_json,'$.solo')=1)", [id], |r| r.get(0))?;
     let gone = || -> Result<bool> {
-        Ok(!Config::load(paths)?.frag.crew || !conn.query_row("SELECT EXISTS(SELECT 1 FROM asides WHERE id=?1)", [id], |r| r.get(0))?)
+        Ok(!solo && !Config::load(paths)?.frag.crew || !conn.query_row("SELECT EXISTS(SELECT 1 FROM asides WHERE id=?1)", [id], |r| r.get(0))?)
     };
     loop {
         let Some((question, text)) = waiting(conn, id)? else {
@@ -250,7 +252,7 @@ fn work(store: &Store, paths: &Paths, id: i64, idle: Duration, start: impl Fn(Ro
                 std::fs::create_dir_all(paths.active_sessions_dir())?;
                 driver::wait_for_groups(paths, &group)?;
                 let new = start(RoleStart { role: "btw", def: &choice.role(), mode: Mode::Ask, cwd, resume: resume.as_deref(),
-                    prompt: super::prompts::BTW, driver_id: "", session: &group })?;
+                    prompt: super::prompts::BTW, driver_id: "", session: &group, solo: false })?;
                 let native = new.native_id().context("agent gave no session id")?;
                 ensure!(resume.as_deref().is_none_or(|old| old == native), "agent resumed another conversation");
                 // Register before sending any text, including the first prompt.
@@ -315,7 +317,7 @@ fn ask(driver: &mut dyn Driver, input: String, paths: &Paths, project: &std::pat
                 let req = request.as_request(project, &closed);
                 let deny = || Decision::Deny { reason: "btw only reads, no approvals".into() };
                 let decision = match policy::decide_request(Mode::Ask, Access::Read, false, &req) {
-                    policy::Verdict::Allow if !escalated && !matches!(req.kind, policy::Kind::Tool { server: "frag-crew", .. }) => Decision::Allow,
+                    policy::Verdict::Allow if !escalated && !matches!(req.kind, policy::Kind::Tool { server, .. } if super::calls::is_server(server)) => Decision::Allow,
                     _ => deny(),
                 };
                 if driver.decide(&id, decision)? == driver::Decided::Card { driver.decide(&id, deny())?; }
@@ -342,12 +344,13 @@ fn context(store: &Store, session: &str, seen: i64, first: bool, scrubber: &Scru
     let limit: usize = if first { 12_000 } else { 6_000 };
     let last = db::last_event(&tx, session)?;
     let cwd: String = tx.query_row("SELECT cwd FROM sessions WHERE id=?1", [session], |r| r.get(0))?;
-    let mut now = format!("Crew: {:?}\n", db::state(&tx, session)?);
+    let def = db::definition(&tx, session)?;
+    let mut now = format!("The work: {:?}\n", db::state(&tx, session)?);
     for turn in db::open_turns(&tx, session)? {
         let Some(role) = turn.role else { continue };
         let events = db::events(&tx, session, turn.id)?;
         let doing = super::doing::doing(events.iter().filter(|e| e.parent == Some(turn.id)), &cwd, now_ms());
-        now.push_str(&format!("{role}: {}\n", doing.words));
+        now.push_str(&format!("{}: {}\n", def.called_first(&role), doing.words));
     }
 
     // Stop reading at the budget. A long crew can have megabytes of tool output and thoughts.
@@ -358,7 +361,7 @@ fn context(store: &Store, session: &str, seen: i64, first: bool, scrubber: &Scru
     let mut rows = query.query(params![session, seen])?;
     while left > 0 && let Some(row) = rows.next()? {
         let role: String = row.get(1)?;
-        let mut line = format!("{role}: {}\n", row.get::<_, String>(3)?);
+        let mut line = format!("{}: {}\n", if role == "user" { role.clone() } else { def.called_first(&role) }, row.get::<_, String>(3)?);
         if row.get::<_, String>(0)? == "result" && let Some(job) = row.get(2)?
             && let Some(result) = db::find_job(&tx, session, job)?.and_then(|job| job.result())
         {

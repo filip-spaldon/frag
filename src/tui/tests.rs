@@ -5818,7 +5818,7 @@ fn a_crew_that_cannot_be_made_gives_the_dialog_back() {
     std::fs::rename(&folder, folder.with_file_name("gone")).unwrap();
     f.app.execute(new);
     wait(&mut f);
-    given_back(&mut f, "cannot open crew folder");
+    given_back(&mut f, "cannot open the folder");
     std::fs::rename(folder.with_file_name("gone"), &folder).unwrap();
     // The crew's definition does not load.
     let new = ask(&mut f);
@@ -5835,7 +5835,7 @@ fn a_crew_that_cannot_be_made_gives_the_dialog_back() {
     assert!(matches!(f.app.dialog, Some(Dialog::Help)) && f.app.msg.as_ref().unwrap().err);
     f.app.on_key(code(KeyCode::Esc));
     f.app.tick_crew();
-    given_back(&mut f, "cannot open crew folder");
+    given_back(&mut f, "cannot open the folder");
 }
 
 #[test]

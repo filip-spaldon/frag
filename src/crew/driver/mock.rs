@@ -118,7 +118,7 @@ impl Agents {
         world.alive.push(role.role.into());
         world.sessions += 1;
         let native_id = role.resume.map_or_else(|| format!("mock-{}-{}", role.role, world.sessions), str::to_owned);
-        let caller = Caller { session: role.session.into(), role: role.role.into(), driver: role.driver_id.into() };
+        let caller = Caller { solo: role.solo, session: role.session.into(), role: role.role.into(), driver: role.driver_id.into() };
         Ok(Box::new(MockDriver { agents: self.clone(), agent: role.def.agent, caller, cwd: role.cwd.to_owned(),
             steps: [Step::Event(DriverEvent::Ready { native_id: native_id.clone() })].into(), native_id, active: false,
             pending: None, yes: None, asked: 0, installs: false }))

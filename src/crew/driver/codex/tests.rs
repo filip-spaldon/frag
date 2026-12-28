@@ -8,7 +8,7 @@ fn replay() -> Result<CodexDriver> { replay_role(Mode::Auto) }
 fn replay_role(mode: Mode) -> Result<CodexDriver> {
     let rpc = Rpc::spawn(&mut Command::new("cat"), false)?;
     let def = RoleDef { subagents: true, ..role_def(Access::Write) };
-    let role = RoleStart { role: "tester", def: &def, mode, cwd: Path::new("/role"), resume: None,
+    let role = RoleStart { solo: false, role: "tester", def: &def, mode, cwd: Path::new("/role"), resume: None,
         prompt: "", driver_id: "driver", session: "session" };
     Ok(CodexDriver::new(rpc, "role-thread".into(), "/role".into(), &role))
 }
@@ -334,7 +334,7 @@ fn a_summary_of_the_reasoning_is_thinking() -> Result<()> {
     assert_eq!(thoughts, ["**Look**\n\nFirst.\n\nThen."]);
     // The user's own choice counts.
     let def = role_def(Access::Write);
-    let role = RoleStart { role: "tester", def: &def, mode: Mode::Auto, cwd: Path::new("/role"), resume: None, prompt: "", driver_id: "driver", session: "session" };
+    let role = RoleStart { solo: false, role: "tester", def: &def, mode: Mode::Auto, cwd: Path::new("/role"), resume: None, prompt: "", driver_id: "driver", session: "session" };
     let servers = RoleServers { program: "/bin/true".into() };
     for (own, set) in [(json!({}), json!("auto")), (json!({"model_reasoning_summary": "none"}), Value::Null)] {
         assert_eq!(thread_start(&role, Path::new("/role"), &servers, &own)?.1["config"]["model_reasoning_summary"], set);
@@ -407,7 +407,7 @@ fn a_subagent_cannot_call_the_crews_tools() -> Result<()> {
     assert!(requests(&driver).is_empty() && driver.pending.is_empty());
     assert_eq!(sent(&mut driver), json!({"id":21,"result":{"action":"decline"}}));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Refused { reason, .. })
-        if reason == "only the role itself may call the crew's tools"));
+        if reason == "a subagent may not call this tool, only the agent that started it"));
 
     // Subagent calling ordinary frag reading tool reaches policy.
     driver.frame(mcp(22, "child-thread", "frag", "history_search"))?;
@@ -502,7 +502,7 @@ fn a_role_without_subagents_gets_none() -> Result<()> {
     let mut def = role_def(Access::Write);
     for (subagents, expected) in [(true, &["app-server"][..]), (false, &["app-server", "-c", "agents.enabled=false"])] {
         def.subagents = subagents;
-        let role = RoleStart { role: "tester", def: &def, mode: Mode::Ask, cwd: Path::new("/project"), resume: None,
+        let role = RoleStart { solo: false, role: "tester", def: &def, mode: Mode::Ask, cwd: Path::new("/project"), resume: None,
             prompt: "", driver_id: "driver", session: "session" };
         let mut command = Command::new("codex");
         let servers = RoleServers { program: "/stub/frag".into() };
@@ -549,7 +549,7 @@ fn lean_role_starts_without_foreign_servers_and_plugins() -> Result<()> {
     let transcript = directory.path().join("requests");
     let def = role_def(Access::Tests);
     for resume in [None, Some("role-thread")] {
-        let role = RoleStart { role: "tester", def: &def, mode: Mode::Ask, cwd: Path::new("/project"), resume,
+        let role = RoleStart { solo: false, role: "tester", def: &def, mode: Mode::Ask, cwd: Path::new("/project"), resume,
             prompt: "Check the changes", driver_id: "driver", session: "session" };
         let mut stub = Command::new("sh");
         stub.env("STUB_LOG", &transcript).args(["-c", r#"
@@ -597,7 +597,7 @@ fn lean_role_starts_without_foreign_servers_and_plugins() -> Result<()> {
         assert_eq!(calls.iter().any(|call| call["method"] == "thread/name/set"), resume.is_none());
         let sent = &calls.last().unwrap()["params"]["input"][0]["text"];
         if resume.is_some() {
-            assert_eq!(sent, "<frag-crew>\nCheck the changes\n</frag-crew>\n\nFirst turn");
+            assert_eq!(sent, "<frag-note>\nCheck the changes\n</frag-note>\n\nFirst turn");
             assert_eq!(params["threadId"], "role-thread");
             assert!(params.get("developerInstructions").is_none());
         } else {
@@ -724,7 +724,7 @@ fn a_thread_never_leaves_bypass() -> Result<()> {
 
     // The new process has other settings, and the tool asks.
     let def = role_def(Access::Write);
-    let role = RoleStart { role: "tester", def: &def, mode: Mode::Ask, cwd: Path::new("/project"), resume: Some("role-thread"),
+    let role = RoleStart { solo: false, role: "tester", def: &def, mode: Mode::Ask, cwd: Path::new("/project"), resume: Some("role-thread"),
         prompt: "", driver_id: "driver", session: "session" };
     let (method, params) = thread_start(&role, role.cwd, &RoleServers { program: "/stub/frag".into() }, &json!({"mcp_servers":{"thr":{}}}))?;
     assert_eq!((method, &params["approvalPolicy"]), ("thread/resume", &json!("untrusted")));
@@ -750,7 +750,7 @@ fn a_role_says_what_codex_runs_unasked_in_its_folder() -> Result<()> {
     }
     let unasked = |mode, lean, trust: &str| -> Result<Vec<String>> {
         let def = RoleDef { lean: Some(lean), ..role_def(Access::Write) };
-        let role = RoleStart { role: "tester", def: &def, mode, cwd: &project, resume: Some("role-thread"),
+        let role = RoleStart { solo: false, role: "tester", def: &def, mode, cwd: &project, resume: Some("role-thread"),
             prompt: "", driver_id: "driver", session: "session" };
         let config = json!({"id":2,"result":{"config":{"projects":{(project.canonicalize()?.to_str().unwrap()):{"trust_level":trust}},
             "mcp_servers":{"notes":{"default_tools_approval_mode":"approve"},"frag":{"tools":{"memory_write":{"approval_mode":"approve"}}}}}}});
@@ -777,7 +777,7 @@ fn bypass_approves_the_tools_codex_would_refuse() -> Result<()> {
     let servers = RoleServers { program: "/stub/frag".into() };
     let approvals = |mode, lean| -> Result<Vec<String>> {
         let def = RoleDef { lean: Some(lean), ..role_def(Access::Write) };
-        let role = RoleStart { role: "tester", def: &def, mode, cwd: Path::new("/project"), resume: None,
+        let role = RoleStart { solo: false, role: "tester", def: &def, mode, cwd: Path::new("/project"), resume: None,
             prompt: "", driver_id: "driver", session: "session" };
         let (_, params) = thread_start(&role, role.cwd, &servers, &effective)?;
         let mut names: Vec<_> = params["config"].as_object().unwrap().iter()
@@ -1097,7 +1097,7 @@ fn reviewer_limits_at_start_resume_and_each_turn() -> Result<()> {
                 _ => ("workspace-write", "workspaceWrite"),
             };
             for resume in [None, Some("role-thread")] {
-                let role = RoleStart { role: "tester", def: &def, mode, cwd: Path::new("/w/project"), resume,
+                let role = RoleStart { solo: false, role: "tester", def: &def, mode, cwd: Path::new("/w/project"), resume,
                     prompt: "", driver_id: "driver", session: "session" };
                 let (method, params) = thread_start(&role, role.cwd, &RoleServers { program: "/stub/frag".into() }, &json!({}))?;
                 assert_eq!(method, if resume.is_some() { "thread/resume" } else { "thread/start" });

@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// What a crew does now.
@@ -109,7 +109,7 @@ pub fn load(conn: &Connection, session: &str) -> Result<Saved> {
     conn.query_row("SELECT status,def_json,flow_json,recorder_json,runtime_json FROM crews WHERE session_id=?1", [session],
         |row| Ok(Saved { state: from_word(row.get(0)?)?, def: from_json(row.get(1)?)?, flow: from_json(row.get(2)?)?,
         recorder: from_json(row.get(3)?)?, runtime: from_json(row.get(4)?)? }))
-        .optional()?.with_context(|| format!("session {session} is no crew"))
+        .optional()?.with_context(|| format!("session {session} has no window of frag's own"))
 }
 
 /// Saves runner state in the transaction that wrote the corresponding log, job and inbox rows.
@@ -148,6 +148,28 @@ const STATE: &str = "CASE WHEN c.status='needs_you' AND EXISTS(SELECT 1 FROM cre
 pub fn states(conn: &Connection) -> Result<HashMap<String, State>> {
     let mut query = conn.prepare_cached(&format!("SELECT c.session_id,{STATE} FROM crews c"))?;
     Ok(query.query_map([], |row| Ok((row.get(0)?, from_word(row.get(1)?)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether a session of frag's own window is Solo. No such session is none.
+pub fn is_solo(conn: &Connection, session: &str) -> Result<bool> {
+    Ok(conn.prepare_cached("SELECT COALESCE(json_extract(def_json,'$.solo'),0) FROM crews WHERE session_id=?1")?
+        .query_row([session], |row| row.get(0)).optional()?.unwrap_or(false))
+}
+
+/// The sessions that are Solo.
+pub fn solos(conn: &Connection) -> Result<HashSet<String>> {
+    let mut query = conn.prepare_cached("SELECT session_id FROM crews WHERE json_extract(def_json,'$.solo')=1")?;
+    Ok(query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The definition alone, for one who only shows it.
+pub fn definition(conn: &Connection, session: &str) -> Result<CrewDef> {
+    Ok(conn.query_row("SELECT def_json FROM crews WHERE session_id=?1", [session], |row| from_json(row.get(0)?))?)
+}
+
+pub fn set_name(conn: &Connection, session: &str, name: &str) -> Result<()> {
+    conn.execute("UPDATE crews SET name=?2 WHERE session_id=?1", params![session, name])?;
+    Ok(())
 }
 
 /// The names of the crews, by their session.
@@ -786,6 +808,8 @@ pub enum Command {
     DropLater { made: i64 },
     /// Changes a role, or turns it off.
     SetRole { name: String, role: Option<RoleDef> },
+    /// Goes on as Solo or as this crew, while nothing runs.
+    Become { name: String, def: Box<CrewDef> },
     Finish,
 }
 
@@ -831,7 +855,7 @@ pub fn take(conn: &Connection, session: &str) -> Result<Option<(i64, Command)>> 
         let Some((id, text)) = row else { return Ok(None) };
         match serde_json::from_str(&text) {
             Ok(command) => return Ok(Some((id, command))),
-            Err(_) => finish(conn, id, &Err(anyhow::anyhow!("the process of this crew is of another version of frag and does not know this command; it does once the crew has started again")))?,
+            Err(_) => finish(conn, id, &Err(anyhow::anyhow!("the process of this session is of another version of frag and does not know this command; it does once it has started again")))?,
         }
     }
 }

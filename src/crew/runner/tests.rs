@@ -23,6 +23,7 @@ mod quota;
 mod restart;
 mod roles;
 mod room;
+mod solo;
 mod tasks;
 
 const MINUTE: i64 = 60_000;

@@ -61,6 +61,8 @@ pub struct Running {
     pub agent: AgentKind,
     /// What a crew does, as its runner wrote it down.
     pub crew: Option<State>,
+    /// It is Solo, which runs like a crew.
+    pub solo: bool,
     /// The native session, when it was known at the start.
     pub native: Option<String>,
     pub cwd: PathBuf,
@@ -80,6 +82,7 @@ impl Running {
             session: host.session.clone(),
             agent: host.agent?,
             crew: None,
+            solo: false,
             native: host.native.clone(),
             cwd: host.cwd.clone(),
             title: host.title.clone(),
@@ -97,6 +100,7 @@ impl Running {
             session: None,
             agent,
             crew: None,
+            solo: false,
             native: tab.native_id.clone(),
             cwd: tab.cwd.clone(),
             title: format!("new {} session", agent.name()),
@@ -121,7 +125,13 @@ impl Running {
     }
 
     /// Who runs, for the user.
-    pub fn who(&self) -> &'static str { if self.crew.is_some() { "crew" } else { self.agent.name() } }
+    pub fn who(&self) -> &'static str {
+        match self.crew {
+            Some(_) if self.solo => "solo",
+            Some(_) => "crew",
+            None => self.agent.name(),
+        }
+    }
 
     /// The state in the words of the list.
     pub fn word(&self) -> &'static str {
@@ -324,12 +334,13 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
         forget(store, &id)?;
     }
     let record = |id: &str, tab: bool| records.iter().map(|(s, _)| s).find(|s| s.id == id && s.tab.is_some() == tab);
-    let (mut running, crews) = (Vec::new(), crew::db::states(&store.conn)?);
+    let (mut running, crews, solos) = (Vec::new(), crew::db::states(&store.conn)?, crew::db::solos(&store.conn)?);
     for host in listed {
         let crew = host.session.as_ref().filter(|_| host.kind == HostKind::Crew).and_then(|session| crews.get(session).copied());
         // One without a state runs a session that is gone from the database.
         if host.kind == HostKind::Crew && crew.is_none() { continue; }
-        running.extend(Running::of_host(host).map(|r| Running { crew, state: crew.map(Into::into).or(r.state), ..r }));
+        let solo = host.session.as_ref().is_some_and(|session| solos.contains(session));
+        running.extend(Running::of_host(host).map(|r| Running { crew, solo, state: crew.map(Into::into).or(r.state), ..r }));
     }
     if let Some(tabs) = tabs {
         running.extend(tabs.list.iter().filter_map(|tab| Running::of_tab(tab.clone(), record(&tab.pane, true))));
@@ -471,7 +482,7 @@ pub fn find<'a>(running: &'a [Running], session: &str, agent: AgentKind) -> Opti
 /// A session an agent runs stays where it is: its files are in use.
 pub fn refuse(running: &[Running], session: &str) -> Result<()> {
     match running.iter().find(|r| r.session.as_deref() == Some(session)) {
-        Some(r) => bail!("{} still runs this session; stop it first", if r.crew.is_some() { "a crew" } else { r.agent.name() }),
+        Some(r) => bail!("{} still runs this session; stop it first", if r.crew.is_some() { "a window of frag" } else { r.agent.name() }),
         None => Ok(()),
     }
 }
@@ -512,7 +523,7 @@ pub fn move_segment(store: &Store, paths: &Paths, segment: &str, target: &str, r
         }
         // Only a crew holds the session itself, whatever its Coordinator is.
         if launch::is_session_active(paths, sid) {
-            bail!("a crew still runs this session; stop it first");
+            bail!("a window of frag still works in this session; stop it first");
         }
     }
     store.attach_segment(segment, target)
@@ -613,7 +624,7 @@ pub(crate) mod tests {
         // A crew whose Coordinator is another agent, on either side; its host is not listed.
         for sid in [&from, &target] {
             let crew = ActiveSessionLock::try_acquire(&paths, sid).unwrap();
-            assert_eq!(go("claude:one").unwrap_err().to_string(), "a crew still runs this session; stop it first");
+            assert_eq!(go("claude:one").unwrap_err().to_string(), "a window of frag still works in this session; stop it first");
             drop(crew);
         }
         // One that is in no session yet, and runs.

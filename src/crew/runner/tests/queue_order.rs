@@ -270,7 +270,7 @@ fn wire_driver(c: &Crew, agent: AgentKind, script: &str) -> Box<dyn agents::Driv
     def.subagents = true;
     def.model.clear();
     def.effort.clear();
-    let role = agents::RoleStart { role: COORDINATOR, def: &def, mode: Mode::Ask, cwd: &c.project, resume: None,
+    let role = agents::RoleStart { solo: false, role: COORDINATOR, def: &def, mode: Mode::Ask, cwd: &c.project, resume: None,
         prompt: "", driver_id: "driver", session: &c.session };
     let mut cmd = Program::new("python3");
     cmd.current_dir(&c.project).env("HOME", c.project.parent().unwrap()).args(["-u", "-c", script]);

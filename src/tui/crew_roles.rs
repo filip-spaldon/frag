@@ -70,7 +70,7 @@ pub(super) fn names(rows: &[Row]) -> Vec<String> { rows.iter().map(|row| row.nam
 /// The crew as the user wants it: with the roles that are on, once every change is done.
 pub(super) fn wanted(view: &View, rows: &[Row]) -> CrewDef {
     let roles = rows.iter().map(|row| (row, row.wanted())).filter(|(_, (_, on))| *on).map(|(row, (def, _))| (row.name.clone(), def.clone())).collect();
-    CrewDef { mode: view.def.mode, roles }
+    CrewDef { roles, ..view.def.clone() }
 }
 
 /// Whether the crew is still whole with this change. The crew itself checks it again.

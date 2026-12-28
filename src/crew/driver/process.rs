@@ -54,7 +54,7 @@ pub(crate) fn wait_for_groups(paths: &crate::config::Paths, session: &str) -> Re
         match lock.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < end => std::thread::sleep(PIPE_SLICE),
-            Err(error) => anyhow::bail!("previous crew processes have not stopped: {error}"),
+            Err(error) => anyhow::bail!("earlier processes of this session have not stopped: {error}"),
         }
     }
 }
@@ -183,9 +183,9 @@ impl JsonChild {
     fn write(&mut self, mut pending: &[u8]) -> Result<()> {
         let mut end = Instant::now() + WRITE_LIMIT;
         while !pending.is_empty() {
-            ensure!(Instant::now() < end, "role input timed out");
-            match self.stdin.as_mut().context("role input is closed")?.write(pending) {
-                Ok(0) => anyhow::bail!("role input closed during write"),
+            ensure!(Instant::now() < end, "agent input timed out");
+            match self.stdin.as_mut().context("agent input is closed")?.write(pending) {
+                Ok(0) => anyhow::bail!("agent input closed during write"),
                 Ok(n) => {
                     pending = &pending[n..];
                     end = Instant::now() + WRITE_LIMIT;
@@ -249,11 +249,11 @@ impl JsonChild {
             self.partial_since = None;
             return Some(match frame {
                 Ok(value) if value.is_object() => Item::Json(value),
-                _ => Item::Fault("invalid role protocol frame".into()),
+                _ => Item::Fault("invalid agent protocol frame".into()),
             });
         }
         if self.line.len() >= MAX_LINE {
-            self.fail(format!("role frame exceeds {MAX_LINE} bytes"));
+            self.fail(format!("agent frame exceeds {MAX_LINE} bytes"));
         }
         if self.line.is_empty() { self.partial_since = None; } else { self.partial_since.get_or_insert_with(Instant::now); }
         self.checked = self.line.len();
@@ -280,7 +280,7 @@ impl JsonChild {
                     Ok(true) => if let Some(item) = self.frame() { return Some(item); },
                     Ok(false) => break,
                     Err(error) => {
-                        self.fail(format!("reading role output: {error}"));
+                        self.fail(format!("reading agent output: {error}"));
                         return self.fault.take().map(Item::Fault);
                     }
                 }
@@ -288,9 +288,9 @@ impl JsonChild {
         }
         // Checked after reading: what came in time counts, however late frag looks.
         let late = if self.deadline.is_some_and(|end| Instant::now() >= end) {
-            Some("role operation timed out")
+            Some("agent operation timed out")
         } else if self.stdout.is_some() && self.partial_since.is_some_and(|start| start.elapsed() >= PARTIAL_LIMIT) {
-            Some("incomplete role protocol frame timed out")
+            Some("incomplete agent protocol frame timed out")
         } else { None };
         if let Some(late) = late {
             self.fail(late.into());
@@ -301,7 +301,7 @@ impl JsonChild {
             if !self.line.is_empty() {
                 self.line.clear();
                 self.checked = 0;
-                return Some(Item::Fault("partial role protocol frame".into()));
+                return Some(Item::Fault("partial agent protocol frame".into()));
             }
         }
         if (exited && self.stdout.is_none()) || self.closing.is_some_and(|end| Instant::now() >= end) {
@@ -312,7 +312,7 @@ impl JsonChild {
                 code: status.as_ref().ok().and_then(|status| status.code()),
                 error: if stderr.trim().is_empty() {
                     match status {
-                        Ok(status) => status.signal().map(|signal| format!("role terminated by signal {signal}")),
+                        Ok(status) => status.signal().map(|signal| format!("agent terminated by signal {signal}")),
                         Err(error) => Some(error.to_string()),
                     }
                 } else { Some(stderr.trim().into()) },

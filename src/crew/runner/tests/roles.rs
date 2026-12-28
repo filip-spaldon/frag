@@ -303,7 +303,7 @@ fn a_command_of_the_agent_runs_in_the_coordinator_session() {
             .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         // What an `@` means stands behind the command.
         let sent = wire[0]["message"]["content"].as_str().unwrap();
-        assert!(sent.starts_with("/spike-command ALPHA @plan.md\n\n<frag-crew>\nPaths") && sent.contains(&crew.project.join("plan.md").display().to_string()), "{sent}");
+        assert!(sent.starts_with("/spike-command ALPHA @plan.md\n\n<frag-note>\nPaths") && sent.contains(&crew.project.join("plan.md").display().to_string()), "{sent}");
         assert_eq!(wire[1]["message"]["content"], "/stop now");
     }
 

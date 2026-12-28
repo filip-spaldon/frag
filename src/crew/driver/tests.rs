@@ -233,7 +233,7 @@ fn claude_mode(mode: Mode, access: Access) -> Vec<String> {
     let def = RoleDef { agent: AgentKind::Claude, model: String::new(), effort: String::new(), job: String::new(), access,
         run: RunRule::OnRequest, subagents: true, lean: Some(false) };
     let mut command = Command::new("claude");
-    crate::adapters::claude::role_command(&mut command, &RoleStart { role: "tester", def: &def, mode, cwd: Path::new("/project"),
+    crate::adapters::claude::role_command(&mut command, &RoleStart { solo: false, role: "tester", def: &def, mode, cwd: Path::new("/project"),
         resume: None, prompt: "", driver_id: "driver", session: "session" }).unwrap();
     command.get_args().map(|arg| arg.to_str().unwrap().to_owned()).skip_while(|arg| arg != "--permission-mode").collect()
 }

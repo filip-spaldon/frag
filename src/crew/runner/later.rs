@@ -3,7 +3,6 @@
 use super::*;
 use crate::crew::calls::GoalStatus;
 use crate::crew::db::{Card, Command, Decision};
-use crate::crew::def::role_name;
 use crate::crew::flow::Input;
 use crate::crew::later::{Goal, LATE, MAX_TIMERS, Timer};
 use crate::crew::{amount, report};
@@ -22,7 +21,7 @@ impl Runner {
         if let Some(role) = self.runtime.rooms.pop_front() {
             if let Err(error) = self.make_room(&role) {
                 if is_lost(&error) { return Err(error); }
-                self.event(Entry::new(Kind::Notice, &format!("{} makes no room: {error:#}", role_name(&role))).role(&role))?;
+                self.event(Entry::new(Kind::Notice, &format!("{} makes no room: {error:#}", self.def.title(&role))).role(&role))?;
             }
             return Ok(true);
         }
@@ -44,12 +43,12 @@ impl Runner {
     // ---------- room ----------
 
     pub(super) fn make_room_everywhere(&mut self) -> Result<()> {
-        ensure!(self.halted.is_none(), "the crew does not run; let it go on first");
+        ensure!(self.halted.is_none(), "the {} does not run; let it go on first", self.def.whole());
         let mut roles: Vec<String> = Vec::new();
         for role in self.def.roles.keys() {
             if self.has_worked(role)? { roles.push(role.clone()); }
         }
-        ensure!(!roles.is_empty(), "no role has worked yet, so there is nothing to make room in");
+        ensure!(!roles.is_empty(), "nobody has worked yet, so there is nothing to make room in");
         self.runtime.rooms = roles.into();
         Ok(())
     }
@@ -57,8 +56,8 @@ impl Runner {
     // ---------- timers ----------
 
     pub(super) fn add_timer(&mut self, mut timer: Timer) -> Result<()> {
-        ensure!(self.halted != Some(State::Paused), "the crew is paused, so nothing would come; let it go on first");
-        ensure!(self.runtime.timers.len() < MAX_TIMERS, "a crew has at most {MAX_TIMERS} messages for later: /schedule shows them");
+        ensure!(self.halted != Some(State::Paused), "the {} is paused, so nothing would come; let it go on first", self.def.whole());
+        ensure!(self.runtime.timers.len() < MAX_TIMERS, "a {} has at most {MAX_TIMERS} messages for later: /schedule shows them", self.def.whole());
         let when = if timer.at <= (self.clock)() { "now".into() } else { crate::model::local_time(timer.at) };
         let when = if timer.every.is_some() { format!("{}, first {when}", timer.rhythm()) } else { when };
         self.event(Entry::new(Kind::Notice, &format!("Comes {when}: {}", report::clip(&report::flat(&timer.text), 200))))?;
@@ -88,7 +87,7 @@ impl Runner {
         let missed = now - timer.at > LATE && !matches!(timer.every, Some(crate::crew::later::Every::Ms(_)));
         if let Some(next) = next { self.runtime.timers.insert(at, next); }
         if missed {
-            let text = format!("Not done, because the crew did not run or was busy at {}: {short}", crate::model::local_time(timer.at));
+            let text = format!("Not done, because the {} did not run or was busy at {}: {short}", self.def.whole(), crate::model::local_time(timer.at));
             return self.event(Entry::new(Kind::Notice, &text)).map(drop);
         }
         if ends { self.event(Entry::new(Kind::Notice, &format!("Last run within the 7-day limit: {short}. /loop begins it again.")))?; }
@@ -164,12 +163,13 @@ impl Runner {
     /// The Coordinator ended a turn. One that fails would only fail again, and one that does nothing brings nothing.
     pub(super) fn goal_after(&mut self, failed: bool, acted: bool) -> Result<()> {
         let now = (self.clock)();
+        let lead = self.def.lead();
         let Some(goal) = &mut self.runtime.goal else { return Ok(()) };
         goal.since = now;
         if goal.held || goal.renewed || !goal.known { return Ok(()); }
         goal.idle = if acted { 0 } else { goal.idle + 1 };
-        let why = if failed { "the Coordinator's turn failed" } else if goal.idle >= IDLE_ROUNDS { "the Coordinator did nothing more for it" } else { return Ok(()) };
-        self.hold_goal(why)
+        let why = if failed { format!("{lead}'s turn failed") } else if goal.idle >= IDLE_ROUNDS { format!("{lead} did nothing more for it") } else { return Ok(()) };
+        self.hold_goal(&why)
     }
 
     fn goal_round(&mut self, now: i64) -> Result<bool> {

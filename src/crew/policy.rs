@@ -133,9 +133,9 @@ pub enum Verdict {
 
 /// Programs that run a command as root.
 const ROOT: &[&str] = &["sudo", "pkexec", "doas", "su", "run0"];
-pub const NO_ROOT: &str = "a crew never runs a command as root. Do not try another way: write the exact command and what it is for into your result, and the user will run it";
+pub const NO_ROOT: &str = "frag never runs a command as root. Do not try another way: write the exact command and what it is for into your result, and the user will run it";
 pub const NO_WATCH: &str = "frag cannot see what this tool runs later. Use a plain command, and wait for it";
-const NO_SUBAGENTS: &str = "subagents are disabled for this role";
+const NO_SUBAGENTS: &str = "subagents are disabled here";
 
 /// Calls `then` with the places of a request, unless one of them is not certain.
 fn with_places<T>(request: &Request, then: impl FnOnce(&Place, &Outside) -> T) -> Option<T> {
@@ -172,8 +172,8 @@ pub fn classify(request: &Request) -> Class {
 pub fn decide(mode: Mode, access: Access, class: Class) -> Verdict {
     match (class, access, mode) {
         (Class::Read | Class::OwnTool | Class::Delegate, ..) => Verdict::Allow,
-        (_, Access::Read, _) => Verdict::Refuse("role has read-only access"),
-        (_, _, Mode::Plan) => Verdict::Refuse("crew is in plan mode"),
+        (_, Access::Read, _) => Verdict::Refuse("you have read-only access"),
+        (_, _, Mode::Plan) => Verdict::Refuse("plan mode is on, so nothing may change"),
         (_, _, Mode::Bypass) => Verdict::Allow,
         (Class::EditInside, _, Mode::Edits) => Verdict::Allow,
         (_, _, Mode::Auto) => Verdict::Agent,
@@ -181,7 +181,7 @@ pub fn decide(mode: Mode, access: Access, class: Class) -> Verdict {
     }
 }
 
-const ONLY_TESTS: &str = "this role changes only test files; report what else has to change";
+const ONLY_TESTS: &str = "you change only test files; report what else has to change";
 
 /// Decides a request of a role; the one entry for callers. A file with a login is the user's to show, wherever it lies.
 pub fn decide_request(mode: Mode, access: Access, subagents: bool, request: &Request) -> Verdict {
@@ -197,7 +197,8 @@ pub fn decide_request(mode: Mode, access: Access, subagents: bool, request: &Req
 fn in_auto(access: Access, subagents: bool, request: &Request) -> Verdict {
     match request.kind {
         Kind::Delegate if !subagents => Verdict::Refuse(NO_SUBAGENTS),
-        Kind::Delegate | Kind::Tool { server: "frag" | "frag-crew", .. } => Verdict::Allow,
+        Kind::Delegate | Kind::Tool { server: "frag", .. } => Verdict::Allow,
+        Kind::Tool { server, .. } if super::calls::is_server(server) => Verdict::Allow,
         Kind::Tool { server, name } if classify_tool(server, name) == Class::OwnTool => Verdict::Allow,
         Kind::Edit(paths) if access == Access::Tests && edits_other_files(request, paths) => Verdict::Refuse(ONLY_TESTS),
         _ => Verdict::Agent,
@@ -415,9 +416,7 @@ fn classify_tool(server: &str, name: &str) -> Class {
         // Claude's own list of steps.
         ("", "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TaskStop") => Class::OwnTool,
         ("frag", name) if READS_OF_FRAG.contains(&name) => Class::OwnTool,
-        ("frag-crew", "crew_run" | "crew_continue" | "crew_cancel" | "crew_ask" | "crew_later" | "crew_goal" | "crew_report" | "crew_diff") => {
-            Class::OwnTool
-        }
+        (server, name) if super::calls::has_tool(server, name) => Class::OwnTool,
         // Of a foreign tool frag knows only the name. One that seems to read is left to a check of the agent.
         _ if !server.is_empty() && !server.starts_with("frag") && reads(name) => Class::Outside,
         _ => Class::Protected,

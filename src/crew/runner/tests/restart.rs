@@ -101,7 +101,7 @@ fn a_crash_ends_the_job_with_what_is_known() {
 fn a_process_that_frag_ended_is_reported_with_its_cause() {
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [give("executor", "add it")]);
-    crew.agents.turn("executor", [Step::Event(DriverEvent::ProtocolError("no confirmation".into())), exited("role terminated by signal 9")]);
+    crew.agents.turn("executor", [Step::Event(DriverEvent::ProtocolError("no confirmation".into())), exited("agent terminated by signal 9")]);
     crew.agents.turn(COORDINATOR, [done("ok")]);
     crew.say("add it");
     assert!(crew.open_items()[0].contains("no confirmation"), "{:?}", crew.open_items());

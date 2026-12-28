@@ -145,7 +145,11 @@ impl CodexDriver {
         // A resumed thread keeps its name: it can be one of the user's.
         if role.resume.is_none() {
             // Without the name the thread works, too. Nobody would hide it if this ended the start.
-            let _ = rpc.call("thread/name/set", json!({"threadId":thread,"name":format!("crew {} · {}", role.session, role.role)}),
+            let _ = rpc.call("thread/name/set", json!({"threadId":thread,"name":match (role.solo, role.role) {
+                (false, name) => format!("crew {} · {name}", role.session),
+                (true, crate::crew::def::HELPER) => format!("frag {} · helper", role.session),
+                (true, _) => format!("frag {}", role.session),
+            }}),
                 CONTROL_TIMEOUT);
         }
         let mut driver = Self::new(rpc, thread.into(), cwd, role);
@@ -540,7 +544,7 @@ impl CodexDriver {
         if !started && (!open || matches!(status, "approved" | "aborted")) { return Ok(()); }
         let action = &params["action"];
         let line = review_command(action);
-        let crew_tool = thread != self.thread && action["server"] == "frag-crew";
+        let crew_tool = thread != self.thread && action["server"].as_str().is_some_and(crate::crew::calls::is_server);
         let root = line.as_deref().is_some_and(starts_root);
         // A child can still run when the role is stopping, between turns or already in a new mode.
         if started && (crew_tool || root) && (thread != self.thread || !open) && let Some(id) = turn {
@@ -757,7 +761,7 @@ impl CodexDriver {
         } else { reason.map(str::to_owned) };
         // Codex gives a reason only for what is to run outside the sandbox, at once or in a second try. That one has an id of its own.
         let crew_tool = is_crew_tool(&kind)
-            || (method == "mcpServer/elicitation/request" && nonempty(&params["serverName"]) == Some("frag-crew"));
+            || (method == "mcpServer/elicitation/request" && nonempty(&params["serverName"]).is_some_and(crate::crew::calls::is_server));
         let escalated = matches!(kind, OwnedKind::Command(_) | OwnedKind::Edit(_)) && (!params["reason"].is_null() || !params["approvalId"].is_null());
         // When Codex is already reviewing, a question that still reaches us needs a person.
         let sandboxed = matches!(kind, OwnedKind::Command(_)) && !escalated && self.limits["approvalsReviewer"] != "auto_review";
@@ -1177,12 +1181,12 @@ fn thread_start(role: &RoleStart<'_>, cwd: &Path, servers: &RoleServers, effecti
         json!(project_trust(effective, cwd));
     let mut entries = servers.stdio(role);
     if approve {
-        for name in ["frag", "frag-crew"] { entries[name]["default_tools_approval_mode"] = json!("approve"); }
+        for name in ["frag", role.server()] { entries[name]["default_tools_approval_mode"] = json!("approve"); }
     }
-    if role.in_crew() {
-        config["mcp_servers.frag-crew"] = entries["frag-crew"].clone();
-    } else if effective["mcp_servers"].get("frag-crew").is_some() {
-        config["mcp_servers.frag-crew.enabled"] = json!(false);
+    if role.in_crew() { config[format!("mcp_servers.{}", role.server())] = entries[role.server()].clone(); }
+    for name in [crate::crew::calls::SERVER, crate::crew::calls::SOLO_SERVER] {
+        let own = role.in_crew() && name == role.server();
+        if !own && effective["mcp_servers"].get(name).is_some() { config[format!("mcp_servers.{name}.enabled")] = json!(false); }
     }
     if effective["mcp_servers"].get("frag").is_none() {
         config["mcp_servers.frag"] = entries["frag"].clone();
@@ -1199,7 +1203,8 @@ fn thread_start(role: &RoleStart<'_>, cwd: &Path, servers: &RoleServers, effecti
             name.clone()
         } else { toml::Value::from(name.as_str()).to_string() };
         match name.as_str() {
-            "" | "frag-crew" => {}
+            "" => {}
+            name if crate::crew::calls::is_server(name) => {}
             name if role.def.is_lean() && name != "frag" => config[format!("mcp_servers.{key}.enabled")] = json!(false),
             _ if approve => config[format!("mcp_servers.{key}.default_tools_approval_mode")] = json!("approve"),
             _ => {}

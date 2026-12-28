@@ -228,7 +228,10 @@ fn lock(paths: &Paths, session: &str, def: &CrewDef) -> Result<[ActiveSessionLoc
     let agent = def.roles[COORDINATOR].agent;
     let own = ActiveSessionLock::try_acquire(paths, session)?;
     let of_agent = ActiveSessionLock::try_acquire_agent(paths, session, agent)
-        .map_err(|_| anyhow::anyhow!("{} runs in this session, and the Coordinator needs it: end it there first", agent.name()))?;
+        .map_err(|_| match def.solo {
+            true => anyhow::anyhow!("{} runs in this session already: end it there first", agent.name()),
+            false => anyhow::anyhow!("{} runs in this session, and the Coordinator needs it: end it there first", agent.name()),
+        })?;
     Ok([own, of_agent])
 }
 
@@ -252,14 +255,14 @@ impl Runner {
         def.validate()?;
         let cfg = Config::load(paths)?;
         // Asked here: another frag can have turned crews off since the caller looked.
-        ensure!(cfg.frag.crew, crate::config::CREWS_OFF);
+        ensure!(cfg.frag.crew || def.solo, crate::config::CREWS_OFF);
         sync::refresh_here(&store, paths, &cfg)?;
         let tx = store.immediate_tx()?;
         let (native, directory) = match session {
             Some(id) => {
                 let row = store.session(id)?;
                 ensure!(row.status == "active", "session {id} is not active");
-                ensure!(!store.is_crew_session(id)?, "session {id} is a crew already");
+                ensure!(!store.is_crew_session(id)?, "session {id} belongs to a window of frag already");
                 // A native session of another account cannot be resumed here: the crew takes it over by a handoff.
                 let native = open::current(paths, &store, id, def.roles[COORDINATOR].agent)?.filter(|native| !native.foreign);
                 let directory = native.as_ref().filter(|native| !native.cwd.is_empty()).map_or(row.cwd, |native| native.cwd.clone());
@@ -267,8 +270,8 @@ impl Runner {
             }
             None => (None, cwd.to_owned()),
         };
-        let cwd = directory.canonicalize().with_context(|| format!("cannot open crew folder {}", directory.display()))?;
-        ensure!(cwd.is_dir(), "crew folder {} is not a directory", cwd.display());
+        let cwd = directory.canonicalize().with_context(|| format!("cannot open the folder {}", directory.display()))?;
+        ensure!(cwd.is_dir(), "{} is not a directory", cwd.display());
         let id = match session {
             Some(id) => id.to_owned(),
             None => store.create_session(PLACEHOLDER_TITLE, &cwd.to_string_lossy(), "frag")?,
@@ -400,7 +403,10 @@ impl Runner {
     }
 
     /// `Executor (Codex)`.
-    fn speaker(&self, role: &str) -> String { format!("{} ({})", super::def::role_name(role), self.agent(role).name()) }
+    fn speaker(&self, role: &str) -> String {
+        let (title, agent) = (self.def.title(role), self.agent(role).name());
+        if title == agent { title } else { format!("{title} ({agent})") }
+    }
 
     fn event(&self, event: Entry) -> Result<i64> { db::event(&self.store.conn, &self.session, event) }
 

@@ -97,7 +97,7 @@ pub fn why_refused(payload: &serde_json::Value) -> Option<String> {
         RefusedBy::User(reason) => with("you: ", reason).or_else(|| Some("you said no".into())),
         RefusedBy::Agent(reason) => with("its agent: ", reason).or_else(|| Some("its agent said no".into())),
         RefusedBy::Access => Some("this role only reads or tests".into()),
-        RefusedBy::Mode => Some("the mode of the crew does not allow it".into()),
+        RefusedBy::Mode => Some("the mode does not allow it".into()),
         RefusedBy::Frag(reason) => with("", reason),
     }
 }
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn a_refusal_says_why() {
-        for (by, why) in [(RefusedBy::Access, "this role only reads or tests"), (RefusedBy::Mode, "the mode of the crew does not allow it"), (RefusedBy::User("not now".into()), "you: not now"),
+        for (by, why) in [(RefusedBy::Access, "this role only reads or tests"), (RefusedBy::Mode, "the mode does not allow it"), (RefusedBy::User("not now".into()), "you: not now"),
             (RefusedBy::User(String::new()), "you said no"), (RefusedBy::Frag("starts an agent: nobody asked".into()), "starts an agent: nobody asked"), (RefusedBy::Agent("no".into()), "its agent: no")] {
             assert_eq!(why_refused(&serde_json::json!({"by": by})).as_deref(), Some(why));
         }

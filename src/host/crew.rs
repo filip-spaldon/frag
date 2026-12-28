@@ -2,7 +2,7 @@
 //! command line talk to it through the inbox in the database (SPEC §16.5).
 
 use super::{Host, HostInfo, HostKind, RunState, agent, proto::ClientMsg};
-use crate::config::{CREWS_OFF, Paths, crews_on};
+use crate::config::{CREWS_OFF, Paths, goes_on};
 use crate::crew::db::{self, Command, Entry, Fate, Kind, State};
 use crate::crew::def::COORDINATOR;
 use crate::crew::notify::Notifier;
@@ -44,14 +44,16 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, session: &str) -> Result<()> {
     let _guard = super::upgrade_guard(&paths.data_dir)?;
     let (host, info) = bind(paths, dir, id, session)?;
     // Asked when it is listed: whoever turns crews off either finds this host or is read here.
-    if !crews_on(paths)? {
+    let store = Store::open(&paths.db)?;
+    let solo = db::is_solo(&store.conn, session)?;
+    if !goes_on(paths, solo)? {
         host.close();
         bail!(CREWS_OFF);
     }
     // Holds the lock of the session: a second host of a crew fails here.
-    let runner = Runner::restore(Store::open(&paths.db)?, paths, session)?;
+    let runner = Runner::restore(store, paths, session)?;
     // And again: restoring can take a while.
-    if !crews_on(paths)? {
+    if !goes_on(paths, solo)? {
         drop(runner);
         host.close();
         bail!(CREWS_OFF);
@@ -93,7 +95,7 @@ fn serve_on(mut host: Host, mut info: HostInfo, paths: &Paths, dir: &Path, mut r
         notifier.observe(&store, &session, state, || shown(dir, &session))
     });
     if let Err(error) = &ended {
-        db::event(&store.conn, &session, Entry::new(Kind::Error, &format!("The crew's process ended: {error:#}")))?;
+        db::event(&store.conn, &session, Entry::new(Kind::Error, &format!("The process ended: {error:#}")))?;
     }
     // First the locks, then the host: who sees no host can start one.
     drop(runner);
@@ -220,7 +222,7 @@ impl<'a> Crews<'a> {
     /// Starts the host of a crew, unless it runs. What an earlier one left goes on. Not while crews are off.
     pub fn wake(&self, session: &str) -> Result<()> {
         // Asked anew each time: the window that asks may be older than the switch.
-        ensure!(crews_on(self.paths)?, CREWS_OFF);
+        ensure!(goes_on(self.paths, db::is_solo(&self.store.conn, session)?)?, CREWS_OFF);
         if self.runs(session) { return Ok(()); }
         let Err(error) = (self.spawn)(&["crew".into(), session.into()]) else { return Ok(()) };
         // Another window can have started it at the same moment.
@@ -236,7 +238,8 @@ impl<'a> Crews<'a> {
 
     /// Whether a stop of the whole crew has nothing left to do: its process is gone, and none may start.
     pub fn ended(&self, session: &str, command: &Command) -> Result<bool> {
-        Ok(matches!(command, Command::Stop | Command::StopWithTasks { .. }) && !self.runs(session) && !crews_on(self.paths)?)
+        Ok(matches!(command, Command::Stop | Command::StopWithTasks { .. }) && !self.runs(session)
+            && !goes_on(self.paths, db::is_solo(&self.store.conn, session)?)?)
     }
 
     /// Gives a crew a command, and first a host if it has none: a new host drops the commands from before its start.

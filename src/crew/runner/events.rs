@@ -119,7 +119,7 @@ impl Runner {
                 self.said_so_far(role)?;
                 log(self, Kind::Tool, &summary, json!({"id": id, "name": name}))?;
                 if let Some(turn) = &mut self.live(role).turn {
-                    if name.starts_with("mcp__frag-crew__") { turn.crew_calls.insert(id.clone()); }
+                    if crate::crew::calls::is_tool(&name) { turn.crew_calls.insert(id.clone()); }
                     turn.tools.insert(id);
                 }
             }
@@ -521,7 +521,7 @@ impl Runner {
         self.update_background(role, task.job)?;
         if !awaited && !in_turn {
             let what = match ok { Some(true) => "succeeded", Some(false) => "failed", None => "has an unknown outcome" };
-            self.notice(&format!("The background task '{}' of {role} {what}.", task.title))?;
+            self.notice(&format!("The background task '{}' of {} {what}.", task.title, self.def.called(role)))?;
         }
         // Claude tells the result of the command only after that.
         if !task.saw_result {
@@ -624,15 +624,22 @@ impl Runner {
             (role.clone(), task.id.clone(), task.title.clone()))).collect()
     }
 
-    pub(super) fn task_names(tasks: &[TaskRef]) -> String { tasks.iter().map(task_text).collect::<Vec<_>>().join(", ") }
+    fn task_text(&self, (role, id, title): &TaskRef) -> String { format!("{}:{} ({})", self.def.called_first(role), report::flat(id), report::flat(title)) }
+
+    pub(super) fn task_names(&self, tasks: &[TaskRef]) -> String { tasks.iter().map(|task| self.task_text(task)).collect::<Vec<_>>().join(", ") }
+
+    /// The tasks that could not be stopped, with the reasons.
+    pub(super) fn still_run(&self, left: &[(TaskRef, String)]) -> String {
+        left.iter().map(|(task, why)| format!("{}: {}", self.task_text(task), report::flat(why))).collect::<Vec<_>>().join("; ")
+    }
 
     /// One that has ended already is stopped.
     pub(super) fn stop_task(&mut self, role: &str, id: &str) -> Result<()> {
         if !self.roles.get(role).is_some_and(|live| live.tasks.contains_key(id)) {
             let tasks = db::all_tasks(&self.store.conn, &self.session)?;
             let ended = tasks.iter().rev().find(|task| task.role == role && task.native_id == id)
-                .with_context(|| format!("no background task {role}:{id}"))?;
-            ensure!(!ended.may_run, "background task {role}:{id} may still run, but its agent has ended and frag cannot stop it");
+                .with_context(|| format!("no background task {}:{id}", self.def.called_first(role)))?;
+            ensure!(!ended.may_run, "background task {}:{id} may still run, but its agent has ended and frag cannot stop it", self.def.called_first(role));
             return Ok(());
         }
         let tasks: Vec<TaskRef> = self.running_tasks().into_iter().filter(|task| task.0 == role && task.1 == id).collect();
@@ -640,7 +647,7 @@ impl Runner {
         let command = self.command.take();
         self.after_commit(move |this| {
             let left = this.stop_tasks(&tasks, Instant::now() + STOP_LIMIT);
-            this.end_command(command, if left.is_empty() { Ok(()) } else { Err(anyhow!("could not stop {}", still_run(&left))) })
+            this.end_command(command, if left.is_empty() { Ok(()) } else { Err(anyhow!("could not stop {}", this.still_run(&left))) })
         })
     }
 
@@ -694,7 +701,7 @@ impl Runner {
             }
         }
         for ((role, id), task) in running {
-            let why = format!("background task '{}' may still run. The crew ended before its agent confirmed the stop.", task.title);
+            let why = format!("background task '{}' may still run. The {} ended before its agent confirmed the stop.", task.title, self.def.whole());
             let job = task.job;
             self.task_ended(&role, task, TaskEnd::MayRun)?;
             self.leave_open(&role, job, &id, why)?;
@@ -851,13 +858,6 @@ impl RunningTask {
 /// The only command of the turn that this title of a task names.
 fn command_of(commands: &[AllowedCommand], title: &str) -> Option<usize> {
     unique(commands.iter().enumerate().filter(|(_, command)| command.matches(title)).map(|(at, _)| at))
-}
-
-fn task_text((role, id, title): &TaskRef) -> String { format!("{role}:{} ({})", report::flat(id), report::flat(title)) }
-
-/// The tasks that could not be stopped, with the reasons.
-pub(super) fn still_run(left: &[(TaskRef, String)]) -> String {
-    left.iter().map(|(task, why)| format!("{}: {}", task_text(task), report::flat(why))).collect::<Vec<_>>().join("; ")
 }
 
 /// The name of a failure that no job can be charged with, among the ids of background tasks.

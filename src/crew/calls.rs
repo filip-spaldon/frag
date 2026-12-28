@@ -2,7 +2,7 @@
 //! answered at once; only `crew_diff` returns something.
 
 use super::JobId;
-use super::def::{COORDINATOR, CrewDef};
+use super::def::{COORDINATOR, CrewDef, HELPER};
 use super::flow::{Flow, NewJob};
 use super::record::Recorder;
 use super::report::{Outcome, Report};
@@ -59,9 +59,38 @@ pub enum Call {
 #[serde(rename_all = "snake_case")]
 pub enum GoalStatus { Met, Blocked }
 
+/// The server with these tools, and the one of Solo. An agent of Solo hears nothing of crews and roles, also not in the names of its tools.
+pub const SERVER: &str = "frag-crew";
+pub const SOLO_SERVER: &str = "frag-work";
+/// The tools of a crew and how Solo names them. What is stored has the names of the crew.
+const NAMES: [(&str, &str); 8] = [("crew_run", "helper_run"), ("crew_continue", "helper_continue"), ("crew_cancel", "helper_cancel"), ("crew_ask", "ask"),
+    ("crew_later", "do_later"), ("crew_goal", "goal"), ("crew_report", "report"), ("crew_diff", "changes")];
+
+pub fn server(solo: bool) -> &'static str { if solo { SOLO_SERVER } else { SERVER } }
+
+/// Whether it is one of the two servers with frag's tools for its own sessions.
+pub fn is_server(name: &str) -> bool { name == SERVER || name == SOLO_SERVER }
+
+/// Whether a tool, by its whole name in Claude, is one of these.
+pub fn is_tool(name: &str) -> bool {
+    name.strip_prefix("mcp__").and_then(|name| name.split_once("__")).is_some_and(|(server, _)| is_server(server))
+}
+
+/// Whether the server has a tool of this name.
+pub fn has_tool(server: &str, name: &str) -> bool {
+    NAMES.iter().any(|(crew, solo)| match server { SERVER => *crew == name, SOLO_SERVER => *solo == name, _ => false })
+}
+
+/// The name of a tool for the agents of a crew or of Solo.
+pub fn tool_name(solo: bool, name: &str) -> &str {
+    if !solo { return name; }
+    NAMES.iter().find(|(crew, _)| *crew == name).map_or(name, |(_, solo)| solo)
+}
+
 /// The process that calls: one role of one crew, and the driver that started it.
 #[derive(Debug, Clone)]
 pub struct Caller {
+    pub solo: bool,
     pub session: String,
     pub role: String,
     pub driver: String,
@@ -72,14 +101,40 @@ impl Caller {
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let var = |name: &str| {
             var(name).filter(|value| !value.is_empty())
-                .with_context(|| format!("{name} is not set: frag starts this server itself, for the roles of a crew"))
+                .with_context(|| format!("{name} is not set: frag starts this server itself"))
         };
-        Ok(Caller { session: var("FRAG_CREW")?, role: var("FRAG_ROLE")?, driver: var("FRAG_CREW_DRIVER")? })
+        Ok(Caller { solo: var("FRAG_SOLO").is_ok(), session: var("FRAG_CREW")?, role: var("FRAG_ROLE")?, driver: var("FRAG_CREW_DRIVER")? })
     }
 }
 
+/// The tools of a caller, named for it.
+pub fn tools(caller: &Caller) -> Value {
+    if caller.solo { solo_tools(&caller.role) } else { crew_tools(&caller.role) }
+}
+
+/// The same tools in the words of Solo.
+fn solo_tools(role: &str) -> Value {
+    let mut tools = crew_tools(role);
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        let crew = tool["name"].as_str().unwrap_or_default().to_owned();
+        tool["name"] = json!(tool_name(true, &crew));
+        match crew.as_str() {
+            "crew_run" => {
+                tool["description"] = json!("Give your helper a job. It starts after your turn.");
+                tool["inputSchema"]["required"] = json!(["instruction"]);
+                if let Some(fields) = tool["inputSchema"]["properties"].as_object_mut() { fields.remove("role"); }
+                tool["inputSchema"]["properties"]["instruction"]["description"] = json!("The goal, the limits and what the helper cannot know");
+            }
+            "crew_ask" if role != COORDINATOR => tool["description"] = json!("Ask the agent you help what you cannot decide, once, then end your turn. The job counts as partial."),
+            "crew_diff" => tool["description"] = json!("What changed in this session, as a diff in pages."),
+            _ => {}
+        }
+    }
+    tools
+}
+
 /// The tools of a role. None is marked read-only: Codex runs such a tool without telling frag.
-pub fn tools(role: &str) -> Value {
+fn crew_tools(role: &str) -> Value {
     let tool = |name: &str, description: &str, required: &[&str], properties: Value| {
         json!({"name": name, "description": description, "inputSchema":
             {"type": "object", "additionalProperties": false, "required": required, "properties": properties}})
@@ -204,9 +259,15 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<
     ).optional()?;
     let turn = turn.context("your turn has ended, so frag did not take this call")?;
 
-    let tools = tools(&caller.role);
+    let tools = tools(caller);
     let names: Vec<&str> = tools.as_array().into_iter().flatten().filter_map(|tool| tool["name"].as_str()).collect();
     ensure!(names.contains(&name), "no tool '{name}'; yours are {}", names.join(", "));
+    let mut args = args.clone();
+    let name = if caller.solo { NAMES.iter().find(|(_, solo)| *solo == name).map_or(name, |(crew, _)| crew) } else { name };
+    if caller.solo && name == "crew_run" && let Some(args) = args.as_object_mut() {
+        ensure!(!args.contains_key("role"), "it takes only 'instruction' and 'files'");
+        args.insert("role".into(), json!(HELPER));
+    }
     let payload = json!({"tool": name, "args": args});
     let text = payload.to_string();
     ensure!(text.len() <= ARGS, "the arguments are longer than 64 KiB");
@@ -238,6 +299,8 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<
             ensure!(!asked, "you have asked already: end your turn now");
             if caller.role == COORDINATOR {
                 "The user sees the question. End your turn now; the answer is their next message."
+            } else if caller.solo {
+                "The agent you help gets the question with your result. End your turn now."
             } else {
                 "The Coordinator gets the question with your result. End your turn now."
             }
@@ -341,7 +404,7 @@ mod tests {
         }
 
         fn caller(&self, role: &str, driver: &str) -> Caller {
-            Caller { session: self.session.clone(), role: role.into(), driver: driver.into() }
+            Caller { solo: false, session: self.session.clone(), role: role.into(), driver: driver.into() }
         }
 
         /// A role in its running turn.
@@ -367,13 +430,13 @@ mod tests {
     #[test]
     fn tools_by_role() {
         let names = |role: &str| -> Vec<String> {
-            tools(role).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+            crew_tools(role).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
         };
         assert_eq!(names(COORDINATOR), ["crew_run", "crew_continue", "crew_cancel", "crew_ask", "crew_later", "crew_goal"]);
         for role in ["planner", "executor", "tester", "reviewer", "anything"] {
             assert_eq!(names(role), ["crew_report", "crew_ask", "crew_diff"]);
         }
-        for tool in [COORDINATOR, "executor"].iter().flat_map(|role| tools(role).as_array().unwrap().clone()) {
+        for tool in [COORDINATOR, "executor"].iter().flat_map(|role| crew_tools(role).as_array().unwrap().clone()) {
             // Codex runs a tool marked read-only without telling frag.
             assert!(tool.get("annotations").is_none(), "{tool}");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
@@ -493,6 +556,29 @@ mod tests {
 
         crew.turn("executor", "t4");
         assert_eq!(result("t4").open_items(), ["executor: partial"]);
+    }
+
+    #[test]
+    fn solo_has_the_same_tools_under_its_own_names() {
+        use crate::crew::def::tests::names_roles;
+        let crew = Crew::new();
+        let caller = |role: &str| Caller { solo: true, ..crew.caller(role, "driver") };
+        for (role, names) in [(COORDINATOR, vec!["helper_run", "helper_continue", "helper_cancel", "ask", "do_later", "goal"]), (HELPER, vec!["report", "ask", "changes"])] {
+            let tools = tools(&caller(role));
+            assert_eq!(tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), names);
+            assert!(names_roles(&tools.to_string()).is_none(), "{:?} in {tools}", names_roles(&tools.to_string()));
+            assert!(names.iter().all(|name| has_tool(SOLO_SERVER, name) && !has_tool(SERVER, name)));
+        }
+        let lead = caller(COORDINATOR);
+        begin_turn(&crew.store, &lead, "t1").unwrap();
+        crew.save("def_json", serde_json::to_string(&CrewDef::solo(&crate::config::Config::default()).unwrap()).unwrap());
+        crew.call(&lead, "helper_run", json!({"instruction": "look"})).unwrap();
+        assert_eq!(crew.calls("t1"), [Call::Run(job(HELPER, "look", &[]))]);
+        for (name, args) in [("crew_run", json!({"instruction": "x"})), ("helper_run", json!({"instruction": "x", "role": "y"})), ("helper_run", json!({})), ("report", json!({})), ("nothing", json!({}))] {
+            let why = crew.call(&lead, name, args).unwrap_err();
+            // What was called stands in the answer, but frag itself adds no such word.
+            assert!(names_roles(&why.replace(name, "")).is_none(), "{why}");
+        }
     }
 
     #[test]

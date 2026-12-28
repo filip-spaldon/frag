@@ -566,7 +566,7 @@ impl ClaudeDriver {
     fn report(&mut self, id: RequestId, pending: Pending, cwd: &Path, note: Option<&str>) -> Result<()> {
         if self.interrupting { return self.answer(&id, &pending, Some(STOPPED)); }
         if let Some(agent) = &pending.call.agent { self.register_agent(agent, None); }
-        if pending.call.agent.is_some() && (is_crew_tool(&pending.kind) || pending.call.name.starts_with("mcp__frag-crew__")) {
+        if pending.call.agent.is_some() && (is_crew_tool(&pending.kind) || crate::crew::calls::is_tool(&pending.call.name)) {
             self.answer(&id, &pending, Some(SUBAGENT_CREW_TOOL))?;
             self.events.push_back(DriverEvent::Refused { what: pending.what, reason: SUBAGENT_CREW_TOOL.into() });
             return Ok(());

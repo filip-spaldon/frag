@@ -13,7 +13,7 @@ use crate::crew::report::RefusedBy;
 use anyhow::{Context, anyhow};
 use serde_json::json;
 
-const STOPPED: &str = "the user stopped the crew";
+const STOPPED: &str = "the user stopped the work";
 
 /// Lets a model think in a thread of its own. The agents are read on meanwhile.
 pub(super) fn aside(think: impl FnOnce() + Send + 'static) {
@@ -170,7 +170,7 @@ impl Runner {
         // The same number again: nobody waits for the answer to the earlier request.
         if let Some(earlier) = self.take_request(role, &id) { self.withdraw(&earlier)?; }
         let Some(turn) = &self.live(role).turn else {
-            let reason = "no turn of this role runs";
+            let reason = "no turn runs that could need this";
             return self.refuse(role, &id, &request, reason, RefusedBy::Frag(reason.into()));
         };
         if turn.item != Some(Item::Own) && self.flow.stopped() {
@@ -280,7 +280,7 @@ impl Runner {
         if let OwnedKind::Edit(paths) = &request.kind {
             let named: Vec<PathBuf> = paths.iter().filter_map(|path| request.cwd.join(path).parent().map(Path::to_path_buf)).collect();
             let real: BTreeSet<String> = grants.iter().filter_map(|grant| match grant { Grant::Folder(folder) if !named.contains(folder) => Some(folder.display().to_string()), _ => None }).collect();
-            if !real.is_empty() { add(format!("A yes for this crew is for files in {}.", real.into_iter().collect::<Vec<_>>().join(", "))); }
+            if !real.is_empty() { add(format!("A yes for this {} is for files in {}.", self.def.whole(), real.into_iter().collect::<Vec<_>>().join(", "))); }
         }
         let card = self.show(role, turn, &what, &Card::Permission { what: what.clone(), request: shown, lasting, summary: None })?;
         if let OwnedKind::Command(line) = &request.kind { self.explain(card, line, &request.cwd)?; }
@@ -379,7 +379,8 @@ impl Runner {
             let (agent, grants) = (self.agent(role), grants.clone());
             self.runtime.grants.entry(role.to_owned()).or_default().entry(agent).or_default().extend(grants);
         }
-        self.end_request(role, id, answer.as_ref(), if lasting { "allowed until the crew ends" } else { "allowed once" }, &Ok(()))
+        let text = if lasting { format!("allowed until the {} ends", self.def.whole()) } else { "allowed once".into() };
+        self.end_request(role, id, answer.as_ref(), &text, &Ok(()))
     }
 
     /// What follows from a yes, once for each call.
@@ -557,7 +558,7 @@ impl Runner {
                     if self.flow.job(id).is_none() { self.drop_job(id)?; }
                 }
                 self.settle(card, Some(&decision), if yes { "go on" } else { "stop" })?;
-                if !yes { self.notice("The crew stopped after three rounds of jobs. The jobs that waited will not run.")?; }
+                if !yes { self.notice(&format!("The {} stopped after three rounds of jobs. The jobs that waited will not run.", self.def.whole()))?; }
                 Ok(())
             }
             Card::Goal { .. } => self.goal_answer(card, &decision),

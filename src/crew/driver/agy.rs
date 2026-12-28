@@ -93,12 +93,12 @@ impl AgyDriver {
         ensure!(init["protocolVersion"] == 1, "unsupported Antigravity ACP version");
 
         // Agy keeps the user's configured servers. Add the role server in this ACP session.
-        let crew = &servers.stdio(role)["frag-crew"];
+        let crew = &servers.stdio(role)[role.server()];
         let env: Vec<_> = crew["env"].as_object().into_iter().flatten()
             .map(|(name, value)| json!({"name":name, "value":value})).collect();
         let mut params = json!({
             "cwd":role.cwd, "mcpServers":[{
-                "name":"frag-crew", "command":crew["command"], "args":crew["args"], "env":env,
+                "name":role.server(), "command":crew["command"], "args":crew["args"], "env":env,
             }],
         });
         if !role.in_crew() { params["mcpServers"] = json!([]); }
@@ -215,7 +215,7 @@ impl AgyDriver {
         let input = raw_input(tool);
         let mut kind = if native_permission && valid_id { tool_kind(tool, &self.cwd) } else { OwnedKind::Unknown };
         let crew_tool = is_crew_tool(&kind)
-            || (native_permission && tool["name"] == "call_mcp_tool" && nonempty(&input["ServerName"]) == Some("frag-crew"));
+            || (native_permission && tool["name"] == "call_mcp_tool" && nonempty(&input["ServerName"]).is_some_and(crate::crew::calls::is_server));
         let cwd = field_string(input, &["Cwd", "cwd"]).map_or_else(
             || self.cwd.clone(), |cwd| self.cwd.join(cwd),
         );

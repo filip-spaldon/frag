@@ -278,7 +278,7 @@ impl Server {
         let result: std::result::Result<Value, (i64, String)> = match method {
             "initialize" => Ok(self.initialize(params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": self.caller.as_ref().map_or_else(tools, |caller| calls::tools(&caller.role)) })),
+            "tools/list" => Ok(json!({ "tools": self.caller.as_ref().map_or_else(tools, calls::tools) })),
             "tools/call" => Ok(self.call(params)),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -2676,9 +2676,9 @@ mod tests {
     fn crew_server_has_only_the_crew_tools() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fresh(dir.path(), dir.path(), Config::default());
-        let caller = calls::Caller { session: "s1".into(), role: "tester".into(), driver: "d1".into() };
+        let caller = calls::Caller { solo: false, session: "s1".into(), role: "tester".into(), driver: "d1".into() };
         s.caller = Some(caller.clone());
-        assert_eq!(listed(&s)["tools"], calls::tools("tester"));
+        assert_eq!(listed(&s)["tools"], calls::tools(&caller));
         let store = s.store().unwrap();
         store.conn.execute("INSERT INTO sessions(id,title,cwd,created_at,updated_at) VALUES('s1','t','/',0,0)", []).unwrap();
         store.conn.execute("INSERT INTO crews(session_id,name,def_json,mode,status,flow_json,recorder_json,created_at,updated_at)

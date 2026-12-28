@@ -1,11 +1,11 @@
 //! What the user tells the crew, from the inbox.
 
-use super::events::{STOP_LIMIT, still_run};
+use super::events::STOP_LIMIT;
 use super::turns::End;
 use super::*;
 use crate::crew::commands::FOR_EVERY_AGENT;
 use crate::crew::db::{Card, Command};
-use crate::crew::def::{Mode, RoleDef, role_name, valid_name};
+use crate::crew::def::{CrewDef, HELPER, Mode, RoleDef, valid_name};
 use crate::crew::driver::Applied;
 use crate::crew::flow::Input;
 use crate::crew::images;
@@ -95,11 +95,11 @@ impl Runner {
             Command::StopWithTasks { stop_tasks } => {
                 let tasks = self.running_tasks();
                 if !tasks.is_empty() && stop_tasks.is_none() {
-                    anyhow::bail!("running tasks: {}. Choose --stop-tasks or --leave-tasks", Self::task_names(&tasks));
+                    anyhow::bail!("running tasks: {}. Choose --stop-tasks or --leave-tasks", self.task_names(&tasks));
                 }
                 let (of_agy, others): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|(role, ..)| self.agent(role) == AgentKind::Agy);
                 ensure!(stop_tasks != Some(false) || of_agy.is_empty(),
-                    "Antigravity cannot leave its running commands: {}. Choose --stop-tasks", Self::task_names(&of_agy));
+                    "Antigravity cannot leave its running commands: {}. Choose --stop-tasks", self.task_names(&of_agy));
                 self.stop()?;
                 if stop_tasks != Some(true) || others.is_empty() { return self.after_commit(Self::interrupt); }
                 // Interrupting the Agy turn stops its commands. The others are known to be stopped when their agents say so.
@@ -108,16 +108,16 @@ impl Runner {
                     let left = this.stop_tasks(&others, Instant::now() + STOP_LIMIT);
                     this.interrupt()?;
                     this.end_command(command, if left.is_empty() { Ok(()) } else {
-                        Err(anyhow!("the crew stopped, but not these background tasks: {}", still_run(&left)))
+                        Err(anyhow!("the {} stopped, but not these background tasks: {}", this.def.whole(), this.still_run(&left)))
                     })
                 })
             }
             Command::Pause(true) => {
-                ensure!(self.halted.is_none(), "the crew does not run");
+                ensure!(self.halted.is_none(), "the {} does not run", self.def.whole());
                 self.pause()
             }
             Command::Pause(false) => {
-                ensure!(self.halted == Some(State::Paused), "the crew is not paused");
+                ensure!(self.halted == Some(State::Paused), "the {} is not paused", self.def.whole());
                 self.halted = None;
                 Ok(())
             }
@@ -161,16 +161,18 @@ impl Runner {
             Command::DropLater { made } => self.drop_timer(made),
             Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),
+            Command::Become { name, def } => self.turn_into(&name, *def),
             Command::Finish => {
                 let tasks = self.running_tasks();
-                ensure!(tasks.is_empty(), "running tasks: {}. Stop them before ending the crew", Self::task_names(&tasks));
+                ensure!(tasks.is_empty(), "running tasks: {}. Stop them before ending the {}", self.task_names(&tasks), self.def.whole());
                 self.runtime.timers.clear();
                 self.stop()?;
                 self.halted = Some(State::Done);
                 // What the user allowed ends with it.
                 self.runtime.grants.clear();
                 self.after_commit(|this| {
-                    this.close_all(|| End::Broken("the crew has ended".into()))?;
+                    let ended = format!("the {} has ended", this.def.whole());
+                    this.close_all(|| End::Broken(ended.clone()))?;
                     this.roles.clear();
                     Ok(())
                 })
@@ -188,16 +190,17 @@ impl Runner {
 
     /// A slash command is a turn of its own. Unlike a message it does not wait.
     fn can_run_command(&self) -> Result<()> {
-        const RESTS: &str = "a command needs a crew that rests";
-        if let Some((role, _)) = self.roles.iter().find(|(_, live)| live.turn.is_some()) { bail!("{role} works; {RESTS}"); }
+        let (whole, lead) = (self.def.whole(), self.def.lead());
+        let rests = format!("a command needs a {whole} that rests");
+        if let Some((role, _)) = self.roles.iter().find(|(_, live)| live.turn.is_some()) { bail!("{} works; {rests}", self.def.called(role)); }
         self.nobody_begins()?;
-        ensure!(!self.is_limited(COORDINATOR, self.agent_for(COORDINATOR, None)), "the quota of the Coordinator is used up; a command would have to wait for it");
+        ensure!(!self.is_limited(COORDINATOR, self.agent_for(COORDINATOR, None)), "the quota of {lead} is used up; a command would have to wait for it");
         let now = if self.halted == Some(State::Paused) { "was paused in its work" } else { "works" };
-        ensure!(self.flow.running().is_none() && self.runtime.todo.is_none() && !self.flow.goes_on(), "the crew {now}; {RESTS}");
-        ensure!(self.flow.waits().is_empty(), "a job waits for a background task or a quota; {RESTS}");
+        ensure!(self.flow.running().is_none() && self.runtime.todo.is_none() && !self.flow.goes_on(), "the {whole} {now}; {rests}");
+        ensure!(self.flow.waits().is_empty(), "a job waits for a background task or a quota; {rests}");
         let tasks: Vec<_> = self.running_tasks().into_iter().filter(|(role, ..)| role == COORDINATOR).collect();
         ensure!(tasks.is_empty() || !self.roles.get(COORDINATOR).is_some_and(|live| live.restart),
-            "the Coordinator has to start again, and that would end its background tasks: {}. Stop them first", Self::task_names(&tasks));
+            "{lead} has to start again, and that would end its background tasks: {}. Stop them first", self.task_names(&tasks));
         Ok(())
     }
 
@@ -215,10 +218,13 @@ impl Runner {
 
     /// Lets the agent of a role sum up the session it has. The others may work meanwhile.
     pub(super) fn make_room(&mut self, role: &str) -> Result<()> {
-        ensure!(self.def.roles.contains_key(role), "no role '{role}': this crew has {}", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
-        let (agent, name) = (self.def.roles[role].agent, role_name(role));
-        ensure!(self.halted != Some(State::Paused), "the crew is paused; let it go on first");
-        ensure!(self.halted.is_none(), "the crew has ended");
+        if !self.def.roles.contains_key(role) {
+            if self.def.solo { bail!("'{role}' is not here: there is {} and the helper", self.def.lead()); }
+            bail!("no role '{role}': this crew has {}", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
+        }
+        let (agent, name, whole) = (self.def.roles[role].agent, self.def.title(role), self.def.whole());
+        ensure!(self.halted != Some(State::Paused), "the {whole} is paused; let it go on first");
+        ensure!(self.halted.is_none(), "the {whole} has ended");
         let live = self.live(role);
         ensure!(live.turn.is_none() && !live.speaks_first(), "{name} works; it can make room once it rests");
         // Its process cannot stay: it has to start again, or it is that of another agent for one job.
@@ -228,8 +234,8 @@ impl Runner {
         ensure!(self.has_worked(role)?, "{name} has not worked yet, so its context is empty");
         // A start can take half a minute, in which nobody would answer the requests of those who work.
         if ends || self.live(role).process.is_none() {
-            let other = self.roles.iter().find(|(_, live)| live.turn.is_some() || live.speaks_first()).map(|(other, _)| role_name(other));
-            if let Some(other) = other { bail!("{other} works, and the agent of {name} has to start first; it can make room once the crew rests"); }
+            let other = self.roles.iter().find(|(_, live)| live.turn.is_some() || live.speaks_first()).map(|(other, _)| self.def.title(other));
+            if let Some(other) = other { bail!("{other} works, and the agent of {name} has to start first; it can make room once the {whole} rests"); }
         }
         self.begin(role, Todo::room())
     }
@@ -237,7 +243,8 @@ impl Runner {
     /// An agent can begin a turn by itself at any time, and frag has not looked at it yet.
     fn nobody_begins(&self) -> Result<()> {
         let Some((role, _)) = self.roles.iter().find(|(_, live)| live.begins()) else { return Ok(()) };
-        bail!("{} is working; a command needs a crew that rests", if role == COORDINATOR { "the Coordinator" } else { role })
+        let who = if role == COORDINATOR { self.def.lead() } else { self.def.called(role) };
+        bail!("{who} is working; a command needs a {} that rests", self.def.whole())
     }
 
     /// Only the agent knows its commands. What the user named with `@` stands behind the arguments: the command has to come first.
@@ -321,13 +328,14 @@ impl Runner {
             if applied == Applied::Cut { cut.push(role.clone()); } else if applied != Applied::Now && live.turn.is_some() { later.push(role.clone()); }
         }
         if !later.is_empty() {
-            let text = format!("{} keeps the old limits of its process until its next turn. frag asks by the new mode already.", later.join(", "));
+            let text = format!("{} keeps the old limits of its process until its next turn. frag asks by the new mode already.",
+                later.iter().map(|role| self.def.called_first(role)).collect::<Vec<_>>().join(", "));
             self.event(Entry::new(Kind::Notice, &text))?;
         }
         for role in cut {
-            self.event(Entry::new(Kind::Notice, &format!("{role} did not take the new mode, so frag ended its process. Its work goes on in a new one.")).role(&role))?;
+            self.event(Entry::new(Kind::Notice, &format!("{} did not take the new mode, so frag ended its process. Its work goes on in a new one.", self.def.called_first(&role))).role(&role))?;
             self.close(&role)?;
-            self.end_turn(&role, End::Later("The mode of the crew changed.".into()))?;
+            self.end_turn(&role, End::Later("The mode changed.".into()))?;
         }
         Ok(())
     }
@@ -358,7 +366,7 @@ impl Runner {
         self.runtime.next_roles.insert(name.into(), role);
         let tasks: Vec<_> = self.running_tasks().into_iter().filter(|task| task.0 == name).collect();
         if !tasks.is_empty() {
-            let text = format!("{name} changes once its background tasks have ended: {}. Stop them or wait.", Self::task_names(&tasks));
+            let text = format!("{} changes once its background tasks have ended: {}. Stop them or wait.", self.def.called_first(name), self.task_names(&tasks));
             self.event(Entry::new(Kind::Notice, &text).role(name))?;
         }
         Ok(())
@@ -378,7 +386,7 @@ impl Runner {
         if let Err(error) = self.change_role(&name, role) {
             if is_lost(&error) { return Err(error); }
             self.runtime.next_roles.remove(&name);
-            self.event(Entry::new(Kind::Error, &format!("{name} stays as it is: {error:#}")).role(&name))?;
+            self.event(Entry::new(Kind::Error, &format!("{} stays as it is: {error:#}", self.def.called_first(&name))).role(&name))?;
         }
         Ok(true)
     }
@@ -423,7 +431,53 @@ impl Runner {
         // Its commands are other ones, which it tells once it runs.
         self.after_commit(|this| match this.wake() {
             Err(error) if !is_lost(&error) => this.atomic(|this| {
-                this.event(Entry::new(Kind::Error, &format!("the new agent of the Coordinator did not start: {error:#}")).role(COORDINATOR)).map(drop)
+                let who = if this.def.solo { this.def.lead() } else { "the new agent of the Coordinator".into() };
+                this.event(Entry::new(Kind::Error, &format!("{who} did not start: {error:#}")).role(COORDINATOR)).map(drop)
+            }),
+            woken => woken,
+        })
+    }
+
+    /// Makes Solo of a crew or a crew of Solo. The one the user talks to goes on with its session, the others begin anew.
+    fn turn_into(&mut self, name: &str, def: CrewDef) -> Result<()> {
+        def.validate()?;
+        ensure!(def.solo || crate::config::crews_on(&self.paths)?, crate::config::CREWS_OFF);
+        ensure!(self.halted != Some(State::Paused), "the {} is paused; let it go on first", self.def.whole());
+        self.can_run_command()?;
+        ensure!(self.flow.open().next().is_none(), "a job still waits; let it end or stop it first");
+        let tasks = self.running_tasks();
+        ensure!(tasks.is_empty(), "running tasks: {}. Stop them first", self.task_names(&tasks));
+        let (old, new) = (self.def.roles[COORDINATOR].clone(), def.roles[COORDINATOR].clone());
+        if old.agent != new.agent { self.locks[1] = ActiveSessionLock::try_acquire_agent(&self.paths, &self.session, new.agent)?; }
+        let roles: BTreeSet<String> = self.def.roles.keys().chain(self.roles.keys()).chain(def.roles.keys()).cloned().collect();
+        for role in &roles {
+            self.close(role)?;
+            self.lift_all(role)?;
+            if role != COORDINATOR || old.agent != new.agent {
+                db::set_native(&self.store.conn, &self.session, role, None)?;
+                self.runtime.contexts.remove(role);
+            }
+        }
+        if old.model != new.model && let Some(context) = self.runtime.contexts.get_mut(COORDINATOR) { context.size = None; }
+        self.roles.retain(|role, _| role == COORDINATOR);
+        self.live(COORDINATOR).hits.clear();
+        self.runtime.grants.clear();
+        self.runtime.next_roles.clear();
+        self.runtime.off_roles.clear();
+        self.def = def;
+        self.flow.set_after_changes(after_changes(&self.def));
+        db::set_name(&self.store.conn, &self.session, name)?;
+        let text = if self.def.solo {
+            let helper = self.def.roles.get(HELPER).map_or("another agent", |helper| helper.agent.name());
+            format!("From here on this is Solo: {} does the work, with {helper} as its helper.", self.def.lead())
+        } else {
+            format!("From here on the crew {name} works in this session: {}.", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "))
+        };
+        self.notice(&text)?;
+        if self.halted == Some(State::Done) { return Ok(()); }
+        self.after_commit(|this| match this.wake() {
+            Err(error) if !is_lost(&error) => this.atomic(|this| {
+                this.event(Entry::new(Kind::Error, &format!("{} did not start: {error:#}", this.def.lead_first())).role(COORDINATOR)).map(drop)
             }),
             woken => woken,
         })

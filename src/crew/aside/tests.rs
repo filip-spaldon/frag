@@ -53,7 +53,7 @@ fn old_database_queue_read_policy_and_resume() -> Result<()> {
     agents.turn("btw", [done("third")]);
     work(&store, &paths, id, Duration::ZERO, |role| agents.start(role))?;
     let sent = agents.sent("btw");
-    assert!(sent[0].contains("original goal") && sent[0].contains("checking store") && sent[0].contains("<frag-crew>"));
+    assert!(sent[0].contains("original goal") && sent[0].contains("checking store") && sent[0].contains("<frag-note>"));
     assert!(!sent[0].contains("XYZ-123"));
     assert!(!sent[1].contains("original goal"));
     assert!(sent[1].contains("Paths the user named") && sent[1].contains("/store.js"));

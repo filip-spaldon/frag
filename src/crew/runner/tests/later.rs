@@ -257,7 +257,7 @@ fn a_timer_is_taken_back_only_if_it_is_still_the_same() {
 #[test]
 fn all_roles_make_room_one_after_another() {
     let mut crew = Crew::new();
-    assert!(crew.refused(Command::MakeRoomAll).contains("no role has worked yet"));
+    assert!(crew.refused(Command::MakeRoomAll).contains("nobody has worked yet"));
     crew.agents.turn(COORDINATOR, [give("executor", "add the function")]);
     crew.agents.turn("executor", [report("done", "Added."), done("")]);
     crew.agents.turn(COORDINATOR, [done("It is there.")]);

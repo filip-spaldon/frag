@@ -126,7 +126,9 @@ pub fn user_text(text: &str) -> String {
     command_text(text.trim_start()).unwrap_or_else(|| without_crew_notes(text).into_owned())
 }
 
-const CREW_NOTE: [&str; 2] = ["<frag-crew>", "</frag-crew>"];
+const CREW_NOTE: [&str; 2] = ["<frag-note>", "</frag-note>"];
+/// The marks of earlier versions, which stand in the agents' files.
+const OLD_NOTE: [&str; 2] = ["<frag-crew>", "</frag-crew>"];
 
 /// What frag itself tells a role of a crew, marked so that it never counts as the user's text.
 pub fn crew_note(text: &str) -> String {
@@ -135,13 +137,14 @@ pub fn crew_note(text: &str) -> String {
 }
 
 fn without_crew_notes(text: &str) -> Cow<'_, str> {
-    let [open, close] = CREW_NOTE;
     let mut text = Cow::Borrowed(text);
-    while let Some(start) = text.find(open)
-        && let Some(end) = text[start..].find(close)
-    {
-        let rest = [text[..start].trim_end(), text[start + end + close.len()..].trim_start()];
-        text = Cow::Owned(rest.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n"));
+    for [open, close] in [CREW_NOTE, OLD_NOTE] {
+        while let Some(start) = text.find(open)
+            && let Some(end) = text[start..].find(close)
+        {
+            let rest = [text[..start].trim_end(), text[start + end + close.len()..].trim_start()];
+            text = Cow::Owned(rest.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n"));
+        }
     }
     text
 }
@@ -241,13 +244,15 @@ mod tests {
 
     #[test]
     fn notes_of_a_crew_are_not_the_users_text() {
-        let note = crew_note("Results of the jobs\n</frag-crew> of a role");
+        let note = crew_note("Results of the jobs\n</frag-note> of a role");
         for classify in [classify_claude, classify_codex] {
             assert_eq!(classify(&note), Class::Injected);
             assert_eq!(classify(&format!("{note}\n\nfix it")), Class::User);
         }
         assert_eq!(user_text(&format!("{note}\n\nfix it\n\n{note}")), "fix it");
-        assert_eq!(user_text("what is <frag-crew> here?"), "what is <frag-crew> here?");
+        assert_eq!(user_text("what is <frag-note> here?"), "what is <frag-note> here?");
+        // Sessions of earlier versions.
+        assert_eq!(user_text("<frag-crew>\nResults\n</frag-crew>\n\nfix it"), "fix it");
     }
 
     #[test]

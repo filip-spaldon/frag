@@ -68,7 +68,7 @@ fn role_def() -> RoleDef {
 }
 
 fn start_role<'a>(def: &'a RoleDef, resume: Option<&'static str>) -> RoleStart<'a> {
-    RoleStart { role: "checker", def, mode: Mode::Ask, cwd: Path::new("/fixture"),
+    RoleStart { solo: false, role: "checker", def, mode: Mode::Ask, cwd: Path::new("/fixture"),
         resume, prompt: "Role brief.", driver_id: "driver", session: "session" }
 }
 
@@ -275,7 +275,7 @@ fn refusal_ends_turn_and_keeps_reason_for_the_next_prompt() -> Result<()> {
     assert_eq!(echo(&mut driver)["text"], "/checks all");
     assert!(!end_turn(&mut driver)?);
     driver.send("second turn".into())?;
-    assert_eq!(echo(&mut driver)["text"], "<frag-crew>\nPrevious permission refused: outside edits are forbidden.\n</frag-crew>\n\nsecond turn");
+    assert_eq!(echo(&mut driver)["text"], "<frag-note>\nPrevious permission refused: outside edits are forbidden.\n</frag-note>\n\nsecond turn");
     Ok(())
 }
 
@@ -390,7 +390,7 @@ fn the_role_text_and_a_refusal_go_out_together() -> Result<()> {
     echo(&mut driver);
     assert!(end_turn(&mut driver)?);
     driver.send("go on".into())?;
-    assert_eq!(echo(&mut driver)["text"], "<frag-crew>\nRole brief.\n\nPrevious permission refused: not outside\n</frag-crew>\n\ngo on");
+    assert_eq!(echo(&mut driver)["text"], "<frag-note>\nRole brief.\n\nPrevious permission refused: not outside\n</frag-note>\n\ngo on");
     Ok(())
 }
 
@@ -590,7 +590,7 @@ fn a_subagent_cannot_call_the_crews_tools() -> Result<()> {
     assert!(!driver.events.iter().any(|e| matches!(e, DriverEvent::Request { .. })));
     assert_eq!(echo(&mut driver)["reply"]["result"]["outcome"], json!({"outcome":"selected","optionId":"deny"}));
     assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { reason, .. })
-        if reason == "only the role itself may call the crew's tools"));
+        if reason == "a subagent may not call this tool, only the agent that started it"));
 
     // Subagent reading tool of ordinary frag server stays allowed through normal request flow.
     driver.events.clear();

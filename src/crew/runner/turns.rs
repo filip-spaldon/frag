@@ -269,7 +269,7 @@ impl Runner {
         let tasks: Vec<_> = self.running_tasks().into_iter().filter(|task| task.0 == role).collect();
         let with = if other_agent { format!(" with {}", self.agent_for(role, job).name()) } else { String::new() };
         let (task, stop) = if tasks.len() == 1 { ("this background task", "Stop it or wait.") } else { ("these background tasks", "Stop them or wait.") };
-        let text = format!("{role} has to start again{with}, but that would end {task}: {}. {stop}", Self::task_names(&tasks));
+        let text = format!("{} has to start again{with}, but that would end {task}: {}. {stop}", self.def.called_first(role), self.task_names(&tasks));
         self.event(Entry::new(Kind::Notice, &text).role(role).job(job))?;
         Ok(true)
     }
@@ -293,7 +293,7 @@ impl Runner {
                 let message = messages.iter().map(|event| event.text.as_str()).collect::<Vec<_>>().join("\n\n");
                 let mut waiting = self.flow.open().peekable();
                 if waiting.peek().is_some() {
-                    notes.push_str("\nThese jobs wait. They go on only after crew_run or crew_continue:\n");
+                    let _ = writeln!(notes, "\nThese jobs wait. They go on only after {} or {}:", self.def.tool("crew_run"), self.def.tool("crew_continue"));
                     for (id, job) in waiting {
                         let _ = writeln!(notes, "- {id} {}: {}", job.role, report::clip(&report::flat(&job.instruction), WAITING));
                     }
@@ -307,7 +307,7 @@ impl Runner {
                 if let Some(goal) = self.runtime.goal.as_mut().filter(|goal| !goal.held) {
                     goal.told();
                     notes.push('\n');
-                    notes.push_str(&prompts::goal(&goal.text, messages.is_empty().then_some(goal.rounds)));
+                    notes.push_str(&prompts::goal(&self.def, &goal.text, messages.is_empty().then_some(goal.rounds)));
                 }
                 let numbers: Vec<String> = messages.iter().flat_map(db::image_numbers).map(crate::crew::images::mark).collect();
                 if !numbers.is_empty() { let _ = write!(notes, "\nThe attached images are, in this order: {}.", numbers.join(", ")); }
@@ -339,7 +339,7 @@ impl Runner {
                 for notice in self.flow.take_notices() { let _ = writeln!(text, "{notice}"); }
                 if let Some(goal) = self.runtime.goal.as_mut().filter(|goal| !goal.held) {
                     goal.told();
-                    let _ = writeln!(text, "The user's goal still counts: {}\nCall crew_goal once it is met.", report::clip(&report::flat(&goal.text), 1_000));
+                    let _ = writeln!(text, "The user's goal still counts: {}\nCall {} once it is met.", report::clip(&report::flat(&goal.text), 1_000), self.def.tool("crew_goal"));
                 }
                 let _ = write!(text, "The user's message was:\n{message}\n\nAnswer it once, in its language, and say what is left open. \
                     Do not retell the results. If more work is needed, give jobs instead of an answer.");
@@ -350,6 +350,7 @@ impl Runner {
         let open = self.runtime.coordinator.coordinator_items();
         if !open.is_empty() {
             todo.info["bare"] = json!(todo.text.len());
+            let open: Vec<String> = open.iter().map(|item| self.def.item(item)).collect();
             let note = format!("Your own open items:\n- {}", open.join("\n- "));
             let _ = write!(todo.text, "\n\n{}", noise::crew_note(&note));
         }
@@ -383,7 +384,7 @@ impl Runner {
         let message = db::message(&self.store.conn, &self.session, Some(id))?;
         let ended: Vec<&str> = self.flow.ended_tasks(id).iter().filter_map(|task| Some(task.split_once(':')?.1)).collect();
         let outside = db::written_outside(&self.store.conn, &self.session)?;
-        let mut input = prompts::job_input(&self.def.roles[&job.role], &message, job, &outside);
+        let mut input = prompts::job_input(&self.def, &message, job, &outside);
         let named = self.named(self.agent_for(&job.role, Some(id)), &format!("{message}\n{}", job.instruction));
         if let Some(named) = named { let _ = write!(input, "\n\n{named}"); }
         if let Some(report) = self.runtime.job_quota.get(&id).and_then(|choice| choice.provisional.as_ref()) {
@@ -473,7 +474,7 @@ impl Runner {
 
     fn send(&mut self, role: &str) -> Result<()> {
         let writable = if self.agent(role) == AgentKind::Codex && self.def.mode == Mode::Auto && self.def.roles[role].access != Access::Read { self.own_trees() } else { Vec::new() };
-        let Some(Live { process: Some(process), turn: Some(turn), task_wakeup, .. }) = self.roles.get_mut(role) else { bail!("the agent of {role} does not run") };
+        let Some(Live { process: Some(process), turn: Some(turn), task_wakeup, .. }) = self.roles.get_mut(role) else { bail!("the agent for this turn does not run") };
         *task_wakeup = None;
         process.unused = false;
         let todo = &turn.todo;
@@ -482,13 +483,13 @@ impl Runner {
             return process.driver.run_command(command["name"].as_str().unwrap_or_default(), command["args"].as_str().unwrap_or_default());
         }
         let text = match &todo.why {
-            Some(why) => noise::crew_note(&format!("{why} Look at what is already done, then finish it. frag did not carry out the crew \
-                tools you called in a turn that was interrupted. This is what you were given:\n\n{}", todo.text)),
+            Some(why) => noise::crew_note(&format!("{why} Look at what is already done, then finish it. frag did not carry out those of its \
+                tools that you called in a turn that was interrupted. This is what you were given:\n\n{}", todo.text)),
             None => todo.text.clone(),
         };
         let later: Vec<&str> = todo.info["later"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let text = if later.is_empty() { text } else {
-            let note = format!("What you gave to crew_later before is in the queue. Do not do it now, and do not give it again:\n- {}", later.join("\n- "));
+            let note = format!("What you gave to {} before is in the queue. Do not do it now, and do not give it again:\n- {}", self.def.tool("crew_later"), later.join("\n- "));
             format!("{text}\n\n{}", noise::crew_note(&note))
         };
         process.driver.send(TurnInput { text: prefaced(self.runtime.prefaces.get(role), text), images: todo.images.clone(), writable })?;
@@ -533,7 +534,7 @@ impl Runner {
         let live = self.live(role);
         if live.turn.as_ref().is_some_and(|turn| turn.item == Some(Item::Own)) { return Ok(()); }
         let driver = live.process.as_ref().context("the agent does not run")?.id.clone();
-        calls::begin_turn(&self.store, &Caller { session: self.session.clone(), role: role.into(), driver }, &id.to_string())
+        calls::begin_turn(&self.store, &Caller { solo: self.def.solo, session: self.session.clone(), role: role.into(), driver }, &id.to_string())
     }
 
     /// Starts the agent of a role, if it does not run, with the native session it had.
@@ -555,14 +556,14 @@ impl Runner {
         }
         let prompt = prompts::prompt(&self.def, role, &def);
         let start = |resume: Option<&str>| (self.start)(RoleStart { role, def: &def, mode: self.def.mode, cwd: self.recorder.cwd(), resume,
-            prompt: &prompt, driver_id: &id, session: &self.session });
+            prompt: &prompt, driver_id: &id, session: &self.session, solo: self.def.solo });
         let old = match alternate_job {
             Some(job) => self.runtime.job_quota[&job].native.clone(),
             None => db::native(&self.store.conn, &self.session, role)?,
         };
         let resumed = match old.as_deref().map(|old| start(Some(old))) {
             Some(Err(error)) => {
-                let text = format!("{role} could not go on with its session, so it starts a new one: {error:#}");
+                let text = format!("{} could not go on with its session, so it starts a new one: {error:#}", self.def.called_first(role));
                 self.event(Entry::new(Kind::Notice, &text).role(role))?;
                 None
             }
@@ -801,7 +802,7 @@ impl Runner {
         let mut kind = if stopped || failed || turn.todo.info["task_wakeup"] == true { Kind::Said } else { Kind::Answer };
         if let End::Broken(reason) = &end {
             kind = Kind::Said;
-            self.event(Entry::new(Kind::Error, &format!("The Coordinator broke off: {reason}")).role(COORDINATOR).parent(turn.id))?;
+            self.event(Entry::new(Kind::Error, &format!("{} broke off: {reason}", self.def.lead_first())).role(COORDINATOR).parent(turn.id))?;
             if !unheard { self.flow.apply(Input::Notice(format!("Your last turn broke off: {failure}")))?; }
         } else if !stopped && !failed {
             for (_, call) in calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())? {
@@ -839,10 +840,10 @@ impl Runner {
         let retry = unheard && db::waiting_messages(&self.store.conn, &self.session)?.first()
             .is_some_and(|next| batch_len(Some(&turn.todo), std::slice::from_ref(next)) == 0);
         if retry {
-            let text = "The crew paused because the Coordinator failed before starting. Resume to retry this turn before the queued messages.";
-            self.event(Entry::new(Kind::Notice, text).parent(turn.id))?;
+            let text = format!("The {} paused because {} failed before starting. Resume to retry this turn before the queued messages.", self.def.whole(), self.def.lead());
+            self.event(Entry::new(Kind::Notice, &text).parent(turn.id))?;
         } else if unheard {
-            self.event(Entry::new(Kind::Notice, "The Coordinator did nothing in this turn. What it was given goes along with your next message.").parent(turn.id))?;
+            self.event(Entry::new(Kind::Notice, &format!("{} did nothing in this turn. What it was given goes along with your next message.", self.def.lead_first())).parent(turn.id))?;
             self.flow.apply(Input::Notice(format!("Your last turn failed before you did anything: {failure}. What it was about comes first here, as you may not have got it. Do it now, unless a later message says otherwise.")))?;
             self.runtime.unheard = Some(turn.todo.clone());
         }
@@ -861,7 +862,7 @@ impl Runner {
         if turn.last_words() != turn.failure {
             self.say(COORDINATOR, &turn, kind)?;
         } else if kind == Kind::Answer && turn.failure.is_empty() {
-            self.event(Entry::new(Kind::Notice, "The Coordinator ended without an answer.").parent(turn.id))?;
+            self.event(Entry::new(Kind::Notice, &format!("{} ended without an answer.", self.def.lead_first())).parent(turn.id))?;
         }
         if retry {
             // Keep the flow slot and the exact input. Rebuilding it from the queued suffix would retry in a loop.

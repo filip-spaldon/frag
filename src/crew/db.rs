@@ -426,7 +426,9 @@ pub fn open_turns(conn: &Connection, session: &str) -> Result<Vec<Event>> {
 /// Writes down that a turn, and what comes of it, is also about this message: the text of the turn for whoever has to go on
 /// with it (`given`) and its images, the message for its job and for the jobs the Coordinator still gives.
 pub(super) fn add_message(conn: &Connection, session: &str, turn: i64, job: Option<JobId>, given: &str, text: &str, images: &[PathBuf]) -> Result<()> {
-    conn.execute("UPDATE crew_events SET text=text||char(10,10)||?2 WHERE id=?1", params![turn, given])?;
+    let (mut now, bare): (String, Option<i64>) = conn.query_row("SELECT text,json_extract(payload_json,'$.bare') FROM crew_events WHERE id=?1", [turn], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let bare = insert(&mut now, bare.map(usize::try_from).transpose()?, given).map(i64::try_from).transpose()?;
+    conn.execute("UPDATE crew_events SET text=?2,payload_json=CASE WHEN ?3 IS NULL THEN payload_json ELSE json_set(payload_json,'$.bare',?3) END WHERE id=?1", params![turn, now, bare])?;
     for image in images {
         conn.execute("UPDATE crew_events SET payload_json=json_insert(payload_json,'$.images[#]',?2) WHERE id=?1", params![turn, image.to_string_lossy()])?;
     }
@@ -435,6 +437,13 @@ pub(super) fn add_message(conn: &Connection, session: &str, turn: i64, job: Opti
             OR id=(SELECT MAX(id) FROM crew_events WHERE session_id=?1 AND kind='turn' AND json_extract(payload_json,'$.takes')))",
         params![session, turn, job, text])?;
     Ok(())
+}
+
+/// Adds to the text of a turn, before the open items that begin at `bare`, and says where these begin now.
+pub(super) fn insert(text: &mut String, bare: Option<usize>, given: &str) -> Option<usize> {
+    let more = format!("\n\n{given}");
+    text.insert_str(bare.unwrap_or(text.len()), &more);
+    bare.map(|bare| bare + more.len())
 }
 
 /// The user's messages that no turn has taken and Stop has not dropped.

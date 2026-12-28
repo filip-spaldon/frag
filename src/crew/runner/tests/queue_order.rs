@@ -376,7 +376,7 @@ fn a_part_that_was_split_off_does_not_open_an_ended_crew() {
 fn a_part_that_is_split_off_twice_waits_once() {
     let mut c = Crew::new();
     let later = || Step::Call("crew_later", json!({"task":"docs"}));
-    c.agents.turn(COORDINATOR, [later(), Step::Event(DriverEvent::RateLimited { resets_at: None }), done("")]);
+    c.agents.turn(COORDINATOR, [later(), later(), Step::Event(DriverEvent::RateLimited { resets_at: None }), done("")]);
     c.say("work and docs");
     let request = c.cards()[0].0;
     c.agents.turn(COORDINATOR, [later(), done("one")]);
@@ -516,4 +516,67 @@ sys.stdin.read()
     assert!(driver.add(&"second".into()).unwrap());
     let added = (0..5).find_map(|_| if let DriverEvent::Added(has) = wire_event(driver.as_mut()) { Some(has) } else { None });
     assert_eq!(added, Some(true));
+}
+
+#[test]
+fn what_was_added_outlives_a_restart_and_another_try() {
+    let fail = || Step::Event(DriverEvent::Exited { code: Some(1), error: None });
+    let (mut c, gate) = (Crew::new(), Gate::default());
+    c.agents.turn(COORDINATOR, [fail()]);
+    c.say("first task");
+    c.agents.turn(COORDINATOR, [gate.step(), Step::Wait]);
+    c.say("continue");
+    model(&mut c, "WORK");
+    c.agents.world().adds = Some(true);
+    c.say("new detail");
+    let event = db::open_turns(&c.store.conn, &c.session).unwrap().remove(0);
+    let bare = event.payload["bare"].as_u64().unwrap() as usize;
+    assert!(event.text[..bare].ends_with("new detail") && event.text[bare..].contains("Your own open items"), "{}", event.text);
+}
+
+#[test]
+fn a_correction_of_what_the_coordinator_gets_next_goes_there_too() {
+    let (mut c, gate) = busy(done("one"));
+    model(&mut c, "WORK");
+    c.agents.world().adds = Some(false);
+    c.say("set color red");
+    c.agents.world().adds = Some(true);
+    c.say("no, green");
+    c.agents.turn(COORDINATOR, [Step::Wait]);
+    gate.open();
+    c.run();
+    assert_eq!(c.agents.world().added.len(), 1, "only the first was tried");
+    let sent = c.agents.sent(COORDINATOR);
+    assert!(sent[1].find("set color red").unwrap() < sent[1].find("no, green").unwrap());
+}
+
+#[test]
+fn the_model_knows_the_work_that_is_about_to_begin() {
+    let (mut c, gate) = busy(done("one"));
+    c.tell(next("third"));
+    let answer = pending(&mut c, "NEXT");
+    gate.open();
+    c.run();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    c.runner.as_mut().unwrap().explain = Arc::new(move |prompt, _| { seen.lock().unwrap().push(prompt.to_owned()); Ok("WORK".into()) });
+    c.agents.turn(COORDINATOR, [Step::Wait]);
+    c.agents.world().adds = Some(true);
+    c.say("add a search bar");
+    c.say("limit search to titles");
+    answer();
+    c.run();
+    let asked = asked.lock().unwrap();
+    assert!(asked.last().unwrap().contains(r#""task":"add a search bar""#), "{asked:?}");
+    assert_eq!(waiting(&c), ["third", "unrelated"]);
+}
+
+#[test]
+fn stop_keeps_the_order_of_what_nobody_got() {
+    let (mut c, _gate) = busy(done("one"));
+    model(&mut c, "invalid");
+    c.say("to the coordinator");
+    let _answer = pending(&mut c, "WORK");
+    c.tell(Command::Stop);
+    assert_eq!((waiting(&c), queue(&c).held), (vec!["to the coordinator".into(), "unrelated".into()], Some(Held::Stopped)));
 }

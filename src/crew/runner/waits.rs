@@ -279,8 +279,9 @@ impl Runner {
             self.flow.apply(Input::Notice(format!("The user stopped the crew. These jobs did not end:\n- {jobs}")))?;
         }
         self.halted = None;
-        for (text, at, info) in from_queue.into_iter().rev() { self.runtime.queue.back(&text, at, info); }
         self.runtime.queue.stop();
+        for (text, at, info) in from_queue.into_iter().rev() { self.runtime.queue.back(&text, at, info); }
+        self.runtime.queue.hold(Held::Stopped);
         self.stop_further()?;
         self.end_requests()
     }

@@ -66,7 +66,10 @@ impl Runner {
             Some(Some(id)) => self.flow.job(id).map_or_else(String::new, |job| format!("{}: {}", job.role, if job.instruction.is_empty() { "checks the changes" } else { &job.instruction })),
             _ => "the Coordinator works on it itself".into(),
         };
-        let work = Work { task: part(&db::message(&self.store.conn, &self.session, None)?), now: part(&now),
+        // What the Coordinator gets next belongs to this work, and is all of it when nothing runs yet.
+        let mut task_now: Vec<String> = db::waiting_messages(&self.store.conn, &self.session)?.into_iter().map(|event| event.text).collect();
+        if task_now.is_empty() || self.flow.running().is_some() { task_now.insert(0, db::message(&self.store.conn, &self.session, None)?); }
+        let work = Work { task: part(&task_now.join("\n\n")), now: part(&now),
             waiting: self.runtime.queue.tasks.iter().map(|task| report::clip(&part(&task.text), 300)).collect() };
         let (judging, think) = queue::judge(&self.explain, task.id, &work, &part(&task.text));
         self.judging.push(judging);
@@ -125,7 +128,9 @@ impl Runner {
     fn goes_to_work(&mut self, at: usize) -> Result<()> {
         // The crew works on something else by now.
         let same = self.runtime.queue.arrived[at].work == Some(self.runtime.queue.work);
-        let Some(role) = self.takes_more().filter(|_| same) else { return self.goes_to_coordinator(at) };
+        // It may correct one that the Coordinator gets only with its next turn.
+        let first = db::waiting_messages(&self.store.conn, &self.session)?.is_empty();
+        let Some(role) = self.takes_more().filter(|_| same && first) else { return self.goes_to_coordinator(at) };
         self.renew_goal();
         let task = &self.runtime.queue.arrived[at].task;
         let mut note = String::from(if role == COORDINATOR {
@@ -175,9 +180,8 @@ impl Runner {
         self.event(Entry::new(Kind::User, &task.text).with(task.info))?;
         if let Some(turn) = &mut self.live(role).turn {
             // Whoever goes on with this turn has to know it too. The open items stay at the end.
-            let end = turn.todo.info["bare"].as_u64().map_or(turn.todo.text.len(), |bare| bare as usize);
-            turn.todo.text.insert_str(end, &format!("\n\n{given}"));
-            if !turn.todo.info["bare"].is_null() { turn.todo.info["bare"] = json!(end + 2 + given.len()); }
+            let bare = turn.todo.info["bare"].as_u64().map(|bare| bare as usize);
+            if let Some(bare) = db::insert(&mut turn.todo.text, bare, &given) { turn.todo.info["bare"] = json!(bare); }
             turn.todo.images.extend(images.iter().cloned());
             if let Some(message) = turn.todo.info["message"].as_str() { turn.todo.info["message"] = json!(format!("{message}\n\n{}", task.text)); }
             let (turn, job) = (turn.id, turn.todo.job);

@@ -158,10 +158,21 @@ fn sign_in(binary: &str, agent: AgentKind, why: String) -> String {
     let mut command = Command::new(binary);
     command.args(words);
     if agent == AgentKind::Agy { crate::launch::agy_sign_in(&mut command); }
-    match QueryChild::output(&mut command, &[], Instant::now() + Duration::from_secs(10)).ok().and_then(|output| output.status.code()) {
-        Some(1) => format!("not signed in (run `{}`)", agent.sign_in()),
+    let Ok(output) = QueryChild::output(&mut command, &[], Instant::now() + Duration::from_secs(10)) else { return why };
+    let said = [output.stdout, output.stderr].map(|bytes| String::from_utf8_lossy(&bytes).to_lowercase()).concat();
+    match output.status.code() {
+        Some(1) if says_signed_out(agent, &said) => format!("not signed in (run `{}`)", agent.sign_in()),
         Some(0) if signed_out(&why) => "no limits without a subscription".into(),
         _ => why,
+    }
+}
+
+/// An agent ends with the same code when something else is wrong, as a config it cannot read.
+fn says_signed_out(agent: AgentKind, said: &str) -> bool {
+    match agent {
+        AgentKind::Claude => said.split_whitespace().collect::<String>().contains("\"loggedin\":false"),
+        AgentKind::Codex => said.contains("not logged in"),
+        AgentKind::Agy => said.contains("not signed in"),
     }
 }
 
@@ -1198,6 +1209,23 @@ printf '\nGemini Models\tFive Hour Limit Remaining\t50%%\t2026-12-22T03:54:36Z\n
         let quota = fetch_agy_live(&paths, &cfg);
         assert_eq!(quota.status.as_deref(), Some("not signed in (run `agy`)"));
         assert!(quota.limits.is_empty());
+    }
+
+    #[test]
+    fn an_agent_is_signed_out_only_when_it_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("agent");
+        let asked = |agent, said: &str, code: i32, why: &str| {
+            fs::write(&program, format!("#!/bin/sh\necho '{said}' >&2\nexit {code}\n")).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            sign_in(program.to_str().unwrap(), agent, why.into())
+        };
+        for (agent, said) in [(AgentKind::Claude, "{\n  \"loggedIn\": false\n}"), (AgentKind::Codex, "Not logged in"), (AgentKind::Agy, "Error: not signed in; run agy login")] {
+            assert!(signed_out(&asked(agent, said, 1, "HTTP 401")), "{agent:?}");
+            assert_eq!(asked(agent, "Error loading configuration: no such folder", 1, "HTTP 401"), "HTTP 401", "{agent:?}: something else is wrong");
+        }
+        assert_eq!(asked(AgentKind::Claude, "{\"loggedIn\": true}", 0, "not signed in"), "no limits without a subscription");
     }
 
     #[test]

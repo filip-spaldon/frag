@@ -162,6 +162,13 @@ pub fn solos(conn: &Connection) -> Result<HashSet<String>> {
     Ok(query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The sessions that have been a crew and Solo.
+pub fn turned(conn: &Connection) -> Result<HashSet<String>> {
+    let text = super::view::TURNED;
+    let mut query = conn.prepare_cached("SELECT DISTINCT session_id FROM crew_events WHERE kind='notice' AND role IS NULL AND (text GLOB ?1 OR text GLOB ?2)")?;
+    Ok(query.query_map([format!("{text} this is Solo: *"), format!("{text} the crew * works in this session: *")], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The definition alone, for one who only shows it.
 pub fn definition(conn: &Connection, session: &str) -> Result<CrewDef> {
     Ok(conn.query_row("SELECT def_json FROM crews WHERE session_id=?1", [session], |row| from_json(row.get(0)?))?)

@@ -145,7 +145,7 @@ fn on(hits: &[Hit], at: Position) -> Option<&Hit> {
         .filter(|hit| !matches!(hit.target, Target::Text(_) | Target::Status))
 }
 
-/// Marks what the mouse is on, with all rows of the same entry. Called once all of the frame is drawn.
+/// Marks what the mouse is on, from its first letter to its last one, with all rows of the same entry. Called once all of the frame is drawn.
 pub(super) fn hover(buffer: &mut Buffer, mouse: &Mouse) {
     let Some(at) = mouse.over else { return };
     FRAME.with_borrow(|map| {
@@ -153,10 +153,18 @@ pub(super) fn hover(buffer: &mut Buffer, mouse: &Mouse) {
         let Some(hit) = on(hits, at) else { return };
         let rows = |other: &&Hit| *other == hit || matches!(hit.target, Target::Row(..)) && other.target == hit.target;
         for hit in hits.iter().filter(rows) {
-            for place in hit.rect.intersection(buffer.area).positions() {
-                let cell = &mut buffer[place];
-                if cell.symbol().trim().is_empty() { continue; }
-                cell.set_style(if cell.modifier.contains(Modifier::REVERSED) { theme::hover_button() } else { theme::hover() });
+            for row in hit.rect.intersection(buffer.area).rows() {
+                let blank = |cell: &ratatui::buffer::Cell| cell.symbol().trim().is_empty();
+                let filled = |cell: &ratatui::buffer::Cell| cell.modifier.contains(Modifier::REVERSED);
+                // The line goes on below the spaces between the words, but not beside them, nor beside a button.
+                let Some(last) = row.columns().map(|at| at.x).rfind(|&x| !blank(&buffer[(x, row.y)])) else { continue };
+                let mut begun = false;
+                for x in row.x..=last {
+                    let cell = &mut buffer[(x, row.y)];
+                    if blank(cell) && (!begun || filled(cell)) { continue; }
+                    begun = !filled(cell);
+                    cell.set_style(if begun { theme::hover() } else { theme::hover_button() });
+                }
             }
         }
     });

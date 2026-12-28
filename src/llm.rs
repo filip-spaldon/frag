@@ -1,6 +1,7 @@
 //! Runs prompts in a frag-owned directory with bounded output and cancellation.
 
 use crate::config::{Config, Paths};
+use crate::model::AgentKind;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -57,13 +58,13 @@ const AGY_OFF: [&str; 8] = ["command", "read_file", "write_file", "edit_file", "
 /// Flags that keep the runner from acting on untrusted prompt input.
 /// Claude runs without tools, MCP servers, skills, hooks and plugins, and Codex runs in a
 /// read-only sandbox without the user's config, its shell and connectors, and web search. Agy only plans, in
-/// its sandbox, and every action is denied. A flag the configured command already sets is left to it.
-fn lockdown(base: &str, rest: &[String]) -> Vec<String> {
+/// its sandbox, and every action is denied. The agent is known by its program (`Config::agent_of`), whatever that is called. A flag the configured command already sets is left to it.
+fn lockdown(agent: Option<AgentKind>, rest: &[String]) -> Vec<String> {
     let has = |f: &str| rest.iter().any(|a| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')));
     let mut out: Vec<String> = Vec::new();
     let mut add = |flags: &[&str]| out.extend(flags.iter().map(|s| s.to_string()));
-    match base {
-        "claude" => {
+    match agent {
+        Some(AgentKind::Claude) => {
             if !has("--no-session-persistence") {
                 add(&["--no-session-persistence"]);
             }
@@ -80,7 +81,7 @@ fn lockdown(base: &str, rest: &[String]) -> Vec<String> {
                 add(&["--tools", ""]);
             }
         }
-        "codex" if rest.first().is_some_and(|a| a == "exec") => {
+        Some(AgentKind::Codex) if rest.first().is_some_and(|a| a == "exec") => {
             for f in ["--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"] {
                 if !has(f) {
                     add(&[f]);
@@ -98,7 +99,7 @@ fn lockdown(base: &str, rest: &[String]) -> Vec<String> {
                 add(&["-c", r#"web_search="disabled""#]);
             }
         }
-        "agy" => {
+        Some(AgentKind::Agy) => {
             if !has("--settings") {
                 let deny: Vec<String> = AGY_OFF.iter().map(|action| format!("{action}(*)")).collect();
                 add(&["--settings", &serde_json::json!({"permissions": {"allow": [], "deny": deny}}).to_string()]);
@@ -122,9 +123,16 @@ fn lockdown(base: &str, rest: &[String]) -> Vec<String> {
 /// A home folder of its own for one run, gone with it.
 struct Home(std::path::PathBuf);
 
+/// A folder this old belongs to a run that was killed: none takes that long.
+const LEFT_BEHIND: Duration = Duration::from_secs(60 * 60);
+
 impl Home {
     fn new(dir: &Path) -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
+        for entry in std::fs::read_dir(dir)?.flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with("home-")) {
+            let age = entry.metadata().and_then(|of| of.modified()).ok().and_then(|at| at.elapsed().ok());
+            if age.is_some_and(|age| age > LEFT_BEHIND) { let _ = std::fs::remove_dir_all(entry.path()); }
+        }
         let home = dir.join(format!("home-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new().mode(0o700).create(&home)?;
         Ok(Self(home))
@@ -185,6 +193,7 @@ fn read_lines(out: impl Read, tx: mpsc::SyncSender<String>) {
 /// soon as `cancel` is set. The command runs in its own process group: cancel, timeout and its
 /// exit stop everything it started, so no helper keeps running or holds the pipes open.
 fn run_command(
+    agent: Option<AgentKind>,
     cmd: &[String],
     prompt: &str,
     dir: &Path,
@@ -196,14 +205,14 @@ fn run_command(
     let (bin, rest) = cmd.split_first().context("empty LLM command")?;
     let mut c = Command::new(bin);
     c.args(rest);
-    let base = Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or("");
-    c.args(lockdown(base, rest));
+    c.args(lockdown(agent, rest));
+    let agy = agent == Some(AgentKind::Agy);
     // Agy keeps every conversation in its home. Where it finds its sign-in without that, it gets another one.
-    let home = if base == "agy" && crate::launch::agy_sign_in(&mut c) { Some(Home::new(dir)?) } else { None };
+    let home = if agy && crate::launch::agy_sign_in(&mut c) { Some(Home::new(dir)?) } else { None };
     if let Some(home) = &home { c.env("HOME", &home.0); }
     let mut stream =
         rest.iter().any(|a| a == "--output-format=stream-json") || rest.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json");
-    if base == "claude" && !rest.iter().any(|a| a.starts_with("--output-format")) {
+    if agent == Some(AgentKind::Claude) && !rest.iter().any(|a| a.starts_with("--output-format")) {
         c.args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
         stream = true;
     }
@@ -215,7 +224,6 @@ fn run_command(
         libc::kill(-group, libc::SIGKILL);
     };
     let mut stdin = child.stdin.take().unwrap();
-    let agy = base == "agy";
     stream |= agy;
     let p = if agy { format!("{}\n", serde_json::json!({"event": "user", "message": {"content": prompt}})) } else { prompt.to_string() };
     // The writer and the readers are not joined: a process that left the group could keep a
@@ -360,14 +368,25 @@ impl std::error::Error for AllCommandsFailed {
     }
 }
 
-/// Gives a prompt to one command, locked down as in `run_prompt`, without another one in its place.
-pub fn run_once(paths: &Paths, command: &[String], prompt: &str, timeout: Duration, cancel: &AtomicBool) -> Result<String> {
-    // A test names its own program by its path.
-    #[cfg(test)]
-    assert!(!command.first().is_some_and(|program| matches!(program.as_str(), "claude" | "codex" | "agy")), "a test would start an agent");
+/// Asks a small question of frag's own: the small models in turn (`Config::small_models`), locked down as in `run_prompt`, until one
+/// answers. All of them together have this long.
+pub fn run_small(paths: &Paths, cfg: &Config, prompt: &str, timeout: Duration, cancel: &AtomicBool) -> Result<String> {
     let dir = paths.data_dir.join("summaries");
     std::fs::create_dir_all(&dir)?;
-    run_command(command, prompt, &dir, timeout, cancel, &mut |_, _| {})
+    let end = Instant::now() + timeout;
+    let mut failed = None;
+    for command in cfg.small_models() {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() { break; }
+        // A test names its own program by its path.
+        #[cfg(test)]
+        assert!(!matches!(command[0].as_str(), "claude" | "codex" | "agy"), "a test would start an agent");
+        match run_command(cfg.agent_of(&command[0]), &command, prompt, &dir, left, cancel, &mut |_, _| {}) {
+            Err(error) if !error.is::<Cancelled>() => failed = failed.or(Some(error)),
+            said => return said,
+        }
+    }
+    Err(failed.unwrap_or_else(|| anyhow::anyhow!(Config::NO_AGENT)))
 }
 
 /// Runs an arbitrary locked-down prompt through the configured LLM command (with fallback),
@@ -391,7 +410,7 @@ pub fn run_prompt(
         #[cfg(test)]
         assert!(!matches!(cmd[0].as_str(), "claude" | "codex" | "agy"), "a test would start {label}");
         on_live(Live::Start(label.clone()));
-        match run_command(cmd, prompt_text, &dir, TIMEOUT, cancel, &mut |chars, elapsed| {
+        match run_command(cfg.agent_of(&cmd[0]), cmd, prompt_text, &dir, TIMEOUT, cancel, &mut |chars, elapsed| {
             on_live(Live::Progress { chars, elapsed })
         }) {
             Ok(text) => return Ok(text),
@@ -413,7 +432,7 @@ mod tests {
     fn run(cmd: &[&str], timeout: Duration, cancel: &AtomicBool, seen: &mut Vec<Option<usize>>) -> Result<String> {
         let d = tempfile::tempdir().unwrap();
         let cmd: Vec<String> = cmd.iter().map(|s| s.to_string()).collect();
-        run_command(&cmd, "hello", d.path(), timeout, cancel, &mut |chars, _| seen.push(chars))
+        run_command(None, &cmd, "hello", d.path(), timeout, cancel, &mut |chars, _| seen.push(chars))
     }
 
     #[test]
@@ -462,7 +481,7 @@ printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response
 printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"It deletes build.\n"}}'
 "#).unwrap();
         std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let ask = || run_command(&[agy.display().to_string(), "--effort".into(), "low".into()], "what does\n\"rm\" do", d.path(), Duration::from_secs(5), &AtomicBool::new(false), &mut |_, _| {});
+        let ask = || run_command(Some(AgentKind::Agy), &[agy.display().to_string(), "--effort".into(), "low".into()], "what does\n\"rm\" do", d.path(), Duration::from_secs(5), &AtomicBool::new(false), &mut |_, _| {});
         assert_eq!(ask().unwrap(), "It deletes build.");
         let told = std::fs::read_to_string(d.path().join("agy.told")).unwrap();
         let (home, rest) = told.split_once('\n').unwrap();
@@ -501,20 +520,20 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"It del
     #[test]
     fn agent_prompts_run_without_tools() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let c = lockdown("claude", &s(&["-p", "--model", "haiku"]));
+        let c = lockdown(Some(AgentKind::Claude), &s(&["-p", "--model", "haiku"]));
         for f in ["--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"] {
             assert!(c.contains(&f.to_string()), "{f}: {c:?}");
         }
         let t = c.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(c[t + 1], "");
         // A flag the user set stays theirs.
-        assert!(!lockdown("claude", &s(&["-p", "--tools", "Read"])).contains(&"--tools".to_string()));
-        let j = lockdown("codex", &s(&["exec"])).join(" ");
+        assert!(!lockdown(Some(AgentKind::Claude), &s(&["-p", "--tools", "Read"])).contains(&"--tools".to_string()));
+        let j = lockdown(Some(AgentKind::Codex), &s(&["exec"])).join(" ");
         for f in ["-s read-only", "--ignore-user-config", "--disable shell_tool", "--disable unified_exec", "--disable apps", "web_search"] {
             assert!(j.contains(f), "{f}: {j}");
         }
-        assert!(!lockdown("codex", &s(&["exec", "--sandbox=workspace-write"])).contains(&"-s".to_string()));
-        assert!(lockdown("codex", &s(&["review"])).is_empty() && lockdown("sh", &s(&["-c", "cat"])).is_empty());
+        assert!(!lockdown(Some(AgentKind::Codex), &s(&["exec", "--sandbox=workspace-write"])).contains(&"-s".to_string()));
+        assert!(lockdown(Some(AgentKind::Codex), &s(&["review"])).is_empty() && lockdown(None, &s(&["-c", "cat"])).is_empty());
     }
 
     #[test]
@@ -626,6 +645,44 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"It del
         }).unwrap_err();
         assert!(err.is::<Cancelled>(), "{err:#}");
         assert_eq!(starts, 1);
+    }
+
+    #[test]
+    fn small_questions_go_on_to_the_next_agent_and_stay_locked_down() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        let program = |name: &str, script: &str| {
+            let path = home.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$@\" >\"$0.told\"\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        // Both have other names than the programs of their agents.
+        let mut cfg = Config::default();
+        cfg.frag.agents = vec!["claude".into(), "codex".into()];
+        cfg.agents.claude.binary = program("my-first", "echo 'no quota' >&2; exit 1");
+        cfg.agents.codex.binary = program("my-second", "echo 'It builds.'");
+        (cfg.memory.llm_command, cfg.memory.llm_fallback_command) = Default::default();
+        let ask = |cfg: &Config| run_small(&paths, cfg, "what does it do", Duration::from_secs(10), &AtomicBool::new(false));
+        assert_eq!(ask(&cfg).unwrap(), "It builds.");
+        let told = |name: &str| std::fs::read_to_string(home.path().join(format!("{name}.told"))).unwrap();
+        assert!(told("my-first").contains("--strict-mcp-config") && told("my-second").contains("read-only"));
+        cfg.frag.agents.pop();
+        assert!(ask(&cfg).unwrap_err().to_string().contains("no quota"));
+        cfg.frag.agents.clear();
+        assert_eq!(ask(&cfg).unwrap_err().to_string(), Config::NO_AGENT);
+    }
+
+    #[test]
+    fn a_home_that_a_killed_run_left_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let [old, new, other] = ["home-old", "home-new", "notes"].map(|name| dir.path().join(name));
+        for path in [&old, &new, &other] { std::fs::create_dir(path).unwrap(); }
+        let past = std::time::SystemTime::now() - LEFT_BEHIND * 2;
+        for path in [&old, &other] { std::fs::File::open(path).unwrap().set_modified(past).unwrap(); }
+        let home = Home::new(dir.path()).unwrap();
+        assert!(!old.exists() && new.exists() && other.exists() && home.0.exists());
     }
 
     #[test]

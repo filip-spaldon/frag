@@ -876,9 +876,9 @@ impl Config {
         let mut small: std::collections::VecDeque<_> = self.enabled_agents().into_iter().map(|agent| self.small_command(agent)).collect();
         if !own[0] { self.memory.llm_command = small.pop_front().unwrap_or_default(); }
         if !own[1] {
-            let program = |command: &[String]| command.first().and_then(|program| Some(Path::new(program).file_name()?.to_owned()));
-            let first = program(&self.memory.llm_command);
-            self.memory.llm_fallback_command = small.into_iter().find(|command| program(command) != first).unwrap_or_default();
+            let agent = |command: &[String]| command.first().and_then(|program| self.agent_of(program));
+            let first = agent(&self.memory.llm_command);
+            self.memory.llm_fallback_command = small.into_iter().find(|command| agent(command) != first).unwrap_or_default();
         }
     }
 
@@ -892,13 +892,21 @@ impl Config {
         std::iter::once(self.agent(agent).binary.as_str()).chain(words.iter().copied()).map(String::from).collect()
     }
 
-    /// The command for a small question of frag's own: that of the memory, if its agent is not turned off, else that of the first
-    /// agent that is turned on.
-    pub fn small_model(&self) -> Option<Vec<String>> {
-        let off = |command: &[String]| Path::new(&command[0]).file_name().and_then(|name| AgentKind::parse(name.to_str()?))
-            .is_some_and(|agent| !self.agent_enabled(agent));
-        [&self.memory.llm_command, &self.memory.llm_fallback_command].into_iter().find(|command| !command.is_empty() && !off(command)).cloned()
-            .or_else(|| self.enabled_agents().first().map(|&agent| self.small_command(agent)))
+    /// The commands for a small question of frag's own, the first one to ask first: those of the memory whose agents are not turned
+    /// off, then those of the other agents that are turned on.
+    pub fn small_models(&self) -> Vec<Vec<String>> {
+        let own = [&self.memory.llm_command, &self.memory.llm_fallback_command].into_iter()
+            .map(|command| (command, command.first().and_then(|program| self.agent_of(program))))
+            .filter(|(command, agent)| !command.is_empty() && agent.is_none_or(|agent| self.agent_enabled(agent)));
+        let (mut commands, asked): (Vec<Vec<String>>, Vec<Option<AgentKind>>) = own.map(|(command, agent)| (command.clone(), agent)).unzip();
+        commands.extend(self.enabled_agents().into_iter().filter(|agent| !asked.contains(&Some(*agent))).map(|agent| self.small_command(agent)));
+        commands
+    }
+
+    /// The agent whose program this is: as it is set for an agent, or by its usual name.
+    pub fn agent_of(&self, program: &str) -> Option<AgentKind> {
+        AgentKind::ALL.into_iter().find(|agent| self.agent(*agent).binary == program)
+            .or_else(|| AgentKind::parse(Path::new(program).file_name()?.to_str()?))
     }
 
     /// Without `[frag] agents` frag offers every agent whose program is installed.
@@ -1542,15 +1550,21 @@ mod tests {
         for (agents, first, second) in [("'claude', 'codex', 'agy'", "claude", "codex"), ("'codex', 'agy'", "codex", "agy"), ("'agy'", "agy", ""), ("", "", "")] {
             let cfg = load(&format!("[frag]\nagents = [{agents}]\n"));
             assert_eq!(programs(&cfg), [first, second], "{agents}");
-            assert_eq!(cfg.small_model().map(|command| command[0].clone()).unwrap_or_default(), first);
+            let all: Vec<String> = cfg.small_models().into_iter().map(|command| command[0].clone()).collect();
+            assert_eq!(all, agents.split(", ").map(|agent| agent.trim_matches('\'').to_owned()).filter(|agent| !agent.is_empty()).collect::<Vec<_>>(), "each once");
         }
         // What the user wrote stays. Only an agent that is turned off is not asked for frag's own questions.
         let cfg = load("[frag]\nagents = ['codex']\n[memory]\nllm_command = ['claude', '-p']\n");
-        assert_eq!((programs(&cfg), cfg.small_model().unwrap()[0].as_str()), (["claude".into(), "codex".into()], "codex"));
+        let asked = |cfg: &Config| cfg.small_models().into_iter().map(|command| command[0].clone()).collect::<Vec<_>>().join(" ");
+        assert_eq!((programs(&cfg), asked(&cfg).as_str()), (["claude".into(), "codex".into()], "codex"));
         let cfg = load("[frag]\nagents = ['claude']\n[memory]\nllm_command = ['ollama', 'run', 'x']\n");
-        assert_eq!((programs(&cfg), cfg.small_model().unwrap()[0].as_str()), (["ollama".into(), "claude".into()], "ollama"));
+        assert_eq!((programs(&cfg), asked(&cfg).as_str()), (["ollama".into(), "claude".into()], "ollama claude"));
         let cfg = load("[frag]\nagents = ['codex']\n[memory]\nllm_command = []\nllm_fallback_command = []\n");
-        assert_eq!((programs(&cfg), cfg.small_model().unwrap()[0].as_str()), ([String::new(), String::new()], "codex"));
+        assert_eq!((programs(&cfg), asked(&cfg).as_str()), ([String::new(), String::new()], "codex"));
+        // A program with another name is still its agent.
+        let cfg = load("[frag]\nagents = ['claude', 'codex']\n[agents.claude]\nbinary = '/opt/cc-wrapper'\n");
+        assert_eq!((cfg.agent_of("/opt/cc-wrapper"), cfg.agent_of("/usr/bin/codex"), cfg.agent_of("ollama")), (Some(AgentKind::Claude), Some(AgentKind::Codex), None));
+        assert_eq!(asked(&cfg), "/opt/cc-wrapper codex");
     }
 
     #[test]

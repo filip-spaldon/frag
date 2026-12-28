@@ -61,7 +61,8 @@ impl NameForm {
 }
 
 /// The rows of `text` on the screen, as byte ranges without the line break: broken at `\n` and
-/// wrapped at `width` columns, after a space where there is one.
+/// wrapped at `width` columns, after a space where there is one. A space the row has no room for stays at its end, out of sight:
+/// no row begins with one.
 pub fn rows(text: &str, width: usize) -> Vec<(usize, usize)> {
     let (mut rows, mut start, mut used, mut space) = (Vec::new(), 0, 0, None);
     for (at, cells) in grapheme_cells(text) {
@@ -70,6 +71,10 @@ pub fn rows(text: &str, width: usize) -> Vec<(usize, usize)> {
             rows.push((start, at));
             let end = at + text[at..].find('\n').unwrap_or(0) + 1;
             (start, used, space) = (end, 0, None);
+            continue;
+        }
+        if used + cells > width && at > start && c == Some(' ') {
+            space = Some(at + 1);
             continue;
         }
         if used + cells > width && at > start {
@@ -88,11 +93,11 @@ pub fn rows(text: &str, width: usize) -> Vec<(usize, usize)> {
     rows
 }
 
-/// The row of `cursor` and its column.
-pub fn position(text: &str, rows: &[(usize, usize)], cursor: usize) -> (usize, usize) {
+/// The row of `cursor` and its column, at most `width`.
+pub fn position(text: &str, rows: &[(usize, usize)], cursor: usize, width: usize) -> (usize, usize) {
     let row = rows.iter().rposition(|&(start, _)| start <= cursor).unwrap_or(0);
-    let column = grapheme_cells(&text[rows[row].0..cursor]).iter().map(|(_, cells)| cells).sum();
-    (row, column)
+    let column = grapheme_cells(&text[rows[row].0..cursor]).iter().map(|(_, cells)| cells).sum::<usize>();
+    (row, column.min(width))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -259,7 +264,7 @@ impl RoleForm {
     fn job_row(&mut self, by: isize) -> bool {
         let text = self.job.text();
         let rows = rows(text, self.job_width.get());
-        let (row, column) = position(text, &rows, self.job.before_cursor().len());
+        let (row, column) = position(text, &rows, self.job.before_cursor().len(), self.job_width.get());
         let Some(to) = row.checked_add_signed(by).filter(|&to| to < rows.len()) else { return false };
         let (start, end) = rows[to];
         let mut used = 0;

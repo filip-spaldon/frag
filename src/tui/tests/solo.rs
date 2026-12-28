@@ -452,7 +452,8 @@ fn a_model_that_is_not_in_the_list_stays_in_use() {
     listed(&mut s.f.app, &[AgentKind::Claude]);
     s.types("/model");
     let out = s.see(120, 30);
-    let row = |text: &str| out.lines().find(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text}: {out}")).to_owned();
+    // The head has it too.
+    let row = |text: &str| out.lines().skip(1).find(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text}: {out}")).to_owned();
     assert!(row("opus-4").contains("in use · not in the list") && !row("sonnet").contains("in use"), "{out}");
     s.key(KeyCode::Enter);
     s.told_nothing();
@@ -476,6 +477,48 @@ fn what_two_agents_did_in_one_turn_is_told_of_each() {
     let story = view.story(view.turns.len() - 1).unwrap();
     assert_eq!(story.parts.iter().map(|part| (part.agent, part.what.as_str(), part.tokens.out)).collect::<Vec<_>>(),
         [(Some(AgentKind::Claude), "1 command", 1_000), (Some(AgentKind::Codex), "1 command", 3_000)]);
+}
+
+#[test]
+fn a_session_shows_that_it_was_a_crew_and_solo() {
+    let mut s = solo();
+    let write = |s: &Solo, entry: db::Entry| db::event(&s.runner.conn, &s.sid, entry).unwrap();
+    let turn = |s: &Solo, text: &str, answer: &str| {
+        let takes = write(s, db::Entry::new(Kind::User, text));
+        let turn = write(s, db::Entry::new(Kind::Turn, text).role(COORDINATOR).with(json!({"takes": takes, "agent": "claude"})));
+        write(s, db::Entry::new(Kind::Command, "cargo build").role(COORDINATOR).parent(turn).with(json!({"exit": 0})));
+        write(s, db::Entry::new(Kind::TurnEnd, "").role(COORDINATOR).parent(turn).with(json!({"tokens": {"new": 0, "cached": 0, "out": 10}})));
+        write(s, db::Entry::new(Kind::Answer, answer).role(COORDINATOR).parent(turn).with(json!({"open": []})));
+    };
+    let letters = |s: &mut Solo| {
+        s.f.app.poll_running();
+        s.f.app.lives_in(&s.sid).iter().map(|span| span.content.to_string()).collect::<String>().trim().to_owned()
+    };
+    assert_eq!(letters(&mut s), "S");
+    s.runner.conn.execute("UPDATE crews SET name='default',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&CrewDef::built_in()).unwrap(), &s.sid]).unwrap();
+    assert_eq!(letters(&mut s), "W");
+    turn(&s, "one", "The first is done.");
+    write(&s, db::Entry::new(Kind::Notice, "From here on this is Solo: Claude opus high does the work, and Codex and Agy can help."));
+    let mut def = CrewDef::solo(&s.f.app.ctx.cfg).unwrap();
+    let lead = def.roles.get_mut(COORDINATOR).unwrap();
+    (lead.model, lead.effort) = ("opus".into(), "high".into());
+    s.runner.conn.execute("UPDATE crews SET name='solo',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &s.sid]).unwrap();
+    turn(&s, "two", "The second is done.");
+    db::set_state(&s.runner.conn, &s.sid, db::State::Idle).unwrap();
+    assert_eq!(letters(&mut s), "WS", "it keeps both");
+    let sid = s.sid.clone();
+    s.f.app.show_crew(&sid, false);
+    for (w, h) in [(120, 40), (50, 40)] {
+        let out = s.see(w, h);
+        let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("{w}: no {text}: {out}"));
+        assert!(at("The first is done.") < at("Now Solo ─") && at("Now Solo ─") < at("Claude opus high does the work") && at("does the work") < at("The second is done."), "{w}: {out}");
+        assert!(out.lines().next().unwrap().contains("solo · Claude"), "{out}");
+        assert!(!out.contains("From here on"), "{out}");
+    }
+    assert!(s.see(120, 40).lines().next().unwrap().contains("solo · Claude opus high · auto"));
+    // Where there is no room for all of it the agent stays.
+    let top = s.see(34, 20).lines().next().unwrap().to_owned();
+    assert!(top.contains("Claude") && top.contains("auto") && !top.contains("high"), "{top}");
 }
 
 #[test]

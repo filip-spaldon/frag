@@ -3051,6 +3051,26 @@ fn settings_crew_tab_lists_crews_and_changes_the_mode() {
 }
 
 #[test]
+fn the_built_in_crew_is_saved_with_its_own_agents() {
+    let mut f = crew_fx("[frag]\nagents = [\"claude\"]\n");
+    let agents = |app: &App| crate::crew::def::CrewDef::load_for(&Config::load(&app.ctx.paths).unwrap(), "default", &[]).unwrap().roles.into_values().map(|role| role.agent).collect::<Vec<_>>();
+    let own: Vec<_> = crate::crew::def::CrewDef::built_in().roles.into_values().map(|role| role.agent).collect();
+    // Its job is another one: who stands in for Codex was not chosen.
+    select_row(&mut f.app, "executor");
+    f.app.on_key(code(KeyCode::Enter));
+    while settings_form(&f.app).role.as_ref().unwrap().field != crate::tui::role_form::Field::Job { f.app.on_key(code(KeyCode::Down)); }
+    type_str(&mut f.app, " Fast.");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(settings_form(&f.app).role.is_none(), "{}", render(&mut f.app, 120, 30));
+    assert!(saved_crew(&f.app).roles["executor"].job.ends_with(" Fast."));
+    assert_eq!(agents(&f.app), own);
+    // A form of a crew that is saved shows its own agent, also one that is turned off.
+    select_row(&mut f.app, "default");
+    f.app.on_key(ch('m'));
+    assert_eq!((agents(&f.app), saved_crew(&f.app).mode), (own, crate::crew::def::Mode::Plan));
+}
+
+#[test]
 fn crew_role_form_takes_models_and_efforts_from_the_agent() {
     use crate::live::{ModelInfo, tests::Fake};
     let mut f = fx();

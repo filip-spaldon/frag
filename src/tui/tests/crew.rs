@@ -1536,7 +1536,7 @@ fn what_the_mouse_is_on_stands_out() {
     assert_eq!(bright(&mut c), "");
     let (x, y) = locate(&mut c.f.app, "until the crew ends");
     let move_to = |c: &mut Crew, x, y| c.f.app.drag_mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Moved, column: x, row: y, modifiers: crossterm::event::KeyModifiers::NONE });
-    assert!(move_to(&mut c, x, y) && bright(&mut c).trim_start_matches(['[', '2', ']']) == "untilthecrewends");
+    assert!(move_to(&mut c, x, y) && bright(&mut c).trim_start_matches(['[', '2', ']']) == "until the crew ends");
     assert!(!move_to(&mut c, x + 1, y), "the same thing needs no new frame");
     assert!(move_to(&mut c, 50, 5) && bright(&mut c).is_empty());
     move_to(&mut c, x, y);
@@ -2187,6 +2187,8 @@ fn rename_takes_a_text_or_a_name_made_of_the_content() {
     };
     let said = |c: &Crew, text: &str| c.f.app.msg.as_ref().is_some_and(|m| m.text.contains(text));
     let model = |c: &mut Crew, script: &str| {
+        // No other agent is asked after it.
+        c.f.app.ctx.cfg.frag.agents.clear();
         c.f.app.ctx.cfg.memory.llm_command = ["sh", "-c", script].map(String::from).to_vec();
         c.f.app.ctx.cfg.memory.llm_fallback_command.clear();
     };
@@ -3368,6 +3370,15 @@ fn screens() {
     type_str(&mut c.f.app, "/model");
     c.key(KeyCode::Enter);
     shoot(&mut c, "solo-model", 100, 26);
+    c.key(KeyCode::Esc);
+    c.write(Entry::new(Kind::Notice, "From here on the crew default works in this session: coordinator Claude, executor Codex, planner Claude, reviewer Agy, tester Claude."));
+    c.runner.conn.execute("UPDATE crews SET name='default',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&CrewDef::built_in()).unwrap(), &c.sid]).unwrap();
+    let turn = c.asks("Pridaj filter hotovych uloh.");
+    c.write(Entry::new(Kind::Said, "The Executor adds the filter to the page.").role("coordinator").parent(turn));
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn).with(json!({"tokens": {"new": 8_000, "cached": 0, "out": 500}})));
+    c.answers(turn, "Filter je na stranke.");
+    does(&mut c, db::State::Idle);
+    shoot(&mut c, "solo-turned", 100, 34);
 }
 
 /// Takes the place of the file manager: what was to be shown, and what it says.

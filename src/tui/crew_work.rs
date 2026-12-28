@@ -191,8 +191,9 @@ impl Rows<'_> {
         let (names, agents) = self.columns();
         let def = &self.view.def;
         // In Solo the agent is the name.
-        let own = def.roles.get(COORDINATOR).filter(|_| !def.solo).map_or(0, |role| role.agent.name().width());
-        let widest = if def.solo { AgentKind::ALL.iter().map(|agent| agent.name().width()).max().unwrap_or(0) } else { COORDINATOR.width() };
+        let solo = def.solo && !self.view.has_turned();
+        let own = def.roles.get(COORDINATOR).filter(|_| !solo).map_or(0, |role| role.agent.name().width());
+        let widest = if solo { AgentKind::ALL.iter().map(|agent| agent.name().width()).max().unwrap_or(0) } else { COORDINATOR.width() };
         (names.max(widest), agents.max(own))
     }
 
@@ -244,9 +245,9 @@ impl Rows<'_> {
         let title = self.title_of(turn, work);
         let agent = match job {
             // In Solo the name is the agent already.
-            Some(job) if view.def.solo && self.agent(job) == title => "helper",
+            Some(job) if view.solo_in(turn) && self.agent(job) == title => "helper",
             Some(job) => self.agent(job),
-            None if view.def.solo => "",
+            None if view.solo_in(turn) => "",
             None => view.agent_in(turn, &work.role).map_or("", AgentKind::name),
         };
         let used = jobs.iter().fold(Tokens::default(), |mut all, job| { all += job.job.seen.tokens; all });

@@ -136,7 +136,7 @@ pub fn code(code: Code) -> Style {
     }
 }
 
-/// The letters the mouse is on, where a click would do something. Their background stays as it is. Keys have the accent and
+/// What the mouse is on, letters and the spaces between them, where a click would do something. Their background stays as it is. Keys have the accent and
 /// some themes have it close to the text, so neither would show: these get a color of their own and a line below.
 pub fn hover() -> Style {
     let line = Style::new().add_modifier(Modifier::UNDERLINED);
@@ -178,14 +178,17 @@ pub fn agents(chain: &[AgentKind]) -> Vec<Span<'static>> {
     out
 }
 
-/// One letter for each agent a session lives in, each in a place of its own, then `W` for a crew: `C X A W`.
-pub fn agent_letters(used: &[AgentKind], window: Option<&'static str>) -> Vec<Span<'static>> {
+/// One letter for each agent a session lives in, each in a place of its own, then `W` for a crew and `S` for Solo: `C X A WS`. Of the
+/// two the one it is now stands out, the one it has been is dim.
+pub fn agent_letters(used: &[AgentKind], crew: Option<Style>, solo: Option<Style>) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     for a in AgentKind::ALL {
         out.push(if used.contains(&a) { Span::styled(a.short().to_string(), agent(a)) } else { Span::raw(" ") });
         out.push(Span::raw(" "));
     }
-    out.push(window.map_or_else(|| Span::raw(" "), |letter| Span::styled(letter, bold())));
+    for (letter, style) in [("W", crew), ("S", solo)] {
+        out.push(style.map_or_else(|| Span::raw(" "), |style| Span::styled(letter, style)));
+    }
     out
 }
 

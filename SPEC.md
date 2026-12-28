@@ -522,7 +522,7 @@ borders. Palette 0, 7 and 15 are never a text color on the default background (l
 set them to the background color); palette 8 and 15 only appear together (selection).
 `NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░. With color, fill and track use separate theme styles.
 
-**Mouse.** Click, drag and wheel reporting is on by default. SGR mode 1006 reports button events (1002) and all motion (1003), so what the mouse is on stands out: its letters get a color that no key and no text has (yellow, bold) and a line below, on their own background. In Settings → Config, `m`
+**Mouse.** Click, drag and wheel reporting is on by default. SGR mode 1006 reports button events (1002) and all motion (1003), so what the mouse is on stands out: from its first letter to its last one it gets a color that no key and no text has (yellow, bold) and a line below, also below the spaces, on its own background. In Settings → Config, `m`
 changes `[frag] mouse` immediately. Help explains Shift-drag for text selection on
 terminals that support it.
 
@@ -559,7 +559,7 @@ fields scroll horizontally. Screen actions take precedence over editing keys.
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
 Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title), State (what runs there, see below; a list too narrow for the column has it behind the title), Agents (who has a native session of its own in it, one letter each in a place of its own: `C` Claude, `X` Codex, `A` Agy,
-`W` a crew, `S` Solo; the sessions a crew's Coordinator or the agent of Solo made belong to it and give their agent no letter), Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
+`W` a crew, `S` Solo; a session that has been both has both, the one it is now bright and the other dim; the sessions a crew's Coordinator or the agent of Solo made belong to it and give their agent no letter), Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
 markers, shown as `22k` or `<1k`), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
@@ -708,7 +708,8 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   room now, Claude and Agy through their `/compact`, Codex through `thread/compact/start`; `/compact` does it for the Coordinator, `/compact ROLE` for one role and `/compact all` for
   every role that has a session, one after another once the crew rests. Agy ends that turn
   without a word about it, so frag notes it itself, and what is left shows after the next turn.
-- **Code** (`src/tui/code.rs`): commands in the details, the whole question, code in answers and diffs have colors and, from two lines on,
+- **The line you write in** (`src/tui/crew_input.rs`) breaks between words; a space without room stays at the end of its row, and only a word longer than a row is cut.
+- **Code** (`src/tui/code.rs`): a block is named and colored by the word after its fence as the agent wrote it, which the prompts ask to be the real language (Blood is known). Commands in the details, the whole question, code in answers and diffs have colors and, from two lines on,
   line numbers, which a copied selection leaves out. frag's own small reader knows the shell with its heredocs, scripts, Python, Rust, Lua,
   SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks after each `;` and before each `&&`, and at a pipe that does not fit.
 - The details of what still runs, `/roles`, `/context` and the states in the list move like the conversation. In the details each part stands apart.
@@ -728,7 +729,7 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   `esc` or `[keys] detach` goes back to the list while the crew works on; an unsent text stays in the line, and what waits
   or is on its way goes on in its order.
 - A question of a role is a card above the line: who wants what, then in one short English sentence what the command does, then dim at most two rows of the command and of the reason, then
-  the keys as buttons, each part apart. The plain words come from a small model without tools (`explain::explain`, asked as `Config::small_model` says: `[memory] llm_command`, else its fallback, else the first agent that is turned on; never an agent that is turned off), in every mode, a few seconds after the card, which does not wait for them.
+  the keys as buttons, each part apart. The plain words come from a small model without tools (`explain::explain`, asked as `Config::small_models` says: `[memory] llm_command`, its fallback, then each other agent that is turned on, until one answers, all within a minute; never an agent that is turned off), in every mode, a few seconds after the card, which does not wait for them.
   The model gets the command and the folder, without secrets, and decides nothing. Without an answer the card stands
   without them. In a small window they give way before the reason and the command. How many rows are hidden always shows; `enter` shows the whole question, which takes the same keys. It is answered with `1` once, `2` until the crew ends (not in Auto), `3`
   no with a reason. A digit or a click counts only on an empty line, when the card has been in sight for 300 ms and
@@ -1073,7 +1074,7 @@ Setup registers frag once in the active home of each enabled agent. It adds only
   whose rules file does not lead to `~/.agents/AGENTS.md` and shows the command that links it (for Agy
   in its global folder, `~/.gemini/config/AGENTS.md`). An agent whose home does not exist is skipped.
 - **Any one agent is enough.** Without any, the empty list names the three and how to sign in to each. An agent that says nobody is signed in to it (`claude auth status`, `codex login status`,
-  `agy login --status`, asked when it gives no quota) is dim in the open dialog, which says so; frag chooses it neither for a new session nor for Solo or a role by itself, as long as
+  `agy login --status`, asked when it gives no quota; it counts only when the agent says so in words, not by its exit code alone) is dim in the open dialog, which says so; frag chooses it neither for a new session nor for Solo or a role by itself, as long as
   there is another one. The user can: its window asks for the sign-in. frag asks again every minute while it runs. Signed in by the key of an API is signed in.
 - **TUI**: the dialog opens on the first start if there is something to set up, once per store
   (`meta.setup_offered`), and from Settings → Config. `y` writes, `esc` closes. `frag doctor` shows
@@ -1164,8 +1165,8 @@ agent hooks (N1):
   `frag memory consolidate --llm`. Extraction and consolidation try `memory.llm_command` first and
   `memory.llm_fallback_command` if it fails. An empty command is skipped. The runner uses the agents'
   active homes, bounded output and a timeout. Where a key is not set, the two commands are those of the first two agents that are turned on: `claude -p --model haiku`,
-  `codex exec --ephemeral` and `agy`, the last two with low effort. They run without agent tools and user MCP servers, and Claude and Codex keep no session.
-  Agy always keeps one: where it finds its sign-in in the keyring of the desktop it runs in an empty home folder that goes with the answer, else the conversation stays in its own home and out of frag's list.
+  `codex exec --ephemeral` and `agy`, the last two with low effort. They run without agent tools and user MCP servers, and Claude and Codex keep no session. Which agent a command starts is known by its program: as `[agents.<name>] binary` has it, or by its usual name.
+  Agy always keeps one: where it finds its sign-in in the keyring of the desktop it runs in an empty home folder that goes with the answer, else the conversation stays in its own home and out of frag's list. A folder that a killed run left behind goes with a later run, after an hour.
   `frag memory consolidate` deduplicates or LLM-promotes active episodes into curated notes. Episodes go whole into as many prompts as
   they need, and only those of an answered prompt are archived. The model may supersede only a note it was shown, by its id, in its own project or global.
   `frag memory sweep` evaluates decay/expiry in dry-run mode by default
@@ -1409,7 +1410,7 @@ Without a `[crews.default]` table the built-in crew `default` applies: coordinat
 read, after changes). If one of the three is not there, its roles go to another one (`CrewDef::built_in_for`), so that who changes files and who reviews them
 are two agents as long as there are two. A crew of the user's own keeps its agents in the file; where one of them is not there, a new crew starts with another one in its
 roles, with that one's default model and effort (`CrewDef::standing_in`: for a role that writes the Coordinator's, for the others an agent that changes no files if there is one). The dialog
-and `frag crew new` say which roles go to whom, and why. A role of a crew that exists already and whose agent is gone fails with that reason; `/roles` gives it another one. The `[crew]` table of earlier versions is ignored; the TUI says so at start.
+and `frag crew new` say which roles go to whom, and why. Settings and copies keep the built-in crew's own agents in the file: who stands in is never written there unless the user chose that agent or its model or effort. A role of a crew that exists already and whose agent is gone fails with that reason; `/roles` gives it another one. The `[crew]` table of earlier versions is ignored; the TUI says so at start.
 
 Role drivers (`src/crew/driver/`) run Claude stream JSON, Codex app-server or Agy ACP in the
 project directory. They report structured permission requests to the runner, including unknown
@@ -1707,7 +1708,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
   only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
   changes view, `/roles` the roles (next point), `/usage` the usage of every agent that is turned on, `/context` how full the context of each role is, `/rename TEXT` gives the session that title, and `/stop` stops. `/rename` alone
-  lets the model of the memory (`[memory] llm_command`, then the fallback) make a title of 2 to 6 key words from the first turn and the last five
+  lets the small models of the cards (`Config::small_models`) make a title of 2 to 6 key words from the first turn and the last five
   (`src/crew/title.rs`: 500 characters of each text, without secrets, at most 60 characters of title); if it fails, or the user names the session
   meanwhile, the title stays. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
   while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads (Claude:
@@ -1790,12 +1791,15 @@ has `"solo": true`, with the role `coordinator` for the agent and one role for e
 - **Definition.** `[solo]` in `config.toml` with `mode`, `agent`, `model`, `effort`, and `[solo.helpers.<agent>]` with `model` and `effort` of one that helps. Without it Claude leads in `auto`.
   The helpers are all other agents that are turned on. An agent that is turned off is replaced by one that is not, without its model and effort; with only one turned on it
   helps itself, and its name means the one that helps. An agent that stands in for one turned off has the values it has as a helper (the only one has the default), and the file keeps those of the other. Each time the process of a
-  session starts, the helpers become the agents that are turned on then. A bad table breaks only Solo.
+  session starts again, the helpers become the agents that are turned on then; at its first start it keeps those it was made with. A bad table breaks only Solo.
 - **The switch of the crews** (`[frag] crew = false`) does not touch Solo: it can be started, goes on and is not stopped by it.
 - **From one to the other** (`Command::Become`). A session at rest, without open jobs and background tasks, turns from Solo into a crew and back. All processes end,
   the conversation of the agent the user talks to goes on in its native session unless the agent changes, the others begin anew, and what was allowed until the end is
   gone. Into a crew only while crews are on. Everything the agents have said until then is written first. What they still were to hear of the other kind is dropped or
   loses its names, and an agent that begins anew gets of the time before only what the user wrote and what it answered.
+  A line `Now Solo` or `Now crew default` stands in the conversation where it turned, with who works since then (`view::Turned`, read from the notice `From here on …`). What was done before
+  keeps the names it had then (`View::solo_in`). The list shows `WS` (`db::turned`), `frag ls` says `[solo, was a crew]` or `[crew: default, was solo]`, its `--json` has `was_crew` and `was_solo`.
+- **The head** of the window says who works: `title · solo · Claude opus-5.6 high · auto`, with the model and the effort from the live list of the agent, and without them where there is no room or the list is not known.
 - **Changing the agents.** `/agent` shows all, with the form of `/roles` cut down to agent, model and effort, for a helper to model and effort. Another agent in the first place changes places with the
   one that was there, with one `Command::SetRole`, and both change or none: they wait until neither works, and if the session is held elsewhere both stay. A job that still
   waited for the one that leads now goes back to it, and it does it or answers the user. `/model` and `/effort` change the agent, with the name of an agent that one (`/model claude opus`); without a word they open the live list of the agent, with one they apply it. A word typed before the list is there waits for it; with no list to be had it is

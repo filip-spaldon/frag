@@ -1194,6 +1194,8 @@ pub struct App {
     pub(super) crew_names: HashMap<String, String>,
     /// The sessions of frag's own window that are Solo. They are no crews.
     pub(super) solos: HashSet<String>,
+    /// The sessions that have been a crew and Solo.
+    turned: HashSet<String>,
     pub(super) crew_calls: CrewCalls,
     /// Sessions whose agent went while nobody looked, and whether it was done then.
     pub finished: HashMap<String, bool>,
@@ -1263,6 +1265,7 @@ impl App {
             crews: HashMap::new(),
             crew_names: HashMap::new(),
             solos: HashSet::new(),
+            turned: HashSet::new(),
             crew_calls: CrewCalls::default(),
             finished: HashMap::new(),
             stops: HashMap::new(),
@@ -2029,6 +2032,7 @@ impl App {
         let changed = !now.iter().map(seen).eq(self.running.iter().map(seen)) || crews != self.crews || solos != self.solos;
         if solos != self.solos || crews.len() != self.crew_names.len() || crews.keys().any(|sid| !self.crew_names.contains_key(sid)) {
             self.crew_names = crew::db::names(&self.ctx.store.conn)?;
+            self.turned = crew::db::turned(&self.ctx.store.conn)?;
         }
         self.solos = solos;
         (self.running, self.crews) = (now, crews);
@@ -2075,8 +2079,10 @@ impl App {
 
     /// The agents that have a native session of this one, and its crew, as letters.
     pub(super) fn lives_in(&self, row: &str) -> Vec<ratatui::text::Span<'static>> {
-        let window = self.crew_names.contains_key(row).then(|| if self.solos.contains(row) { "S" } else { "W" });
-        theme::agent_letters(self.agents.get(row).map_or(&[][..], Vec::as_slice), window)
+        let now = self.crew_names.contains_key(row).then(theme::bold);
+        let was = self.turned.contains(row).then(theme::dim);
+        let (crew, solo) = if self.solos.contains(row) { (was, now) } else { (now, was) };
+        theme::agent_letters(self.agents.get(row).map_or(&[][..], Vec::as_slice), crew, solo)
     }
 
     /// What the crew of a session does, whatever else runs there.
@@ -3825,7 +3831,7 @@ impl App {
     }
 
     fn set_mode(&mut self, f: &mut SettingsForm, crew: &str, mode: Mode) {
-        match self.change_crew(crew, |def| {
+        match self.change_crew(crew, |def, _| {
             def.mode = mode;
             Ok(())
         }) {
@@ -3866,11 +3872,12 @@ impl App {
         }
     }
 
-    /// Changes the crew as `config.toml` has it now and saves it.
-    fn change_crew(&mut self, crew: &str, change: impl FnOnce(&mut CrewDef) -> Result<()>) -> Result<()> {
+    /// Changes the crew as `config.toml` has it now and saves it. `change` also gets it as the user sees it: the built-in one is saved
+    /// with its own agents, also those that are not here now.
+    fn change_crew(&mut self, crew: &str, change: impl FnOnce(&mut CrewDef, &CrewDef) -> Result<()>) -> Result<()> {
         self.reload_config()?;
-        let mut def = CrewDef::load(&self.ctx.cfg, crew)?;
-        change(&mut def)?;
+        let mut def = CrewDef::load_for(&self.ctx.cfg, crew, &AgentKind::ALL)?;
+        change(&mut def, &CrewDef::load(&self.ctx.cfg, crew)?)?;
         crate::config::save_crew(&self.ctx.paths, crew, &def)?;
         self.reload_config()
     }
@@ -3914,7 +3921,7 @@ impl App {
     }
 
     fn copy_crew(&mut self, f: &mut SettingsForm, from: &str, name: &str) {
-        match self.add_crew(name, |cfg| CrewDef::load(cfg, from)) {
+        match self.add_crew(name, |cfg| CrewDef::load_for(cfg, from, &AgentKind::ALL)) {
             Ok(()) => {
                 f.reload(&self.ctx);
                 f.select(|kind| matches!(kind, settings::Kind::Crew { crew } if crew == name));
@@ -3961,7 +3968,7 @@ impl App {
             (Ask::SoloBypass(from), KeyCode::Char('y')) => self.set_solo_mode(f, Mode::Bypass, from),
             (Ask::SoloBypass(from), KeyCode::Char('n')) => self.set_solo_mode(f, Mode::Ask, from),
             (Ask::RemoveRole { crew, role }, KeyCode::Char('y')) => {
-                let removed = self.change_crew(&crew, |def| {
+                let removed = self.change_crew(&crew, |def, _| {
                     def.roles.remove(&role).with_context(|| format!("crew '{crew}' has no role '{role}' now"))?;
                     Ok(())
                 });
@@ -4053,14 +4060,17 @@ impl App {
             }
             // With `alt` or `shift` it is a line break in the job.
             KeyCode::Enter if k.modifiers.is_empty() => {
-                let (name, role, original) = (form.role.clone(), form.result(), form.original.clone());
+                let (name, mut role, original) = (form.role.clone(), form.result(), form.original.clone());
                 let saved = if let Some(was) = &form.solo {
                     crate::config::save_solo(&self.ctx.paths, &(**was).clone().solo_with(&name, role), was).and_then(|()| self.reload_config())
                 } else if form.btw {
                     crate::config::save_btw(&self.ctx.paths, &role, original.as_ref()).and_then(|_| self.reload_config())
-                } else { self.change_crew(&form.crew, |def| {
-                    anyhow::ensure!(def.roles.get(&name) == original.as_ref(),
+                } else { self.change_crew(&form.crew, |def, shown| {
+                    anyhow::ensure!(shown.roles.get(&name) == original.as_ref(),
                         "config.toml changed this role meanwhile; esc and open it again");
+                    // Who stands in for an agent that is not here is no choice of the user.
+                    if let (Some(own), Some(was)) = (def.roles.get(&name), &original)
+                        && (&role.agent, &role.model, &role.effort) == (&was.agent, &was.model, &was.effort) { role.agent = own.agent; }
                     def.roles.insert(name.clone(), role);
                     Ok(())
                 }) };

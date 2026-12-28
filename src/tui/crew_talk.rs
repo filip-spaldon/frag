@@ -7,7 +7,7 @@ use crate::cli::plain as printable;
 use crate::crew::db::{Event, JobState, Kind, State, Task, TaskState};
 use crate::crew::images::mark;
 use crate::crew::progress::{Part, Story};
-use crate::crew::view::{Job, Turn, View};
+use crate::crew::view::{Job, Turn, Turned, View};
 use crate::crew::{JobId, Tokens};
 use crate::model::now_ms;
 use ratatui::style::Style;
@@ -206,8 +206,8 @@ impl Rows<'_> {
 
     fn turn(&mut self, at: usize, turn: &Turn) {
         let answer = turn.answer();
-        let news = |event: &&Event| event.job.is_none() && matches!(event.kind, Kind::Error | Kind::Notice | Kind::Undo);
-        if turn.messages.is_empty() && answer.is_none() && turn.jobs.is_empty() && !turn.events.iter().any(|event| news(&event)) { return; }
+        let news = |event: &&Event| event.job.is_none() && matches!(event.kind, Kind::Error | Kind::Notice | Kind::Undo) && Turned::of(event).is_none();
+        if turn.messages.is_empty() && answer.is_none() && turn.jobs.is_empty() && !turn.events.iter().any(|event| news(&event) || Turned::of(event).is_some()) { return; }
         self.gap();
         for message in &turn.messages {
             let mut lines = yours(&message.text, theme::chat_text(), self.width, MESSAGE, &time_of(message.at));
@@ -258,6 +258,15 @@ impl Rows<'_> {
             self.gap();
             self.went(at, &story);
         }
+        for (event, now) in turn.events.iter().filter_map(|event| Some((event, Turned::of(event)?))) { self.turned(event.at, &now); }
+    }
+
+    /// A line across the conversation where the session became Solo or a crew: who works above it and below it is not the same.
+    fn turned(&mut self, at: i64, now: &Turned) {
+        self.gap();
+        let title = if now.solo { " Now Solo".to_owned() } else { format!(" Now crew {}", now.name) };
+        self.add(None, [ruled_in(vec![Span::styled(title, bold())], &time_of(at), self.width, theme::line())]);
+        self.text(None, "  ", now.text, dim(), 3);
     }
 
     /// One line for the work behind an answer. Unfolded, a row for each job, a line for what each left open and the way to all of it.
@@ -271,7 +280,7 @@ impl Rows<'_> {
         let view = self.view;
         let who = |part: &Part| match part.job.and_then(|id| view.jobs.get(&id)) {
             Some(job) => self.agent(job),
-            None if view.def.solo => "",
+            None if view.solo_in(view.turns.get(at)) => "",
             None => view.agent_in(view.turns.get(at), &part.role).map_or("", crate::model::AgentKind::name),
         };
         let title = |part: &Part| part.agent.map_or_else(|| view.title_in(view.turns.get(at), &part.role), |agent| agent.name().into());

@@ -115,8 +115,10 @@ fn it_becomes_a_crew_and_solo_again() {
     assert!(!crew.refused(become_crew()).is_empty(), "it works");
     crew.allow(Scope::Once);
     let native = db::native(&crew.store.conn, &crew.session, COORDINATOR).unwrap();
+    assert!(db::turned(&crew.store.conn).unwrap().is_empty());
     crew.tell(become_crew());
     assert!(!db::is_solo(&crew.store.conn, &crew.session).unwrap());
+    assert!(db::turned(&crew.store.conn).unwrap().contains(&crew.session));
     assert_eq!(db::names(&crew.store.conn).unwrap()[&crew.session], "default");
     crew.agents.turn(COORDINATOR, [give("executor", "two"), done("")]);
     crew.agents.turn("executor", [crew.writes("lib.rs", "fn two() {}\n"), changed(&crew.project.join("lib.rs")), report("done", "Two."), done("")]);
@@ -125,12 +127,36 @@ fn it_becomes_a_crew_and_solo_again() {
     assert_eq!(crew.say("two"), State::Idle);
     crew.tell(Command::Become { name: SOLO.into(), def: Box::new(solo()) });
     crew.restore();
+    let notices: Vec<_> = crew.events(Kind::Notice);
+    let turned: Vec<_> = notices.iter().filter_map(crate::crew::view::Turned::of).map(|now| (now.solo, now.name, now.text)).collect();
+    assert_eq!(turned, [(false, "default", "coordinator Claude, executor Codex, planner Claude, reviewer Agy, tester Claude."), (true, "", "Claude does the work, and Codex and Agy can help.")]);
+    // What each turn was stays readable: the first one as Solo, the second one as the crew.
+    let view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    let told: Vec<_> = view.turns.iter().filter(|turn| !turn.messages.is_empty()).map(|turn| (view.solo_in(Some(turn)), view.title_in(Some(turn), COORDINATOR))).collect();
+    assert_eq!(told, [(true, "Claude".to_owned()), (false, "Coordinator".to_owned())]);
     crew.agents.turn(COORDINATOR, [done("three")]);
     assert_eq!(crew.say("three"), State::Idle);
     assert_eq!(crew.answers(), ["one", "two", "three"]);
     assert_eq!(db::native(&crew.store.conn, &crew.session, COORDINATOR).unwrap(), native, "the conversation goes on");
     let last = crew.agents.world().started.last().cloned().unwrap();
     assert!(last.resume == native && last.prompt == prompts::prompt(&solo(), COORDINATOR, &solo().roles[COORDINATOR]));
+}
+
+#[test]
+fn a_new_session_keeps_the_helpers_it_was_made_with() {
+    let mut crew = Crew::home();
+    turned_on(&crew, &["claude", "codex", "agy"]);
+    // Nobody is signed in to Agy, so the dialog left it out.
+    let def = CrewDef::solo_for(&Config::load(&crew.paths).unwrap(), &[AgentKind::Claude, AgentKind::Codex]).unwrap();
+    let runner = Runner::create(Store::open(&crew.paths.db).unwrap(), &crew.paths, def, SOLO, None, &crew.project).unwrap();
+    crew.hold(runner);
+    let helps = |crew: &Crew| db::definition(&crew.store.conn, &crew.session).unwrap().roles.contains_key("agy");
+    crew.restore();
+    assert!(!helps(&crew));
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    crew.restore();
+    assert!(helps(&crew), "a later start looks again");
 }
 
 fn crew_again() -> Command { Command::Become { name: "default".into(), def: Box::new(CrewDef::built_in()) } }

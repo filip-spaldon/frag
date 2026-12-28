@@ -25,6 +25,28 @@ pub struct Message {
     pub split: bool,
 }
 
+/// How frag tells a session, and the agents, that it is Solo from now on, or a crew.
+pub(super) const TURNED: &str = "From here on";
+
+/// Where a session changed from a crew into Solo or back.
+pub struct Turned<'a> {
+    pub solo: bool,
+    /// The crew it is now; empty in Solo.
+    pub name: &'a str,
+    /// Who does what since.
+    pub text: &'a str,
+}
+
+impl<'a> Turned<'a> {
+    pub fn of(event: &'a Event) -> Option<Self> {
+        if event.kind != Kind::Notice || event.role.is_some() { return None; }
+        let rest = event.text.strip_prefix(TURNED)?;
+        if let Some(text) = rest.strip_prefix(" this is Solo: ") { return Some(Self { solo: true, name: "", text }); }
+        let (name, text) = rest.strip_prefix(" the crew ")?.split_once(" works in this session: ")?;
+        Some(Self { solo: false, name, text })
+    }
+}
+
 /// What the crew did for one or more messages of the user, or by itself.
 #[derive(Default)]
 pub struct Turn {
@@ -75,21 +97,31 @@ impl View {
             .or_else(|| self.agent_in(turn, event.role.as_deref().unwrap_or(COORDINATOR)))
     }
 
+    /// Whether the session was Solo in a turn: it can be a crew by now, or the other way round.
+    pub fn solo_in(&self, turn: Option<&Turn>) -> bool {
+        let next = turn.and_then(Turn::id).and_then(|id| self.turned.iter().find(|(at, _)| *at > id));
+        next.map_or(self.def.solo, |(_, solo)| !solo)
+    }
+
+    /// Whether it has been a crew and Solo.
+    pub fn has_turned(&self) -> bool { !self.turned.is_empty() }
+
+    fn called(&self, turn: Option<&Turn>, agent: Option<crate::model::AgentKind>, role: &str) -> String {
+        match agent {
+            Some(agent) if role == COORDINATOR && self.solo_in(turn) => agent.name().into(),
+            _ if self.solo_in(turn) == self.def.solo => self.def.title(role),
+            _ => super::def::role_name(role),
+        }
+    }
+
     /// The name that belongs to it.
     pub fn title_at(&self, turn: Option<&Turn>, event: &Event) -> String {
-        let role = event.role.as_deref().unwrap_or(COORDINATOR);
-        match self.agent_at(turn, event) {
-            Some(agent) if self.def.solo && role == COORDINATOR => agent.name().into(),
-            _ => self.def.title(role),
-        }
+        self.called(turn, self.agent_at(turn, event), event.role.as_deref().unwrap_or(COORDINATOR))
     }
 
     /// A role as the user reads it beside what it did in a turn. In Solo the agent stands for itself.
     pub fn title_in(&self, turn: Option<&Turn>, role: &str) -> String {
-        match self.agent_in(turn, role) {
-            Some(agent) if self.def.solo && role == COORDINATOR => agent.name().into(),
-            _ => self.def.title(role),
-        }
+        self.called(turn, self.agent_in(turn, role), role)
     }
 }
 
@@ -143,6 +175,8 @@ pub struct View {
     pub queue: super::queue::Queue,
     /// The roles that only make room in their session now, by the event it began with.
     pub rooms: BTreeMap<i64, String>,
+    /// The events after which the session was Solo (true) or a crew.
+    turned: Vec<(i64, bool)>,
     /// The events of commands that ran tests.
     pub(super) tests: BTreeSet<i64>,
     /// The turn the crew works on, and the last event read.
@@ -153,7 +187,7 @@ pub struct View {
 impl View {
     pub fn open(store: &Store, session: &str) -> Result<Self> {
         let mut view = Self { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), queue: Default::default(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), queue: Default::default(), rooms: BTreeMap::new(), turned: Vec::new(), tests: BTreeSet::new(), now: 0, last: 0 };
         view.update(store, session)?;
         Ok(view)
     }
@@ -256,6 +290,7 @@ impl View {
             && let Some(agent) = event.payload["agent"].as_str().and_then(crate::model::AgentKind::parse) {
             self.job_agents.insert(job, agent);
         }
+        if let Some(now) = Turned::of(&event) { self.turned.push((event.id, now.solo)); }
         if event.kind == Kind::User {
             let comes = event.payload["comes"].as_str().map(str::to_owned);
             let added = event.payload["added"].as_str().map(str::to_owned);
@@ -324,7 +359,7 @@ pub(super) mod tests {
 
     pub(in crate::crew) fn view(events: &[(i64, Kind, &str, Value)]) -> View {
         let mut view = View { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), queue: Default::default(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), queue: Default::default(), rooms: BTreeMap::new(), turned: Vec::new(), tests: BTreeSet::new(), now: 0, last: 0 };
         for (id, kind, text, payload) in events {
             let parent = payload["parent"].as_i64();
             view.add(Event { id: *id, at: 0, kind: *kind, role: Some(COORDINATOR.into()), job: payload["job"].as_i64(), parent,

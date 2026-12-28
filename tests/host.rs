@@ -298,11 +298,13 @@ fn crew_commands_say_that_crews_are_off() {
         let out = frag(home.path()).args(args).stdin(std::process::Stdio::null()).output().unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
     };
+    let config = home.path().join("config/frag/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    // Any program does: nothing is said to it.
+    std::fs::write(&config, "[agents.claude]\nbinary = \"/bin/sh\"\n").unwrap();
     let (made, out) = run(&["crew", "new"]);
     let id = out.lines().find_map(|line| line.strip_prefix("crew ")).unwrap_or_else(|| panic!("{out}")).to_owned();
     assert!(made, "{out}");
-    let config = home.path().join("config/frag/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::write(&config, "[frag]\ncrew = false\n").unwrap();
     for args in [&["crew", "new"][..], &["crew", "new", "go"], &["crew", "open", &id], &["crew", "say", &id, "go"], &["crew", "answer", &id, "1", "once"]] {
         let (ok, out) = run(args);

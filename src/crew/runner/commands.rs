@@ -10,12 +10,10 @@ use crate::crew::driver::Applied;
 use crate::crew::flow::Input;
 use crate::crew::images;
 use crate::crew::report::{clip, flat};
+use crate::crew::view::TURNED;
 use anyhow::{Context, anyhow};
 use serde_json::json;
 use std::time::Instant;
-
-/// How the word about a change between Solo and a crew begins.
-const TURNED: &str = "From here on";
 
 /// How often the agents are heard at most before their session turns.
 const LISTENS: usize = 1_000;
@@ -456,6 +454,8 @@ impl Runner {
 
     /// The helpers of Solo are the agents that are turned on now: since the session last ran others may have come or gone.
     pub(super) fn take_helpers(&mut self, cfg: &Config) -> Result<()> {
+        // Whoever made the session has just chosen them, and left out an agent nobody is signed in to.
+        if db::events(&self.store.conn, &self.session, 0)?.is_empty() { return Ok(()); }
         // A table that cannot be read changes nothing. Settings say what is wrong with it.
         let Some(now) = CrewDef::solo(cfg).ok().filter(|_| self.def.solo) else { return Ok(()) };
         let now = now.led_by(self.def.roles[COORDINATOR].agent);
@@ -554,9 +554,9 @@ impl Runner {
         db::set_name(&self.store.conn, &self.session, name)?;
         let text = if self.def.solo {
             let helpers: Vec<String> = self.def.helpers().map(|(name, _)| self.def.called(name)).collect();
-            format!("{TURNED} this is Solo: {} does the work, and {} can help.", self.def.lead(), crate::crew::def::listed(&helpers))
+            format!("{TURNED} this is Solo: {} does the work, and {} can help.", self.def.roles[COORDINATOR].spec(), crate::crew::def::listed(&helpers))
         } else {
-            format!("{TURNED} the crew {name} works in this session: {}.", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "))
+            format!("{TURNED} the crew {name} works in this session: {}.", self.def.roles.iter().map(|(role, def)| format!("{role} {}", def.spec())).collect::<Vec<_>>().join(", "))
         };
         // What the agent was still to hear of the other kind is of no use to it now.
         let now = self.def.called(COORDINATOR);

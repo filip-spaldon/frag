@@ -33,7 +33,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - **Solo**: one agent works alone, like in its own window, and can call your other agents for help. It stands beside Claude, Codex, Agy and Crew in the dialog of a new
   session. The agent calls another one by itself for large or risky changes, or when your message asks for it or names something only that one has ("use Claude Design for the page"). The queue, `/btw`, `/goal`, questions, notes and work in the background are
   those of the crew, without roles. The list marks it with `S`. `/agent` changes the agents at any time, `/model` and `/effort` change the agent's own with one line (`/model claude …` those of Claude).
-  A Solo session at rest can go on as a crew and back. It is there also when crews are turned off. Settings → Solo has its start values, and `frag solo` works without the window.
+  A Solo session at rest can go on as a crew and back: a line in the conversation says when and who works since then, and the list keeps both letters, `WS`. The head of the window names the agent, its model and effort. It is there also when crews are turned off. Settings → Solo has its start values, and `frag solo` works without the window.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
   Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
   your language, and the roles as lines with status, time and tokens; `enter` shows the details
@@ -73,7 +73,8 @@ sessions over. Update `frag-server` first, then join each workspace again.
   - The plan of a working role shows as a bar with its present step. Below an answer one line says how the work behind it
     went: time, jobs, tokens, tests and what was not finished. `enter` or a click unfolds it: each job leads to its details, what it did not finish unfolds on its own, the
     last row to the whole conversation of the crew. Work that still runs opens the same way. `/context` shows how full the context of each role is, with bars like those of `/usage`, and lets each make room now.
-  - Commands, code in answers and diffs have colors and line numbers. What the mouse is on stands out, everywhere in frag.
+  - Commands, code in answers and diffs have colors and line numbers, Blood too. What the mouse is on stands out, everywhere in frag, with one line below all of it.
+  - The line you write in breaks between words.
   - Models show with their whole name, also in Settings → Crew, and a default effort says which one it is.
   - `/roles` shows what each role does and may do, changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
     A role that works changes once its work has ended.

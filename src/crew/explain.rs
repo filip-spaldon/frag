@@ -3,7 +3,7 @@
 use super::report::{clip, flat};
 use crate::config::{Config, Paths};
 use crate::llm;
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,12 +49,12 @@ impl Drop for Asked {
 
 pub struct Explaining { pub card: i64, asked: Asked }
 
-/// The small model of the memory, or of an agent that is turned on (`Config::small_model`).
+/// The small models of the memory and of the agents that are turned on (`Config::small_models`).
 pub fn asks(paths: &Paths) -> Ask {
     let paths = paths.clone();
     Arc::new(move |prompt, cancel| {
         let cfg = Config::load(&paths)?;
-        llm::run_once(&paths, &cfg.small_model().context(Config::NO_AGENT)?, prompt, TIMEOUT, cancel)
+        llm::run_small(&paths, &cfg, prompt, TIMEOUT, cancel)
     })
 }
 

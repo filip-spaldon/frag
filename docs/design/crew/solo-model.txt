@@ -1,4 +1,4 @@
- todo stranka · solo · auto                                                          ~/app · master
+ todo stranka · solo · Claude opus-5.6 default (high) · auto                         ~/app · master
 
 
   Work ────────────────────────────────────────────────────────────────────────────── 1 file +96 -0
@@ -7,7 +7,7 @@
      └ ✓ Compare ways to store the todos  done                                           0 s    12k
    ✓ Codex   helper  node --test: passed
 
-  Answer ──────────────────────────────────────────────────────────────────────────────────── 11:16
+  Answer ──────────────────────────────────────────────────────────────────────────────────── 12:57
 
    Todo appka je hotova: node --test preslo 16/16. Codex nasiel subeh dvoch zapisov, opravil som
    ho.

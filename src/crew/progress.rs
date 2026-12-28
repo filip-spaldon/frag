@@ -157,7 +157,7 @@ impl View {
     /// What each role did for a message, in the order they began. Until it is `over` the files that edit tools named count too.
     pub fn work(&self, turn: &Turn, over: bool) -> Vec<Work> {
         // In Solo the agent is the name, and it can change within a message.
-        let begun = turn.events.iter().filter(|event| self.def.solo && event.kind == Kind::Turn && event.role.as_deref() == Some(COORDINATOR));
+        let begun = turn.events.iter().filter(|event| self.solo_in(Some(turn)) && event.kind == Kind::Turn && event.role.as_deref() == Some(COORDINATOR));
         let agents: HashMap<i64, crate::model::AgentKind> = begun.filter_map(|event| Some((event.id, crate::model::AgentKind::parse(event.payload["agent"].as_str()?)?))).collect();
         let last = agents.iter().max_by_key(|(id, _)| **id).map(|(_, agent)| *agent);
         let agent_of = |event: &Event| if event.role.as_deref() != Some(COORDINATOR) { None } else {
@@ -251,7 +251,7 @@ impl View {
     /// The agents of Solo that shared a turn, in the order they began. Else one without a name: whoever it was.
     fn own_agents(&self, turn: &Turn) -> Vec<Option<AgentKind>> {
         let mut agents = Vec::new();
-        for event in turn.events.iter().filter(|event| self.def.solo && event.kind == Kind::Turn && self.is_own(turn, event, None)) {
+        for event in turn.events.iter().filter(|event| self.solo_in(Some(turn)) && event.kind == Kind::Turn && self.is_own(turn, event, None)) {
             let agent = self.agent_at(Some(turn), event);
             if agent.is_some() && !agents.contains(&agent) { agents.push(agent); }
         }

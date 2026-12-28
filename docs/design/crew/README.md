@@ -94,6 +94,7 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `solo-answer` | Its answer, after another agent had a look |
 | `solo-agent` | /agent |
 | `solo-model` | /model |
+| `solo-turned` | The session became a crew |
 | `solo-settings` | Settings, Solo |
 
 ## Around the window

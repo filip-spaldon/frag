@@ -220,7 +220,10 @@ fn go(mut ctx: Ctx, command: CrewCmd, solo: bool) -> Result<()> {
         CrewCmd::Ls => return show(&if solo { list_of(&ctx.store, &ctx.paths, true)? } else { list(&ctx.store, &ctx.paths)? }),
         CrewCmd::Log { session } => return show(&log(&ctx.store, &known(&ctx, &session)?)?),
         CrewCmd::New { message, crew, session, private } => {
-            let (def, changed) = CrewDef::load(&ctx.cfg, &crew)?.standing_in(&ctx.cfg.enabled_agents());
+            ensure!(ctx.cfg.frag.crew, "{}", crate::config::CREWS_OFF);
+            let on = ctx.cfg.enabled_agents();
+            ensure!(!on.is_empty(), "{}", crate::config::Config::NO_AGENT);
+            let (def, changed) = CrewDef::load(&ctx.cfg, &crew)?.standing_in(&on);
             for line in stand_ins(&changed, |agent| ctx.cfg.why_off(agent)) { eprintln!("{line}"); }
             let Some((session, message)) = make(&mut ctx, def, &crew, session, private, message)? else { return Ok(()) };
             (session, Some(Command::Message(message)))

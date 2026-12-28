@@ -107,6 +107,11 @@ impl RoleDef {
         RoleDef { agent, model: String::new(), effort: String::new(), subagents: true, ..self }
     }
 
+    /// Its agent, with the model and the effort that are set: `Claude opus high`.
+    pub fn spec(&self) -> String {
+        [self.agent.name(), &self.model, &self.effort].into_iter().filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+    }
+
     pub fn is_lean(&self) -> bool {
         self.lean.unwrap_or(self.access != Access::Write)
     }

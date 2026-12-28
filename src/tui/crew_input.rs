@@ -2,6 +2,7 @@
 
 use super::input::{Input, place_cursor, printable};
 use super::mouse::{self, Target};
+use super::role_form;
 use super::selection::{self, Document, Region};
 use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
 use std::sync::Arc;
@@ -20,31 +21,28 @@ impl Wrapped {
     pub(super) fn new(input: &Input, width: usize) -> Self {
         let width = width.max(1);
         let at = input.before_cursor().len();
-        let mut rows = vec![String::new()];
+        let text = input.text();
+        let (mut rows, mut cursor, mut positions) = (Vec::new(), None, Vec::new());
         let mut column = 0;
-        let mut cursor = None;
-        let mut positions = Vec::new();
-        for (index, g) in input.text().grapheme_indices(true) {
-            let shown = printable(g);
-            let (shown, size) = if shown.width() > width { ("…", 1) } else { (shown, shown.width()) };
-            if column + if g == "\n" { 0 } else { size } > width {
-                rows.push(String::new());
-                column = 0;
-            }
-            if index == at { cursor = Some((column, rows.len() - 1)); }
-            positions.push((rows.len() - 1, column, index));
-            if g == "\n" {
-                rows.push(String::new());
-                column = 0;
-            } else {
-                rows.last_mut().unwrap().push_str(shown);
+        for (row, (start, end)) in role_form::rows(text, width).into_iter().enumerate() {
+            let mut shown_row = String::new();
+            column = 0;
+            // Its line break, too, has a place.
+            let end = if text[end..].starts_with('\n') { end + 1 } else { end };
+            for (index, g) in text[start..end].grapheme_indices(true) {
+                let shown = printable(g);
+                let (shown, size) = if g == "\n" { ("", 0) } else if shown.width() > width { ("…", 1) } else { (shown, shown.width()) };
+                if start + index == at { cursor = Some((column.min(width), row)); }
+                positions.push((row, column.min(width), start + index));
+                // A space without room stands behind the row.
+                if column + size <= width { shown_row.push_str(shown); }
                 column += size;
             }
+            rows.push(shown_row);
         }
         // The cursor behind the text needs a cell, also one at the end of a full row.
-        if column == width { rows.push(String::new()); column = 0; }
-        let mut cursor = cursor.unwrap_or((column, rows.len() - 1));
-        if cursor.0 == width { cursor = (0, cursor.1 + 1); }
+        if column >= width { rows.push(String::new()); column = 0; }
+        let cursor = cursor.unwrap_or((column, rows.len() - 1));
         positions.push((rows.len() - 1, column, input.len()));
         let mut document = Document::default();
         for row in 0..rows.len() {
@@ -93,5 +91,25 @@ mod tests {
         assert_eq!(at("12345界e\u{301}\n界a\u{301}"), (3, Position::new(3, 1)));
         assert_eq!(at("123456"), (2, Position::new(0, 1)));
         assert_eq!(at("123456\n"), (2, Position::new(0, 1)));
+    }
+
+    #[test]
+    fn words_stay_whole_and_no_row_begins_with_a_space() {
+        let rows = |text: &str, width: usize| {
+            let mut input = Input::whole();
+            input.paste(text);
+            Wrapped::new(&input, width).rows.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(rows("po slovensky, hlavne syntax", 13), ["po slovensky,", "hlavne syntax", ""]);
+        assert_eq!(rows("po slovensky, hlavne", 15), ["po slovensky, ", "hlavne"]);
+        assert_eq!(rows("jeden\n  dva tri", 7), ["jeden", "  dva ", "tri"], "what the user indents stays");
+        assert_eq!(rows("a 123456789", 6), ["a ", "123456", "789"], "a word longer than a row is cut");
+        assert_eq!(rows("abc   def", 4), ["abc ", "def"]);
+        // Each letter has one place, in its order.
+        let mut input = Input::whole();
+        input.paste("po slovensky,  hlavne\nsyntax");
+        let wrapped = Wrapped::new(&input, 13);
+        assert_eq!(wrapped.positions.iter().map(|place| place.2).collect::<Vec<_>>(), (0..=input.len()).collect::<Vec<_>>());
+        assert!(wrapped.positions.is_sorted_by_key(|place| (place.0, place.1)) && wrapped.positions.iter().all(|place| place.1 <= 13));
     }
 }

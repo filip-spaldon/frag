@@ -656,6 +656,9 @@ impl CrewWindow {
                 agents.dedup();
                 agents
             }
+            // The head says what the agent of Solo runs on.
+            Page::Talk if self.view.def.solo && self.picker.is_none() && self.specs.is_empty() && !["/model", "/effort"].iter().any(|command| self.input.text().starts_with(command)) =>
+                self.view.def.roles.get(COORDINATOR).map(|role| role.agent).into_iter().collect(),
             // A list that is chosen from, and one a typed model or effort is checked against.
             _ if self.picker.is_some() => self.form_agent().into_iter().collect(),
             _ if !self.specs.is_empty() => self.specs.iter().filter_map(|(picker, ..)| Some(self.picked(*picker)?.wanted().0.agent)).collect(),
@@ -864,7 +867,9 @@ impl App {
 
     pub(super) fn new_crew(&mut self, new: NewCrew) {
         if !self.crews_on() && new.solo.is_none() { return self.no_crew(new.form, CREWS_OFF.into()); }
-        let def = match new.solo.clone().map_or_else(|| self.here().crew(&self.ctx.cfg, &new.name).map(|(def, _)| def), Ok) {
+        // The agents are those the dialog has shown.
+        let crew = || new.form.as_ref().map_or_else(|| self.here().crew(&self.ctx.cfg, &new.name), |form| form.here.crew(&self.ctx.cfg, &new.name));
+        let def = match new.solo.clone().map_or_else(|| crew().map(|(def, _)| def), Ok) {
             Ok(def) => CrewDef { mode: new.mode, ..def },
             Err(e) => return self.no_crew(new.form, format!("{e:#}")),
         };
@@ -1877,8 +1882,9 @@ impl App {
 
 // ---------- drawing ----------
 
-/// `title · crew · mode` and the folder with its branch; the folder goes first when it is narrow.
-fn head(window: &CrewWindow, paths: &Paths, width: usize) -> Line<'static> {
+/// `title · crew · mode` and the folder with its branch; the folder goes first when it is narrow. Solo has who works there with its model
+/// and effort, as far as there is room.
+fn head(window: &CrewWindow, paths: &Paths, live: &Live, width: usize) -> Line<'static> {
     if let Page::Aside(aside) = &window.page { return aside.head(window, width); }
     let mode = window.current_mode();
     let style = if mode == Mode::Bypass { theme::err() } else if window.mode.is_some() { accent() } else { theme::plain() };
@@ -1889,8 +1895,21 @@ fn head(window: &CrewWindow, paths: &Paths, width: usize) -> Line<'static> {
         Page::Later(_) => " · later".into(),
         _ => crew_later::short(&window.view).into(),
     };
-    let name = &window.view.name;
-    let rest = 6 + name.len() + mode.as_str().len() + page.len();
+    let lead = window.view.def.roles.get(COORDINATOR).filter(|_| window.view.def.solo);
+    let who = lead.map(|def| {
+        let models = live.models(def.agent);
+        // Until its list is there only what is set is known.
+        let (model, effort) = if matches!(models, live::State::Ready(..)) { shown_spec(models, &def.model, &def.effort) } else { (short_model(&def.model), def.effort.clone()) };
+        // An effort nobody has named says nothing.
+        let words = |words: &[&str]| words.iter().filter(|word| !matches!(**word, "" | "default")).copied().collect::<Vec<_>>().join(" ");
+        let agent = def.agent.name();
+        let tries = [words(&[agent, &model, &effort]), words(&[agent, &model]), agent.to_owned()];
+        // Some of the title stays in sight.
+        let room = width.saturating_sub(19 + window.view.name.len() + mode.as_str().len() + Span::raw(page.as_ref()).width());
+        tries.into_iter().find(|text| Span::raw(text.as_str()).width() <= room).unwrap_or_else(|| agent.to_owned())
+    });
+    let name = &who.map_or_else(|| window.view.name.clone(), |who| format!("{} · {who}", window.view.name));
+    let rest = 6 + Span::raw(name.as_str()).width() + mode.as_str().len() + page.len();
     let title = crate::cli::plain(&window.view.title).replace('\n', " ");
     let left = vec![Span::raw(" "), Span::styled(ui::head_fit(&title, width.saturating_sub(rest + 1)), bold()), Span::raw(format!(" · {name} · ")),
         Span::styled(mode.as_str(), style), Span::styled(page.into_owned(), dim())];
@@ -1908,7 +1927,7 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     let Screen::Crew(window) = &mut app.screen else { return };
     // The question can go while it is read.
     if matches!(window.page, Page::Detail(None, _)) && window.asks().is_none() { window.page = Page::Talk; }
-    f.render_widget(Paragraph::new(head(window, paths, usize::from(top.width))), top);
+    f.render_widget(Paragraph::new(head(window, paths, live, usize::from(top.width))), top);
     mouse::hit(body, Target::Wheel);
     let card = window.asks().map(|(id, ..)| *id).filter(|_| free && window.shows_cards());
     window.shows(card);

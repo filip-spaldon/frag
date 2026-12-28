@@ -2197,7 +2197,7 @@ pub(super) fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<Mode
     let text = form.job.text();
     form.job_width.set(w.saturating_sub(3).max(1));
     let rows = if editing { role_form::rows(text, form.job_width.get()) } else { Vec::new() };
-    let (row, column) = if editing { role_form::position(text, &rows, form.job.before_cursor().len()) } else { (0, 0) };
+    let (row, column) = if editing { role_form::position(text, &rows, form.job.before_cursor().len(), form.job_width.get()) } else { (0, 0) };
     // The text gets what the other fields leave, and at least half of the rows.
     let text_h = rows.len().min(room.saturating_sub(fields.len()).max(room / 2));
     let list_h = if editing { room.saturating_sub(text_h).max(1) } else { room };

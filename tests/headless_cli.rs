@@ -96,7 +96,11 @@ fn solo_is_started_written_to_and_listed_by_its_own_command() {
     assert_eq!(solo(&["ls"]), "no Solo sessions\n");
     let none = frag(&["solo", "new", "hello"]);
     assert!(!none.status.success() && String::from_utf8_lossy(&none.stderr).contains("no agent is here: install Claude Code"), "{none:?}");
-    assert!(crews.pids().is_empty() && solo(&["ls"]) == "no Solo sessions\n", "nothing is made for it");
+    fs::write(root.path().join("config/frag/config.toml"),
+        "[frag]\nagents = [\"claude\"]\n[agents.claude]\nbinary = \"no-such-claude\"\n").unwrap();
+    let none = frag(&["crew", "new", "hello"]);
+    assert!(!none.status.success() && String::from_utf8_lossy(&none.stderr).contains("no agent is here: install Claude Code"), "{none:?}");
+    assert!(crews.pids().is_empty() && solo(&["ls"]) == "no Solo sessions\n" && frag(&["crew", "ls"]).stdout == b"no crews\n", "nothing is made for it");
     fs::write(root.path().join("config/frag/config.toml"),
         "[frag]\nagents = [\"claude\", \"codex\"]\ncrew = false\n[agents.claude]\nbinary = \"/bin/false\"\n[agents.codex]\nbinary = \"/bin/false\"\n").unwrap();
     let out = solo(&["new", "hello"]);
@@ -135,7 +139,11 @@ fn a_crew_without_its_agent_says_so_and_stays() {
     for dir in ["bin", "home", "config/frag", "data", "state", "cache", "work"] {
         fs::create_dir_all(root.path().join(dir)).unwrap();
     }
-    fs::write(root.path().join("config/frag/config.toml"), "[agents.claude]\nbinary = \"no-such-claude\"\n").unwrap();
+    // It is there when the crew is made, and ends at once.
+    let agent = root.path().join("bin/my-claude");
+    fs::write(&agent, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.path().join("config/frag/config.toml"), "[agents.claude]\nbinary = \"my-claude\"\n").unwrap();
     let crew = |args: &[&str]| {
         let out = frag_cmd(root.path()).arg("crew").args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
@@ -145,10 +153,12 @@ fn a_crew_without_its_agent_says_so_and_stays() {
     let out = crew(&["new", "hello"]);
     let pids = crews.pids();
     assert_eq!(pids.len(), 1, "the crew has a process of its own");
-    assert!(out.contains("> hello") && out.contains("no-such-claude"), "{out}");
+    assert!(out.contains("> hello") && out.contains("Claude"), "{out}");
     let id = out.lines().next().unwrap().strip_prefix("crew ").unwrap();
     assert!(crew(&["ls"]).contains(id));
-    assert!(crew(&["say", id, "again"]).contains("> again"));
+    fs::remove_file(&agent).unwrap();
+    let said = crew(&["say", id, "again"]);
+    assert!(said.contains("> again") && said.contains("my-claude"), "{said}");
     let log = crew(&["log", id]);
     assert!(log.contains("> hello") && log.contains("> again"), "{log}");
     // Its roles have `FRAG_CREW`: they may look, but they do not speak for the user.

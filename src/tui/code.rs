@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Lang { Shell, Script, Python, Rust, Lua, Sql, Data, Style, Markup, Plain }
+pub(super) enum Lang { Shell, Script, Python, Rust, Blood, Lua, Sql, Data, Style, Markup, Plain }
 
 /// Below this width numbers would take too much of the row.
 const NUMBERS: usize = 40;
@@ -22,6 +22,7 @@ impl Lang {
                 | "cpp" | "hpp" | "cc" | "cs" | "kt" | "swift" | "php" | "qml" => Self::Script,
             "py" | "python" | "python3" => Self::Python,
             "rs" | "rust" => Self::Rust,
+            "blood" => Self::Blood,
             "lua" => Self::Lua,
             "sql" | "sqlite3" | "psql" => Self::Sql,
             "json" | "jsonc" | "jsonl" | "toml" | "yaml" | "yml" | "ini" | "conf" | "env" | "service" => Self::Data,
@@ -39,7 +40,7 @@ impl Lang {
         match self {
             Self::Shell | Self::Python => &["#"],
             Self::Data => &["#", "//", ";"],
-            Self::Script | Self::Rust => &["//"],
+            Self::Script | Self::Rust | Self::Blood => &["//"],
             Self::Lua | Self::Sql => &["--"],
             Self::Style | Self::Markup | Self::Plain => &[],
         }
@@ -52,7 +53,7 @@ impl Lang {
             Self::Rust | Self::Style | Self::Sql => &[("/*", "*/", Code::Comment)],
             Self::Python => &[("\"\"\"", "\"\"\"", Code::Text), ("'''", "'''", Code::Text)],
             Self::Lua => &[("--[[", "]]", Code::Comment), ("[[", "]]", Code::Text)],
-            Self::Data => &[("\"\"\"", "\"\"\"", Code::Text)],
+            Self::Data | Self::Blood => &[("\"\"\"", "\"\"\"", Code::Text)],
             Self::Markup => &[("<!--", "-->", Code::Comment)],
             Self::Shell | Self::Plain => &[],
         }
@@ -68,6 +69,8 @@ impl Lang {
                 lambda None nonlocal not or pass raise return self True try while with yield ",
             Self::Rust => " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref \
                 return self Self static struct super trait true type unsafe use where while ",
+            Self::Blood => " as break catch const continue copy defer else ensures enum errdefer export extern fail fails false fn for fork if import in is layer \
+                let linear loop match move mut needs priv provide pub requires return struct test trait true try type unsafe use view while with ",
             Self::Lua => " and break do else elseif end false for function goto if in local nil not or repeat return then true until while ",
             Self::Sql => " add all alter and as asc between by case create delete desc distinct drop else end exists foreign from group having if in \
                 index insert into is join key left like limit not null on or order primary references select set table then union unique update \
@@ -398,6 +401,14 @@ mod tests {
         assert!(has(&lines[5], "EOF", Code::Mark) && has(&lines[6], "grep", Code::Call) && has(&lines[6], "$V", Code::Name));
         let python = read(Lang::Shell, "python3 -I - <<'EOF'\ndef sub(a):\n    \"\"\"doc\n    more\"\"\"\n    return a # end\nEOF");
         assert!(has(&python[1], "def", Code::Word) && has(&python[3], "more", Code::Text) && has(&python[4], "# end", Code::Comment));
+    }
+
+    #[test]
+    fn blood_has_colors_of_its_own() {
+        let read = read(Lang::of("blood"), "pub fn main() -> u8 { // starts\n  let s = \"\"\"\n  fn /* text\n  \"\"\"\n  provide { x }");
+        assert!(has(&read[0], "fn", Code::Word) && has(&read[0], "// starts", Code::Comment));
+        assert!(has(&read[2], "fn /* text", Code::Text) && has(&read[4], "provide", Code::Word));
+        assert_eq!(Lang::of_path(std::path::Path::new("src/main.blood")), Lang::Blood);
     }
 
     #[test]

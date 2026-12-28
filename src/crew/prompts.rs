@@ -21,6 +21,8 @@ const MESSAGE: usize = 2_000;
 const ACTS: &str = "Finish all that follows from the request without asking. What the user has confirmed is decided: do not ask again. \
     At most one question, at the end, only if you cannot go on without the answer.";
 const ONCE: &str = "Answer the user once, at the end, in the language of the user's message.";
+/// For those the user reads. A language without colors tempts an agent to name one that has them.
+const CODE: &str = "Name the real language of each code block.";
 const SUBAGENTS: &str = "You may use your own subagents when it helps: independent searches, separate parts of a larger job, \
     a second look. Choose their model by difficulty. Not for small jobs. You answer for their result.";
 
@@ -46,7 +48,7 @@ pub fn prompt(crew: &CrewDef, name: &str, role: &RoleDef) -> String {
 /// The first agent of Solo. It hears nothing of a crew: it does the work, and has the other agents as helpers.
 fn alone(solo: &CrewDef) -> String {
     let helpers: Vec<&str> = solo.helpers().map(|(name, _)| name.as_str()).collect();
-    format!("The user writes to you, and you do the work.\n{ONCE}\n{NOTES}\n{ACTS}\n\n\
+    format!("The user writes to you, and you do the work.\n{ONCE} {CODE}\n{NOTES}\n{ACTS}\n\n\
         Do it yourself from the first look to the end, and check the result with the tests and tools of the project before you answer.\n{SUBAGENTS}\n\n\
         Other agents can help you: {}. Each can read and change the project as you can. Give one a job with helper_run and end your turn when:\n\
         - the user asks for it, or names something you do not have and one of them does: a skill, a tool, a connection, a product of its maker. \
@@ -78,12 +80,12 @@ fn coordinator(crew: &CrewDef, role: &RoleDef) -> String {
     const PLAIN: &str = "Say plainly what was not done and why.";
     if crew.roles.keys().all(|name| name == COORDINATOR) {
         let subagents = if role.subagents { format!("{SUBAGENTS}\n") } else { String::new() };
-        return format!("You are the Coordinator of a crew of agents: the user writes to you.\n{ONCE}\n{NOTES}\n{ACTS}\n\n\
+        return format!("You are the Coordinator of a crew of agents: the user writes to you.\n{ONCE} {CODE}\n{NOTES}\n{ACTS}\n\n\
             This crew has no other roles, so do all of it yourself, and check the result with the tests and tools of the project before you answer.\n\
             Put a part of a message that has nothing to do with the rest behind it with crew_later.\n{subagents}{SUDO}.\n{PLAIN}");
     }
     let text = |job: usize| {
-        let mut text = format!("You are the Coordinator of a crew of agents: the user writes to you.\n{ONCE}\n{NOTES}\n{ACTS}\n\n\
+        let mut text = format!("You are the Coordinator of a crew of agents: the user writes to you.\n{ONCE} {CODE}\n{NOTES}\n{ACTS}\n\n\
             Do only small things yourself: a lookup, a few commands, an edit of a few lines. \
             All else goes to a role with crew_run, then end your turn: new code, merge conflicts, changes in several files, long checks. \
             If a small thing grows, hand the rest over with what you found.\n");

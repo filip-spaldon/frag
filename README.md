@@ -1,28 +1,32 @@
 # frag
 
-A terminal hub for AI coding agents. frag opens **Claude Code**, **Codex**, **Google
-Antigravity (`agy`)** and **GitHub Copilot** as you installed them, keeps one history across all of them, and lets them work
-together as a crew. A session begun in one agent goes on in another with a handoff.
+A terminal hub for AI coding agents. frag opens **Claude Code**, **Codex**, **Google Antigravity** (`agy`) and
+**GitHub Copilot** as you installed them, with your own logins and settings. It keeps one history across all of
+them, hands a session from one agent to another, and lets them work together.
 
-## Features
+![A new session: the folder, who works, the mode](docs/design/crew/start.png)
 
-- **One history.** List, search and read the sessions of all agents. Agents reach it through frag's
-  MCP server. A new store starts empty; `frag import` brings older sessions in one by one.
-- **Any session in any agent.** Each agent keeps its own native session. A new agent gets a short
-  handoff; when you return to an earlier one, its session resumes with the news since then.
-- **Background.** Agents and crews run in processes of their own. `ctrl+]` returns to the list, and
-  closing frag stops nothing. Inside herdr and herdr-app each one opens in its own tab.
-- **Crew.** A Coordinator you talk to and roles of any agent, defined once. See [Crew](#crew).
-- **Shared rules, skills and memory** in `~/.agents`, used by all agents. See [Setup](#setup).
-- **Usage.** `u` or `frag usage` shows live subscription quotas and local usage.
-- **Team workspaces** (optional): share memory notes, sessions and crews through a self-hosted
-  `frag-server`. See [Team workspaces](#team-workspaces).
+## What it does
+
+- **One history.** List, search and read the sessions of all agents in one place. The agents can search it too.
+- **Any session in any agent.** Go on in another agent with a short handoff. When you return to the first one, its own
+  session goes on with the news since then.
+- **[Solo](#solo).** One agent works and calls your other agents for help when it needs them.
+- **[Crew](#crew).** You talk to a Coordinator, which gives larger jobs to roles, each with its own agent, model and effort.
+- **Work in the background.** Agents, Solo and crews go on after you close frag. Inside
+  herdr and herdr-app each one gets a tab of its own.
+- **Shared skills and memory** in `~/.agents` for all agents. See [Setup](#setup) and [Memory](#memory).
+- **Live limits.** What is left of each subscription, asked from the agents themselves.
+- **[Team workspaces](#team-workspaces)** (optional): share notes, sessions and crews through your own `frag-server`.
+
+One agent is enough. frag offers those you have installed, and fits crews and Solo to them.
 
 ## Requirements
 
 - Linux or macOS (Apple Silicon and Intel)
-- A recent stable Rust toolchain (edition 2024) to build from source
-- At least one of: `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI), `copilot` (GitHub Copilot CLI)
+- At least one agent, installed and signed in: `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI) or
+  `copilot` (GitHub Copilot CLI)
+- To build from source: a recent stable Rust toolchain (edition 2024) and a C compiler
 
 ## Install
 
@@ -30,44 +34,129 @@ together as a crew. A session begun in one agent goes on in another with a hando
 cargo install --locked --git https://github.com/filip-spaldon/frag
 ```
 
-This builds the latest final release from `master`. Or download a prebuilt binary (Linux
-`x86_64`, macOS `aarch64` / `x86_64`) from the
-[releases](https://github.com/filip-spaldon/frag/releases) and put it on your `PATH`.
+This builds the current state of `master`, which holds final versions only. Or take a prebuilt binary (Linux `x86_64`, macOS `aarch64` and
+`x86_64`) from the [releases](https://github.com/filip-spaldon/frag/releases) and put it on your `PATH`. Beta versions
+are marked there as pre-releases; `--tag` builds one of them.
 
-Beta versions are marked as pre-releases. To build one, pass its tag, for example
-`--tag v0.10.0-beta.1`. Betas carry new features before a final release and may change.
+### Upgrade from 0.10 or older
+
+Version 0.11 starts with an empty database and refuses the old one without changing it. To set the old one aside:
+
+1. Copy `~/.config/frag` to `DIR/config` and `~/.local/share/frag` to `DIR/data`.
+2. `frag reset --plan` shows what would go. `frag reset --backup DIR` compares it with your copy and does it after you type `reset`.
+3. `frag setup` registers frag in the agents. `frag import --list` shows older sessions you can bring back one by one.
+
+With a team, update `frag-server` first, then join each workspace again.
 
 ## Getting started
 
-Install and log in to the agents themselves first; frag uses their normal homes and logins.
-
 ```sh
 frag setup    # register frag in the agents: shows every change and asks first
-frag          # open the TUI
+frag          # open the window
 ```
 
-Other commands:
+Press `n` for a new session: choose the folder and who works in it (one agent, Solo or a crew), and type a first message if you like.
+`enter` on a session in the list goes on with it, and asks who opens it when nothing runs there.
+
+| Key | In the list |
+|---|---|
+| `n` / `enter` | new session / open |
+| `/` | search all sessions |
+| `v` | details and the whole conversation |
+| `x` | stop what runs in a session |
+| `a` / `d` / `e` | archive / delete / rename |
+| `f` / `s` / `tab` | filter / sort / archived, hidden and trash |
+| `u` / `,` / `?` | usage / settings / all keys |
+| `q` | close the window; what runs goes on |
+
+`ctrl+]` leaves a running agent, Solo or crew and returns to the list. The list shows who has a session with one letter each: `C` Claude, `X` Codex,
+`A` Agy, `G` Copilot, `S` Solo, `W` a crew.
+
+## Solo
+
+One agent works as in its own window, and your other agents are at hand. It calls one by itself for a second look at a large or
+risky change, or because you ask: "let Codex check the migration". If a skill or tool belongs to only one of
+your agents, just name it, and the agent passes the work on.
+
+![Solo: the agents of a session, above the line you write in](docs/design/crew/solo-agent.png)
+
+- `/agent` shows the agents of the session. `←→` chooses a value, `enter` changes it. `enter` on `helper` makes that agent lead.
+- `/model` and `/effort` change the leading agent quickly, `/model claude opus` another one.
+- A Solo session at rest can go on as a crew, and back: open it with `v`, then `enter`.
+
+From the shell: `frag solo new "add a --json flag" --agent codex`.
+
+## Crew
+
+You talk to the Coordinator. It does small things itself and gives larger ones to its roles, one at a time. Each role is a
+full agent with its own session, and may use its own subagents. The built-in crew has a Planner, an Executor, a Tester and a Reviewer.
+
+![The roles of a crew](docs/design/crew/roles.png)
+
+`/roles` changes the agent, model, effort and access of a role while the crew runs, and `x` turns a role off or on. This holds for
+this crew only; `s` saves the roles as a preset for new ones. Settings (`,`, tab Crew) edits the presets, or turns crews off.
+
+From the shell:
 
 ```sh
-frag open --agent codex [session]      # open a session, or a new one, in this terminal
-frag ls / frag search <text> / frag show <id>
-frag import --list                     # older native sessions of this folder
-frag reset --plan                      # what a start from zero would delete; --backup DIR does it, after asking
-frag doctor                            # versions, formats, registration, protected paths
+frag crew new "add a --json flag"      # a crew in this folder
+frag crew ls | open <id> | log <id> | stop <id>
+frag crew say <id> "also the docs"
+frag crew answer <id> <question> once|crew|no [reason]
 ```
 
-In the TUI press `?` for help, `,` for settings, `n` for a new session and `enter` to open one:
-choose Claude, Codex, Agy, Copilot or a crew. `ctrl+]` leaves a running agent and returns to the list.
+### In the window of Solo and a crew
 
-### Setup
+The conversation shows short notes on how the work goes, a row for everyone who works, and one answer in your language. `↑` selects, `enter`
+opens details, and **How it went** below an answer unfolds into time, tokens, tests and what was not finished.
 
-`frag setup` adds frag's MCP server to each agent, lets the agents use frag's reading tools without
-asking, links the skills in `~/.agents/skills`, points Claude's memory to `~/.agents/memory` and
-turns Codex's own memory off. It backs up each file first. `frag setup --undo` takes back what it
-added and leaves what you changed later. Outside setup, frag never writes agent configuration, and
-it never changes an agent's transcripts or databases.
+**Keep writing while they work.** What belongs to the work reaches the one who works. A task of its own waits in line and starts when
+the work before it is done.
 
-Rules files are yours: setup only names agents that do not read `~/.agents/AGENTS.md`.
+| Command | Does |
+|---|---|
+| `/next` | shows what waits; `/next TEXT` puts a task in line |
+| `/btw TEXT` | a conversation beside the work: it only reads, and does not disturb |
+| `/goal TEXT` | works until TEXT is true; asks after 10 rounds or 500k tokens |
+| `/loop 30m TEXT` | repeats a message or a command |
+| `/schedule 18:00 TEXT` | sends it later; also `2h`, `tomorrow 9:00`, `daily 9:00` |
+| `/changes` | files changed in the git project, with diffs |
+| `/usage` | limits of the agents |
+| `/context`, `/compact` | how full each context is, and making room |
+| `/mode` | what is asked before it happens, also `shift+tab` |
+| `/plan`, `/review`, `/init` | the same in every agent |
+| `/rename`, `/stop` | names the session, stops the work |
+
+`/` lists all commands, also those of the agent that work here. `@` names a skill, a file or a folder. `ctrl+v` adds an image.
+
+### Modes
+
+They mean the same for every agent and can change while the work goes on.
+
+| Mode | Asks |
+|---|---|
+| Ask | before edits and commands |
+| Edits | before everything but edits in the project |
+| Auto (default) | when the agent's own auto mode, sandbox or reviewer wants your word |
+| Plan | never edits; reads and proposes |
+| Bypass | never; must be confirmed |
+
+A question is a card in the window: yes once, yes until the crew or Solo ends (not in Auto), or no with a reason. Outside Bypass `sudo` never runs: the
+agent writes the command down for you. Allow rules you gave Codex, Agy or Copilot yourself apply before frag is asked; `frag doctor`
+lists them.
+
+In a git project the work happens on your current branch, also with uncommitted changes. `/changes` follows only files in the project's git; for
+files outside it, such as in `~/.config`, frag has no diff and no undo.
+
+## Setup
+
+`frag setup` adds frag's MCP server to each agent, lets Claude and Agy use its reading tools without asking, links the skills in `~/.agents/skills` for
+Claude and Agy, points Claude's memory to `~/.agents/memory` and turns Codex's own memory off. It shows every change, asks once and
+backs up each file. `frag setup --undo` takes back what it added and leaves what you changed later. Run it again after you
+install another agent.
+
+Outside setup frag never writes the configuration of an agent, and it never changes an agent's transcripts or databases. Rules files are
+yours: setup only names the agents that do not read `~/.agents/AGENTS.md`.
 
 ### Completion for zsh
 
@@ -75,8 +164,8 @@ Rules files are yours: setup only names agents that do not read `~/.agents/AGENT
 frag completions zsh --install     # --uninstall takes it back out
 ```
 
-Then `tab` completes commands, options, sessions and crews with their names, agents and workspaces. frag asks before it
-changes `.zshrc`, which is needed only if zsh has no folder of yours for completions.
+Then `tab` completes commands, options, sessions, crews and workspaces. frag asks before it changes `.zshrc`, which is needed only if
+zsh has no folder of yours for completions.
 
 ### Mouse and clipboard
 
@@ -99,66 +188,17 @@ Hold Shift while dragging for native terminal selection where supported. To swit
 input and selection off or back on, open Settings with `,`, select Config and press `m`.
 The change takes effect immediately and is saved as `mouse` under `[frag]` in `config.toml`.
 
-## Crew
-
-A crew is a session in which you talk to one agent, the Coordinator. It does small things itself and
-gives larger jobs to its roles, one at a time. Each role is a full agent with its own session, and
-may use its own subagents.
-
-Press `n` or open a session, and choose the crew. From the CLI:
+## Commands
 
 ```sh
-frag crew new "add a --json flag"      # make a crew in this folder
-frag crew open <id>                    # its window
-frag crew say <id> "also the docs"
-frag crew answer <id> <question> once|crew|no [reason]
-frag crew ls | log <id> | stop <id>
+frag open --agent codex [session]      # open a session, or a new one, in this terminal
+frag ls / frag search <text> / frag show <id>
+frag import --list                     # older native sessions of this folder
+frag usage                             # limits and local usage
+frag doctor                            # versions, formats, registration, protected paths
 ```
 
-`/roles` in the window changes the agent, model or effort of a role while the crew runs, and turns a role off or on
-(`x`), for this crew only; a role that works changes once its work has ended. `s` there saves the roles as a preset. A new crew
-starts with the preset you choose in the New session dialog. The settings (`,`, tab Crew) copy, change and remove presets.
-
-The window shows one answer per message and one line per role. `enter` opens the details, `c` the
-changes, `/` the commands, `@` the Coordinator's skills and files.
-
-**Modes** hold for every role and can change while the crew works (`shift+tab`):
-
-| Mode | Asks |
-|---|---|
-| Ask | before edits and commands |
-| Edits | before everything but edits in the project |
-| Auto (default) | before what is dangerous: deleting, publishing, logins, the system |
-| Plan | never edits; reads and proposes |
-| Bypass | never; must be confirmed |
-
-A question from any role appears in the window: once, until the crew ends (not in Auto), or no with a reason. Allow
-rules you gave Codex, Agy or Copilot yourself apply before frag is asked; `frag doctor` lists them.
-
-**Changes.** In a git project the crew works on your current branch, also with uncommitted changes,
-and makes no branches or commits of its own. `/changes` shows what it changed there. Files outside git, such as in `~/.config`,
-are not followed: frag has no diff and no undo for them.
-
-**Your own crews** go to `~/.config/frag/config.toml`:
-
-```toml
-[crews.small]
-mode = "auto"
-
-[crews.small.roles.coordinator]
-agent = "claude"
-
-[crews.small.roles.executor]
-agent = "codex"
-job = "Makes the changes."
-access = "write"
-
-[crews.small.roles.tester]
-agent = "agy"
-job = "Runs the tests."
-access = "tests"
-run = "after_changes"
-```
+`frag --help` lists all of them.
 
 ## Memory
 
@@ -200,7 +240,8 @@ similarity (silently falling back to FTS5 if the server is stopped):
 ## Team workspaces
 
 Team workspaces are optional. A self-hosted `frag-server` (PostgreSQL with pgvector) shares
-memory notes, workspace instructions and skills, and team sessions. You continue a teammate's
+memory notes, workspace instructions and skills, and team sessions. New sessions in a project bound to a workspace are shared by
+themselves, without what tools printed; `p` in the list makes one private. You continue a teammate's
 session as your own; theirs does not change. Your personal store stays local.
 
 **Fresh server**
@@ -286,25 +327,69 @@ Before anything leaves your machine, frag scans it for secrets and refuses to se
 redacts it with `--redact`). The server scans every write again. Details are in
 [SPEC.md](SPEC.md), section 16.4.
 
+## Configuration
+
+Settings (`,`) covers most of it. The file is `~/.config/frag/config.toml`:
+
+```toml
+[frag]
+agents = ["claude", "codex"]     # without it: every agent that is installed
+crew = true                      # false turns crews off; Solo stays
+
+[solo]
+agent = "claude"
+mode = "auto"
+
+[solo.helpers.codex]
+effort = "high"
+
+[btw]                            # who answers /btw; without it the agent you talk to
+agent = "claude"
+model = "haiku"
+
+[crews.small]                    # a preset for new crews
+mode = "auto"
+
+[crews.small.roles.coordinator]
+agent = "claude"
+
+[crews.small.roles.executor]
+agent = "codex"
+job = "Makes the changes."
+access = "write"
+
+[crews.small.roles.tester]
+agent = "agy"
+job = "Runs the tests."
+access = "tests"
+run = "after_changes"
+```
+
 ## Data locations
 
 | Path | Content |
 |---|---|
 | `~/.config/frag` | frag's settings and your crews |
 | `~/.agents` | rules, skills and memory shared by all agents |
-| `~/.local/share/frag` | index, session records, recorded changes, team caches |
+| `~/.local/share/frag` | database, session records, team caches |
 | `~/.local/state/frag` | log, and what `frag setup --undo` takes back |
 
-The index holds the text of your sessions, which may include secrets from command output. Keep it out
+The database holds the text of your sessions, which may include secrets from command output. Keep it out
 of version control.
 
 ## Status
 
-Early and evolving. Native session formats of the agents are undocumented and change between
-versions; frag reads them defensively, and `frag doctor` reports format problems. The design
-is in [SPEC.md](SPEC.md), the change log in [CHANGELOG.md](CHANGELOG.md).
+Early and evolving. The session formats of the agents are undocumented and change between
+versions; frag reads them defensively, and `frag doctor` reports what it does not know. The design
+is in [SPEC.md](SPEC.md), the changes per release in [CHANGELOG.md](CHANGELOG.md), and all screens of Solo and the
+crew in [docs/design/crew](docs/design/crew/README.md).
 
 ## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
 
 New work happens on feature branches that merge into `dev` after a local test. Beta releases are
 tagged from `dev`. `master` holds final versions only, and final releases are tagged from it. CI

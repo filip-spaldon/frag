@@ -1,142 +1,279 @@
 //! Codex adapter: reads `~/.codex/sessions/**/rollout-*.jsonl` (SPEC §8.2).
 
 use super::{Adapter, read_lines_from};
-use crate::config::AgentCfg;
 use crate::curation;
 use crate::markers;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, ToolCall, ToolOutput, parse_ts};
 use crate::noise::{self, Class};
-use anyhow::{Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
-/// What the driver sends in `thread/start` for a crew role; none of it goes into argv.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CodexStart {
-    pub cwd: PathBuf,
-    pub model: String,
-    pub effort: String,
-    /// Shared developer instructions plus the role prompt.
-    pub developer_instructions: String,
-    /// `config` of the thread: `mcp_servers` (shared servers and `frag mcp` with the crew
-    /// environment) and `model_reasoning_effort`.
-    pub config: Value,
-    /// `read-only`, `workspace-write` or `danger-full-access`.
-    pub sandbox: &'static str,
-    /// `never` or `untrusted` (ask: Codex asks before edits and untrusted commands).
-    pub approval_policy: &'static str,
+use crate::crew::{def::{Access, Mode}, driver::RoleStart};
+use anyhow::ensure;
+use serde_json::json;
+use std::process::Command;
+
+pub(crate) fn role_command(command: &mut Command, role: &RoleStart<'_>) -> Result<()> {
+    for value in [&role.def.model, &role.def.effort] {
+        ensure!(value.is_empty() || super::valid_model(value), "invalid Codex model or effort");
+    }
+    command.arg("app-server");
+    if !role.def.subagents {
+        command.args(["-c", "agents.enabled=false"]);
+    }
+    Ok(())
 }
 
-impl CodexStart {
-    pub fn thread_start_params(&self) -> Value {
-        let mut params = serde_json::json!({
-            "cwd": self.cwd, "developerInstructions": self.developer_instructions,
-            "sandbox": self.sandbox, "approvalPolicy": self.approval_policy, "config": self.config,
-        });
-        if !self.model.is_empty() { params["model"] = serde_json::json!(self.model); }
-        params
+/// What runs without a request in every folder: the user's allow rules and approved MCP tools.
+pub(super) fn own_allow_rules(root: &Path) -> Vec<String> {
+    let mut out = allow_rules(root);
+    let file = root.join("config.toml");
+    match std::fs::read_to_string(&file).map(|text| toml::from_str::<Value>(&text)) {
+        Ok(Ok(config)) => out.extend(approved_tools(&config)),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        _ => out.push(unknown(&file)),
     }
+    out
+}
+
+/// The same for one folder, with the `config` Codex has there. `project`: the folder, if the user trusts it.
+pub(crate) fn unasked(root: &Path, project: Option<&Path>, config: &Value) -> Vec<String> {
+    let mut out = allow_rules(root);
+    if let Some(cwd) = project {
+        let top = crate::memory::find_git_root(cwd).map_or_else(|| cwd.to_owned(), |(top, _)| top);
+        let folders: Vec<_> = cwd.ancestors().take_while(|folder| folder.starts_with(&top)).map(|folder| folder.join(".codex")).collect();
+        out.extend(folders.iter().rev().filter(|folder| *folder != root).flat_map(|folder| allow_rules(folder)));
+    }
+    out.extend(approved_tools(config));
+    out
+}
+
+/// A source that is there and cannot be read may allow anything.
+fn unknown(path: &Path) -> String { format!("unreadable, so unknown: {}", path.display()) }
+
+/// The MCP tools that Codex calls without a request, but not frag's own that only read.
+fn approved_tools(config: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (server, entry) in config["mcp_servers"].as_object().into_iter().flatten().filter(|(_, entry)| entry["enabled"] != false) {
+        if entry["default_tools_approval_mode"] == "approve" { out.push(format!("mcp({server}/*)")); }
+        for (tool, settings) in entry["tools"].as_object().into_iter().flatten() {
+            let reads = server == "frag" && crate::setup::READ_TOOLS.contains(&tool.as_str());
+            if settings["approval_mode"] == "approve" && !reads { out.push(format!("mcp({server}/{tool})")); }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The allow rules in `rules/*.rules`. What they match runs without a request and outside the sandbox.
+fn allow_rules(root: &Path) -> Vec<String> {
+    let folder = root.join("rules");
+    let entries = std::fs::read_dir(&folder).and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect::<std::io::Result<Vec<_>>>());
+    let mut files = match entries {
+        Ok(files) => files,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return vec![unknown(&folder)],
+    };
+    files.retain(|path| path.extension().is_some_and(|e| e == "rules"));
+    files.sort();
+    let mut out = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            out.push(unknown(&file));
+            continue;
+        };
+        let Some(tokens) = rule_tokens(&text) else {
+            out.push(unknown(&file));
+            continue;
+        };
+        let (calls, complete) = rule_calls(&tokens);
+        for call in calls {
+            if call.iter().any(|argument| !matches!(argument, [Token::Word(_), Token::Sign('='), _, ..])) {
+                out.push(super::unreadable_rule(&file));
+                continue;
+            }
+            let argument = |name: &str| call.iter().find_map(|argument| match argument {
+                [Token::Word(word), Token::Sign('='), value @ ..] if word == name => Some(value),
+                _ => None,
+            });
+            let decisions = call.iter().filter(|argument| matches!(argument, [Token::Word(word), ..] if word == "decision")).count();
+            if decisions > 1 {
+                out.push(super::unreadable_rule(&file));
+                continue;
+            }
+            // Without a decision a rule allows.
+            if let Some([Token::Text(decision)]) = argument("decision") && decision != "allow" { continue; }
+            match argument("pattern").and_then(rule_commands) {
+                Some(commands) => out.extend(commands.iter().map(|command| format!("command({command})"))),
+                None => out.push(super::unreadable_rule(&file)),
+            }
+        }
+        if !complete { out.push(unknown(&file)); }
+    }
+    out
+}
+
+/// The rule files are Starlark: strings, names and signs, with comments after `#`.
+#[derive(PartialEq)]
+enum Token { Text(String), Word(String), Sign(char) }
+
+fn rule_tokens(mut rest: &str) -> Option<Vec<Token>> {
+    let mut out = Vec::new();
+    while let Some(first) = rest.chars().next() {
+        match first {
+            '#' => rest = rest.find('\n').map_or("", |end| &rest[end..]),
+            '"' | '\'' => {
+                let long = first.to_string().repeat(3);
+                let quote = if rest.starts_with(&long) { long } else { first.to_string() };
+                rest = &rest[quote.len()..];
+                let mut text = String::new();
+                while !rest.is_empty() && !rest.starts_with(&quote) {
+                    let mut chars = rest.chars();
+                    let ch = chars.next()?;
+                    let next = if ch == '\\' { chars.next()? } else { ch };
+                    text.push(next);
+                    rest = chars.as_str();
+                }
+                rest = rest.strip_prefix(&quote)?;
+                out.push(Token::Text(text));
+            }
+            c if c.is_alphanumeric() || c == '_' => {
+                let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len());
+                out.push(Token::Word(rest[..end].into()));
+                rest = &rest[end..];
+            }
+            c => {
+                if !c.is_whitespace() { out.push(Token::Sign(c)); }
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Top-level `prefix_rule(…)` calls with stack-checked brackets. `false` when anything else appears.
+fn rule_calls(tokens: &[Token]) -> (Vec<Vec<&[Token]>>, bool) {
+    let (mut calls, mut i, mut complete) = (Vec::new(), 0, true);
+    while i < tokens.len() {
+        if !matches!(&tokens[i], Token::Word(word) if word == "prefix_rule")
+            || tokens.get(i + 1) != Some(&Token::Sign('('))
+        {
+            complete = false;
+            break;
+        }
+        let (mut arguments, mut stack, mut start) = (Vec::new(), vec![')'], i + 2);
+        let mut j = i + 2;
+        let mut closed = false;
+        while j < tokens.len() {
+            match &tokens[j] {
+                Token::Sign('(') => stack.push(')'),
+                Token::Sign('[') => stack.push(']'),
+                Token::Sign('{') => stack.push('}'),
+                Token::Sign(c @ (')' | ']' | '}')) => {
+                    if stack.pop() != Some(*c) {
+                        complete = false;
+                        break;
+                    }
+                    if stack.is_empty() {
+                        if start < j { arguments.push(&tokens[start..j]); }
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                }
+                Token::Sign(',') if stack.len() == 1 => {
+                    arguments.push(&tokens[start..j]);
+                    start = j + 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if !closed {
+            complete = false;
+            break;
+        }
+        calls.push(arguments);
+        i = j;
+    }
+    (calls, complete)
+}
+
+/// The commands of a pattern: a list of words, or of lists of words to choose from.
+fn rule_commands(pattern: &[Token]) -> Option<Vec<String>> {
+    let [Token::Sign('['), words @ .., Token::Sign(']')] = pattern else { return None };
+    let mut commands = vec![String::new()];
+    let mut choice: Option<Vec<&str>> = None;
+    for token in words {
+        let found = match token {
+            Token::Sign('[') if choice.is_none() => { choice = Some(Vec::new()); continue }
+            Token::Sign(']') => choice.take()?,
+            Token::Sign(',') => continue,
+            Token::Text(word) => match &mut choice {
+                Some(choice) => { choice.push(word); continue }
+                None => vec![word.as_str()],
+            },
+            _ => return None,
+        };
+        commands = commands.iter().flat_map(|command| found.iter().map(move |word| {
+            let plain = !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || "_-./:=+,@%".contains(c));
+            let word = if plain { word.to_string() } else { format!("'{}'", word.replace('\'', r"'\''")) };
+            if command.is_empty() { word } else { format!("{command} {word}") }
+        })).collect();
+        if commands.len() > 64 { return None; }
+    }
+    (!words.is_empty() && !commands.is_empty()).then_some(commands)
+}
+
+fn role_sandbox(mode: Mode, access: Access) -> &'static str {
+    match mode {
+        _ if access == Access::Read => "read-only",
+        Mode::Plan => "read-only",
+        Mode::Ask | Mode::Edits | Mode::Auto => "workspace-write",
+        Mode::Bypass => "danger-full-access",
+    }
+}
+
+fn approvals(mode: Mode, access: Access) -> (&'static str, &'static str) {
+    if mode == Mode::Auto && access != Access::Read { ("on-request", "auto_review") } else { ("untrusted", "user") }
+}
+
+/// The limits of a role when its thread starts. With
+/// `never` nothing reaches frag, so only a role without limits gets it: not `tests` in Bypass.
+pub(crate) fn role_mode(mode: Mode, access: Access) -> Value {
+    let sandbox = role_sandbox(mode, access);
+    let (policy, reviewer) = approvals(mode, access);
+    let never = mode == Mode::Bypass && access == Access::Write;
+    let config = if sandbox == "danger-full-access" { json!({}) } else { json!({"sandbox_workspace_write.network_access":false}) };
+    json!({"sandbox":sandbox,"approvalPolicy":if never { "never" } else { policy },"approvalsReviewer":reviewer,"config":config})
+}
+
+/// The same limits for the next turns of a running thread. Its MCP servers keep their settings, and
+/// `never` would refuse their tools, so here Codex asks also in Bypass, where frag allows all.
+/// `writable`: more folders where the sandbox of a role that writes lets it write.
+pub(crate) fn turn_mode(mode: Mode, access: Access, writable: &[PathBuf]) -> Value {
+    let sandbox = match role_sandbox(mode, access) {
+        "read-only" => json!({"type":"readOnly","networkAccess":false}),
+        "workspace-write" if !writable.is_empty() => json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":writable}),
+        "workspace-write" => json!({"type":"workspaceWrite","networkAccess":false}),
+        _ => json!({"type":"dangerFullAccess"}),
+    };
+    let (policy, reviewer) = approvals(mode, access);
+    json!({"sandboxPolicy":sandbox,"approvalPolicy":policy,"approvalsReviewer":reviewer})
 }
 
 pub struct CodexAdapter {
     root: PathBuf,
-    workspace_envs: Option<PathBuf>,
-}
-
-pub(crate) fn mcp_server(m: &crate::settings::McpServer) -> Option<Value> {
-    if let Some(url) = &m.url {
-        Some(serde_json::json!({"url": url, "http_headers": m.headers, "env_http_headers": m.env_headers}))
-    } else {
-        m.command.as_ref().map(|command| serde_json::json!({"command": command, "args": m.args, "env": m.env}))
-    }
 }
 
 impl CodexAdapter {
-    /// `codex app-server` in frag's Codex home, plus the `thread/start` settings of one crew
-    /// role. The driver sends the same settings with `thread/resume` when the request names a thread.
-    pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<(Command, CodexStart)> {
-        req.validate()?;
-        let inj = &req.injection;
-        // A write role that runs without asking (auto, bypass) also uses the shared MCP servers
-        // without asking: under approval policy `never` Codex refuses unannotated MCP tools.
-        let approve_shared = matches!(req.grant(), super::Grant::Write { ask: false } | super::Grant::Bypass);
-        let mut servers = serde_json::Map::new();
-        // Home entries supplied for the direct CLI must still obey the role's MCP selection.
-        for name in crate::env::codex_manages_mcp(&req.frag_paths)?.into_iter().map(|(name, _)| name) {
-            if crate::settings::valid_name(&name) {
-                servers.insert(name, serde_json::json!({"enabled": false}));
-            }
-        }
-        for (name, m) in &inj.mcp {
-            if !crate::settings::valid_name(name) {
-                continue;
-            }
-            let Some(mut v) = mcp_server(m) else { continue };
-            if approve_shared {
-                v["default_tools_approval_mode"] = "approve".into();
-            }
-            servers.insert(name.clone(), v);
-        }
-        let (command, args) = req.frag_mcp()?;
-        let env: serde_json::Map<String, Value> =
-            req.mcp_env(AgentKind::Codex).into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
-        // frag's own tools are scoped per role. Codex treats tools without annotations as
-        // destructive and refuses them under approval policy `never`, so approve them here.
-        servers.insert("frag".into(), serde_json::json!({"command": command, "args": args, "env": env,
-            "default_tools_approval_mode": "approve"}));
-        let mut text = inj.instructions_text.clone().unwrap_or_default();
-        if !text.is_empty() && !req.role_prompt.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(&req.role_prompt);
-        let (sandbox, approval_policy) = match req.grant() {
-            super::Grant::ReadOnly => ("read-only", "never"),
-            super::Grant::Write { ask: true } => ("workspace-write", "untrusted"),
-            super::Grant::Write { ask: false } => ("workspace-write", "never"),
-            super::Grant::Bypass => ("danger-full-access", "never"),
-        };
-        let start = CodexStart {
-            cwd: req.cwd.clone(), model: req.model.clone(), effort: req.effort.clone(),
-            developer_instructions: text,
-            config: {
-                // Shared and plugin skills already have links in the home. A thread needs
-                // neither plugin startup hooks nor the interactive app and workspace UI.
-                let mut config = serde_json::json!({"mcp_servers": servers, "features": {
-                    "hooks": false, "plugins": false, "apps": false, "tui_workspace": false
-                }});
-                if !req.effort.is_empty() { config["model_reasoning_effort"] = serde_json::json!(req.effort); }
-                // A role without subagents gets no agent tools at all, not only an instruction.
-                let coordinator = req.access == super::Access::ToolsOnly;
-                if coordinator || inj.denied_subagents.iter().any(|name| name == "*") {
-                    config["features"]["multi_agent"] = false.into();
-                    config["features"]["multi_agent_v2"] = false.into();
-                }
-                if coordinator {
-                    config["features"]["skip_host_skill_discovery"] = true.into();
-                }
-                config
-            },
-            sandbox, approval_policy,
-        };
-        let mut c = Command::new(&cfg.binary);
-        c.arg("app-server");
-        req.apply_env(&mut c, AgentKind::Codex);
-        // frag's own Codex home: the user's ~/.codex stays out of it.
-        c.env("CODEX_HOME", &self.root);
-        Ok((c, start))
-    }
-
     pub fn new(root: PathBuf) -> Self {
-        Self { root, workspace_envs: None }
-    }
-
-    pub fn with_workspace_envs(mut self, root: PathBuf) -> Self {
-        self.workspace_envs = Some(root);
-        self
+        Self { root }
     }
 }
 
@@ -162,7 +299,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Text of a tool output value: string, `{output|text|content}` object, or list of blocks.
-fn output_text(v: &Value) -> String {
+pub fn output_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(a) => a.iter().map(output_text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"),
@@ -183,6 +320,64 @@ fn output_text(v: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// What Codex's `exec` and `wait` gave back: it runs its commands from a script.
+#[derive(Debug)]
+pub struct Script {
+    /// The script ended with an error.
+    pub threw: bool,
+    /// The script goes on under this id, and `wait` asks for the rest.
+    pub cell: Option<String>,
+    /// The results of commands it printed. Many scripts print only the text of a result: then no
+    /// code is known.
+    pub results: Vec<Printed>,
+}
+
+#[derive(Debug)]
+pub struct Printed {
+    pub code: Option<i64>,
+    /// The command goes on under this id, and `write_stdin` asks for the rest.
+    pub session: Option<i64>,
+    pub output: String,
+}
+
+impl Script {
+    pub fn failed(&self) -> bool {
+        self.threw || self.results.iter().any(|r| r.code.is_some_and(|code| markers::failed(code, &r.output)))
+    }
+}
+
+/// Reads the output of `exec` or `wait`, as `output_text` joins it; `None` for another tool. A
+/// result is a JSON object at the start of a line. Other text is never searched for a code: printed
+/// files and logs speak of codes too.
+pub fn script(output: &str) -> Option<Script> {
+    let (state, printed) = output.split_once('\n').unwrap_or((output, ""));
+    let threw = state.starts_with("Script failed");
+    let cell = state.strip_prefix("Script running with cell ID ").map(|id| id.trim().to_string());
+    if !threw && cell.is_none() && !state.starts_with("Script completed") {
+        return None;
+    }
+    let mut results = Vec::new();
+    let mut rest = printed;
+    while !rest.is_empty() {
+        if rest.starts_with('{') {
+            let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            if let Some(Ok(value)) = values.next() {
+                results.extend(command_result(&value));
+                // Past the whole object: it may have more lines.
+                rest = &rest[values.byte_offset()..];
+            }
+        }
+        rest = rest.split_once('\n').map_or("", |(_, next)| next);
+    }
+    Some(Script { threw, cell, results })
+}
+
+fn command_result(v: &Value) -> Option<Printed> {
+    v.get("chunk_id")?;
+    let (code, session) = (v["exit_code"].as_i64(), v["session_id"].as_i64());
+    (code.is_some() || session.is_some()).then(|| Printed { code, session, output: v["output"].as_str().unwrap_or_default().into() })
 }
 
 fn tool_item(sref: String, ts: Option<i64>, name: &str, call_id: &str, input: String) -> ParsedItem {
@@ -237,6 +432,18 @@ impl CodexAdapter {
                     .filter_map(|b| b.get("text").and_then(Value::as_str))
                     .collect::<Vec<_>>()
                     .join("\n");
+                let text = if role == "developer" {
+                    text.split('\n').filter(|line| {
+                        if let Some((link, _)) = noise::split_link_line(line) {
+                            out.developer_link.get_or_insert_with(|| link.to_string());
+                            false
+                        } else {
+                            true
+                        }
+                    }).collect::<Vec<_>>().join("\n")
+                } else {
+                    text
+                };
                 if text.trim().is_empty() {
                     return;
                 }
@@ -310,17 +517,6 @@ impl Adapter for CodexAdapter {
         // Closing a `/side` pane moves its rollout here. Other archived threads stay out.
         let mut archived = Vec::new();
         walk(&self.root.join("archived_sessions"), &mut archived);
-        if let Some(root) = &self.workspace_envs
-            && let Ok(workspaces) = std::fs::read_dir(root)
-        {
-            for entry in workspaces.flatten() {
-                let archive = entry.path().join("codex/archived_sessions");
-                // A symlink already points to the canonical archive.
-                if std::fs::symlink_metadata(&archive).is_ok_and(|meta| meta.is_dir()) {
-                    walk(&archive, &mut archived);
-                }
-            }
-        }
         out.extend(archived_side_chats(archived));
         out.sort();
         Ok(out)
@@ -331,9 +527,11 @@ impl Adapter for CodexAdapter {
     fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
         let (lines, new_offset) = read_lines_from(path, from)?;
         let mut out = ParseOutput { new_offset, ..Default::default() };
+        let mut paginated = false;
         for (off, line) in &lines {
             let Ok(rec) = serde_json::from_str::<Value>(line) else {
                 out.unknown_records += 1;
+                out.broken = true;
                 continue;
             };
             let ty = rec.get("type").and_then(Value::as_str).unwrap_or("");
@@ -351,9 +549,11 @@ impl Adapter for CodexAdapter {
             let pty = p.get("type").and_then(Value::as_str).unwrap_or("");
             match ty {
                 "session_meta" => {
+                    paginated = p.get("history_mode").and_then(Value::as_str) == Some("paginated");
                     out.meta.native_id = p.get("id").and_then(Value::as_str).map(str::to_string);
                     if let Some(c) = p.get("cwd").and_then(Value::as_str) {
                         out.meta.cwd = Some(c.to_string());
+                        out.meta.start_cwd.get_or_insert_with(|| c.to_string());
                     }
                     out.meta.source = p.get("source").and_then(Value::as_str).map(str::to_string);
                     if p.get("thread_source").and_then(Value::as_str) == Some(SIDE_CHAT) {
@@ -366,6 +566,7 @@ impl Adapter for CodexAdapter {
                             }
                         }
                     }
+                    out.derived_from.extend(p.get("forked_from_id").and_then(Value::as_str).filter(|id| super::valid_native_id(id)).map(str::to_string));
                     let src_obj = p.get("source").is_some_and(Value::is_object);
                     let guardian = p.get("thread_source").and_then(Value::as_str) == Some("guardian_review");
                     if src_obj || guardian {
@@ -416,10 +617,11 @@ impl Adapter for CodexAdapter {
                         out.items.push(tool_item(base, ts, name, id, input));
                     }
                     "function_call_output" | "custom_tool_call_output" => {
+                        let output = output_text(p.get("output").unwrap_or(&null));
                         out.outputs.push(ToolOutput {
                             call_id: p.get("call_id").and_then(Value::as_str).unwrap_or("").to_string(),
-                            output: output_text(p.get("output").unwrap_or(&null)),
-                            is_error: false,
+                            is_error: script(&output).is_some_and(|s| s.failed()),
+                            output,
                         });
                     }
                     t if SKIPPED_PAYLOADS.contains(&t) => {}
@@ -463,6 +665,8 @@ impl Adapter for CodexAdapter {
             out.side = crate::model::side_pairs(&id, &items[boundary + 1..]);
             return Ok(out);
         }
+        out.paginated_unreadable = paginated && !out.meta.is_subagent
+            && out.items.iter().all(|item| item.kind == ItemKind::Injected) && out.outputs.is_empty();
         if !out.meta.is_subagent && from == 0 {
             out.meta.title = curation::title_source(&out.items)
                 .map(|t| noise::one_line(t, 80))
@@ -475,6 +679,64 @@ impl Adapter for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_codex_runs_unasked_is_listed_or_unknown() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".codex");
+        assert!(own_allow_rules(&root).is_empty(), "nothing is there");
+        let write = |file: &str, text: &str| {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write("config.toml", r#"
+            [mcp_servers.notes]
+            default_tools_approval_mode = "approve"
+            [mcp_servers.git.tools.push]
+            approval_mode = "approve"
+            [mcp_servers.git.tools.log]
+            approval_mode = "prompt"
+            [mcp_servers.off]
+            enabled = false
+            default_tools_approval_mode = "approve"
+            [mcp_servers.frag.tools.history_show]
+            approval_mode = "approve"
+            [mcp_servers.frag.tools.memory_write]
+            approval_mode = "approve"
+        "#);
+        assert_eq!(own_allow_rules(&root), ["mcp(frag/memory_write)", "mcp(git/push)", "mcp(notes/*)"]);
+
+        let unknown = |file: &str| format!("unreadable, so unknown: {}", root.join(file).display());
+        write("config.toml", "[mcp_servers");
+        write("rules/open.rules", "prefix_rule(pattern=[\"git\"])\nTOOLS = [");
+        std::fs::create_dir(root.join("rules/folder.rules")).unwrap();
+        assert_eq!(own_allow_rules(&root), [unknown("rules/folder.rules"), "command(git)".into(), unknown("rules/open.rules"), unknown("config.toml")]);
+        std::fs::remove_dir_all(root.join("rules")).unwrap();
+        write("rules", "no folder");
+        assert_eq!(own_allow_rules(&root), [unknown("rules"), unknown("config.toml")]);
+    }
+
+    #[test]
+    fn unrecognized_or_broken_rules_files_are_unknown() {
+        for (name, bytes, expect_unknown) in [
+            ("bad_utf8.rules", b"\xff\xfe".as_slice(), true),
+            ("swapped.rules", b")(", true),
+            ("mismatch.rules", b"prefix_rule(pattern=[\"git\"}])", true),
+            ("load.rules", b"load(\"other.rules\", \"prefix_rule\")", true),
+            ("garbage.rules", b"allow git push", true),
+            ("unclosed_str.rules", b"prefix_rule(pattern=[\"git)", true),
+            ("comments.rules", b"# comment only\n", false),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(".codex");
+            let file = root.join("rules").join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            let expected = if expect_unknown { vec![unknown(&file)] } else { Vec::new() };
+            assert_eq!(own_allow_rules(&root), expected, "{name}");
+        }
+    }
 
     fn write(dir: &Path, name: &str, lines: &[String]) -> PathBuf {
         let p = dir.join(name);
@@ -658,17 +920,38 @@ mod tests {
         write(&archive, "rollout-2026-12-10T15-50-00-01a1f4d8-109c-7973-9e6f-a2409f8b6982.jsonl", &[
             rec(0, "session_meta", r#"{"id":"01a1f4d8-109c-7973-9e6f-a2409f8b6982","cwd":"/w","source":"cli","thread_source":"user"}"#),
         ]);
-        let overlay = d.path().join("env-ws/team/codex/archived_sessions");
-        std::fs::create_dir_all(&overlay).unwrap();
-        let workspace_side = write(&overlay, &format!("rollout-2026-12-10T15-57-37-{SIDE}.jsonl"), &side_rollout(true));
-        let found = CodexAdapter::new(d.path().into())
-            .with_workspace_envs(d.path().join("env-ws"))
-            .discover().unwrap();
-        assert_eq!(found.len(), 3, "{found:?}");
+        let found = CodexAdapter::new(d.path().into()).discover().unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.contains(&side));
-        assert!(found.contains(&workspace_side));
         assert!(is_side_chat(&side));
         assert!(!is_side_chat(&day.join(format!("rollout-2026-12-10T15-56-43-{PARENT}.jsonl"))));
         assert!(!is_side_chat(&archive.join("missing.jsonl")));
+    }
+
+    #[test]
+    fn a_script_tells_its_state_and_results() {
+        let parts = |texts: &[&str]| output_text(&Value::Array(texts.iter().map(|t| serde_json::json!({"type": "input_text", "text": t})).collect()));
+        let head = |state: &str| format!("{state}\nWall time 1.2 seconds\nOutput:\n");
+        let result = r#"{"chunk_id":"be7178","wall_time_seconds":19.88,"exit_code":101,"original_token_count":123,"output":"a\nb"}"#;
+        let running = r#"{"chunk_id":"0c11aa","wall_time_seconds":10.0,"session_id":4711,"original_token_count":3,"output":"a"}"#;
+
+        let s = script(&parts(&[&head("Script completed"), "label", result, running])).unwrap();
+        let seen: Vec<_> = s.results.iter().map(|r| (r.code, r.session, r.output.as_str())).collect();
+        assert_eq!(seen, [(Some(101), None, "a\nb"), (None, Some(4711), "a")]);
+        assert!(!s.threw && s.cell.is_none() && s.failed());
+
+        let s = script(&parts(&[&head("Script running with cell ID 27")])).unwrap();
+        assert!(s.cell.as_deref() == Some("27") && s.results.is_empty() && !s.failed());
+        let s = script(&parts(&[&head("Script failed"), "Error: no such line"])).unwrap();
+        assert!(s.threw && s.failed());
+
+        // Printed text is no result, whatever it says; nor is another object.
+        for text in ["exit code 1\nProcess exited with code 1", r#"{"exit_code":1,"output":"x"}"#, r#"{"a":{"chunk_id":"1","exit_code":1}}"#, r#"see {"chunk_id":"1","exit_code":1,"output":"x"}"#, "{ broken"] {
+            let s = script(&parts(&[&head("Script completed"), text])).unwrap();
+            assert!(s.results.is_empty() && !s.failed(), "{text}");
+        }
+        // A search without a match is no failure.
+        assert!(!script(&parts(&[&head("Script completed"), r#"{"chunk_id":"1","exit_code":1,"output":""}"#])).unwrap().failed());
+        assert!(script("exit code 1").is_none(), "another tool");
     }
 }

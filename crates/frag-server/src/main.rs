@@ -66,15 +66,22 @@ struct Args {
     /// Run completely in memory without PostgreSQL (ideal for demos and tests).
     #[arg(long, env = "FRAG_MEMORY_ONLY", default_value_t = false)]
     memory_only: bool,
+
+    /// Probe GET /health on the configured bind address and exit 0 if healthy.
+    #[arg(long, default_value_t = false)]
+    healthcheck: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.healthcheck {
+        return run_healthcheck(&args.bind).await;
+    }
+
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("frag_server=info,tower_http=info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
-
-    let args = Args::parse();
 
     let db_url = args
         .database_url
@@ -176,4 +183,42 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+fn healthcheck_url(bind: &str) -> Result<String> {
+    let addr: SocketAddr = bind
+        .parse()
+        .with_context(|| format!("parsing bind address '{bind}' for healthcheck"))?;
+    let host = match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_string(),
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    Ok(format!("http://{host}:{}/health", addr.port()))
+}
+
+async fn run_healthcheck(bind: &str) -> Result<()> {
+    let url = healthcheck_url(bind)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .context("building healthcheck HTTP client")?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("healthcheck returned HTTP {}", resp.status());
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .context("parsing healthcheck JSON response")?;
+    if body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        anyhow::bail!("healthcheck response missing ok=true");
+    }
+    Ok(())
 }

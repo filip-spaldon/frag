@@ -1,7 +1,6 @@
 //! Automatic memory capture (zero-LLM episode extraction), opt-in LLM semantic extraction
 //! and episode consolidation, and retention decay / forget sweeps.
 
-use crate::adapters;
 use crate::config::{Config, Paths};
 use crate::markers;
 use crate::memory::{
@@ -16,7 +15,6 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -76,6 +74,14 @@ struct ErrorFix {
     fix: Option<String>,
 }
 
+/// A note the model was shown: the only ones it may replace.
+struct Known {
+    path: String,
+    id: String,
+    title: String,
+    description: String,
+}
+
 struct EpisodeRow {
     path: String,
     title: String,
@@ -101,12 +107,15 @@ pub fn capture_session_zero_llm(
     if session.status == "trashed" || session.hidden.is_some() {
         return Ok(None);
     }
-    if session.turns < cfg.memory.min_turns as i64 {
+    // A teammate's words are no source for the user's memory.
+    let items = store.own_items(session_id, true)?;
+    let (theirs, segments): (Vec<SegmentRow>, Vec<SegmentRow>) = store.session_segments(session_id)?.into_iter().partition(|s| s.author.is_some());
+    let turns: i64 = segments.iter().map(|s| s.turns).sum();
+    if turns < cfg.memory.min_turns as i64 {
         return Ok(None);
     }
 
     let prev = load_capture_row(store, session_id)?;
-    let items = store.session_items(session_id, true)?;
     if items.is_empty() {
         return Ok(None);
     }
@@ -132,18 +141,17 @@ pub fn capture_session_zero_llm(
 
     if let Some(ref prev_row) = prev
         && max_item_id <= prev_row.last_item_id
-        && session.turns <= prev_row.last_turns
+        && turns <= prev_row.last_turns
         && existing_ep.is_some()
     {
         return Ok(None);
     }
 
-    let segments = store.session_segments(session_id)?;
     let scrubber = privacy::Scrubber::new(&cfg.memory.redact_patterns);
     let short_id = short_session_id(&session.id);
 
     let project = if session.cwd.trim().is_empty() {
-        ProjectScope { keys: Vec::new(), slug: "global".to_string() }
+        ProjectScope { slug: "global".to_string(), ..Default::default() }
     } else {
         resolve_project(Path::new(&session.cwd), &paths.home)
     };
@@ -163,7 +171,7 @@ pub fn capture_session_zero_llm(
     }
 
     let git_branch = latest_git_branch(&segments).map(|b| scrub_text(&scrubber, b));
-    let agents = collect_agents(&session, &segments);
+    let agents = collect_agents(&segments);
 
     // Filter out injected harness context and raw reasoning blocks.
     let visible_items: Vec<&ItemRow> = items
@@ -182,7 +190,8 @@ pub fn capture_session_zero_llm(
         &scrubber,
     );
 
-    let raw_title = if !session.title.trim().is_empty() && session.title.trim() != "untitled" {
+    let named_by_other = theirs.iter().any(|s| s.title.as_deref() == Some(&session.title));
+    let raw_title = if !session.title.trim().is_empty() && session.title.trim() != "untitled" && !named_by_other {
         session.title.trim().to_string()
     } else if let Some(ref fp) = first_prompt {
         truncate_chars(fp, 80)
@@ -193,7 +202,7 @@ pub fn capture_session_zero_llm(
     let description = first_prompt
         .as_deref()
         .map(|fp| truncate_chars(fp, 160))
-        .unwrap_or_else(|| format!("Session {short_id} ({} turns)", session.turns));
+        .unwrap_or_else(|| format!("Session {short_id} ({turns} turns)"));
 
     let episode_path = match existing_ep {
         Some(path) => path,
@@ -204,9 +213,11 @@ pub fn capture_session_zero_llm(
     };
 
     // Preserve `id`, `created`, and an explicit user `pinned: true` when updating in place.
-    let existing_meta = fs::read_to_string(&episode_path)
-        .ok()
-        .map(|raw| frontmatter::parse(&raw).meta);
+    let existing_meta = match fs::read_to_string(&episode_path) {
+        Ok(raw) => Some(frontmatter::parse(&raw).meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", episode_path.display())),
+    };
     let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let created_iso = existing_meta
         .as_ref()
@@ -243,7 +254,7 @@ pub fn capture_session_zero_llm(
     let body = render_episode_body(EpisodeBodyArgs {
         title: &title,
         short_id: &short_id,
-        turns: session.turns,
+        turns,
         agents: &agents,
         proj_slug: if is_global { "global" } else { &proj_slug },
         cwd: &scrubbed_cwd,
@@ -256,21 +267,20 @@ pub fn capture_session_zero_llm(
     });
     let rendered = frontmatter::render(&meta, &body);
 
-    atomic_write_private(&episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
+    let ep_root = (is_team_ws || !cfg.memory.episodes_in_config).then_some(episodes_dir.as_path());
+    atomic_write_private(paths, ep_root, &episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
 
     let ep_path_str = episode_path.to_string_lossy().into_owned();
-    let now = now_ms();
     {
         let tx = store.immediate_tx()?;
         tx.execute(
-            "INSERT INTO memory_capture (session_id, last_item_id, last_turns, captured_at, method, episode_path)
-             VALUES (?1, ?2, ?3, ?4, 'zero_llm', ?5)
+            "INSERT INTO memory_capture (session_id, last_item_id, last_turns, method, episode_path)
+             VALUES (?1, ?2, ?3, 'zero_llm', ?4)
              ON CONFLICT(session_id) DO UPDATE SET
                last_item_id = excluded.last_item_id,
                last_turns = excluded.last_turns,
-               captured_at = excluded.captured_at,
                episode_path = excluded.episode_path",
-            params![session.id, max_item_id, session.turns, now, ep_path_str],
+            params![session.id, max_item_id, turns, ep_path_str],
         )?;
         tx.commit()?;
     }
@@ -301,20 +311,20 @@ pub fn capture_all_pending(
     let pending: Vec<PendingSession> = {
         let mut st = store.conn.prepare(
             "SELECT s.id,
-                    COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) AS total_turns,
+                    COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) AS total_turns,
                     mc.method
              FROM sessions s
              LEFT JOIN memory_capture mc ON mc.session_id = s.id
              WHERE s.status != 'trashed'
                AND s.hidden IS NULL
-               AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?1
+               AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) >= ?1
                AND (
                  mc.session_id IS NULL
                  OR mc.episode_path IS NULL
-                 OR COALESCE((SELECT MAX(i.id) FROM items i JOIN segments g ON g.id = i.segment_id WHERE g.session_id = s.id), 0) > mc.last_item_id
-                 OR COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) > mc.last_turns
+                 OR COALESCE((SELECT MAX(i.id) FROM items i JOIN segments g ON g.id = i.segment_id WHERE g.session_id = s.id AND g.author IS NULL), 0) > mc.last_item_id
+                 OR COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) > mc.last_turns
                  OR (?2 = 1 AND mc.method != 'llm'
-                     AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?3)
+                     AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id AND g.author IS NULL), 0) >= ?3)
                )
              ORDER BY s.updated_at DESC, s.id ASC",
         )?;
@@ -469,6 +479,7 @@ pub fn extract_session_llm(
         return Ok(report);
     }
 
+    let team = team_publication(store, Some(session_id));
     let short_id = short_session_id(&session.id);
     let Some(_lock_guard) = try_acquire_session_lock(paths, &short_id)? else {
         return Ok(CaptureReport { skipped: 1, ..Default::default() });
@@ -480,7 +491,7 @@ pub fn extract_session_llm(
         index::sync(store, paths, cfg)?;
     }
 
-    let items = store.session_items(session_id, true)?;
+    let items = store.own_items(session_id, true)?;
     if items.is_empty() {
         report.skipped += 1;
         return Ok(report);
@@ -488,7 +499,7 @@ pub fn extract_session_llm(
     let max_item_id = items.iter().map(|it| it.id).max().unwrap_or(0);
 
     let project = if session.cwd.trim().is_empty() {
-        ProjectScope { keys: Vec::new(), slug: "global".to_string() }
+        ProjectScope { slug: "global".to_string(), ..Default::default() }
     } else {
         resolve_project(Path::new(&session.cwd), &paths.home)
     };
@@ -518,18 +529,49 @@ pub fn extract_session_llm(
         paths,
         cfg,
         &candidates,
+        &existing,
         &default_scope,
         cwd_opt.as_deref(),
         Some(&short_id),
+        team.as_ref(),
         dry_run,
         &mut report,
     );
 
     if !dry_run {
-        record_llm_capture_watermark(store, &session.id, max_item_id, session.turns)?;
+        let turns = store.session_segments(session_id)?.iter().filter(|s| s.author.is_none()).map(|s| s.turns).sum();
+        record_llm_capture_watermark(store, &session.id, max_item_id, turns)?;
     }
 
     Ok(report)
+}
+
+/// A crew supplies its own scrubbed digest, since the role results and recorded changes are not
+/// part of the Coordinator's indexed transcript. The host allows one model attempt.
+pub(crate) fn extract_crew(store: &Store, paths: &Paths, session_id: &str, digest: &str) -> Result<()> {
+    let mut cfg = Config::load(paths)?;
+    // Nobody asked for this pass: both switches of automatic capture count.
+    if !cfg.memory.auto_capture || cfg.memory.llm_extract != "auto" { return Ok(()); }
+    if cfg.memory.llm_command.is_empty() {
+        cfg.memory.llm_command = std::mem::take(&mut cfg.memory.llm_fallback_command);
+    }
+    cfg.memory.llm_fallback_command.clear();
+    if cfg.memory.llm_command.is_empty() { return Ok(()); }
+    let session = store.session(session_id)?;
+    let cwd = Path::new(&session.cwd);
+    let project = resolve_project(cwd, &paths.home);
+    let scope = if project.slug == "global" { "global".into() } else { format!("project:{}", slugify(&project.slug)) };
+    let team = team_publication(store, Some(session_id));
+    let workspace = team.as_ref().map_or("personal", |to| to.workspace.as_str());
+    let existing = load_existing_memory_catalog(store, &project, workspace, EXISTING_CATALOG_LIMIT)?;
+    let scrubber = privacy::Scrubber::new(&cfg.memory.redact_patterns);
+    let prompt = build_session_extract_prompt(&scope, &existing, digest, &scrubber);
+    let output = llm::run_prompt(paths, &cfg, &prompt, &AtomicBool::new(false), &mut |_| {})?;
+    let candidates = parse_candidates(&output)?;
+    let mut report = CaptureReport::default();
+    apply_candidates(store, paths, &cfg, &candidates, &existing, &scope, Some(cwd), Some(session_id), team.as_ref(), false, &mut report);
+    if !report.errors.is_empty() { bail!("{}", report.errors.join("; ")); }
+    Ok(())
 }
 
 pub(crate) fn record_llm_capture_watermark(
@@ -538,19 +580,17 @@ pub(crate) fn record_llm_capture_watermark(
     max_item_id: i64,
     turns: i64,
 ) -> Result<()> {
-    let now = now_ms();
     let tx = store.immediate_tx()?;
     tx.execute(
-        "INSERT INTO memory_capture (session_id, last_item_id, last_turns, llm_last_item_id, llm_last_turns, captured_at, method, episode_path)
-         VALUES (?1, ?2, ?3, ?2, ?3, ?4, 'llm', NULL)
+        "INSERT INTO memory_capture (session_id, last_item_id, last_turns, llm_last_item_id, llm_last_turns, method, episode_path)
+         VALUES (?1, ?2, ?3, ?2, ?3, 'llm', NULL)
          ON CONFLICT(session_id) DO UPDATE SET
            last_item_id = MAX(memory_capture.last_item_id, excluded.last_item_id),
            last_turns = MAX(memory_capture.last_turns, excluded.last_turns),
            llm_last_item_id = MAX(memory_capture.llm_last_item_id, excluded.llm_last_item_id),
            llm_last_turns = MAX(memory_capture.llm_last_turns, excluded.llm_last_turns),
-           captured_at = excluded.captured_at,
            method = 'llm'",
-        params![session_id, max_item_id, turns, now],
+        params![session_id, max_item_id, turns],
     )?;
     tx.commit()?;
     Ok(())
@@ -640,59 +680,58 @@ pub fn consolidate_project(
         let proj_scope = ProjectScope {
             keys: if proj_slug == "global" { Vec::new() } else { vec![proj_slug.clone()] },
             slug: proj_slug.clone(),
+            ..Default::default()
         };
-        let existing = load_existing_memory_catalog(store, &proj_scope, "personal", EXISTING_CATALOG_LIMIT)?;
 
-        let mut combined = String::new();
-        for ep in &eps {
-            let clean_title = scrub_text(&scrubber, &ep.title);
-            let clean_body = scrub_text(&scrubber, &ep.body);
-            let origin = ep.origin_session.as_deref().unwrap_or("unknown");
-            combined.push_str(&format!(
-                "### Episode: {clean_title} (path: {}, session: {origin})\n{clean_body}\n\n",
-                ep.path
-            ));
-        }
-        let clipped = clip_head_tail(&combined, LLM_EXCERPT_MAX_CHARS);
-        let prompt = build_consolidate_prompt(&default_scope, &existing, &clipped, &scrubber);
-
-        let llm_out = match llm::run_prompt(paths, cfg, &prompt, cancel, &mut |_| {}) {
-            Ok(out) => out,
-            Err(err) if err.is::<llm::Cancelled>() => return Err(err),
-            Err(err) => {
-                report.errors.push(format!("{proj_slug}: {err:#}"));
-                continue;
+        let (batches, too_long) = episode_batches(&eps, &scrubber);
+        report.errors.extend(too_long.iter().map(|path| format!("{path} is too long to consolidate; it stays active")));
+        for (batch, text) in batches {
+            if cancel.load(Ordering::Relaxed) {
+                break;
             }
-        };
+            let existing = load_existing_memory_catalog(store, &proj_scope, "personal", EXISTING_CATALOG_LIMIT)?;
+            let prompt = build_consolidate_prompt(&default_scope, &existing, &text, &scrubber);
 
-        let candidates = match parse_candidates(&llm_out) {
-            Ok(c) => c,
-            Err(err) => {
-                report.errors.push(format!("{proj_slug}: {err:#}"));
-                continue;
-            }
-        };
-
-        let err_before = report.errors.len();
-        apply_candidates(
-            store,
-            paths,
-            cfg,
-            &candidates,
-            &default_scope,
-            None,
-            None,
-            dry_run,
-            &mut report,
-        );
-
-        if !dry_run && report.errors.len() == err_before {
-            for ep in &eps {
-                if ep.pinned {
+            let llm_out = match llm::run_prompt(paths, cfg, &prompt, cancel, &mut |_| {}) {
+                Ok(out) => out,
+                Err(err) if err.is::<llm::Cancelled>() => return Err(err),
+                Err(err) => {
+                    report.errors.push(format!("{proj_slug}: {err:#}"));
                     continue;
                 }
-                if let Err(err) = index::apply_feedback(store, paths, cfg, &ep.path, "archive") {
-                    report.errors.push(format!("archive {}: {err:#}", ep.path));
+            };
+
+            let candidates = match parse_candidates(&llm_out) {
+                Ok(c) => c,
+                Err(err) => {
+                    report.errors.push(format!("{proj_slug}: {err:#}"));
+                    continue;
+                }
+            };
+
+            let err_before = report.errors.len();
+            apply_candidates(
+                store,
+                paths,
+                cfg,
+                &candidates,
+                &existing,
+                &default_scope,
+                None,
+                None,
+                None,
+                dry_run,
+                &mut report,
+            );
+
+            if !dry_run && report.errors.len() == err_before {
+                for ep in batch {
+                    if ep.pinned {
+                        continue;
+                    }
+                    if let Err(err) = index::apply_feedback(store, paths, cfg, &ep.path, "archive") {
+                        report.errors.push(format!("archive {}: {err:#}", ep.path));
+                    }
                 }
             }
         }
@@ -701,17 +740,50 @@ pub fn consolidate_project(
     Ok(report)
 }
 
+/// Whole episodes in prompts of at most `LLM_EXCERPT_MAX_CHARS`, each with its text, and the paths of those that do
+/// not fit alone: an episode is archived only once the model has read all of it.
+fn episode_batches<'a>(episodes: &'a [EpisodeRow], scrubber: &privacy::Scrubber) -> (Vec<(Vec<&'a EpisodeRow>, String)>, Vec<&'a str>) {
+    let mut batches: Vec<(Vec<&EpisodeRow>, String)> = Vec::new();
+    let (mut too_long, mut used) = (Vec::new(), 0);
+    for ep in episodes {
+        let clean_title = scrub_text(scrubber, &ep.title);
+        let clean_body = scrub_text(scrubber, &ep.body);
+        let origin = ep.origin_session.as_deref().unwrap_or("unknown");
+        let text = format!("### Episode: {clean_title} (path: {}, session: {origin})\n{clean_body}\n\n", ep.path);
+        let chars = text.chars().count();
+        if chars > LLM_EXCERPT_MAX_CHARS {
+            too_long.push(ep.path.as_str());
+            continue;
+        }
+        match batches.last_mut().filter(|_| used + chars <= LLM_EXCERPT_MAX_CHARS) {
+            Some((batch, all)) => {
+                batch.push(ep);
+                all.push_str(&text);
+                used += chars;
+            }
+            None => {
+                batches.push((vec![ep], text));
+                used = chars;
+            }
+        }
+    }
+    (batches, too_long)
+}
+
 // ---------- 3. Decay & Forget Sweep ----------
 
 /// Evaluates retention decay / expiry across active non-pinned, non-rule/procedure notes and
 /// optionally hard-deletes long-archived local episode files inside `paths.memory_episodes_dir()`.
-/// Never deletes files inside git-tracked `~/.config/frag/memory/`.
+/// Never deletes files inside git-tracked `~/.agents/memory/`.
 pub fn sweep(
     store: &Store,
     paths: &Paths,
     cfg: &Config,
     dry_run: bool,
 ) -> Result<SweepReport> {
+    if !cfg.memory.episodes_in_config && paths.memory_episodes_dir().exists() && index::private_episodes(paths).is_none() {
+        bail!("{} is a link, or lies in the shared memory or an agent's home; nothing was swept", paths.memory_episodes_dir().display());
+    }
     index::sync(store, paths, cfg)?;
     let mut report = SweepReport { archived: Vec::new(), deleted: Vec::new(), dry_run };
     let now = now_ms();
@@ -793,40 +865,40 @@ pub fn sweep(
         }
     }
 
-    if cfg.memory.hard_delete_after_days > 0 && !archived_episodes.is_empty() {
-        let local_ep_root = paths.memory_episodes_dir();
-        if let Ok(canon_local_root) = fs::canonicalize(&local_ep_root) {
-            let cutoff = now.saturating_sub(i64::from(cfg.memory.hard_delete_after_days) * MS_PER_DAY);
-            let effective_ep_root = paths.effective_episodes_dir(cfg);
+    // Episodes inside the shared memory are the user's, also when it is a link that puts them there.
+    if cfg.memory.hard_delete_after_days > 0 && !cfg.memory.episodes_in_config && !archived_episodes.is_empty()
+        && let Some(canon_local_root) = index::private_episodes(paths)
+    {
+        let cutoff = now.saturating_sub(i64::from(cfg.memory.hard_delete_after_days) * MS_PER_DAY);
+        let effective_ep_root = paths.effective_episodes_dir(cfg);
 
-            for (rel_path, modified_at) in archived_episodes {
-                if modified_at >= cutoff {
-                    continue;
-                }
-                let sub = rel_path.strip_prefix("episodes/").unwrap_or(&rel_path);
-                let abs = effective_ep_root.join(sub);
-                let Ok(sym_md) = fs::symlink_metadata(&abs) else {
-                    continue;
-                };
-                if sym_md.file_type().is_symlink() || !sym_md.is_file() {
-                    continue;
-                }
-                let Ok(canon_file) = fs::canonicalize(&abs) else {
-                    continue;
-                };
-                if !canon_file.starts_with(&canon_local_root) || canon_file == canon_local_root {
-                    continue;
-                }
-                report.deleted.push(rel_path);
-                if !dry_run {
-                    fs::remove_file(&canon_file)
-                        .with_context(|| format!("removing archived episode {}", canon_file.display()))?;
-                }
+        for (rel_path, modified_at) in archived_episodes {
+            if modified_at >= cutoff {
+                continue;
             }
+            let sub = rel_path.strip_prefix("episodes/").unwrap_or(&rel_path);
+            let abs = effective_ep_root.join(sub);
+            let Ok(sym_md) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if sym_md.file_type().is_symlink() || !sym_md.is_file() {
+                continue;
+            }
+            let Ok(canon_file) = fs::canonicalize(&abs) else {
+                continue;
+            };
+            if !canon_file.starts_with(&canon_local_root) || canon_file == canon_local_root {
+                continue;
+            }
+            report.deleted.push(rel_path);
+            if !dry_run {
+                fs::remove_file(&canon_file)
+                    .with_context(|| format!("removing archived episode {}", canon_file.display()))?;
+            }
+        }
 
-            if !dry_run && !report.deleted.is_empty() {
-                index::sync(store, paths, cfg)?;
-            }
+        if !dry_run && !report.deleted.is_empty() {
+            index::sync(store, paths, cfg)?;
         }
     }
 
@@ -865,7 +937,7 @@ fn load_existing_memory_catalog(
     project: &ProjectScope,
     workspace: &str,
     limit: usize,
-) -> Result<Vec<(String, String, String)>> {
+) -> Result<Vec<Known>> {
     let mut match_keys: Vec<String> = Vec::new();
     if !project.slug.is_empty() && project.slug != "global" {
         push_ci_unique(&mut match_keys, &project.slug);
@@ -898,7 +970,7 @@ fn load_existing_memory_catalog(
         } || page_has_any_project(store, &path, &match_keys)?;
 
         if include {
-            out.push((id, title, desc));
+            out.push(Known { path, id, title, description: desc });
         }
     }
     Ok(out)
@@ -1075,42 +1147,37 @@ fn try_acquire_session_lock(paths: &Paths, short_id: &str) -> Result<Option<fs::
     }
 }
 
-/// Atomically writes `content` to `target` using `adapters::create_private` (`0o600` from
-/// creation) + rename so private episode files never exist with permissive permissions.
-fn atomic_write_private(target: &Path, content: &str, private_dir: bool) -> Result<()> {
+/// Atomically writes `content` to `target` as a `0o600` file from creation + rename so private episode files never exist with permissive permissions.
+fn atomic_write_private(
+    paths: &Paths,
+    episodes_root: Option<&Path>,
+    target: &Path,
+    content: &str,
+    private_dir: bool,
+) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("episode path has no parent: {}", target.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let (memory_root, places) = (paths.memory_dir(), crate::fs_safe::private_places(paths));
+    // `episodes_in_config` keeps episodes inside the shared memory.
+    if target.starts_with(&memory_root) {
+        crate::fs_safe::memory_file(&memory_root, &places, target)?;
+    } else if let Some(ep_root) = episodes_root
+        && target.starts_with(ep_root)
+        && !ep_root.components().any(|c| c.as_os_str() == ".agents")
+    {
+        crate::fs_safe::safe_location(target)?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    } else {
+        anyhow::bail!("outside the shared memory: {}", target.display());
+    }
     #[cfg(unix)]
     if private_dir {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("setting 0700 on {}", parent.display()))?;
     }
-
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("episode.md");
-    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let tmp = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
-
-    let write_res = (|| -> Result<()> {
-        let mut f = adapters::create_private(&tmp)
-            .with_context(|| format!("creating private temp file {}", tmp.display()))?;
-        f.write_all(content.as_bytes())?;
-        f.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("renaming temp episode to {}", target.display()));
-    }
-    Ok(())
+    index::write_memory(&memory_root, &places, episodes_root, target, content.as_bytes(), index::Put::Any, true)
 }
 
 // ---------- Helpers: Deterministic Episode Extraction ----------
@@ -1127,10 +1194,7 @@ fn latest_git_branch(segments: &[SegmentRow]) -> Option<&str> {
         .map(|(_, b)| b)
 }
 
-fn collect_agents(session: &SessionRow, segments: &[SegmentRow]) -> Vec<AgentKind> {
-    if !session.chain.is_empty() {
-        return session.chain.clone();
-    }
+fn collect_agents(segments: &[SegmentRow]) -> Vec<AgentKind> {
     segments.iter().map(|s| s.agent).collect()
 }
 
@@ -1548,16 +1612,16 @@ fn build_llm_transcript_excerpt(items: &[ItemRow], scrubber: &privacy::Scrubber)
 }
 
 fn format_existing_catalog(
-    existing: &[(String, String, String)],
+    existing: &[Known],
     scrubber: &privacy::Scrubber,
 ) -> String {
     if existing.is_empty() {
         return "(none)\n".to_string();
     }
     let mut out = String::new();
-    for (id, title, desc) in existing {
+    for Known { id, title, description, .. } in existing {
         let t = collapse_ws(&scrub_text(scrubber, title));
-        let d = collapse_ws(&scrub_text(scrubber, desc));
+        let d = collapse_ws(&scrub_text(scrubber, description));
         if d.is_empty() {
             out.push_str(&format!("- [{id}] {t}\n"));
         } else {
@@ -1569,7 +1633,7 @@ fn format_existing_catalog(
 
 fn build_session_extract_prompt(
     default_scope: &str,
-    existing: &[(String, String, String)],
+    existing: &[Known],
     excerpt: &str,
     scrubber: &privacy::Scrubber,
 ) -> String {
@@ -1608,7 +1672,7 @@ Each element must have:
 
 fn build_consolidate_prompt(
     default_scope: &str,
-    existing: &[(String, String, String)],
+    existing: &[Known],
     episodes_text: &str,
     scrubber: &privacy::Scrubber,
 ) -> String {
@@ -1642,66 +1706,31 @@ Each element must have:
     )
 }
 
-fn lookup_session_workspace(store: &Store, origin_session: Option<&str>) -> String {
-    origin_session
-        .and_then(|sid| {
-            store
-                .session(sid)
-                .ok()
-                .or_else(|| store.resolve_session(sid).ok().and_then(|r| store.session(&r).ok()))
-        })
-        .map(|s| s.workspace)
-        .filter(|w| !w.trim().is_empty())
-        .unwrap_or_else(|| "personal".to_string())
+fn origin_row(store: &Store, origin_session: Option<&str>) -> Option<SessionRow> {
+    origin_session.and_then(|sid| {
+        store
+            .session(sid)
+            .ok()
+            .or_else(|| store.resolve_session(sid).ok().and_then(|r| store.session(&r).ok()))
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn auto_publish_candidate_personal(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    cand: &ExtractCandidate,
-    scope: &str,
-    cwd: Option<&Path>,
-) -> Option<(String, Vec<String>)> {
-    let mut project_keys = cwd
-        .map(|d| resolve_project(d, &paths.home).keys)
-        .unwrap_or_default();
-    if let Some(proj) = scope.strip_prefix("project:")
-        && !project_keys.iter().any(|k| k.eq_ignore_ascii_case(proj))
-    {
-        project_keys.push(proj.to_string());
-    }
+#[derive(Debug)]
+struct TeamPublication {
+    session: String,
+    workspace: String,
+    destination: crate::sync::Destination,
+}
 
-    let matched = cfg.workspaces_for_project(&project_keys);
-    for ws in matched {
-        // Personal sessions only auto-publish when a workspace explicitly binds this project;
-        // workspaces with `projects = []` receive auto-publish strictly from workspace sessions.
-        if ws.projects.is_empty() || scope == "global" {
-            continue;
-        }
-        let projects = scope
-            .strip_prefix("project:")
-            .map(|p| vec![p.to_string()])
-            .unwrap_or_default();
-        let input = crate::workspace::PublishNoteInput {
-            title: cand.title.clone(),
-            description: cand.description.clone(),
-            body: cand.body.clone(),
-            kind: cand.kind.clone(),
-            topics: ws.topics.clone(),
-            tags: cand.tags.clone(),
-            projects,
-            supersedes: Vec::new(),
-            redact: false,
-        };
-        if let crate::workspace::AutoPublishDetail::QuarantinedSecrets(findings) =
-            crate::workspace::try_auto_publish_note_detailed(store, paths, cfg, ws, input)
-        {
-            return Some((ws.name.clone(), findings));
-        }
+fn team_publication(store: &Store, origin_session: Option<&str>) -> Option<TeamPublication> {
+    let tx = store.read_tx().ok()?;
+    let session = origin_row(store, origin_session)?;
+    if session.stays_here() || session.held.is_some() || session.status == "trashed" || session.workspace == "personal" {
+        return None;
     }
-    None
+    let destination = crate::sync::here(&tx, &session.workspace).ok()??;
+    tx.commit().ok()?;
+    Some(TeamPublication { session: session.id, workspace: session.workspace, destination })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1710,18 +1739,19 @@ fn apply_candidates(
     paths: &Paths,
     cfg: &Config,
     candidates: &[ExtractCandidate],
+    existing: &[Known],
     default_scope: &str,
     cwd: Option<&Path>,
     origin_session: Option<&str>,
+    team: Option<&TeamPublication>,
     dry_run: bool,
     report: &mut CaptureReport,
 ) {
-    let session_workspace = lookup_session_workspace(store, origin_session);
-    let is_team_ws = !session_workspace.eq_ignore_ascii_case("personal");
-
     for cand in candidates {
         let scope = resolve_candidate_scope(&cand.scope, default_scope);
-        if is_team_ws {
+        // A target the model was not shown is made up, or read in the transcript: the note is new then.
+        let target = cand.target_id.as_deref().filter(|_| cand.action == "supersede").and_then(|id| existing.iter().find(|known| known.id == id));
+        if let Some(team) = team {
             if !matches!(cand.action.as_str(), "create" | "supersede") {
                 continue;
             }
@@ -1736,7 +1766,7 @@ fn apply_candidates(
                 .workspaces
                 .remote
                 .iter()
-                .find(|w| w.name.eq_ignore_ascii_case(&session_workspace))
+                .find(|w| w.name.eq_ignore_ascii_case(&team.workspace))
             else {
                 report.skipped += 1;
                 continue;
@@ -1745,11 +1775,7 @@ fn apply_candidates(
                 .strip_prefix("project:")
                 .map(|p| vec![p.to_string()])
                 .unwrap_or_default();
-            let supersedes = if cand.action == "supersede" {
-                cand.target_id.clone().into_iter().collect()
-            } else {
-                Vec::new()
-            };
+            let supersedes = target.map(|known| known.id.clone()).into_iter().collect();
             let input = crate::workspace::PublishNoteInput {
                 title: cand.title.clone(),
                 description: cand.description.clone(),
@@ -1761,7 +1787,9 @@ fn apply_candidates(
                 supersedes,
                 redact: false,
             };
-            match crate::workspace::try_auto_publish_note_detailed(store, paths, cfg, ws, input) {
+            match crate::workspace::try_auto_publish_note_detailed(
+                store, paths, &ws.name, input, Some((&team.session, &team.destination)),
+            ) {
                 crate::workspace::AutoPublishDetail::Published(_) => {
                     report.notes_created += 1;
                 }
@@ -1776,6 +1804,11 @@ fn apply_candidates(
                         report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
                     }
                 }
+                crate::workspace::AutoPublishDetail::ShareChanged => {
+                    report.skipped += 1;
+                    report.errors.push(format!("automatic notes dropped: the session share for '{}' changed", ws.name));
+                    return;
+                }
                 crate::workspace::AutoPublishDetail::Skipped => {
                     report.skipped += 1;
                 }
@@ -1783,108 +1816,46 @@ fn apply_candidates(
             continue;
         }
 
-        match cand.action.as_str() {
-            "create" => {
-                if dry_run {
-                    report.notes_created += 1;
-                    continue;
-                }
-                if let Some((ws_name, findings)) =
-                    auto_publish_candidate_personal(store, paths, cfg, cand, &scope, cwd)
-                {
-                    if let Err(err) = crate::workspace::write_quarantine_note(
-                        paths,
-                        &ws_name,
-                        &cand.title,
-                        &cand.body,
-                        &findings,
-                    ) {
-                        report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
-                    }
-                    continue;
-                }
-                let req = index::WriteNoteReq {
-                    title: cand.title.clone(),
-                    body: cand.body.clone(),
-                    kind: cand.kind.clone(),
-                    scope,
-                    cwd: cwd.map(Path::to_path_buf),
-                    description: (!cand.description.is_empty()).then_some(cand.description.clone()),
-                    topics: Vec::new(),
-                    tags: cand.tags.clone(),
-                    agent: None,
-                    pinned: false,
-                    supersedes: Vec::new(),
-                    origin_session: origin_session.map(str::to_string),
-                };
-                match index::write_note(store, paths, cfg, &req) {
-                    Ok(_) => report.notes_created += 1,
-                    Err(err) => report.errors.push(format!("create '{}': {err:#}", cand.title)),
-                }
+        if !matches!(cand.action.as_str(), "create" | "supersede") || cand.action == "supersede" && cand.target_id.is_none() {
+            continue;
+        }
+        if dry_run {
+            report.notes_created += 1;
+            if let Some(known) = target
+                && let Ok(detail) = index::read_note(store, paths, cfg, &known.path, false)
+                && !detail.hit.pinned
+            {
+                report.notes_superseded += 1;
             }
-            "supersede" => {
-                let Some(ref target_id) = cand.target_id else {
-                    continue;
-                };
-                if dry_run {
-                    report.notes_created += 1;
-                    if let Ok(detail) = index::read_note(store, paths, cfg, target_id, false)
-                        && !detail.hit.pinned
-                    {
-                        report.notes_superseded += 1;
-                    }
-                    continue;
-                }
-                if let Some((ws_name, findings)) =
-                    auto_publish_candidate_personal(store, paths, cfg, cand, &scope, cwd)
-                {
-                    if let Err(err) = crate::workspace::write_quarantine_note(
-                        paths,
-                        &ws_name,
-                        &cand.title,
-                        &cand.body,
-                        &findings,
-                    ) {
-                        report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
-                    }
-                    continue;
-                }
-                let req = index::WriteNoteReq {
-                    title: cand.title.clone(),
-                    body: cand.body.clone(),
-                    kind: cand.kind.clone(),
-                    scope,
-                    cwd: cwd.map(Path::to_path_buf),
-                    description: (!cand.description.is_empty()).then_some(cand.description.clone()),
-                    topics: Vec::new(),
-                    tags: cand.tags.clone(),
-                    agent: None,
-                    pinned: false,
-                    supersedes: vec![target_id.clone()],
-                    origin_session: origin_session.map(str::to_string),
-                };
-                match index::write_note(store, paths, cfg, &req) {
-                    Ok(res) => {
-                        report.notes_created += 1;
-                        report.notes_superseded += res.superseded.len();
-                    }
-                    Err(err) => report.errors.push(format!("supersede '{}': {err:#}", cand.title)),
-                }
+            continue;
+        }
+        let req = index::WriteNoteReq {
+            title: cand.title.clone(),
+            body: cand.body.clone(),
+            kind: cand.kind.clone(),
+            scope,
+            cwd: cwd.map(Path::to_path_buf),
+            description: (!cand.description.is_empty()).then_some(cand.description.clone()),
+            topics: Vec::new(),
+            tags: cand.tags.clone(),
+            agent: None,
+            pinned: false,
+            supersedes: target.map(|known| known.path.clone()).into_iter().collect(),
+            origin_session: origin_session.map(str::to_string),
+        };
+        match index::write_note(store, paths, cfg, &req) {
+            Ok(res) => {
+                report.notes_created += 1;
+                report.notes_superseded += res.superseded.len();
             }
-            _ => {}
+            Err(err) => report.errors.push(format!("{} '{}': {err:#}", cand.action, cand.title)),
         }
     }
 }
 
+/// The project at hand or global, as the prompt says; no other project.
 fn resolve_candidate_scope(raw: &str, default_scope: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("global") {
-        return "global".to_string();
-    }
-    if let Some(proj) = trimmed.strip_prefix("project:").map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("project:{}", slugify(proj));
-    }
-    default_scope.to_string()
+    if raw.trim().eq_ignore_ascii_case("global") { "global".to_string() } else { default_scope.to_string() }
 }
 
 fn extract_json_array(raw: &str) -> Result<Vec<Value>> {
@@ -2622,7 +2593,7 @@ mod tests {
         )
         .unwrap();
 
-        // Curated notes in ~/.config/frag/memory/:
+        // Curated notes in ~/.agents/memory/:
         // 6. Unpinned cold rule -> spared!
         fs::write(
             mem.join("notes/unpinned-rule.md"),
@@ -2727,7 +2698,7 @@ mod tests {
         .unwrap();
         let rep_cfg = sweep(&store, &paths, &cfg_in_config, false).unwrap();
         assert!(rep_cfg.deleted.is_empty());
-        assert!(tracked_ep.exists(), "episodes inside ~/.config/frag/memory must never be deleted");
+        assert!(tracked_ep.exists(), "episodes inside ~/.agents/memory must never be deleted");
     }
 
     #[test]
@@ -2766,6 +2737,106 @@ mod tests {
         assert!(s2.deleted.is_empty(), "newly archived episode must keep hard_delete grace period");
         assert!(pinned_archived.exists());
         assert!(cold_ep.exists());
+    }
+
+    #[test]
+    fn a_sweep_deletes_nothing_behind_a_linked_episodes_folder() {
+        let (_dir, paths, cfg, store) = test_env();
+        assert!(cfg.memory.hard_delete_after_days > 0);
+        let notes = paths.memory_dir().join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        let old = notes.join("old.md");
+        fs::write(&old, "---\npinned: false\nstatus: archived\nmodified: 2020-01-01T00:00:00Z\n---\n# Old\n\ncurated\n").unwrap();
+        let episodes = paths.memory_episodes_dir();
+        let _ = fs::remove_dir_all(&episodes);
+        fs::create_dir_all(episodes.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&notes, &episodes).unwrap();
+        index::sync(&store, &paths, &cfg).unwrap();
+        assert!(index::read_note(&store, &paths, &cfg, "episodes/old.md", false).is_err(), "a curated note is no episode");
+        assert!(sweep(&store, &paths, &cfg, false).unwrap_err().to_string().contains("nothing was swept"));
+        assert!(old.exists());
+        // The same with the folder above it.
+        fs::remove_file(&episodes).unwrap();
+        fs::remove_dir(episodes.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.memory_dir().join("episodes")).unwrap();
+        std::os::unix::fs::symlink(paths.memory_dir(), episodes.parent().unwrap()).unwrap();
+        assert!(sweep(&store, &paths, &cfg, false).is_err());
+    }
+
+    #[test]
+    fn episodes_stay_known_while_the_shared_memory_is_away() {
+        let (_dir, paths, cfg, store) = test_env();
+        let episodes = paths.memory_episodes_dir();
+        fs::create_dir_all(&episodes).unwrap();
+        fs::write(episodes.join("e.md"), "---\nkind: episode\n---\n# One\n\ntext\n").unwrap();
+        index::sync(&store, &paths, &cfg).unwrap();
+        // Its drive is not there.
+        fs::remove_dir_all(paths.memory_dir()).unwrap();
+        std::os::unix::fs::symlink(paths.home.join("drive/memory"), paths.memory_dir()).unwrap();
+        index::sync(&store, &paths, &cfg).unwrap();
+        index::read_note(&store, &paths, &cfg, "episodes/e.md", false).unwrap();
+        sweep(&store, &paths, &cfg, false).unwrap();
+        // The home of another account is an agent's too.
+        let account = paths.home.join(".claude-work/data");
+        fs::create_dir_all(account.parent().unwrap()).unwrap();
+        fs::rename(&paths.data_dir, &account).unwrap();
+        std::os::unix::fs::symlink(&account, &paths.data_dir).unwrap();
+        assert!(index::private_episodes(&paths).is_none());
+    }
+
+    #[test]
+    fn a_model_replaces_only_notes_it_was_shown() {
+        let (_dir, paths, cfg, store) = test_env();
+        let note = |rel: &str, text: &str| {
+            let path = paths.memory_dir().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("---\nid: {}\npinned: false\n---\n# {text}\n\n{text}\n", rel.replace(['/', '.'], "-"))).unwrap();
+        };
+        note("projects/other/private.md", "Other");
+        note("projects/mine/old.md", "Mine");
+        note("notes/common.md", "Common");
+        index::sync(&store, &paths, &cfg).unwrap();
+        let mine = ProjectScope { slug: "mine".into(), ..Default::default() };
+        let existing = load_existing_memory_catalog(&store, &mine, "personal", EXISTING_CATALOG_LIMIT).unwrap();
+        let token = "ghp_1234567890abcdefghij1234";
+        let candidates: Vec<ExtractCandidate> = ["projects/other/private.md", "projects-other-private-md", "private", token, "projects-mine-old-md", "notes-common-md"]
+            .iter().enumerate().map(|(n, target)| ExtractCandidate {
+                action: "supersede".into(), target_id: Some(target.to_string()), kind: "fact".into(), scope: "project:other".into(),
+                title: format!("New {n}"), description: String::new(), tags: Vec::new(), body: "b".into(),
+            }).collect();
+        for dry_run in [true, false] {
+            let mut report = CaptureReport::default();
+            apply_candidates(&store, &paths, &cfg, &candidates, &existing, "project:mine", None, None, None, dry_run, &mut report);
+            assert_eq!((report.notes_created, report.notes_superseded, report.errors.len()), (6, 2, 0));
+        }
+        let read = |rel: &str| fs::read_to_string(paths.memory_dir().join(rel)).unwrap();
+        assert!(!read("projects/other/private.md").contains("superseded"));
+        assert!(read("projects/mine/old.md").contains("superseded") && read("notes/common.md").contains("superseded"));
+        assert_eq!(fs::read_dir(paths.memory_dir().join("projects/other")).unwrap().count(), 1, "nor a new note in another project");
+        for n in 0..6 { assert!(!read(&format!("projects/mine/new-{n}.md")).contains("ghp_")); }
+        assert!(read("projects/mine/new-4.md").contains("projects-mine-old-md"));
+    }
+
+    #[test]
+    fn only_episodes_the_model_has_read_are_archived() {
+        let (dir, paths, mut cfg, store) = test_env();
+        let episodes = index::ensure_episodes_dir(&paths, &cfg).unwrap();
+        for (name, day, chars) in [("a", 1, 40_000), ("b", 2, 40_000), ("c", 3, 10_000), ("huge", 4, 70_000)] {
+            fs::write(episodes.join(format!("{name}.md")), format!(
+                "---\nname: {name}\nkind: episode\nscope: project:frag\npinned: false\nmodified: 2026-12-0{day}T00:00:00Z\n---\n\n{} end-{name}\n", "word ".repeat(chars / 5))).unwrap();
+        }
+        let prompts = dir.path().join("prompts");
+        cfg.memory.llm_command = vec!["sh".into(), "-c".into(), format!("cat >>'{}'; echo '[]'", prompts.display())];
+        cfg.memory.llm_fallback_command.clear();
+        let report = consolidate_project(&store, &paths, &cfg, Some("frag"), true, false, &AtomicBool::new(false)).unwrap();
+        assert!(report.errors.len() == 1 && report.errors[0].contains("episodes/huge.md is too long"), "{:?}", report.errors);
+        let sent = fs::read_to_string(&prompts).unwrap();
+        for (name, read) in [("a", true), ("b", true), ("c", true), ("huge", false)] {
+            assert_eq!(sent.contains(&format!("end-{name}\n")), read, "{name}");
+            let status = index::read_note(&store, &paths, &cfg, &format!("episodes/{name}.md"), false).unwrap().hit.status;
+            assert_eq!(status, if read { "archived" } else { "active" }, "{name}");
+        }
+        assert_eq!(sent.matches("<episodes>\n").count(), 2);
     }
 
     #[test]
@@ -2844,6 +2915,32 @@ mod tests {
     }
 
     #[test]
+    fn w5_auto_note_drops_a_changed_destination() {
+        let (_dir, paths, mut cfg, store) = test_env();
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "eng".into(), url: "http://127.0.0.1:1".into(), role: "rw".into(),
+            allow_insecure_http: true, ..Default::default()
+        });
+        crate::workspace::test_bind(&paths, &cfg, "eng", "frag_ws_test");
+        let sid = store.create_session_in("CI", "/proj", "frag", "eng", "ro").unwrap();
+        crate::sync::test_share(&store, &sid, "eng");
+        let team = team_publication(&store, Some(&sid)).unwrap();
+        assert_eq!(team.workspace, "eng");
+        crate::workspace::test_identity(&paths, "eng", "second", "ann");
+        crate::sync::refresh_here(&store, &paths, &cfg).unwrap();
+        crate::sync::share(&store, &sid, "eng").unwrap();
+        let cand = ExtractCandidate {
+            action: "create".into(), target_id: None, kind: "fact".into(), scope: "global".into(),
+            title: "CI".into(), description: "Credentials".into(), tags: Vec::new(),
+            body: "Configure CI with ghp_1234567890abcdefghijklmnopqrstuvwxyz before deploy.".into(),
+        };
+        let mut report = CaptureReport::default();
+        apply_candidates(&store, &paths, &cfg, &[cand], &[], "global", None, Some(&sid), Some(&team), false, &mut report);
+        assert_eq!(report.skipped, 1);
+        assert!(report.errors[0].contains("session share"));
+    }
+
+    #[test]
     fn auto_publish_quarantines_secrets_without_network_io() {
         let (_dir, paths, mut cfg, store) = test_env();
         let repo = _dir.path().join("repo");
@@ -2864,7 +2961,9 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: false,
         });
-        crate::config::save_workspace_token(&paths, "team", "frag_ws_testtoken").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "team", "frag_ws_testtoken");
+        let sid = store.create_session_in("CI", &repo.to_string_lossy(), "frag", "team", "ro").unwrap();
+        crate::sync::test_share(&store, &sid, "team");
 
         let cand = ExtractCandidate {
             action: "create".into(),
@@ -2883,9 +2982,11 @@ mod tests {
             &paths,
             &cfg,
             &[cand],
+            &[],
             "project:repo",
             Some(&repo),
-            Some("sess-1"),
+            Some(&sid),
+            team_publication(&store, Some(&sid)).as_ref(),
             false,
             &mut report,
         );
@@ -2899,7 +3000,7 @@ mod tests {
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
         ));
 
-        // Quarantined note must NOT be written into git-tracked ~/.config/frag/memory/,
+        // Quarantined note must NOT be written into git-tracked ~/.agents/memory/,
         // and MUST be quarantined at 0600 inside paths.quarantine_dir().
         let pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
         assert!(pages.is_empty(), "quarantined secret must not land in memory/: {pages:?}");
@@ -2935,6 +3036,7 @@ mod tests {
         listener.set_nonblocking(false).unwrap();
         let server = std::thread::spawn(move || {
             let _ = listener.set_nonblocking(false);
+            crate::workspace::test_answer_identity(&listener);
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 let mut buf = vec![0u8; 16384];
@@ -3002,11 +3104,12 @@ mod tests {
             ca_cert: None,
             allow_insecure_http: true,
         });
-        crate::config::save_workspace_token(&paths, "team-a", "frag_ws_team_a").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "team-a", "frag_ws_team_a");
 
         let sid = store
-            .create_session_in("Team WAL discussion", &cwd, "frag", "team-a", "rw")
+            .create_session_in("Team WAL discussion", &cwd, "frag", "team-a", "ro")
             .unwrap();
+        crate::sync::test_share(&store, &sid, "team-a");
         let meta = SegmentMeta { title: Some("Team WAL discussion".into()), ..Default::default() };
         let seg = store
             .upsert_segment(&SegmentUpsert {
@@ -3031,7 +3134,7 @@ mod tests {
             .unwrap();
         store.refresh_segment_stats(&seg).unwrap();
 
-        // Zero-LLM episode capture must NOT write into git-tracked ~/.config/frag/memory/ even when episodes_in_config=true.
+        // Zero-LLM episode capture must NOT write into git-tracked ~/.agents/memory/ even when episodes_in_config=true.
         let ep = capture_session_zero_llm(&store, &paths, &cfg, &sid).unwrap();
         if let Some(ep_path) = ep {
             assert!(!ep_path.starts_with(paths.memory_dir()), "workspace episode leaked into git-tracked memory/: {}", ep_path.display());
@@ -3065,9 +3168,11 @@ mod tests {
             &paths,
             &cfg,
             &[clean_cand, secret_cand],
+            &[],
             "project:unrelated-project",
             Some(&unrelated_repo),
             Some(&short_id),
+            team_publication(&store, Some(&short_id)).as_ref(),
             false,
             &mut report,
         );
@@ -3105,7 +3210,7 @@ mod tests {
     }
 
     #[test]
-    fn personal_session_never_auto_publishes_to_wildcard_workspace() {
+    fn personal_session_never_auto_publishes() {
         let (_dir, paths, mut cfg, store) = test_env();
         let repo = _dir.path().join("personal-repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
@@ -3118,14 +3223,14 @@ mod tests {
             name: "frag-team".into(),
             url: format!("http://127.0.0.1:{port}"),
             topics: vec![],
-            projects: vec![], // default from `frag workspace join`
+            projects: vec!["personal-repo".into()],
             auto_sync_mins: 5,
             role: "rw".into(),
             auto_publish: crate::config::AutoPublishMode::Live,
             ca_cert: None,
             allow_insecure_http: true,
         });
-        crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken").unwrap();
+        crate::workspace::test_bind(&paths, &cfg, "frag-team", "frag_ws_testtoken");
 
         let sid = store
             .create_session_in("Personal note", &repo.to_string_lossy(), "frag", "personal", "private")
@@ -3148,16 +3253,18 @@ mod tests {
             &paths,
             &cfg,
             &[cand],
+            &[],
             "project:personal-repo",
             Some(&repo),
             Some(&sid),
+            team_publication(&store, Some(&sid)).as_ref(),
             false,
             &mut report,
         );
 
         assert_eq!(report.notes_created, 1);
         assert!(report.errors.is_empty());
-        // Must NEVER connect to the remote workspace server from a Personal session when projects=[].
+        // Must NEVER connect to the remote workspace server from a Personal session, also in a bound project.
         assert!(matches!(
             listener.accept(),
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -3165,5 +3272,53 @@ mod tests {
         let pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].workspace, "personal");
+    }
+
+    #[test]
+    fn private_team_session_publishes_no_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        hub.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "team-a".into(),
+            url: format!("http://{}", hub.local_addr().unwrap()),
+            projects: vec!["app".into()],
+            role: "rw".into(),
+            ..Default::default()
+        });
+        crate::workspace::test_bind(&paths, &cfg, "team-a", "frag_ws_team_a");
+        let sid = store.create_session_in("Mine", "/w/app", "frag", "team-a", "private").unwrap();
+        let candidate = ExtractCandidate {
+            action: "create".into(),
+            target_id: None,
+            kind: "decision".into(),
+            scope: "project:app".into(),
+            title: "Use WAL mode".into(),
+            description: "SQLite WAL invariant".into(),
+            tags: Vec::new(),
+            body: "Always enable WAL mode for concurrent access.".into(),
+        };
+        let mut report = CaptureReport::default();
+        apply_candidates(&store, &paths, &cfg, &[candidate], &[], "project:app", Some(Path::new("/w/app")), Some(&sid), team_publication(&store, Some(&sid)).as_ref(), false, &mut report);
+        assert_eq!(report.notes_created, 1, "{:?}", report.errors);
+        assert!(hub.accept().is_err(), "a private session reached the team");
+    }
+
+    #[test]
+    fn team_publish_workspace_only_returns_shared_team_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let personal = store.create_session_in("P", "/p", "frag", "personal", "private").unwrap();
+        let private_team = store.create_session_in("PT", "/p", "frag", "eng", "private").unwrap();
+        let shared_team = store.create_session_in("ST", "/p", "frag", "eng", "ro").unwrap();
+        crate::sync::test_share(&store, &shared_team, "eng");
+
+        assert!(team_publication(&store, None).is_none());
+        assert!(team_publication(&store, Some(&personal)).is_none());
+        assert!(team_publication(&store, Some(&private_team)).is_none());
+        assert_eq!(team_publication(&store, Some(&shared_team)).map(|to| to.workspace).as_deref(), Some("eng"));
     }
 }

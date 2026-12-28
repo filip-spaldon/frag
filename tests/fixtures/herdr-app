@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stand-in for herdr-core and herdr-app in the tests: logs each call and answers from the files beside the link it was
+# started by. An answer that is no JSON is an error.
+dir=$(dirname "$0")
+name=$(basename "$0")
+printf '%s %s\n' "$name" "$*" >> "$dir/log"
+file="$dir/$1.json"
+[ "$name.$1" = herdr-core.ls ] && file="$dir/core.ls.json"
+[ "$1" = run ] && [ -e "$dir/started.json" ] && cp "$dir/started.json" "$dir/core.ls.json"
+[ -e "$file" ] || exit 0
+cat "$file"
+head -c 1 "$file" | grep -q '{' || exit 1

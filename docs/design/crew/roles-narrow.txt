@@ -1,0 +1,19 @@
+ todo stranka · default · auto         master
+
+ ❯ add the button                       17:27
+
+
+
+
+
+──────────────────────────────────────────────
+   Coordinator  opus-5.6        high
+ ❯ Executor     → opus-5.6      → high
+   Planner      opus-5.6        high
+   Reviewer     gemini-3.8-pro  high
+   Tester       opus-5.6        high
+   roles of this crew
+──────────────────────────────────────────────
+ ❯
+
+ enter Change  ←→ Value  x Turn off  esc Back

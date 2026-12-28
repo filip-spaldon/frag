@@ -1,0 +1,19 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych          17:26
+   balickov, REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+   17:26  Executor     The server and its tests are done, now the filter and saving on the page.
+   17:26  Executor     The server and its tests are done, now the filter and saving on the page.
+
+  Work ──────────────────────────────────────────────────────────────────────────────────────── 4 s
+   ⣾ Executor     Codex   edits public/app.js                                          8 min    41k
+                          ━━━━━━────  3 of 5  Filter and save the tasks on the page
+
+   ■ paused · enter goes on
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+
+ enter Go on   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List

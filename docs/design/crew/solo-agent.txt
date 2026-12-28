@@ -1,0 +1,14 @@
+ todo stranka · solo · Claude opus-5.6 default (high) · auto                         ~/app · master
+   ho.
+
+   Spustenie: node server.js, potom http://127.0.0.1:3210.
+
+   ▸ How it went · 1 job · 82k tokens · tests passed
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯ Claude  leads   opus-5.6        default (high)
+   Codex   helper  gpt-6.2-sol     default (low)
+   Agy     helper  gemini-3.8-pro  default (high)
+   agents of this session
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+ enter Change model   ←→ Value   ↑↓ Move   esc Back

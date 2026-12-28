@@ -1,175 +1,72 @@
-//! Shared-layer injection, direct agent launches, and locks and private files for frag sessions.
+//! Role injection, locks, and private launch files for frag sessions.
 
-use crate::adapters::{self, Injection};
-use crate::store;
-use crate::config::{Config, Paths};
+use crate::adapters;
+use crate::crew::driver::RoleServers;
+use crate::config::Paths;
 use crate::model::AgentKind;
-use crate::render;
 use anyhow::{Context, Result, bail};
-use std::ffi::OsString;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Title of a frag-origin session until its first segment provides one.
 pub const PLACEHOLDER_TITLE: &str = "new session";
 
-pub(crate) fn shared_injection(paths: &Paths, cfg: &crate::config::Config, agent: AgentKind, cwd: &Path) -> Result<Injection> {
-    sync_home(paths, cfg, agent)?;
-    Ok(Injection {
-        mcp: crate::settings::launch_mcp(paths, agent, cwd)?,
-        frag_bin: Some(frag_exe()?),
-        instructions_file: (agent == AgentKind::Claude).then(|| paths.generated.join("claude/instructions.md")),
-        ..Default::default()
-    })
+/// MCP commands for a role. Both run frag with the role process's environment.
+pub(crate) fn role_injection(frag_bin: PathBuf) -> RoleServers {
+    RoleServers { program: frag_bin }
 }
 
-fn sync_home(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<()> {
-    if !cfg.agent_enabled(agent) {
-        bail!("{} is not set up in frag (frag setup)", agent.name());
-    }
-    // Every launch: settings, skills and subagents of frag's agent home follow the shared layer
-    // (render_if_stale syncs the homes when it renders).
-    if !render::render_if_stale(paths, cfg)? {
-        crate::env::sync(paths, cfg)?;
-    }
-    Ok(())
+/// Which pane of herdr or terminal of herdr-app a program runs in. What frag starts runs in none.
+pub(crate) fn of_terminal(key: &[u8]) -> bool { key.starts_with(b"HERDR_") || key == b"HC_TERMINAL_ID" }
+
+/// What a role's program must not get from the user's shell: its terminal, so it never reports into the
+/// user's pane, and variables that let a command do something else than its text says, on which the
+/// permission policy relies (`crew::policy`). Home variables stay.
+fn withheld(key: &[u8]) -> bool {
+    of_terminal(key)
+        || key.starts_with(b"GIT_CONFIG")
+        || matches!(
+            key,
+            b"CDPATH" | b"BASH_ENV" | b"ENV" | b"GIT_DIR" | b"GIT_WORK_TREE" | b"GIT_EXTERNAL_DIFF" | b"GIT_PAGER"
+                | b"RIPGREP_CONFIG_PATH"
+        )
 }
 
-pub(crate) fn run_agent(agent: AgentKind, args: Vec<OsString>) -> Result<()> {
-    let paths = Paths::from_env()?;
-    if let Some(id) = requested_native_id(agent, &args)
-        && running_crew_role(&paths, agent, id).unwrap_or(false)
-    {
-        eprintln!("frag: warning: native session {id} belongs to a running crew");
-    }
-    let (mut cmd, _mcp) = direct_command(&paths, agent, false)?;
-    let error = cmd.args(args).exec();
-    Err(error).with_context(|| agent_start_context(agent, &cmd))
+/// Prepares the environment of a crew role's command.
+pub fn role_env(command: &mut std::process::Command) {
+    role_env_with(command, std::env::vars_os().map(|(key, _)| key));
 }
 
-pub(crate) fn direct_command(paths: &Paths, agent: AgentKind, login: bool) -> Result<(Command, Option<PrivateMcp>)> {
-    let home = match agent {
-        AgentKind::Claude => paths.claude_root(),
-        AgentKind::Codex => paths.codex_root(),
-        AgentKind::Agy => paths.agy_home(),
-    };
-    if !home.is_dir() {
-        bail!("missing {} home at {}; run `frag setup` and select {}", agent.name(), home.display(), agent);
-    }
-
-    let cfg = Config::load(paths);
-    let bin = cfg.as_ref().map_or_else(|_| agent.as_str(), |cfg| cfg.agent(agent).binary.as_str());
-    let mut cmd = match agent {
-        AgentKind::Claude | AgentKind::Codex => {
-            let mut cmd = Command::new(bin);
-            let var = if agent == AgentKind::Claude { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" };
-            cmd.env(var, &home);
-            cmd
-        }
-        AgentKind::Agy => adapters::agy::command(bin, &home),
-    };
-    for key in ["FRAG_CREW", "FRAG_CREW_DRIVER", "FRAG_CREW_EXECUTABLE", "FRAG_ROLE",
-        "FRAG_SESSION_ID", "FRAG_AGENT", "FRAG_CWD", "FRAG_WORKSPACE"] {
-        cmd.env_remove(key);
-    }
-
-    let injection = cfg.as_ref().map_err(|error| anyhow::anyhow!("{error}")).and_then(|cfg| {
-        if login || agent != AgentKind::Claude {
-            sync_home(paths, cfg, agent)?;
-            return Ok(None);
-        }
-        let injection = shared_injection(paths, cfg, agent, &std::env::current_dir()?)?;
-        let json = adapters::claude::mcp_config_json(&injection, None).context("missing frag MCP configuration")?;
-        let name = format!("direct-mcp-{}-{}.json", std::process::id(), uuid::Uuid::new_v4());
-        let mcp = write_private_file(&paths.generated.join("claude"), &name, &json)?;
-        // A flag must follow the variadic --mcp-config so it consumes only the file path.
-        cmd.arg("--mcp-config").arg(&mcp.path);
-        if let Some(file) = injection.instructions_file {
-            cmd.arg("--append-system-prompt-file").arg(file);
-        }
-        Ok(Some(mcp))
-    });
-    match injection {
-        Ok(mcp) => Ok((cmd, mcp)),
-        Err(error) => {
-            // A TOML error can contain both newlines and the source line (including credentials).
-            let message = error.to_string();
-            eprintln!("frag: warning: {}; using the existing {} home",
-                message.lines().next().unwrap_or("shared layer unavailable"), agent.name());
-            Ok((cmd, None))
-        }
-    }
+/// Over SSH Agy reads its sign-in from a file and else from the desktop's keyring, so that somebody signed in at the
+/// computer is signed out on the phone. Where the keyring runs, every Agy of frag uses that.
+/// True there: then it finds its sign-in from any home folder.
+pub fn agy_sign_in(command: &mut std::process::Command) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let keyring = set("XDG_RUNTIME_DIR").map(|dir| Path::new(&dir).join("keyring/control"));
+    let runs = keyring.and_then(|socket| socket.symlink_metadata().ok()).is_some_and(|found| found.file_type().is_socket());
+    let keyring = runs && set("DBUS_SESSION_BUS_ADDRESS").is_some();
+    agy_sign_in_with(command, keyring);
+    keyring
 }
 
-pub(crate) fn agent_start_context(agent: AgentKind, cmd: &Command) -> String {
-    format!("starting {} ({:?}); install `{}` or set [agents.{}].binary in frag's config.toml",
-        agent.name(), cmd.get_program(), agent, agent)
+fn agy_sign_in_with(command: &mut std::process::Command, keyring: bool) {
+    if !keyring { return; }
+    for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] { command.env_remove(key); }
 }
 
-fn requested_native_id(agent: AgentKind, args: &[OsString]) -> Option<&str> {
-    let flag = match agent {
-        AgentKind::Claude => "--resume",
-        AgentKind::Agy => "--conversation",
-        AgentKind::Codex => {
-            let args = args.strip_prefix(&[OsString::from("exec")]).unwrap_or(args);
-            let [subcommand, id, ..] = args else { return None };
-            return (subcommand == "resume").then(|| id.to_str()).flatten()
-                .filter(|id| adapters::valid_native_id(id));
-        }
-    };
-    for (i, arg) in args.iter().enumerate() {
-        if arg == "--" { break; }
-        let Some(arg) = arg.to_str() else { continue };
-        let id = if arg == flag || (agent == AgentKind::Claude && arg == "-r") {
-            args.get(i + 1).and_then(|arg| arg.to_str())
-        } else {
-            arg.split_once('=').filter(|(key, _)| *key == flag).map(|(_, id)| id)
-        };
-        if id.is_some_and(adapters::valid_native_id) { return id; }
+fn role_env_with(command: &mut std::process::Command, inherited: impl IntoIterator<Item = std::ffi::OsString>) {
+    let configured: Vec<std::ffi::OsString> = command
+        .get_envs()
+        .filter(|&(key, value)| value.is_some() && withheld(key.as_encoded_bytes()))
+        .map(|(key, _)| key.to_os_string())
+        .collect();
+    for key in configured {
+        command.env_remove(key);
     }
-    None
-}
-
-fn running_crew_role(paths: &Paths, agent: AgentKind, native_id: &str) -> Result<bool> {
-    use rusqlite::{OpenFlags, params};
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let db = crate::store::DatabaseFile::existing(&paths.db)?;
-    let mut header = [0; 20];
-    std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(db.path())?.read_exact(&mut header)?;
-    if header[18..20] == [2, 2] {
-        // SQLite can create sidecars even for a read-only WAL connection. The crew's
-        // connection already holds both open when it is running.
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = db.path().as_os_str().to_os_string();
-            sidecar.push(suffix);
-            if !Path::new(&sidecar).is_file() { return Ok(false); }
-        }
-    }
-    let conn = db.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    conn.busy_timeout(Duration::ZERO)?;
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM crew_roles r JOIN crews c USING (session_id)
-                       WHERE r.agent=?1 AND r.native_id=?2 AND c.status='running')",
-        params![agent.as_str(), native_id], |r| r.get(0),
-    )?)
-}
-
-/// exec keeps the PID but bypasses Drop. Sweep only files belonging to a process that is gone.
-pub(crate) fn sweep_direct_mcp(paths: &Paths) {
-    let Ok(entries) = std::fs::read_dir(paths.generated.join("claude")) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some((pid, uuid)) = name.to_str().and_then(|name| name.strip_prefix("direct-mcp-"))
-            .and_then(|name| name.strip_suffix(".json")).and_then(|name| name.split_once('-')) else { continue };
-        let Ok(pid) = pid.parse::<libc::pid_t>() else { continue };
-        if pid <= 0 || uuid::Uuid::parse_str(uuid).is_err() || !entry.file_type().is_ok_and(|ty| ty.is_file()) {
-            continue;
-        }
-        if unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            let _ = std::fs::remove_file(entry.path());
+    for key in inherited {
+        if withheld(key.as_encoded_bytes()) {
+            command.env_remove(key);
         }
     }
 }
@@ -191,13 +88,18 @@ fn live_exe(exe: PathBuf) -> PathBuf {
 }
 
 /// Exclusive OS-level advisory lock held while an interactive frag window has a session open.
-/// Prevents opening the same session (Personal or Workspace) in two frag windows concurrently,
-/// and prevents a second window from reusing or unlocking the first window's remote `rw` lease.
+/// Prevents opening the same session in two frag windows concurrently.
 /// The kernel releases the flock automatically if the owning process exits or crashes.
 #[derive(Debug)]
 pub struct ActiveSessionLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+    path: PathBuf,
 }
+
+/// Another window asks whether a lock is held by taking it for a moment.
+const PROBE: Duration = Duration::from_millis(50);
+/// A lock file nobody holds is what a crash left, unless a holder has just made it.
+const STALE_LOCK: Duration = Duration::from_secs(60);
 
 fn active_session_lock_path(paths: &Paths, sid: &str) -> Result<PathBuf> {
     if !valid_lock_component(sid) {
@@ -206,15 +108,12 @@ fn active_session_lock_path(paths: &Paths, sid: &str) -> Result<PathBuf> {
     Ok(paths.active_sessions_dir().join(format!("{sid}.lock")))
 }
 
-fn valid_lock_component(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+fn agent_lock_path(paths: &Paths, sid: &str, agent: AgentKind) -> Result<PathBuf> {
+    Ok(active_session_lock_path(paths, sid)?.with_extension(format!("{agent}.lock")))
 }
 
-fn workspace_lock_path(paths: &Paths, workspace: &str, snap_id: &str) -> Result<PathBuf> {
-    if !valid_lock_component(workspace) || !valid_lock_component(snap_id) {
-        bail!("invalid workspace or shared session id for active lock");
-    }
-    Ok(paths.active_sessions_dir().join(format!("{workspace}.{snap_id}.lock")))
+fn valid_lock_component(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn ensure_active_sessions_dir(paths: &Paths) -> Result<()> {
@@ -236,64 +135,68 @@ impl ActiveSessionLock {
         Self::acquire(paths, path)
     }
 
-    pub fn try_acquire_workspace(paths: &Paths, workspace: &str, snap_id: &str) -> Result<Self> {
-        Self::acquire(paths, workspace_lock_path(paths, workspace, snap_id)?)
+    /// Held while `agent` runs this session in a window: another agent may join, the same one not.
+    pub fn try_acquire_agent(paths: &Paths, sid: &str, agent: AgentKind) -> Result<Self> {
+        Self::acquire(paths, agent_lock_path(paths, sid, agent)?)
+    }
+
+    /// Held while a start of this session is under way, until the host has its own lock, and while
+    /// its transcripts move.
+    pub fn try_acquire_start(paths: &Paths, sid: &str, agent: AgentKind) -> Result<Self> {
+        Self::acquire(paths, agent_lock_path(paths, sid, agent)?.with_extension("start.lock"))
     }
 
     fn acquire(paths: &Paths, path: PathBuf) -> Result<Self> {
         ensure_active_sessions_dir(paths)?;
-        let file = open_session_lock(&path, true)
-            .with_context(|| format!("opening active session lock {}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => bail!("session is already open in another frag window"),
-            Err(std::fs::TryLockError::Error(err)) => return Err(err).with_context(|| format!("locking {}", path.display())),
+        let begun = Instant::now();
+        loop {
+            let file = open_session_lock(&path, true)
+                .with_context(|| format!("opening active session lock {}", path.display()))?;
+            match file.try_lock() {
+                Ok(()) if still_at(&file, &path) => return Ok(Self { file, path }),
+                // Its last holder removed it meanwhile: the next one is another file.
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) if begun.elapsed() < PROBE => std::thread::sleep(PROBE / 10),
+                Err(std::fs::TryLockError::WouldBlock) => bail!("session is already open in another frag window"),
+                Err(std::fs::TryLockError::Error(err)) => return Err(err).with_context(|| format!("locking {}", path.display())),
+            }
         }
-        Ok(Self { _file: file })
     }
-}
-
-/// Serializes command submission with worker startup and exit.
-pub(crate) fn lock_crew_inbox(paths: &Paths, sid: &str) -> Result<std::fs::File> {
-    lock_session_file(paths, sid, "inbox")
-}
-
-/// Serializes pass-scoped memory changes with pass closure.
-pub(crate) fn lock_memory_mutation(paths: &Paths, sid: &str) -> Result<std::fs::File> {
-    lock_session_file(paths, sid, "memory-mutation")
-}
-
-fn lock_session_file(paths: &Paths, sid: &str, extension: &str) -> Result<std::fs::File> {
-    let path = active_session_lock_path(paths, sid)?.with_extension(extension);
-    ensure_active_sessions_dir(paths)?;
-    let file = open_session_lock(&path, true)?;
-    file.lock()?;
-    Ok(file)
-}
-
-pub(crate) fn lock_memory_pass(paths: &Paths, sid: &str) -> Result<ActiveSessionLock> {
-    let path = active_session_lock_path(paths, sid)?.with_extension("memory");
-    ActiveSessionLock::acquire(paths, path)
-}
-
-pub(crate) fn is_memory_pass_live(paths: &Paths, sid: &str) -> bool {
-    active_session_lock_path(paths, sid).is_ok_and(|path| is_lock_held(&path.with_extension("memory")))
 }
 
 impl Drop for ActiveSessionLock {
     fn drop(&mut self) {
+        // Removed while it is held: who opened it before sees that and takes the next one.
+        if still_at(&self.file, &self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
         // A fork can briefly inherit the open file before exec closes its copy.
-        let _ = self._file.unlock();
+        let _ = self.file.unlock();
+    }
+}
+
+/// Whether an open lock file is still the one at `path`: a removed one guards nothing.
+pub(crate) fn still_at(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+    file.metadata().ok().map(id).is_some_and(|open| std::fs::symlink_metadata(path).ok().map(id) == Some(open))
+}
+
+/// Removes a lock file, unless somebody holds it. New holders check `still_at`.
+pub(crate) fn remove_free_lock(path: &Path) {
+    if let Ok(file) = open_session_lock(path, false)
+        && file.try_lock().is_ok()
+    {
+        if still_at(&file, path) {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = file.unlock();
     }
 }
 
 /// Returns `true` iff another live frag process currently holds the active lock for `sid`.
 pub fn is_session_active(paths: &Paths, sid: &str) -> bool {
     active_session_lock_path(paths, sid).is_ok_and(|path| is_lock_held(&path))
-}
-
-pub fn is_workspace_session_active(paths: &Paths, workspace: &str, snap_id: &str) -> bool {
-    workspace_lock_path(paths, workspace, snap_id).is_ok_and(|path| is_lock_held(&path))
 }
 
 fn open_session_lock(path: &Path, create: bool) -> Result<std::fs::File> {
@@ -320,7 +223,13 @@ fn is_lock_held(path: &Path) -> bool {
     }
 }
 
-/// Returns the set of session IDs currently open in any live frag window on this machine.
+/// The agents a frag window runs this session with.
+pub fn running_agents(paths: &Paths, sid: &str) -> Vec<AgentKind> {
+    AgentKind::ALL.into_iter().filter(|&agent| agent_lock_path(paths, sid, agent).is_ok_and(|path| is_lock_held(&path))).collect()
+}
+
+/// Returns the set of session IDs currently open in any live frag window on this machine, and
+/// removes the lock files that crashes left.
 pub fn active_session_ids(paths: &Paths) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     let Ok(rd) = std::fs::read_dir(paths.active_sessions_dir()) else { return out };
@@ -328,54 +237,30 @@ pub fn active_session_ids(paths: &Paths) -> std::collections::HashSet<String> {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
         let Some(sid) = s.strip_suffix(".lock") else { continue };
-        if is_session_active(paths, sid) {
+        if entry.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= STALE_LOCK) {
+            remove_free_lock(&entry.path());
+        }
+        // `<sid>.<agent>.lock`: an agent runs the session.
+        let agent = sid.rsplit_once('.').and_then(|(sid, agent)| Some((sid, AgentKind::parse(agent)?)));
+        let (sid, active) = match agent {
+            Some((sid, _)) => (sid, is_lock_held(&entry.path())),
+            None => (sid, is_session_active(paths, sid)),
+        };
+        if active {
             out.insert(sid.to_string());
         }
     }
     out
 }
 
-/// A session can publish its snapshot after taking its local session lock.
-pub fn check_workspace_links(
-    store: &store::Store,
-    paths: &Paths,
-    workspace: &str,
-    snap_id: &str,
-    except: Option<&str>,
-) -> Result<()> {
-    let mut stmt = store.conn.prepare("SELECT id FROM sessions WHERE workspace=?1 AND remote_snap_id=?2")?;
-    for sid in stmt.query_map([workspace, snap_id], |row| row.get::<_, String>(0))? {
-        let sid = sid?;
-        if Some(sid.as_str()) != except && is_session_active(paths, &sid) {
-            bail!("session is already open in another frag window");
-        }
-    }
-    Ok(())
-}
-
 /// A private launch file (0600), locked while this guard lives and removed on drop.
-pub(crate) struct PrivateMcp {
-    pub(crate) path: PathBuf,
+pub struct PrivateFile {
+    pub path: PathBuf,
     _lock: std::fs::File,
 }
 
-/// Writes the Claude MCP config of one launch (crew roles too); `dir` is `generated/claude`.
-pub(crate) fn write_private_mcp(dir: &Path, json: &str) -> Result<PrivateMcp> {
-    write_private_file(dir, &format!("mcp-{}.json", uuid::Uuid::new_v4()), json)
-}
-
-/// Writes a crew role's system prompt (`prompt-<uuid>.md`, `0600`, same lifetime and sweeper as the MCP file).
-pub(crate) fn write_private_prompt(dir: &Path, text: &str) -> Result<PrivateMcp> {
-    write_private_file(dir, &format!("prompt-{}.md", uuid::Uuid::new_v4()), text)
-}
-
-/// Claude settings can include credentials. Keep them private just like MCP config.
-pub(crate) fn write_private_settings(dir: &Path, json: &str) -> Result<PrivateMcp> {
-    write_private_file(dir, &format!("settings-{}.json", uuid::Uuid::new_v4()), json)
-}
-
-fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<PrivateMcp> {
-    sweep_stale_mcp_configs(dir);
+pub fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<PrivateFile> {
+    sweep_stale_files(dir);
     std::fs::create_dir_all(dir)?;
     let path = dir.join(name);
     let f = adapters::create_private(&path)?;
@@ -383,35 +268,32 @@ fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<PrivateMc
         use std::os::fd::AsRawFd;
         let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     }
-    let mut file = PrivateMcp { path, _lock: f };
+    let mut file = PrivateFile { path, _lock: f };
     std::io::Write::write_all(&mut file._lock, content.as_bytes())?;
     Ok(file)
 }
 
-impl Drop for PrivateMcp {
+impl Drop for PrivateFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-const MCP_SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
+const SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
 
 /// Removes stale MCP, settings and prompt files left behind when a previous frag process was killed.
 /// Skips symlinks, files younger than 1 day, and files locked by a live frag process.
-pub(crate) fn sweep_stale_mcp_configs(dir: &Path) {
-    sweep_stale_mcp_configs_older_than(dir, MCP_SWEEP_AGE);
+pub fn sweep_stale_files(dir: &Path) {
+    sweep_stale_files_older_than(dir, SWEEP_AGE);
 }
 
-fn sweep_stale_mcp_configs_older_than(dir: &Path, max_age: Duration) {
+fn sweep_stale_files_older_than(dir: &Path, max_age: Duration) {
     use std::os::fd::AsRawFd;
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = (name.starts_with("mcp-") && name.ends_with(".json"))
-            || (name.starts_with("prompt-") && name.ends_with(".md"))
-            || name.strip_prefix("settings-").and_then(|s| s.strip_suffix(".json")).is_some_and(adapters::valid_native_id);
-        if !ours {
+        if !name.starts_with("role-") {
             continue;
         }
         let path = entry.path();
@@ -448,13 +330,10 @@ mod tests {
     use std::os::fd::AsRawFd;
 
     #[test]
-    fn sweep_removes_stale_unlocked_mcp_configs_and_keeps_active_ones() {
+    fn sweep_removes_stale_unlocked_role_files_and_keeps_active_ones() {
         let d = tempfile::tempdir().unwrap();
-        let stale = d.path().join("mcp-stale.json");
-        let active = d.path().join("mcp-active.json");
-        let settings = write_private_settings(d.path(), "{}").unwrap();
-        let stale_settings = d.path().join(format!("settings-{}.json", uuid::Uuid::new_v4()));
-        std::fs::write(&stale_settings, "{}").unwrap();
+        let stale = d.path().join("role-stale-prompt.md");
+        let active = d.path().join("role-active-mcp.json");
         let other = d.path().join("instructions.md");
         std::fs::write(&stale, "{}").unwrap();
         std::fs::write(&other, "hi").unwrap();
@@ -462,16 +341,15 @@ mod tests {
         assert_eq!(unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
 
         // With a large age threshold, fresh files are kept.
-        sweep_stale_mcp_configs_older_than(d.path(), Duration::from_secs(3600));
+        sweep_stale_files_older_than(d.path(), Duration::from_secs(3600));
         assert!(stale.exists());
         assert!(active.exists());
         assert!(other.exists());
 
-        // With a zero threshold, only the unlocked stale mcp-*.json is swept; locked & non-mcp files stay.
-        sweep_stale_mcp_configs_older_than(d.path(), Duration::ZERO);
-        assert!(!stale.exists(), "stale unlocked mcp config should be removed");
-        assert!(!stale_settings.exists() && settings.path.is_file());
-        assert!(active.exists(), "locked active mcp config must not be removed");
+        // With a zero threshold, only the unlocked stale role file is swept; locked and other files stay.
+        sweep_stale_files_older_than(d.path(), Duration::ZERO);
+        assert!(!stale.exists(), "stale unlocked role file should be removed");
+        assert!(active.exists(), "locked active role file must not be removed");
         assert!(other.exists(), "unrelated files must not be removed");
         drop(lock_file);
     }
@@ -494,14 +372,102 @@ mod tests {
         // Rejects unsafe path traversal IDs.
         assert!(ActiveSessionLock::try_acquire(&paths, "../evil").is_err());
 
-        let inherited = guard._file.try_clone().unwrap();
+        let inherited = guard.file.try_clone().unwrap();
         drop(guard);
         assert!(!is_session_active(&paths, "sess-abc"));
+        assert_eq!(std::fs::read_dir(paths.active_sessions_dir()).unwrap().count(), 0, "a finished session leaves no lock");
         drop(inherited);
         assert!(active_session_ids(&paths).is_empty());
 
         // Re-acquiring succeeds immediately after drop.
         let _guard2 = ActiveSessionLock::try_acquire(&paths, "sess-abc").unwrap();
         assert!(is_session_active(&paths, "sess-abc"));
+    }
+
+    #[test]
+    fn locks_that_crashes_left_go_and_a_new_holder_keeps_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::with_home(dir.path());
+        ensure_active_sessions_dir(&paths).unwrap();
+        let old = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - 2 * STALE_LOCK);
+        let left = |name: &str| {
+            let file = std::fs::File::create(paths.active_sessions_dir().join(name)).unwrap();
+            file.set_times(old).unwrap();
+        };
+        for name in ["dead.lock", "dead.claude.lock", "dead.codex.start.lock", "private-start-7.lock", "held.lock"] { left(name); }
+        // Taken again after a crash, and one that somebody makes right now.
+        let held = ActiveSessionLock::try_acquire(&paths, "held").unwrap();
+        std::fs::File::create(paths.active_sessions_dir().join("new.lock")).unwrap();
+        assert_eq!(active_session_ids(&paths), ["held".to_string()].into());
+        let mut names: Vec<_> = std::fs::read_dir(paths.active_sessions_dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["held.lock", "new.lock"]);
+        drop(held);
+
+        // Many windows at once: never two holders, though each end removes the file.
+        let (inside, wrong) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| for _ in 0..4 {
+            scope.spawn(|| for _ in 0..300 {
+                use std::sync::atomic::Ordering::SeqCst;
+                let Ok(_lock) = ActiveSessionLock::try_acquire(&paths, "busy") else { continue };
+                if inside.fetch_add(1, SeqCst) != 0 { wrong.store(true, SeqCst); }
+                std::thread::yield_now();
+                inside.fetch_sub(1, SeqCst);
+            });
+        });
+        assert!(!wrong.into_inner());
+    }
+
+    #[test]
+    fn agents_start_without_home_variables() {
+        let cfg = crate::config::Config::default();
+        let commands = [
+            ("claude catalog", crate::catalog::claude_query(&cfg)),
+            ("codex catalog", crate::catalog::codex_query(&cfg)),
+            ("codex usage", crate::usage::codex_usage_command(&cfg.agents.codex.binary)),
+            ("agy catalog", crate::adapters::agy::catalog::models_command(&cfg.agents.agy.binary)),
+            ("agy usage", crate::usage::agy_usage_command(&cfg.agents.agy.binary)),
+            ("copilot catalog and usage", crate::adapters::copilot::live::query_command(&cfg.agents.copilot.binary)),
+        ];
+        for (label, cmd) in commands {
+            let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            for home_var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "HOME"] {
+                assert!(!envs.contains_key(std::ffi::OsStr::new(home_var)), "{label} must not touch {home_var}");
+            }
+        }
+
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", r#"printf '%s|%s|%s|%s' "${HERDR_ENV-unset}" "${HERDR_SOCKET-unset}" "${HERDR_PANE_ID-unset}" "${KEEP_VAR-unset}""#])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_SOCKET", "/tmp/herdr.sock")
+            .env("HERDR_PANE_ID", "7")
+            .env("KEEP_VAR", "ok");
+        role_env_with(&mut cmd, ["HERDR_INHERITED", "HC_TERMINAL_ID", "GIT_DIR", "GIT_CONFIG_COUNT", "BASH_ENV", "PATH"].map(std::ffi::OsString::from));
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert!(!envs.contains_key(std::ffi::OsStr::new("PATH")));
+        for key in ["HERDR_ENV", "HERDR_SOCKET", "HERDR_PANE_ID", "HERDR_INHERITED", "HC_TERMINAL_ID", "GIT_DIR", "GIT_CONFIG_COUNT", "BASH_ENV"] {
+            assert_eq!(envs.get(std::ffi::OsStr::new(key)), Some(&None), "{key} must be removed");
+        }
+        assert_eq!(envs.get(std::ffi::OsStr::new("KEEP_VAR")), Some(&Some(std::ffi::OsStr::new("ok"))));
+        for home_var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "HOME"] {
+            assert!(!envs.contains_key(std::ffi::OsStr::new(home_var)), "{home_var} must not be set");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "unset|unset|unset|ok");
+
+        // One sign-in of Agy at the computer and over SSH, where there is a keyring.
+        for (keyring, expected) in [(true, "unset"), (false, "phone")] {
+            let mut agy = std::process::Command::new("sh");
+            agy.args(["-c", r#"printf '%s' "${SSH_CONNECTION-unset}""#]).env("SSH_CONNECTION", "phone");
+            agy_sign_in_with(&mut agy, keyring);
+            assert_eq!(String::from_utf8_lossy(&agy.output().unwrap().stdout), expected);
+        }
+
+        // Also exercise the public `role_env` wrapper directly.
+        let mut public_cmd = std::process::Command::new("sh");
+        public_cmd.env("HERDR_TAB", "3");
+        role_env(&mut public_cmd);
+        let envs: std::collections::BTreeMap<_, _> = public_cmd.get_envs().collect();
+        assert_eq!(envs.get(std::ffi::OsStr::new("HERDR_TAB")), Some(&None));
     }
 }

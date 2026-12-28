@@ -1,0 +1,19 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+   ✗ The Claude process ended: exit 1
+
+ ❯ pridaj aj tmavy rezim                                                                      17:26
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ! Executor (Codex) wants to run a command that publishes, deletes or runs an agent:
+
+   Writes a script to ~/Work/todo-verify and runs it against a local server.
+
+   V=~/Work/todo-verify; mkdir -p $V && cat > $V/check.js <<'EOF'
+   'use strict';
+   … 15 more rows · enter shows all
+
+    1  once    2  until the crew ends    3  no, say why
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+
+ enter Whole question  / Commands  @ Skill, file  ↑ Select  shift+tab Mode  ctrl+] List

@@ -1,0 +1,14 @@
+ todo stranka · default · auto · goal 3/10 · next 17:39                              ~/app · master
+     17:14  ! Tester       Claude  node --test: failed (exit 1)                        2 min    12k
+     17:19  ✓ Executor     Codex   public/app.js                                       8 min    41k
+     17:24  ✓ Tester       Claude  node --test: passed                                 2 min    12k
+     Whole conversation of the crew
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯ goal         all tests pass and the page works on a phone            round 3 of 10 · 120k tokens
+   every 30m    check the build                                         17:39
+   once         /review                                                 19:02
+   daily 09:00  look at the open issues                                 2026-12-29 09:00
+   comes by itself · while this computer runs
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+ x Remove   ↑↓ Move   esc Back

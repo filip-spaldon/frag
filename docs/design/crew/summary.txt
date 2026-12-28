@@ -1,0 +1,18 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+   balickov, REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+
+  Work ──────────────────────────────────────────────────────────────────────────────────── 5 files
+   ✓ Executor     Codex   5 files
+                          server.js · store.js · public/index.html · public/app.js
+                          public/style.css
+   ✓ Tester       Claude  node --test: passed
+
+  Answer ──────────────────────────────────────────────────────────────────────────────────── 17:27
+
+   Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
+
+   ▸ How it went · 24 min · 5 jobs · 147k tokens · tests passed
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+ enter Open   / Commands   @ Skill, file   ctrl+v Image   ↑ Select   shift+tab Mode   ctrl+] List

@@ -1,0 +1,16 @@
+ todo stranka · default · auto                                                    ~/app · master +1
+
+ Executor · Codex
+
+   $ npm run dev
+
+   listening on http://127.0.0.1:3000
+
+   ⣾ works · 0 s
+
+
+
+
+
+
+ ↑↓ Scroll   c Changes   esc Back

@@ -7,7 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Region { Chat, Plan, Patch, Role, Detail, Preview, Card, Dialog, HelpRight, Input, Message }
+pub(super) enum Region { Detail, Preview, Dialog, HelpRight, Input, Crew, Message }
 
 #[derive(PartialEq, Eq)]
 struct Row {
@@ -24,9 +24,6 @@ pub(super) struct Document {
 }
 
 impl Document {
-    #[cfg(test)]
-    pub fn content(&self) -> &str { &self.text }
-
     pub fn skip(&mut self) { self.rows.push(None); }
 
     pub fn push(&mut self, x: isize, text: &str, soft: bool) {
@@ -56,7 +53,8 @@ impl Document {
         for line in lines {
             let pad = line.spans.first().filter(|s| {
                 let t = s.content.trim();
-                (line.spans.len() > 1 && matches!(t, "" | "▌" | "│" | "•" | "▸" | "▾"))
+                (line.spans.len() > 1 && matches!(t, "" | "▌" | "│" | "•" | "▸" | "▾" | "$"))
+                    || s.content.ends_with("│ ") && t == "│"
                     || t.strip_suffix('│').is_some_and(|n| n.trim().parse::<usize>().is_ok())
             });
             self.line(line, border + pad.map_or(0, |p| p.width() as isize), usize::from(pad.is_some()));
@@ -184,6 +182,9 @@ impl Selection {
         self.mark.take().is_some_and(|m| m.dragging)
     }
 
+    /// The click opened something: a second quick one is of that, not for a word.
+    pub fn opened(&mut self) { self.clicks = None; }
+
     pub fn finish(&mut self) {
         self.areas = FRAME.take().unwrap_or_default().areas;
         if let Some(mark) = &mut self.mark {
@@ -250,7 +251,7 @@ impl Selection {
         if (up && area.top == 0) || (!up && (mark.pos.y < area.rect.bottom() - 1 || area.top >= max))
             || self.last_step.is_some_and(|t| now.duration_since(t) < Duration::from_millis(45)) { return None; }
         self.last_step = Some(now);
-        if matches!(area.region, Region::Dialog | Region::HelpRight | Region::Message | Region::Preview) {
+        if matches!(area.region, Region::Dialog | Region::HelpRight | Region::Preview) {
             let region = if area.region == Region::HelpRight { Region::Dialog } else { area.region };
             self.offset = Some((region, if up { area.top - 1 } else { area.top + 1 }));
         }
@@ -294,11 +295,22 @@ mod tests {
         let mut doc = Document::default();
         for &(text, soft) in lines { doc.push(0, text, soft); }
         begin(true, None);
-        register(Region::Chat, Rect::new(1, 1, 12, 3), 0, doc.into());
+        register(Region::Detail, Rect::new(1, 1, 12, 3), 0, doc.into());
         let mut s = Selection::default();
         s.finish();
         s
     }
+    #[test]
+    fn code_is_copied_without_its_gutter_and_a_split_command_as_one() {
+        use crate::tui::code::{Lang, rows};
+        let copied = |text: &str, lang, width| Document::lines(&rows(text, lang, "  $ ", width)).text;
+        let command = "cargo test --quiet && cargo clippy --quiet | tail";
+        for width in [20, 30, 60] { assert_eq!(copied(command, Lang::Shell, width), command, "{width}"); }
+        let command = "git status --short; ls public | head -3;  cat server.js & wait";
+        for width in [20, 30, 60] { assert_eq!(copied(command, Lang::Shell, width), command, "{width}"); }
+        for width in [30, 60] { assert_eq!(copied("a = 1\n\nb = 2", Lang::Python, width), "a = 1\n\nb = 2", "{width}"); }
+    }
+
     #[test]
     fn drag_across_wraps_clamps_to_one_pane_and_preserves_graphemes() {
         let mut s = setup(&[("a界👨‍👩‍👦 ", true), ("next", false), ("end", false)]);
@@ -330,7 +342,7 @@ mod tests {
         let mut doc = Document::default();
         doc.push(0, "new", false);
         begin(true, None);
-        register(Region::Chat, Rect::new(1, 1, 12, 3), 0, doc.into());
+        register(Region::Detail, Rect::new(1, 1, 12, 3), 0, doc.into());
         s.finish();
         assert!(s.handle(event(Up(MouseButton::Left), 3, 1)).copy.is_none());
     }

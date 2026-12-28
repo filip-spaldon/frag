@@ -2,6 +2,11 @@
 
 pub use frag_privacy::*;
 
+/// Whether a note's bytes hold something the scrubber would redact.
+pub fn holds_secret(scrubber: &Scrubber, bytes: &[u8]) -> bool {
+    scrubber.redact(&String::from_utf8_lossy(bytes)).1 > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

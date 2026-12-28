@@ -1,0 +1,22 @@
+◆ frag   Active 1   Archived 0   Hidden 0   Trash 0                   Filter: all sessions    ? Keys
+
+╭─ Sessions ───────────────────────────────────────────────────────────────────────────────────────╮
+│   Session              State        Agents      Folder            Turns    Tokens  Last active ▼ │
+│ ──────────────────────────────────────────────────────────────────────────────────────────────── │
+│ ▌ todo stranka         ⣾ works      W           ~/app                 0       <1k  just now      │
+│                                                                                                  │
+│             ╭─ Close frag ─────────────────────────────────────────────────────────╮             │
+│             │                                                                      │             │
+│             │  These go on in the background:                                      │             │
+│             │    todo stranka · crew · works                                       │             │
+│             │  Start frag again to return to them.                                 │             │
+│             │                                                                      │             │
+│             │  enter Close   k Pause them too   esc Back                           │             │
+│             ╰──────────────────────────────────────────────────────────────────────╯             │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰─────────────────────────────────────────────────────────────────────────────────────── 1–1 of 1 ─╯
+enter Open  n New  x Stop  / Search  v Details  s Sort  f Filter  tab View  u Usage  q Quit

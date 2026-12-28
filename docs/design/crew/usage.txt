@@ -1,0 +1,18 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ add the button                                                                             17:27
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯ Claude   5h ██████████  50%  until 19:27   7d ██████████  10%  until Thu
+   Codex    5h ██████████  50%  until 19:27   7d ██████████  10%  until Thu
+   Agy      5h ██████████  50%  until 19:27   7d ██████████  10%  until Thu
+   Copilot  5h ██████████  50%  until 19:27   7d ██████████  10%  until Thu
+   limits · live
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+ enter Statistics   r Refresh   ↑↓ Move   esc Back

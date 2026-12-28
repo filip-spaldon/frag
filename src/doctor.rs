@@ -4,7 +4,6 @@ use crate::adapters;
 use crate::cli::Ctx;
 use crate::config::Paths;
 use crate::model::AgentKind;
-use crate::render::CODEX_LIMIT;
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::fs;
@@ -58,23 +57,30 @@ fn is_config_like(p: &Path) -> bool {
 }
 
 pub fn protected_roots(paths: &Paths) -> Vec<PathBuf> {
-    let h = &paths.home;
+    let claude = paths.agent_root(AgentKind::Claude);
+    let codex = paths.agent_root(AgentKind::Codex);
+    let agy = paths.agent_root(AgentKind::Agy);
+    let copilot = paths.agent_root(AgentKind::Copilot);
     let mut v = vec![
-        h.join(".claude/settings.json"),
-        h.join(".claude/CLAUDE.md"),
-        h.join(".claude/skills"),
-        h.join(".claude/agents"),
-        h.join(".codex/config.toml"),
-        h.join(".codex/hooks.json"),
-        h.join(".codex/AGENTS.md"),
-        h.join(".codex/skills"),
-        h.join(".agents/skills"),
-        h.join(".gemini/AGENTS.md"),
-        h.join(".gemini/GEMINI.md"),
-        h.join(".gemini/config"),
-        h.join(".gemini/antigravity-cli/settings.json"),
+        claude.join("settings.json"),
+        claude.join("CLAUDE.md"),
+        claude.join("skills"),
+        claude.join("agents"),
+        codex.join("config.toml"),
+        codex.join("hooks.json"),
+        codex.join("AGENTS.md"),
+        codex.join("skills"),
+        paths.home.join(".agents/skills"),
+        agy.join("AGENTS.md"),
+        agy.join("GEMINI.md"),
+        agy.join("config"),
+        agy.join("antigravity-cli/settings.json"),
+        copilot.join("settings.json"),
+        copilot.join("mcp-config.json"),
+        copilot.join("copilot-instructions.md"),
+        copilot.join("skills"),
     ];
-    if let Ok(rd) = fs::read_dir(h.join(".claude/projects")) {
+    if let Ok(rd) = fs::read_dir(claude.join("projects")) {
         let mut mem: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("memory")).filter(|p| p.exists()).collect();
         mem.sort();
         v.extend(mem);
@@ -124,14 +130,22 @@ fn protected(ctx: &Ctx) -> Result<()> {
         }
         None => println!("protected paths: first snapshot saved ({} entries)", new.len()),
     }
-    fs::create_dir_all(&ctx.paths.state_dir)?;
-    fs::write(&snap_file, serde_json::to_string(&new)?)?;
-    Ok(())
+    crate::config::write_private_file(&snap_file, &serde_json::to_string(&new)?)
+}
+
+/// The user's allow rules that an agent applies before it asks frag, per agent. True: a rule among them
+/// publishes or deletes.
+pub fn own_rules(paths: &Paths) -> Vec<(AgentKind, bool, String)> {
+    AgentKind::ALL.into_iter().flat_map(|agent| {
+        let (risky, other): (Vec<_>, Vec<_>) = adapters::own_allow_rules(agent, paths).iter()
+            .map(|rule| crate::cli::plain(rule).to_string()).partition(|rule| crate::crew::policy::rule_allows_sensitive(rule));
+        [(agent, true, risky), (agent, false, other)]
+    }).filter(|(.., rules)| !rules.is_empty()).map(|(agent, risky, rules)| (agent, risky, rules.join(", "))).collect()
 }
 
 fn version(bin: &str) -> String {
     match crate::query_child::QueryChild::output(Command::new(bin).arg("--version"), &[], Instant::now() + Duration::from_secs(10)) {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().lines().next().unwrap_or_default().trim_end_matches('.').to_string(),
         Ok(o) => format!("error (exit {})", o.status),
         Err(e) => format!("not found ({e})"),
     }
@@ -154,82 +168,17 @@ fn obsolete_transfer_warning(paths: &Paths) -> Option<String> {
     ))
 }
 
-/// Config keys of the removed interactive launch; they are ignored, the warning names them once.
+/// A config key of the removed interactive launch; it is ignored, the warning names it once.
 fn obsolete_launch_keys(paths: &Paths) -> Option<String> {
     let text = fs::read_to_string(paths.config_dir.join("config.toml")).ok()?;
     let table = toml::from_str::<toml::Table>(&text).ok()?;
     let mut found = Vec::new();
-    for agent in ["claude", "codex", "agy"] {
+    for agent in ["claude", "codex", "agy", "copilot"] {
         if table.get("agents").and_then(|a| a.get(agent)).and_then(|a| a.get("allow_bypass_permissions")).is_some() {
             found.push(format!("[agents.{agent}] allow_bypass_permissions"));
         }
     }
-    if table.get("keys").and_then(|k| k.get("detach")).is_some() {
-        found.push("[keys] detach".to_string());
-    }
-    (!found.is_empty()).then(|| format!("{} in config.toml no longer do anything (frag has no interactive agent launch) and can be removed", found.join(", ")))
-}
-
-/// Versions the headless crew protocol was verified against (SPEC 8.4) and what a different
-/// version may break.
-fn crew_protocol(kind: AgentKind) -> ([u64; 3], &'static str) {
-    match kind {
-        AgentKind::Claude => ([2, 1, 345], "stream-json control requests (interrupt, permission mode), the SDK MCP channel, the pre-tool edit hook"),
-        AgentKind::Codex => ([0, 177, 1], "app-server v2 (outputSchema turns, thread resume, steer, interrupt, approvals)"),
-        AgentKind::Agy => ([1, 5, 28], "ACP protocol version 1 sessions and streaming, the print-mode stream-json fallback"),
-    }
-}
-
-/// The first `x.y.z` in a `--version` output.
-fn parse_version(text: &str) -> Option<[u64; 3]> {
-    text.split(|c: char| !(c.is_ascii_digit() || c == '.')).find_map(|word| {
-        let parts: Vec<u64> = word.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
-        (parts.len() >= 3).then(|| [parts[0], parts[1], parts[2]])
-    })
-}
-
-/// One `crew capabilities` line for an agent's `--version` output.
-fn crew_capability(kind: AgentKind, output: &str) -> String {
-    let (verified, risk) = crew_protocol(kind);
-    let tested = format!("{}.{}.{}", verified[0], verified[1], verified[2]);
-    match parse_version(output) {
-        None => format!("unknown version ({output}); verified with {tested}"),
-        Some(v) if v == verified => format!("ok ({tested})"),
-        Some(v) if v > verified => format!("untested-newer ({}.{}.{}, verified {tested}); may break: {risk}", v[0], v[1], v[2]),
-        Some(v) => format!("too-old ({}.{}.{}, needs {tested}); may break: {risk}", v[0], v[1], v[2]),
-    }
-}
-
-/// Sizes of the crew snapshot stores (`<data>/snapshots/*.git`), largest first.
-fn snapshot_stores(paths: &Paths) -> Vec<(String, u64)> {
-    fn size(p: &Path) -> u64 {
-        match fs::symlink_metadata(p) {
-            Ok(m) if m.is_dir() => fs::read_dir(p).map(|d| d.flatten().map(|e| size(&e.path())).sum()).unwrap_or(0),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        }
-    }
-    let mut stores: Vec<(String, u64)> = fs::read_dir(paths.data_dir.join("snapshots")).map(|d| d.flatten()
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".git"))
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), size(&e.path())))
-        .collect()).unwrap_or_default();
-    stores.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    stores
-}
-
-fn crew_report(ctx: &Ctx, versions: &BTreeMap<AgentKind, String>) {
-    println!("crew:");
-    for k in AgentKind::ALL {
-        if ctx.cfg.agent_enabled(k) {
-            println!("  {k} capabilities: {}", crew_capability(k, &versions[&k]));
-        }
-    }
-    let stores = snapshot_stores(&ctx.paths);
-    let total: u64 = stores.iter().map(|s| s.1).sum();
-    println!("  snapshot stores: {} ({:.1} MiB) in {}", stores.len(), total as f64 / 1048576.0, ctx.paths.data_dir.join("snapshots").display());
-    for (name, bytes) in stores.iter().take(3) {
-        println!("    {name}: {:.1} MiB", *bytes as f64 / 1048576.0);
-    }
+    (!found.is_empty()).then(|| format!("{} in config.toml no longer do anything (the agent's own settings hold when frag opens it) and can be removed", found.join(", ")))
 }
 
 pub fn run(protected_only: bool) -> Result<()> {
@@ -238,24 +187,26 @@ pub fn run(protected_only: bool) -> Result<()> {
         protected(&ctx)?;
     }
     println!("versions:");
-    let mut versions = BTreeMap::new();
     for k in AgentKind::ALL {
         let text = version(&ctx.cfg.agent(k).binary);
         println!("  {k}: {text}");
-        versions.insert(k, text);
     }
     println!("  frag: {}", env!("CARGO_PKG_VERSION"));
+    for k in AgentKind::ALL {
+        for line in crate::homes::ignored_from_env(k) {
+            println!("warning: {}", crate::cli::plain(&line));
+        }
+    }
 
     let count = |sql: &str| -> i64 { ctx.store.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(-1) };
     let size = fs::metadata(&ctx.paths.db).map(|m| m.len()).unwrap_or(0);
     println!(
-        "database: {} ({:.1} MiB) sessions {} segments {} items {} launches {}",
+        "database: {} ({:.1} MiB) sessions {} segments {} items {}",
         ctx.paths.db.display(),
         size as f64 / 1048576.0,
         count("SELECT COUNT(*) FROM sessions"),
         count("SELECT COUNT(*) FROM segments"),
         count("SELECT COUNT(*) FROM items"),
-        count("SELECT COUNT(*) FROM launches"),
     );
 
     // Read-only parse pass: how many records have a type frag does not know.
@@ -267,42 +218,26 @@ pub fn run(protected_only: bool) -> Result<()> {
             files += 1;
             if let Ok(p) = ad.parse(&f, 0) {
                 unknown += p.unknown_records;
+                if p.paginated_unreadable {
+                    let id = ad.native_id_from_path(&f).or(p.meta.native_id).unwrap_or_else(|| f.display().to_string());
+                    println!("  {k} {}: not readable yet (paginated history)", crate::cli::plain(&id));
+                }
             }
         }
     }
     println!("ingest: {files} transcripts, {unknown} unknown records");
-
-    println!("generated ({}):", ctx.paths.generated.display());
-    for rel in ["claude/instructions.md", "codex/developer_instructions.md"] {
-        match fs::metadata(ctx.paths.generated.join(rel)) {
-            Ok(m) => println!("  {rel}: {} bytes", m.len()),
-            Err(_) => println!("  {rel}: missing (run `frag render`)"),
-        }
-    }
-    if let Ok(m) = fs::metadata(ctx.paths.generated.join("codex/developer_instructions.md")) {
-        let pct = m.len() as f64 * 100.0 / CODEX_LIMIT as f64;
-        let warn = if m.len() as usize > CODEX_LIMIT { "  WARNING: over limit" } else if pct > 80.0 { "  warning: close to limit" } else { "" };
-        println!("  codex instructions: {} of {} bytes ({pct:.0}%){warn}", m.len(), CODEX_LIMIT);
-    }
-
-    if ctx.cfg.agent_enabled(AgentKind::Agy) {
-        let root = ctx.paths.agy_root();
-        let count = |p: PathBuf| fs::read_dir(p).map(|d| d.count()).unwrap_or(0);
-        let mcp = fs::read_to_string(root.join("config/mcp_config.json")).ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.get("mcpServers").and_then(|m| m.as_object()).map(|m| m.len()))
-            .unwrap_or(0);
-        match fs::metadata(root.join("AGENTS.md")) {
-            Ok(m) => println!("  agy home: rules {} bytes, skills {}, subagents {}, MCP servers {mcp}",
-                m.len(), count(root.join("config/skills")), count(root.join("config/agents"))),
-            Err(_) => println!("  agy home: not rendered (run `frag render`)"),
-        }
+    if let Some(warning) = crate::ingest::future_start(&ctx.store)? {
+        println!("  warning: {warning}");
     }
 
     println!("shared layer ({}):", ctx.paths.config_dir.display());
-    for rel in ["config.toml", "AGENTS.md", "overlays/claude.md", "overlays/codex.md", "skills", "agents/claude", "memory"] {
-        let ok = ctx.paths.config_dir.join(rel).exists();
-        println!("  {rel}: {}", if ok { "ok" } else { "MISSING" });
+    let ok = ctx.paths.config_dir.join("config.toml").exists();
+    println!("  config.toml: {}", if ok { "ok" } else { "MISSING" });
+    if let Some(line) = unused_rules(&ctx.paths) {
+        println!("  {line}");
+    }
+    for line in memory_folder(&ctx.paths) {
+        println!("  {line}");
     }
 
     if let Some(warning) = obsolete_transfer_warning(&ctx.paths) {
@@ -311,8 +246,17 @@ pub fn run(protected_only: bool) -> Result<()> {
     if let Some(warning) = obsolete_launch_keys(&ctx.paths) {
         println!("  warning: {warning}");
     }
+    let agents = AgentKind::ALL.map(|agent| format!("{} {}", agent.product(), if ctx.cfg.agent_enabled(agent) { "is on" } else { ctx.cfg.why_off(agent) }));
+    println!("agents: {}", agents.join(" · "));
+    for line in crate::setup::report(&ctx.paths, &ctx.cfg.enabled_agents()) {
+        println!("{line}");
+    }
 
-    crew_report(&ctx, &versions);
+    let rules = own_rules(&ctx.paths);
+    if !rules.is_empty() { println!("own allow rules (a crew role runs these without asking frag):"); }
+    for (agent, risky, rules) in rules {
+        println!("  {}{agent}: {rules}", if risky { "warning: publishes or deletes unasked, " } else { "" });
+    }
 
     println!("memory:");
     if let Err(e) = crate::memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg) {
@@ -342,6 +286,35 @@ pub fn run(protected_only: bool) -> Result<()> {
     Ok(())
 }
 
+/// The rules file of earlier versions, while it has text no agent gets.
+fn unused_rules(paths: &Paths) -> Option<String> {
+    let old = paths.config_dir.join("AGENTS.md");
+    if fs::read_to_string(&old).ok()?.trim().is_empty() {
+        return None;
+    }
+    let shared = paths.home.join(".agents/AGENTS.md");
+    if fs::canonicalize(&old).ok() == fs::canonicalize(&shared).ok() {
+        return None;
+    }
+    Some(format!("{}: not used any more (shared rules are in {})", old.display(), shared.display()))
+}
+
+/// The shared memory folder, and the old one while it is still there.
+fn memory_folder(paths: &Paths) -> Vec<String> {
+    let dir = paths.memory_dir();
+    let state = match (dir.is_dir(), dir.join(".git").exists()) {
+        (false, _) => "MISSING",
+        (true, false) => "ok",
+        (true, true) => "ok (git)",
+    };
+    let mut lines = vec![format!("{}: {state}", dir.display())];
+    let old = paths.config_dir.join("memory");
+    if old.is_dir() {
+        lines.push(format!("older notes in {}: see `frag memory merge`", old.display()));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +341,53 @@ mod tests {
     }
 
     #[test]
+    fn an_old_rules_file_with_content_is_reported_as_unused() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let old = paths.config_dir.join("AGENTS.md");
+        assert_eq!(unused_rules(&paths), None);
+        fs::write(&old, " \n").unwrap();
+        assert_eq!(unused_rules(&paths), None);
+        fs::write(&old, "be brief\n").unwrap();
+        let line = unused_rules(&paths).unwrap();
+        assert!(line.contains(old.to_str().unwrap()) && line.contains("not used any more"), "{line}");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "be brief\n");
+        // The shared file links to it: the text is in use.
+        fs::create_dir_all(d.path().join(".agents")).unwrap();
+        std::os::unix::fs::symlink(&old, d.path().join(".agents/AGENTS.md")).unwrap();
+        assert_eq!(unused_rules(&paths), None);
+    }
+
+    #[test]
+    fn reports_the_shared_memory_and_unmerged_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let lines = memory_folder(&paths);
+        assert!(lines[0].ends_with(".agents/memory: MISSING") && lines.len() == 1, "{lines:?}");
+        fs::create_dir_all(paths.memory_dir().join(".git")).unwrap();
+        fs::create_dir_all(paths.config_dir.join("memory")).unwrap();
+        let lines = memory_folder(&paths);
+        assert!(lines[0].ends_with(".agents/memory: ok (git)"), "{lines:?}");
+        assert!(lines[1].contains("frag memory merge"), "{lines:?}");
+    }
+
+    #[test]
+    fn own_allow_rules_are_reported_with_a_warning() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        assert!(own_rules(&paths).is_empty());
+        fs::create_dir_all(d.path().join(".codex/rules")).unwrap();
+        fs::write(d.path().join(".codex/rules/default.rules"), "prefix_rule(pattern=[\"git\", [\"tag\", \"push\"]])").unwrap();
+        assert_eq!(own_rules(&paths), [(AgentKind::Codex, true, "command(git push)".into()), (AgentKind::Codex, false, "command(git tag)".into())]);
+        let entries = crate::settings::entries(&paths, &crate::config::Config::default(), crate::settings::Tab::Crew);
+        let [.., risky, other] = &entries[..] else { panic!("no rows") };
+        assert_eq!((risky.name.as_str(), risky.detail.as_str()), ("Codex rules", "publish or delete unasked: command(git push)"));
+        assert!(risky.note.is_some() && other.note.is_none());
+        assert_eq!(other.detail, "run unasked: command(git tag)");
+    }
+
+    #[test]
     fn removed_launch_keys_load_and_warn_once() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
@@ -375,38 +395,10 @@ mod tests {
         let file = paths.config_dir.join("config.toml");
         fs::write(&file, "[keys]\nquit = \"q\"\n").unwrap();
         assert_eq!(obsolete_launch_keys(&paths), None);
-        fs::write(&file, "[agents.claude]\nallow_bypass_permissions = true\n[keys]\ndetach = \"ctrl+]\"\n").unwrap();
-        crate::config::Config::load(&paths).unwrap();
+        fs::write(&file, "[agents.claude]\nallow_bypass_permissions = true\n[keys]\ndetach = \"ctrl+g\"\n").unwrap();
+        assert_eq!(crate::config::Config::load(&paths).unwrap().keys.detach, "ctrl+g");
         let warning = obsolete_launch_keys(&paths).unwrap();
-        assert!(warning.contains("[agents.claude] allow_bypass_permissions, [keys] detach"), "{warning}");
-    }
-
-    #[test]
-    fn crew_capability_compares_with_the_probed_version() {
-        assert_eq!(parse_version("2.1.345 (Claude Code)"), Some([2, 1, 345]));
-        assert_eq!(parse_version("codex-cli 0.177.1"), Some([0, 177, 1]));
-        assert_eq!(parse_version("not found"), None);
-        assert_eq!(crew_capability(AgentKind::Claude, "2.1.345 (Claude Code)"), "ok (2.1.345)");
-        let newer = crew_capability(AgentKind::Codex, "codex-cli 0.180.0");
-        assert!(newer.starts_with("untested-newer (0.180.0, verified 0.177.1); may break: app-server"), "{newer}");
-        let old = crew_capability(AgentKind::Agy, "antigravity 1.4.9");
-        assert!(old.starts_with("too-old (1.4.9, needs 1.5.28)"), "{old}");
-        assert!(crew_capability(AgentKind::Agy, "not found (x)").starts_with("unknown version"));
-    }
-
-    #[test]
-    fn snapshot_stores_are_sized_largest_first() {
-        let d = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(d.path());
-        assert!(snapshot_stores(&paths).is_empty());
-        let root = paths.data_dir.join("snapshots");
-        fs::create_dir_all(root.join("a.git/objects")).unwrap();
-        fs::create_dir_all(root.join("b.git")).unwrap();
-        fs::create_dir_all(root.join("other")).unwrap();
-        fs::write(root.join("a.git/objects/x"), vec![0u8; 10]).unwrap();
-        fs::write(root.join("b.git/y"), vec![0u8; 30]).unwrap();
-        fs::write(root.join("other/z"), vec![0u8; 99]).unwrap();
-        assert_eq!(snapshot_stores(&paths), vec![("b.git".into(), 30), ("a.git".into(), 10)]);
+        assert!(warning.contains("[agents.claude] allow_bypass_permissions") && !warning.contains("detach"), "{warning}");
     }
 
     #[test]

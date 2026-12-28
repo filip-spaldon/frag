@@ -1,16 +1,88 @@
 //! Claude Code adapter: reads `~/.claude/projects/<slug>/<uuid>.jsonl` (SPEC §8.1).
 
 use super::{Adapter, read_lines_from};
-use crate::config::AgentCfg;
 use crate::curation;
 use crate::markers;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, SideQa, ToolCall, ToolOutput, parse_ts};
 use crate::noise::{self, Class};
-use crate::crew::model::Access;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+use crate::config::Paths;
+use crate::crew::{def::{Access, Mode}, driver::{RoleServers, RoleStart}};
+use crate::launch::{PrivateFile, write_private_file};
+use serde_json::json;
 use std::process::Command;
+
+pub(crate) fn role_command(command: &mut Command, role: &RoleStart<'_>) -> Result<()> {
+    command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--permission-prompts", "host", "--permission-prompt-tool", "stdio",
+        // It says so when it has read a message that came in the middle of a turn.
+        "--replay-user-messages",
+        // Without it the thinking comes empty. The window of the crew shows it.
+        "--thinking-display", "summarized"]);
+    let mode = role_mode(role.mode, role.def.access);
+    command.args(["--permission-mode", mode]);
+    if mode == "bypassPermissions" { command.arg("--allow-dangerously-skip-permissions"); }
+    if let Some(id) = role.resume { command.args(["--resume", id]); }
+    if !role.def.model.is_empty() { command.args(["--model", &role.def.model]); }
+    if !role.def.effort.is_empty() { command.args(["--effort", &role.def.effort]); }
+    if role.def.is_lean() { command.arg("--strict-mcp-config"); }
+    let mut disabled = Vec::new();
+    if role.def.access == Access::Read || role.mode == Mode::Plan { disabled.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"]); }
+    if !role.def.subagents { disabled.extend(["Task", "Agent"]); }
+    if !disabled.is_empty() { command.arg("--disallowedTools").arg(disabled.join(",")); }
+    Ok(())
+}
+
+/// Claude's permission mode. frag's hook decides before every tool in each of them; `auto` adds
+/// Claude's own check for what frag cannot judge.
+pub(crate) fn role_mode(mode: Mode, access: Access) -> &'static str {
+    match mode {
+        _ if access == Access::Read => "manual",
+        Mode::Ask | Mode::Edits | Mode::Plan => "manual",
+        Mode::Auto => "auto",
+        Mode::Bypass => "bypassPermissions",
+    }
+}
+
+/// Files for the role's process. Every user can read the arguments of a process, so nothing private
+/// stands there. The files live as long as the returned guards.
+pub(crate) fn role_files(command: &mut Command, role: &RoleStart<'_>, servers: &RoleServers, paths: &Paths)
+    -> Result<Vec<PrivateFile>>
+{
+    let mut mcp = servers.stdio(role);
+    if !role.def.is_lean() {
+        // In the usual case setup's user-scope frag server loads alongside the crew server.
+        mcp.as_object_mut().expect("role servers are an object").remove("frag");
+    }
+    let mut contents = vec![("--mcp-config", "mcp.json", json!({"mcpServers":mcp}).to_string())];
+    if role.def.is_lean() {
+        contents.push(("--settings", "settings.json", lean_settings(paths.agent_root(AgentKind::Claude), role.cwd).to_string()));
+    }
+    // Claude keeps the text of the first start. A resumed session gets it with its next message.
+    if role.resume.is_none() && !role.prompt.is_empty() {
+        contents.push(("--append-system-prompt-file", "prompt.md", role.prompt.to_owned()));
+    }
+    let id = uuid::Uuid::new_v4();
+    contents.into_iter().map(|(flag, name, content)| {
+        let file = write_private_file(&paths.generated, &format!("role-{id}-{name}"), &content)?;
+        command.arg(flag).arg(&file.path);
+        Ok(file)
+    }).collect()
+}
+
+/// Claude merges settings from all places, so each plugin has to be switched off by its name.
+fn lean_settings(root: &Path, cwd: &Path) -> Value {
+    let plugins: serde_json::Map<_, _> = [root.join("settings.json"), cwd.join(".claude/settings.json"),
+        cwd.join(".claude/settings.local.json")].iter()
+        .filter_map(|path| serde_json::from_slice::<Value>(&std::fs::read(path).ok()?).ok())
+        .flat_map(|settings| settings["enabledPlugins"].as_object().into_iter().flat_map(|plugins| plugins.keys())
+            .map(|name| (name.clone(), json!(false))).collect::<Vec<_>>())
+        .collect();
+    json!({"enabledPlugins":plugins,"disableAllHooks":true})
+}
 
 /// `/btw` side questions from Claude Code's prompt history (`history.jsonl` in its home), read
 /// from byte offset `from`: (native session id, question) and the offset after the last complete
@@ -47,137 +119,6 @@ impl ClaudeAdapter {
     }
 }
 
-impl ClaudeAdapter {
-    /// `claude -p` over stream-json for one crew role in frag's home. Read-only roles have a
-    /// restricted native tool list.
-    pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<Command> {
-        req.validate()?;
-        req.frag_mcp()?;
-        let inj = &req.injection;
-        let mut c = Command::new(&cfg.binary);
-        c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
-        if let Some(id) = &req.resume { c.args(["--resume", id]); }
-        if !req.model.is_empty() { c.args(["--model", &req.model]); }
-        if !req.effort.is_empty() { c.args(["--effort", &req.effort]); }
-        c.arg("--strict-mcp-config");
-        // Secrets (server headers, env tokens) and instructions never go through argv.
-        let mcp_file = inj.mcp_config_file.as_ref().context("headless Claude needs a private MCP config file")?;
-        c.arg("--mcp-config").arg(mcp_file);
-        if !headless_system_prompt(req)?.is_empty() {
-            let file = inj.system_prompt_file.as_ref().context("headless Claude needs a private system prompt file")?;
-            c.arg("--append-system-prompt-file").arg(file);
-        }
-        // Keep the login home, but load only the role settings. Merging over user
-        // settings would still run hooks, including those of installed plugins.
-        c.args(["--setting-sources", "", "--settings"])
-            .arg(inj.settings_file.as_ref().context("headless Claude needs private settings")?);
-        if req.access == Access::ToolsOnly {
-            c.arg("--disable-slash-commands");
-        } else {
-            for dir in &inj.plugin_dirs {
-                c.arg("--plugin-dir").arg(dir);
-            }
-        }
-        let grant = req.grant();
-        c.arg("--permission-mode").arg(match grant {
-            super::Grant::ReadOnly => "manual",
-            super::Grant::Write { ask: true } => "manual",
-            super::Grant::Write { ask: false } => "auto",
-            super::Grant::Bypass => "bypassPermissions",
-        });
-        c.args(["--permission-prompts", "host"]);
-        if grant == (super::Grant::Write { ask: true }) {
-            c.args(["--permission-prompt-tool", "stdio"]);
-        }
-        if !matches!(grant, super::Grant::ReadOnly) {
-            // Lets `set_permission_mode` move a running write role to bypass.
-            c.arg("--allow-dangerously-skip-permissions");
-        }
-        // Claude plan mode blocks external MCP calls, including the crew's handoffs.
-        match req.access {
-            Access::ToolsOnly => { c.args(["--tools", ""]); }
-            Access::ReadOnly => { c.args(["--tools", "Read,Glob,Grep,Skill"]); }
-            Access::Tests | Access::Write => {}
-        }
-        c.args(["--allowedTools", "mcp__frag"]);
-        // LIVE-CHECK: `Task(name)` / `Agent(name)` deny rules (both spellings) remove the
-        // subagent from the Task/Agent tool; verify with a real role that a denied subagent,
-        // built-ins included, is refused and the plugin's allowed one still runs.
-        let deny = subagent_deny_rules(&inj.denied_subagents);
-        if !deny.is_empty() {
-            c.arg("--disallowedTools").arg(deny.join(","));
-        }
-        req.apply_env(&mut c, AgentKind::Claude);
-        c.env("CLAUDE_CONFIG_DIR", &self.root);
-        Ok(c)
-    }
-}
-
-/// Deny rules for the subagents a crew role may not use. `*` denies the whole tool; Claude calls
-/// it `Task` in older versions and `Agent` in newer ones, so both are denied.
-pub fn subagent_deny_rules(denied: &[String]) -> Vec<String> {
-    let mut rules = Vec::new();
-    if denied.iter().any(|n| n == "*") {
-        return vec!["Task".into(), "Agent".into()];
-    }
-    for name in denied {
-        rules.push(format!("Task({name})"));
-        rules.push(format!("Agent({name})"));
-    }
-    rules
-}
-
-/// The system prompt of a crew role: shared instructions, then the role prompt. The caller
-/// writes it to a private file and passes the path in `Injection::system_prompt_file`.
-pub fn headless_system_prompt(req: &super::HeadlessRequest) -> Result<String> {
-    let mut text = match &req.injection.instructions_file {
-        Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
-        None => String::new(),
-    };
-    if !text.is_empty() && !req.role_prompt.is_empty() {
-        text.push_str("\n\n");
-    }
-    text.push_str(&req.role_prompt);
-    Ok(text)
-}
-
-/// The `--mcp-config` JSON of a crew role: shared servers plus `frag mcp` with the crew
-/// environment. The caller writes it to a private file (`launch::write_private_mcp`) and passes
-/// the path in `Injection::mcp_config_file` (secrets stay out of argv).
-pub fn headless_mcp_json(req: &super::HeadlessRequest) -> Result<String> {
-    req.frag_mcp()?;
-    let json = mcp_config_json(&req.injection, Some(&req.frag_session)).context("no MCP servers")?;
-    let mut v: serde_json::Value = serde_json::from_str(&json)?;
-    let env: serde_json::Map<String, serde_json::Value> =
-        req.mcp_env(AgentKind::Claude).into_iter().map(|(k, val)| (k.to_string(), val.into())).collect();
-    v["mcpServers"]["frag"]["env"] = env.into();
-    Ok(v.to_string())
-}
-
-pub fn mcp_config_json(inj: &super::Injection, frag_session: Option<&str>) -> Option<String> {
-    let mut servers = serde_json::Map::new();
-    for (name, m) in &inj.mcp {
-        let v = if let Some(url) = &m.url {
-            let mut h: serde_json::Map<String, serde_json::Value> = m.headers.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
-            for (k, var) in &m.env_headers {
-                h.insert(k.clone(), format!("${{{var}}}").into());
-            }
-            serde_json::json!({"type": m.transport.as_deref().unwrap_or("http"), "url": url, "headers": h})
-        } else {
-            serde_json::json!({"command": m.command, "args": m.args, "env": m.env})
-        };
-        servers.insert(name.clone(), v);
-    }
-    if let Some(bin) = &inj.frag_bin {
-        let mut args = vec!["mcp".to_string()];
-        if let Some(id) = frag_session {
-            args.extend(["--session".to_string(), id.to_string()]);
-        }
-        servers.insert("frag".into(), serde_json::json!({"command": bin.to_string_lossy(), "args": args}));
-    }
-    (!servers.is_empty()).then(|| serde_json::json!({ "mcpServers": servers }).to_string())
-}
-
 /// Record types that are known and carry nothing frag uses.
 const IGNORED: &[&str] = &[
     "api-request",
@@ -192,7 +133,6 @@ const IGNORED: &[&str] = &[
     "mode",
     "queue-operation",
     "attachment",
-    "derived-from",
     "tools-used",
     "summary",
     "file-history-snapshot",
@@ -203,7 +143,6 @@ const IGNORED: &[&str] = &[
     "pr-link",
     "dev-mods",
     "relocated",
-    "continued-in",
 ];
 
 /// Cheap pre-classification of a raw line: `Some(type)` when it can be read from the prefix.
@@ -265,6 +204,20 @@ impl ClaudeAdapter {
                 }
                 return;
             }
+            "continued-in" => {
+                if let Some(id) = rec.get("continuedInSessionId").and_then(Value::as_str).filter(|id| super::valid_native_id(id)) {
+                    out.continued_in.push(id.to_string());
+                }
+                return;
+            }
+            "derived-from" => {
+                // What Claude itself started as another program has no part of its history.
+                let sources = rec.get("sessions").and_then(Value::as_array).into_iter().flatten()
+                    .filter(|source| source.get("via").and_then(Value::as_str) != Some("subprocess"));
+                out.derived_from.extend(sources.filter_map(|source| source.get("id")?.as_str())
+                    .filter(|id| super::valid_native_id(id)).map(str::to_string));
+                return;
+            }
             "user" | "assistant" | "system" => {}
             t if IGNORED.contains(&t) => return,
             _ => {
@@ -288,6 +241,9 @@ impl ClaudeAdapter {
             && rec.get("subtype").and_then(Value::as_str) == Some("local_command")
             && rec.get("content").and_then(Value::as_str)
                 .is_some_and(|s| s.starts_with("<local-command-stdout>Moved to "));
+        if m.start_cwd.is_none() && st.initial_parse {
+            m.start_cwd = cwd.map(str::to_string);
+        }
         if let Some(cwd) = cwd.filter(|_| moved || (m.cwd.is_none() && st.initial_parse)) {
             m.cwd = Some(cwd.to_string());
         }
@@ -459,8 +415,10 @@ impl Adapter for ClaudeAdapter {
     }
     fn discover(&self) -> Result<Vec<PathBuf>> {
         let mut out = Vec::new();
-        let Ok(projects) = std::fs::read_dir(self.root.join("projects")) else {
-            return Ok(out);
+        let projects = match std::fs::read_dir(self.root.join("projects")) {
+            Ok(projects) => projects,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
         };
         for dir in projects.flatten() {
             if !dir.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -486,7 +444,7 @@ impl Adapter for ClaudeAdapter {
         let mut st = State { initial_parse: from == 0, ..Default::default() };
         for (_, line) in &lines {
             match prefix_type(line) {
-                Some("user" | "assistant" | "system" | "ai-title" | "custom-title") => {}
+                Some("user" | "assistant" | "system" | "ai-title" | "custom-title" | "continued-in" | "derived-from") => {}
                 Some(t) if IGNORED.contains(&t) => continue,
                 Some(_) => {
                     out.unknown_records += 1;

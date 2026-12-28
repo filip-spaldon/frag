@@ -1,0 +1,18 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+     17:16  · Coordinator  Claude  quota.rs, store.js                                 11 min
+     17:17  ✓ Executor     Codex   server.js, store.js, pub… · node --test: passed     8 min    41k
+     17:25  ✓ Tester       Claude  node --test: passed                                 2 min    12k
+     Whole conversation of the crew
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯ public/app.js      +124 −6  new
+   public/index.html   +38 −0  new
+   quota.rs             +1 −0  new
+   server.js           +96 −0  new
+   store.js            +44 −2  new
+   test/api.test.js    +88 −0  new
+   refs/heads/dev  1f2e3d4 → 5a6b7c8
+   6 files · +391 −8
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+ enter Diff   o Show in folder   ↑↓ Move   esc Back

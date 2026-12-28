@@ -1,0 +1,26 @@
+◆ frag   Active 1   Archived 0   Hidden 0   Trash 0                   Filter: all sessions    ? Keys
+
+╭─ Sessions ───────────────────────────────────────────────────────────────────────────────────────╮
+│   Sessio╭─ New session ────────────────────────────────────────────────────────────────╮active ▼ │
+│ ────────│                                                                              │──────── │
+│ ▌ todo s│    Folder    ~/work/todos                                                    │now      │
+│         │                                                                              │         │
+│         │  ▌ Open in   Claude   Codex   Agy   Copilot   Solo   Crew                    │         │
+│         │              new session                                                     │         │
+│         │                                                                              │         │
+│         │    Agent     Claude   Codex   Agy   Copilot                                  │         │
+│         │              can call Codex, Agy and Copilot                                 │         │
+│         │                                                                              │         │
+│         │    Mode      ask   edits   auto   plan   bypass                              │         │
+│         │                                                                              │         │
+│         │    Message   optional, just type                                             │         │
+│         │                                                                              │         │
+│         │  enter Open   esc Close   ←→ Choose   ↑↓ Field                               │         │
+│         ╰──────────────────────────────────────────────────────────────────────────────╯         │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰─────────────────────────────────────────────────────────────────────────────────────── 1–1 of 1 ─╯
+enter Open  n New  x Stop  / Search  v Details  s Sort  f Filter  tab View  u Usage  q Quit

@@ -1,0 +1,21 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+   17:26  Executor     The server and its tests are done, now the filter and saving on the page.
+
+  Work ──────────────────────────────────────────────────────────────────────────────────────── 1 s
+   ⣾ Executor     Codex   edits public/app.js                                          8 min    41k
+
+ ❯ a este tmavy rezim                                                                         17:26
+   └ looks whether it belongs to this work
+
+  Next ──────────────────────────────────────────────────────────────────────────────────── 2 tasks
+   1  napis README k tomuto projektu                                                          17:26
+   2  pozri, preco v omarchy-menu-omni padaju testy                                           17:26
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯ ake balicky pouziva stranka?  Claude  17:26
+   ktory port pouziva server?    Claude  17:26
+   btw
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+
+ enter Open   ctrl+n New   ↑↓ Move   esc Back

@@ -3,138 +3,45 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
-#[cfg(test)]
-mod headless_tests;
+pub mod copilot;
 
 use crate::config::Paths;
-use crate::crew::model::{Access, Approvals, Role};
 use crate::model::{AgentKind, ParseOutput};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+use crate::crew::driver::{RoleServers, RoleStart};
 use std::process::Command;
 
-/// What frag injects into one launch (SPEC §9). Everything is per process; nothing is written
-/// into agent configuration.
-#[derive(Clone, Debug, Default)]
-pub struct Injection {
-    /// Rendered shared instructions file (Claude: `--append-system-prompt-file`).
-    pub instructions_file: Option<PathBuf>,
-    /// Codex developer instructions or Agy preamble.
-    pub instructions_text: Option<String>,
-    /// Private role settings and session-only plugins for headless Claude.
-    pub settings_file: Option<PathBuf>,
-    pub plugin_dirs: Vec<PathBuf>,
-    /// frag executable used as the MCP server: `<frag_bin> mcp --session <id>`.
-    pub frag_bin: Option<PathBuf>,
-    /// Shared MCP servers for this agent (`mcp.toml`), already filtered.
-    pub mcp: Vec<(String, crate::settings::McpServer)>,
-    /// Optional `0600` file holding the rendered Claude `--mcp-config` JSON (keeps secrets out of argv).
-    pub mcp_config_file: Option<PathBuf>,
-    /// Optional `0600` file holding a crew role's full system prompt (Claude headless:
-    /// `--append-system-prompt-file`, keeps the text out of argv).
-    pub system_prompt_file: Option<PathBuf>,
-    /// Shared subagents a crew role may use (name, file). Claude gets them in its plugin
-    /// directory; Codex and Agy list them in the role instructions.
-    pub subagents: Vec<(String, PathBuf)>,
-    /// Subagent names to deny: Claude `--disallowedTools`; `*` denies every subagent (Codex then
-    /// starts without its agent tools).
-    pub denied_subagents: Vec<String>,
-}
+pub(crate) fn role_command(binary: &str, role: &RoleStart<'_>) -> Result<(Command, RoleServers)> {
+    let servers = crate::launch::role_injection(crate::launch::frag_exe()?);
+    anyhow::ensure!(role.cwd.to_str().is_some(), "role working directory must be UTF-8");
+    anyhow::ensure!(servers.program.to_str().is_some(), "frag executable path must be UTF-8");
+    let agent = role.def.agent;
+    let mut command = Command::new(binary);
+    command.current_dir(role.cwd)
+        .envs(role.environment())
+        .env_remove("FRAG_WORKSPACE");
+    if !role.in_crew() {
+        for key in ["FRAG_CREW", "FRAG_ROLE", "FRAG_CREW_DRIVER", "FRAG_SESSION_ID", "FRAG_CWD", "FRAG_AGENT"] { command.env_remove(key); }
+    }
 
-/// Launch parameters for a headless crew role. A native resume uses the same isolation and
-/// access settings as a fresh launch.
-#[derive(Clone, Debug)]
-pub struct HeadlessRequest {
-    pub cwd: PathBuf,
-    pub model: String,
-    pub effort: String,
-    /// Crew session id (`FRAG_CREW`).
-    pub crew: String,
-    pub role: Role,
-    /// frag session id of the role (`FRAG_SESSION_ID`, MCP `--session`).
-    pub frag_session: String,
-    /// ID of this live driver, for the role MCP connection.
-    pub driver_id: String,
-    /// Native session to continue with the agent's own resume; `None` starts a new one.
-    pub resume: Option<String>,
-    pub frag_paths: Paths,
-    /// Role prompt appended to the shared instructions.
-    pub role_prompt: String,
-    pub access: Access,
-    pub approvals: Approvals,
-    pub injection: Injection,
-}
+    anyhow::ensure!(role.def.model.is_empty() || valid_model(&role.def.model), "invalid role model");
+    anyhow::ensure!(role.def.effort.is_empty() || valid_model(&role.def.effort), "invalid role effort");
+    anyhow::ensure!(role.resume.is_none_or(valid_native_id), "invalid role resume id");
 
-/// What a role may do, from its access and the crew's approvals mode. Read-only roles never
-/// get write permissions or bypass, whatever the approvals are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Grant {
-    ReadOnly,
-    /// Writes inside the workspace; `ask` makes the agent request each approval from frag.
-    Write { ask: bool },
-    Bypass,
-}
-
-impl HeadlessRequest {
-    pub fn grant(&self) -> Grant {
-        match (self.access, self.approvals) {
-            (Access::ToolsOnly | Access::ReadOnly, _) => Grant::ReadOnly,
-            (_, Approvals::Bypass) => Grant::Bypass,
-            (_, Approvals::Ask) => Grant::Write { ask: true },
-            (_, Approvals::Auto) => Grant::Write { ask: false },
+    match agent {
+        AgentKind::Claude => claude::role_command(&mut command, role)?,
+        AgentKind::Codex => codex::role_command(&mut command, role)?,
+        AgentKind::Agy => {
+            crate::launch::agy_sign_in(&mut command);
+            agy::role_command(&mut command);
         }
+        AgentKind::Copilot => copilot::role_command(&mut command, role),
     }
-
-    /// Environment of the agent process and of its `frag mcp` child.
-    pub fn crew_env(&self, agent: AgentKind) -> Vec<(&'static str, String)> {
-        vec![
-            ("FRAG_CREW", self.crew.clone()),
-            ("FRAG_CREW_DRIVER", self.driver_id.clone()),
-            ("FRAG_ROLE", self.role.to_string()),
-            ("FRAG_SESSION_ID", self.frag_session.clone()),
-            ("FRAG_CWD", self.cwd.to_string_lossy().into_owned()),
-            ("FRAG_AGENT", agent.as_str().to_string()),
-        ]
-    }
-
-    /// The MCP child uses frag's paths even when the agent runs with a different HOME.
-    pub fn mcp_env(&self, agent: AgentKind) -> Vec<(&'static str, String)> {
-        let mut env = self.crew_env(agent);
-        env.extend([
-            ("HOME", self.frag_paths.home.as_path()),
-            ("XDG_CONFIG_HOME", self.frag_paths.config_dir.parent().unwrap()),
-            ("XDG_DATA_HOME", self.frag_paths.data_dir.parent().unwrap()),
-            ("XDG_STATE_HOME", self.frag_paths.state_dir.parent().unwrap()),
-        ].map(|(key, path)| (key, path.to_string_lossy().into_owned())));
-        env
-    }
-
-    /// `frag mcp` command and arguments; crew tools need frag's own binary.
-    pub fn frag_mcp(&self) -> Result<(String, Vec<String>)> {
-        let bin = self.injection.frag_bin.as_ref().context("crew needs the frag executable for its MCP server")?;
-        Ok((bin.to_string_lossy().into_owned(),
-            vec!["mcp".into(), "--session".into(), self.frag_session.clone()]))
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_model_effort(Some(&self.model), Some(&self.effort))?;
-        if let Some(id) = &self.resume {
-            anyhow::ensure!(!id.is_empty() && !id.starts_with('-') && !id.chars().any(|c| c.is_control() || c.is_whitespace()), "invalid resume session id");
-        }
-        Ok(())
-    }
-
-    fn apply_env(&self, cmd: &mut Command, agent: AgentKind) {
-        for (k, v) in self.crew_env(agent) {
-            cmd.env(k, v);
-        }
-        cmd.env_remove("FRAG_WORKSPACE");
-        if !self.cwd.as_os_str().is_empty() {
-            cmd.current_dir(&self.cwd);
-        }
-    }
+    Ok((command, servers))
 }
 
 pub trait Adapter: Send + Sync {
@@ -153,12 +60,31 @@ pub trait Adapter: Send + Sync {
 }
 
 pub fn adapter(kind: AgentKind, paths: &Paths) -> Box<dyn Adapter> {
+    let root = paths.agent_root(kind).to_path_buf();
     match kind {
-        AgentKind::Claude => Box::new(claude::ClaudeAdapter::new(paths.claude_root())),
-        AgentKind::Codex => Box::new(codex::CodexAdapter::new(paths.codex_root())
-            .with_workspace_envs(paths.data_dir.join("env-ws"))),
-        AgentKind::Agy => Box::new(agy::AgyAdapter::new(paths.agy_root())),
+        AgentKind::Claude => Box::new(claude::ClaudeAdapter::new(root)),
+        AgentKind::Codex => Box::new(codex::CodexAdapter::new(root)),
+        AgentKind::Agy => Box::new(agy::AgyAdapter::new(root)),
+        AgentKind::Copilot => Box::new(copilot::CopilotAdapter::new(root)),
     }
+}
+
+/// The user's allow rules that an agent applies before it asks anyone, so frag cannot overrule them, as
+/// `command(<start of a command>)`, `mcp(<server>/<tool>)` or what else Agy names. In Claude frag's hook
+/// comes first.
+pub fn own_allow_rules(agent: AgentKind, paths: &Paths) -> Vec<String> {
+    let root = paths.agent_root(agent);
+    match agent {
+        AgentKind::Claude => Vec::new(),
+        AgentKind::Codex => codex::own_allow_rules(root),
+        AgentKind::Agy => agy::own_allow_rules(root),
+        AgentKind::Copilot => copilot::own_allow_rules(root),
+    }
+}
+
+/// A rule frag does not understand. The user has to look at it.
+fn unreadable_rule(file: &Path) -> String {
+    format!("unreadable rule in {}", file.file_name().unwrap_or_default().to_string_lossy())
 }
 
 /// A native session id: a hyphenated UUID, as in the agents' transcript names. Anything else
@@ -173,29 +99,6 @@ pub fn valid_model(s: &str) -> bool {
         && s.len() <= 128
         && !s.starts_with('-')
         && !s.chars().any(|c| c.is_control() || c.is_whitespace())
-}
-
-/// Safe effort level for CLI flags: non-empty, no leading `-`, ASCII alphanumeric/hyphen/underscore.
-pub fn valid_effort(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && !s.starts_with('-')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// Validates optional model and effort values before any side effects.
-pub fn validate_model_effort(model: Option<&str>, effort: Option<&str>) -> Result<()> {
-    if let Some(m) = model.filter(|m| !m.is_empty())
-        && !valid_model(m)
-    {
-        bail!("invalid model name: {m:?}");
-    }
-    if let Some(e) = effort.filter(|e| !e.is_empty())
-        && !valid_effort(e)
-    {
-        bail!("invalid effort level: {e:?}");
-    }
-    Ok(())
 }
 
 /// Creates a new native transcript readable only by its owner; fails if the file exists.
@@ -235,30 +138,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_and_effort_validation_rejects_flags() {
-        assert!(valid_model("claude-opus-5-5"));
-        assert!(valid_model("claude-opus-4@20250514"));
-        assert!(valid_model("model+variant"));
-        assert!(valid_model("opus[1m]"));
-        assert!(valid_model("gpt-6.2-sol"));
-        assert!(!valid_model("-m"));
-        assert!(!valid_model("--dangerously-skip-permissions"));
-        assert!(!valid_model(""));
-        assert!(!valid_model(&"a".repeat(129)));
-        assert!(!valid_model("bad model"));
-        assert!(!valid_model("bad\nmodel"));
-        assert!(!valid_model("bad\x1bmodel"));
-        assert!(valid_effort("high"));
-        assert!(valid_effort("xhigh"));
-        assert!(!valid_effort("-c"));
-        assert!(!valid_effort("low;rm"));
-        assert!(validate_model_effort(Some("claude-opus-4@20250514"), Some("high")).is_ok());
-        assert!(validate_model_effort(Some(""), Some("")).is_ok());
-        assert!(validate_model_effort(Some("-bad"), None).is_err());
-        assert!(validate_model_effort(None, Some("-bad")).is_err());
-    }
-
-    #[test]
     fn partial_last_line_is_not_consumed() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.jsonl");
@@ -272,4 +151,54 @@ mod tests {
         assert_eq!(off2, 17);
     }
 
+    #[test]
+    fn own_allow_rules_are_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        for agent in AgentKind::ALL { assert!(own_allow_rules(agent, &paths).is_empty()); }
+        let files = [
+            // Codex writes the first form itself; the others are the user's.
+            (".codex/rules/default.rules", r#"prefix_rule(pattern=["git", "tag"], decision="allow")
+prefix_rule(pattern=["bash", "-lc", "cargo test"], decision="allow")
+"#),
+            (".codex/rules/mine.rules", r##"
+# prefix_rule(pattern=["commented"], decision="allow")
+prefix_rule(
+    pattern = ["npm", ["test", 'publish']],  # allow is the default
+    match = ["npm test", "x = prefix_rule(1)"],
+    justification = """Says "no" (often)""",
+)
+prefix_rule(pattern=["rm"], decision="forbidden")
+prefix_rule(pattern=["curl"], decision="prompt")
+prefix_rule(pattern=TOOLS, decision="allow")
+"##),
+            (".codex/rules/notes.txt", r#"prefix_rule(pattern=["no"], decision="allow")"#),
+            (".gemini/antigravity-cli/settings.json", r#"{"permissions":{
+                "allow":["command(git push)","mcp(frag/history_show)","mcp(frag/memory_write)","mcp(notes/read)"],
+                "deny":["command(rm)"]}}"#),
+            (".claude/settings.json", r#"{"permissions":{"allow":["Bash(git:*)"]}}"#),
+        ];
+        for (file, text) in files {
+            let file = home.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        // In Claude frag's hook stands above the rules.
+        assert!(own_allow_rules(AgentKind::Claude, &paths).is_empty());
+        assert_eq!(own_allow_rules(AgentKind::Codex, &paths), ["command(git tag)", "command(bash -lc 'cargo test')",
+            "command(npm test)", "command(npm publish)", "unreadable rule in mine.rules"]);
+        // Setup's own rules for frag's reading tools are no news.
+        assert_eq!(own_allow_rules(AgentKind::Agy, &paths), ["command(git push)", "mcp(frag/memory_write)", "mcp(notes/read)"]);
+        let copilot = |file: &str, text: &str| {
+            std::fs::create_dir_all(home.path().join(".copilot")).unwrap();
+            std::fs::write(home.path().join(".copilot").join(file), text).unwrap();
+            own_allow_rules(AgentKind::Copilot, &paths)
+        };
+        assert!(copilot("permissions-config.json", "{}").is_empty());
+        assert_eq!(copilot("settings.json", r#"{"model":"auto","allowedUrls":["https://example.com"]}"#), ["url(https://example.com)"]);
+        assert_eq!(copilot("permissions-config.json", r#"{"locations":{}}"#), ["url(https://example.com)", "unreadable rule in permissions-config.json"]);
+        assert_eq!(copilot("settings.json", "{")[0], "unreadable rule in settings.json");
+        std::fs::write(home.path().join(".gemini/antigravity-cli/settings.json"), "{").unwrap();
+        assert_eq!(own_allow_rules(AgentKind::Agy, &paths), ["unreadable rule in settings.json"]);
+    }
 }

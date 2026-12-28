@@ -1,4 +1,4 @@
-//! Deadline-bound subprocess I/O for short probes. Crew sessions have their own transport.
+//! Deadline-bound subprocess I/O for short probes.
 
 use serde_json::Value;
 use std::io::{self, ErrorKind, Read, Write};
@@ -48,7 +48,7 @@ impl QueryChild {
         Self::output_with_limit(command, input, end, cancelled, Some(MAX_STDOUT))
     }
 
-    pub(crate) fn output_with_limit(command: &mut Command, mut input: &[u8], end: Instant,
+    pub fn output_with_limit(command: &mut Command, mut input: &[u8], end: Instant,
                                    cancelled: Option<&AtomicBool>, stdout_limit: Option<usize>) -> io::Result<Output> {
         check_cancelled(cancelled)?;
         let mut query = Self::spawn(command, end)?;
@@ -106,6 +106,35 @@ impl QueryChild {
                 checked = self.output.len();
                 self.pump(end, &mut &[][..], None)?;
             }
+        }
+    }
+
+    /// `send` for a protocol that says the length of each frame before it.
+    pub fn send_framed(&mut self, frame: &Value) -> io::Result<()> {
+        let body = frame.to_string();
+        self.write(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+    }
+
+    pub fn reply_framed(&mut self, end: Instant, matches: impl Fn(&Value) -> bool) -> io::Result<Value> {
+        let end = end.min(self.end);
+        loop {
+            remaining(end)?;
+            let head = self.output.windows(4).position(|four| four == b"\r\n\r\n").map(|at| at + 4);
+            if let Some(head) = head {
+                let length = std::str::from_utf8(&self.output[..head]).ok().into_iter().flat_map(str::lines).filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length")).and_then(|(_, length)| length.trim().parse::<usize>().ok())
+                    .filter(|length| *length <= MAX_STDOUT).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "a frame without a length"))?;
+                if self.output.len() >= head + length {
+                    let frame = serde_json::from_slice(&self.output[head..head + length]);
+                    self.output.drain(..head + length);
+                    if let Ok(frame) = frame && matches(&frame) { return Ok(frame); }
+                    continue;
+                }
+            } else if self.output.len() > STDERR_TAIL {
+                return Err(io::Error::new(ErrorKind::InvalidData, "no frame in the output"));
+            }
+            if self.stdout.is_none() { return Err(io::Error::new(ErrorKind::UnexpectedEof, "query closed its output")); }
+            self.pump(end, &mut &[][..], None)?;
         }
     }
 
@@ -199,7 +228,7 @@ fn drain(pipe: &mut Option<impl Read>, consume: impl FnOnce(&[u8]) -> io::Result
 
 /// True once the child has exited. It is not reaped (`WNOWAIT`), so its pid, and with it the id
 /// of the group it leads, cannot go to another process before `wait`.
-pub(crate) fn exited(pid: libc::pid_t) -> std::io::Result<bool> {
+pub fn exited(pid: libc::pid_t) -> std::io::Result<bool> {
     // SAFETY: an all-zero siginfo_t is valid; waitid only writes into it.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: plain syscall on our own child; WNOHANG returns at once.
@@ -215,16 +244,7 @@ pub(crate) fn exited(pid: libc::pid_t) -> std::io::Result<bool> {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn assert_process_stopped(pid: &str) {
-        let end = Instant::now() + Duration::from_secs(2);
-        loop {
-            let output = Command::new("ps").args(["-p", pid, "-o", "stat="]).output().unwrap();
-            let state = String::from_utf8_lossy(&output.stdout);
-            if state.trim().is_empty() || state.trim_start().starts_with('Z') { return; }
-            assert!(Instant::now() < end, "query helper {pid} is still running");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+    include!("test_process.rs");
 
     #[test]
     fn oversized_stdout_frames_fail_and_stderr_keeps_only_the_tail() {

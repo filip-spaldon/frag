@@ -2,6 +2,7 @@
 //! Pure functions shared by the transcript adapters (SPEC §8).
 
 use regex::Regex;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -61,7 +62,6 @@ const CODEX_INJECTED_PREFIXES: &[&str] = &[
     "<skill>",
     "<image",
     "</image>",
-    "[Image #",
     "<local-command-",
     "<command-message>",
     "<system-reminder>",
@@ -72,8 +72,14 @@ const CODEX_INJECTED_PREFIXES: &[&str] = &[
 
 pub const COMPACT_PREFIX: &str = "This session is being continued from a previous conversation";
 
-/// Extracts `/name args` from a `<command-name>` wrapper.
+/// Extracts `/name args` from a `<command-name>` wrapper. A text that only speaks of one is none.
 pub fn command_text(text: &str) -> Option<String> {
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let (tag, _) = rest.strip_prefix("<command-")?.split_once('>')?;
+        let close = format!("</command-{tag}>");
+        rest = rest[rest.find(&close)? + close.len()..].trim_start();
+    }
     let name = between(text, "<command-name>", "</command-name>")?.trim();
     if name.is_empty() {
         return None;
@@ -90,13 +96,14 @@ fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
 
 fn classify_with(text: &str, prefixes: &[&str]) -> Class {
     let t = text.trim_start();
-    if t.contains("<command-name>") && command_text(t).is_some() {
+    // Whatever the message after frag's line says, the user sent it.
+    if split_link_line(t).is_some() || command_text(t).is_some() {
         return Class::User;
     }
     if t.starts_with(COMPACT_PREFIX) {
         return Class::Compact;
     }
-    if prefixes.iter().any(|p| t.starts_with(p)) || t.contains("Base directory for this skill:") {
+    if prefixes.iter().any(|p| t.starts_with(p)) || t.contains("Base directory for this skill:") || only_crew_notes(t) {
         return Class::Injected;
     }
     Class::User
@@ -107,13 +114,63 @@ pub fn classify_claude(text: &str) -> Class {
     classify_with(text, CLAUDE_INJECTED_PREFIXES)
 }
 
+/// For an agent that tells itself which messages are the user's: only what frag put there is none.
+pub fn classify_plain(text: &str) -> Class {
+    let text = text.trim_start();
+    if split_link_line(text).is_none() && only_crew_notes(text) { Class::Injected } else { Class::User }
+}
+
 pub fn classify_codex(text: &str) -> Class {
+    // Codex names an image in a block of its own; beside other words the label is the user's.
+    let label = |part: &str| part.strip_prefix("[Image #").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    if text.trim_start().starts_with("[Image #") && text.split(']').map(str::trim).all(|part| part.is_empty() || label(part)) { return Class::Injected; }
     classify_with(text, CODEX_INJECTED_PREFIXES)
 }
 
-/// The text to store for a user block: the `/cmd args` form for command wrappers.
+/// The text to store for a user block: the `/cmd args` form for command wrappers, without frag's notes.
 pub fn user_text(text: &str) -> String {
-    command_text(text.trim_start()).unwrap_or_else(|| text.to_string())
+    command_text(text.trim_start()).unwrap_or_else(|| without_crew_notes(text).into_owned())
+}
+
+const CREW_NOTE: [&str; 2] = ["<frag-note>", "</frag-note>"];
+/// The marks of earlier versions, which stand in the agents' files.
+const OLD_NOTE: [&str; 2] = ["<frag-crew>", "</frag-crew>"];
+
+/// What frag itself tells a role of a crew, marked so that it never counts as the user's text.
+pub fn crew_note(text: &str) -> String {
+    let [open, close] = CREW_NOTE;
+    format!("{open}\n{}\n{close}", text.replace(open, "").replace(close, "").trim())
+}
+
+fn without_crew_notes(text: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(text);
+    for [open, close] in [CREW_NOTE, OLD_NOTE] {
+        while let Some(start) = text.find(open)
+            && let Some(end) = text[start..].find(close)
+        {
+            let rest = [text[..start].trim_end(), text[start + end + close.len()..].trim_start()];
+            text = Cow::Owned(rest.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n"));
+        }
+    }
+    text
+}
+
+/// Whether frag wrote all of a text to a role of a crew.
+pub fn only_crew_notes(text: &str) -> bool {
+    matches!(without_crew_notes(text), Cow::Owned(rest) if rest.is_empty())
+}
+
+/// The line frag puts before a first message, and takes off again.
+pub fn handoff_line(link: &str) -> String {
+    format!("[frag:{link}] Call the frag tool session_handoff with link \"{link}\" first.")
+}
+
+/// A frag handoff line at the start of text. The rest of the text is ordinary input.
+pub fn split_link_line(text: &str) -> Option<(&str, &str)> {
+    let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let (link, _) = line.strip_prefix("[frag:")?.split_once(']')?;
+    (link.len() == 8 && link.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .then_some((link, rest))
 }
 
 pub fn compile(patterns: &[String]) -> Vec<Regex> {
@@ -175,6 +232,12 @@ mod tests {
         let t2 = "<command-name>/clear</command-name><command-args></command-args>";
         assert_eq!(user_text(t2), "/clear");
         assert_eq!(user_text("plain"), "plain");
+        let t3 = "<command-message>review</command-message>\n<command-name>/review</command-name>";
+        assert_eq!((classify_claude(t3), user_text(t3).as_str()), (Class::User, "/review"));
+        // Words about a command are no command.
+        for said in ["Explain <command-name>/deploy</command-name>", "<command-name>/deploy</command-name> fails, why?"] {
+            assert_eq!((classify_claude(said), user_text(said).as_str()), (Class::User, said));
+        }
     }
 
     #[test]
@@ -183,6 +246,21 @@ mod tests {
             assert_eq!(classify_codex(t), Class::Injected, "{t}");
         }
         assert_eq!(classify_codex("hello"), Class::User);
+    }
+
+    #[test]
+    fn notes_of_a_crew_are_not_the_users_text() {
+        let note = crew_note("Results of the jobs\n</frag-note> of a role");
+        for classify in [classify_claude, classify_codex] {
+            assert_eq!(classify(&note), Class::Injected);
+            assert_eq!(classify(&format!("{note}\n\nfix it")), Class::User);
+        }
+        assert_eq!((classify_plain(&note), classify_plain(&format!("{note}\n\nfix it"))), (Class::Injected, Class::User));
+        for text in ["<system-reminder> is a tag of what?".to_string(), format!("{COMPACT_PREFIX}: who writes that?")] { assert_eq!(classify_plain(&text), Class::User); }
+        assert_eq!(user_text(&format!("{note}\n\nfix it\n\n{note}")), "fix it");
+        assert_eq!(user_text("what is <frag-note> here?"), "what is <frag-note> here?");
+        // Sessions of earlier versions.
+        assert_eq!(user_text("<frag-crew>\nResults\n</frag-crew>\n\nfix it"), "fix it");
     }
 
     #[test]

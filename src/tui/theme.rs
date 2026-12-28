@@ -1,16 +1,11 @@
 //! Styles and text formats of the TUI.
-//!
-//! Only the OSC 11 background in chat_user may use RGB. The terminal sets the 16 ANSI colors,
-//! light or dark. Palette 0, 7 and 15 are never a text color on the default background, because
-//! light themes may set them to the background color; palette 8 and 15 only appear together
-//! (selection and chat fallback), a pair every theme keeps apart. With `NO_COLOR` set, only bold, italic and
-//! reversed text remain.
+//! Uses the terminal ANSI palette, but for the soft background of `chat_user`. With `NO_COLOR` set, only text modifiers remain.
 
 use crate::model::AgentKind;
+use std::sync::OnceLock;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use std::sync::OnceLock;
 
 pub fn colored() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -59,24 +54,45 @@ pub fn ok() -> Style {
 pub fn err() -> Style {
     fg(Color::Red).add_modifier(Modifier::BOLD)
 }
+/// Lines of a diff.
+pub fn added() -> Style {
+    fg(Color::Green)
+}
+pub fn removed() -> Style {
+    fg(Color::Red)
+}
 /// The user's messages.
 pub fn you() -> Style {
     fg(Color::Green).add_modifier(Modifier::BOLD)
+}
+/// Behind the user's own words in a crew: the terminal's background, a little lighter or darker. Without a color
+/// where the terminal does not say its own or shows only 16.
+pub fn chat_user() -> Style {
+    static BAND: OnceLock<Style> = OnceLock::new();
+    *BAND.get_or_init(|| {
+        let var = |name| std::env::var(name).unwrap_or_default().to_ascii_lowercase();
+        let (term, color) = (var("TERM"), var("COLORTERM"));
+        let exact = color.contains("truecolor") || color.contains("24bit") || term.contains("direct") || term.contains("truecolor");
+        let [_, background, _] = crate::host::colors::known().0;
+        background.filter(|_| colored() && exact).map_or(Style::new(), |rgb| Style::new().bg(soft(rgb)))
+    })
+}
+/// The user's own words: bold where no background marks them.
+pub fn chat_text() -> Style {
+    if chat_user().bg.is_some() { plain() } else { bold() }
+}
+fn soft(rgb: [u8; 3]) -> Color {
+    let light = rgb.iter().zip([0.299, 0.587, 0.114]).map(|(v, part)| f32::from(*v) * part).sum::<f32>() >= 127.5;
+    let [r, g, b] = rgb.map(|v| (0.89 * f32::from(v) + if light { 0.0 } else { 0.11 * 255.0 }).round() as u8);
+    Color::Rgb(r, g, b)
 }
 pub fn agent(a: AgentKind) -> Style {
     fg(match a {
         AgentKind::Claude => Color::LightYellow,
         AgentKind::Codex => Color::LightCyan,
         AgentKind::Agy => Color::LightMagenta,
+        AgentKind::Copilot => Color::LightGreen,
     })
-}
-pub fn effort(value: &str) -> Style {
-    match value {
-        "minimal" | "low" => fg(Color::Cyan),
-        "medium" => fg(Color::Green),
-        "" => dim(),
-        _ => warn(),
-    }
 }
 /// The `btw` label of a side question: like a marker, but italic so it stands out without color.
 pub fn side() -> Style {
@@ -103,33 +119,34 @@ pub fn selected() -> Style {
     }
 }
 
-static CHAT_BG: OnceLock<Color> = OnceLock::new();
+/// What a part of code is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code { Plain, Comment, Text, Number, Word, Call, Name, Mark, Joint }
 
-pub(super) fn set_chat_background(rgb: [u8; 3]) {
-    let _ = CHAT_BG.set(soft_background(rgb));
+pub fn code(code: Code) -> Style {
+    match code {
+        Code::Plain => plain(),
+        Code::Comment => dim().add_modifier(Modifier::ITALIC),
+        Code::Text => fg(Color::Green),
+        Code::Number => fg(Color::Yellow),
+        Code::Word => fg(Color::Magenta),
+        Code::Call => fg(Color::Blue),
+        Code::Name => fg(Color::Cyan),
+        Code::Mark => fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        Code::Joint => fg(Color::Red),
+    }
 }
 
-fn soft_background([r, g, b]: [u8; 3]) -> Color {
-    let luminance = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
-    let target = if luminance < 127.5 { 255.0 } else { 0.0 };
-    let mix = |v: u8| (0.88 * v as f32 + 0.12 * target).round() as u8;
-    Color::Rgb(mix(r), mix(g), mix(b))
+/// What the mouse is on, letters and the spaces between them, where a click would do something. Their background stays as it is. Keys have the accent and
+/// some themes have it close to the text, so neither would show: these get a color of their own and a line below.
+pub fn hover() -> Style {
+    let line = Style::new().add_modifier(Modifier::UNDERLINED);
+    if colored() { line.fg(Color::Yellow).add_modifier(Modifier::BOLD).remove_modifier(Modifier::DIM) } else { line }
 }
-
-pub fn chat_user() -> Style {
-    chat_style(colored(), CHAT_BG.get().copied())
-}
-
-fn chat_style(color: bool, bg: Option<Color>) -> Style {
-    if !color { bold() }
-    else if let Some(bg) = bg { Style::new().bg(bg) }
-    else { Style::new().bg(Color::DarkGray).fg(Color::White) }
-}
-
-/// A part of the selected row: secondary text and borders must stay readable on its background.
-pub fn on_selected(style: Style) -> Style {
-    let style = style.remove_modifier(Modifier::DIM);
-    if style.fg == Some(Color::DarkGray) { style.fg(Color::White) } else { style }
+/// The same for a key drawn as a button: it is filled with the color of the text instead of the accent. A line below its
+/// letter would have the color of the background, which hardly shows on some themes.
+pub fn hover_button() -> Style {
+    if colored() { Style::new().fg(Color::Reset) } else { Style::new().add_modifier(Modifier::UNDERLINED).remove_modifier(Modifier::REVERSED) }
 }
 
 /// Secondary text.
@@ -146,18 +163,6 @@ pub fn quota(used: f64) -> Style {
 }
 /// The agents a session lives in, each once, in chain order: `Claude, Codex`.
 pub fn agents(chain: &[AgentKind]) -> Vec<Span<'static>> {
-    agent_labels(chain, ", ", AgentKind::name)
-}
-
-pub fn agent_codes(chain: &[AgentKind]) -> Vec<Span<'static>> {
-    agent_labels(chain, " ", |a| match a {
-        AgentKind::Claude => "CL",
-        AgentKind::Codex => "CX",
-        AgentKind::Agy => "AG",
-    })
-}
-
-fn agent_labels(chain: &[AgentKind], separator: &'static str, label: impl Fn(AgentKind) -> &'static str) -> Vec<Span<'static>> {
     let mut seen: Vec<AgentKind> = Vec::new();
     for a in chain {
         if !seen.contains(a) {
@@ -167,9 +172,30 @@ fn agent_labels(chain: &[AgentKind], separator: &'static str, label: impl Fn(Age
     let mut out = Vec::new();
     for (i, a) in seen.into_iter().enumerate() {
         if i > 0 {
-            out.push(Span::raw(separator));
+            out.push(Span::raw(", "));
         }
-        out.push(Span::styled(label(a), agent(a)));
+        out.push(Span::styled(a.name(), agent(a)));
+    }
+    out
+}
+
+/// The width of the column with `agent_letters`.
+pub const LETTERS: usize = 10;
+
+/// One letter for each agent a session lives in, side by side, then `W` for a crew or `S` for Solo, and `W→S` for a crew that became
+/// Solo: `C X W→S`. `own`: what it is, and whether it has been the other one. `tight` leaves the spaces between the agents out, as does
+/// a session with all of it, which would not fit in `LETTERS`.
+pub fn agent_letters(used: &[AgentKind], own: Option<(&'static str, bool)>, tight: bool) -> Vec<Span<'static>> {
+    let tight = tight || used.len() * 2 + own.map_or(0, |(_, turned)| if turned { 3 } else { 1 }) > LETTERS;
+    let mut out = Vec::new();
+    for a in AgentKind::ALL.into_iter().filter(|a| used.contains(a)) {
+        if !tight && !out.is_empty() { out.push(Span::raw(" ")); }
+        out.push(Span::styled(a.short().to_string(), agent(a)));
+    }
+    if let Some((now, turned)) = own {
+        if !out.is_empty() { out.push(Span::raw(" ")); }
+        if turned { out.push(Span::raw(if now == "S" { "W→" } else { "S→" })); }
+        out.push(Span::styled(now, bold()));
     }
     out
 }
@@ -246,19 +272,17 @@ pub fn date_time(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, TimeZone};
 
     #[test]
-    fn chat_background_tracks_the_terminal() {
-        let dark = soft_background([0; 3]);
-        assert_eq!(dark, Color::Rgb(31, 31, 31));
-        assert_eq!(soft_background([255; 3]), Color::Rgb(224, 224, 224));
-        assert_eq!(soft_background([0, 255, 0]), Color::Rgb(0, 224, 0));
-        assert_eq!(soft_background([25, 30, 40]), Color::Rgb(53, 57, 66));
-        assert_eq!(chat_style(true, Some(dark)), Style::new().bg(dark));
-        assert_eq!(chat_style(true, None), Style::new().bg(Color::DarkGray).fg(Color::White));
-        assert_eq!(chat_style(false, Some(dark)), bold());
+    fn the_letters_of_a_session_stand_side_by_side() {
+        let shown = |used: &[AgentKind], own, tight| agent_letters(used, own, tight).iter().map(|span| span.content.as_ref()).collect::<String>();
+        let all = AgentKind::ALL;
+        assert_eq!(shown(&[], Some(("W", false)), false), "W");
+        assert_eq!(shown(&[AgentKind::Agy, AgentKind::Claude], None, false), "C A");
+        assert_eq!((shown(&all[..2], Some(("S", true)), false), shown(&all, Some(("W", false)), false)), ("C X W→S".into(), "C X A G W".into()));
+        assert_eq!((shown(&all, Some(("S", true)), false), shown(&all, Some(("W", true)), true)), ("CXAG W→S".into(), "CXAG S→W".into()));
     }
+    use chrono::{Duration, TimeZone};
 
     #[test]
     fn last_active_reads_naturally() {
@@ -273,6 +297,13 @@ mod tests {
         assert_eq!(last_active(ago(Duration::days(10)), n), "Nov 18");
         assert_eq!(last_active(ago(Duration::days(400)), n), "Oct 24, 2025");
         assert_eq!(last_active(None, n), "–");
+    }
+
+    #[test]
+    fn the_soft_background_stays_near_the_terminals_own() {
+        assert_eq!(soft([35, 34, 31]), Color::Rgb(59, 58, 56));
+        assert_eq!(soft([250, 250, 250]), Color::Rgb(223, 223, 223));
+        assert_eq!(chat_user(), Style::new(), "no terminal was asked in a test");
     }
 
     #[test]

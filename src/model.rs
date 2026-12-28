@@ -9,16 +9,18 @@ pub enum AgentKind {
     Claude,
     Codex,
     Agy,
+    Copilot,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy];
+    pub const ALL: [AgentKind; 4] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy, AgentKind::Copilot];
 
     pub fn as_str(self) -> &'static str {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
             AgentKind::Agy => "agy",
+            AgentKind::Copilot => "copilot",
         }
     }
 
@@ -28,15 +30,40 @@ impl AgentKind {
             AgentKind::Claude => "Claude",
             AgentKind::Codex => "Codex",
             AgentKind::Agy => "Agy",
+            AgentKind::Copilot => "Copilot",
         }
     }
 
-    /// One-letter tag used in compact agent chains, e.g. `C→X`.
+    /// The product, for somebody who has none of them yet.
+    pub fn product(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "Claude Code",
+            AgentKind::Codex => "Codex",
+            AgentKind::Agy => "Antigravity (agy)",
+            AgentKind::Copilot => "GitHub Copilot",
+        }
+    }
+
+    /// The command that signs the user in to it.
+    pub fn sign_in(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude auth login",
+            AgentKind::Codex => "codex login",
+            AgentKind::Agy => "agy login",
+            AgentKind::Copilot => "copilot login",
+        }
+    }
+
+    /// Whether its subagents can be switched off.
+    pub fn can_be_alone(self) -> bool { matches!(self, AgentKind::Claude | AgentKind::Copilot) }
+
+    /// One-letter tag used in compact agent chains, e.g. `C→X`, and in the session list.
     pub fn short(self) -> char {
         match self {
             AgentKind::Claude => 'C',
             AgentKind::Codex => 'X',
-            AgentKind::Agy => 'G',
+            AgentKind::Agy => 'A',
+            AgentKind::Copilot => 'G',
         }
     }
 
@@ -45,6 +72,7 @@ impl AgentKind {
             "claude" => Some(AgentKind::Claude),
             "codex" => Some(AgentKind::Codex),
             "agy" => Some(AgentKind::Agy),
+            "copilot" => Some(AgentKind::Copilot),
             _ => None,
         }
     }
@@ -143,6 +171,8 @@ pub struct ToolOutput {
 pub struct SegmentMeta {
     pub native_id: Option<String>,
     pub cwd: Option<String>,
+    /// The folder the session started in; a later `cd` does not change it.
+    pub start_cwd: Option<String>,
     pub title: Option<String>,
     /// The transcript recorded a user rename, as opposed to an automatic title.
     pub custom_title: bool,
@@ -154,7 +184,7 @@ pub struct SegmentMeta {
     /// Last known context size in tokens, from usage records.
     pub context_tokens: Option<i64>,
     /// How the native session was started: Claude `entrypoint` (`cli`, `sdk-cli`, `sdk-ts`, ...),
-    /// Codex `source` (`cli`, `exec`, `vscode`, ...).
+    /// Codex `source` (`cli`, `exec`, `vscode`, ...), `print` for `agy -p`.
     pub source: Option<String>,
     /// Subagent / sidechain transcript: not a top-level session, skipped by ingest.
     pub is_subagent: bool,
@@ -210,8 +240,18 @@ pub struct ParseOutput {
     pub meta: SegmentMeta,
     /// The native store is still writing metadata needed to classify this snapshot.
     pub retry: bool,
+    /// Codex marked the history as paginated but the rollout has no readable items.
+    pub paginated_unreadable: bool,
+    /// Native sessions this one goes on in: Claude Code starts a new file when a session moves to the background.
+    pub continued_in: Vec<String>,
+    /// Native sessions this one took its history from: a fork, or the file it went on from.
+    pub derived_from: Vec<String>,
+    /// A link in Codex's developer message at session start.
+    pub developer_link: Option<String>,
     pub items: Vec<ParsedItem>,
     pub outputs: Vec<ToolOutput>,
+    /// Something in it is damaged, so what is missing here may still be there.
+    pub broken: bool,
     /// Byte offset just after the last complete line that was consumed.
     pub new_offset: u64,
     /// Number of ignored records with an unknown type (reported by `frag doctor`).
@@ -222,6 +262,12 @@ pub struct ParseOutput {
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// Local date and time, `2026-11-28 11:51`.
+pub fn local_time(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map_or_else(|| "-".into(), |t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
 }
 
 /// Parses an RFC 3339 timestamp (e.g. `2026-11-27T21:21:37.961Z`) to unix milliseconds.

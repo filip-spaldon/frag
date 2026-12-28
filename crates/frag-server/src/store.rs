@@ -3,11 +3,12 @@
 use crate::auth::constant_time_eq;
 use crate::embed::cosine_similarity;
 use crate::model::{
-    AdminUser, AuditEvent, LockGrant, NoteRecord, Role, SearchHit, SessionTurn,
-    SharedSessionRecord, SharedSessionSummary, StoredNote, StoredSharedSession, SystemCounts,
-    TokenRecord, TokenSummary, TopicBrief, TopicSummary, WebSession, Workspace,
-    WorkspaceAssetsBundle, WorkspaceInstructions, WorkspaceSkill, WorkspaceSummary,
-    compute_assets_etag, default_workspace_instructions,
+    AdminUser, AuditEvent, NoteRecord, Role, SearchHit, SessionDeleteResult,
+    SessionSearchHit, SessionTurn, SessionUpsertResult, SharedSessionRecord, SharedSessionSummary,
+    StoredNote, StoredSharedSession, SystemCounts, TokenRecord, TokenSummary, TopicBrief,
+    TopicSummary, WebSession, Workspace, WorkspaceAssetsBundle, WorkspaceInstructions,
+    WorkspaceSkill, WorkspaceSummary, chunk_turn_text, compute_assets_etag,
+    default_workspace_instructions,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -29,10 +30,14 @@ pub enum StoreError {
     VersionConflict {
         current_version: i64,
     },
-    SessionLocked {
-        locked_by: String,
-        lock_expires_at: DateTime<Utc>,
+    TurnGap {
+        have: usize,
     },
+    StaleRev {
+        current_rev: i64,
+        deleted: bool,
+    },
+    AmbiguousSource(String),
     Internal(anyhow::Error),
 }
 
@@ -45,9 +50,13 @@ impl fmt::Display for StoreError {
             StoreError::VersionConflict { current_version } => {
                 write!(f, "version conflict (current version: {current_version})")
             }
-            StoreError::SessionLocked { locked_by, .. } => {
-                write!(f, "session is locked by {locked_by}")
+            StoreError::TurnGap { have } => {
+                write!(f, "from_turn exceeds stored turn count (have: {have})")
             }
+            StoreError::StaleRev { current_rev, .. } => {
+                write!(f, "revision is not higher than stored revision or tombstone ({current_rev})")
+            }
+            StoreError::AmbiguousSource(msg) => write!(f, "ambiguous source: {msg}"),
             StoreError::Internal(err) => write!(f, "internal store error: {err}"),
         }
     }
@@ -72,6 +81,8 @@ pub struct WorkspacePatch {
 
 #[derive(Clone, Debug, Default)]
 pub struct NoteFilter {
+    pub ascending: bool,
+    pub since_id: Option<String>,
     pub topic: Option<String>,
     pub status: Option<String>,
     pub since: Option<DateTime<Utc>>,
@@ -125,7 +136,6 @@ pub struct SearchQuery {
 
 #[derive(Clone, Debug)]
 pub struct SessionUpdateInput {
-    pub lock_token: Option<String>,
     pub expected_version: Option<i64>,
     pub caller_role: Role,
     pub title: Option<String>,
@@ -137,10 +147,68 @@ pub struct SessionUpdateInput {
     pub now: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug)]
+pub struct UpsertSessionBySourceInput {
+    pub base_rev: Option<i64>,
+    pub id: String,
+    pub workspace_id: String,
+    pub actor: String,
+    pub source_id: String,
+    pub rev: i64,
+    pub title: String,
+    pub summary: String,
+    pub agent: String,
+    pub projects: Vec<String>,
+    pub from_turn: usize,
+    pub turns: Vec<SessionTurn>,
+    pub crew: Option<Value>,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeleteSessionBySourceInput {
+    pub workspace_id: String,
+    pub caller_actor: String,
+    pub caller_role: Role,
+    pub target_actor: Option<String>,
+    pub source_id: String,
+    pub rev: i64,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionSearchQuery {
+    pub session_id: Option<String>,
+    pub query: String,
+    pub topic: Option<String>,
+    pub project: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BriefNotes {
+    pub rules: Vec<NoteRecord>,
+    pub decisions: Vec<NoteRecord>,
+    pub problems: Vec<NoteRecord>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BriefSessionRow {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub author: String,
+    pub agent: String,
+    pub updated_at: DateTime<Utc>,
+    pub last_turn_text: Option<String>,
+}
+
 #[async_trait]
 pub trait HubStore: Send + Sync {
     fn db_kind(&self) -> &'static str;
     fn has_pgvector(&self) -> bool;
+    /// Made once and kept in the database, so it names this server whatever its address is.
+    fn server_id(&self) -> &str;
 
     async fn is_setup_complete(&self) -> Result<bool, StoreError>;
     async fn create_initial_admin(
@@ -268,23 +336,6 @@ pub trait HubStore: Send + Sync {
         &self,
         session: StoredSharedSession,
     ) -> Result<SharedSessionRecord, StoreError>;
-    async fn acquire_session_lock(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        provided_lock_token: Option<&str>,
-        new_lock_token: &str,
-        ttl_secs: u64,
-    ) -> Result<LockGrant, StoreError>;
-    async fn unlock_session(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        lock_token: Option<&str>,
-        force: bool,
-    ) -> Result<(), StoreError>;
     async fn update_session(
         &self,
         ws_id: &str,
@@ -292,6 +343,31 @@ pub trait HubStore: Send + Sync {
         actor: &str,
         update: SessionUpdateInput,
     ) -> Result<SharedSessionRecord, StoreError>;
+    async fn upsert_session_by_source(
+        &self,
+        input: UpsertSessionBySourceInput,
+    ) -> Result<SessionUpsertResult, StoreError>;
+    async fn delete_session_by_source(
+        &self,
+        input: DeleteSessionBySourceInput,
+    ) -> Result<SessionDeleteResult, StoreError>;
+    async fn search_sessions(
+        &self,
+        ws_id: &str,
+        query: SessionSearchQuery,
+    ) -> Result<Vec<SessionSearchHit>, StoreError>;
+    async fn list_brief_notes(
+        &self,
+        ws_id: &str,
+        project: Option<&str>,
+        per_category_limit: usize,
+    ) -> Result<BriefNotes, StoreError>;
+    async fn list_recent_sessions(
+        &self,
+        ws_id: &str,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BriefSessionRow>, StoreError>;
 
     async fn get_workspace_assets(&self, ws_id: &str) -> Result<WorkspaceAssetsBundle, StoreError>;
     async fn upsert_workspace_instructions(
@@ -309,6 +385,10 @@ pub trait HubStore: Send + Sync {
         actor: &str,
     ) -> Result<WorkspaceSkill, StoreError>;
     async fn delete_workspace_skill(&self, ws_id: &str, name: &str) -> Result<bool, StoreError>;
+}
+
+fn supported_session(session: &StoredSharedSession) -> bool {
+    session.crew.as_ref().is_none_or(|crew| crew["format"] != 1)
 }
 
 /// Shared helper: builds a grouped `TopicBrief` from active notes for a topic slug.
@@ -402,14 +482,9 @@ pub fn lexical_score(note: &NoteRecord, query: &str, terms: &[String]) -> f64 {
     score
 }
 
-/// Shared helper: builds a compact <=240-char snippet centered near the first query term match.
-pub fn build_snippet(note: &NoteRecord, terms: &[String]) -> String {
-    let source = if !note.description.trim().is_empty() {
-        format!("{} — {}", note.description.trim(), note.body.trim())
-    } else {
-        note.body.trim().to_string()
-    };
-    let clean: String = source
+/// Shared helper: builds a compact <=240-char excerpt centered near the first query term match.
+pub fn build_excerpt(text: &str, terms: &[String]) -> String {
+    let clean: String = text
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -419,11 +494,14 @@ pub fn build_snippet(note: &NoteRecord, terms: &[String]) -> String {
         return clean;
     }
 
-    let lower = clean.to_ascii_lowercase();
-    let match_byte = terms.iter().filter_map(|t| lower.find(t)).min().unwrap_or(0);
-    let match_char = clean[..match_byte.min(clean.len())].chars().count();
+    let lower = clean.to_lowercase();
+    let match_char = terms
+        .iter()
+        .filter_map(|t| lower.find(t).map(|b| lower[..b].chars().count()))
+        .min()
+        .unwrap_or(0);
     let chars: Vec<char> = clean.chars().collect();
-    let start = match_char.saturating_sub(60);
+    let start = match_char.min(chars.len()).saturating_sub(60);
     let end = (start + MAX_CHARS).min(chars.len());
     let mut out = String::new();
     if start > 0 {
@@ -434,6 +512,53 @@ pub fn build_snippet(note: &NoteRecord, terms: &[String]) -> String {
         out.push('…');
     }
     out
+}
+
+/// Shared helper: builds a compact <=240-char snippet centered near the first query term match.
+pub fn build_snippet(note: &NoteRecord, terms: &[String]) -> String {
+    let source = if !note.description.trim().is_empty() {
+        format!("{} — {}", note.description.trim(), note.body.trim())
+    } else {
+        note.body.trim().to_string()
+    };
+    build_excerpt(&source, terms)
+}
+
+/// Tokenizes text by splitting on everything except Unicode letters and digits, then lowercasing.
+/// Used identically by both `InMemoryStore` and `PgStore` for session chunk indexing and search.
+pub fn tokenize_search_text(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Returns space-joined normalized tokens for PostgreSQL `to_tsvector('simple', ...)` /
+/// `plainto_tsquery('simple', ...)` so both stores match CLI flags, snake_case, file paths,
+/// dotted versions, Slovak diacritics, and mixed case identically.
+pub fn normalize_search_text(text: &str) -> String {
+    tokenize_search_text(text).join(" ")
+}
+
+/// Scores a session chunk against normalized query terms using AND-semantics matching PostgreSQL
+/// `plainto_tsquery('simple', normalized_query)`.
+pub fn chunk_lexical_score(chunk_text: &str, terms: &[String]) -> f64 {
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let tokens = tokenize_search_text(chunk_text);
+    if tokens.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0f64;
+    for term in terms {
+        let count = tokens.iter().filter(|tok| tok.as_str() == term.as_str()).count();
+        if count == 0 {
+            return 0.0;
+        }
+        total += 1.0 + (count as f64).ln();
+    }
+    total
 }
 
 /// Shared helper: fuses lexical rankings and vector rankings via Reciprocal Rank Fusion (RRF).
@@ -500,9 +625,24 @@ pub fn fuse_rrf(
 }
 
 /// Deterministic in-memory `HubStore` for `--memory-only` mode and offline tests.
-#[derive(Default)]
 pub struct InMemoryStore {
     inner: RwLock<MemoryState>,
+    server_id: String,
+}
+
+impl Default for InMemoryStore {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::default(),
+            server_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StoredSessionChunk {
+    turn: i32,
+    text: String,
 }
 
 #[derive(Default)]
@@ -515,6 +655,8 @@ struct MemoryState {
     tokens: HashMap<String, TokenRecord>,
     notes: HashMap<String, StoredNote>,
     sessions: HashMap<String, StoredSharedSession>,
+    session_chunks: HashMap<String, Vec<StoredSessionChunk>>,
+    session_tombstones: HashMap<(String, String, String), i64>,
     audit: Vec<AuditEvent>,
     next_audit_id: i64,
 }
@@ -576,6 +718,10 @@ impl HubStore for InMemoryStore {
 
     fn has_pgvector(&self) -> bool {
         false
+    }
+
+    fn server_id(&self) -> &str {
+        &self.server_id
     }
 
     async fn is_setup_complete(&self) -> Result<bool, StoreError> {
@@ -918,7 +1064,9 @@ impl HubStore for InMemoryStore {
                     .as_deref()
                     .is_none_or(|t| n.topics.iter().any(|nt| nt.eq_ignore_ascii_case(t)))
             })
-            .filter(|n| filter.since.is_none_or(|since| n.updated_at > since))
+            .filter(|n| filter.since.is_none_or(|since| {
+                n.updated_at > since || (n.updated_at == since && filter.since_id.as_ref().is_some_and(|id| n.id > *id))
+            }))
             .filter(|n| {
                 q_lower.as_deref().is_none_or(|q| {
                     n.title.to_ascii_lowercase().contains(q)
@@ -931,7 +1079,7 @@ impl HubStore for InMemoryStore {
             .cloned()
             .collect();
 
-        if filter.since.is_some() {
+        if filter.ascending || filter.since.is_some() {
             notes.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)));
         } else {
             notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
@@ -1176,25 +1324,27 @@ impl HubStore for InMemoryStore {
             .topic
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
         let project_filter = query
             .project
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
 
         let candidates: Vec<&StoredNote> = state
             .notes
             .values()
             .filter(|s| s.note.workspace_id == ws_id && s.note.status == "active")
             .filter(|s| {
-                topic_filter.is_none_or(|t| {
-                    s.note.topics.iter().any(|nt| nt.eq_ignore_ascii_case(t))
+                topic_filter.as_deref().is_none_or(|t| {
+                    s.note.topics.iter().any(|nt| nt.to_lowercase() == t)
                 })
             })
             .filter(|s| {
-                project_filter.is_none_or(|p| {
-                    s.note.projects.iter().any(|np| np.eq_ignore_ascii_case(p))
+                project_filter.as_deref().is_none_or(|p| {
+                    s.note.projects.iter().any(|np| np.to_lowercase() == p)
                 })
             })
             .collect();
@@ -1261,7 +1411,7 @@ impl HubStore for InMemoryStore {
         }
 
         for sess in state.sessions.values() {
-            if sess.workspace_id != ws_id {
+            if sess.workspace_id != ws_id || !supported_session(sess) {
                 continue;
             }
             for slug in &sess.topics {
@@ -1315,19 +1465,18 @@ impl HubStore for InMemoryStore {
         topic: Option<&str>,
     ) -> Result<Vec<SharedSessionSummary>, StoreError> {
         let state = self.inner.read().await;
-        let now = Utc::now();
         let topic_filter = topic.map(str::trim).filter(|s| !s.is_empty());
 
         let mut list: Vec<&StoredSharedSession> = state
             .sessions
             .values()
-            .filter(|s| s.workspace_id == ws_id)
+            .filter(|s| s.workspace_id == ws_id && supported_session(s))
             .filter(|s| {
                 topic_filter.is_none_or(|t| s.topics.iter().any(|st| st.eq_ignore_ascii_case(t)))
             })
             .collect();
         list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-        Ok(list.into_iter().map(|s| s.to_summary(now)).collect())
+        Ok(list.into_iter().map(|s| s.to_summary()).collect())
     }
 
     async fn get_session(
@@ -1336,21 +1485,17 @@ impl HubStore for InMemoryStore {
         session_id: &str,
     ) -> Result<Option<SharedSessionRecord>, StoreError> {
         let state = self.inner.read().await;
-        let now = Utc::now();
         Ok(state
             .sessions
             .get(session_id)
             .filter(|s| s.workspace_id == ws_id)
-            .map(|s| s.to_record(now)))
+            .map(|s| s.to_record()))
     }
 
     async fn create_session(
         &self,
         session: StoredSharedSession,
     ) -> Result<SharedSessionRecord, StoreError> {
-        if session.crew.is_some() && session.access_mode != "ro" {
-            return Err(StoreError::Forbidden("crew snapshots are read-only".into()));
-        }
         let mut state = self.inner.write().await;
         if !state.workspaces.contains_key(&session.workspace_id) {
             return Err(StoreError::NotFound(format!(
@@ -1364,120 +1509,19 @@ impl HubStore for InMemoryStore {
                 session.id
             )));
         }
-        let now = Utc::now();
-        let rec = session.to_record(now);
+        let rec = session.to_record();
+        let chunks: Vec<StoredSessionChunk> = session
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| StoredSessionChunk {
+                turn: idx as i32,
+                text: chunk_turn_text(&t.text),
+            })
+            .collect();
+        state.session_chunks.insert(session.id.clone(), chunks);
         state.sessions.insert(session.id.clone(), session);
         Ok(rec)
-    }
-
-    async fn acquire_session_lock(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        provided_lock_token: Option<&str>,
-        new_lock_token: &str,
-        ttl_secs: u64,
-    ) -> Result<LockGrant, StoreError> {
-        let mut state = self.inner.write().await;
-        let sess = state
-            .sessions
-            .get_mut(session_id)
-            .filter(|s| s.workspace_id == ws_id)
-            .ok_or_else(|| StoreError::NotFound(format!("session '{session_id}' not found")))?;
-
-        if sess.access_mode != "rw" {
-            return Err(StoreError::Forbidden("session is read-only".into()));
-        }
-
-        let now = Utc::now();
-        let expires_at = now + Duration::seconds(ttl_secs as i64);
-
-        let is_actively_locked = matches!(
-            (&sess.locked_by, sess.lock_expires_at),
-            (Some(_), Some(exp)) if exp > now
-        );
-
-        if is_actively_locked {
-            let holder = sess.locked_by.as_deref().unwrap_or("");
-            let current_token = sess.lock_token.as_deref().unwrap_or("");
-            let is_same_holder_with_valid_token = holder == actor
-                && provided_lock_token.is_some_and(|tok| constant_time_eq(tok, current_token));
-
-            if is_same_holder_with_valid_token {
-                sess.lock_expires_at = Some(expires_at);
-                return Ok(LockGrant {
-                    lock_token: current_token.to_string(),
-                    locked_by: actor.to_string(),
-                    lock_expires_at: expires_at,
-                    version: sess.version,
-                });
-            }
-
-            return Err(StoreError::SessionLocked {
-                locked_by: holder.to_string(),
-                lock_expires_at: sess.lock_expires_at.unwrap_or(now),
-            });
-        }
-
-        sess.locked_by = Some(actor.to_string());
-        sess.lock_token = Some(new_lock_token.to_string());
-        sess.lock_expires_at = Some(expires_at);
-
-        Ok(LockGrant {
-            lock_token: new_lock_token.to_string(),
-            locked_by: actor.to_string(),
-            lock_expires_at: expires_at,
-            version: sess.version,
-        })
-    }
-
-    async fn unlock_session(
-        &self,
-        ws_id: &str,
-        session_id: &str,
-        actor: &str,
-        lock_token: Option<&str>,
-        force: bool,
-    ) -> Result<(), StoreError> {
-        let mut state = self.inner.write().await;
-        let sess = state
-            .sessions
-            .get_mut(session_id)
-            .filter(|s| s.workspace_id == ws_id)
-            .ok_or_else(|| StoreError::NotFound(format!("session '{session_id}' not found")))?;
-
-        let now = Utc::now();
-        if force {
-            sess.locked_by = None;
-            sess.lock_token = None;
-            sess.lock_expires_at = None;
-            return Ok(());
-        }
-
-        let is_actively_locked = matches!(
-            (&sess.locked_by, sess.lock_expires_at),
-            (Some(_), Some(exp)) if exp > now
-        );
-        if !is_actively_locked {
-            sess.locked_by = None;
-            sess.lock_token = None;
-            sess.lock_expires_at = None;
-            return Ok(());
-        }
-
-        let holder = sess.locked_by.as_deref().unwrap_or("");
-        let current_token = sess.lock_token.as_deref().unwrap_or("");
-        let valid = holder == actor
-            && lock_token.is_some_and(|tok| constant_time_eq(tok, current_token));
-        if !valid {
-            return Err(StoreError::Forbidden("invalid or mismatched lock_token".into()));
-        }
-
-        sess.locked_by = None;
-        sess.lock_token = None;
-        sess.lock_expires_at = None;
-        Ok(())
     }
 
     async fn update_session(
@@ -1494,70 +1538,26 @@ impl HubStore for InMemoryStore {
             .filter(|s| s.workspace_id == ws_id)
             .ok_or_else(|| StoreError::NotFound(format!("session '{session_id}' not found")))?;
 
+        if sess.source_id.is_some() && (update.turns.is_some() || update.crew.is_some()) {
+            return Err(StoreError::Forbidden("edit synchronized dialog by source".into()));
+        }
         if sess.crew.is_some() != update.crew.is_some() {
             return Err(StoreError::Forbidden("session snapshot kind cannot be changed".into()));
         }
         let now = update.now;
-        if sess.access_mode == "ro" {
-            let allowed = update.caller_role.is_admin()
-                || (update.caller_role == Role::Rw && sess.shared_by == actor);
-            if !allowed {
-                return Err(StoreError::Forbidden(
-                    "only the session owner or an admin can update a read-only session".into(),
-                ));
-            }
-            if let Some(expected) = update.expected_version
-                && sess.version != expected
-            {
-                return Err(StoreError::VersionConflict {
-                    current_version: sess.version,
-                });
-            }
-        } else if sess.access_mode == "rw" {
-            if !update.caller_role.can_write() {
-                return Err(StoreError::Forbidden(
-                    "write role (rw or admin) required".into(),
-                ));
-            }
-            let active_holder = match (&sess.locked_by, sess.lock_expires_at) {
-                (Some(holder), Some(exp)) if exp > now => Some((holder.as_str(), exp)),
-                _ => None,
-            };
-
-            let Some((holder, exp)) = active_holder else {
-                return Err(StoreError::Forbidden(
-                    "active session lock required before editing".into(),
-                ));
-            };
-
-            if holder != actor {
-                return Err(StoreError::SessionLocked {
-                    locked_by: holder.to_string(),
-                    lock_expires_at: exp,
-                });
-            }
-
-            let token_matches = matches!(
-                (update.lock_token.as_deref(), sess.lock_token.as_deref()),
-                (Some(provided), Some(stored))
-                    if !stored.is_empty() && constant_time_eq(provided, stored)
-            );
-            if !token_matches {
-                return Err(StoreError::Forbidden("invalid lock_token".into()));
-            }
-
-            let Some(expected) = update.expected_version else {
-                return Err(StoreError::VersionConflict {
-                    current_version: sess.version,
-                });
-            };
-            if sess.version != expected {
-                return Err(StoreError::VersionConflict {
-                    current_version: sess.version,
-                });
-            }
-        } else {
-            return Err(StoreError::Forbidden("session is read-only".into()));
+        let allowed = update.caller_role.is_admin()
+            || (update.caller_role == Role::Rw && sess.shared_by == actor);
+        if !allowed {
+            return Err(StoreError::Forbidden(
+                "only the session owner or an admin can update a session".into(),
+            ));
+        }
+        if let Some(expected) = update.expected_version
+            && sess.version != expected
+        {
+            return Err(StoreError::VersionConflict {
+                current_version: sess.version,
+            });
         }
 
         if let Some(title) = update.title {
@@ -1574,6 +1574,24 @@ impl HubStore for InMemoryStore {
         }
         if let Some(turns) = update.turns {
             sess.turns = turns;
+            let new_chunks: Vec<StoredSessionChunk> = sess
+                .turns
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| StoredSessionChunk {
+                    turn: idx as i32,
+                    text: chunk_turn_text(&t.text),
+                })
+                .collect();
+            let sid = sess.id.clone();
+            if let Some(tools_included) = update.tools_included {
+                sess.tools_included = tools_included;
+            }
+            sess.version += 1;
+            sess.updated_at = now;
+            let rec = sess.to_record();
+            state.session_chunks.insert(sid, new_chunks);
+            return Ok(rec);
         }
         if let Some(tools_included) = update.tools_included {
             sess.tools_included = tools_included;
@@ -1581,7 +1599,437 @@ impl HubStore for InMemoryStore {
         sess.version += 1;
         sess.updated_at = now;
 
-        Ok(sess.to_record(now))
+        Ok(sess.to_record())
+    }
+
+    async fn upsert_session_by_source(
+        &self,
+        input: UpsertSessionBySourceInput,
+    ) -> Result<SessionUpsertResult, StoreError> {
+        let mut state = self.inner.write().await;
+        if !state.workspaces.contains_key(&input.workspace_id) {
+            return Err(StoreError::NotFound(format!(
+                "workspace '{}' not found",
+                input.workspace_id
+            )));
+        }
+
+        let tomb_key = (
+            input.workspace_id.clone(),
+            input.actor.clone(),
+            input.source_id.clone(),
+        );
+        if let Some(&tomb_rev) = state.session_tombstones.get(&tomb_key)
+            && input.rev <= tomb_rev
+        {
+            return Err(StoreError::StaleRev {
+                current_rev: tomb_rev,
+                deleted: true,
+            });
+        }
+
+        let existing_id = state
+            .sessions
+            .values()
+            .find(|s| {
+                s.workspace_id == input.workspace_id
+                    && s.shared_by == input.actor
+                    && s.source_id.as_deref() == Some(input.source_id.as_str())
+            })
+            .map(|s| s.id.clone());
+
+        if let Some(sid) = existing_id {
+            let sess = state.sessions.get(&sid).expect("existing session");
+            if input.rev == sess.rev {
+                return Ok(SessionUpsertResult {
+                    id: sid,
+                    version: sess.version,
+                    turns: sess.turns.len(),
+                });
+            }
+            if input.rev < sess.rev {
+                return Err(StoreError::StaleRev {
+                    current_rev: sess.rev,
+                    deleted: false,
+                });
+            }
+            if input.from_turn > sess.turns.len() {
+                return Err(StoreError::TurnGap {
+                    have: sess.turns.len(),
+                });
+            }
+
+            if input.from_turn > 0 && input.base_rev != Some(sess.rev) {
+                return Err(StoreError::TurnGap { have: 0 });
+            }
+            let sess = state.sessions.get_mut(&sid).expect("existing session mut");
+            sess.turns.truncate(input.from_turn);
+            sess.turns.extend(input.turns);
+            sess.title = input.title;
+            sess.summary = input.summary;
+            sess.agent = input.agent;
+            sess.projects = input.projects;
+            sess.crew = input.crew;
+            sess.rev = input.rev;
+            sess.version += 1;
+            sess.updated_at = input.now;
+            let version = sess.version;
+            let turns_len = sess.turns.len();
+            let new_tail_chunks: Vec<StoredSessionChunk> = sess
+                .turns
+                .iter()
+                .enumerate()
+                .skip(input.from_turn)
+                .map(|(idx, t)| StoredSessionChunk {
+                    turn: idx as i32,
+                    text: chunk_turn_text(&t.text),
+                })
+                .collect();
+
+            let chunks = state.session_chunks.entry(sid.clone()).or_default();
+            chunks.retain(|c| (c.turn as usize) < input.from_turn);
+            chunks.extend(new_tail_chunks);
+            state.session_tombstones.remove(&tomb_key);
+
+            return Ok(SessionUpsertResult {
+                id: sid,
+                version,
+                turns: turns_len,
+            });
+        }
+
+        if input.from_turn > 0 {
+            return Err(StoreError::TurnGap { have: 0 });
+        }
+
+        state.session_tombstones.remove(&tomb_key);
+        let turns_len = input.turns.len();
+        let chunks: Vec<StoredSessionChunk> = input
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| StoredSessionChunk {
+                turn: idx as i32,
+                text: chunk_turn_text(&t.text),
+            })
+            .collect();
+        let id = input.id;
+        let session = StoredSharedSession {
+            id: id.clone(),
+            workspace_id: input.workspace_id,
+            source_id: Some(input.source_id),
+            title: input.title,
+            summary: input.summary,
+            agent: input.agent,
+            projects: input.projects,
+            topics: Vec::new(),
+            shared_by: input.actor,
+            version: 1,
+            rev: input.rev,
+            turns: input.turns,
+            crew: input.crew,
+            tools_included: false,
+            created_at: input.now,
+            updated_at: input.now,
+        };
+        state.session_chunks.insert(id.clone(), chunks);
+        state.sessions.insert(id.clone(), session);
+        Ok(SessionUpsertResult {
+            id,
+            version: 1,
+            turns: turns_len,
+        })
+    }
+
+    async fn delete_session_by_source(
+        &self,
+        input: DeleteSessionBySourceInput,
+    ) -> Result<SessionDeleteResult, StoreError> {
+        let mut state = self.inner.write().await;
+        if !state.workspaces.contains_key(&input.workspace_id) {
+            return Err(StoreError::NotFound(format!(
+                "workspace '{}' not found",
+                input.workspace_id
+            )));
+        }
+
+        let target_actor = match input.target_actor {
+            Some(ref actor) => {
+                if actor != &input.caller_actor && !input.caller_role.is_admin() {
+                    return Err(StoreError::Forbidden(
+                        "only the session owner or an admin can delete a session".into(),
+                    ));
+                }
+                actor.clone()
+            }
+            None if input.caller_role.is_admin() => {
+                let owns_self = state.sessions.values().any(|s| {
+                    s.workspace_id == input.workspace_id
+                        && s.shared_by == input.caller_actor
+                        && s.source_id.as_deref() == Some(input.source_id.as_str())
+                });
+                if owns_self {
+                    input.caller_actor.clone()
+                } else {
+                    let owners: Vec<String> = state
+                        .sessions
+                        .values()
+                        .filter(|s| {
+                            s.workspace_id == input.workspace_id
+                                && s.source_id.as_deref() == Some(input.source_id.as_str())
+                        })
+                        .map(|s| s.shared_by.clone())
+                        .collect();
+                    match owners.len() {
+                        0 => input.caller_actor.clone(),
+                        1 => owners[0].clone(),
+                        _ => {
+                            return Err(StoreError::AmbiguousSource(
+                                "multiple members own this source_id; specify actor".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            None => input.caller_actor.clone(),
+        };
+
+        let existing_id = state
+            .sessions
+            .values()
+            .find(|s| {
+                s.workspace_id == input.workspace_id
+                    && s.shared_by == target_actor
+                    && s.source_id.as_deref() == Some(input.source_id.as_str())
+            })
+            .map(|s| (s.id.clone(), s.rev));
+
+        let deleted = if let Some((sid, existing_rev)) = existing_id {
+            if existing_rev > input.rev {
+                return Err(StoreError::StaleRev {
+                    current_rev: existing_rev,
+                    deleted: false,
+                });
+            }
+            state.sessions.remove(&sid);
+            state.session_chunks.remove(&sid);
+            true
+        } else {
+            false
+        };
+
+        let tomb_key = (input.workspace_id, target_actor, input.source_id);
+        let stored_rev = state
+            .session_tombstones
+            .entry(tomb_key)
+            .and_modify(|r| {
+                if input.rev > *r {
+                    *r = input.rev;
+                }
+            })
+            .or_insert(input.rev);
+
+        Ok(SessionDeleteResult {
+            ok: true,
+            deleted,
+            rev: *stored_rev,
+        })
+    }
+
+    async fn search_sessions(
+        &self,
+        ws_id: &str,
+        query: SessionSearchQuery,
+    ) -> Result<Vec<SessionSearchHit>, StoreError> {
+        let terms = tokenize_search_text(&query.query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let state = self.inner.read().await;
+        let topic_filter = query
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let project_filter = query
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let mut best_per_session: Vec<(&StoredSharedSession, &StoredSessionChunk, f64)> = Vec::new();
+
+        for sess in state.sessions.values() {
+            if sess.workspace_id != ws_id || !supported_session(sess)
+                || query.session_id.as_ref().is_some_and(|id| id != &sess.id)
+            {
+                continue;
+            }
+            if let Some(ref t) = topic_filter
+                && !sess.topics.iter().any(|st| st.to_lowercase() == *t)
+            {
+                continue;
+            }
+            if let Some(ref p) = project_filter
+                && !sess.projects.iter().any(|sp| sp.to_lowercase() == *p)
+            {
+                continue;
+            }
+            let Some(chunks) = state.session_chunks.get(&sess.id) else {
+                continue;
+            };
+            let mut best: Option<(&StoredSessionChunk, f64)> = None;
+            for chunk in chunks {
+                let score = chunk_lexical_score(&chunk.text, &terms);
+                if score > 0.0
+                    && best.is_none_or(|(prev_c, prev_s)| {
+                        score > prev_s || (score == prev_s && chunk.turn < prev_c.turn)
+                    })
+                {
+                    best = Some((chunk, score));
+                }
+            }
+            if let Some((chunk, score)) = best {
+                best_per_session.push((sess, chunk, score));
+            }
+        }
+
+        best_per_session.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        best_per_session.truncate(query.limit);
+
+        Ok(best_per_session
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (sess, chunk, _))| SessionSearchHit {
+                id: sess.id.clone(),
+                workspace_id: sess.workspace_id.clone(),
+                title: sess.title.clone(),
+                kind: "session".to_string(),
+                author: sess.shared_by.clone(),
+                date: sess.updated_at,
+                turn: chunk.turn,
+                excerpt: build_excerpt(&chunk.text, &terms),
+                agent: sess.agent.clone(),
+                projects: sess.projects.clone(),
+                score: 1.0 / (RRF_K + (idx as f64) + 1.0),
+            })
+            .collect())
+    }
+
+    async fn list_brief_notes(
+        &self,
+        ws_id: &str,
+        project: Option<&str>,
+        per_category_limit: usize,
+    ) -> Result<BriefNotes, StoreError> {
+        let state = self.inner.read().await;
+        let project_filter = project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let mut rules = Vec::new();
+        let mut decisions = Vec::new();
+        let mut problems = Vec::new();
+
+        for stored in state.notes.values() {
+            let n = &stored.note;
+            if n.workspace_id != ws_id || n.status != "active" {
+                continue;
+            }
+            if let Some(ref p) = project_filter
+                && !n.projects.is_empty()
+                && !n.projects.iter().any(|np| np.to_lowercase() == *p)
+            {
+                continue;
+            }
+            match n.kind.to_ascii_lowercase().as_str() {
+                "rule" | "convention" | "policy" => rules.push(n.clone()),
+                "decision" | "adr" => decisions.push(n.clone()),
+                "gotcha" | "pitfall" | "warning" | "bug" | "problem" | "known_problem" => {
+                    problems.push(n.clone())
+                }
+                _ => {}
+            }
+        }
+
+        let sort_and_cap = |list: &mut Vec<NoteRecord>| {
+            list.sort_by(|a, b| {
+                let a_proj = project_filter
+                    .as_deref()
+                    .is_some_and(|p| a.projects.iter().any(|np| np.to_lowercase() == p));
+                let b_proj = project_filter
+                    .as_deref()
+                    .is_some_and(|p| b.projects.iter().any(|np| np.to_lowercase() == p));
+                b_proj
+                    .cmp(&a_proj)
+                    .then_with(|| b.verified_at.is_some().cmp(&a.verified_at.is_some()))
+                    .then_with(|| b.confirmations.cmp(&a.confirmations))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            list.truncate(per_category_limit);
+        };
+
+        sort_and_cap(&mut rules);
+        sort_and_cap(&mut decisions);
+        sort_and_cap(&mut problems);
+
+        Ok(BriefNotes {
+            rules,
+            decisions,
+            problems,
+        })
+    }
+
+    async fn list_recent_sessions(
+        &self,
+        ws_id: &str,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BriefSessionRow>, StoreError> {
+        let state = self.inner.read().await;
+        let project_filter = project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let mut sessions: Vec<&StoredSharedSession> = state
+            .sessions
+            .values()
+            .filter(|s| s.workspace_id == ws_id && supported_session(s))
+            .filter(|s| {
+                project_filter
+                    .as_deref()
+                    .is_none_or(|p| s.projects.iter().any(|sp| sp.to_lowercase() == p))
+            })
+            .collect();
+
+        sessions.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        sessions.truncate(limit);
+
+        Ok(sessions
+            .into_iter()
+            .map(|s| BriefSessionRow {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                summary: s.summary.clone(),
+                author: s.shared_by.clone(),
+                agent: s.agent.clone(),
+                updated_at: s.updated_at,
+                last_turn_text: s.turns.last().map(|t| t.text.clone()),
+            })
+            .collect())
     }
 
     async fn get_workspace_assets(&self, ws_id: &str) -> Result<WorkspaceAssetsBundle, StoreError> {

@@ -1,10 +1,10 @@
 //! Standalone usage tracking for frag: live subscription quotas fetched directly from each
-//! agent's frag-isolated home (`env/{claude,codex,agy}`) plus local session/token/model stats
+//! agent's native home plus local session/token/model stats
 //! queried from `frag.db`. Zero external daemon or desktop-plugin dependency.
 
 use crate::cli::home_rel;
 use crate::config::{Config, Paths};
-use crate::crew::driver::catalog::{lock_claude_query, try_claude_renewal};
+use crate::catalog::{lock_claude_query, try_claude_renewal};
 use crate::model::{AgentKind, now_ms};
 use crate::query_child::QueryChild;
 use crate::store::Store;
@@ -66,15 +66,20 @@ pub struct LiveQuota {
     pub tier: Option<String>,
     pub source: String,
     pub limits: Vec<QuotaWindow>,
-    /// Untouched third-party weekly buckets are visible only in the Crew pane.
-    #[serde(skip)]
-    pub unused_weekly: Vec<QuotaWindow>,
     pub fetched_at_ms: i64,
     pub status: Option<String>,
     pub reset_credits: Option<i64>,
     /// When the service said to ask again, after a 429.
     #[serde(skip)]
     pub retry_after_secs: Option<i64>,
+}
+
+impl LiveQuota {
+    pub(crate) fn near_limit(&self, now: i64) -> Option<&QuotaWindow> {
+        self.limits.iter().filter(|window| window.percent > 0.95
+            && window.resets_at_ms.is_none_or(|reset| reset > now))
+            .max_by(|a, b| a.percent.total_cmp(&b.percent))
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,12 +97,7 @@ pub struct UsageSnapshot {
 }
 
 pub fn agent_home_display(paths: &Paths, agent: AgentKind) -> String {
-    let p = match agent {
-        AgentKind::Claude => paths.claude_root(),
-        AgentKind::Codex => paths.codex_root(),
-        AgentKind::Agy => paths.agy_home(),
-    };
-    home_rel(paths, &p.to_string_lossy())
+    home_rel(paths, &paths.agent_root(agent).to_string_lossy())
 }
 
 /// Local stats of an agent from `frag.db`, without its live quota.
@@ -123,49 +123,63 @@ pub fn fetch_snapshot(paths: &Paths, store: &Store, cfg: &Config, filter: Option
     UsageSnapshot { agents, updated_at_ms: now_ms() }
 }
 
-/// The quota windows in a frame a running role got: Codex `rateLimits` of
-/// `account/rateLimits/updated`, Claude `rate_limit_info` of `rate_limit_event`.
-pub fn pushed_windows(agent: AgentKind, frame: &Value) -> Vec<QuotaWindow> {
-    match agent {
-        // Only the general limit: a model's own limit has another id.
-        AgentKind::Codex if frame["limitId"].as_str().is_none_or(|id| id == "codex") => {
-            parse_codex_rate_limits(&serde_json::json!({"rateLimits": frame})).0
-        }
-        AgentKind::Claude => {
-            let label = match frame["rateLimitType"].as_str() {
-                Some("five_hour") => "Session (5h)",
-                Some("seven_day") => "Weekly (7d)",
-                _ => return Vec::new(),
-            };
-            // Unlike the usage endpoint, the event gives a fraction (the Claude Code 2.1 schema:
-            // "the fraction of the window used (usually 0-1)").
-            let percent = if frame["status"] == "rejected" { Some(1.0) }
-                else { frame.get("utilization").and_then(as_f64).map(|used| used.clamp(0.0, 1.0)) };
-            let resets_at_ms = frame["resetsAt"].as_i64().filter(|&s| s > 0).map(|s| s * 1000);
-            percent.map(|percent| QuotaWindow { label: label.into(), percent, resets_at_ms }).into_iter().collect()
-        }
-        _ => Vec::new(),
-    }
-}
-
 fn default_source(agent: AgentKind) -> &'static str {
     match agent {
         AgentKind::Claude => "OAuth API",
         AgentKind::Codex => "app-server RPC",
-        AgentKind::Agy => "agy /usage",
+        AgentKind::Agy => "agy usage",
+        AgentKind::Copilot => "copilot RPC",
     }
 }
 
 pub fn fetch_live(paths: &Paths, cfg: &Config, agent: AgentKind) -> LiveQuota {
-    match agent {
+    let mut live = match agent {
         AgentKind::Claude => fetch_claude_live(paths, cfg, &mut claude_usage_command(CLAUDE_USAGE_URL),
             Duration::from_secs(20)),
         AgentKind::Codex => fetch_codex_live(paths, cfg),
         AgentKind::Agy => fetch_agy_live(paths, cfg),
-    }
+        AgentKind::Copilot => return fetch_copilot_live(cfg),
+    };
+    if live.limits.is_empty() { live.status = live.status.map(|why| sign_in(&cfg.agent(agent).binary, agent, why)); }
+    live
 }
 
 // ---------- Claude ----------
+
+/// Whether the reason for a missing quota is that nobody is signed in to the agent.
+pub fn signed_out(reason: &str) -> bool { reason.starts_with("not signed in") }
+
+/// Why there is no quota, as the agent itself knows it: it can be signed in without a subscription, by the key of an API for
+/// example, and then it works all the same. `why` stays when it does not say.
+fn sign_in(binary: &str, agent: AgentKind, why: String) -> String {
+    let words = match agent {
+        AgentKind::Claude => ["auth", "status"],
+        AgentKind::Codex => ["login", "status"],
+        AgentKind::Agy => ["login", "--status"],
+        // It says so together with its quota.
+        AgentKind::Copilot => return why,
+    };
+    let mut command = Command::new(binary);
+    command.args(words);
+    if agent == AgentKind::Agy { crate::launch::agy_sign_in(&mut command); }
+    let Ok(output) = QueryChild::output(&mut command, &[], Instant::now() + Duration::from_secs(10)) else { return why };
+    let said = [output.stdout, output.stderr].map(|bytes| String::from_utf8_lossy(&bytes).to_lowercase()).concat();
+    match output.status.code() {
+        Some(1) if says_signed_out(agent, &said) => format!("not signed in (run `{}`)", agent.sign_in()),
+        Some(0) if signed_out(&why) => "no limits without a subscription".into(),
+        _ => why,
+    }
+}
+
+/// An agent ends with the same code when something else is wrong, as a config it cannot read.
+fn says_signed_out(agent: AgentKind, said: &str) -> bool {
+    match agent {
+        AgentKind::Claude => said.split_whitespace().collect::<String>().contains("\"loggedin\":false"),
+        AgentKind::Codex => said.contains("not logged in"),
+        AgentKind::Agy => said.contains("not signed in"),
+        AgentKind::Copilot => false,
+    }
+}
 
 struct ClaudeLogin {
     token: String,
@@ -174,8 +188,8 @@ struct ClaudeLogin {
 }
 
 impl ClaudeLogin {
-    fn read(root: &Path) -> Option<Self> {
-        let creds = read_claude_credentials(root)?;
+    fn read(paths: &Paths) -> Option<Self> {
+        let creds = read_claude_credentials(paths)?;
         let oauth = creds.get("claudeAiOauth")?;
         Some(Self {
             token: oauth.get("accessToken")?.as_str().filter(|token| !token.is_empty())?.to_owned(),
@@ -202,11 +216,10 @@ enum ClaudeUsageError {
 }
 
 fn fetch_claude_live(paths: &Paths, cfg: &Config, usage: &mut Command, renewal_limit: Duration) -> LiveQuota {
-    let root = paths.claude_root();
     let mut out = LiveQuota { source: default_source(AgentKind::Claude).into(), ..LiveQuota::default() };
 
-    // Optional email from `.claude.json` in frag's Claude home.
-    if let Ok(s) = fs::read_to_string(root.join(".claude.json"))
+    // Optional email from `~/.claude.json` (default home) or `<root>/.claude.json`.
+    if let Ok(s) = fs::read_to_string(paths.claude_json())
         && let Ok(v) = serde_json::from_str::<Value>(&s)
     {
         out.account = v
@@ -215,8 +228,8 @@ fn fetch_claude_live(paths: &Paths, cfg: &Config, usage: &mut Command, renewal_l
             .map(str::to_string);
     }
 
-    let Some(login) = ClaudeLogin::read(&root) else {
-        out.status = Some("not signed in (run `frag login claude`)".into());
+    let Some(login) = ClaudeLogin::read(paths) else {
+        out.status = Some("not signed in (run `claude auth login`)".into());
         return out;
     };
     let result = fetch_claude_limits(usage, &login);
@@ -233,7 +246,7 @@ fn fetch_claude_live(paths: &Paths, cfg: &Config, usage: &mut Command, renewal_l
             out.limits = limits;
             out.fetched_at_ms = now_ms();
         }
-        Err(ClaudeUsageError::Expired) => out.status = Some("auth expired (run `frag login claude`)".into()),
+        Err(ClaudeUsageError::Expired) => out.status = Some("auth expired (run `claude auth login`)".into()),
         Err(ClaudeUsageError::Limited(retry_after)) => {
             out.status = Some("rate limited (429)".into());
             out.retry_after_secs = retry_after;
@@ -254,8 +267,8 @@ fn retry_claude_limits(
     // fails too, so the same login gets another one later.
     static ATTEMPTED: LazyLock<Mutex<HashMap<PathBuf, (u64, Instant)>>> = LazyLock::new(Mutex::default);
     let _query = lock_claude_query();
-    let root = paths.claude_root();
-    let mut login = ClaudeLogin::read(&root).ok_or(Expired)?;
+    let root = paths.agent_root(AgentKind::Claude).to_path_buf();
+    let mut login = ClaudeLogin::read(paths).ok_or(Expired)?;
     let generation = login.generation();
     // A catalog query or running role may have renewed the login while we waited.
     if generation != failed && !login.expired() {
@@ -268,8 +281,8 @@ fn retry_claude_limits(
         return Err(Expired);
     }
     attempted.insert(root.clone(), (generation, Instant::now()));
-    try_claude_renewal(paths, cfg, renewal_limit);
-    login = ClaudeLogin::read(&root).ok_or(Expired)?;
+    try_claude_renewal(cfg, renewal_limit);
+    login = ClaudeLogin::read(paths).ok_or(Expired)?;
     let result = fetch_claude_limits(usage, &login);
     if matches!(result, Err(Expired)) {
         attempted.insert(root, (login.generation(), Instant::now()));
@@ -329,7 +342,8 @@ fn claude_usage_command(url: &str) -> Command {
 /// The header curl reads from stdin (`-H @-`).
 fn claude_auth_header(token: &str) -> String { format!("Authorization: Bearer {token}\n") }
 
-fn read_claude_credentials(root: &Path) -> Option<Value> {
+fn read_claude_credentials(paths: &Paths) -> Option<Value> {
+    let root = paths.agent_root(AgentKind::Claude);
     let creds_path = root.join(".credentials.json");
     if let Ok(s) = fs::read_to_string(&creds_path)
         && let Ok(v) = serde_json::from_str::<Value>(&s)
@@ -338,7 +352,7 @@ fn read_claude_credentials(root: &Path) -> Option<Value> {
     }
     #[cfg(target_os = "macos")]
     {
-        read_claude_keychain_credentials(root)
+        read_claude_keychain_credentials(paths)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -347,19 +361,27 @@ fn read_claude_credentials(root: &Path) -> Option<Value> {
 }
 
 /// Claude Code on macOS stores OAuth credentials in the login Keychain under
-/// `Claude Code-credentials-<sha256(CLAUDE_CONFIG_DIR)[..8]>` when `CLAUDE_CONFIG_DIR` is set.
-/// Only queries the hash for `root` (never the unscoped default entry) so frag stays isolated.
+/// `Claude Code-credentials` for the default home and
+/// `Claude Code-credentials-<sha256(CLAUDE_CONFIG_DIR)[..8]>` for a custom home.
 #[cfg(target_os = "macos")]
-fn read_claude_keychain_credentials(root: &Path) -> Option<Value> {
-    let mut candidates = vec![root.to_string_lossy().into_owned()];
-    if let Ok(canon) = fs::canonicalize(root) {
-        let c = canon.to_string_lossy().into_owned();
-        if !candidates.contains(&c) {
-            candidates.push(c);
+fn read_claude_keychain_credentials(paths: &Paths) -> Option<Value> {
+    let root = paths.agent_root(AgentKind::Claude);
+    let mut services = Vec::new();
+    if root == paths.home.join(".claude") {
+        services.push("Claude Code-credentials".to_owned());
+    } else {
+        let mut dirs = vec![root.to_string_lossy().into_owned()];
+        if let Ok(canon) = fs::canonicalize(root) {
+            let c = canon.to_string_lossy().into_owned();
+            if !dirs.contains(&c) {
+                dirs.push(c);
+            }
+        }
+        for dir in dirs {
+            services.push(claude_keychain_service(&dir));
         }
     }
-    for dir in candidates {
-        let service = claude_keychain_service(&dir);
+    for service in services {
         let Ok(out) = QueryChild::output(Command::new("security")
             .args(["find-generic-password", "-s", &service, "-w"]), &[], Instant::now() + Duration::from_secs(10))
         else {
@@ -376,7 +398,7 @@ fn read_claude_keychain_credentials(root: &Path) -> Option<Value> {
     None
 }
 
-#[allow(dead_code)] // Called on macOS and verified by unit tests on all platforms.
+#[cfg(any(test, target_os = "macos"))]
 fn parse_keychain_json(raw: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(raw) {
         return Some(v);
@@ -394,13 +416,13 @@ fn parse_keychain_json(raw: &str) -> Option<Value> {
     None
 }
 
-#[allow(dead_code)] // Called on macOS and verified by unit tests on all platforms.
+#[cfg(any(test, target_os = "macos"))]
 fn claude_keychain_service(config_dir: &str) -> String {
     format!("Claude Code-credentials-{}", sha256_prefix8(config_dir.as_bytes()))
 }
 
 /// First 8 lowercase hex characters of SHA-256 (FIPS 180-4), zero external dependencies.
-#[allow(dead_code)]
+#[cfg(any(test, target_os = "macos"))]
 fn sha256_prefix8(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -476,12 +498,12 @@ fn parse_claude_usage(body: &str) -> Result<Vec<QuotaWindow>, String> {
 // ---------- Codex ----------
 
 fn fetch_codex_live(paths: &Paths, cfg: &Config) -> LiveQuota {
-    let root = paths.codex_root();
+    let root = paths.agent_root(AgentKind::Codex);
     let mut out = LiveQuota { source: default_source(AgentKind::Codex).into(), ..LiveQuota::default() };
 
     let auth_path = root.join("auth.json");
     if !auth_path.exists() {
-        out.status = Some("not signed in (run `frag login codex`)".into());
+        out.status = Some("not signed in (run `codex login`)".into());
         return out;
     }
     if let Ok(s) = fs::read_to_string(&auth_path)
@@ -493,7 +515,7 @@ fn fetch_codex_live(paths: &Paths, cfg: &Config) -> LiveQuota {
 
     let bin = &cfg.agent(AgentKind::Codex).binary;
     let end = Instant::now() + Duration::from_secs(14);
-    let Ok(mut child) = QueryChild::spawn(Command::new(bin).arg("app-server").env("CODEX_HOME", &root), end) else {
+    let Ok(mut child) = QueryChild::spawn(&mut codex_usage_command(bin), end) else {
         out.status = Some(format!("cannot run `{bin}`"));
         return out;
     };
@@ -508,7 +530,7 @@ fn fetch_codex_live(paths: &Paths, cfg: &Config) -> LiveQuota {
     if let Some(err) = msg.get("error").and_then(Value::as_object) {
         let text = err.get("message").and_then(Value::as_str).unwrap_or("error");
         out.status = Some(if text.to_lowercase().contains("auth") {
-            "not signed in (run `frag login codex`)".into()
+            "not signed in (run `codex login`)".into()
         } else {
             text.chars().take(60).collect()
         });
@@ -522,6 +544,12 @@ fn fetch_codex_live(paths: &Paths, cfg: &Config) -> LiveQuota {
     out.reset_credits = credits;
     out.fetched_at_ms = now_ms();
     out
+}
+
+pub(crate) fn codex_usage_command(binary: &str) -> Command {
+    let mut command = Command::new(binary);
+    command.arg("app-server");
+    command
 }
 
 fn codex_quota_reply(child: &mut QueryChild, end: Instant) -> Option<Value> {
@@ -603,32 +631,71 @@ fn parse_codex_rate_limits(result: &Value) -> (Vec<QuotaWindow>, Option<String>,
 
 // ---------- Agy ----------
 
+fn fetch_copilot_live(cfg: &Config) -> LiveQuota {
+    use crate::adapters::copilot::live;
+    let mut out = LiveQuota { source: default_source(AgentKind::Copilot).into(), ..LiveQuota::default() };
+    let asked = tempfile::tempdir().map_err(anyhow::Error::from).and_then(|cwd| live::ask(
+        live::query_command(&cfg.agent(AgentKind::Copilot).binary).current_dir(cwd.path()), "account.getQuota", Instant::now() + Duration::from_secs(18)))
+        .and_then(|(who, quota)| { anyhow::ensure!(quota["quotaSnapshots"].is_object(), live::OTHER); Ok((who, quota)) });
+    match asked {
+        Ok((who, quota)) => {
+            out.account = who["login"].as_str().map(str::to_owned);
+            out.limits = copilot_limits(&quota["quotaSnapshots"]);
+            out.fetched_at_ms = now_ms();
+            if out.limits.is_empty() { out.status = Some("no limits reported".into()); }
+        }
+        Err(error) => out.status = Some(format!("{error:#}").chars().take(120).collect()),
+    }
+    out
+}
+
+/// What the subscription counts for the CLI: requests or credits, each until its reset. Completions belong to editors.
+fn copilot_limits(snapshots: &Value) -> Vec<QuotaWindow> {
+    [("chat", "Chat"), ("premium_interactions", "Premium")].into_iter().filter_map(|(key, label)| {
+        let quota = &snapshots[key];
+        if quota["isUnlimitedEntitlement"] == true || quota["entitlementRequests"].as_f64()? <= 0.0 { return None; }
+        let reset = quota["resetDate"].as_str().and_then(|date| DateTime::parse_from_rfc3339(date).ok().map(|date| date.timestamp_millis())
+            .or_else(|| Some(date.parse::<chrono::NaiveDate>().ok()?.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis())));
+        Some(QuotaWindow { label: label.into(), percent: (1.0 - quota["remainingPercentage"].as_f64()? / 100.0).clamp(0.0, 1.0), resets_at_ms: reset })
+    }).collect()
+}
+
 fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
-    let home = paths.agy_home();
+    let root = paths.agent_root(AgentKind::Agy);
     let mut out = LiveQuota { source: default_source(AgentKind::Agy).into(), ..LiveQuota::default() };
 
-    let token_path = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
-    if !token_path.exists() {
-        out.status = Some("not signed in (run `frag login agy`)".into());
+    // Agy keeps its login in this file or in the keyring of the desktop, and only it knows whether that is valid.
+    let own = root.join("antigravity-cli");
+    if !own.is_dir() {
+        out.status = Some("not signed in (run `agy`)".into());
         return out;
     }
-    out.account = read_agy_email(&token_path);
+    out.account = read_agy_email(&own.join("antigravity-oauth-token"));
 
     let bin = &cfg.agent(AgentKind::Agy).binary;
-    let output = match QueryChild::output(&mut agy_usage_command(bin, &home), &[], Instant::now() + Duration::from_secs(18)) {
+    let output = match QueryChild::output(&mut agy_usage_command(bin), &[], Instant::now() + Duration::from_secs(18)) {
         Ok(output) => output,
         Err(error) => {
-            out.status = Some(if error.kind() == io::ErrorKind::TimedOut { "agy /usage timeout".into() }
+            out.status = Some(if error.kind() == io::ErrorKind::TimedOut { "agy usage timeout".into() }
                 else { format!("cannot run `{bin}`") });
             return out;
         }
     };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        out.status = Some(if msg.is_empty() {
+            format!("agy usage failed ({})", output.status)
+        } else {
+            msg.chars().take(60).collect()
+        });
+        return out;
+    }
 
     let body = String::from_utf8_lossy(&output.stdout);
     match parse_agy_usage(&body) {
-        Ok((limits, unused_weekly)) => {
+        Ok(limits) => {
             out.limits = limits;
-            out.unused_weekly = unused_weekly;
             out.fetched_at_ms = now_ms();
         }
         Err(msg) => out.status = Some(msg),
@@ -636,9 +703,10 @@ fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
     out
 }
 
-fn agy_usage_command(binary: &str, home: &Path) -> Command {
-    let mut command = crate::adapters::agy::command(binary, home);
-    command.args(["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"]);
+pub(crate) fn agy_usage_command(binary: &str) -> Command {
+    let mut command = Command::new(binary);
+    command.arg("usage").env("NO_COLOR", "1");
+    crate::launch::agy_sign_in(&mut command);
     command
 }
 
@@ -654,125 +722,83 @@ fn read_agy_email(token_path: &Path) -> Option<String> {
         .and_then(jwt_email)
 }
 
-fn parse_agy_usage(body: &str) -> Result<(Vec<QuotaWindow>, Vec<QuotaWindow>), String> {
-    let v: Value = serde_json::from_str(body.trim()).map_err(|_| "invalid JSON".to_string())?;
-    let status = v.get("status").and_then(Value::as_str).unwrap_or("");
-    if !status.is_empty() && !status.eq_ignore_ascii_case("SUCCESS") {
-        let err = v
-            .get("error")
-            .or_else(|| v.get("response"))
-            .and_then(Value::as_str)
-            .unwrap_or("agy /usage error");
-        return Err(err.chars().take(60).collect());
+fn parse_agy_usage(body: &str) -> Result<Vec<QuotaWindow>, String> {
+    let mut session: Option<QuotaWindow> = None;
+    let mut weekly: Option<QuotaWindow> = None;
+    let mut gemini_other: Vec<QuotaWindow> = Vec::new();
+    let mut others: Vec<QuotaWindow> = Vec::new();
+
+    for line in body.lines() {
+        let mut cols = line.split('\t');
+        let (Some(group), Some(limit), Some(remaining)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        let rem_str = remaining.trim();
+        let Some(rem_pct) = rem_str
+            .strip_suffix('%')
+            .unwrap_or(rem_str)
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+        else {
+            continue;
+        };
+        let percent = ((100.0 - rem_pct) / 100.0).clamp(0.0, 1.0);
+        let resets_at_ms = cols
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(parse_iso_ms);
+
+        let group = group.trim();
+        let limit = limit.trim();
+        let group_l = group.to_ascii_lowercase();
+        let limit_l = limit.to_ascii_lowercase();
+
+        if group_l.contains("gemini") {
+            if limit_l.contains("five") || limit_l.contains("5h") {
+                session = Some(QuotaWindow { label: "Session (5h)".into(), percent, resets_at_ms });
+            } else if limit_l.contains("week") || limit_l.contains("7d") {
+                weekly = Some(QuotaWindow { label: "Weekly (7d)".into(), percent, resets_at_ms });
+            } else {
+                let label = if limit.is_empty() { "Limit".into() } else { limit.to_owned() };
+                gemini_other.push(QuotaWindow { label, percent, resets_at_ms });
+            }
+        } else {
+            let short = if group_l.contains("claude") || group_l.contains("gpt") {
+                "Claude/GPT"
+            } else if group.is_empty() {
+                "3P"
+            } else {
+                group
+            };
+            let span = if limit_l.contains("week") || limit_l.contains("7d") {
+                "7d"
+            } else if limit_l.contains("five") || limit_l.contains("5h") {
+                "5h"
+            } else {
+                limit
+            };
+            let label = if span.is_empty() { short.to_owned() } else { format!("{short} {span}") };
+            others.push(QuotaWindow { label, percent, resets_at_ms });
+        }
     }
-    let data = v.pointer("/command/data").and_then(Value::as_object).ok_or_else(|| "no quota data".to_string())?;
-
-    let mut groups: Vec<&serde_json::Map<String, Value>> = data
-        .get("groups")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
-        .unwrap_or_default();
-
-    let synth;
-    if groups.is_empty()
-        && let Some(b) = data.get("buckets")
-    {
-        let mut m = serde_json::Map::new();
-        m.insert("displayName".into(), Value::String("Gemini".into()));
-        m.insert("buckets".into(), b.clone());
-        synth = m;
-        groups.push(&synth);
-    }
-
-    let gemini_idx = groups.iter().position(|g| {
-        let n = g.get("displayName").or_else(|| g.get("name")).and_then(Value::as_str).unwrap_or("");
-        n.to_lowercase().contains("gemini")
-    });
 
     let mut limits = Vec::new();
-    if let Some(idx) = gemini_idx {
-        let g = groups[idx];
-        let mut session: Option<QuotaWindow> = None;
-        let mut weekly: Option<QuotaWindow> = None;
-        if let Some(buckets) = g.get("buckets").and_then(Value::as_array) {
-            for b in buckets.iter().filter_map(Value::as_object) {
-                let Some(pct) = agy_bucket_used(b) else { continue };
-                let win = b.get("window").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                let bid = b.get("bucketId").or_else(|| b.get("id")).and_then(Value::as_str).unwrap_or("").to_lowercase();
-                let name = b.get("displayName").or_else(|| b.get("name")).and_then(Value::as_str).unwrap_or("").to_lowercase();
-                let resets_at_ms = agy_bucket_reset_ms(b);
-                if win == "5h" || bid.contains("5h") || name.contains("five") {
-                    session = Some(QuotaWindow { label: "Session (5h)".into(), percent: pct, resets_at_ms });
-                } else if win == "weekly" || bid.contains("weekly") || name.contains("week") {
-                    weekly = Some(QuotaWindow { label: "Weekly (7d)".into(), percent: pct, resets_at_ms });
-                }
-            }
-        }
-        if let Some(s) = session {
-            limits.push(s);
-        }
-        if let Some(w) = weekly {
-            limits.push(w);
-        }
+    if let Some(s) = session {
+        limits.push(s);
     }
+    if let Some(w) = weekly {
+        limits.push(w);
+    }
+    limits.extend(gemini_other);
+    limits.extend(others);
 
-    let mut unused_weekly = Vec::new();
-    for (i, g) in groups.iter().enumerate() {
-        if Some(i) == gemini_idx {
-            continue;
-        }
-        let gname = g.get("displayName").or_else(|| g.get("name")).and_then(Value::as_str).unwrap_or("").trim();
-        let short = if gname.to_lowercase().contains("claude") {
-            "Claude/GPT"
-        } else if gname.is_empty() {
-            "3P"
-        } else {
-            gname
-        };
-        if let Some(buckets) = g.get("buckets").and_then(Value::as_array) {
-            for b in buckets.iter().filter_map(Value::as_object) {
-                let Some(pct) = agy_bucket_used(b) else { continue };
-                let win = b.get("window").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                let span = if win.contains("week") { "7d" } else { "5h" };
-                let target = if pct > 0.0 { &mut limits } else if span == "7d" { &mut unused_weekly } else { continue };
-                target.push(QuotaWindow {
-                    label: format!("{short} {span}"),
-                    percent: pct,
-                    resets_at_ms: agy_bucket_reset_ms(b),
-                });
-            }
-        }
+    if limits.is_empty() {
+        return Err("no quota data".into());
     }
-
-    Ok((limits, unused_weekly))
-}
-
-fn agy_bucket_used(b: &serde_json::Map<String, Value>) -> Option<f64> {
-    if b.get("disabled").and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
-    let rem = b.get("remainingFraction").or_else(|| b.get("remaining_fraction"));
-    if let Some(f) = rem.and_then(as_f64) {
-        return Some((1.0 - f).clamp(0.0, 1.0));
-    }
-    let amt = b.get("remainingAmount").or_else(|| b.get("remaining_amount"));
-    if let Some(v) = amt {
-        if v.as_i64() == Some(0) || v.as_str() == Some("0") {
-            return Some(1.0);
-        }
-        return None;
-    }
-    if agy_bucket_reset_ms(b).is_some() {
-        return Some(1.0);
-    }
-    None
-}
-
-fn agy_bucket_reset_ms(b: &serde_json::Map<String, Value>) -> Option<i64> {
-    b.get("resetTime")
-        .or_else(|| b.get("reset_time"))
-        .and_then(Value::as_str)
-        .and_then(parse_iso_ms)
+    Ok(limits)
 }
 
 // ---------- Helpers ----------
@@ -876,6 +902,13 @@ pub fn format_reset(resets_at_ms: Option<i64>, now: i64, compact: bool) -> Strin
     }
 }
 
+/// The time of a reset within a day, else its day: `18:40`, `Thu`, `Jan 3`. Empty when nobody knows it.
+pub fn format_until(resets_at_ms: Option<i64>, now: i64) -> String {
+    let Some(at) = resets_at_ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single()).map(|at| at.with_timezone(&Local)) else { return String::new() };
+    let hours = (at.timestamp_millis() - now) / 3_600_000;
+    at.format(match hours { ..24 => "%H:%M", 24..144 => "%a", _ => "%b %-d" }).to_string()
+}
+
 /// 7-day sparkline using Unicode eighth-blocks.
 pub fn sparkline(days: &[DayBucket]) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -910,6 +943,8 @@ pub fn fmt_tokens(n: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    include!("test_process.rs");
+
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
@@ -924,17 +959,18 @@ mod tests {
         fn new(expired: bool, action: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let paths = Paths::with_home(dir.path());
-            let root = paths.claude_root();
-            fs::create_dir_all(&root).unwrap();
+            let root = paths.agent_root(AgentKind::Claude);
+            fs::create_dir_all(root).unwrap();
             let expires = if expired { 1 } else { i64::MAX };
             fs::write(root.join(".credentials.json"), json!({
                 "claudeAiOauth": {"accessToken": "mock-old", "expiresAt": expires}
             }).to_string()).unwrap();
 
             let script = dir.path().join("claude-mock");
-            let setup = r#"#!/bin/sh
+            let setup = format!(r#"#!/bin/sh
 set -eu
-test "${FRAG_WORKSPACE-unset}" = unset
+ROOT='{}'
+test "${{FRAG_WORKSPACE-unset}}" = unset
 test "$*" = "-p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --no-session-persistence"
 read -r request
 case "$request" in
@@ -942,8 +978,8 @@ case "$request" in
     *) exit 2 ;;
 esac
 if read -r extra; then exit 2; fi
-printf '%s\n' "$$" >> "$CLAUDE_CONFIG_DIR/renewal-pids"
-"#;
+printf '%s\n' "$$" >> "$ROOT/renewal-pids"
+"#, root.display());
             fs::write(&script, format!("{setup}{action}\n")).unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
             let mut cfg = Config::default();
@@ -956,15 +992,15 @@ printf '%s\n' "$$" >> "$CLAUDE_CONFIG_DIR/renewal-pids"
         }
 
         fn attempts(&self) -> Vec<String> {
-            fs::read_to_string(self.paths.claude_root().join("renewal-pids")).unwrap()
+            fs::read_to_string(self.paths.agent_root(AgentKind::Claude).join("renewal-pids")).unwrap()
                 .lines().map(str::to_owned).collect()
         }
     }
 
     const MOCK_RENEW_CLAUDE: &str = r#"
-printf '%s\n' '{"claudeAiOauth":{"accessToken":"mock-new","expiresAt":9223372036854775807,"subscriptionType":"max"}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+printf '%s\n' '{"claudeAiOauth":{"accessToken":"mock-new","expiresAt":9223372036854775807,"subscriptionType":"max"}}' > "$ROOT/.credentials.json"
 "#;
-    const CLAUDE_EXPIRED_STATUS: Option<&str> = Some("auth expired (run `frag login claude`)");
+    const CLAUDE_EXPIRED_STATUS: Option<&str> = Some("auth expired (run `claude auth login`)");
 
     fn claude_usage_endpoint(
         dir: &Path, requests: &'static [(&'static str, u16)],
@@ -1046,7 +1082,7 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"mock-new","expiresAt":9223372036
             assert!(quota.limits.is_empty());
         }
         assert_eq!(fixture.attempts().len(), 1);
-        fs::write(fixture.paths.claude_root().join(".credentials.json"), json!({
+        fs::write(fixture.paths.agent_root(AgentKind::Claude).join(".credentials.json"), json!({
             "claudeAiOauth": {"accessToken": "mock-other", "expiresAt": 1}
         }).to_string()).unwrap();
         assert_eq!(fixture.fetch(&mut usage, Duration::from_secs(3)).status.as_deref(), CLAUDE_EXPIRED_STATUS);
@@ -1093,7 +1129,7 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"mock-new","expiresAt":9223372036
         assert!(started.elapsed() < Duration::from_secs(5));
         let attempts = fixture.attempts();
         assert_eq!(attempts.len(), 1);
-        crate::query_child::tests::assert_process_stopped(&attempts[0]);
+        assert_process_stopped(&attempts[0]);
     }
 
     #[test]
@@ -1166,28 +1202,34 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"mock-new","expiresAt":9223372036
     }
 
     #[test]
-    fn agy_quota_command_uses_frag_home_and_removes_profile_overrides() {
-        let home = Path::new("/mock/frag/agy");
-        let command = agy_usage_command("agy", home);
-        let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
-        assert_eq!(env[std::ffi::OsStr::new("HOME")], Some(home.as_os_str()));
-        for name in ["ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_EXECUTABLE_DATA_DIR"] {
-            assert_eq!(env.get(std::ffi::OsStr::new(name)), Some(&None));
-        }
+    fn claude_usage_reads_account_email_from_claude_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_paths = Paths::with_home(dir.path());
+        fs::write(dir.path().join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"main@example.invalid"}}"#).unwrap();
+        let mut unused = claude_usage_command("http://unused.invalid/usage");
+        let quota = fetch_claude_live(&default_paths, &Config::default(), &mut unused, Duration::from_secs(1));
+        assert_eq!(quota.account.as_deref(), Some("main@example.invalid"));
+
+        let alt_root = dir.path().join("alt-claude");
+        fs::create_dir_all(&alt_root).unwrap();
+        fs::write(alt_root.join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"work@example.invalid"}}"#).unwrap();
+        let switched_paths = default_paths.with_agent_root(AgentKind::Claude, alt_root);
+        let quota = fetch_claude_live(&switched_paths, &Config::default(), &mut unused, Duration::from_secs(1));
+        assert_eq!(quota.account.as_deref(), Some("work@example.invalid"));
     }
 
     #[test]
     fn agy_usage_drains_both_pipes_before_waiting_for_exit() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(temp.path());
-        let profile = paths.agy_root().join("antigravity-cli");
+        let profile = paths.agent_root(AgentKind::Agy).join("antigravity-cli");
         fs::create_dir_all(&profile).unwrap();
         fs::write(profile.join("antigravity-oauth-token"), r#"{"email":"fixture@example.invalid"}"#).unwrap();
         let script = temp.path().join("agy-mock");
         fs::write(&script, r#"#!/bin/sh
 dd if=/dev/zero bs=1024 count=512 >&2 2>/dev/null
 dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\000' ' '
-echo '{"command":{"data":{"groups":[{"displayName":"Gemini","buckets":[{"window":"5h","remainingFraction":0.5}]}]}}}'
+printf '\nGemini Models\tFive Hour Limit Remaining\t50%%\t2026-12-22T03:54:36Z\n'
 "#).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let mut cfg = Config::default();
@@ -1195,6 +1237,36 @@ echo '{"command":{"data":{"groups":[{"displayName":"Gemini","buckets":[{"window"
         let quota = fetch_agy_live(&paths, &cfg);
         assert_eq!(quota.status, None);
         assert_eq!(quota.limits[0].percent, 0.5);
+        assert_eq!(quota.account.as_deref(), Some("fixture@example.invalid"));
+
+        // The login is in the keyring: no token file, and Agy answers all the same.
+        fs::remove_file(profile.join("antigravity-oauth-token")).unwrap();
+        let quota = fetch_agy_live(&paths, &cfg);
+        assert_eq!((quota.status, quota.account), (None, None));
+        assert_eq!(quota.limits[0].percent, 0.5);
+
+        // Agy was never used here: it is not started.
+        fs::remove_dir_all(&profile).unwrap();
+        let quota = fetch_agy_live(&paths, &cfg);
+        assert_eq!(quota.status.as_deref(), Some("not signed in (run `agy`)"));
+        assert!(quota.limits.is_empty());
+    }
+
+    #[test]
+    fn an_agent_is_signed_out_only_when_it_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("agent");
+        let asked = |agent, said: &str, code: i32, why: &str| {
+            fs::write(&program, format!("#!/bin/sh\necho '{said}' >&2\nexit {code}\n")).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            sign_in(program.to_str().unwrap(), agent, why.into())
+        };
+        for (agent, said) in [(AgentKind::Claude, "{\n  \"loggedIn\": false\n}"), (AgentKind::Codex, "Not logged in"), (AgentKind::Agy, "Error: not signed in; run agy login")] {
+            assert!(signed_out(&asked(agent, said, 1, "HTTP 401")), "{agent:?}");
+            assert_eq!(asked(agent, "Error loading configuration: no such folder", 1, "HTTP 401"), "HTTP 401", "{agent:?}: something else is wrong");
+        }
+        assert_eq!(asked(AgentKind::Claude, "{\"loggedIn\": true}", 0, "not signed in"), "no limits without a subscription");
     }
 
     #[test]
@@ -1211,7 +1283,7 @@ printf '{"id":2,"result":{"helper":%s}}\n' "$!"
         let reply = codex_quota_reply(&mut child, end).unwrap();
         let pid = reply["result"]["helper"].as_u64().unwrap().to_string();
         drop(child);
-        crate::query_child::tests::assert_process_stopped(&pid);
+        assert_process_stopped(&pid);
     }
 
     #[test]
@@ -1237,57 +1309,28 @@ printf '{"id":2,"result":{"helper":%s}}\n' "$!"
     }
 
     #[test]
-    fn reads_windows_pushed_by_running_roles() {
-        use serde_json::json;
-        let window = |label: &str, percent, resets_at_ms| QuotaWindow { label: label.into(), percent, resets_at_ms };
-        let mut codex = json!({"limitId":"codex","primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1796600000},"secondary":null});
-        assert_eq!(pushed_windows(AgentKind::Codex, &codex), [window("Session (5h)", 0.42, Some(1_796_600_000_000))]);
-        codex["limitId"] = "one-model".into();
-        assert!(pushed_windows(AgentKind::Codex, &codex).is_empty());
-        let mut claude = json!({"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.9,"resetsAt":1796600000});
-        assert_eq!(pushed_windows(AgentKind::Claude, &claude), [window("Session (5h)", 0.9, Some(1_796_600_000_000))]);
-        claude["status"] = "allowed".into();
-        claude["utilization"] = 0.01.into();
-        assert!((pushed_windows(AgentKind::Claude, &claude)[0].percent - 0.01).abs() < 1e-9);
-        claude.as_object_mut().unwrap().remove("utilization");
-        assert!(pushed_windows(AgentKind::Claude, &claude).is_empty());
-        assert_eq!(pushed_windows(AgentKind::Claude, &json!({"status":"rejected","rateLimitType":"seven_day"})), [window("Weekly (7d)", 1.0, None)]);
-    }
-
-    #[test]
-    fn parses_agy_usage_payload() {
-        let body = r#"{
-            "status": "SUCCESS",
-            "command": {
-                "data": {
-                    "groups": [
-                        {
-                            "displayName": "Gemini",
-                            "buckets": [
-                                {"window": "5h", "remainingFraction": 0.85, "resetTime": "2026-12-06T23:10:54Z"},
-                                {"window": "weekly", "remainingFraction": 0.97, "resetTime": "2026-12-13T18:10:54Z"}
-                            ]
-                        },
-                        {
-                            "displayName": "Claude/GPT",
-                            "buckets": [
-                                {"window": "weekly", "remainingFraction": 1.0},
-                                {"window": "weekly", "resetTime": "2026-12-09T11:03:00Z"}
-                            ]
-                        }
-                    ]
-                }
-            }
-        }"#;
-        let (limits, unused) = parse_agy_usage(body).unwrap();
-        assert_eq!(unused[0].percent, 0.0);
-        assert_eq!(limits.len(), 3);
+    fn agy_usage_table_parses() {
+        let body = concat!(
+            "Gemini Models\tWeekly Limit Remaining\t97%\t2026-12-27T18:10:54Z\n",
+            "Gemini Models\tFive Hour Limit Remaining\t89%\t2026-12-22T03:54:36Z\n",
+            "Claude and GPT models\tWeekly Limit Remaining\t100%\t\n",
+            "Claude and GPT models\tFive Hour Limit Remaining\t100%\n",
+        );
+        let limits = parse_agy_usage(body).unwrap();
+        assert_eq!(limits.len(), 4);
         assert_eq!(limits[0].label, "Session (5h)");
-        assert!((limits[0].percent - 0.15).abs() < 1e-4);
+        assert!((limits[0].percent - 0.11).abs() < 1e-6);
+        assert_eq!(limits[0].resets_at_ms, parse_iso_ms("2026-12-22T03:54:36Z"));
         assert_eq!(limits[1].label, "Weekly (7d)");
-        assert!((limits[1].percent - 0.03).abs() < 1e-4);
+        assert!((limits[1].percent - 0.03).abs() < 1e-6);
+        assert_eq!(limits[1].resets_at_ms, parse_iso_ms("2026-12-27T18:10:54Z"));
         assert_eq!(limits[2].label, "Claude/GPT 7d");
-        assert!((limits[2].percent - 1.0).abs() < 1e-4);
+        assert!((limits[2].percent - 0.0).abs() < 1e-6);
+        assert_eq!(limits[2].resets_at_ms, None);
+        assert_eq!(limits[3].label, "Claude/GPT 5h");
+        assert!((limits[3].percent - 0.0).abs() < 1e-6);
+        assert_eq!(limits[3].resets_at_ms, None);
+        assert!(parse_agy_usage("").is_err());
     }
 
     #[test]
@@ -1310,10 +1353,10 @@ printf '{"id":2,"result":{"helper":%s}}\n' "$!"
         assert_eq!(sha256_prefix8(b"abc"), "ba7816bf");
         assert_eq!(sha256_prefix8(b""), "e3b0c442");
         assert_eq!(
-            claude_keychain_service("/Users/alice/.local/share/frag/env/claude"),
+            claude_keychain_service("/Users/alice/.claude-work"),
             format!(
                 "Claude Code-credentials-{}",
-                sha256_prefix8(b"/Users/alice/.local/share/frag/env/claude")
+                sha256_prefix8(b"/Users/alice/.claude-work")
             )
         );
         // Hex-encoded JSON payload as emitted by macOS `security -w` when newlines are present.

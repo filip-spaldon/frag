@@ -1,606 +1,455 @@
-use super::{
-    changes::Tracker,
-    config::{RoleConfig, Roles},
-    db::{self, EventInput},
-    model::{Changes, Event, Role, Status, TaskId, TaskStatus},
-};
-use crate::model::{AgentKind, now_ms};
-use crate::store::{Store, new_session_id};
-use crate::workspace::{RemoteSessionRecord, RemoteSessionTurn, TurnTimestamp};
-use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, params};
+//! Read-only team snapshots of a crew (design §8): the dialog the session had before it became a crew, then the
+//! finished turns as the window shows them, with one line per job: role, agent, result, changed files' names and
+//! what frag saw open. Never a role's own words, a command's arguments or output, or a diff.
+
+use super::JobId;
+use super::db::{self, JobState, Kind, State};
+use super::def::COORDINATOR;
+use super::report::{clip, flat};
+use super::view::{Job, Turn, View};
+use crate::launch::PLACEHOLDER_TITLE;
+use crate::model::AgentKind;
+use crate::store::Store;
+use crate::sync::shorten_home;
+use crate::workspace::{self, RemoteSessionTurn, TurnTimestamp};
+use anyhow::{Result, bail};
+use chrono::{DateTime, SecondsFormat};
+use frag_privacy::{Firewall, ScanPolicy};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(crate) const DIFF_LIMIT: usize = 256 * 1024;
-pub(crate) const DIFF_EVENT: &str = "snapshot_diff";
+/// Gets a whole field with its name before anything is cut from it, and gives back what may be used.
+type Clean<'a> = &'a mut dyn FnMut(&str, &str) -> String;
 
-pub(crate) fn clip_diff(diff: &str, limit: usize) -> &str {
-    if diff.len() <= limit { return diff; }
-    // Prefer a whole line. A long first line is cut at a character boundary.
-    let end = diff.as_bytes()[..limit].iter().rposition(|b| *b == b'\n')
-        .map_or_else(|| diff.floor_char_boundary(limit), |index| index + 1);
-    &diff[..end]
+/// Characters of a title made of a message.
+const TITLE: usize = 80;
+
+/// Snapshot format written by the rebuilt crew (format 1 was the pre-rework format with diffs).
+pub const FORMAT: u32 = 2;
+
+/// True for a legacy format-1 crew snapshot from before the rework.
+pub fn is_legacy(crew: &Value) -> bool {
+    crew.get("format").and_then(Value::as_u64) == Some(1)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct Snapshot {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
     pub format: u32,
-    pub status: Status,
-    pub changes: Changes,
+    pub name: String,
+    pub state: State,
     pub roles: Vec<SnapshotRole>,
-    pub tasks: Vec<SnapshotTask>,
-    pub plan: Option<String>,
-    #[serde(default)]
-    pub diffs_included: bool,
-    #[serde(default)]
-    pub diffs_truncated: bool,
+    pub jobs: Vec<SnapshotJob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct SnapshotRole {
-    pub role: Role,
-    pub agent: Option<AgentKind>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRole {
+    pub role: String,
+    pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct SnapshotTask {
-    pub number: i64,
-    pub title: String,
-    pub description: String,
-    pub verification: String,
-    pub status: TaskStatus,
-    pub tries: u32,
-    pub executor_summary: Option<String>,
-    pub tester_verdict: Option<String>,
-    pub reviewer_verdict: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotJob {
+    pub id: JobId,
+    pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff: Option<String>,
+    pub agent: Option<AgentKind>,
+    pub state: JobState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<String>,
 }
 
-impl Snapshot {
-    pub fn from_json(value: &Value) -> Result<Self> {
-        let format = &value["format"];
-        ensure!(format.as_u64() == Some(1),
-            "unsupported crew snapshot format {format}: this frag reads format 1; update frag to read it");
-        let mut snapshot: Self = serde_json::from_value(value.clone()).context("invalid crew snapshot (format 1)")?;
-        ensure!(snapshot.roles.iter().map(|r| r.role).collect::<BTreeSet<_>>().len() == snapshot.roles.len(),
-            "duplicate crew snapshot role");
-        ensure!(snapshot.tasks.iter().all(|t| (1..=i64::from(u32::MAX)).contains(&t.number))
-            && snapshot.tasks.iter().map(|t| t.number).collect::<BTreeSet<_>>().len() == snapshot.tasks.len(),
-            "invalid crew snapshot task numbers");
-        snapshot.cap_diffs();
-        Ok(snapshot)
-    }
+pub struct Built {
+    pub title: String,
+    pub summary: String,
+    pub agent: &'static str,
+    pub turns: Vec<RemoteSessionTurn>,
+    pub crew: Value,
+    pub last_activity: Option<i64>,
+}
 
-    pub fn cap_diffs(&mut self) {
-        let mut remaining = DIFF_LIMIT;
-        for task in &mut self.tasks {
-            let Some(diff) = task.diff.as_mut() else { continue };
-            if diff.len() > remaining {
-                diff.truncate(clip_diff(diff, remaining).len());
-                self.diffs_truncated = true;
-            }
-            remaining -= diff.len();
-            if diff.is_empty() {
-                task.diff = None;
-            }
-        }
+pub struct Scanned {
+    pub title: String,
+    pub summary: String,
+    pub agent: &'static str,
+    pub turns: Vec<RemoteSessionTurn>,
+    pub crew: Value,
+    pub redacted_count: usize,
+    pub stripped_count: usize,
+}
+
+fn ts_iso(ms: i64) -> Option<TurnTimestamp> {
+    (ms > 0)
+        .then(|| DateTime::from_timestamp_millis(ms))
+        .flatten()
+        .map(|dt| TurnTimestamp::Iso(dt.to_rfc3339_opts(SecondsFormat::Secs, true)))
+}
+
+fn role_label(role: &str) -> String {
+    let mut chars = role.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+fn state_word(state: JobState) -> &'static str {
+    match state {
+        JobState::Queued => "queued",
+        JobState::Runs => "works",
+        JobState::Waits => "waits",
+        JobState::Done => "done",
+        JobState::Partial => "partial",
+        JobState::Blocked => "blocked",
+        JobState::Stopped => "stopped",
     }
 }
 
-pub(crate) fn build(store: &Store, sid: &str, include_tools: bool, include_diffs: bool)
-    -> Result<(Snapshot, Vec<RemoteSessionTurn>, Vec<String>)>
-{
-    let db = &store.conn;
-    // Keep chat, plan and task metadata on the same SQLite read snapshot during an active crew.
-    let tx = db.unchecked_transaction()?;
-    let row = db::crew(&tx, sid)?;
-    let tracker: Tracker = serde_json::from_str(&row.tracker)?;
-    let roles = row.roles.into_iter().map(|(role, spec)| SnapshotRole {
-        role,
-        agent: spec.as_ref().map(|r| r.agent),
-        model: spec.as_ref().map(|r| r.model.clone()),
-        effort: spec.map(|r| r.effort),
-    }).collect();
-    let events = db::events(&tx, sid)?;
-    let mut summaries = BTreeMap::new();
-    let mut query = tx.prepare(
-        "SELECT e.task_id, json_extract(i.payload_json, '$.summary') FROM crew_events e
-         JOIN crew_inbox i ON i.id=e.payload_json AND i.session_id=e.session_id
-         WHERE e.session_id=?1 AND e.kind='handoff' AND e.task_id IS NOT NULL
-           AND i.kind='crew_done' AND i.status='handled' ORDER BY e.id")?;
-    for result in query.query_map([sid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))? {
-        let (task, summary) = result?;
-        summaries.insert(task, summary);
-    }
-
-    let mut tasks = Vec::new();
-    for task in db::tasks(&tx, sid)? {
-        let tracker = tracker.task_tracker(task.id);
-        let diff = if include_diffs && tracker.mode != Changes::Off
-            && tracker.tasks.get(&task.id).is_some_and(|change| change.after.is_some())
-        {
-            task_diff(tracker, task.id)?
-        } else {
-            None
-        };
-        tasks.push(SnapshotTask {
-            number: task.ord,
-            title: task.input.title,
-            description: task.input.details_md,
-            verification: task.input.verify_md,
-            status: task.status,
-            tries: task.tries,
-            executor_summary: summaries.remove(&task.id).flatten(),
-            tester_verdict: task.test.as_ref().map(|v| verdict(v, &["result", "evidence", "failures"])),
-            reviewer_verdict: task.review.as_ref().map(|v| verdict(v, &["verdict", "findings"])),
-            diff,
-        });
-    }
-    let plan = events.iter().rev().find(|e| e.kind == "plan").map(|e| {
-        let first = e.payload["first"].as_i64().unwrap_or(1);
-        let last = e.payload["last"].as_i64().unwrap_or(i64::MAX);
-        tasks.iter().filter(|task| (first..=last).contains(&task.number)).map(|task| {
-            format!("{}. {}\n{}\nVerify · {}", task.number, task.title, task.description, task.verification)
-        }).collect::<Vec<_>>().join("\n\n")
-    });
-    let private_turns = db::memory_turns(&tx, sid)?.into_iter().map(|(id, _)| id).collect();
-    let turns = chat_turns(&events, include_tools, private_turns);
-    let roots = tracker.roots.iter().map(|root| root.as_path()).chain(std::iter::once(tracker.cwd.as_path()))
-        .chain(std::iter::once(Path::new(&row.cwd)))
-        .filter(|root| root.is_absolute() && root.parent().is_some())
-        .map(|root| root.to_string_lossy().into_owned()).collect::<Vec<_>>();
-
-    // The Gate 1 scan sees complete strings before the wire diff cap is applied.
-    let snapshot = Snapshot { format: 1, status: row.status.parse()?, changes: row.changes.parse()?,
-        roles, tasks, plan, diffs_included: include_diffs, diffs_truncated: false };
-    Ok((snapshot, turns, roots))
+fn display_path(path: &str, cwd: &Path, home: &str) -> String {
+    let shown = Path::new(path)
+        .strip_prefix(cwd)
+        .ok()
+        .map(|rel| rel.to_string_lossy().into_owned())
+        .filter(|rel| !rel.is_empty())
+        .unwrap_or_else(|| shorten_home(path, home));
+    flat(&shown)
 }
 
-/// Renders a structured verdict as text. Object keys stay with their values (`key: "value"`), so
-/// the Gate 1 scan sees credential context such as `password: "…"`.
-fn verdict(value: &Value, fields: &[&str]) -> String {
-    fn append(value: &Value, key: Option<&str>, lines: &mut Vec<String>) {
-        match value {
-            Value::Null => {}
-            Value::Array(values) => {
-                if let Some(key) = key { lines.push(format!("{key}:")); }
-                values.iter().for_each(|value| append(value, None, lines));
-            }
-            Value::Object(values) => {
-                if let Some(key) = key { lines.push(format!("{key}:")); }
-                values.iter().for_each(|(key, value)| append(value, Some(key), lines));
-            }
-            Value::String(text) if key.is_none() => lines.push(text.clone()),
-            scalar => if let Some(key) = key { lines.push(format!("{key}: {scalar}")); },
-        }
-    }
-    let mut lines = Vec::new();
-    for field in fields {
-        append(&value[field], None, &mut lines);
-    }
-    lines.join("\n")
-}
-
-const CONTINUE_PREFIX: &str = "Continue the earlier session ";
-const CONTINUE_MARKER: &str = "\") as a crew. It has no native resume";
-const TOOL_TURN_LIMIT: usize = 2 * 1024;
-const TOOL_TEXT_LIMIT: usize = 64 * 1024;
-
-/// A crew continued from an older session starts with a goal that names the old session's local
-/// id and carries its history seed (`continue_as_crew`). A snapshot shares only a public line.
-fn public_goal(text: &str, continued: bool) -> Option<String> {
-    let rest = text.strip_prefix(CONTINUE_PREFIX).filter(|rest| rest.contains(CONTINUE_MARKER));
-    if !continued && rest.is_none() {
-        return None;
-    }
-    let title = rest.and_then(|rest| rest.split_once(" (\"")).and_then(|(_, rest)| rest.split_once(CONTINUE_MARKER))
-        .map(|(title, _)| title).filter(|title| !title.contains('\n'));
-    Some(title.map_or_else(|| "Continue an earlier session as a crew.".into(),
-        |title| format!("Continue the earlier session \"{title}\" as a crew.")))
-}
-
-/// The public part of a tool call: its name and the first line of an allowlisted summary. Raw
-/// driver records (JSON items, Codex `changes`) and patches never go into a turn; patches are
-/// shared only through the capped task diffs.
-fn tool_text(event: &Event) -> String {
-    const FIELDS: [&str; 7] = ["command", "description", "file_path", "path", "pattern", "query", "url"];
-    let name = event.payload["name"].as_str().and_then(|name| name.lines().next())
-        .map(str::trim).filter(|name| !name.is_empty()).unwrap_or("tool");
-    let name = &name[..name.floor_char_boundary(128)];
-    let text = event.text.trim_start();
-    let summary = if matches!(name, "fileChange" | "apply_patch" | "patch") {
-        None
-    } else if text.starts_with(['{', '[']) {
-        serde_json::from_str::<Value>(text).ok().and_then(|value| {
-            FIELDS.iter().find_map(|field| value.get(field).and_then(Value::as_str).map(str::to_owned))
-        })
-    } else {
-        Some(text.to_owned())
+fn job_line(job: &SnapshotJob) -> String {
+    let who = match job.agent {
+        Some(agent) => format!("{} ({})", role_label(&job.role), agent.name()),
+        None => role_label(&job.role),
     };
-    let line = summary.as_deref().and_then(|summary| summary.lines().map(str::trim).find(|line| !line.is_empty()))
-        .filter(|line| !["diff --git", "*** Begin Patch", "--- ", "+++ ", "@@", "Index: "]
-            .iter().any(|patch| line.starts_with(patch)));
-    let text = line.map_or_else(|| name.to_owned(), |line| format!("{name}: {line}"));
-    if text.len() <= TOOL_TURN_LIMIT { text } else { format!("{}…", &text[..text.floor_char_boundary(TOOL_TURN_LIMIT - 3)]) }
+    let mut line = format!("- {who}: {}", state_word(job.state));
+    if !job.files.is_empty() {
+        line.push_str(" · files: ");
+        line.push_str(&job.files.join(", "));
+    }
+    if !job.open.is_empty() {
+        line.push_str(" · open: ");
+        line.push_str(&job.open.join("; "));
+    }
+    line
 }
 
-fn chat_turns(events: &[Event], include_tools: bool, mut private: BTreeSet<i64>) -> Vec<RemoteSessionTurn> {
-    let continued = events.iter().any(|event| event.kind == "continued");
-    let mut goal = true;
-    let mut budget = TOOL_TEXT_LIMIT;
-    let mut omitted = 0usize;
-    let mut turns: Vec<RemoteSessionTurn> = Vec::new();
-    for event in events {
-        if event.parent_id.is_some_and(|parent| private.contains(&parent)) {
-            private.insert(event.id);
+fn build_job(view: &View, job: &Job, cwd: &Path, home: &str, clean: Clean) -> SnapshotJob {
+    let agent = view.def.roles.get(&job.job.role).map(|spec| spec.agent);
+    let mut files = Vec::new();
+    for changed in &job.job.seen.facts.changed {
+        let name = display_path(&clean("changed file", &changed.path.to_string_lossy()), cwd, home);
+        if !name.is_empty() && !files.contains(&name) {
+            files.push(name);
         }
-        if private.contains(&event.id) {
-            continue;
+    }
+    let open = job.job.open_facts(&mut |line| clean("failed command", line));
+    SnapshotJob {
+        id: job.job.id,
+        role: job.job.role.clone(),
+        agent,
+        state: job.job.state,
+        files,
+        open,
+    }
+}
+
+/// The title for the team. The window's one comes from the first message as soon as it is sent, and later from what the
+/// agent calls its session; here it is the user's own, the one from before the crew, or the first shared message.
+fn shared_title(store: &Store, sid: &str, before: &str, had_dialog: bool, turns: &[RemoteSessionTurn]) -> Result<String> {
+    let (named, title): (bool, String) = store.conn.query_row("SELECT named, title FROM sessions WHERE id=?1", [sid],
+        |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if named {
+        return Ok(title);
+    }
+    if had_dialog && !["", PLACEHOLDER_TITLE, "untitled"].contains(&before.trim()) {
+        return Ok(before.to_owned());
+    }
+    let first = turns.iter().filter(|turn| turn.role == "user").map(|turn| clip(&flat(&turn.text), TITLE)).find(|text| !text.is_empty());
+    Ok(first.unwrap_or_else(|| PLACEHOLDER_TITLE.into()))
+}
+
+/// When the last thing in these turns happened.
+fn last_activity(view: &View, turns: &[Turn]) -> Option<i64> {
+    let said = turns.iter().flat_map(|turn| turn.messages.iter().map(|message| message.at).chain(turn.events.iter().map(|event| event.at)));
+    let ended = turns.iter().flat_map(|turn| &turn.jobs).filter_map(|job| view.jobs.get(job)?.ended);
+    said.chain(ended).max()
+}
+
+/// Builds the read-only team snapshot of a crew directly from SQLite, before the secret filter.
+pub fn build(store: &Store, sid: &str, home: &Path) -> Result<Built> {
+    build_with(store, sid, home, &mut |_, text| text.to_owned())
+}
+
+fn build_with(store: &Store, sid: &str, home: &Path, clean: Clean) -> Result<Built> {
+    let sess = store.session(sid)?;
+    if sess.status == "trashed" {
+        bail!("session '{}' is in the trash", &sid[..8.min(sid.len())]);
+    }
+    let view = View::open(store, sid)?;
+    let home_str = home.to_string_lossy();
+    let cwd = Path::new(&view.cwd);
+
+    let role_entry = |name: &str, spec: &super::def::RoleDef| SnapshotRole {
+        role: if view.def.solo && name == COORDINATOR { spec.agent.as_str().into() } else { name.to_owned() },
+        agent: spec.agent,
+        model: (!spec.model.is_empty()).then(|| spec.model.clone()),
+        effort: (!spec.effort.is_empty()).then(|| spec.effort.clone()),
+    };
+    let mut roles: Vec<SnapshotRole> = Vec::with_capacity(view.def.roles.len());
+    if let Some(spec) = view.def.roles.get(COORDINATOR) {
+        roles.push(role_entry(COORDINATOR, spec));
+    }
+    for (name, spec) in &view.def.roles {
+        if name == COORDINATOR { continue; }
+        roles.push(role_entry(name, spec));
+    }
+
+    let finished = view.finished();
+    let rests = finished.len() == view.turns.len();
+    let mut snap_jobs: BTreeMap<JobId, SnapshotJob> = BTreeMap::new();
+    for id in finished.iter().flat_map(|turn| &turn.jobs) {
+        if let Some(job) = view.jobs.get(id) { snap_jobs.insert(*id, build_job(&view, job, cwd, &home_str, clean)); }
+    }
+
+    // They come from all turns, also from one that is not over.
+    let coordinator_open: Vec<String> = db::coordinator_seen(&store.conn, sid)?.filter(|_| rests)
+        .map(|seen| seen.coordinator_facts(&mut |line| clean("failed command", line)))
+        .unwrap_or_default();
+
+    let (prefix, before): (String, String) = store.conn.query_row("SELECT before_dialog, before_title FROM crews WHERE session_id=?1", [sid],
+        |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut turns: Vec<RemoteSessionTurn> = serde_json::from_str(&prefix)?;
+    for turn in &mut turns { turn.text = shorten_home(&turn.text, &home_str); }
+    let teammate = crate::teammate::line_of(&store.session_segments(sid)?);
+    let had_dialog = !turns.is_empty() || teammate.is_some();
+    for turn in finished {
+        let user_msgs: Vec<_> = turn
+            .messages
+            .iter()
+            .filter(|m| !m.dropped && !m.text.trim().is_empty())
+            .collect();
+        if !user_msgs.is_empty() {
+            let text = user_msgs
+                .iter()
+                .map(|m| m.text.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            turns.push(RemoteSessionTurn {
+                role: "user".into(),
+                text: shorten_home(&text, &home_str),
+                ts: ts_iso(user_msgs[0].at),
+            });
         }
-        let (role, text) = match event.kind.as_str() {
-            "memory_pass" => ("crew".to_owned(), "Memory pass".to_owned()),
-            "memory_error" => ("crew".to_owned(), "Memory pass ended early".to_owned()),
-            "user" => {
-                let first = std::mem::take(&mut goal);
-                let public = first.then(|| public_goal(&event.text, continued)).flatten();
-                ("user".to_owned(), public.unwrap_or_else(|| event.text.clone()))
-            }
-            "message" => (event.role.map_or_else(|| "crew".to_owned(), |r| r.to_string()), event.text.clone()),
-            "tool_start" if include_tools => {
-                let text = tool_text(event);
-                if text.len() > budget {
-                    omitted += 1;
-                    continue;
+
+        let mut parts: Vec<String> = Vec::new();
+        let mut answer_ts: Option<i64> = None;
+        if let Some(event) = turn.answer() {
+            answer_ts = Some(event.at);
+            let mut body = event.text.trim().to_owned();
+            if event.kind == Kind::Question
+                && let Some(options) = event.payload["options"].as_array()
+            {
+                for opt in options.iter().filter_map(Value::as_str) {
+                    if !body.is_empty() { body.push('\n'); }
+                    body.push_str("· ");
+                    body.push_str(opt);
                 }
-                budget -= text.len();
-                (event.role.map_or_else(|| "tool".to_owned(), |r| format!("tool:{r}")), text)
             }
-            _ => continue,
-        };
-        turns.push(RemoteSessionTurn {
-            role, text, ts: chrono::DateTime::from_timestamp_millis(event.ts)
-                .map(|date| TurnTimestamp::Iso(date.to_rfc3339())),
-        });
-    }
-    if omitted != 0 {
-        turns.push(RemoteSessionTurn { role: "tool".into(),
-            text: format!("[{omitted} more tool rows omitted: tool text limit]"), ts: None });
-    }
-    turns
-}
-
-/// One task's patch for sharing. Files under a tracked root get headers relative to it (cwd
-/// files plain, other roots as `<rootN>/…`), built from decoded paths; files outside every
-/// tracked root are left out and counted.
-fn task_diff(tracker: &Tracker, task: TaskId) -> Result<Option<String>> {
-    use std::fmt::Write as _;
-    let mut text = String::new();
-    let mut outside = 0usize;
-    for file in tracker.stat(task)?.files {
-        let alias = if let Ok(relative) = file.strip_prefix(&tracker.cwd) {
-            Some(relative.display().to_string())
-        } else {
-            tracker.roots.iter().enumerate().filter(|(_, root)| **root != tracker.cwd)
-                .find_map(|(index, root)| file.strip_prefix(root).ok().map(|relative| {
-                    if relative.as_os_str().is_empty() { format!("<root{index}>") }
-                    else { format!("<root{index}>/{}", relative.display()) }
-                }))
-        };
-        let Some(alias) = alias.filter(|alias| !alias.is_empty() && !alias.contains('\n')) else {
-            outside += 1;
-            continue;
-        };
-        text.push_str(&share_headers(&tracker.diff(task, Some(&file))?, &alias));
-    }
-    if outside != 0 {
-        let _ = writeln!(text, "[{outside} file{} outside the tracked roots omitted]", if outside == 1 { "" } else { "s" });
-    }
-    Ok((!text.is_empty()).then_some(text))
-}
-
-/// Replaces every path in a one-file patch's headers with `alias`. Hunk lines stay as they are.
-fn share_headers(diff: &str, alias: &str) -> String {
-    const KEEP: [&str; 5] = ["index ", "new file mode ", "deleted file mode ", "old mode ", "new mode "];
-    let mut out = String::with_capacity(diff.len());
-    let mut hunk = false;
-    for line in diff.split_inclusive('\n') {
-        let body = line.trim_end_matches('\n');
-        if body.starts_with("diff --git ") { hunk = false; }
-        if body.starts_with("@@") { hunk = true; }
-        let header = if body.starts_with("untracked edit (no undo) ") {
-            format!("untracked edit (no undo) {alias}")
-        } else if hunk || KEEP.iter().any(|keep| body.starts_with(keep)) || body == "--- /dev/null" || body == "+++ /dev/null" {
-            out.push_str(line);
-            continue;
-        } else if body.starts_with("diff --git ") {
-            format!("diff --git a/{alias} b/{alias}")
-        } else if body.starts_with("--- ") {
-            format!("--- a/{alias}")
-        } else if body.starts_with("+++ ") {
-            format!("+++ b/{alias}")
-        } else if body.starts_with("Binary files ") {
-            format!("Binary file {alias} differs")
-        } else {
-            // Any other header line (rename, copy, similarity) can name a path.
-            continue;
-        };
-        out.push_str(&header);
-        out.push('\n');
-    }
-    out
-}
-
-pub(crate) fn import(store: &Store, paths: &crate::config::Paths, ws: &str, cwd: &str,
-                     rec: &RemoteSessionRecord, snapshot: Snapshot) -> Result<String> {
-    ensure!(rec.access_mode == "ro", "crew snapshots must be read-only");
-    ensure!(!ws.eq_ignore_ascii_case("personal"), "the workspace name 'personal' is reserved for local sessions");
-    let sid = new_session_id();
-    // An `off` tracker writes nothing on disk, so a failed import leaves no snapshot store behind.
-    let tracker = Tracker::new(Changes::Off, Path::new(cwd), &paths.data_dir, &sid, &[], (0, 0))?;
-    let tx = store.immediate_tx()?;
-    // The validated record replaces the cache in the same transaction as the crew rows.
-    crate::workspace::cache_remote_session_record(store, ws, rec)?;
-    let previous: Option<(String, String, i64)> = tx.query_row(
-        "SELECT id,kind,remote_version FROM sessions
-         WHERE workspace=?1 AND remote_snap_id=?2 AND status<>'trashed' ORDER BY remote_version DESC LIMIT 1",
-        params![ws, rec.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).optional()?;
-    if let Some((id, kind, version)) = &previous {
-        ensure!(kind == "crew", "local session snapshot kind differs from remote crew");
-        if *version >= rec.version {
-            tx.commit()?;
-            return Ok(id.clone());
+            if !body.is_empty() {
+                parts.push(body);
+            }
+        }
+        let mut job_lines = Vec::new();
+        for job_id in &turn.jobs {
+            if let Some(job) = snap_jobs.get(job_id) {
+                job_lines.push(job_line(job));
+                if answer_ts.is_none()
+                    && let Some(vj) = view.jobs.get(job_id)
+                {
+                    answer_ts = vj.ended.or(vj.started);
+                }
+            }
+        }
+        if !job_lines.is_empty() {
+            parts.push(job_lines.join("\n"));
+        }
+        if !parts.is_empty() {
+            turns.push(RemoteSessionTurn {
+                role: "assistant".into(),
+                text: shorten_home(&parts.join("\n\n"), &home_str),
+                ts: answer_ts.and_then(ts_iso),
+            });
         }
     }
 
-    let roles: Roles = snapshot.roles.into_iter().map(|role| (role.role, role.agent.map(|agent| RoleConfig {
-        agent, model: role.model.unwrap_or_default(), effort: role.effort.unwrap_or_default(), subagents: Vec::new(),
-    }))).collect();
-    let now = now_ms();
-    tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named,workspace,
-        share_mode,remote_snap_id,remote_version)
-        VALUES(?1,?2,?3,'frag',?4,?4,'crew',1,?5,'ro',?6,?7)",
-        params![sid, rec.title, cwd, now, ws, rec.id, rec.version])?;
-    tx.execute("INSERT INTO crews(session_id,status,preset,roles_json,approvals,changes_mode,
-        tracked_json,budget_json,runtime_json,created_at,updated_at)
-        VALUES(?1,?2,'snapshot',?3,'read-only',?4,?5,'{}',?6,?7,?7)",
-        params![sid, snapshot.status.to_string(), db::encode(&roles)?, snapshot.changes.to_string(),
-            db::encode(&tracker)?, json!({"started_at":now,"tokens":0}).to_string(), now])?;
-    db::init_roles(&tx, &sid, Path::new(cwd), &roles)?;
-
-    for turn in &rec.turns {
-        // A role label this frag does not know (another client's `assistant`) stays a plain message.
-        let (kind, role) = match turn.role.as_str() {
-            "user" => ("user", None),
-            "crew" => ("message", None),
-            "tool" => ("snapshot_tool", None),
-            role if role.starts_with("tool:") => ("snapshot_tool", role[5..].parse::<Role>().ok()),
-            role => ("message", role.parse::<Role>().ok()),
-        };
-        let id = db::event(&tx, &sid, EventInput {
-            kind, role, task: None, parent: None, text: &turn.text, payload: Value::Null,
-        })?;
-        if let Some(timestamp) = turn.ts.as_ref().and_then(TurnTimestamp::millis) {
-            tx.execute("UPDATE crew_events SET ts=?2 WHERE id=?1", params![id, timestamp])?;
+    if !coordinator_open.is_empty() {
+        let line = format!("Open: {}", coordinator_open.join("; "));
+        if let Some(last) = turns.iter_mut().rev().find(|t| t.role == "assistant") {
+            last.text.push_str("\n\n");
+            last.text.push_str(&line);
+        } else {
+            turns.push(RemoteSessionTurn {
+                role: "assistant".into(),
+                text: line,
+                ts: None,
+            });
         }
     }
-    db::event(&tx, &sid, EventInput {
-        kind: "plan", role: Some(Role::Planner), task: None, parent: None,
-        text: snapshot.plan.as_deref().unwrap_or_default(), payload: json!({"snapshot":true}),
+
+    let title = shorten_home(&shared_title(store, sid, &before, had_dialog, &turns)?, &home_str);
+    let user_turns = turns.iter().filter(|t| t.role == "user").count();
+    let what = if view.def.solo { view.name.clone() } else { format!("crew {}", view.name) };
+    let summary = match teammate {
+        Some(from) => shorten_home(&format!("{from} · {what} ({user_turns} turns)"), &home_str),
+        None => shorten_home(&format!("{what}: {title} ({user_turns} turns)"), &home_str),
+    };
+    let agent = view.def.roles.get(COORDINATOR).map_or("", |spec| spec.agent.as_str());
+    let last_activity = last_activity(&view, finished);
+    let snapshot = Snapshot {
+        format: FORMAT,
+        name: shorten_home(&view.name, &home_str),
+        // Of what is shared: a turn that runs is not.
+        state: if rests { view.state } else { State::Idle },
+        roles,
+        jobs: snap_jobs.into_values().collect(),
+        open: coordinator_open,
+    };
+
+    Ok(Built {
+        title,
+        summary,
+        agent,
+        turns,
+        crew: serde_json::to_value(&snapshot)?,
+        last_activity,
+    })
+}
+
+/// Builds and runs Gate 1 (`Firewall`): first on the whole fields of which only a part is shared, so that a cut cannot
+/// hide a secret from it, then across title, summary, turns and the `crew` JSON object as they go out.
+pub fn scan(
+    store: &Store,
+    fw: &Firewall,
+    sid: &str,
+    home: &Path,
+    redact: bool,
+) -> Result<std::result::Result<Scanned, Vec<String>>> {
+    let policy = if redact { ScanPolicy::Redact } else { ScanPolicy::Strict };
+    let mut blocked = Vec::new();
+    let built = build_with(store, sid, home, &mut |field, text| {
+        let report = fw.scan(text, policy);
+        if report.findings.is_empty() { return text.to_owned(); }
+        if !report.allowed { blocked.extend(report.findings.iter().map(|found| format!("{field}: {}", found.rule))); }
+        report.sanitized
     })?;
-    for task in snapshot.tasks {
-        let test = task.tester_verdict.as_ref().map(|text| json!({"snapshot":text}));
-        let review = task.reviewer_verdict.as_ref().map(|text| json!({"snapshot":text}));
-        tx.execute("INSERT INTO crew_tasks(session_id,ord,title,details_md,verify_md,status,tries,test_json,review_json)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![sid, task.number, task.title,
-                task.description, task.verification, task.status.to_string(), task.tries,
-                test.map(|v| v.to_string()), review.map(|v| v.to_string())])?;
-        let task_id = tx.last_insert_rowid();
-        for (role, text) in [(Role::Executor, task.executor_summary), (Role::Tester, task.tester_verdict),
-            (Role::Reviewer, task.reviewer_verdict)]
-        {
-            if let Some(text) = text {
-                db::event(&tx, &sid, EventInput { kind: "snapshot_result", role: Some(role), task: Some(task_id),
-                    parent: None, text: &text, payload: Value::Null })?;
+    let mut redacted_count = 0usize;
+    let mut stripped_count = 0usize;
+
+    let scanned_turns = match workspace::scan_session_gate1_detailed(fw, &built.title, &built.summary, &built.turns, redact)? {
+        Ok(clean) => {
+            redacted_count += clean.redacted_count;
+            stripped_count += clean.stripped_count;
+            Some(clean)
+        }
+        Err(findings) => {
+            blocked.extend(findings);
+            None
+        }
+    };
+
+    let scanned_crew = frag_privacy::scan_json_strings(&built.crew, "crew", true, &mut |field, text| {
+        let rep = fw.scan(text, policy);
+        stripped_count += rep.stripped.len();
+        redacted_count += rep.findings.len();
+        if !rep.allowed {
+            for f in &rep.findings {
+                if f.masked.is_empty() {
+                    blocked.push(format!("{field}: {} (line {})", f.rule, f.line));
+                } else {
+                    blocked.push(format!("{field}: {} ({}, line {})", f.rule, f.masked, f.line));
+                }
             }
         }
-        if let Some(diff) = task.diff {
-            db::event(&tx, &sid, EventInput { kind: DIFF_EVENT, role: None, task: Some(task_id),
-                parent: None, text: &diff, payload: Value::Null })?;
-        }
+        rep.sanitized
+    });
+
+    if !blocked.is_empty() {
+        return Ok(Err(blocked));
     }
-    if snapshot.diffs_truncated {
-        db::event(&tx, &sid, EventInput { kind: DIFF_EVENT, role: None, task: None,
-            parent: None, text: "[Snapshot diffs truncated at 256 KiB]", payload: Value::Null })?;
-    }
-    if let Some((old, _, _)) = previous {
-        tx.execute("UPDATE sessions SET share_mode='private',remote_snap_id=NULL,status='archived' WHERE id=?1", [old])?;
-    }
-    tx.commit()?;
-    Ok(sid)
+    let clean = scanned_turns.expect("clean when no blocked findings");
+    let crew = scanned_crew.ok_or_else(|| anyhow::anyhow!("crew snapshot keys collided after redaction"))?;
+    Ok(Ok(Scanned {
+        title: clean.title,
+        summary: clean.summary,
+        agent: built.agent,
+        turns: clean.turns,
+        crew,
+        redacted_count,
+        stripped_count,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    fn event(id: i64, kind: &str, text: &str, payload: Value) -> Event {
-        Event { id, ts: 1_700_000_000_000, kind: kind.into(), role: Some(Role::Executor), task_id: Some(1),
-            parent_id: None, text: text.into(), payload }
-    }
-
-    #[test]
-    fn tool_turns_keep_only_the_tool_name_and_a_short_public_summary() {
-        let patch = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+patched-secret-line\n";
-        // Codex: ToolStart carries `string(item["changes"])` (here the patch text itself) and
-        // ToolEnd the whole item; an item with no summary field falls back to `item.to_string()`.
-        let item = json!({"type":"fileChange","id":"call_item_sentinel","status":"completed",
-            "changes":[{"path":"/srv/private/src/lib.rs","kind":{"type":"update"},"diff":patch}]});
-        let fallback = json!({"type":"webSearch","id":"call_search_sentinel","query":"rust floor_char_boundary",
-            "raw":"patched-secret-line"});
-        let events = vec![
-            event(1, "user", "Fix the bug", Value::Null),
-            event(2, "tool_start", patch, json!({"id":"call_item_sentinel","name":"fileChange"})),
-            event(3, "tool_result", &item.to_string(), json!({"id":"call_item_sentinel"})),
-            event(4, "tool_start", &item.to_string(), json!({"id":"call_item_sentinel","name":"fileChange"})),
-            event(5, "tool_start", &fallback.to_string(), json!({"id":"call_search_sentinel","name":"webSearch"})),
-            event(6, "tool_start", &json!({"command":"cargo test\nsecond line","content":"patched-secret-line"}).to_string(),
-                json!({"id":"toolu_1","name":"Bash"})),
-            event(7, "tool_start", patch, json!({"id":"call_2","name":"commandExecution"})),
-            event(8, "tool_start", &format!("cargo {}", "x".repeat(5000)), json!({"id":"call_3","name":"commandExecution"})),
-            event(9, "tool_output", "patched-secret-line", json!({"id":"call_3"})),
-        ];
-        let turns = chat_turns(&events, true, BTreeSet::new());
-        let texts = turns.iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>();
-        assert_eq!(&texts[..6], ["Fix the bug", "fileChange", "fileChange", "webSearch: rust floor_char_boundary",
-            "Bash: cargo test", "commandExecution"], "{texts:?}");
-        assert!(texts[6].starts_with("commandExecution: cargo xxx") && texts[6].len() <= TOOL_TURN_LIMIT + 2);
-        let wire = serde_json::to_string(&turns).unwrap();
-        for private in ["patched-secret-line", "call_item_sentinel", "call_search_sentinel", "/srv/private", "@@", "diff --git"] {
-            assert!(!wire.contains(private), "leaked {private}: {wire}");
-        }
-        assert!(chat_turns(&events, false, BTreeSet::new()).iter().all(|turn| !turn.role.starts_with("tool")));
-
-        // The tool text of a whole snapshot has a ceiling.
-        let many = (0..100).map(|id| event(id, "tool_start", &format!("run {}", "y".repeat(3000)),
-            json!({"name":"commandExecution"}))).collect::<Vec<_>>();
-        let turns = chat_turns(&many, true, BTreeSet::new());
-        assert!(turns.iter().map(|turn| turn.text.len()).sum::<usize>() <= TOOL_TEXT_LIMIT + 64);
-        assert!(turns.last().unwrap().text.contains("more tool rows omitted"), "{:?}", turns.last());
-    }
+    use crate::crew::db::{Entry, Seen};
+    use crate::crew::def::CrewDef;
+    use crate::crew::flow::{Flow, NewJob};
+    use crate::crew::record::Recorder;
+    use crate::crew::report::{FailedCommand, Outcome, Report};
+    use serde_json::json;
 
     #[test]
-    fn a_continued_crew_shares_only_a_public_goal() {
-        let goal = "Continue the earlier session 0123abcd-old-id (\"Fix login\") as a crew. It has no native resume: its \
-            history from frag's database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n\
-            [user] earlier prompt\n[tool] Bash cat ~/.ssh/config\nprivate tool output";
-        let events = vec![event(1, "user", goal, Value::Null),
-            event(2, "continued", "Continues session 0123abcd-old-id", json!({"session":"0123abcd-old-id"})),
-            event(3, "user", "Continue the earlier session plan please", Value::Null)];
-        let turns = chat_turns(&events, false, BTreeSet::new());
-        assert_eq!(turns[0].text, "Continue the earlier session \"Fix login\" as a crew.");
-        assert_eq!(turns[1].text, "Continue the earlier session plan please");
-        // Older crews are found by the goal alone; a `continued` event alone still hides the goal.
-        assert_eq!(chat_turns(&events[..1], false, BTreeSet::new())[0].text, turns[0].text);
-        let odd = [event(1, "user", "Pick up session 0123abcd-old-id", Value::Null), events[1].clone()];
-        assert_eq!(chat_turns(&odd, false, BTreeSet::new())[0].text, "Continue an earlier session as a crew.");
-        let plain = [event(1, "user", "Continue the earlier session work on the parser", Value::Null)];
-        assert_eq!(chat_turns(&plain, false, BTreeSet::new())[0].text, "Continue the earlier session work on the parser");
-    }
+    fn snapshot_redacts_secrets_in_turns_and_crew_and_skips_dropped_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("Secret test", &proj.to_string_lossy(), "frag").unwrap();
+        let def = CrewDef::built_in();
+        let flow = Flow::new(vec![]);
+        let rec = Recorder::open(&proj, &paths, &sid).unwrap();
+        db::create(&store.conn, &sid, "default", &def, &flow, &rec).unwrap();
 
-    #[test]
-    fn structured_verdicts_keep_their_keys() {
-        let test = json!({"result":"fail","evidence":["cargo test"],"failures":[{"name":"login","password":"hunter2-secret","line":3}]});
-        assert_eq!(verdict(&test, &["result", "evidence", "failures"]),
-            "fail\ncargo test\nline: 3\nname: \"login\"\npassword: \"hunter2-secret\"");
-    }
+        let dropped = db::event(&store.conn, &sid, Entry::new(Kind::User, "DROPPED_DRAFT")).unwrap();
+        db::event(&store.conn, &sid, Entry::new(Kind::NotSent, "DROPPED_DRAFT").parent(dropped)).unwrap();
+        let secret = "PRIVATEVALUEabcdefghijklmnopqrst";
+        let u = db::event(&store.conn, &sid, Entry::new(Kind::User, &format!("check {}/a.rs", proj.display()))).unwrap();
+        let start = db::event(&store.conn, &sid, Entry::new(Kind::Turn, "t").role(COORDINATOR).with(json!({"takes": u}))).unwrap();
+        db::event(&store.conn, &sid, Entry::new(Kind::Job, "j").role("executor").job(Some(1))).unwrap();
+        db::add_job(&store.conn, &sid, 1, &NewJob { role: "executor".into(), instruction: "j".into(), files: vec![] }).unwrap();
+        db::set_job(&store.conn, &sid, 1, JobState::Partial).unwrap();
+        let mut seen = Seen::default();
+        seen.facts.failed.push(FailedCommand {
+            line: format!("curl {}{secret}", "a".repeat(280)), exit: 22, tail: "TAIL_NEVER_SENT".into(),
+            cwd: proj.clone(), refused: false, passed_later: None,
+        });
+        db::set_seen(&store.conn, &sid, 1, &seen).unwrap();
+        db::set_report(&store.conn, &sid, 1, &Report {
+            status: Outcome::Partial, did: "DID_NEVER_SENT".into(), not_done: vec!["COPIED_OUTPUT_NOT_DONE".into()], why: "COPIED_OUTPUT_WHY".into(), checks: vec![], waits_for: vec![],
+        }).unwrap();
+        db::event(&store.conn, &sid, Entry::new(Kind::TurnEnd, "").role(COORDINATOR).parent(start)).unwrap();
+        db::event(&store.conn, &sid, Entry::new(Kind::Question, "Retry?").role(COORDINATOR).with(json!({"options": ["yes", "no"]}))).unwrap();
 
-    #[test]
-    fn a_diff_without_a_newline_in_the_budget_is_cut_at_a_char_boundary() {
-        let task = |number, diff: String| SnapshotTask { number, title: "T".into(), description: String::new(),
-            verification: String::new(), status: TaskStatus::Accepted, tries: 1, executor_summary: None,
-            tester_verdict: None, reviewer_verdict: None, diff: Some(diff) };
-        let first = format!("{}\n", "a".repeat(DIFF_LIMIT - 10));
-        let mut snapshot = Snapshot { format: 1, status: Status::Done, changes: Changes::Snapshots, roles: Vec::new(),
-            tasks: vec![task(1, first.clone()), task(2, "é".repeat(100))], plan: None,
-            diffs_included: true, diffs_truncated: false };
-        snapshot.cap_diffs();
-        assert_eq!(snapshot.tasks[0].diff.as_deref(), Some(first.as_str()));
-        let cut = snapshot.tasks[1].diff.as_deref().expect("kept a cut patch");
-        assert_eq!(cut, "é".repeat(4));
-        assert!(snapshot.diffs_truncated);
-    }
-
-    #[test]
-    fn shared_diffs_use_root_aliases_and_leave_out_files_outside_the_roots() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let base = temp.path().canonicalize()?;
-        let cwd = base.join("wörk \"main\" dir");
-        let extra = base.join("other root");
-        fs::create_dir_all(cwd.join("src"))?;
-        fs::create_dir(&extra)?;
-        fs::write(cwd.join("src/lib.rs"), "old\n")?;
-        fs::write(extra.join("notes.txt"), "before\n")?;
-        let outside = base.join("private-project.txt");
-        fs::write(&outside, "outside old\n")?;
-        let mut tracker = Tracker::new(Changes::Snapshots, &cwd, &base.join("data"), "test", std::slice::from_ref(&extra), (50, 5))?;
-        tracker.begin_task(1, "Edit")?;
-        tracker.before_edit(1, &outside)?;
-        fs::write(&outside, "outside new\n")?;
-        fs::write(cwd.join("src/lib.rs"), "new\n")?;
-        fs::write(extra.join("notes.txt"), "after\n")?;
-        tracker.end_task(1, true)?;
-        assert!(tracker.diff(1, None)?.contains('"'), "the fixture root needs git quoting");
-
-        let diff = task_diff(&tracker, 1)?.expect("diff");
-        assert!(diff.contains("diff --git a/src/lib.rs b/src/lib.rs\n") && diff.contains("--- a/src/lib.rs\n")
-            && diff.contains("+++ b/src/lib.rs\n") && diff.contains("+new\n"), "{diff}");
-        assert!(diff.contains("+++ b/<root1>/notes.txt\n") && diff.contains("+after\n"), "{diff}");
-        assert!(diff.ends_with("[1 file outside the tracked roots omitted]\n"), "{diff}");
-        let base = base.to_string_lossy();
-        for private in [base.trim_start_matches('/'), "private-project", "outside new", "wörk", "other root"] {
-            assert!(!diff.contains(private), "leaked {private}: {diff}");
-        }
-        Ok(())
-    }
-
-    fn record(version: i64, turns: Value) -> RemoteSessionRecord {
-        serde_json::from_value(json!({"id":"snap-1","workspace_id":"eng","title":"Shared crew","access_mode":"ro",
-            "version":version,"turns":turns,"updated_at":"2026-12-12T09:00:00Z"})).unwrap()
-    }
-
-    fn snapshot() -> Snapshot {
-        Snapshot::from_json(&json!({"format":1,"status":"done","changes":"off",
-            "roles":[{"role":"executor","agent":"codex","model":"m","effort":"low"}],
-            "tasks":[{"number":1,"title":"Task","description":"","verification":"","status":"accepted","tries":1}],
-            "plan":null})).unwrap()
-    }
-
-    #[test]
-    fn import_keeps_unknown_turn_roles_as_plain_messages() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let paths = crate::config::Paths::with_home(temp.path());
-        paths.ensure()?;
-        let store = Store::open(&paths.db)?;
-        let rec = record(1, json!([{"role":"user","text":"Go"},{"role":"assistant","text":"From another client"},
-            {"role":"tool:bogus","text":"Bash: ls"},{"role":"executor","text":"Done"}]));
-        let sid = import(&store, &paths, "eng", temp.path().to_str().unwrap(), &rec, snapshot())?;
-        let events = db::events(&store.conn, &sid)?;
-        let find = |text: &str| events.iter().find(|event| event.text == text).unwrap();
-        assert_eq!((find("From another client").kind.as_str(), find("From another client").role), ("message", None));
-        assert_eq!((find("Bash: ls").kind.as_str(), find("Bash: ls").role), ("snapshot_tool", None));
-        assert_eq!(find("Done").role, Some(Role::Executor));
-        assert_eq!(store.get_shared_session_cache("snap-1")?.unwrap().version, 1);
-        assert!(import(&store, &paths, "Personal", temp.path().to_str().unwrap(), &rec, snapshot())
-            .unwrap_err().to_string().contains("reserved"));
-        Ok(())
-    }
-
-    #[test]
-    fn a_failed_import_leaves_no_rows_cache_or_snapshot_store() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let paths = crate::config::Paths::with_home(temp.path());
-        paths.ensure()?;
-        let store = Store::open(&paths.db)?;
-        store.conn.execute_batch("CREATE TEMP TRIGGER fail_tasks BEFORE INSERT ON crew_tasks
-            BEGIN SELECT RAISE(ABORT, 'task insert failed'); END;")?;
-        let sessions = |store: &Store| -> Result<i64> {
-            Ok(store.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?)
-        };
-        let before = sessions(&store)?;
-        let error = import(&store, &paths, "eng", temp.path().to_str().unwrap(), &record(1, json!([])), snapshot());
-        assert!(format!("{:#}", error.unwrap_err()).contains("task insert failed"));
-        assert_eq!(sessions(&store)?, before);
-        assert_eq!(store.conn.query_row("SELECT COUNT(*) FROM crews", [], |r| r.get::<_, i64>(0))?, 0);
-        assert!(store.get_shared_session_cache("snap-1")?.is_none());
-        assert!(!paths.data_dir.join("snapshots").exists());
-        Ok(())
+        let fw = Firewall::new(frag_privacy::ScanOptions { extra_patterns: vec![frag_privacy::CustomRule { name: "test_value".into(), pattern: secret.into() }], ..Default::default() });
+        // Strict mode blocks because the failed command line contains a token.
+        assert!(scan(&store, &fw, &sid, dir.path(), false).unwrap().is_err());
+        // Redact mode cleans both turns and crew JSON, shortens home, keeps Question options, omits dropped/did/tail.
+        let clean = scan(&store, &fw, &sid, dir.path(), true).unwrap().unwrap();
+        let all = format!("{:?} {}", clean.turns, clean.crew);
+        assert!(!all.contains("PRIVATEVALUE"), "secret leaked: {all}");
+        assert!(!all.contains("COPIED_OUTPUT") && all.contains("1 open point") && all.contains("curl"));
+        assert!(!all.contains("DROPPED_DRAFT") && !all.contains("TAIL_NEVER_SENT") && !all.contains("DID_NEVER_SENT"));
+        assert!(clean.turns[0].text.contains("~/proj/a.rs"));
+        assert!(clean.turns[1].text.contains("Retry?") && clean.turns[1].text.contains("· yes"));
+        assert!(!is_legacy(&clean.crew));
+        assert!(is_legacy(&json!({"format": 1})));
     }
 }

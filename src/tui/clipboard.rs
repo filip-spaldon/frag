@@ -11,16 +11,23 @@ type Output = Result<(usize, Option<String>), &'static str>;
 #[derive(Default)]
 pub(super) struct Clipboard {
     running: Option<JoinHandle<Output>>,
-    next: Option<String>,
+    next: Option<(String, Option<&'static str>)>,
+    /// What to say once the running copy is done, instead of its length.
+    said: Option<&'static str>,
     status: Option<(String, Instant)>,
 }
 
 impl Clipboard {
-    pub fn copy(&mut self, text: String) {
+    pub fn copy(&mut self, text: String) { self.start(text, None); }
+
+    pub fn copy_saying(&mut self, text: String, said: &'static str) { self.start(text, Some(said)); }
+
+    fn start(&mut self, text: String, said: Option<&'static str>) {
         if self.running.is_some() {
-            self.next = Some(text);
+            self.next = Some((text, said));
             return;
         }
+        self.said = said;
         let worker = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
             let text = clean(&text);
             let result = if text.is_empty() { Err("Nothing to copy") }
@@ -47,13 +54,14 @@ impl Clipboard {
     fn complete(&mut self) {
         let Some(worker) = self.running.take() else { return };
         let result = worker.join().unwrap_or(Err("Clipboard worker stopped"));
-        if let Some(text) = self.next.take() { return self.copy(text); }
+        if let Some((text, said)) = self.next.take() { return self.start(text, said); }
+        let said = self.said.take();
         let status = result.and_then(|(count, osc)| {
             if let Some(sequence) = osc {
                 let mut out = io::stdout().lock();
                 out.write_all(sequence.as_bytes()).and_then(|_| out.flush()).map_err(|_| "Terminal clipboard write failed")?;
             }
-            Ok(format!("Copied {count} characters"))
+            Ok(said.map_or_else(|| format!("Copied {count} characters"), str::to_owned))
         }).unwrap_or_else(String::from);
         self.notice(status);
     }
@@ -158,9 +166,25 @@ fn route(deadline: Instant) -> Route {
     else { Route::Blocked }
 }
 
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        text.push(ALPHABET[(a >> 2) as usize] as char);
+        text.push(ALPHABET[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        text.push(if chunk.len() > 1 { ALPHABET[(((b & 15) << 2) | (c >> 6)) as usize] as char } else { '=' });
+        text.push(if chunk.len() > 2 { ALPHABET[(c & 63) as usize] as char } else { '=' });
+    }
+    text
+}
+
+
 fn osc(text: &str, route: Route) -> Result<String, &'static str> {
     if text.len() > 48 * 1024 { return Err("Selection too large for OSC 52 (48 KiB)"); }
-    let payload = crate::crew::images::base64(text.as_bytes());
+    let payload = base64(text.as_bytes());
     match route {
         Route::Direct => Ok(format!("\x1b]52;c;{payload}\x07")),
         Route::Pass => Ok(format!("\x1bPtmux;\x1b\x1b]52;c;{payload}\x07\x1b\\")),

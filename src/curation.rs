@@ -19,7 +19,7 @@ const SETTINGS_COMMANDS: &[&str] = &[
 ];
 
 /// Tools that only plan or load instructions. Calling them is not work.
-const PLANNING_TOOLS: &[&str] = &["Skill", "skill", "ToolSearch", "TaskCreate", "TaskUpdate", "ExitPlanMode", "update_plan"];
+const PLANNING_TOOLS: &[&str] = &["Skill", "skill", "ToolSearch", "TaskCreate", "TaskUpdate", "ExitPlanMode", "update_plan", "report_intent", "tool_search_tool"];
 
 static SMOKE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(reply|respond|answer)\s+with\s+(exactly|just)\b").expect("valid regex"));
@@ -73,9 +73,9 @@ pub fn reason(f: &Facts) -> Option<&'static str> {
         return Some("subagent");
     }
     let requests: Vec<&str> = f.users.iter().filter_map(|u| request(u)).collect();
-    // `codex exec`, and `claude -p` with one prompt. IDE plugins also start Claude as `sdk-cli`,
+    // `codex exec`, `agy -p`, and `claude -p` with one prompt. IDE plugins also start Claude as `sdk-cli`,
     // but their sessions have many prompts.
-    if f.source == Some("exec") || (f.source == Some("sdk-cli") && requests.len() <= 1) {
+    if matches!(f.source, Some("exec" | "print")) || (f.source == Some("sdk-cli") && requests.len() <= 1) {
         return Some("one-shot");
     }
     if requests.is_empty() {
@@ -159,6 +159,7 @@ mod tests {
         let sub = "You are a subagent spawned by another session.\nImplement X.";
         assert_eq!(reason(&facts(Some("sdk-ts"), &[sub], &["Bash"], &[LONG])), Some("subagent"));
         assert_eq!(reason(&facts(Some("exec"), &["do it"], &["exec_command"], &[LONG])), Some("one-shot"));
+        assert_eq!(reason(&facts(Some("print"), &["review it", "again"], &[], &[LONG])), Some("one-shot"));
         assert_eq!(reason(&facts(Some("sdk-cli"), &["What is the capital?"], &[], &["Bratislava"])), Some("one-shot"));
         // IDE plugin session: sdk-cli with several prompts stays visible.
         assert_eq!(reason(&facts(Some("sdk-cli"), &["fix a", "now b"], &["Edit"], &[LONG])), None);

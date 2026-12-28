@@ -154,7 +154,7 @@ fn a_crew_without_its_agent_says_so_and_stays() {
     for args in [&["crew", "answer", id, "7", "once"][..], &["crew", "say", id, "more"], &["crew", "new", "x"], &["crew", "stop", id],
         &["setup"], &["rm", id], &["reopen", id], &["workspace", "rm", "eng"], &["workspace", "join", "https://x", "--workspace", "eng"], &[]] {
         let out = as_role(args);
-        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("a role of a crew cannot run"), "{args:?}: {out:?}");
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("an agent that works in frag cannot run"), "{args:?}: {out:?}");
     }
     crew(&["stop", id]);
     let out = frag_cmd(root.path()).args(["crew", "answer", id, "7", "once"]).output().unwrap();

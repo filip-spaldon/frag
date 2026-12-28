@@ -496,7 +496,7 @@ fn role_may(command: &str) -> Result<()> {
         return Ok(());
     }
     let shown = format!("frag {command}");
-    bail!("a role of a crew cannot run `{}`: only the user can, in a terminal of their own", shown.trim_end())
+    bail!("an agent that works in frag cannot run `{}`: only the user can, in a terminal of their own", shown.trim_end())
 }
 
 pub fn run() -> Result<()> {

@@ -287,3 +287,37 @@ pub(super) fn facts(events: &mut std::collections::VecDeque<DriverEvent>) -> Vec
         _ => return None,
     })).collect()
 }
+
+/// The second group loses its first process by a `SIGTERM`, and what is left of it does not listen to one.
+#[test]
+fn what_the_agent_left_running_ends_with_it() -> anyhow::Result<()> {
+    for shells in [true, false] {
+        let mut command = Command::new("python3");
+        command.args(["-c", r#"
+import json, subprocess, sys
+deaf = "sh -c \"trap '' TERM; echo ready; sleep 30; sleep 30\" & wait"
+started = [subprocess.Popen(["sh", "-c", line], stdout=subprocess.PIPE, start_new_session=True) for line in ["echo ready; exec sleep 30", deaf]]
+for one in started: one.stdout.readline()
+print(json.dumps(dict(groups=[one.pid for one in started])), flush=True)
+sys.stdin.read()
+"#]);
+        let mut child = process::JsonChild::spawn(&mut command)?;
+        child.shells = shells;
+        let Some(process::Item::Json(told)) = child.read_until(Instant::now() + Duration::from_secs(10)) else { panic!("no groups") };
+        let groups: Vec<i32> = serde_json::from_value(told["groups"].clone())?;
+        // SAFETY: signals to groups this test has started, 0 only asks.
+        let runs = |group: &i32| unsafe { libc::kill(-group, 0) == 0 };
+        assert!(groups.iter().all(runs));
+        child.shutdown()?;
+        if !shells {
+            assert!(groups.iter().all(runs), "the test shows nothing");
+            for group in &groups { unsafe { libc::kill(-group, libc::SIGKILL); } }
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        while groups.iter().any(runs) {
+            assert!(Instant::now() < end, "{shells}: {groups:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}

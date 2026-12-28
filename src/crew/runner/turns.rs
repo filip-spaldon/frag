@@ -655,7 +655,7 @@ impl Runner {
         self.after_commit(move |this| {
             let tasks: Vec<_> = this.running_tasks().into_iter().filter(|task| task.0 == role).collect();
             let mut left = this.stop_tasks(&tasks, end.unwrap_or_else(|| Instant::now() + STOP_LIMIT));
-            // Nothing that these two run outlives their process.
+            // Nothing that these two run outlives their process: frag ends what Copilot leaves behind.
             if this.roles.get(&role).and_then(|live| live.process.as_ref()).is_some_and(|process| matches!(process.agent, AgentKind::Agy | AgentKind::Copilot)) { left.clear(); }
             let live = this.live(&role);
             live.restart = false;

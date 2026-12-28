@@ -25,7 +25,7 @@ const CANCELLED: &str = "Info: Operation cancelled by user";
 const TOOL_SEARCH: &str = "tool_search_tool";
 /// How long it may take to go on with what was added when it had just finished.
 const GOES_ON: Duration = Duration::from_secs(10);
-const NO_STOP: &str = "Copilot stops a command that it left running only with its own process";
+const NO_STOP: &str = "Copilot has no way to stop a command that it left running. Stop all with their tasks to end it";
 
 struct Permission {
     raw_id: Value,
@@ -109,6 +109,7 @@ pub(super) struct CopilotDriver {
 impl CopilotDriver {
     pub fn launch(mut command: Command, role: &RoleStart<'_>, servers: RoleServers, paths: &Paths) -> Result<Self> {
         let mut rpc = Rpc::spawn(&mut command, true)?;
+        rpc.child.shells = true;
         let init = rpc.call("initialize", json!({
             "protocolVersion":1,
             "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false}, "terminal":false, "_meta":{OWN:{"interactive":true, "events":EVENTS}}},

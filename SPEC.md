@@ -1533,7 +1533,7 @@ The flow (`src/crew/flow.rs`) runs one item at a time:
   process group. A task that may still run is an open item. A pause ends the turns but stops no task: the
   processes with tasks stay, a line in the log names the tasks, and a role that was interrupted goes on after
   its tasks have ended.
-- A Copilot command in the background outlives the turn, and its end wakes Copilot. Nothing but the end of the process stops one: `/stop` with the tasks closes that process, and the session goes on in a new one.
+- A Copilot command in the background outlives the turn, and its end wakes Copilot. Its protocol cannot stop one, and one that Copilot detached goes on also without Copilot. So before frag closes the process, it ends the process groups of all that runs below it (`host::groups_below`): `/stop` with the tasks closes that process, and the session goes on in a new one.
 - An Antigravity command stays inside the running turn. Its job remains working and stopping the task
   cancels the turn. `--leave-tasks` is refused while one runs, and a pause ends it. Antigravity roles are told to stop their
   programs before finishing.

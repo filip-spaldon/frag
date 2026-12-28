@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
@@ -123,6 +124,8 @@ pub(super) struct JsonChild {
     deadline_drained: bool,
     closing: Option<Instant>,
     fault: Option<String>,
+    /// The agent's commands run in process groups of their own, which its end leaves running.
+    pub shells: bool,
 }
 
 impl JsonChild {
@@ -134,7 +137,7 @@ impl JsonChild {
         let process = Self {
             stdin: child.stdin.take(), stdout: child.stdout.take(), stderr: child.stderr.take(),
             child: Some(child), line: Vec::new(), checked: 0, partial_since: None, errors: Vec::new(),
-            deadline: None, deadline_drained: false, closing: None, fault: None,
+            deadline: None, deadline_drained: false, closing: None, fault: None, shells: false,
         };
         for fd in [pipe_fd(&process.stdin), pipe_fd(&process.stdout), pipe_fd(&process.stderr)] {
             // SAFETY: fd is an owned local pipe endpoint.
@@ -152,6 +155,7 @@ impl JsonChild {
 
     pub fn fail(&mut self, error: String) {
         self.fault.get_or_insert(error);
+        self.end_shells(Duration::ZERO);
         self.signal(libc::SIGKILL);
         self.stdout = None;
         self.line.clear();
@@ -161,6 +165,28 @@ impl JsonChild {
         self.deadline = None;
         self.deadline_drained = false;
         self.closing = Some(Instant::now());
+    }
+
+    /// Has to come before the end of the agent: only its living process tells which ones are its own.
+    fn end_shells(&self, grace: Duration) {
+        let Some(child) = self.child.as_ref().filter(|_| self.shells) else { return };
+        let end = |groups: &BTreeSet<i32>, signal| for group in groups {
+            // SAFETY: a negative PID targets a process group.
+            unsafe { libc::kill(-group, signal); }
+        };
+        let below = || BTreeSet::from_iter(crate::host::groups_below(child.id() as i32));
+        let until = Instant::now() + grace;
+        let mut asked = BTreeSet::new();
+        while Instant::now() < until {
+            let groups = below();
+            end(&groups.difference(&asked).copied().collect(), libc::SIGTERM);
+            if groups.is_empty() { break; }
+            asked.extend(groups);
+            std::thread::sleep(PIPE_SLICE);
+        }
+        // One that was asked may have lost its first process, and with it the way to the agent.
+        asked.extend(below());
+        end(&asked, libc::SIGKILL);
     }
 
     pub fn signal(&self, signal: libc::c_int) {
@@ -335,11 +361,13 @@ impl JsonChild {
     }
 
     fn reap(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.end_shells(Duration::ZERO);
         self.signal(libc::SIGKILL);
         self.child.take().ok_or(ErrorKind::NotFound)?.wait()
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
+        self.end_shells(CLOSE_GRACE);
         self.stdin = None;
         let end = Instant::now() + CLOSE_GRACE;
         while let Some(child) = &self.child {

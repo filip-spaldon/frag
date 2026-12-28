@@ -159,13 +159,13 @@ impl Program {
 }
 
 #[cfg(target_os = "linux")]
-fn process_ids() -> Vec<i32> {
+pub(super) fn process_ids() -> Vec<i32> {
     std::fs::read_dir("/proc").into_iter().flatten().flatten()
         .filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect()
 }
 
 #[cfg(target_os = "macos")]
-fn process_ids() -> Vec<i32> {
+pub(super) fn process_ids() -> Vec<i32> {
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     let mut pids = vec![0i32; count.max(0) as usize + 64];
     let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), std::mem::size_of_val(pids.as_slice()) as i32) };

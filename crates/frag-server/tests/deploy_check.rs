@@ -112,7 +112,8 @@ fn deploy_scripts_exist_and_validate_arguments() {
 #[test]
 fn healthcheck_flag_probes_live_server_and_fails_when_down() {
     let bin = Path::new(env!("CARGO_BIN_EXE_frag-server"));
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Not one the system gives to connections: the one that waits for the server below could get that port itself.
+    let port = (20_000..30_000).skip(std::process::id() as usize % 9_000).find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok()).unwrap();
     let bind = format!("127.0.0.1:{port}");
 
     let server = RunningServer(

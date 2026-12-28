@@ -757,6 +757,28 @@ mod tests {
     }
 
     #[test]
+    fn a_copilot_session_is_never_deleted_natively() {
+        use crate::model::SegmentMeta;
+        use crate::store::SegmentUpsert;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let folder = paths.agent_root(AgentKind::Copilot).join("session-state/s");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("events.jsonl");
+        fs::write(&file, "x").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Copilot, native_id: "n1", transcript_path: &path, cwd: "/w", meta: &SegmentMeta::default() }).unwrap();
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+        let shown = native_files(&store, &sid).unwrap();
+        assert!(native_warning(&paths, &Config::default(), &sid, &shown).last().unwrap().contains("Only frag-only trash"));
+        let err = trash_native(&store, &paths, &sid, &shown, || Ok(Vec::new())).unwrap_err();
+        assert!(err.to_string().starts_with("Copilot keeps a session in a folder"), "{err}");
+        assert!(file.exists() && store.session(&sid).unwrap().status == "active");
+    }
+
+    #[test]
     fn a_session_locked_after_confirmation_cannot_be_trashed() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());

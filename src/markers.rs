@@ -370,6 +370,20 @@ fn command_of(args: &Value) -> Option<String> {
     None
 }
 
+/// `input`: the call's arguments, a string for a custom tool.
+pub fn copilot_marker(name: &str, input: &Value) -> String {
+    if let Some(text) = input.as_str() {
+        return codex_marker(name, text);
+    }
+    let arg = ["command", "path", "pattern", "query", "url", "description"].iter().find_map(|key| s(input, key))
+        .or_else(|| input.as_object()?.iter().filter(|(key, _)| !frag_privacy::is_credential_key(key))
+            .find_map(|(_, v)| v.as_str().filter(|v| !v.is_empty())));
+    match arg {
+        Some(arg) => finish(&format!("{name} {}", first_line(arg))),
+        None => finish(name),
+    }
+}
+
 /// `input` is the raw call input: JSON text for function calls, plain text for custom tools.
 pub fn codex_marker(name: &str, input: &str) -> String {
     match name {

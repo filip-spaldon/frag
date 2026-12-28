@@ -227,7 +227,8 @@ thread again updates the answer.
 
 - **Sign-in** is Copilot's own (`copilot login`). frag never reads, copies or keeps its token; what it wants to know it asks `copilot`.
 - **Transcripts**: one folder for each session, `session-state/<uuid>/`, with `events.jsonl` (one event a line: `type`, `data`, `id`, `timestamp`) and `workspace.yaml` with
-  the name the user gave it. The text of a request is `user.message` → `content`; `transformedContent` is what Copilot made of it. Events with an `agentId` belong to a subagent.
+  the name the user gave it. The text of a request is `user.message` → `content`; `transformedContent` is what Copilot made of it. Events with an `agentId` belong to a subagent. It goes on in the same file, also after `/compact`.
+  `copilot -p` leaves no sign in it, so such a run is hidden only by what it says (§13).
 - **Questions about itself**: `copilot --headless --stdio`, JSON-RPC in frames with `Content-Length` (`connect`, `auth.getStatus`, then `models.list` or `account.getQuota`). No model
   runs. An answer frag does not know fails with the words that frag or Copilot needs an update.
 - **Models** are those the subscription allows, and before them `auto`: Copilot chooses. A subscription may allow nothing else. Which one it chose Copilot tells while it works; a crew says it once for each role.

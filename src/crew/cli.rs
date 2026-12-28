@@ -83,7 +83,7 @@ pub enum SoloCmd {
     New {
         /// What it should do first
         message: Option<String>,
-        /// The agent: claude, codex or agy
+        /// The agent: claude, codex, agy or copilot
         #[arg(long, value_parser = agent)]
         agent: Option<AgentKind>,
         /// Go on with an ordinary session in Solo
@@ -129,7 +129,7 @@ pub enum SoloCmd {
 }
 
 fn agent(name: &str) -> Result<AgentKind, String> {
-    AgentKind::parse(&name.to_lowercase()).ok_or_else(|| format!("unknown agent '{name}': claude, codex or agy"))
+    AgentKind::parse(&name.to_lowercase()).ok_or_else(|| format!("unknown agent '{name}': claude, codex, agy or copilot"))
 }
 
 #[derive(Clone, Copy, ValueEnum)]

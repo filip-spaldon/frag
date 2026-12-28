@@ -19,7 +19,7 @@ const SETTINGS_COMMANDS: &[&str] = &[
 ];
 
 /// Tools that only plan or load instructions. Calling them is not work.
-const PLANNING_TOOLS: &[&str] = &["Skill", "skill", "ToolSearch", "TaskCreate", "TaskUpdate", "ExitPlanMode", "update_plan"];
+const PLANNING_TOOLS: &[&str] = &["Skill", "skill", "ToolSearch", "TaskCreate", "TaskUpdate", "ExitPlanMode", "update_plan", "report_intent", "tool_search_tool"];
 
 static SMOKE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(reply|respond|answer)\s+with\s+(exactly|just)\b").expect("valid regex"));

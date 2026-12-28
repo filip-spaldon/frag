@@ -119,7 +119,7 @@ pub fn claim(store: &Store, agent: AgentKind, native: &str, cwd: &Path, started:
     let mut query = store.conn.prepare(
         "SELECT id, native_id, cwd, before FROM private_starts
          WHERE agent=?1
-           AND (native_id=?2 OR ((native_id IS NULL OR agent='claude') AND started_at<=?3 AND (ended_at IS NULL OR ended_at>?4)))
+           AND (native_id=?2 OR ((native_id IS NULL OR agent IN ('claude','copilot')) AND started_at<=?3 AND (ended_at IS NULL OR ended_at>?4)))
          ORDER BY native_id IS NULL, id")?;
     let mut rows = query.query(params![agent.as_str(), native, started + CLOCK_SLACK_MS, started])?;
     let here = real(cwd);
@@ -130,13 +130,15 @@ pub fn claim(store: &Store, agent: AgentKind, native: &str, cwd: &Path, started:
         // Agy may name the repository instead of a folder in it.
         let folder = real(Path::new(&row.get::<_, String>(2)?));
         let before: Vec<String> = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        let same_folder = if agent == AgentKind::Claude {
+        // Both take the id frag chose, and go to another one on their own (`/clear`).
+        let known_at_start = matches!(agent, AgentKind::Claude | AgentKind::Copilot);
+        let same_folder = if known_at_start {
             here == folder
         } else {
             here.starts_with(&folder) || folder.starts_with(&here)
         };
         if same_folder && !before.iter().any(|id| id == native) {
-            return Ok(Some(if agent == AgentKind::Claude { Claim::Is } else { Claim::MayBe(row.get(0)?) }));
+            return Ok(Some(if known_at_start { Claim::Is } else { Claim::MayBe(row.get(0)?) }));
         }
     }
     Ok(None)
@@ -289,21 +291,22 @@ mod tests {
     use crate::store::SegmentUpsert;
 
     #[test]
-    fn claude_clear_stays_private_for_the_run() {
-        let store = Store::open_in_memory().unwrap();
-        let cwd = Path::new("/app");
-        let agent = AgentKind::Claude;
-        let wish = record(&store, agent, Some("initial"), cwd, &["earlier".into()], 1000).unwrap();
-        runs(&store, wish, "run").unwrap();
-        let claim_at = |native, dir, at| claim(&store, agent, native, dir, at).unwrap();
-        assert_eq!(claim_at("initial", cwd, 1000), Some(Claim::Is));
-        assert_eq!(claim_at("cleared", cwd, 1100), Some(Claim::Is));
-        assert_eq!(claim_at("earlier", cwd, 1100), None);
-        assert_eq!(claim_at("elsewhere", Path::new("/app/other"), 1100), None);
-        ended(&store, "run", 1200).unwrap();
-        assert_eq!(claim_at("initial", cwd, 1200), Some(Claim::Is));
-        assert_eq!(claim_at("late-indexed", cwd, 1150), Some(Claim::Is));
-        assert_eq!(claim_at("later", cwd, 1300), None);
+    fn a_cleared_session_stays_private_for_the_run() {
+        for agent in [AgentKind::Claude, AgentKind::Copilot] {
+            let store = Store::open_in_memory().unwrap();
+            let cwd = Path::new("/app");
+            let wish = record(&store, agent, Some("initial"), cwd, &["earlier".into()], 1000).unwrap();
+            runs(&store, wish, "run").unwrap();
+            let claim_at = |native, dir, at| claim(&store, agent, native, dir, at).unwrap();
+            assert_eq!(claim_at("initial", cwd, 1000), Some(Claim::Is));
+            assert_eq!(claim_at("cleared", cwd, 1100), Some(Claim::Is));
+            assert_eq!(claim_at("earlier", cwd, 1100), None);
+            assert_eq!(claim_at("elsewhere", Path::new("/app/other"), 1100), None);
+            ended(&store, "run", 1200).unwrap();
+            assert_eq!(claim_at("initial", cwd, 1200), Some(Claim::Is));
+            assert_eq!(claim_at("late-indexed", cwd, 1150), Some(Claim::Is));
+            assert_eq!(claim_at("later", cwd, 1300), None);
+        }
     }
 
     /// A private session of `agent` in a team's folder, as the first index run leaves it.

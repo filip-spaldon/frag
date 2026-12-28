@@ -145,7 +145,7 @@ pub fn own_rules(paths: &Paths) -> Vec<(AgentKind, bool, String)> {
 
 fn version(bin: &str) -> String {
     match crate::query_child::QueryChild::output(Command::new(bin).arg("--version"), &[], Instant::now() + Duration::from_secs(10)) {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().lines().next().unwrap_or_default().trim_end_matches('.').to_string(),
         Ok(o) => format!("error (exit {})", o.status),
         Err(e) => format!("not found ({e})"),
     }

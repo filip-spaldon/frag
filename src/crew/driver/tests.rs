@@ -149,7 +149,8 @@ fn a_role_ends_with_all_its_programs() -> anyhow::Result<()> {
         let Some(process::Item::Json(pids)) = child.read_until(Instant::now() + Duration::from_secs(2)) else {
             anyhow::bail!("no pids");
         };
-        let lives = |name: &str| std::path::Path::new(&format!("/proc/{}", pids[name])).exists();
+        let lives = |name: &str| // SAFETY: signal 0 only asks whether the process is there.
+            unsafe { libc::kill(pids[name].as_i64().unwrap() as i32, 0) == 0 };
         assert!(lives("agent") && lives("program"));
         end(child);
         assert!(!lives("agent"), "the agent is reaped");

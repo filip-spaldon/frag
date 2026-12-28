@@ -35,6 +35,7 @@ jobs:
         if: runner.os == 'macOS'
         run: echo "TMPDIR=$(realpath /tmp)" >> "$GITHUB_ENV"
       - name: Test
-        run: cargo test --workspace --quiet
+        run: cargo test --workspace --quiet --no-fail-fast
       - name: Clippy
+        if: success() || failure()
         run: cargo clippy --workspace --all-targets -- -D warnings

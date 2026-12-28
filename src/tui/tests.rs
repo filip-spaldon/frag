@@ -4221,9 +4221,8 @@ fn the_list_says_what_runs_in_plain_words() {
 
 /// A host frag can end: a process of its own that only sleeps.
 fn sleeper(f: &mut Fx, id: &str, sid: &str, agent: AgentKind, folder: &std::path::Path) -> std::process::Child {
-    let child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
-    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let start_ticks = crate::host::started(child.id() as i32).unwrap();
     let dir = f.dir.path().join("hosts");
     let info = HostInfo { state: RunState::Idle, pid: child.id() as i32, start_ticks, ..crate::running::tests::info(id, Some(sid), agent, folder) };
     crate::running::tests::put(&dir, &info);
@@ -5077,11 +5076,10 @@ fn quit_marks_what_k_pauses() {
     let (mut f, sid, folder) = login_flow();
     // A host that ignores the stop: a child of the test, never the test's own process.
     let mut stubborn = std::process::Command::new("/bin/sh")
-        .args(["-c", "trap '' TERM; echo ready; while :; do /usr/bin/sleep 1; done"])
+        .args(["-c", "trap '' TERM; echo ready; while :; do sleep 1; done"])
         .stdout(std::process::Stdio::piped()).spawn().unwrap();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(stubborn.stdout.take().unwrap()), &mut String::new()).unwrap();
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", stubborn.id())).unwrap();
-    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let start_ticks = crate::host::started(stubborn.id() as i32).unwrap();
     let dir = f.dir.path().join("hosts");
     let host = HostInfo { pid: stubborn.id() as i32, start_ticks, ..crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder) };
     crate::running::tests::put(&dir, &host);
@@ -5140,9 +5138,8 @@ fn a_new_agent_has_its_row_in_the_workspace_it_started_in() {
 #[test]
 fn quit_with_k_pauses_what_works_and_closes() {
     let (mut f, sid, folder) = login_flow();
-    let child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
-    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let start_ticks = crate::host::started(child.id() as i32).unwrap();
     let dir = f.dir.path().join("hosts");
     let host = HostInfo { pid: child.id() as i32, start_ticks, ..crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder) };
     crate::running::tests::put(&dir, &host);
@@ -5158,9 +5155,8 @@ fn quit_with_k_pauses_what_works_and_closes() {
 #[test]
 fn quit_with_k_asks_again_when_another_window_shows_the_agent_now() {
     let (mut f, sid, folder) = login_flow();
-    let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
-    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let start_ticks = crate::host::started(child.id() as i32).unwrap();
     let dir = f.dir.path().join("hosts");
     let host = HostInfo { pid: child.id() as i32, start_ticks, ..crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder) };
     crate::running::tests::put(&dir, &host);
@@ -5205,11 +5201,10 @@ fn the_note_about_a_start_goes_when_the_agent_is_there() {
 fn a_quit_while_an_agent_stops_is_not_lost() {
     for opened in [false, true] {
         let (mut f, sid, folder) = login_flow();
-        let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
         // Halted, it cannot end before the test has looked.
         unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) };
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
-        let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+        let start_ticks = crate::host::started(child.id() as i32).unwrap();
         let dir = f.dir.path().join("hosts");
         let host = HostInfo { pid: child.id() as i32, start_ticks, ..crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder) };
         crate::running::tests::put(&dir, &host);
@@ -5606,9 +5601,8 @@ fn a_resting_crew_and_a_resting_agent_both_make_room() {
     f.app.ctx.store = Store::open(&paths.db).unwrap();
     drop(crate::crew::runner::Runner::create_with_privacy(Store::open(&paths.db).unwrap(), &paths, def, "default", Some(&sid), &folder, false).unwrap());
     let agent = sleeper(&mut f, "h1", &sid, AgentKind::Agy, &folder);
-    let crew = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", crew.id())).unwrap();
-    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let crew = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let start_ticks = crate::host::started(crew.id() as i32).unwrap();
     let info = HostInfo { kind: crate::host::HostKind::Crew, pid: crew.id() as i32, start_ticks, ..crate::running::tests::info("c1", Some(&sid), AgentKind::Claude, &folder) };
     crate::running::tests::put(f.app.hosts.as_ref().unwrap(), &info);
     crew_does(&mut f.app, &sid, db::State::Idle);
@@ -6270,10 +6264,9 @@ fn a_click_on_the_crew_tab_starts_where_the_keys_start() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn the_switch_offers_nothing_while_crews_stop() {
     let (mut f, sid, folder) = crewed();
-    let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
     crew_child(&mut f, &sid, &folder, &child);
     switch_row(&mut f.app);
     f.app.on_key(code(KeyCode::Enter));
@@ -6291,8 +6284,7 @@ fn the_switch_offers_nothing_while_crews_stop() {
 
 /// A crew of this frag whose process is the given child of the test.
 fn crew_child(f: &mut Fx, sid: &str, folder: &std::path::Path, child: &std::process::Child) {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
-    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let start_ticks = crate::host::started(child.id() as i32).unwrap();
     let info = HostInfo { kind: crate::host::HostKind::Crew, pid: child.id() as i32, start_ticks,
         ..crate::running::tests::info("c1", Some(sid), AgentKind::Claude, folder) };
     crate::running::tests::put(f.app.hosts.as_ref().unwrap(), &info);
@@ -6300,10 +6292,9 @@ fn crew_child(f: &mut Fx, sid: &str, folder: &std::path::Path, child: &std::proc
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn turning_crews_off_asks_and_stops_the_running_ones() {
     let (mut f, sid, folder) = crewed();
-    let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
     crew_child(&mut f, &sid, &folder, &child);
     switch_row(&mut f.app);
     for no in [code(KeyCode::Esc), ch('n')] {
@@ -6328,7 +6319,6 @@ fn turning_crews_off_asks_and_stops_the_running_ones() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn a_crew_that_does_not_stop_leaves_crews_on() {
     let (mut f, sid, folder) = crewed();
     let mut stubborn = std::process::Command::new("/bin/sh")

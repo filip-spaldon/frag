@@ -483,7 +483,7 @@ FTS indexes dialog, side questions and memory. `agent_links` maps native convers
 frag sessions. `outbox` has one row per session and destination (server identity, workspace, account) with the
 desired sharing state, its revision and what that server holds; `team_accounts` names the destination each workspace
 is joined to now, and the view `shared_here` the sessions shared with it (16, team sync). Crew definitions,
-roles, jobs, events, inbox and native session registrations have dedicated tables.
+roles, jobs, events, inbox and native session registrations have dedicated tables; the conversations of `/btw` have theirs from the first question on.
 
 ### Hidden sessions
 
@@ -645,6 +645,10 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   names of the files take two rows at most, then `and 7 more`. The rule has the time so far, then the sum of all files. The Coordinator has a row once it changed
   or tested something, or while it works beside roles. Without notes and work the answer stands right below the message.
 - **Answer.** A rule in the accent color with `Answer` (or `Question`) sets it apart from the notes and the work.
+- **Next.** Below what runs, under a rule with their number, stand the tasks that wait: a number, the text, the time it was written. Above it a message frag still
+  finds a place for (`└ looks whether it belongs to this work`, `└ goes to this work: Executor`). One that went to the work stands with that work: `└ added to the current work: Executor`.
+  `↑` chooses a task: `a` adds it to the work, `x` cancels it, `shift+↑↓` moves it, `enter` shows all of it. While the queue is held the rule says why, and `enter` in the empty
+  line starts it. A task that waited a minute or more says since when (`└ waited since 00:58`), and one the Coordinator split off that it is a part of an earlier message.
 - **Earlier messages.** Once the user has written again and the turn is over, one line stands for its notes and work:
   `▸ 6 notes · Executor 4 files +142 -18`. `enter` or a click unfolds it. Without notes the line begins with `▸ Work`.
 - **Images and skills.** Below a message stand its images (`└ [Image #1]`), each with a small framed picture, and the
@@ -727,6 +731,13 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
   That message is text whatever it begins with: `/stop` in it is no command of frag, nor of the agent.
 - `c` on a chosen item or in its details shows the changes: the files of the project in git and the moved refs. `enter` shows a diff.
+  `o` in the list and in the diff shows the file in the user's file manager, and so does a click on the name of a file in the Work rows; the rest of such a row opens the job.
+- **File manager** (`src/reveal.rs`). A file is only shown there, marked, never opened or run. A deleted one opens its nearest folder that is left, a folder opens itself, and a link is marked itself.
+  Linux: the default for `inode/directory` (`xdg-mime`); Flea, Nautilus, Dolphin and Nemo are started with the file, others are asked over D-Bus (`org.freedesktop.FileManager1`), and else
+  `xdg-open` opens the folder. macOS: `open -R`. Over SSH, or without a display, frag copies the path and says so.
+- **`/btw`** (`src/tui/crew_aside.rs`) opens a conversation of its own over the crew, which goes on meanwhile and does not know of it. `/btw TEXT` asks at once, `/btw` goes back to the newest conversation,
+  `/btw list` shows the older ones, `ctrl+n` begins a new one. `ctrl+s` sends the typed text, or without one the last answer, to the crew as a message of the user. `esc` goes back to the crew; an answer on its way is
+  finished all the same. `enter` in the empty line asks a question again that got no answer. The head names the agent and what the crew does now. More in 16.5.
   A crew outside git says that frag follows no changes there.
 - Commands reach the crew's process on threads. A text that was refused or not sent is kept for its
   crew while frag runs, also when its window closes, and stands in the line again once that is empty and no card asks. One
@@ -1514,7 +1525,7 @@ Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
 
 | Role | Tools |
 |---|---|
-| Coordinator | `crew_run{role, instruction, files?}`, `crew_continue{}`, `crew_cancel{job}`, `crew_ask{question, options?}`, `crew_goal{status, why}` (only while there is a goal) |
+| Coordinator | `crew_run{role, instruction, files?}`, `crew_continue{}`, `crew_cancel{job}`, `crew_later{task}`, `crew_ask{question, options?}`, `crew_goal{status, why}` (only while there is a goal) |
 | Others | `crew_report{status, did, not_done?, why?, checks?, waits_for?}`, `crew_ask`, `crew_diff{path?, offset?}` |
 
 - The server knows its crew, role and driver from `FRAG_CREW`, `FRAG_ROLE` and `FRAG_CREW_DRIVER` and does not
@@ -1526,8 +1537,9 @@ Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
   role's goes to the Coordinator: the job is `partial` and the question is an open item, whatever else the role reports.
   `partial` and `blocked` need a `why`. The last `crew_report` of a turn counts.
 - `crew_diff` shows the changes of all ended jobs, 16 KiB per call, with the offset of the next page.
+- `crew_later` puts a part of the user's message that is a task of its own into the queue. It counts however the turn ends, and the same part only once.
 
-Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,950 characters for the Coordinator, which
+Prompts (`src/crew/prompts.rs`) come from the definition: at most 2,040 characters for the Coordinator, which
 is told to do only small things itself and to hand new code, conflicts, changes in several files and long checks to a role, with the
 roles, their agents, access and jobs (cut to fit), and 1,020 for a role. Both answer once, at the end, in the
 language of the user's message, and write short notes on their way in the same language (see Notes, above). In a team-bound folder the Coordinator's first turn also receives the team brief for the
@@ -1590,11 +1602,29 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   process, and it ends with the crew, when the role gets another agent or access or is turned off, and when the crew gets a
   stricter mode (from strict to free: plan, ask, edits, auto, bypass). An entry that cannot be read allows nothing. It never
   beats a refusal and is not offered for tools, network and requests frag does not know. A refusal is a fact of the job and an open item until the user dismisses it or the action is allowed.
-- **Messages** wait for the running turn. Stop marks those that wait as not sent. A message to a paused crew ends the pause and
+- **Messages** that wait for a turn of the Coordinator are marked as not sent by Stop. A message to a paused crew ends the pause and
   goes first: the interrupted job waits like the others until the Coordinator lets it go on, and an interrupted turn of the
   Coordinator does not go on. A message can have up to 10 images (PNG,
   JPEG, GIF, WebP, 5 MB each); frag keeps private copies in `<data>/crew-images/<session>/`. A message that would be over 72 MB for the
   agent is refused in the line, and waiting messages that do not fit into one turn come in several.
+- **A message while the crew works** (`src/crew/queue.rs`, `src/crew/runner/queue.rs`) gets its place at once. The small model of the cards (see there) says whether it belongs to the work or is a task of its own;
+  it gets the user's task, what is done now, the tasks that wait and the message, without secrets, and only the words WORK and NEXT count. Without one within 30 s the Coordinator gets the message. frag places one after another, in the order they were written.
+  A crew that asks something, is paused or rests asks no model: there the message is the answer, or new work.
+  - **It belongs to the work**: the agent that works gets it in its running turn (`Driver::add`), if it is the Coordinator or a role that may write, and not a check. Claude reads a second user frame and repeats it once it has,
+    Codex answers `turn/steer`, Agy takes a second `session/prompt`. Until the agent says that it has it, the message has no place yet: when the turn ends before, it goes to the Coordinator, which also hears
+    what a role was given. What was added stays part of the turn's input when that has to go on later.
+  - **It is a task of its own**: it goes into the queue (`Next`), at most 20 tasks. The next one begins when the work before is wholly done: no job, check, question, card, goal or message is open. It gets its own notes, work and answer. Never two run at once.
+    `/next TEXT` puts a text there without asking the model, also while the crew rests.
+  - **The queue is held** after Stop, after a turn that failed and when the user gives up waiting for a quota; `enter` lets it go on, and a later answer of the Coordinator ends the hold after a failure. Stop loses no task: what had no place yet, and one
+    that no agent had got, is in the queue again. It is kept in `crews.runtime_json`, so it outlives the end of the process and of frag.
+- **`/btw`** (`src/crew/aside.rs`, tables `asides` and `aside_messages`, made at the first question; the schema stays version 10). A conversation belongs to a crew's session and to one agent, model and effort, chosen at its first question:
+  those of `[btw]` in `config.toml` (Settings → Crew → btw), else the Coordinator's.
+  - Each question is answered by `frag aside ID`, a process of its own that also ends an answer after frag has closed. It waits two minutes for another question; the next one resumes the native session. A lock per conversation keeps it to one process.
+    A question whose process ended is `not answered` and is never sent again by itself. An agent silent for ten minutes counts as gone, and a conversation that is deleted, or crews turned off, end it.
+  - The first question comes with the crew's course (messages, notes, answers, jobs with results and files, what runs now), at most 12,000 characters; later ones with what is new, at most 6,000. Both without secrets.
+  - It only reads: the agent runs as a role with the access `read` in the mode Ask, without the crew's tools, and frag refuses everything else instead of asking. What the user's own rules let Codex or Agy run
+    without asking frag runs here too; the window names it once.
+  - Its native session is kept out of the list, of the search and of imports, also after the crew is deleted. A reset or an upgrade of the database waits until its agent has ended.
 - **Before a job**, the runner checks live quota for its agent. A known window over 95% opens a card with its reset
   time, when available. Choose `1 use <agent> once · 2 go on · 3 wait`. `1` is offered only with another agent that is
   turned on in `[frag] agents`, `3` only with a known reset; without them such an answer is an error. The alternate agent uses its default model and
@@ -1652,7 +1682,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   what that one still says belongs to its own last turn. While background tasks of the role run, the next turn waits for them,
   and one notice names them: stop them or wait.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
-  crew input shows frag's own commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/goal`, `/loop`, `/schedule`, `/plan`, `/review`, `/init`, `/rename`, `/stop`), then those of the
+  crew input shows frag's own commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/goal`, `/loop`, `/schedule`, `/next`, `/btw`, `/plan`, `/review`, `/init`, `/rename`, `/stop`), then those of the
   Coordinator's agent that work in a crew, with its name in front of what they do: skills have their list behind `@`. The list is filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
   closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
@@ -2048,6 +2078,10 @@ binary, installed with `cargo install --path .` first and a PKGBUILD later.
 # [frag]
 # agents = ["claude", "codex", "agy"]   # without this key: every one whose program is installed
 # crew = true                           # false: no crews
+# [btw]                                 # without it: the Coordinator's agent
+# agent = "claude"
+# model = "haiku"
+# effort = "low"
 
 [agents.claude]
 default_model = "opus"

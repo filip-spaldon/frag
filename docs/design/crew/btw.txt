@@ -1,0 +1,21 @@
+ btw · Claude · only reads                                                         crew: ⣾ Executor
+
+ ❯ ktory port pouziva server?                                                                 01:24
+   3210, server.js ho cita z PORT.
+
+ ❯ preco sa uklada do suboru a nie do databazy?                                               01:24
+   Zadanie chce backend bez externych balickov. Executor preto zvolil jeden JSON subor:
+
+   • store.js ho cita pri starte
+   • kazda zmena ho zapise cely
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+
+ enter Ask   ctrl+s Send to the crew   ctrl+n New   esc Crew

@@ -31,6 +31,8 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `background` | Runs in the background |
 | `image` | Image and loaded skills |
 | `waiting` | Next message waits, an error |
+| `queue` | A message that was added to the work, one that is being judged, and the tasks that come next |
+| `btw` | /btw: the conversation beside the crew |
 | `paused` | Paused |
 
 ## Questions

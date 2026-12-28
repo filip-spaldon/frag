@@ -10,7 +10,7 @@
 │      planner                     Claude · opus-5.6 · default (high) · read                       │
 │      reviewer                    Agy · gemini-3.8-pro · default (high) · read · after changes    │
 │      tester                      Claude · opus-5.6 · default (high) · tests · after changes      │
-│                                                                                                  │
+│    btw                           same as the Coordinator                                         │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

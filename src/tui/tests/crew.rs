@@ -2988,6 +2988,32 @@ fn screens() {
     shoot(&mut c, "card-whole", 100, 30);
 
     let mut c = empty();
+    let turn = c.asks(FIRST);
+    c.job(1, "executor", JobState::Runs, None);
+    does(&mut c, db::State::Works);
+    acts(&c, 1, "executor");
+    c.write(Entry::new(Kind::User, "tlacidla nech su zelene").with(json!({"images": [], "added": "executor", "turn": turn})));
+    let arrived = json!([{"task": {"id": 3, "text": "a este tmavy rezim", "at": now_ms()}, "place": "unknown"}]);
+    save(&c, None, queue(&[(1, "napis README k tomuto projektu"), (2, "pozri, preco v omarchy-menu-omni padaju testy")], Value::Null, arrived));
+    c.see(100, 30);
+    c.key(KeyCode::Up);
+    shoot(&mut c, "queue", 100, 30);
+    c.key(KeyCode::Esc);
+    let mut cfg = crate::config::Config::default();
+    cfg.btw = Some(crate::crew::aside::Settings { agent: AgentKind::Claude, model: String::new(), effort: String::new() });
+    for (question, answer) in [("ktory port pouziva server?", "3210, `server.js` ho cita z `PORT`."),
+        ("preco sa uklada do suboru a nie do databazy?", "Zadanie chce backend bez externych balickov. Executor preto zvolil jeden JSON subor:\n\n- `store.js` ho cita pri starte\n- kazda zmena ho zapise cely")] {
+        let known = crate::crew::aside::list(&c.runner.conn, &c.sid).unwrap().first().map(|aside| aside.id);
+        let id = crate::crew::aside::enqueue(&c.runner, &c.sid, known, question, &cfg).unwrap();
+        c.runner.conn.execute("UPDATE aside_messages SET state='done' WHERE aside_id=?1", [id]).unwrap();
+        c.runner.conn.execute("INSERT INTO aside_messages(aside_id,kind,text,at,state) VALUES(?1,'answer',?2,?3,'done')", rusqlite::params![id, answer, now_ms()]).unwrap();
+    }
+    type_str(&mut c.f.app, "/btw");
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "btw", 100, 22);
+    c.key(KeyCode::Esc);
+
+    let mut c = empty();
     done(&mut c, &[]);
     does(&mut c, db::State::Idle);
     shoot(&mut c, "chat", 100, 34);

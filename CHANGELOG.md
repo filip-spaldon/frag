@@ -44,6 +44,12 @@ sessions over. Update `frag-server` first, then join each workspace again.
     Notes and answer are in the language of your message.
   - Crews can be turned off in Settings, Crew (or `crew = false` under `[frag]`). Their sessions stay in the list and go on in an ordinary agent.
   - `c` shows what the crew changed in the git project, with diffs. Files outside git are not followed. The crew works on the current branch.
+    `o` there, or a click on the name of a file in the Work rows, shows the file in your file manager. Over SSH the path is copied.
+  - **Write while the crew works.** A message that belongs to the work goes to the role that works, without stopping it. One that is a task of its own waits under `Next`
+    and starts by itself, with its own answer, once the work before is done. `a` adds a waiting task to the work, `x` cancels it, `shift+↑↓` moves it, and `/next TEXT` always queues.
+    Several tasks in one message are done one after another. After a stop or a failure the queue waits for your `enter`, and it survives a restart.
+  - **`/btw`** opens a conversation of its own beside the crew: ask about the work while it goes on. It remembers what you asked, only reads, and the crew does not know of it;
+    `ctrl+s` sends its last answer, or what you typed, to the crew. `/btw list` shows older ones. Its agent, model and effort are in Settings → Crew.
   - A crew works in a process of its own, survives a closed terminal, a crash and a restart of the computer, and a
     desktop notification says when it needs you or has answered.
   - `/` lists frag's commands (`/mode`, `/roles`, `/changes`, `/usage`, `/context`, `/compact`, `/rename`, `/stop` and the ones below) and those of the Coordinator's agent that

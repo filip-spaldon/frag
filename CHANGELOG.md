@@ -79,7 +79,9 @@ sessions over. Update `frag-server` first, then join each workspace again.
   - Commands, code in answers and diffs have colors and line numbers, Blood too. What the mouse is on stands out, everywhere in frag, with one line below all of it.
   - The line you write in breaks between words.
   - Models show with their whole name, also in Settings → Crew, and a default effort says which one it is.
-  - `/roles` shows what each role does and may do, changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on.
+  - **Lists instead of pages.** `/agent`, `/roles`, `/context`, `/usage`, `/next`, `/changes`, `/btw list` and `/goal` open as short lists above the line you write in, like `/model`, and the conversation stays in sight.
+    `/next` alone is new and shows what waits. The whole window is for diffs, details, side conversations and statistics.
+  - `/roles` changes the agent, model, effort and other settings of a role in a running crew, and turns a role off or on: `↑↓` choose the role, `←→` the value, `enter` lists what it can be.
     A role that works changes once its work has ended.
   - **Presets of roles**: `s` in `/roles` saves the roles of a crew under a name, and the dialog of a new session offers them; it shows
     which agent plays which role. Settings → Crew copies, changes and removes them.

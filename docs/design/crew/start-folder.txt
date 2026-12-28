@@ -9,7 +9,7 @@
 │         │      ~/work/todos-old                                                        │         │
 │         │      + Create ~/work/tod                                         new folder  │         │
 │         │                                                                              │         │
-│         │    Open in   Claude   Codex   Agy   Crew                                     │         │
+│         │    Open in   Claude   Codex   Agy   Copilot   Solo   Crew                    │         │
 │         │              new session                                                     │         │
 │         │                                                                              │         │
 │         │    Message   optional, just type                                             │         │

@@ -4,10 +4,10 @@
    ⣾ Filter and save the tasks on the page
    · The look on a phone
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 23:27
+ Coordinator · Codex ──────────────────────────────────────────────────────────────────────── 17:26
    → Executor: Create the server, the page and the tests in this folder.
 
- Executor · Codex ─────────────────────────────────────────────────────────────────────────── 23:27
+ Executor · Codex ─────────────────────────────────────────────────────────────────────────── 17:26
    The server and its tests are done, now the filter and saving on the page.
 
    $ ls -la && node --version

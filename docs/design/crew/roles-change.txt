@@ -1,27 +1,18 @@
- todo stranka · default · auto · roles                                               ~/app · master
+ todo stranka · default · auto                                                       ~/app · master
 
- Changes here are for this crew only. s saves them as a preset, which a new crew can start with.
-
-   Coordinator    Claude  model: opus-5.6 · effort: default (high)
-     own subagents: yes
-
- ▌ Executor       Codex   model: gpt-6.2-sol · effort: default (low)
-     → Claude · model: opus-5.6 · effort: high, once its work has ended
-     access: write · run: on request · own subagents: yes
-     Implements a change and verifies it.
-
-   Planner        Claude  model: opus-5.6 · effort: default (high)
-     access: read · run: on request · own subagents: yes
-     Plans larger work: what to change, in which order, and what could go wrong.
-
-   Reviewer       Agy     model: gemini-3.8-pro · effort: default (high)
-     access: read · run: after changes · own subagents: yes
-     Reviews the diff for bugs and security problems.
-
-   Tester         Claude  model: opus-5.6 · effort: default (high)
-     access: tests · run: after changes · own subagents: yes
-     Runs the checks for the change and reports what failed.
+ ❯ add the button                                                                             17:27
 
 
 
- enter Change   x Turn off   s Save as a preset   ↑↓ Move   esc Back
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+   Coordinator  Claude          opus-5.6                default (high)        write
+ ❯ Executor     Codex → Claude  gpt-6.2-sol → opus-5.6  default (low) → high  write
+   Planner      Claude          opus-5.6                default (high)        read
+   Reviewer     Agy             gemini-3.8-pro          default (high)        read, after changes
+   Tester       Claude          opus-5.6                default (high)        tests, after changes
+   roles of this crew
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+ enter Change model   ←→ Value   x Turn off   s Save as a preset   ↑↓ Move   esc Back

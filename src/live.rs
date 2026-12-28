@@ -331,9 +331,11 @@ impl Live {
     pub fn models(&self, agent: AgentKind) -> &State<Vec<ModelInfo>> { &self.models[&agent].state }
 
     /// Forgets the failed answers about models, so that a tick that needs them asks again.
-    pub fn retry_models(&mut self) {
+    pub fn retry_models(&mut self) { self.retry_models_of(&AgentKind::ALL); }
+
+    pub fn retry_models_of(&mut self, agents: &[AgentKind]) {
         if self.fetch.is_none() { return; }
-        for slot in self.models.values_mut().filter(|slot| !slot.running && matches!(slot.state, State::Unavailable(_))) {
+        for (_, slot) in self.models.iter_mut().filter(|(agent, slot)| agents.contains(agent) && !slot.running && matches!(slot.state, State::Unavailable(_))) {
             *slot = Slot::new(State::Loading);
         }
     }

@@ -1,21 +1,21 @@
- todo stranka · default · auto                                                       ~/app · master
+ todo stranka · default · auto · changes                                             ~/app · master
 
-   balickov, REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
+ public/index.html
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 23:27
-   The folder is empty, so the Executor builds all of it.
-
-   → Executor: Show all three.
-
- Executor · Codex ─────────────────────────────────────────────────────────────────────────── 23:27
-   The server and its tests are done, now the page.
-
-   $ node --test
-
-   changed 5 files · c shows them
-
-   Reports done:
-   Server, stranka a testy su hotove.
+ job 5 has not ended
 
 
- ↑↓ Scroll   c Changes   esc Back
+
+
+
+
+
+
+
+
+
+
+
+
+
+ o Show in folder   ↑↓ Scroll   esc Back

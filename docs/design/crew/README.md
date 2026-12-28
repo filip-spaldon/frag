@@ -33,6 +33,7 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `waiting` | Next message waits, an error |
 | `queue` | A message that was added to the work, one that is being judged, and the tasks that come next |
 | `btw` | /btw: the conversation beside the crew |
+| `btw-list` | /btw list: the earlier ones |
 | `paused` | Paused |
 
 ## Questions
@@ -60,7 +61,9 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `mode` | /mode |
 | `bypass` | Bypass asks first |
 | `usage` | /usage |
+| `usage-agent` | The statistics of one agent |
 | `context` | /context |
+| `next` | /next: the tasks that wait |
 | `goal` | /goal, /loop and /schedule: what the crew goes on with by itself |
 | `card-goal` | The goal is not met after its rounds |
 
@@ -81,8 +84,11 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 |---|---|
 | `roles` | /roles |
 | `roles-change` | A change waits for the role |
+| `roles-model` | The models of the chosen role |
+| `roles-more` | What else a role has |
+| `role-form` | The job of a role |
 | `roles-preset` | `s` saves the roles as a preset |
-| `role-form` | Change a role |
+| `roles-narrow` | On a phone, 46 columns |
 | `settings` | Settings, Crew |
 
 ## Solo

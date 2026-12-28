@@ -1,21 +1,21 @@
  todo stranka · default · auto                                                       ~/app · master
 
- ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych          01:24
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych          17:26
    balickov, REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
- ❯ tlacidla nech su zelene                                                                    01:24
+ ❯ tlacidla nech su zelene                                                                    17:26
    └ added to the current work: Executor
 
-   01:24  Executor     The server and its tests are done, now the filter and saving on the page.
+   17:26  Executor     The server and its tests are done, now the filter and saving on the page.
 
   Work ──────────────────────────────────────────────────────────────────────────────────────── 0 s
    ⣾ Executor     Codex   edits public/app.js                                          8 min    41k
 
- ❯ a este tmavy rezim                                                                         01:24
+ ❯ a este tmavy rezim                                                                         17:26
    └ looks whether it belongs to this work
 
   Next ──────────────────────────────────────────────────────────────────────────────────── 2 tasks
-   1  napis README k tomuto projektu                                                          01:24
-▌  2  pozri, preco v omarchy-menu-omni padaju testy                                           01:24
+   1  napis README k tomuto projektu                                                          17:26
+▌  2  pozri, preco v omarchy-menu-omni padaju testy                                           17:26
 
 
 

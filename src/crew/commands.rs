@@ -29,7 +29,7 @@ pub const FRAG_COMMANDS: [(&str, &str); 16] = [
     ("usage", "Show the limits and the usage of every agent"),
     ("context", "Show how full the context of every role is, and make room"),
     ("compact", "Free the context of the Coordinator, of a ROLE or of all, by summing up what is in it"),
-    ("next", "Put TEXT behind the work as a task of its own"),
+    ("next", "Put TEXT behind the work as a task of its own; without a text show what waits"),
     ("btw", "Ask about the work without disturbing the crew"),
     ("goal", "Work until TEXT is done; without a text show the goal"),
     ("loop", "Repeat a message or a command: /loop 30m TEXT"),
@@ -51,7 +51,7 @@ pub const SOLO_COMMANDS: [(&str, &str); 18] = [
     ("usage", "Show the limits and the usage of every agent"),
     ("context", "Show how full the context is, and make room"),
     ("compact", "Free the context by summing up what is in it: /compact [AGENT|all]"),
-    ("next", "Put TEXT behind the work as a task of its own"),
+    ("next", "Put TEXT behind the work as a task of its own; without a text show what waits"),
     ("btw", "Ask about the work without disturbing it"),
     ("goal", "Work until TEXT is done; without a text show the goal"),
     ("loop", "Repeat a message or a command: /loop 30m TEXT"),
@@ -159,6 +159,8 @@ pub enum WindowCommand {
     Context,
     /// `/goal`, `/loop` or `/schedule` without an argument: what the crew goes on with by itself.
     Later,
+    /// `/next` without an argument: the tasks that wait.
+    Next,
 }
 
 /// What a submitted input line resolves to.
@@ -324,7 +326,7 @@ pub fn resolve_in(solo: bool, line: &str, live: Option<&[AgentCommand]>) -> Resu
             Ok(Resolved::Runner(Command::Later(Box::new(Timer { text: text.to_owned(), command, at, every, made: now }))))
         }
         "next" => {
-            ensure!(!args.is_empty(), "what is to come next? /next TEXT");
+            if args.is_empty() { return Ok(Resolved::Window(WindowCommand::Next)); }
             Ok(Resolved::Runner(Command::Next { text: args.to_owned(), images: Vec::new(), numbers: Vec::new() }))
         }
         "rename" => Ok(Resolved::Rename((!args.is_empty()).then(|| args.to_owned()))),

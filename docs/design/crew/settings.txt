@@ -1,7 +1,7 @@
 ◆ frag   Active 1   Archived 0   Hidden 0   Trash 0                   Filter: all sessions    ? Keys
 ╭─ Settings ───────────────────────────────────────────────────────────────────────────────────────╮
 │                                                                                                  │
-│   Instructions   Memory   Workspaces   Crew   Keys   Config                                      │
+│   Instructions   Memory   Workspaces   Crew   Solo   Keys   Config                               │
 │                                                                                                  │
 │    Crew                          on                                                              │
 │  ▌ default                       mode auto · 5 roles                                             │

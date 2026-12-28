@@ -5,11 +5,11 @@
 │ ────────│                                                                              │──────── │
 │ ▌ todo s│    Folder    ~/work/todos                                                    │now      │
 │         │                                                                              │         │
-│         │  ▌ Open in   Claude   Codex   Agy   Solo   Crew                              │         │
+│         │  ▌ Open in   Claude   Codex   Agy   Copilot   Solo   Crew                    │         │
 │         │              new session                                                     │         │
 │         │                                                                              │         │
-│         │    Agent     Claude   Codex   Agy                                            │         │
-│         │              can call Codex and Agy                                          │         │
+│         │    Agent     Claude   Codex   Agy   Copilot                                  │         │
+│         │              can call Codex, Agy and Copilot                                 │         │
 │         │                                                                              │         │
 │         │    Mode      ask   edits   auto   plan   bypass                              │         │
 │         │                                                                              │         │

@@ -2,15 +2,15 @@
 
    balickov, REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
-   23:27  Executor     The server and its tests are done, now the filter and saving on the page.
-   23:27  Executor     The server and its tests are done, now the filter and saving on the page.
+   17:26  Executor     The server and its tests are done, now the filter and saving on the page.
+   17:26  Executor     The server and its tests are done, now the filter and saving on the page.
 
   Work ──────────────────────────────────────────────────────────────────────────────────────── 4 s
    ⣾ Executor     Codex   waits for your answer                                        8 min    41k
                           ━━━━━━────  3 of 5  Filter and save the tasks on the page
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
- ! Executor (Codex) · Weekly is 93.0% used. Resets at 2026-12-28 00:51.
+ ! Executor (Codex) · Weekly is 93.0% used. Resets at 2026-12-28 18:50.
 
     1  use Claude once    2  go on    3  wait
 ────────────────────────────────────────────────────────────────────────────────────────────────────

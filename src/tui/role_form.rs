@@ -324,6 +324,26 @@ impl RoleForm {
     }
 }
 
+/// The values a field of `def` can have, each with the role it makes. The model and the effort come from the agent's own list.
+pub(super) fn options(def: &RoleDef, field: Field, agents: &[AgentKind]) -> Vec<(String, RoleDef)> {
+    let yes = |on: bool| if on { "yes" } else { "no" }.to_owned();
+    match field {
+        // One that is turned off for new crews can stay.
+        Field::Agent => AgentKind::ALL.into_iter().filter(|agent| *agent == def.agent || agents.contains(agent)).map(|agent| {
+            if agent == def.agent { return (agent.name().into(), def.clone()); }
+            (agent.name().into(), RoleDef { agent, model: String::new(), effort: String::new(), subagents: def.subagents || !agent.can_be_alone(), ..def.clone() })
+        }).collect(),
+        Field::Access => Access::ALL.into_iter().map(|access| (access.as_str().into(), RoleDef { access, ..def.clone() })).collect(),
+        Field::Run => [RunRule::OnRequest, RunRule::AfterChanges].into_iter().map(|run| (run.as_str().replace('_', " "), RoleDef { run, ..def.clone() })).collect(),
+        Field::Subagents => [true, false].into_iter().map(|subagents| (yes(subagents), RoleDef { subagents, ..def.clone() })).collect(),
+        Field::Lean => [None, Some(true), Some(false)].into_iter().map(|lean| {
+            let role = RoleDef { lean, ..def.clone() };
+            (lean.map_or_else(|| format!("default ({})", yes(role.is_lean())), yes), role)
+        }).collect(),
+        Field::Model | Field::Effort | Field::Job => Vec::new(),
+    }
+}
+
 /// The default and the efforts of `model`, or of the agent's default model.
 pub(super) fn efforts(models: &[ModelInfo], model: &str) -> Vec<String> {
     let found = models.iter().find(|m| if model.is_empty() { m.default } else { m.id == model });

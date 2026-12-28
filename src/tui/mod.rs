@@ -7,6 +7,7 @@ mod crew_changes;
 mod crew_chosen;
 mod crew_context;
 mod crew_later;
+mod crew_list;
 mod crew_detail;
 mod crew_input;
 mod code;

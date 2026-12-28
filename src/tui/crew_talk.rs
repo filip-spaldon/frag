@@ -466,7 +466,8 @@ pub(super) fn marked(mark: &str, text: &str, style: Style, width: usize, most: u
 
 /// The conversation in rows of `width`. `word`: the crew's state. `alive`: it has a process. `waiting`: messages on their way to the crew. `unfolded`: turns that show how they went.
 /// `notes`: turns whose notes the user unfolded. `points`: jobs that show what they left open.
-pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl Iterator<Item = (&'a str, Vec<(usize, PathBuf)>)>, width: usize, (unfolded, notes, points): (&BTreeSet<i64>, &BTreeSet<i64>, &BTreeSet<JobId>), cache: &mut Cache) -> Vec<Row> {
+/// `queue`: also the tasks that wait, unless their own list is open.
+pub(super) fn rows<'a>(view: &View, (word, alive, queue): (&str, bool, bool), waiting: impl Iterator<Item = (&'a str, Vec<(usize, PathBuf)>)>, width: usize, (unfolded, notes, points): (&BTreeSet<i64>, &BTreeSet<i64>, &BTreeSet<JobId>), cache: &mut Cache) -> Vec<Row> {
     let open = left(view);
     let new = || Rows { view, word, width, step: crew_motion::step(), unfolded, notes, points, open: &open, rows: Vec::new() };
     let mut rows = new();
@@ -506,6 +507,6 @@ pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl I
     }
     rows.tasks(alive);
     rows.state(word);
-    rows.next_tasks();
+    if queue { rows.next_tasks(); }
     rows.rows
 }

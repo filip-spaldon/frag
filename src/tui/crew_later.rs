@@ -1,30 +1,25 @@
 //! What the crew goes on with by itself: its goal and the messages that come later.
 
 use super::crew_chosen::Chosen;
-use super::crew_talk::marked;
-use super::mouse::{self, Target};
-use super::theme::{accent, dim, plain, warn};
+use super::crew_list::{self, MARK, Row};
+use super::theme::{dim, plain, warn};
 use super::ui;
 use crate::crew::amount;
 use crate::crew::db::Command;
 use crate::crew::later::{GOAL_ROUNDS, Goal};
 use crate::crew::view::View;
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub(super) struct Later {
     /// The goal, if there is one, comes first.
     pub sel: Chosen,
-    top: usize,
 }
 
 /// What tells the entries apart: a timer has its own number, whatever it says and whenever it comes.
 pub(super) fn names(view: &View) -> Vec<String> {
-    view.goal.iter().map(|_| "goal".into()).chain(view.timers.iter().map(|timer| timer.made.to_string())).collect()
+    view.goal.iter().map(|goal| format!("goal {}", goal.text)).chain(view.timers.iter().map(|timer| timer.made.to_string())).collect()
 }
 
 struct Entry { when: String, text: String, next: String, waits: bool }
@@ -70,45 +65,36 @@ impl Later {
         view.timers.get(at).map(|timer| Command::DropLater { made: timer.made })
     }
 
-    /// Returns how many rows there are and how many fit.
-    pub fn draw(&mut self, f: &mut Frame, area: Rect, view: &View) -> (usize, usize) {
-        let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
-        let (width, height) = (usize::from(area.width), usize::from(area.height));
+    /// The rows and the chosen entry.
+    pub fn rows(&mut self, view: &View, width: usize) -> (Vec<Row>, usize) {
+        let width = width.saturating_sub(MARK + 1);
         let entries = entries(view);
-        let names = names(view);
-        let sel = self.sel.shown(&names);
-        let intro = if entries.is_empty() { "Nothing comes by itself. /goal TEXT works until it is done, /loop 30m TEXT repeats something, /schedule 18:00 TEXT does it later." }
-            else { "What goes on or comes by itself, in the present mode. What comes later needs this computer to run." };
-        let intro = if !entries.is_empty() && view.state == crate::crew::db::State::Paused { "The work is paused. Nothing of this comes until it goes on." } else { intro };
-        let mut lines: Vec<(Line<'static>, Option<usize>)> = marked("", intro, dim(), width, usize::MAX).into_iter().map(|line| (line, None)).collect();
-        lines.push((Line::default(), None));
+        let sel = self.sel.shown(&names(view));
         let columns = |of: fn(&Entry) -> &str| entries.iter().map(|entry| of(entry).width()).max().unwrap_or(0);
         let (when, next) = (columns(|entry| &entry.when), columns(|entry| &entry.next));
         // Too narrow for one row each: the time stands below the text.
-        let one = width >= 2 + when + 2 + 20 + 3 + next;
-        for (at, entry) in entries.iter().enumerate() {
-            let mark = |first: bool| if at != sel { Span::raw("  ") } else if first || !one { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
+        let one = width >= when + 2 + 20 + 3 + next;
+        let rows = entries.iter().enumerate().flat_map(|(at, entry)| {
             let style = if entry.waits { warn() } else { dim() };
+            let own = crew_list::name(at == sel, plain());
             let text = crate::cli::plain(&entry.text).replace('\n', " ");
             if one {
-                let room = width - (2 + when + 2 + 3 + next);
+                let room = width - (when + 2 + 3 + next);
                 let text = ui::head_fit(&text, room);
                 let gap = " ".repeat(room.saturating_sub(text.width()) + 3);
-                lines.push((Line::from(vec![mark(true), Span::styled(format!("{:<when$}  ", entry.when), dim()), Span::styled(text, plain()), Span::raw(gap), Span::styled(entry.next.clone(), style)]), Some(at)));
-            } else {
-                lines.push((Line::from(vec![mark(true), Span::styled(ui::head_fit(&text, width.saturating_sub(2)), plain())]), Some(at)));
-                lines.push((Line::from(vec![mark(false), Span::styled(ui::head_fit(&format!("{} · {}", entry.when, entry.next), width.saturating_sub(2)), style)]), Some(at)));
+                return vec![Row::of(at, vec![Span::styled(format!("{:<when$}  ", entry.when), dim()), Span::styled(text, own), Span::raw(gap), Span::styled(entry.next.clone(), style)])];
             }
-        }
-        let first = lines.iter().position(|(_, of)| *of == Some(sel)).unwrap_or(0);
-        let last = lines.iter().rposition(|(_, of)| *of == Some(sel)).unwrap_or(0);
-        self.top = self.top.max((last + 1).saturating_sub(height)).min(if sel == 0 && last < height { 0 } else { first }).min(lines.len().saturating_sub(height));
-        let count = lines.len();
-        for (y, (line, of)) in lines.into_iter().skip(self.top).take(height).enumerate() {
-            let place = mouse::row(area, y);
-            if let Some(of) = of { mouse::hit(place, Target::Row(of, format!("later {}", names[of]))); }
-            f.render_widget(Paragraph::new(line), place);
-        }
-        (count, height)
+            vec![Row::of(at, vec![Span::styled(ui::head_fit(&text, width), own)]), Row::of(at, vec![Span::styled(ui::head_fit(&format!("{} · {}", entry.when, entry.next), width), style)])]
+        }).collect();
+        (rows, sel)
     }
+}
+
+/// What the list is about, or why nothing of it comes.
+pub(super) fn about(view: &View, width: usize) -> &'static str {
+    let none = view.goal.is_none() && view.timers.is_empty();
+    if none && width < 90 { "nothing planned · /goal /loop /schedule" }
+    else if none { "nothing comes by itself · /goal TEXT, /loop 30m TEXT, /schedule 18:00 TEXT" }
+    else if view.state == crate::crew::db::State::Paused { "paused · nothing of this comes until the work goes on" }
+    else { "comes by itself · while this computer runs" }
 }

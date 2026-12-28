@@ -5,7 +5,7 @@
 │ ────────│                                                                              │──────── │
 │ ▌ todo s│    Folder    ~/work/todos                                                    │now      │
 │         │                                                                              │         │
-│         │  ▌ Open in   Claude   Codex   Agy   Crew                                     │         │
+│         │  ▌ Open in   Claude   Codex   Agy   Copilot   Solo   Crew                    │         │
 │         │              new crew                                                        │         │
 │         │                                                                              │         │
 │         │    Preset    default   two-claudes                                           │         │

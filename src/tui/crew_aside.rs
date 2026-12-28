@@ -1,9 +1,10 @@
 //! The crew window lends its input and text viewport to a private conversation.
 
 use super::*;
-use crate::config::Config;
 use crate::crew::aside::{self, Conversation, Message};
 use crate::model::AgentKind;
+use super::super::crew_list::{self, MARK, Row};
+use unicode_width::UnicodeWidthStr;
 
 pub(super) struct Aside {
     pub listing: bool,
@@ -78,13 +79,12 @@ impl Aside {
         self.history.last().filter(|m| m.state == "failed").map(|m| m.text.as_str())
     }
 
-    pub fn step(&mut self, down: bool, by: usize) {
-        self.index = if down { (self.index + by).min(self.conversations.len().saturating_sub(1)) } else { self.index.saturating_sub(by) };
+    pub fn step(&mut self, down: bool) {
+        self.index = if down { (self.index + 1).min(self.conversations.len().saturating_sub(1)) } else { self.index.saturating_sub(1) };
     }
 
     pub fn head(&self, window: &CrewWindow, width: usize) -> Line<'static> {
-        let label = if self.listing { "conversations".into() } else { format!("{} · only reads", self.agent.name()) };
-        let left = vec![Span::styled(" btw", bold()), Span::raw(format!(" · {label}"))];
+        let left = vec![Span::styled(" btw", bold()), Span::raw(format!(" · {} · only reads", self.agent.name()))];
         let mut right = vec![Span::styled(if window.view.def.solo { "work: " } else { "crew: " }, dim())];
         if window.runs && window.view.state == State::Works {
             let role = window.view.jobs.values().find(|job| job.job.state == db::JobState::Runs)
@@ -99,21 +99,30 @@ impl Aside {
         ui::spread(left, right, width.saturating_sub(1))
     }
 
-    pub fn draw_list(&self, f: &mut Frame, body: Rect) {
-        if self.conversations.is_empty() { f.render_widget(Paragraph::new(" No conversations yet"), body); return; }
-        let height = usize::from(body.height);
-        let width = usize::from(body.width).saturating_sub(1);
-        let first = self.index.saturating_sub(height.saturating_sub(1));
-        for (i, item) in self.conversations.iter().enumerate().skip(first).take(height) {
-            let time = crate::model::local_time(item.at);
-            let question = crate::noise::one_line(&crate::cli::plain(&item.first), width);
-            let mark = if i == self.index { " ❯ " } else { "   " };
-            let left = vec![Span::raw(mark), Span::raw(ui::head_fit(&question, width.saturating_sub(time.len() + 5)))];
-            let line = ui::spread(left, vec![Span::styled(time, dim())], width);
-            let row = mouse::row(body, i - first);
-            mouse::hit(row, Target::Row(i, format!("btw-{}", item.id)));
-            f.render_widget(Paragraph::new(if i == self.index { line.style(theme::selected()) } else { line }), row);
-        }
+    pub fn is_empty(&self) -> bool { self.conversations.is_empty() }
+
+    pub fn names(&self) -> Vec<String> { self.conversations.iter().map(|item| item.id.to_string()).collect() }
+
+    /// The earlier conversations and the chosen one.
+    pub fn rows(&self, width: usize) -> (Vec<Row>, usize) {
+        let now = now_ms();
+        let times: Vec<String> = self.conversations.iter().map(|item| theme::head_time(item.at, &mut Some(chrono::Local::now().date_naive()), now)).collect();
+        let widest = |sizes: &mut dyn Iterator<Item = usize>| sizes.max().unwrap_or(0);
+        let time = widest(&mut times.iter().map(|time| time.width()));
+        let agents = widest(&mut self.conversations.iter().map(|item| item.agent.name().len()));
+        // On a phone the question needs the place of the agent.
+        let agents = if width >= 60 { agents } else { 0 };
+        let room = width.saturating_sub(MARK + if agents > 0 { agents + 2 } else { 0 } + 2 + time + 1);
+        let questions: Vec<String> = self.conversations.iter().map(|item| ui::head_fit(&crate::noise::one_line(&crate::cli::plain(&item.first), width), room)).collect();
+        let column = widest(&mut questions.iter().map(|text| text.width()));
+        let rows = self.conversations.iter().zip(questions).zip(times).enumerate().map(|(at, ((item, text), time))| {
+            let gap = " ".repeat(column - text.width() + 2);
+            let mut spans = vec![Span::styled(text, crew_list::name(at == self.index, theme::plain())), Span::raw(gap)];
+            if agents > 0 { spans.push(Span::styled(format!("{:<agents$}  ", item.agent.name()), theme::agent(item.agent))); }
+            spans.push(Span::styled(time, dim()));
+            Row::of(at, spans)
+        }).collect();
+        (rows, self.index)
     }
 
     pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
@@ -149,6 +158,9 @@ impl CrewWindow {
     pub(super) fn writing(&self) -> bool {
         matches!(self.page, Page::Talk | Page::Aside(Aside { listing: false, .. }))
     }
+
+    /// The side conversation that is open. Its list is one like those of the other commands.
+    pub(super) fn aside(&self) -> Option<&Aside> { if let Page::Aside(aside) = &self.page { Some(aside).filter(|aside| !aside.listing) } else { None } }
 
     fn clear_aside(&mut self) {
         self.clear_line();
@@ -194,12 +206,12 @@ impl App {
                 if let Err(e) = page.refresh(store, paths, &window.session, true) { self.error(format!("{e:#}")); }
             }
             KeyCode::Up | KeyCode::Down if !names => window.scroll(k.code == KeyCode::Down, 1),
-            _ if page.listing => {}
             KeyCode::Char('n') if ctrl => {
                 let cfg = match config(paths, window.solo()) { Ok(cfg) => cfg, Err(e) => return self.error(format!("{e:#}")) };
                 window.clear_aside();
                 window.page = Page::Aside(Aside::new(default_agent(window, &cfg), paths));
             }
+            _ if page.listing => {}
             KeyCode::Char('s') if ctrl => {
                 let text = if window.input.text().trim().is_empty() {
                     let Some(last) = page.history.iter().rev().find(|m| !m.question) else { return self.error("nothing to send"); };

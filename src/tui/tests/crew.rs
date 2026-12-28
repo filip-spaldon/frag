@@ -669,7 +669,7 @@ fn a_covered_card_takes_no_digit_until_it_is_seen_again() {
     let covers: [(Cover, &str); 5] = [
         (|c| { type_str(&mut c.f.app, "/mode"); c.key(KeyCode::Enter); }, "ask before every edit"),
         (|c| type_str(&mut c.f.app, "/"), "enter Run"),
-        (|c| { type_str(&mut c.f.app, "/roles"); c.key(KeyCode::Enter); }, " · roles"),
+        (|c| { type_str(&mut c.f.app, "/roles"); c.key(KeyCode::Enter); }, "roles of this crew"),
         (|c| c.f.app.dialog = Some(Dialog::Help), " Keys "),
         (|c| for _ in 0..2 { c.key(KeyCode::BackTab); }, "the agents ask for nothing"),
     ];
@@ -1052,13 +1052,30 @@ fn changes_view() {
     c.key(KeyCode::Enter);
     c.press('c');
     let out = c.see(100, 30);
-    assert!(["Files", "2 files", "quota.rs", "notes.txt", "refs/heads/dev", "1f2e3d4 → 5a6b7c8"].iter().all(|text| out.contains(text)), "{out}");
-    assert!(!out.contains("outside.txt") && !out.contains("Undo"), "{out}");
+    let list = &out[out.find("❯ notes.txt").unwrap()..];
+    assert!(["2 files · +2 −1", "quota.rs", "+1 −0  new", "refs/heads/dev", "1f2e3d4 → 5a6b7c8"].iter().all(|text| list.contains(text)), "{out}");
+    assert!(!list.contains("outside.txt") && !list.contains("Undo"), "{out}");
     c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
-    assert!(out.contains("+fn quota() {}"), "{out}");
+    assert!(out.contains("+fn quota() {}") && !out.contains("Changed."), "{out}");
     c.key(KeyCode::Esc);
+    // The list stands below the conversation. A file before the chosen one does not take its place.
+    let new = json!({"path": c.folder.join("a.rs"), "status": "A", "added": 1, "removed": 0});
+    let more = c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": [new], "refs": []})));
+    let out = c.see(100, 30);
+    assert!(out.contains("Changed.") && out.contains("  a.rs") && out.contains("❯ quota.rs"), "{out}");
+    // A ref is in sight when it is chosen, and has no diff.
+    c.key(KeyCode::Down);
+    let out = c.see(100, 30);
+    assert!(out.contains("❯ refs/heads/dev") && !out.contains("enter Diff"), "{out}");
+    c.key(KeyCode::Enter);
+    assert!(c.see(100, 30).contains("❯ refs/heads/dev"));
+    c.runner.conn.execute("DELETE FROM crew_events WHERE id=?1", [more]).unwrap();
+    c.f.app.show_crew(&c.sid.clone(), false);
+    type_str(&mut c.f.app, "/changes");
+    c.key(KeyCode::Enter);
+    c.key(KeyCode::Down);
     c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
     let out = c.see(100, 30);
@@ -1993,28 +2010,24 @@ fn context_shows_how_full_each_role_is_and_makes_room() {
     c.key(KeyCode::Enter);
     let out = c.see(100, 20);
     let line = |out: &str, role: &str| out.lines().find(|line| line.contains(role)).unwrap_or_else(|| panic!("no {role}: {out}")).to_owned();
-    assert!(out.contains(" · context") && out.contains("Make room now"), "{out}");
-    // Two lines for each role, as in the usage.
-    let below = |out: &str, role: &str| out.lines().skip_while(|line| !line.contains(role)).nth(1).unwrap().to_owned();
-    assert!(line(&out, "Coordinator").trim() == "▌ Coordinator · Claude" && below(&out, "Coordinator").contains(&format!("▌ {}   4%  37k of 1M", "█".repeat(30))), "{out}");
+    // The conversation stays in sight.
+    assert!(out.contains("add the button") && out.contains("   context") && out.contains("Make room"), "{out}");
+    assert!(line(&out, "Coordinator").trim() == format!("❯ Coordinator  Claude  {}   4%  37k of 1M", "█".repeat(20)), "{out}");
     let executor = line(&out, "Executor");
-    assert!(executor.contains("Executor · Codex") && executor.contains("made room ") && below(&out, "Executor").contains("█  64%  164k of 258k"), "{out}");
-    assert!(below(&out, "Planner").trim() == "not known yet" && !out.contains("┄"), "{out}");
-    assert_eq!(c.see(100, 30).matches("┄┄┄").count() / 32, 4, "a rule between two roles when there is room");
-    c.f.app.live = crate::live::Live::with(std::sync::Arc::new(crate::live::tests::Fake::default()));
-    catalog(&mut c.f.app, AgentKind::Codex);
-    let named = line(&c.see(100, 30), "Executor");
-    assert!(named.contains("Executor · Codex · ") && !named.contains("unavailable"), "the page asks for the models: {named}");
-    // One line for each when they do not all fit.
-    for (w, h) in [(160, 8), (100, 12), (60, 16), (50, 30)] { assert!(line(&c.see(w, h), "Coordinator").contains("37k of 1M"), "{w}x{h}"); }
+    assert!(executor.contains("Codex") && executor.contains("█  64%  164k of 258k  made room "), "{out}");
+    assert!(line(&out, "Planner").trim() == "Planner      Claude  not known yet", "{out}");
+    for (w, h) in SIZES { assert!(line(&c.see(w, h), "Coordinator").contains("37k of 1M"), "{w}x{h}"); }
+    let out = c.see(46, 24);
+    assert!(line(&out, "Executor").contains("164k of 258k") && !out.contains("made room"), "{out}");
     // The Executor stands behind the Coordinator.
     c.key(KeyCode::Down);
     c.key(KeyCode::Enter);
     assert_eq!(c.told(), Command::MakeRoom { role: "executor".into() });
-    // While it does, the page and the conversation say so.
+    // While it does, the list and the conversation say so.
     let turn = c.turn("executor", None, json!({"room": true, "own": true}));
     db::set_state(&c.runner.conn, &c.sid, db::State::Works).unwrap();
-    assert!(line(&c.see(100, 20), "Executor").contains("makes room"));
+    let executor = |out: &str| out.lines().rfind(|line| line.contains("Executor")).unwrap().to_owned();
+    for (w, h) in [(100, 20), (46, 24)] { let out = c.see(w, h); assert!(executor(&out).contains("makes room"), "{w}x{h}: {out}"); }
     c.key(KeyCode::Esc);
     let out = c.see(100, 20);
     assert!(out.contains("Executor (Codex)  makes room in its context") && !out.contains("PROMPT"), "{out}");
@@ -2026,8 +2039,7 @@ fn context_shows_how_full_each_role_is_and_makes_room() {
     c.key(KeyCode::Enter);
     for _ in 0..4 { c.key(KeyCode::Down); }
     let names = c.see(100, 20);
-    let at = names.lines().position(|line| line.contains("▌ ")).unwrap();
-    assert!(names.lines().nth(at).unwrap().contains("Tester"), "{names}");
+    assert!(names.contains("❯ Tester"), "{names}");
     c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
     assert_eq!(c.told(), Command::MakeRoom { role: "reviewer".into() });
@@ -2100,14 +2112,93 @@ fn loaded_skills_stand_below_the_message() {
 }
 
 #[test]
-fn usage_of_every_agent_opens_over_the_crew() {
+fn usage_lists_the_limits_and_opens_the_statistics_of_an_agent() {
     let mut c = crew();
+    let fake = std::sync::Arc::new(crate::live::tests::Fake::default());
+    let resets = [Some(crate::model::now_ms() + 2 * 3_600_000), Some(crate::model::now_ms() + 3 * 86_400_000)];
+    *fake.resets_at_ms.lock().unwrap() = resets;
+    let [soon, later] = resets.map(|at| crate::usage::format_until(at, crate::model::now_ms()));
+    c.f.app.live = crate::live::Live::with(fake.clone());
     type_str(&mut c.f.app, "/usage");
     c.key(KeyCode::Enter);
-    let out = c.see(120, 40);
-    assert!(out.contains("Usage") && ["Claude", "Codex"].iter().all(|agent| out.contains(agent)), "{out}");
+    let agents = c.f.app.ctx.cfg.enabled_agents();
+    assert!(agents.len() > 1);
+    let end = Instant::now() + Duration::from_secs(5);
+    while agents.iter().any(|agent| matches!(c.f.app.live.quota(*agent), crate::live::State::Loading)) {
+        assert!(Instant::now() < end, "the list asks for the limits");
+        c.f.app.tick_live(crate::model::now_ms());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for (w, h) in SIZES {
+        let out = c.see(w, h);
+        assert!(["❯ Claude", "5h ", "7d ", "50%", "10%", "limits · live", "enter Statistics", "r Refresh", &soon, &later].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");
+    }
+    let out = c.see(120, 30);
+    assert!(agents.iter().all(|agent| out.contains(agent.name())) && out.contains("add the button") && c.f.app.dialog.is_none(), "{out}");
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    assert!(matches!(&c.f.app.dialog, Some(Dialog::Usage(form)) if form.tab == crate::tui::app::UsageTab::Agent(agents[1])));
     c.key(KeyCode::Esc);
-    assert!(c.f.app.dialog.is_none() && matches!(c.f.app.screen, Screen::Crew(_)) && line(&c).is_empty());
+    let out = c.see(120, 30);
+    assert!(c.f.app.dialog.is_none() && out.contains(&format!("❯ {}", agents[1].name())), "{out}");
+    c.key(KeyCode::Esc);
+    assert!(!c.see(120, 30).contains("limits · live") && matches!(c.f.app.screen, Screen::Crew(_)) && line(&c).is_empty());
+    // The next request fails: the numbers stay and say how old they are.
+    fake.set(AgentKind::Claude, Err("offline"));
+    type_str(&mut c.f.app, "/usage");
+    c.key(KeyCode::Enter);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !render(&mut c.f.app, 120, 30).contains(" old") {
+        assert!(Instant::now() < end, "{}", render(&mut c.f.app, 120, 30));
+        c.f.app.tick_live(crate::model::now_ms() + 11 * 60_000);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for (w, h) in SIZES {
+        let out = c.see(w, h);
+        assert!(out.lines().any(|line| line.contains("❯ Claude") && line.contains("50%") && line.contains(" old")), "{w}x{h}: {out}");
+    }
+}
+
+/// `/next` without a text (asked for on 2026-12-28: no page of its own for so little).
+#[test]
+fn next_lists_what_waits_behind_the_work() {
+    let mut c = crew();
+    let open = |c: &mut Crew| { type_str(&mut c.f.app, "/next"); c.key(KeyCode::Enter); };
+    open(&mut c);
+    let out = c.see(100, 24);
+    assert!(out.contains("nothing waits · /next TEXT") && !out.contains("Cancel"), "{out}");
+    c.key(KeyCode::Enter);
+    c.press('x');
+    c.told_nothing();
+    let tasks = [(1, "write the docs"), (2, "tidy the tests"), (3, "publish it")];
+    save(&c, None, queue(&tasks, json!("stopped"), json!([])));
+    for (w, h) in SIZES {
+        let out = c.see(w, h);
+        assert!(["❯ 1  write the docs", "2  tidy the tests", "next · 3 tasks · wait since the stop", "x Cancel"].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");
+        assert_eq!(out.matches("write the docs").count(), 1, "not also in the conversation: {out}");
+    }
+    c.key(KeyCode::Down);
+    c.f.app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+    assert_eq!(c.told(), Command::Queue(db::Queued::Shift { id: 2, up: true }));
+    // All of it, and back to the same place.
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 24);
+    assert!(out.contains("tidy the tests") && !out.contains("write the docs"), "{out}");
+    c.key(KeyCode::Esc);
+    assert!(c.see(100, 24).contains("❯ 2  tidy the tests"));
+    c.press('x');
+    assert_eq!(c.told(), Command::Queue(db::Queued::Drop(2)));
+    c.press('a');
+    c.see(100, 24);
+    c.key(KeyCode::Esc);
+    let out = c.see(100, 24);
+    assert!(out.contains("Next ─") && out.contains("write the docs"), "{out}");
+    // A task that is opened from the conversation goes back there.
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    c.see(100, 24);
+    c.key(KeyCode::Esc);
+    assert!(!c.see(100, 24).contains("next · "));
 }
 
 fn queue(tasks: &[(i64, &str)], held: Value, arrived: Value) -> Value {
@@ -2445,23 +2536,14 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     type_str(&mut c.f.app, "/roles");
     c.key(KeyCode::Enter);
     let out = c.see(80, 24);
-    assert!(["Coordinator", "Claude", "Executor", "Codex", "gpt-6", "high", "own subagents: yes"]
-        .iter().all(|needle| out.contains(needle)), "{out}");
-    // Every role explains itself, not only the chosen one, and stands apart from the next.
-    let out = c.see(80, 40);
-    assert!(out.contains("own subagents: no") && out.matches("own subagents: ").count() == out.matches("model: ").count(), "{out}");
-    // Where they do not all fit, the whole chosen one is in sight.
-    let whole = c.see(80, 12);
-    assert!(!whole.contains("own subagents: no"), "{whole}");
-    for _ in 0..2 { c.key(KeyCode::Down); }
-    let out = c.see(80, 12);
-    assert!(out.contains("▌ Planner") && out.contains("own subagents: no"), "{out}");
+    assert!(["❯ Coordinator  Claude", "Executor     Codex", "gpt-6", "high", "write", "read"].iter().all(|needle| out.contains(needle)), "{out}");
     c.key(KeyCode::Esc);
 
     // /changes opens the changes view.
     type_str(&mut c.f.app, "/changes");
     c.key(KeyCode::Enter);
-    assert!(c.see(80, 24).contains("changes"));
+    let out = c.see(80, 24);
+    assert!(out.contains("no files have been changed here"), "{out}");
     c.key(KeyCode::Esc);
 
     // /mode opens the mode choice; Bypass requires confirmation.
@@ -2644,7 +2726,7 @@ fn what_the_crew_goes_on_with_has_its_page() {
     type_str(&mut c.f.app, "/goal");
     c.key(KeyCode::Enter);
     let out = c.see(100, 24);
-    assert!(out.contains("Nothing comes by itself. /goal TEXT works") && !out.contains("Remove"), "{out}");
+    assert!(out.contains("nothing comes by itself · /goal TEXT") && !out.contains("Remove"), "{out}");
     c.key(KeyCode::Esc);
     let at = crate::model::now_ms() + 3 * 3_600_000;
     let timer = |text: &str, every| json!({"text": text, "command": Command::Message(text.into()), "at": at, "every": every, "made": text.len()});
@@ -2657,7 +2739,7 @@ fn what_the_crew_goes_on_with_has_its_page() {
     c.key(KeyCode::Enter);
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = c.see(w, h);
-        assert!(["▌ ", "goal", "all tests pass", "round 3 of 10", "· later"].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");
+        assert!(["❯ ", "goal", "all tests pass", "round 3 of 10", "comes by itself"].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");
         assert!(h < 16 || out.contains("every 30m") && out.contains("publish it"), "{w}x{h}: {out}");
     }
     c.key(KeyCode::Down);
@@ -2730,7 +2812,8 @@ fn a_role_that_goes_hands_no_click_or_key_to_the_next_one() {
     // Not drawn yet: enter has nobody to go to.
     look(&mut c.f.app);
     c.key(KeyCode::Enter);
-    assert!(locate(&mut c.f.app, "Reviewer") == at);
+    // The list has one row less, so another role stands there now.
+    assert!(locate(&mut c.f.app, "Executor") == at);
     mouse(&mut c, MouseEventKind::Up(MouseButton::Left));
     c.told_nothing();
 }
@@ -2790,34 +2873,49 @@ fn with_roles() -> Crew {
 fn roles_change_agent_model_and_effort() {
     let mut c = with_roles();
     let out = c.see(100, 40);
-    assert!(out.contains("▌ Coordinator") && out.contains("for this crew only") && out.contains("enter Change") && !out.contains("Turn off"), "{out}");
+    assert!(["add the button", "❯ Coordinator  Claude", "roles of this crew", "enter Change model", "←→ Value"].iter().all(|text| out.contains(text)) && !out.contains("Turn off"), "{out}");
     c.key(KeyCode::Down);
-    assert!(c.see(100, 40).contains("▌ Executor       Codex   model: … · effort: default"));
+    assert!(c.see(100, 40).contains("❯ Executor     Codex"));
+    let sent = |c: &mut Crew| {
+        let Command::SetRole { name, role: Some(role) } = c.told() else { panic!("no role was sent") };
+        assert_eq!((name.as_str(), role.job.as_str()), ("executor", CrewDef::built_in().roles["executor"].job.as_str()));
+        // The runner keeps it until the role has ended its work.
+        save(c, None, json!({"next_roles": {"executor": role}}));
+        (role.agent, role.model, role.effort)
+    };
+    // The agent stands before the model, the effort behind it.
+    c.key(KeyCode::Left);
     c.key(KeyCode::Enter);
     let out = c.see(100, 40);
-    assert!(out.contains("executor · crew default (only this one)") && out.contains("Save"), "{out}");
-    let agent = |c: &Crew| if let Screen::Crew(window) = &c.f.app.screen { window.model_agents().first().copied() } else { None };
-    for _ in 0..3 { if agent(&c) != Some(AgentKind::Claude) { c.key(KeyCode::Right); } }
-    assert_eq!(agent(&c), Some(AgentKind::Claude));
+    assert!(out.contains("❯ Codex    in use") && out.contains("Executor · agent") && out.contains("enter Choose"), "{out}");
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    assert_eq!(sent(&mut c), (AgentKind::Claude, String::new(), String::new()));
     catalog(&mut c.f.app, AgentKind::Claude);
-    c.key(KeyCode::Down);
-    c.key(KeyCode::Right);
-    c.key(KeyCode::Down);
-    for _ in 0..2 { c.key(KeyCode::Right); }
-    c.key(KeyCode::Enter);
-    let Command::SetRole { name, role: Some(role) } = c.told() else { panic!("no role was sent") };
-    assert_eq!((name.as_str(), role.agent, role.model.as_str(), role.effort.as_str()), ("executor", AgentKind::Claude, "opus", "high"));
-    assert_eq!(role.job, CrewDef::built_in().roles["executor"].job);
-    // The runner keeps it until the role has ended its work.
-    save(&c, None, json!({"next_roles": {"executor": role}}));
     let out = c.see(100, 40);
-    assert!(out.contains("▌ Executor       Codex") && out.contains("→ Claude · model: opus · effort: high, once its work has ended"), "{out}");
-    // Saved without a change it sends nothing.
+    assert!(out.contains("❯ Executor     Codex → Claude"), "it returns to the list: {out}");
+    c.key(KeyCode::Right);
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 40);
+    assert!(out.contains("opus") && out.contains("sonnet") && out.contains("Executor · model"), "{out}");
+    for _ in 0..5 { c.key(KeyCode::Up); }
+    while !c.see(100, 40).contains("❯ opus") { c.key(KeyCode::Down); }
+    c.key(KeyCode::Enter);
+    assert_eq!(sent(&mut c), (AgentKind::Claude, "opus".into(), String::new()));
+    c.see(100, 40);
+    c.key(KeyCode::Right);
+    c.key(KeyCode::Enter);
+    for _ in 0..2 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Enter);
+    assert_eq!(sent(&mut c), (AgentKind::Claude, "opus".into(), "high".into()));
+    let out = c.see(100, 40);
+    assert!(out.contains("Codex → Claude") && out.contains("→ opus") && out.contains("→ high"), "{out}");
+    // Chosen without a change it sends nothing.
     c.key(KeyCode::Enter);
     c.key(KeyCode::Enter);
     c.told_nothing();
     c.key(KeyCode::Esc);
-    assert!(!c.see(100, 40).contains("for this crew only"));
+    assert!(!c.see(100, 40).contains("roles of this crew"));
 }
 
 /// What the user made of the roles is the start of other crews too (asked for on 2026-12-26).
@@ -2894,44 +2992,260 @@ fn roles_turn_off_and_on_but_not_the_coordinator() {
     let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder: None, runtime: json!({"off_roles": {"tester": tester}}) };
     db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
     let out = c.see(100, 40);
-    assert!(out.contains("▌ Tester         Claude  off") && out.contains("x Turn on"), "{out}");
+    assert!(out.contains("❯ Tester       off") && out.contains("x Turn on") && !out.contains("enter "), "{out}");
     c.press('x');
     assert_eq!(c.told(), Command::SetRole { name: "tester".into(), role: Some(tester) });
 }
 
 #[test]
-fn a_role_that_does_not_fit_stays_in_its_form() {
+fn more_of_a_role_has_its_lists_and_the_job_its_form() {
     let mut c = with_roles();
-    let at = locate(&mut c.f.app, "Tester");
+    c.f.app.ctx.cfg.frag.mouse = true;
+    c.see(120, 30);
+    // The first click chooses the value, the next one opens it.
+    let at = locate(&mut c.f.app, "tests, after changes");
     click(&mut c.f.app, at);
+    assert!(c.see(120, 30).contains("enter More"));
+    std::thread::sleep(Duration::from_millis(460));
     click(&mut c.f.app, at);
-    // Access write after every change could loop.
-    for _ in 0..3 { c.key(KeyCode::Down); }
-    c.key(KeyCode::Right);
+    for (w, h) in SIZES {
+        let out = c.see(w, h);
+        assert!(out.contains("❯ access         tests") && out.contains("Tester · more"), "{w}x{h}: {out}");
+    }
     c.key(KeyCode::Enter);
     let out = c.see(100, 40);
-    assert!(out.contains("could loop") && out.contains("tester · crew default"), "{out}");
+    assert!(out.contains("❯ tests  in use") && out.contains("Tester · access"), "{out}");
+    // Access write after every change could loop.
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 40);
+    assert!(out.contains("could loop") && out.contains("❯ write"), "{out}");
     c.told_nothing();
     c.key(KeyCode::Esc);
-    assert!(c.see(100, 40).contains("▌ Tester"));
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    let Command::SetRole { name, role: Some(role) } = c.told() else { panic!("no role was sent") };
+    assert_eq!((name.as_str(), role.run, role.access), ("tester", crate::crew::def::RunRule::OnRequest, crate::crew::def::Access::Tests));
+    // Another window changed the role while its job is written: that stays.
+    let form = |c: &mut Crew| { for _ in 0..5 { c.key(KeyCode::Down); } c.key(KeyCode::Enter); type_str(&mut c.f.app, "x"); };
+    form(&mut c);
+    let mut changed = role.clone();
+    changed.access = crate::crew::def::Access::Read;
+    save(&c, None, json!({"next_roles": {"tester": changed}}));
+    c.see(100, 40);
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 40);
+    assert!(out.contains("this role changed meanwhile") && out.contains("failed.x"), "{out}");
+    c.told_nothing();
+    save(&c, None, json!({"next_roles": {}}));
+    c.key(KeyCode::Esc);
+    for _ in 0..5 { c.key(KeyCode::Up); }
+    c.key(KeyCode::Down);
+    // Back where it was opened. The job needs room.
+    let out = c.see(100, 40);
+    assert!(out.contains("❯ run ") && out.contains("Tester · more"), "{out}");
+    for _ in 0..5 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 40);
+    assert!(out.contains("tester · crew default (only this one)") && !out.contains("add the button"), "{out}");
+    type_str(&mut c.f.app, "First: ");
+    c.key(KeyCode::Enter);
+    let Command::SetRole { role: Some(role), .. } = c.told() else { panic!("no role was sent") };
+    assert!(role.job.ends_with("First:"), "{}", role.job);
+    assert!(c.see(100, 40).contains("❯ job"));
+    for _ in 0..2 { c.key(KeyCode::Esc); }
+    assert!(!c.see(100, 40).contains("Tester · more"));
+}
+
+/// What a review found on 2026-12-28: a list that changes while it is open hands no key to another entry.
+#[test]
+fn what_is_chosen_stays_when_a_list_changes() {
+    let mut c = with_roles();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    let live = |c: &mut Crew, ids: &[&str]| {
+        let fake = crate::live::tests::Fake::default();
+        fake.catalogs.lock().unwrap().insert(AgentKind::Claude, ids.iter().map(|id| crate::live::ModelInfo { id: (*id).into(), ..Default::default() }).collect());
+        c.f.app.live = crate::live::Live::with(std::sync::Arc::new(fake));
+        catalog(&mut c.f.app, AgentKind::Claude);
+    };
+    let choose = |c: &mut Crew, value: &str| {
+        for _ in 0..5 { c.key(KeyCode::Up); }
+        for _ in 0..5 { if c.see(100, 40).contains(&format!("❯ {value}")) { return; } c.key(KeyCode::Down); }
+        panic!("no {value}: {}", c.see(100, 40));
+    };
+    live(&mut c, &["opus", "sonnet"]);
+    for _ in 0..2 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Enter);
+    choose(&mut c, "sonnet");
+    live(&mut c, &["fable", "opus", "sonnet"]);
+    c.key(KeyCode::Enter);
+    assert!(matches!(c.told(), Command::SetRole { name, role: Some(role) } if name == "planner" && role.model == "sonnet"));
+    // The one that went is not replaced by its neighbour.
+    c.key(KeyCode::Enter);
+    choose(&mut c, "fable");
+    live(&mut c, &["opus", "sonnet"]);
+    c.key(KeyCode::Enter);
+    c.told_nothing();
+    c.key(KeyCode::Esc);
+    // Turned off and on again before the crew has done anything: the last wish for its model stays.
+    c.key(KeyCode::Enter);
+    choose(&mut c, "sonnet");
+    c.key(KeyCode::Enter);
+    for _ in 0..2 { c.press('x'); }
+    let sent: Vec<_> = (0..3).map(|_| c.told()).collect();
+    assert!(matches!(&sent[1], Command::SetRole { role: None, .. }) && matches!(&sent[2], Command::SetRole { role: Some(role), .. } if role.model == "sonnet"), "{sent:?}");
+    c.key(KeyCode::Esc);
+    // A press on a key in the hints counts only for what was chosen then.
+    save(&c, None, queue(&[(1, "write the docs"), (2, "tidy the tests")], Value::Null, json!([])));
+    type_str(&mut c.f.app, "/next");
+    c.key(KeyCode::Enter);
+    c.see(120, 30);
+    let at = locate(&mut c.f.app, "x Cancel");
+    let mouse = |c: &mut Crew, kind| c.f.app.on_mouse(MouseEvent { kind, column: at.0, row: at.1, modifiers: KeyModifiers::NONE });
+    c.see(120, 30);
+    mouse(&mut c, MouseEventKind::Down(MouseButton::Left));
+    save(&c, None, queue(&[(2, "tidy the tests")], Value::Null, json!([])));
+    assert!(c.see(120, 30).contains("❯ 1  tidy the tests"));
+    mouse(&mut c, MouseEventKind::Up(MouseButton::Left));
+    c.told_nothing();
+}
+
+#[test]
+fn a_phone_shows_the_values_beside_the_chosen_one() {
+    let mut c = with_roles();
+    c.see(46, 24);
+    let row = |c: &mut Crew| c.see(46, 24).lines().find(|line| line.contains("Reviewer")).unwrap().to_owned();
+    let (first, out) = (row(&mut c), c.see(46, 24));
+    assert!(!first.contains("Agy") && !first.contains("read") && out.contains("←→ Value") && out.contains("esc Back"), "{out}");
+    c.key(KeyCode::Left);
+    assert!(row(&mut c).contains("Agy"));
+    for _ in 0..3 { c.key(KeyCode::Right); }
+    assert!(row(&mut c).contains("read, after changes"));
+    // Where only one fits it is the chosen one.
+    let out = c.see(24, 24);
+    assert!(out.lines().any(|line| line.contains("Reviewer") && line.contains("read,")), "{out}");
+}
+
+#[test]
+fn a_list_of_a_role_that_goes_changes_nothing() {
+    let mut c = with_roles();
+    for _ in 0..4 { c.key(KeyCode::Down); }
+    c.key(KeyCode::Enter);
+    assert!(c.see(100, 40).contains("Tester · model"));
+    let mut saved = db::load(&c.runner.conn, &c.sid).unwrap();
+    let tester = saved.def.roles.remove("tester").unwrap();
+    let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder: None, runtime: json!({"off_roles": {"tester": tester}}) };
+    db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
+    c.see(100, 40);
+    c.key(KeyCode::Enter);
+    assert!(c.see(100, 40).contains("changed meanwhile"));
+    c.told_nothing();
 }
 
 #[test]
 fn the_chosen_role_is_in_sight_at_every_size() {
     let mut c = with_roles();
-    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+    for (w, h) in SIZES {
         for _ in 0..5 { c.key(KeyCode::Up); }
-        assert!(c.see(w, h).contains("▌ Coordinator"), "{w}x{h}");
+        assert!(c.see(w, h).contains("❯ Coordinator"), "{w}x{h}");
         for name in ["Executor", "Planner", "Reviewer", "Tester"] {
             c.key(KeyCode::Down);
             let out = c.see(w, h);
-            assert!(out.contains(&format!("▌ {name}")), "{w}x{h} {name}: {out}");
+            assert!(out.contains(&format!("❯ {name}")) && out.contains("roles of this crew") && out.contains("esc Back"), "{w}x{h} {name}: {out}");
         }
+    }
+}
+
+/// No list breaks a window, however small.
+#[test]
+fn the_lists_fit_every_window() {
+    let mut c = with_roles();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    contexts(&c);
+    let at = crate::model::now_ms() + 3 * 3_600_000;
+    let mut runtime = queue(&[(1, "napíš README 日本語 a ešte niečo dlhé"), (2, "tidy the tests")], Value::Null, json!([]));
+    runtime["goal"] = json!({"text": "all tests pass 日本語", "rounds": 3, "tokens": 120_000});
+    runtime["timers"] = json!([{"text": "check the build", "command": Command::Message("x".into()), "at": at, "every": null, "made": 1}]);
+    save(&c, None, runtime);
+    let sizes = || [1u16, 8, 20, 46, 100].into_iter().flat_map(|w| [1u16, 3, 5, 8, 30].map(|h| (w, h)));
+    let all = |c: &mut Crew, what: &str| for (w, h) in { look(&mut c.f.app); sizes() } {
+        let out = render(&mut c.f.app, w, h);
+        assert!(w < 40 || h < 6 || out.contains(what), "{w}x{h}: {out}");
+    };
+    all(&mut c, "❯ Coordinator");
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    all(&mut c, "Executor · model");
+    c.key(KeyCode::Esc);
+    for _ in 0..2 { c.key(KeyCode::Right); }
+    all(&mut c, "❯ Executor");
+    c.key(KeyCode::Enter);
+    all(&mut c, "❯ access");
+    c.key(KeyCode::Esc);
+    c.press('s');
+    all(&mut c, "Save these roles");
+    for _ in 0..2 { c.key(KeyCode::Esc); }
+    for (line, what) in [("/context", "❯ Coordinator"), ("/usage", "❯ Claude"), ("/next", "❯ 1"), ("/goal", "all tests pass"), ("/changes", "no files"), ("/btw list", "btw")] {
+        type_str(&mut c.f.app, line);
         c.key(KeyCode::Enter);
-        let out = c.see(w, h);
-        assert!(out.contains("Agent") && out.contains("esc Back"), "{w}x{h}: {out}");
+        all(&mut c, what);
         c.key(KeyCode::Esc);
     }
+}
+
+#[test]
+fn a_click_finds_the_rows_and_the_keys_of_a_list() {
+    let mut c = with_roles();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    // Where a text stands in the lower part of a window of this size.
+    let find = |c: &mut Crew, (w, h): (u16, u16), text: &str| {
+        look(&mut c.f.app);
+        let buffer = render_buffer(&mut c.f.app, w, h);
+        let rows: Vec<String> = (0..h).map(|y| (0..w).map(|x| buffer[(x, y)].symbol()).collect()).collect();
+        rows.iter().enumerate().rev().find_map(|(y, row)| Some((row[..row.find(text)?].chars().count() as u16, y as u16))).unwrap_or_else(|| panic!("no {text}: {}", rows.join("\n")))
+    };
+    let press = |c: &mut Crew, at| { std::thread::sleep(Duration::from_millis(460)); click(&mut c.f.app, at); };
+    for size in [(120, 30), (46, 24), (60, 8), (24, 8)] {
+        for _ in 0..5 { c.key(KeyCode::Up); }
+        let at = find(&mut c, size, "Planner");
+        press(&mut c, at);
+        let out = c.see(size.0, size.1);
+        assert!(out.contains("❯ Planner"), "{size:?}: {out}");
+        press(&mut c, at);
+        let out = c.see(size.0, size.1);
+        assert!(!out.contains("❯ Planner") && out.contains("Planner · model"), "{size:?}: {out}");
+        c.key(KeyCode::Esc);
+    }
+    c.key(KeyCode::Esc);
+    save(&c, None, queue(&[(1, "write the docs"), (2, "tidy the tests")], Value::Null, json!([])));
+    type_str(&mut c.f.app, "/next");
+    c.key(KeyCode::Enter);
+    for (arrow, up) in [("↑↓ Order", true), ("↓ Order", false)] {
+        let at = find(&mut c, (120, 30), arrow);
+        press(&mut c, at);
+        assert_eq!(c.told(), Command::Queue(db::Queued::Shift { id: 1, up }));
+    }
+}
+
+/// The wheel and the pages move the conversation: the list below it is short.
+#[test]
+fn the_conversation_scrolls_with_a_list_open() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    let turn = c.asks("tell me all");
+    c.answers(turn, &(1..60).map(|n| format!("- point {n}")).collect::<Vec<_>>().join("\n"));
+    type_str(&mut c.f.app, "/context");
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 24);
+    assert!(out.contains("point 59") && out.contains("❯ Coordinator"), "{out}");
+    c.key(KeyCode::PageUp);
+    let out = c.see(100, 24);
+    assert!(!out.contains("point 59") && out.contains("❯ Coordinator"), "{out}");
+    for _ in 0..20 { c.f.app.on_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 5, row: 5, modifiers: KeyModifiers::NONE }); }
+    let out = c.see(100, 24);
+    assert!(out.contains("point 59") && out.contains("❯ Coordinator"), "{out}");
 }
 
 fn serves(c: &Crew) -> i64 {
@@ -3019,8 +3333,9 @@ fn screens() {
         let known = [(AgentKind::Claude, vec![model("opus", "claude-opus-5-6", true, "high"), model("sonnet", "claude-sonnet-5-6", false, "high")]),
             (AgentKind::Codex, vec![model("gpt-6.2-sol", "", true, "low")]), (AgentKind::Agy, vec![model("gemini-3.8-pro", "", true, "high")])];
         fake.catalogs.lock().unwrap().extend(known);
+        *fake.resets_at_ms.lock().unwrap() = [Some(now_ms() + 2 * 3_600_000), Some(now_ms() + 3 * 86_400_000)];
         c.f.app.live = crate::live::Live::with(std::sync::Arc::new(fake));
-        for agent in AgentKind::ALL { catalog(&mut c.f.app, agent); }
+        for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] { catalog(&mut c.f.app, agent); }
     };
     // The first message with two jobs; `left`: the Tester left something.
     let done = |c: &mut Crew, left: &[&str]| {
@@ -3032,7 +3347,7 @@ fn screens() {
         c.write(Entry::new(Kind::Command, "node --test").role("executor").job(Some(1)).parent(work).with(json!({"exit": 0})));
         let files: Vec<Value> = [("server.js", 96, 0), ("store.js", 41, 0), ("public/index.html", 38, 0), ("public/app.js", 124, 6), ("test/api.test.js", 88, 0)].iter()
             .map(|(name, added, removed)| json!({"path": c.folder.join(name), "status": "A", "added": added, "removed": removed})).collect();
-        c.write(Entry::new(Kind::Changes, "").role("executor").job(Some(1)).parent(work).with(json!({"files": files})));
+        c.write(Entry::new(Kind::Changes, "").role("executor").job(Some(1)).parent(work).with(json!({"files": files, "refs": []})));
         c.write(Entry::new(Kind::Result, "Server, stranka a testy su hotove.").role("executor").job(Some(1)).with(json!({"status": "done", "open": []})));
         c.job(2, "tester", if left.is_empty() { JobState::Done } else { JobState::Partial }, Some(report(if left.is_empty() { Outcome::Done } else { Outcome::Partial }, "API je overene.", left)));
         let check = c.turn("tester", Some(2), json!({}));
@@ -3131,6 +3446,10 @@ fn screens() {
     c.key(KeyCode::Up);
     shoot(&mut c, "queue", 100, 30);
     c.key(KeyCode::Esc);
+    type_str(&mut c.f.app, "/next");
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "next", 100, 22);
+    c.key(KeyCode::Esc);
     let mut cfg = crate::config::Config::default();
     cfg.btw = Some(crate::crew::aside::Settings { agent: AgentKind::Claude, model: String::new(), effort: String::new() });
     for (question, answer) in [("ktory port pouziva server?", "3210, `server.js` ho cita z `PORT`."),
@@ -3143,6 +3462,12 @@ fn screens() {
     type_str(&mut c.f.app, "/btw");
     c.key(KeyCode::Enter);
     shoot(&mut c, "btw", 100, 22);
+    c.key(KeyCode::Esc);
+    let older = crate::crew::aside::enqueue(&c.runner, &c.sid, None, "ake balicky pouziva stranka?", &cfg).unwrap();
+    c.runner.conn.execute("UPDATE aside_messages SET state='done' WHERE aside_id=?1", [older]).unwrap();
+    type_str(&mut c.f.app, "/btw list");
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "btw-list", 100, 22);
     c.key(KeyCode::Esc);
 
     let mut c = empty();
@@ -3205,9 +3530,8 @@ fn screens() {
     look(&mut c.f.app);
     type_str(&mut c.f.app, "/context");
     c.key(KeyCode::Enter);
-    models(&mut c);
     c.key(KeyCode::Down);
-    shoot(&mut c, "context", 100, 24);
+    shoot(&mut c, "context", 100, 26);
     shoot(&mut c, "context-narrow", 50, 18);
     c.key(KeyCode::Esc);
     let timer = |text: &str, minutes: i64, every| json!({"text": text, "command": Command::Message(text.into()), "at": crate::model::now_ms() + minutes * 60_000, "every": every, "made": 0});
@@ -3268,18 +3592,26 @@ fn screens() {
     let mut c = with_roles();
     models(&mut c);
     c.runner.rename_session(&c.sid, "todo stranka").unwrap();
-    shoot(&mut c, "roles", 100, 28);
+    shoot(&mut c, "roles", 100, 18);
     c.key(KeyCode::Down);
     let mut next = CrewDef::built_in().roles["executor"].clone();
     (next.agent, next.model, next.effort) = (AgentKind::Claude, "opus".into(), "high".into());
     save(&c, None, json!({"next_roles": {"executor": next}}));
-    shoot(&mut c, "roles-change", 100, 28);
+    shoot(&mut c, "roles-change", 100, 18);
+    shoot(&mut c, "roles-narrow", 46, 20);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "roles-model", 100, 18);
+    c.key(KeyCode::Esc);
+    for _ in 0..2 { c.key(KeyCode::Right); }
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "roles-more", 100, 18);
+    for _ in 0..5 { c.key(KeyCode::Down); }
     c.key(KeyCode::Enter);
     shoot(&mut c, "role-form", 100, 18);
-    c.key(KeyCode::Esc);
+    for _ in 0..2 { c.key(KeyCode::Esc); }
     c.press('s');
     type_str(&mut c.f.app, "two-claudes");
-    shoot(&mut c, "roles-preset", 100, 28);
+    shoot(&mut c, "roles-preset", 100, 18);
     c.key(KeyCode::Esc);
     c.key(KeyCode::Esc);
     type_str(&mut c.f.app, "/usage");
@@ -3289,8 +3621,10 @@ fn screens() {
         c.f.app.tick_live(crate::model::now_ms());
         std::thread::sleep(Duration::from_millis(5));
     }
-    shoot(&mut c, "usage", 100, 34);
-    c.key(KeyCode::Esc);
+    shoot(&mut c, "usage", 100, 18);
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "usage-agent", 100, 34);
+    for _ in 0..2 { c.key(KeyCode::Esc); }
     does(&mut c, db::State::Works);
     c.key(KeyCode::Esc);
     shoot(&mut c, "list", 100, 18);
@@ -3545,7 +3879,12 @@ fn btw_names_what_its_agent_runs_unasked_and_the_list_shows_times() {
     type_str(&mut c.f.app, "/btw list");
     c.key(KeyCode::Enter);
     let time = crate::model::local_time(aside::list(&c.runner.conn, &c.sid).unwrap()[0].at);
-    for width in [50, 120] { assert!(c.see(width, 16).contains(&time)); }
+    let time = time.split_once(' ').unwrap().1;
+    for width in [50, 120] {
+        let out = c.see(width, 16);
+        let row = out.lines().find(|line| line.contains("❯ a long")).unwrap();
+        assert!(row.trim_end().ends_with(time) && row.contains("Codex") == (width > 50) && out.contains("   btw") && out.contains("add the button"), "{out}");
+    }
     // Another window adds one: the chosen one stays chosen.
     aside::enqueue(&c.runner, &c.sid, None, "newer", &cfg).unwrap();
     db::event(&c.runner.conn, &c.sid, db::Entry::new(Kind::Notice, "news")).unwrap();

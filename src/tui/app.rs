@@ -4237,7 +4237,7 @@ impl App {
         self.take_publish_result();
         self.host_start.is_some() || self.reading.is_some() || self.branch.is_some() || self.indexing.is_some() || !self.stops.is_empty() || match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
-            _ => self.calls.opening.is_some() || self.publishing.is_some(),
+            _ => self.calls.opening.is_some() || self.publishing.is_some() || self.live.refreshing(self.listed_limits()),
         }
     }
 
@@ -4256,6 +4256,9 @@ impl App {
         }
     }
 
+    /// The agents whose limits the list of a crew window shows.
+    fn listed_limits(&self) -> &[AgentKind] { if let Screen::Crew(window) = &self.screen { window.limits() } else { &[] } }
+
     /// Tells the live service what is shown and gives the open screen its current numbers.
     pub(super) fn tick_live(&mut self, now: i64) {
         let enabled = self.ctx.cfg.enabled_agents();
@@ -4263,6 +4266,7 @@ impl App {
         if let Some(Dialog::Usage(f)) = &self.dialog {
             need.quota.extend(f.shown());
         }
+        need.quota.extend(self.listed_limits());
         // Agy saves its model as a label: ask for the models once to know the id.
         let agy = AgentKind::Agy;
         let label = &self.ctx.cfg.agents.agy.default_model;

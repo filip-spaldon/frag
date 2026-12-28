@@ -902,6 +902,13 @@ pub fn format_reset(resets_at_ms: Option<i64>, now: i64, compact: bool) -> Strin
     }
 }
 
+/// The time of a reset within a day, else its day: `18:40`, `Thu`, `Jan 3`. Empty when nobody knows it.
+pub fn format_until(resets_at_ms: Option<i64>, now: i64) -> String {
+    let Some(at) = resets_at_ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single()).map(|at| at.with_timezone(&Local)) else { return String::new() };
+    let hours = (at.timestamp_millis() - now) / 3_600_000;
+    at.format(match hours { ..24 => "%H:%M", 24..144 => "%a", _ => "%b %-d" }).to_string()
+}
+
 /// 7-day sparkline using Unicode eighth-blocks.
 pub fn sparkline(days: &[DayBucket]) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];

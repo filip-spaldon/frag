@@ -6,8 +6,8 @@
 │  ▌ Agent                         Claude · opus-5.6 · default (high)                              │
 │    Helper Codex                  Codex · gpt-6.2-sol · default (low)                             │
 │    Helper Agy                    Agy · gemini-3.8-pro · default (high)                           │
+│    Helper Copilot                Copilot · … · default                                           │
 │    Mode                          auto                                                            │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

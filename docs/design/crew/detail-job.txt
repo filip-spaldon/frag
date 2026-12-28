@@ -8,10 +8,10 @@
    - Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie
    - Kontrast textu na tlacidlach
 
- Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 23:27
+ Coordinator · Claude ─────────────────────────────────────────────────────────────────────── 17:27
    → Tester: Run the tests and try the API.
 
- Tester · Claude ──────────────────────────────────────────────────────────────────────────── 23:27
+ Tester · Claude ──────────────────────────────────────────────────────────────────────────── 17:27
    The tests pass, I try the API for real.
 
    $ node --test

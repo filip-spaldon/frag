@@ -1,11 +1,11 @@
  todo stranka · default · auto                                                       ~/app · master
 
- ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych          23:27
+ ❯ Vytvor webovu stranku na todos, frontend aj backend. Backend v Node bez externych          17:27
    balickov, REST API a ukladanie do suboru. Nech pekne vyzera aj na mobile.
 
    ▸ 3 notes · Executor 5 files +387 -6
 
-  Answer ──────────────────────────────────────────────────────────────────────────────────── 23:27
+  Answer ──────────────────────────────────────────────────────────────────────────────────── 17:27
 
    Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
 
@@ -13,13 +13,13 @@
 
    ▸ How it went · 11 min · 2 jobs · 53k tokens · tests passed · ! 2 points not finished
 
- ❯ ako to cele spustim?                                                                       23:27
+ ❯ ako to cele spustim?                                                                       17:27
 
    1 │ cd ~/Work/todo
    2 │ node server.js
    Potom otvor http://127.0.0.1:3210. Server zastavis cez Ctrl+C.
 
- ❯ vyzera to dobre                                                                            23:27
+ ❯ vyzera to dobre                                                                            17:27
 
    Super. Zmeny ostavaju necommitnute, ako si chcel.
 

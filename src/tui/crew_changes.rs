@@ -2,9 +2,10 @@
 
 use super::code::{self, Lang, Reader};
 use super::crew_detail::made;
-use super::crew_talk::ruled;
-use super::theme::{self, accent, bold, dim, warn};
-use super::ui::{plural, spread, truncate_left};
+use super::crew_chosen::Chosen;
+use super::crew_list::{self, MARK, Row};
+use super::theme::{self, accent, bold, dim, plain, warn};
+use super::ui::{head_fit, plural, truncate_left};
 use crate::cli::plain as printable;
 use crate::crew::db::{self, Kind};
 use crate::crew::record::{ChangedFile, DiffScan, Recorder, RefMove, listed};
@@ -15,6 +16,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
+use unicode_width::UnicodeWidthStr;
 
 /// Bytes of one diff.
 const DIFF: usize = 256 << 10;
@@ -25,8 +27,19 @@ struct File {
     by: Vec<(i64, String, i64, ChangedFile)>,
 }
 
-#[derive(Clone, Copy)]
-enum Row { Gap, Title(&'static str, usize), File(usize), Ref(usize) }
+impl File {
+    /// Lines added and removed, over all turns.
+    fn counts(&self) -> (u32, u32) { self.by.iter().fold((0, 0), |sum, by| (sum.0 + by.3.added, sum.1 + by.3.removed)) }
+
+    /// What became of it, unless it was only changed. Created by the crew and changed later is still new.
+    fn what(&self) -> &'static str {
+        match (self.by.first().map(|by| by.3.status), self.by.last().map(|by| by.3.status)) {
+            (_, Some('D')) => "deleted",
+            (Some('A'), _) | (_, Some('A')) => "new",
+            _ => "",
+        }
+    }
+}
 
 /// The first line of a part of a diff, before and after.
 fn hunk(line: &str) -> Option<(usize, usize)> {
@@ -49,7 +62,8 @@ pub(super) struct Changes {
     scan: Arc<DiffScan>,
     files: Vec<File>,
     refs: Vec<RefMove>,
-    pub sel: usize,
+    /// The files, then the refs.
+    pub sel: Chosen,
     pub diff: Option<Diff>,
 }
 
@@ -77,45 +91,31 @@ impl Changes {
             }
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(Self { recorder: Arc::new(recorder), scan: Arc::default(), files, refs, sel: 0, diff: None })
+        Ok(Self { recorder: Arc::new(recorder), scan: Arc::default(), files, refs, sel: Chosen::default(), diff: None })
     }
 
     /// The same view after the crew went on.
     pub fn renewed(&mut self, store: &Store, session: &str, view: &View) -> Result<()> {
         let new = Self::open(store, session, view)?;
-        let (sel, diff) = (self.sel, self.diff.take());
+        let (sel, diff) = (std::mem::take(&mut self.sel), self.diff.take());
         *self = Self { sel, diff, scan: self.scan.clone(), ..new };
         Ok(())
     }
 
-    fn rows(&self) -> Vec<Row> {
-        let mut rows = Vec::new();
-        if !self.files.is_empty() {
-            rows.push(Row::Title("Files", self.files.len()));
-            rows.extend((0..self.files.len()).map(Row::File));
-        }
-        if !self.refs.is_empty() {
-            if !rows.is_empty() { rows.push(Row::Gap); }
-            rows.push(Row::Title("Refs", 0));
-        }
-        rows.extend((0..self.refs.len()).map(Row::Ref));
-        rows
+    /// The chosen entry has no diff to show.
+    pub fn is_empty(&self) -> bool { self.chosen().is_none() }
+
+    pub fn entries(&self) -> usize { self.files.len() + self.refs.len() }
+
+    /// What tells the entries apart. No path of a file begins like a ref.
+    pub fn names(&self) -> Vec<String> {
+        self.files.iter().map(|file| file.path.to_string_lossy().into_owned()).chain(self.refs.iter().map(|moved| format!("ref {}", moved.name))).collect()
     }
 
-    /// The files, by the row each stands in.
-    fn choices(&self) -> Vec<(usize, usize)> {
-        self.rows().into_iter().enumerate().filter_map(|(row, what)| if let Row::File(at) = what { Some((row, at)) } else { None }).collect()
-    }
+    pub fn step(&mut self, down: bool) { let names = self.names(); self.sel.step(&names, down); }
 
-    /// No file has a diff to show.
-    pub fn is_empty(&self) -> bool { self.files.is_empty() }
-
-    pub fn step(&mut self, down: bool) {
-        let last = self.choices().len().saturating_sub(1);
-        self.sel = if down { (self.sel + 1).min(last) } else { self.sel.min(last).saturating_sub(1) };
-    }
-
-    fn chosen(&self) -> Option<&File> { self.files.get(self.sel.min(self.files.len().saturating_sub(1))) }
+    /// The chosen file. A ref has no diff.
+    fn chosen(&self) -> Option<&File> { self.files.get(self.sel.now(&self.names())?) }
 
     /// The chosen file on the disk.
     pub fn path(&self) -> Option<PathBuf> {
@@ -200,48 +200,40 @@ impl Changes {
         lines
     }
 
-    /// The list in rows, with the number of the choice each holds and the chosen row.
-    pub fn lines(&self, shown: impl Fn(&Path) -> String, width: usize) -> (Vec<(Line<'static>, Option<usize>)>, usize) {
-        let rows = self.rows();
-        if rows.is_empty() {
-            let none = if self.recorder.in_git() { "No files have been changed here." } else { "This folder is not in a git repository, so frag follows no changes here." };
-            return (vec![(Line::styled(none, dim()), None)], 0);
-        }
-        let choices = self.choices();
-        let chosen = choices.get(self.sel.min(choices.len().saturating_sub(1))).map_or(0, |(row, _)| *row);
-        let lines = rows.into_iter().enumerate().map(|(n, row)| {
-            let choice = choices.iter().position(|(at, _)| *at == n);
-            let mark = if choice.is_some() && n == chosen { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
-            let line = match row {
-                Row::Gap => Line::default(),
-                Row::Title(title, files) => {
-                    let count = if files > 0 { plural(files, "file", "files") } else { String::new() };
-                    ruled(vec![Span::styled(title, bold())], &count, width)
-                }
-                Row::Ref(at) => {
-                    let moved = &self.refs[at];
-                    let side = |id: &Option<String>| id.as_deref().map_or("none".into(), |id| id.chars().take(7).collect::<String>());
-                    Line::raw(format!("  {}  {} → {}", printable(&moved.name), side(&moved.from), side(&moved.to)))
-                }
-                Row::File(at) => self.file(at, mark, &shown, width),
-            };
-            (line, choice)
+    /// The files, then the refs that moved, and the chosen entry.
+    pub fn rows(&mut self, shown: impl Fn(&Path) -> String, width: usize) -> (Vec<Row>, usize) {
+        let names = self.names();
+        let sel = self.sel.shown(&names);
+        let files: Vec<_> = self.files.iter().map(|file| {
+            let (added, removed) = file.counts();
+            (shown(&file.path), format!("+{added}"), format!("−{removed}"), file.what())
         }).collect();
-        (lines, chosen)
+        let widest = |sizes: &mut dyn Iterator<Item = usize>| sizes.max().unwrap_or(0);
+        let (added, removed) = (widest(&mut files.iter().map(|file| file.1.width())), widest(&mut files.iter().map(|file| file.2.width())));
+        let what = widest(&mut files.iter().map(|file| file.3.len()));
+        let room = width.saturating_sub(MARK + 2 + added + 1 + removed + if what > 0 { what + 2 } else { 0 } + 1);
+        let paths = widest(&mut files.iter().map(|file| file.0.width())).min(room);
+        let mut rows: Vec<Row> = files.into_iter().enumerate().map(|(at, (path, plus, minus, what))| {
+            let path = truncate_left(&path, room);
+            let gap = " ".repeat(paths.saturating_sub(path.width()) + 2 + added - plus.width());
+            Row::of(at, vec![Span::styled(path, crew_list::name(at == sel, plain())), Span::raw(gap), Span::styled(plus, theme::added()), Span::raw(" ".repeat(1 + removed - minus.width())),
+                Span::styled(minus, theme::removed()), Span::styled(format!("  {what}"), dim())])
+        }).collect();
+        rows.extend(self.refs.iter().enumerate().map(|(at, moved)| {
+            let side = |id: &Option<String>| id.as_deref().map_or("none".into(), |id| id.chars().take(7).collect::<String>());
+            let at = self.files.len() + at;
+            Row::of(at, vec![Span::styled(head_fit(&format!("{}  {} → {}", printable(&moved.name), side(&moved.from), side(&moved.to)), width.saturating_sub(MARK + 1)), crew_list::name(at == sel, dim()))])
+        }));
+        (rows, sel)
     }
 
-    fn file(&self, at: usize, mark: Span<'static>, shown: impl Fn(&Path) -> String, width: usize) -> Line<'static> {
-        let file = &self.files[at];
-        let all = || file.by.iter().map(|by| &by.3);
-        // Created by the crew and changed later is still new.
-        let last = file.by.last().map_or('M', |by| by.3.status);
-        let status = if last == 'M' && all().next().is_some_and(|first| first.status == 'A') { 'A' } else { last };
-        let sum = |count: fn(&ChangedFile) -> u32| all().map(count).sum::<u32>();
-        let right = vec![Span::styled(format!("+{}", sum(|file| file.added)), theme::added()), Span::raw(" "),
-            Span::styled(format!("−{}", sum(|file| file.removed)), theme::removed())];
-        let room = width.saturating_sub(7 + right.iter().map(Span::width).sum::<usize>());
-        let left = vec![mark, Span::styled(format!("{status}  "), warn()), Span::raw(truncate_left(&shown(&file.path), room))];
-        spread(left, right, width)
+    /// What the list is about: `4 files · +387 −6`, or why there is nothing.
+    pub fn about(&self) -> String {
+        if self.files.is_empty() && self.refs.is_empty() {
+            return if self.recorder.in_git() { "no files have been changed here" } else { "this folder is not in a git repository, so frag follows no changes here" }.into();
+        }
+        let (added, removed) = self.files.iter().map(File::counts).fold((0, 0), |sum, file| (sum.0 + file.0, sum.1 + file.1));
+        format!("{} · +{added} −{removed}", plural(self.files.len(), "file", "files"))
     }
 
     /// How the paths read: from the project's folder, else from the home folder.

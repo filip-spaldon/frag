@@ -1,8 +1,10 @@
 //! The end of the conversation: messages that came while the crew works, and the tasks that wait behind the work.
 
+use super::crew_chosen::Chosen;
+use super::crew_list::{self, MARK, Row};
 use super::crew_talk::{Item, Rows, ruled, time_of, yours};
 use super::theme::{self, dim, plain, warn};
-use super::ui::head_fit;
+use super::ui::{head_fit, plural};
 use crate::cli::plain as printable;
 use crate::crew::db::{self, Command, Queued, State};
 use crate::crew::def::COORDINATOR;
@@ -42,6 +44,51 @@ pub(super) fn change(id: i64, key: Key) -> Command {
 #[derive(Clone, Copy)]
 pub(super) enum Key { Add, Drop, Up, Down }
 
+/// The tasks that wait, without those the user has just taken out. `sent`: the commands the crew has not done yet.
+fn waiting<'a>(view: &'a View, sent: impl Iterator<Item = &'a Command>) -> Vec<(usize, &'a Task)> {
+    let gone: Vec<i64> = sent.filter_map(|command| if let Command::Queue(Queued::Add(id) | Queued::Drop(id)) = command { Some(*id) } else { None }).collect();
+    view.queue.tasks.iter().filter(|task| !gone.contains(&task.id)).enumerate().collect()
+}
+
+/// Their numbers, which stay the same whatever the order.
+pub(super) fn names<'a>(view: &'a View, sent: impl Iterator<Item = &'a Command>) -> Vec<String> { waiting(view, sent).iter().map(|(_, task)| task.id.to_string()).collect() }
+
+/// The rows of `/next`, the chosen task and what the list is about.
+pub(super) fn rows<'a>(view: &'a View, sent: impl Iterator<Item = &'a Command>, sel: &mut Chosen, width: usize) -> (Vec<Row>, usize, String) {
+    let tasks = waiting(view, sent);
+    let chosen = sel.shown(&tasks.iter().map(|(_, task)| task.id.to_string()).collect::<Vec<_>>());
+    let about = match (tasks.len(), why(view)) {
+        (0, _) if width < 60 => "nothing waits · /next TEXT adds a task".into(),
+        (0, _) => "nothing waits · /next TEXT puts a task behind the work".into(),
+        (count, "") => format!("next · {}", plural(count, "task", "tasks")),
+        (count, why) => format!("next · {} · {why}", plural(count, "task", "tasks")),
+    };
+    let numbers = tasks.len().to_string().len();
+    let rows = tasks.iter().map(|(at, task)| {
+        let time = time_of(task.at);
+        let lead = format!("{:>numbers$}  ", at + 1);
+        let room = width.saturating_sub(MARK + lead.width() + 2 + time.width() + 1);
+        let text = one_line(task, room);
+        let gap = " ".repeat(room.saturating_sub(text.width()) + 2);
+        Row::of(*at, vec![Span::styled(lead, dim()), Span::styled(text, crew_list::name(*at == chosen, plain())), Span::raw(gap), Span::styled(time, dim())])
+    }).collect();
+    (rows, chosen, about)
+}
+
+fn one_line(task: &Task, room: usize) -> String {
+    let text = printable(task.text.trim()).replace(['\n', '\t'], " ");
+    if text.is_empty() { "(images)".into() } else { head_fit(&text, room) }
+}
+
+/// Why the tasks do not start by themselves.
+fn why(view: &View) -> &'static str {
+    match view.queue.held {
+        Some(Held::Stopped) => "wait since the stop",
+        Some(Held::Failed) => "wait, as the work before failed",
+        None => "",
+    }
+}
+
 impl Rows<'_> {
     /// What the user wrote meanwhile, until it is with an agent or in the queue.
     pub(super) fn arrived(&mut self) {
@@ -64,11 +111,7 @@ impl Rows<'_> {
         self.gap();
         let end = if count == 1 { "1 task".into() } else { format!("{count} tasks") };
         self.add(None, [ruled(vec![Span::styled(" Next", theme::key())], &end, self.width)]);
-        let why = match queue.held {
-            Some(Held::Stopped) => "wait since the stop",
-            Some(Held::Failed) => "wait, as the work before failed",
-            None => "",
-        };
+        let why = why(self.view);
         if !why.is_empty() {
             let goes = if is_held(self.view) { " · enter starts them" } else { "" };
             self.add(None, [Line::styled(head_fit(&format!("  {why}{goes}"), self.width), warn())]);
@@ -78,8 +121,7 @@ impl Rows<'_> {
             let lead = format!("  {:>names$}  ", at + 1);
             let time = if self.width >= 30 { time_of(task.at) } else { String::new() };
             let room = self.width.saturating_sub(lead.width() + time.width() + 2);
-            let text = printable(task.text.trim()).replace(['\n', '\t'], " ");
-            let text = if text.is_empty() { "(images)".into() } else { head_fit(&text, room) };
+            let text = one_line(task, room);
             let gap = " ".repeat(room.saturating_sub(text.width()) + 2);
             self.add(Some(Item::Next(task.id)), [Line::from(vec![Span::styled(lead, dim()), Span::styled(text, plain()), Span::raw(gap), Span::styled(time, dim())])]);
         }

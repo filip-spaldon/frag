@@ -718,8 +718,8 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
 - **Work in progress** opens too: the line of a role leads to the details of its job, the Coordinator's own line (also "waits for your answer" while its question stands below) and `enter` on an empty
   line to those of the whole turn. They grow while the work goes on.
 - **Context** (`/context`, `src/tui/crew_context.rs`): how much of its context the own session of each role uses, as its agent reports it;
-  what is not reported reads "not known yet". It looks like `/usage`: a line with the role, its agent, model and effort, and below it a block bar in the colors of a quota,
-  with a rule between two roles when there is room; one line for each role when the window is narrower than 64 columns or they do not all fit. The agents compact by themselves, and the conversation says when. `enter` lets a role that rests make
+  what is not reported reads "not known yet". A row for each role with its agent, a block bar in the colors of a quota, the percent, what is used and when it made room; where that does not fit, the agent, half of the
+  bar and the time give way, in this order. The agents compact by themselves, and the conversation says when. `enter` lets a role that rests make
   room now, Claude, Agy and Copilot through their `/compact`, Codex through `thread/compact/start`; `/compact` does it for the Coordinator, `/compact ROLE` for one role and `/compact all` for
   every role that has a session, one after another once the crew rests. Agy ends that turn
   without a word about it, so frag notes it itself, and what is left shows after the next turn.
@@ -727,7 +727,7 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
 - **Code** (`src/tui/code.rs`): a block is named and colored by the word after its fence as the agent wrote it, which the prompts ask to be the real language (Blood is known). Commands in the details, the whole question, code in answers and diffs have colors and, from two lines on,
   line numbers, which a copied selection leaves out. frag's own small reader knows the shell with its heredocs, scripts, Python, Rust, Lua,
   SQL, data, CSS and HTML; the text itself is never changed. A long line of commands breaks after each `;` and before each `&&`, and at a pipe that does not fit.
-- The details of what still runs, `/roles`, `/context` and the states in the list move like the conversation. In the details each part stands apart.
+- The details of what still runs, the lists above the line and the states in the list move like the conversation. In the details each part stands apart.
 - **Mouse**: the text a click would act on takes the accent color below the mouse, everywhere in frag; its background
   stays. A button is filled with the color of the text. A key press takes that away. In the conversation only what leads
   somewhere is such a text: no message and no answer, but the `…` below a long message, which shows all of it. One click opens it;
@@ -753,7 +753,12 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
   A click on a card's key answers only the card it was pressed on. A reason belongs to its question: when that got its
   answer elsewhere, the text stays with a line that says so, `enter` does nothing, `tab` makes it a message and `esc` drops it.
   That message is text whatever it begins with: `/stop` in it is no command of frag, nor of the agent.
-- `c` on a chosen item or in its details shows the changes: the files of the project in git and the moved refs. `enter` shows a diff.
+- **Lists above the line** (`src/tui/crew_list.rs`, `src/tui/crew_lists.rs`). What a command shows in a few rows opens where the list of `/model` does, between the conversation and the line, and the conversation stays in sight:
+  `/agent` or `/roles`, `/context`, `/usage`, `/next`, `/changes`, `/btw list`, and `/goal`, `/loop`, `/schedule` without a text. The chosen row has the mark `❯`, the last, dim row says what it is a list of, or why it is empty,
+  and the keys stand in the bottom row. It has the height of the other lists (at most 10 rows), and says which part is in sight (`3–5 of 8`). `↑↓` choose, `esc` closes, `PgUp`, `PgDn` and the wheel move the conversation. A click chooses a row or one of its
+  values, a click on the chosen one does what `enter` does. The chosen entry is known by its name, so one that goes meanwhile hands no key and no click to the next, not even on the keys in the bottom row. The whole window is for what needs it: a diff, details, a side conversation, the statistics of the usage, the job of a role, the settings.
+- `/usage` has a row for each agent that is turned on, with its first two limits as a bar, the percent and the time of the reset (`until 18:40`, `until Thu`; one limit to a row in a narrow window). While it is open the limits are asked for as in the Usage dialog; numbers that are old because the last request failed say how old they are in the place of the first reset. `r` asks now, `enter` opens that dialog at the agent.
+- `c` on a chosen item or in its details, or `/changes`, lists the files of the project in git that changed, with the lines added and removed, and the moved refs. `enter` shows a diff on the whole window.
   `o` in the list and in the diff shows the file in the user's file manager, and so does a click on the name of a file in the Work rows; the rest of such a row opens the job.
 - **File manager** (`src/reveal.rs`). A file is only shown there, marked, never opened or run. A deleted one opens its nearest folder that is left, a folder opens itself, and a link is marked itself.
   Linux: the default for `inode/directory` (`xdg-mime`); Flea, Nautilus, Dolphin and Nemo are started with the file, others are asked over D-Bus (`org.freedesktop.FileManager1`), and else
@@ -1655,7 +1660,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
     Codex answers `turn/steer`, Agy takes a second `session/prompt`. Until the agent says that it has it, the message has no place yet: when the turn ends before, it goes to the Coordinator, which also hears
     what a role was given. What was added stays part of the turn's input when that has to go on later.
   - **It is a task of its own**: it goes into the queue (`Next`), at most 20 tasks. The next one begins when the work before is wholly done: no job, check, question, card, goal or message is open. It gets its own notes, work and answer. Never two run at once.
-    `/next TEXT` puts a text there without asking the model, also while the crew rests.
+    `/next TEXT` puts a text there without asking the model, also while the crew rests. `/next` alone lists what waits: `a` adds the chosen task to the work, `x` cancels it, `shift+↑↓` moves it, `enter` shows all of it. Meanwhile it is not also in the conversation.
   - **The queue is held** after Stop, after a turn that failed and when the user gives up waiting for a quota; `enter` lets it go on, and a later answer of the Coordinator ends the hold after a failure. Stop loses no task: what had no place yet, and one
     that no agent had got, is in the queue again. It is kept in `crews.runtime_json`, so it outlives the end of the process and of frag.
 - **`/btw`** (`src/crew/aside.rs`, tables `asides` and `aside_messages`, made at the first question; the schema stays version 10). A conversation belongs to a crew's session and to one agent, model and effort, chosen at its first question:
@@ -1718,7 +1723,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
     ends after 7 days: a time after that is not set. What could not come within an hour of its time is not done, and a notice says so; a loop comes once and goes on. An error stands in the conversation. Stop leaves
     timers, ending the crew does not. A paused crew takes no new one, and nothing comes while it is paused. They come from the crew's own process, which stays while there are some, with its agents closed after 30 minutes of rest. After a restart of the computer
     they go on when the crew is opened.
-  - `/goal`, `/loop` and `/schedule` without a text open one page (`src/tui/crew_later.rs`) with the goal and the timers; `x` removes one, by its number, so one with the same text stays. The head of the window shows the round and the next time.
+  - `/goal`, `/loop` and `/schedule` without a text open one list (`src/tui/crew_later.rs`) with the goal and the timers; `x` removes one, by its number, so one with the same text stays. The head of the window shows the round and the next time.
 - **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
   to the Coordinator.
 - **A new process for a role** (another agent for one job, a new mode, after a turn that was cut) ends the old one first, and
@@ -1729,8 +1734,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   Coordinator's agent that work in a crew, with its name in front of what they do: skills have their list behind `@`. The list is filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
   closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
   the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
-  only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
-  changes view, `/roles` the roles (next point), `/usage` the usage of every agent that is turned on, `/context` how full the context of each role is, `/rename TEXT` gives the session that title, and `/stop` stops. `/rename` alone
+  only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes`, `/roles`
+  (next point), `/usage`, `/context` and `/next` without a text their lists above the line, `/rename TEXT` gives the session that title, and `/stop` stops. `/rename` alone
   lets the small models of the cards (`Config::small_models`) make a title of 2 to 6 key words from the first turn and the last five
   (`src/crew/title.rs`: 500 characters of each text, without secrets, at most 60 characters of title); if it fails, or the user names the session
   meanwhile, the title stays. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
@@ -1765,17 +1770,16 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   and asks its agent before it writes anything: a command the agent does not know is refused and leaves the process, its
   tasks, the title, the log and the open items as they were. One that is taken opens a paused or finished crew as a
   message does.
-- **Roles of a running crew** (`/roles`, `src/tui/crew_roles.rs`, `set_role` in `src/crew/runner/commands.rs`). The page
-  lists each role with its agent, model, effort, own subagents, access, run rule and job, the Coordinator first. All of it stands under
-  every role, also one that is off, with an empty line between them; what does not fit scrolls with the chosen role. `↑↓` or
-  a click choose, `enter` opens the form of the settings (§16.1) and saves with `enter`, `x` turns a role off or on
-  again; the Coordinator can change but not be turned off. A change is for this crew only and never touches
+- **Roles of a running crew** (`/roles`, `src/tui/crew_roles.rs`, `set_role` in `src/crew/runner/commands.rs`). A list
+  above the line has a row for each role, the Coordinator first: its agent, model, effort, access and whether it runs after changes. `↑↓` choose a role and `←→` one of its values, which is underlined. `enter` opens the
+  list of what that value can be in the same place, and goes back after a choice. On the last value it lists the rest: access, run, own subagents, lean and the job, which has the form of the settings (§16.1) as it needs room. On a phone
+  the effort goes without `default ()`, a change without the old value, and the columns beside the chosen one are in sight. `x` turns a role off or on again; the Coordinator can change but not be turned off. A change is for this crew only and never touches
   `config.toml`; a crew keeps the roles it was made with, so changes in the settings reach only new crews. `s` asks for a name and saves the
-  roles that are on, as the page wants them, with the mode as a new preset (`[crews.<name>]` in `config.toml`); a name in use is refused. A role that
+  roles that are on, as the list shows them, with the mode as a new preset (`[crews.<name>]` in `config.toml`); a name in use is refused. A role that
   rests changes at once. One in a turn or with running background tasks changes when that has ended, before its next
-  turn; until then the page shows what it becomes (`next_roles` in `crews.runtime_json`, so it outlives a restart), a
+  turn; until then the list shows what it becomes, behind an arrow (`next_roles` in `crews.runtime_json`, so it outlives a restart), a
   notice names background tasks it waits for, the last wish counts, and a wish for what the role already is takes the
-  change back. A role to be turned off still gets its turn for the background task its job waited for. A change that would break the crew's rules is refused and stays in the form. Another model goes on in the
+  change back. A role to be turned off still gets its turn for the background task its job waited for. A change that would break the crew's rules is refused, and its list stays open. Another model goes on in the
   role's native session; another agent starts a new one with a summary, and what the user allowed the role ends. A role
   that is turned off gives its waiting jobs back to the Coordinator, which starts again to learn its roles, and keeps its
   definition in `off_roles`.
@@ -1824,8 +1828,8 @@ has `"solo": true`, with the role `coordinator` for the agent and one role for e
   A line `Now Solo` or `Now crew default` stands in the conversation where it turned, with who works since then (`view::Turned`, read from the notice `From here on …`). What was done before
   keeps the names it had then (`View::solo_in`). The list shows `W→S` (`db::turned`), `frag ls` says `[solo, was a crew]` or `[crew: default, was solo]`, its `--json` has `was_crew` and `was_solo`.
 - **The head** of the window says who works: `title · solo · Claude opus-5.6 high · auto`, with the model and the effort from the live list of the agent, and without them where there is no room or the list is not known.
-- **Changing the agents.** `/agent` shows all, with the form of `/roles` cut down to agent, model and effort, for a helper to model and effort. Another agent in the first place changes places with the
-  one that was there, with one `Command::SetRole`, and both change or none: they wait until neither works, and if the session is held elsewhere both stay. A job that still
+- **Changing the agents.** `/agent` lists all like `/roles`, with whether each leads or helps, its model and its effort. `enter` on `helper` makes that agent lead: it changes places with the
+  one that did, with one `Command::SetRole`, and both change or none: they wait until neither works, and if the session is held elsewhere both stay. A job that still
   waited for the one that leads now goes back to it, and it does it or answers the user. `/model` and `/effort` change the agent, with the name of an agent that one (`/model claude opus`); without a word they open the live list of the agent, with one they apply it. A word typed before the list is there waits for it; with no list to be had it is
   taken as typed. A model in use that the list does not have stands first in it. An effort the new model does not have falls back to the default. All of it counts from the next turn.
 - **Commands.** Those of the crew without `/roles`, which is unknown here also when the agent has one of that name; `/compact` takes an agent or `all`.

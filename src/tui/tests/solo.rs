@@ -318,31 +318,39 @@ fn agent_opens_the_agent_and_its_helper() {
     s.types("/agent");
     for (w, h) in SIZES {
         let out = s.see(w, h);
-        assert!(out.contains("Claude") && out.contains("enter Change"), "{w}x{h}: {out}");
+        assert!(out.contains("❯ Claude") && out.contains("enter Change") && out.contains("agents of this session"), "{w}x{h}: {out}");
         plain_words(&out);
     }
     let out = s.see(120, 30);
-    assert!(out.contains(" · agent") && out.lines().any(|line| line.contains("Codex ") && line.contains(" helper ")) && !out.contains("access:") && !out.contains("preset"), "{out}");
+    let row = |out: &str, agent: &str| out.lines().rfind(|line| line.contains(agent)).unwrap().to_owned();
+    assert!(row(&out, "Claude").contains("leads") && row(&out, "Codex").contains("helper") && !out.contains("preset") && !out.contains("Turn off"), "{out}");
+    // The conversation stays above it.
+    assert!(out.contains("add the button"), "{out}");
     // Neither of the two is saved as a preset or turned off.
     s.f.app.on_key(ch('s'));
     s.f.app.on_key(ch('x'));
     s.told_nothing();
-    // The two change places with one command, so that neither changes alone.
+    // The one that leads has nobody to change places with.
+    s.key(KeyCode::Left);
     s.key(KeyCode::Enter);
+    s.told_nothing();
+    // The two change places with one command, so that neither changes alone.
+    s.key(KeyCode::Down);
     let out = s.see(120, 30);
-    assert!(out.contains("Agent · this session"), "{out}");
+    assert!(out.contains("❯ Codex") && out.contains("enter Make it lead"), "{out}");
+    s.key(KeyCode::Enter);
+    // Until it is done the list shows what comes.
+    let out = s.see(120, 30);
+    assert!(row(&out, "Codex").contains("helper → leads") && row(&out, "Claude").contains("leads → helper"), "{out}");
     plain_words(&out);
+    assert_eq!(s.set(), set(COORDINATOR, Codex, "", ""));
+    // One that helps has only a model, an effort and more.
+    s.key(KeyCode::Down);
     s.key(KeyCode::Right);
     s.key(KeyCode::Enter);
-    // Until it is done the page shows what comes.
     let out = s.see(120, 30);
-    assert!(out.contains("once its work has ended") && out.lines().any(|line| line.contains("Claude") && line.contains("helper")), "{out}");
-    assert_eq!(s.set(), set(COORDINATOR, Codex, "", ""));
-    // One that helps has only a model and an effort.
-    for _ in 0..2 { s.key(KeyCode::Down); }
-    s.key(KeyCode::Enter);
-    let out = s.see(120, 30);
-    assert!(out.contains("Helper Agy · this session") && !out.contains("Agent"), "{out}");
+    assert!(out.contains("Codex · model"), "{out}");
+    plain_words(&out);
 }
 
 #[test]
@@ -610,8 +618,8 @@ fn another_agent_keeps_its_model_when_it_comes_to_the_first_place() {
     let sid = s.sid.clone();
     s.f.app.show_crew(&sid, false);
     s.types("/agent");
-    s.key(KeyCode::Enter);
-    s.key(KeyCode::Right);
+    s.key(KeyCode::Left);
+    s.key(KeyCode::Down);
     s.key(KeyCode::Enter);
     assert_eq!(s.set(), set(COORDINATOR, AgentKind::Codex, "gpt-6", "high"));
 }
@@ -627,6 +635,19 @@ fn a_form_of_solo_changes_nothing_in_a_crew() {
     s.see(120, 30);
     s.key(KeyCode::Enter);
     assert!(s.said().contains("changed meanwhile"), "{}", s.said());
+    s.told_nothing();
+}
+
+#[test]
+fn the_value_of_solo_chooses_nothing_in_a_crew() {
+    let mut s = solo();
+    s.types("/agent");
+    s.key(KeyCode::Left);
+    s.runner.conn.execute("UPDATE crews SET name='default',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&CrewDef::built_in()).unwrap(), &s.sid]).unwrap();
+    s.see(120, 30);
+    s.key(KeyCode::Down);
+    s.key(KeyCode::Enter);
+    assert!(s.see(120, 30).contains("Executor · model"));
     s.told_nothing();
 }
 

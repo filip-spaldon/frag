@@ -2373,7 +2373,7 @@ fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
 }
 
 /// The quota as the Usage dialog shows it.
-fn live_quota(live: &Live, agent: AgentKind) -> LiveQuota {
+pub(super) fn live_quota(live: &Live, agent: AgentKind) -> LiveQuota {
     let status = match live.quota(agent) {
         State::Ready(quota, _) => return quota,
         State::Loading => "loading…".to_owned(),

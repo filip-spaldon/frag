@@ -1,23 +1,25 @@
- todo stranka · default · auto · context                                             ~/app · master
+ todo stranka · default · auto                                                       ~/app · master
 
- How much each role has in its head. An agent makes room by itself when it gets full.
+  Answer ──────────────────────────────────────────────────────────────────────────────────── 17:27
 
-   Coordinator · Claude · opus-5.6 · default (high)
-   ██████████████████████████████   4%  37k of 1M
-   ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
- ▌ Executor · Codex · gpt-6.2-sol · default (low)                                   made room 23:27
- ▌ ██████████████████████████████  64%  164k of 258k
-   ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
-   Planner · Claude · opus-5.6 · default (high)
-   not known yet
-   ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
-   Reviewer · Agy · gemini-3.8-pro · default (high)
-   ██████████████████████████████   2%  23k of 1M
-   ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
-   Tester · Claude · opus-5.6 · default (high)
-   not known yet
+   Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
 
+   ▾ How it went · 24 min · 5 jobs · 147k tokens · tests passed
+     17:03  · Coordinator  Claude  gave 5 jobs                                        24 min
+     17:04  ✓ Executor     Codex   server.js, store.js                                 8 min    41k
+     17:09  ✓ Executor     Codex   public/index.html, public/app.js, public/style…     8 min    41k
+     17:14  ! Tester       Claude  node --test: failed (exit 1)                        2 min    12k
+     17:19  ✓ Executor     Codex   public/app.js                                       8 min    41k
+     17:24  ✓ Tester       Claude  node --test: passed                                 2 min    12k
+     Whole conversation of the crew
+────────────────────────────────────────────────────────────────────────────────────────────────────
+   Coordinator  Claude  ████████████████████   4%  37k of 1M
+ ❯ Executor     Codex   ████████████████████  64%  164k of 258k  made room 17:27
+   Planner      Claude  not known yet
+   Reviewer     Agy     ████████████████████   2%  23k of 1M
+   Tester       Claude  not known yet
+   context
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
 
-
-
- enter Make room now   ↑↓ Move   esc Back
+ enter Make room   ↑↓ Move   esc Back

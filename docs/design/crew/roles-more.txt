@@ -1,0 +1,18 @@
+ todo stranka · default · auto                                                       ~/app · master
+
+ ❯ add the button                                                                             17:27
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯ access         write
+   run            on request
+   own subagents  yes
+   lean           default (no)
+   job            Implements a change and verifies it.
+   Executor · more
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ❯
+ enter Change   ↑↓ Select   esc Back

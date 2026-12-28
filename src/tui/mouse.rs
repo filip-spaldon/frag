@@ -69,6 +69,8 @@ fn spec(name: &str) -> Option<KeyEvent> {
         "↑" => KeyCode::Up, "↓" => KeyCode::Down,
         "←" => KeyCode::Left, "→" => KeyCode::Right,
         "↵" => KeyCode::Enter,
+        "shift+↑" => return Some(KeyEvent::new(KeyCode::Up, crossterm::event::KeyModifiers::SHIFT)),
+        "shift+↓" => return Some(KeyEvent::new(KeyCode::Down, crossterm::event::KeyModifiers::SHIFT)),
         _ => return crate::config::parse_key_spec(name).map(|(code, mods)| KeyEvent::new(code, mods)),
     };
     Some(code.into())
@@ -100,6 +102,11 @@ fn targets(area: Rect, line: &Line, target: impl Fn(KeyEvent) -> Target) {
             }
             continue;
         }
+        if name == "shift+↑↓" {
+            hit(part(area, start, 7), target(spec("shift+↑").unwrap()));
+            hit(part(area, start + 7, 1), target(spec("shift+↓").unwrap()));
+            continue;
+        }
         if name == "^s" {
             hit(part(area, start, span.width()), target(spec("ctrl+s").unwrap()));
             continue;
@@ -108,8 +115,7 @@ fn targets(area: Rect, line: &Line, target: impl Fn(KeyEvent) -> Target) {
         let rect = part(area, start, span.width() + label);
         let keys: &[&str] = match name {
             "↑↓" | "↑/↓" => &["↑", "↓"],
-            "←→" | "←/→" => &["←", "→"],
-            "Pg↑↓" | "pgup/dn" | "pgup/pgdn" | "PgUp/PgDn" | "PgUp PgDn" => &["pgup", "pgdn"],
+            "←→" | "←/→" => &["←", "→"],            "Pg↑↓" | "pgup/dn" | "pgup/pgdn" | "PgUp/PgDn" | "PgUp PgDn" => &["pgup", "pgdn"],
             "g G" => &["g", "G"], "[]" | "[/]" => &["[", "]"],
             "a m e o" => &["a", "m", "e", "o"], "a m e" => &["a", "m", "e"],
             "enter y" | "y enter" => &["enter"], "esc n" | "n esc" => &["esc"],
@@ -246,7 +252,7 @@ impl App {
             None => match &self.screen {
                 Screen::List => format!("list {:?} {:?}", self.view, self.selected().map(|s| &s.id)),
                 Screen::Detail(d) => format!("detail {}", d.session.id),
-                Screen::Crew(window) => format!("crew {}", window.session),
+                Screen::Crew(window) => format!("crew {} {}", window.session, window.chosen_entry()),
             },
         };
         self.mouse.finish(size, scope);

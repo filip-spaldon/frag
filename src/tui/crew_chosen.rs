@@ -8,6 +8,12 @@ pub(super) struct Chosen {
 }
 
 impl Chosen {
+    /// The entry of this name.
+    pub fn named(name: &str) -> Self { Self { at: 0, name: Some(name.to_owned()) } }
+
+    /// What tells it apart, once it was drawn or chosen.
+    pub fn name(&self) -> Option<&str> { self.name.as_deref() }
+
     /// The place it has now. None: it has gone since the list was drawn, and nothing is chosen until it is drawn again.
     pub fn now(&self, names: &[String]) -> Option<usize> {
         match &self.name {

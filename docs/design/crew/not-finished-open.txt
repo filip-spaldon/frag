@@ -6,16 +6,16 @@
                           public/app.js +124 -6 · test/api.test.js +88 -0
    ! Tester       Claude  partial · node --test: passed
 
-  Answer ──────────────────────────────────────────────────────────────────────────────────── 23:27
+  Answer ──────────────────────────────────────────────────────────────────────────────────── 17:27
 
    Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
 
    Spustenie: node server.js, potom http://127.0.0.1:3210.
 
    ▾ How it went · 11 min · 2 jobs · 53k tokens · tests passed · ! 2 points not finished
-     23:16  · Coordinator  Claude  gave 2 jobs                                        11 min
-     23:17  ✓ Executor     Codex   server.js, store.js, pub… · node --test: passed     8 min    41k
-     23:25  ! Tester       Claude  partial · node --test: passed                       2 min    12k
+     17:16  · Coordinator  Claude  gave 2 jobs                                        11 min
+     17:17  ✓ Executor     Codex   server.js, store.js, pub… · node --test: passed     8 min    41k
+     17:25  ! Tester       Claude  partial · node --test: passed                       2 min    12k
 ▌    ▾ ! 2 points not finished · Tester
 ▌        - Frontend neovereny v prehliadaci: vzhlad na mobile aj klikanie
 ▌        - Kontrast textu na tlacidlach

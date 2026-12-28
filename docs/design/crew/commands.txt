@@ -2,7 +2,7 @@
 
    ✓ Tester       Claude  node --test: passed
 
-  Answer ──────────────────────────────────────────────────────────────────────────────────── 01:24
+  Answer ──────────────────────────────────────────────────────────────────────────────────── 17:26
 
    Todo appka je hotova: node --test preslo 16/16 a API reaguje spravne.
 
@@ -16,7 +16,7 @@
    /usage    Show the limits and the usage of every agent
    /context  Show how full the context of every role is, and make room
    /compact  Free the context of the Coordinator, of a ROLE or of all, by summing up what is in it
-   /next     Put TEXT behind the work as a task of its own
+   /next     Put TEXT behind the work as a task of its own; without a text show what waits
    /btw      Ask about the work without disturbing the crew
    /goal     Work until TEXT is done; without a text show the goal
    1–9 of 17 · ↑↓ or type on

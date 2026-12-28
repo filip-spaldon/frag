@@ -270,6 +270,8 @@ impl Flow {
         (free && self.jobs.get(&id).is_some_and(|job| !job.ended.is_empty())).then_some(id)
     }
 
+    pub fn drop_notices(&mut self, of_no_use: impl Fn(&str) -> bool) { self.notices.retain(|text| !of_no_use(text)); }
+
     /// The notices for a `Results` turn; a `Message` turn already holds them.
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)

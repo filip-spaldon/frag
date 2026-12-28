@@ -460,6 +460,16 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
     assert!(!by.is_empty() && by.iter().all(|agent| *agent == Some("child-thread")), "{by:?}");
     let ended: Vec<_> = driver.events.iter().filter_map(|e| match e { DriverEvent::SubagentEnded { native_id, ok, tokens } => Some((native_id.as_str(), *ok, tokens.is_some())), _ => None }).collect();
     assert_eq!(ended, [("child-thread", Some(true), true)]);
+    // It goes on later: it works again, and its end counts only what it used since.
+    let known = driver.events.len();
+    let thread = driver.thread.clone();
+    let activity = |id: &str, kind: &str| json!({"type":"subAgentActivity","id":id,"kind":kind,"agentThreadId":"child-thread","agentPath":"/root/requested_exact"});
+    driver.item(&thread, &activity("again", "started"), false)?;
+    let before = driver.totals["child-thread"];
+    driver.totals.insert("child-thread".into(), Tokens { out: before.out + 7, ..before });
+    driver.item(&thread, &activity("again-end", "completed"), true)?;
+    let again: Vec<_> = driver.events.drain(known..).collect();
+    assert!(matches!(&again[..], [DriverEvent::SubagentStarted { name, .. }, DriverEvent::SubagentEnded { tokens: Some(Tokens { new: 0, cached: 0, out: 7 }), .. }] if name == "requested_exact"), "{again:?}");
     let mut saw_child = false;
     let mut notes = Vec::new();
     let mut total = Tokens::default();

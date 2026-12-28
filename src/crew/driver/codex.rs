@@ -99,6 +99,9 @@ pub(super) struct CodexDriver {
     subagents: bool,
     resume_usage: bool,
     totals: BTreeMap<String, Tokens>,
+    /// The totals of subagents when they ended last, and those that have ended.
+    children_told: BTreeMap<String, Tokens>,
+    children_done: BTreeSet<String>,
     /// The user's quota windows, as Codex reports them between its other messages.
     quota: Value,
     turn: Option<Turn>,
@@ -162,7 +165,7 @@ impl CodexDriver {
     fn new(rpc: Rpc, thread: String, cwd: PathBuf, role: &RoleStart<'_>) -> Self {
         Self { rpc, thread, cwd, children: BTreeMap::new(), access: role.def.access, mode: role.mode,
             limits: role_mode(role.mode, role.def.access), writable: Vec::new(), next_writable: Vec::new(),
-            subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
+            subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(), children_told: BTreeMap::new(), children_done: BTreeSet::new(),
             quota: Value::Null, turn: None, control: BTreeSet::new(), events: VecDeque::new(), pending: BTreeMap::new(),
             reviews: Reviews::default(), passed: BTreeMap::new(), requests: VecDeque::new(), completed: VecDeque::new(),
             completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
@@ -447,7 +450,12 @@ impl CodexDriver {
         match kind {
             "subAgentActivity" if item["kind"] == "started" => {
                 let Some(child) = nonempty(&item["agentThreadId"]) else { return self.protocol_error("Codex omitted a child thread id"); };
-                if child == self.thread || self.children.contains_key(child) { return Ok(()); }
+                if child == self.thread { return Ok(()); }
+                if let Some(name) = self.children.get(child) {
+                    // One that had ended goes on.
+                    if self.children_done.remove(child) { self.events.push_back(DriverEvent::SubagentStarted { native_id: child.into(), name: name.clone() }); }
+                    return Ok(());
+                }
                 if self.children.len() >= MAX_PENDING { return self.protocol_error("Codex exceeded the child thread limit"); }
                 let name = nonempty(&item["agentPath"]).and_then(|path| path.rsplit('/').find(|s| !s.is_empty())).unwrap_or(child);
                 self.children.insert(child.into(), name.into());
@@ -459,7 +467,11 @@ impl CodexDriver {
             "subAgentActivity" if item["kind"] == "completed" && ended => {
                 let child = strings(&item["agentThreadId"]);
                 if self.children.contains_key(child) {
-                    self.events.push_back(DriverEvent::SubagentEnded { native_id: child.into(), ok: Some(true), tokens: self.totals.get(child).copied() });
+                    self.children_done.insert(child.into());
+                    // What it used since its last end.
+                    let total = self.totals.get(child).copied();
+                    let before = total.and_then(|total| self.children_told.insert(child.into(), total)).unwrap_or_default();
+                    self.events.push_back(DriverEvent::SubagentEnded { native_id: child.into(), ok: Some(true), tokens: total.map(|total| subtract(total, before)) });
                 }
             }
             "agentMessage" | "plan" if ended && thread == self.thread && self.reviews.done.is_none() => {

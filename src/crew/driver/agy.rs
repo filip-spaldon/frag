@@ -298,7 +298,11 @@ impl AgyDriver {
     fn child_name(&mut self, tool_id: &str) -> Option<String> {
         let (id, _) = tool_id.split_once(":call_")?;
         if !crate::adapters::valid_native_id(id) || id == self.session { return None; }
-        if let Some(name) = self.children.get(id) { return Some(name.clone()); }
+        if let Some(name) = self.children.get(id).cloned() {
+            // It goes on in another turn.
+            if self.working.insert(id.into()) { self.events.push_back(DriverEvent::SubagentStarted { native_id: id.into(), name: name.clone() }); }
+            return Some(name);
+        }
         let name = match &self.invocation {
             Some((_, name)) if !self.overlapping_children && !self.named_child => {
                 self.named_child = true;
@@ -308,6 +312,7 @@ impl AgyDriver {
         };
         if self.children.len() < MAX_PENDING {
             self.children.insert(id.into(), name.clone());
+            self.working.insert(id.into());
         }
         self.events.push_back(DriverEvent::SubagentStarted { native_id: id.into(), name: name.clone() });
         Some(name)
@@ -388,9 +393,7 @@ impl AgyDriver {
             self.events.push_back(DriverEvent::ToolStart {
                 id: id.into(), name: clipped_tail(&name).into(), summary: clipped_tail(strings(&update["title"])).into(),
                 agent: id.split_once(":call_").map(|(child, _)| child).filter(|child| self.children.contains_key(*child)).map(str::to_owned),
-            });
-            if let Some((child, _)) = id.split_once(":call_") && self.children.contains_key(child) { self.working.insert(child.into()); }
-        }
+            });        }
         let tool = self.tools.entry(id.into()).or_default();
         if let Some(line) = command_line(update) {
             if line.len() > MAX_TOOL_BYTES {

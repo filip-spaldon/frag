@@ -2,6 +2,7 @@
 
 use super::turns::Item;
 use super::*;
+use crate::crew::calls;
 use crate::crew::db::{Card, Decision, Scope};
 use crate::crew::def::{Access, Mode};
 use crate::crew::driver::{self as agents, Decided};
@@ -205,10 +206,13 @@ impl Runner {
         // One that wants to leave the sandbox of Agy is a line in a note.
         if self.def.mode != Mode::Bypass && request.noted_line().is_some_and(policy::starts_root) { return Verdict::Refuse(policy::NO_ROOT); }
         if auto && request.leaves_a_watch() { return Verdict::Refuse(policy::NO_WATCH); }
+        // A server with the name of the one that a session of the other kind has is not frag's here.
+        let foreign = matches!(&request.kind, OwnedKind::Tool { server, .. } if calls::is_server(server) && server != calls::server(self.def.solo));
         // Outside `auto` no mode lets through by itself what frag does not know.
-        if !auto && matches!(request.kind, OwnedKind::Skill(_) | OwnedKind::Unknown) && def.access != Access::Read { return Verdict::Card; }
+        if !auto && (foreign || matches!(request.kind, OwnedKind::Skill(_) | OwnedKind::Unknown)) && def.access != Access::Read { return Verdict::Card; }
         let decide = |request| policy::decide_request(self.def.mode, def.access, def.subagents, &request);
-        let known = request.as_request(self.recorder.project(), &self.closed);
+        let mut known = request.as_request(self.recorder.project(), &self.closed);
+        if foreign { known.kind = policy::Kind::Unknown; }
         match decide(known) {
             // A role that only reads may read what is nobody's secret, wherever it lies.
             Verdict::Refuse(reason) if self.def.mode == Mode::Auto && def.access == Access::Read && reason != policy::NO_ROOT && policy::only_shows(&known) => Verdict::Allow,

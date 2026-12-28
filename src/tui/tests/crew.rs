@@ -252,12 +252,10 @@ fn solo() -> Crew {
     c
 }
 
-/// What the window shows between its head and its input line.
+/// Nothing in the window may tell of roles.
 fn tells_no_roles(out: &str) -> String {
-    let lines: Vec<&str> = out.lines().collect();
-    let body = lines[1..lines.len() - 4].join("\n");
-    assert!(crate::crew::def::tests::names_roles(&body).is_none(), "{:?}: {out}", crate::crew::def::tests::names_roles(&body));
-    body
+    assert!(crate::crew::def::tests::names_roles(out).is_none(), "{:?}: {out}", crate::crew::def::tests::names_roles(out));
+    out.to_owned()
 }
 
 #[test]
@@ -304,6 +302,20 @@ fn solo_shows_its_agents_and_no_roles() {
     c.f.app.show_crew(&sid, false);
     let out = tells_no_roles(&c.see(100, 60));
     assert!(out.contains("Claude  I look first.") && out.contains("· Claude  "), "{out}");
+    // It gets the rest of the same work, and both have a row for what is theirs.
+    let mut c = solo();
+    c.runner.conn.execute("UPDATE crews SET def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &c.sid]).unwrap();
+    let takes = c.write(Entry::new(Kind::User, "add a list"));
+    for (agent, file) in [("claude", "a.js"), ("codex", "b.js")] {
+        let turn = c.turn("coordinator", None, json!({"takes": takes, "agent": agent}));
+        c.write(Entry::new(Kind::Said, &format!("This is {agent}.")).role("coordinator").parent(turn));
+        c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": [{"path": c.folder.join(file), "status": "M", "added": 1, "removed": 1}], "refs": []})));
+        c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn));
+    }
+    let sid = c.sid.clone();
+    c.f.app.show_crew(&sid, false);
+    let out = tells_no_roles(&c.see(120, 60));
+    for text in ["Claude  This is claude.", "Codex   This is codex.", "· Claude", "· Codex"] { assert!(out.contains(text), "no {text}: {out}"); }
 }
 
 #[test]

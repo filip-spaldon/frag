@@ -4,7 +4,8 @@ use super::Tokens;
 use super::db::{Event, JobState, Kind};
 use super::doing::{Doing, doing};
 use super::view::View;
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::HashMap;
 
 /// An agent that one of the agents started for a part of its work.
 pub struct Subagent {
@@ -23,39 +24,60 @@ pub struct Subagent {
 }
 
 impl View {
-    /// The subagents that began in these events, all of one role, oldest first.
-    pub fn subagents<'a>(&self, events: impl Iterator<Item = &'a Event> + Clone, now: i64) -> Vec<Subagent> {
-        let begun = events.clone().filter(|event| event.kind == Kind::Subagent && event.payload["ended"].is_null());
-        begun.filter_map(|start| {
-            let id = start.payload["native_id"].as_str()?;
-            // One that goes on after a restart of its agent can begin twice.
-            if events.clone().any(|event| event.kind == Kind::Subagent && event.payload["ended"].is_null() && event.payload["native_id"] == id && event.id < start.id) { return None; }
-            let end = events.clone().filter(|event| event.kind == Kind::Subagent && event.payload["ended"] == true && event.payload["native_id"] == id).last();
-            let mut tools: HashSet<&str> = HashSet::new();
-            let steps: Vec<&Event> = events.clone().filter(|event| match (event.kind, event.payload["id"].as_str()) {
-                (Kind::Tool, Some(tool)) if event.payload["agent"] == id => { tools.insert(tool); true }
-                (Kind::ToolEnd, Some(tool)) => tools.contains(tool),
-                _ => false,
-            }).collect();
-            let goes_on = end.is_some_and(|end| steps.iter().any(|step| step.kind == Kind::Tool && step.id > end.id));
+    /// The subagents that began in these events, all of one role, oldest first. The events belong to one turn of the conversation.
+    pub fn subagents<'a>(&self, events: impl Iterator<Item = &'a Event>, now: i64) -> Vec<Subagent> {
+        struct Known<'a> { start: &'a Event, steps: Vec<&'a Event>, end: Option<&'a Event>, tokens: Tokens }
+        let mut all: Vec<Known> = Vec::new();
+        let (mut by_id, mut by_tool): (HashMap<&str, usize>, HashMap<&str, usize>) = Default::default();
+        for event in events {
+            let of = |field: &str| event.payload[field].as_str();
+            match event.kind {
+                Kind::Subagent => {
+                    let Some(id) = of("native_id") else { continue };
+                    match by_id.get(id).map(|at| &mut all[*at]) {
+                        Some(one) if event.payload["ended"] == true => {
+                            one.end = Some(event);
+                            one.tokens += serde_json::from_value(event.payload["tokens"].clone()).unwrap_or_default();
+                        }
+                        // It was told to go on, or its agent has started again.
+                        Some(one) => one.end = None,
+                        None if event.payload["ended"].is_null() => {
+                            by_id.insert(id, all.len());
+                            all.push(Known { start: event, steps: Vec::new(), end: None, tokens: Tokens::default() });
+                        }
+                        None => {}
+                    }
+                }
+                Kind::Tool => if let Some(at) = of("agent").and_then(|id| by_id.get(id)).copied() {
+                    if let Some(tool) = of("id") { by_tool.insert(tool, at); }
+                    all[at].end = None;
+                    all[at].steps.push(event);
+                },
+                Kind::ToolEnd => if let Some(at) = of("id").and_then(|tool| by_tool.get(tool)) { all[*at].steps.push(event); },
+                _ => {}
+            }
+        }
+        let turn = OnceCell::new();
+        all.into_iter().map(|Known { start, steps, end, tokens }| {
             let last = steps.last().map_or(start.at, |event| event.at);
             let ended = match end {
-                Some(end) if !goes_on => Some(end.at),
+                Some(end) if end.payload["before"] == true => Some(last),
+                Some(end) => Some(end.at),
                 // Its agent has said nothing, but is done itself.
-                _ => self.is_done(start).then_some(last),
+                None => match start.job {
+                    Some(job) => self.jobs.get(&job).is_none_or(|job| !matches!(job.job.state, JobState::Runs | JobState::Waits)),
+                    None => *turn.get_or_init(|| self.is_done(start)),
+                }.then_some(last),
             };
-            let name = if start.text == id { String::new() } else { start.text.clone() };
-            Some(Subagent { event: start.id, name, began: start.at, ended, ok: end.filter(|_| !goes_on).and_then(|end| end.payload["ok"].as_bool()),
-                tokens: end.and_then(|end| serde_json::from_value(end.payload["tokens"].clone()).ok()).unwrap_or_default(), doing: doing(steps.iter().copied(), &self.cwd, now) })
+            let name = if start.payload["native_id"] == start.text.as_str() { String::new() } else { start.text.clone() };
+            Subagent { event: start.id, name, began: start.at, ended, ok: end.and_then(|end| end.payload["ok"].as_bool()), tokens,
+                doing: doing(steps.iter().copied(), &self.cwd, now) }
         }).collect()
     }
 
-    /// Whether the job of an event is over, or the turn of the conversation it belongs to.
+    /// Whether the turn of the conversation that an event belongs to is over.
     fn is_done(&self, event: &Event) -> bool {
-        match event.job {
-            Some(job) => self.jobs.get(&job).is_none_or(|job| !matches!(job.job.state, JobState::Runs | JobState::Waits)),
-            None => self.turns.iter().enumerate().find(|(_, turn)| turn.events.iter().any(|one| one.id == event.id)).is_none_or(|(at, turn)| self.is_over(at, turn)),
-        }
+        self.turns.iter().enumerate().find(|(_, turn)| turn.events.iter().any(|one| one.id == event.id)).is_none_or(|(at, turn)| self.is_over(at, turn))
     }
 }
 
@@ -80,6 +102,11 @@ mod tests {
         assert_eq!(of(&[start.clone(), tool(3), end(4)]), [("Find it".into(), Some(4000), Some(true), 2, "runs cargo test".into())]);
         // It was told to go on. A second start is the same one, and one without a name has none.
         assert_eq!(of(&[start.clone(), end(4), (5, Kind::Subagent, "again", start.3.clone()), tool(6)]), [("Find it".into(), Some(6000), None, 2, "runs cargo test".into())]);
+        // Both times count. One that was told to go on works, also before it does something.
+        assert_eq!(of(&[start.clone(), end(4), (5, Kind::Subagent, "again", start.3.clone()), end(6)]), [("Find it".into(), Some(6000), Some(true), 4, "thinks".into())]);
+        assert_eq!(of(&[start.clone(), end(4), (5, Kind::Subagent, "again", start.3.clone())])[0].2, None);
+        // Nobody knows when one ended that frag did not see.
+        assert_eq!(of(&[start.clone(), tool(3), (9, Kind::Subagent, "", json!({"native_id": "a", "ended": true, "before": true}))])[0].1, Some(3000));
         assert_eq!(of(&[(1, Kind::Subagent, "a", json!({"native_id": "a"}))])[0].0, "");
     }
 }

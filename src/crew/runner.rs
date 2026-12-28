@@ -101,6 +101,8 @@ struct Runtime {
     /// The segments of the native sessions that the Coordinator made (`store::made_by_crew` reads this).
     #[serde(skip_serializing_if = "Option::is_none")]
     natives: Option<BTreeSet<String>>,
+    /// The last event before the session became Solo or a crew: a role of the same name was another one then.
+    turned: i64,
 }
 
 pub struct Runner {
@@ -157,6 +159,10 @@ struct Live {
     turn: Option<Turn>,
     /// The process has to start again before its next turn. Until then no turn of it has tools of the crew.
     restart: bool,
+    /// The subagents that work, with the turn and the job they were started in.
+    subagents: BTreeMap<String, (Option<i64>, Option<JobId>)>,
+    /// The tools they run now, by the subagent.
+    their_tools: BTreeMap<String, String>,
     /// The background tasks that run.
     tasks: BTreeMap<String, events::RunningTask>,
     /// Those that ended before their command's result came.
@@ -399,7 +405,9 @@ impl Runner {
     fn live(&mut self, role: &str) -> &mut Live { self.roles.entry(role.to_owned()).or_default() }
 
     fn agent(&self, role: &str) -> AgentKind {
-        self.roles.get(role).and_then(|live| live.process.as_ref()).map_or_else(|| self.def.roles[role].agent, |process| process.agent)
+        self.roles.get(role).and_then(|live| live.process.as_ref()).map_or_else(
+            // One that is gone can still have a last word.
+            || self.def.roles.get(role).unwrap_or(&self.def.roles[COORDINATOR]).agent, |process| process.agent)
     }
 
     /// `Executor (Codex)`.

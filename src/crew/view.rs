@@ -68,6 +68,22 @@ impl View {
         ran.and_then(|event| event.payload["agent"].as_str().and_then(crate::model::AgentKind::parse)).or_else(|| self.def.roles.get(role).map(|role| role.agent))
     }
 
+    /// The agent that did what an event tells. A role can get another one within a turn of the conversation.
+    pub fn agent_at(&self, turn: Option<&Turn>, event: &Event) -> Option<crate::model::AgentKind> {
+        let start = turn.zip(event.parent).and_then(|(turn, start)| turn.events.iter().find(|event| event.id == start && event.kind == Kind::Turn));
+        start.and_then(|start| start.payload["agent"].as_str()).and_then(crate::model::AgentKind::parse)
+            .or_else(|| self.agent_in(turn, event.role.as_deref().unwrap_or(COORDINATOR)))
+    }
+
+    /// The name that belongs to it.
+    pub fn title_at(&self, turn: Option<&Turn>, event: &Event) -> String {
+        let role = event.role.as_deref().unwrap_or(COORDINATOR);
+        match self.agent_at(turn, event) {
+            Some(agent) if self.def.solo && role == COORDINATOR => agent.name().into(),
+            _ => self.def.title(role),
+        }
+    }
+
     /// A role as the user reads it beside what it did in a turn. In Solo the agent stands for itself.
     pub fn title_in(&self, turn: Option<&Turn>, role: &str) -> String {
         match self.agent_in(turn, role) {
@@ -273,7 +289,12 @@ impl View {
         if self.turns.is_empty() { self.turns.push(Turn { taken: true, ..Turn::default() }); }
         // A turn a retry goes on with keeps its jobs.
         let now = self.now.min(self.turns.len() - 1);
-        let at = event.job.and_then(|job| self.turns.iter().position(|turn| turn.jobs.contains(&job))).unwrap_or(now);
+        // A subagent can outlive the turn it was started in.
+        let of_subagent = event.kind == Kind::Subagent || !event.payload["agent"].is_null() && matches!(event.kind, Kind::Tool | Kind::ToolEnd);
+        let at = match event.job {
+            Some(job) => self.turns.iter().position(|turn| turn.jobs.contains(&job)),
+            None => event.parent.filter(|_| of_subagent).and_then(|start| self.turns.iter().rposition(|turn| turn.events.iter().any(|event| event.id == start))),
+        }.unwrap_or(now);
         let turn = &mut self.turns[at];
         // It was progress until it turned out to be the answer or the result.
         if let Some(said) = event.payload["said"].as_i64() { turn.events.retain(|event| event.id != said); }

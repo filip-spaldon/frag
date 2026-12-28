@@ -482,6 +482,16 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
     let usage: Vec<_> = driver.events.iter().filter(|e| matches!(e, DriverEvent::Usage { .. })).collect();
     assert!(matches!(&usage[..], [DriverEvent::Usage { new: 29390, cached: 58480, out: 990 }]));
 
+    // One that goes on in the next turn works again, under the name it had.
+    let known = driver.events.len();
+    driver.preamble.clear();
+    driver.send("go on".into())?;
+    let mut goes_on = frames("task23-agy-subagent.jsonl")[0].clone();
+    goes_on["params"]["update"]["toolCallId"] = json!(format!("{CHILD}:call_99"));
+    driver.frame(goes_on)?;
+    assert!(driver.events.iter().skip(known).any(|e| matches!(e, DriverEvent::SubagentStarted { native_id, name } if native_id == CHILD && name == "Command Runner")));
+    driver.frame(json!({"id":driver.active,"result":{"stopReason":"cancelled"}}))?;
+
     // Two subagents one after the other: each has its own name.
     driver.preamble.clear();
     driver.send("again".into())?;

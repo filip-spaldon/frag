@@ -127,6 +127,118 @@ fn it_becomes_a_crew_and_solo_again() {
     assert!(last.resume == native && last.prompt == prompts::prompt(&solo(), COORDINATOR, &solo().roles[COORDINATOR]));
 }
 
+fn crew_again() -> Command { Command::Become { name: "default".into(), def: Box::new(CrewDef::built_in()) } }
+
+impl Crew {
+    fn send(&self, command: &Command) -> i64 { db::send(&self.store.conn, &self.session, command).unwrap() }
+
+    fn says(&mut self, role: &str, events: impl IntoIterator<Item = DriverEvent>) { self.runner.as_mut().unwrap().live(role).events.extend(events); }
+}
+
+#[test]
+fn a_session_that_works_does_not_turn() {
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    // The agent began a turn by itself, and frag has not looked at it yet.
+    crew.says(COORDINATOR, [DriverEvent::TurnStarted, DriverEvent::Message("own".into())]);
+    refuses(&mut crew, crew_again(), "Claude works");
+    crew.says(COORDINATOR, [DriverEvent::TurnDone { text: "own".into(), refused: false, cut: false }]);
+    crew.run();
+    // A task that is next comes first, with the agents it was written for.
+    let (next, turned) = (crew.send(&Command::Next { text: "two".into(), images: vec![], numbers: vec![] }), crew.send(&crew_again()));
+    crew.agents.turn(COORDINATOR, [done("two")]);
+    crew.run();
+    assert_eq!(db::fate(&crew.store.conn, next).unwrap(), Fate::Applied);
+    assert!(matches!(db::fate(&crew.store.conn, turned).unwrap(), Fate::Refused(why) if why.contains("the session works")));
+    crew.tell(crew_again());
+    assert_eq!(crew.answers(), ["one", "own", "two"]);
+}
+
+#[test]
+fn a_task_that_ends_as_the_session_turns_is_not_lost() {
+    let mut crew = open();
+    crew.agents.world().tasks.insert(HELPER.into(), vec![BackgroundTask { id: "b1".into(), title: "cargo check".into(), running: true, ok: None }]);
+    crew.agents.turn(COORDINATOR, [help("x"), done("")]);
+    crew.agents.turn(HELPER, [Step::Event(DriverEvent::BackgroundChanged), reports("done", "ok"), done("")]);
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    let state = |crew: &Crew| db::all_tasks(&crew.store.conn, &crew.session).unwrap()[0].state;
+    assert_eq!(state(&crew), db::TaskState::Works);
+    crew.agents.world().tasks.clear();
+    crew.says(HELPER, [DriverEvent::TaskFinished { id: "b1".into(), line: "cargo check".into(), ok: Some(true), exit: None, tail: String::new() }]);
+    let sent = [crew.send(&Command::Wake), crew.send(&crew_again())];
+    crew.agents.turn(COORDINATOR, [done("two")]);
+    crew.run();
+    assert_eq!(state(&crew), db::TaskState::Done);
+    assert_eq!(db::fate(&crew.store.conn, sent[0]).unwrap(), Fate::Applied);
+}
+
+#[test]
+fn what_subagents_did_stays_with_the_job_they_were_started_in() {
+    let mut crew = open();
+    let (begins, ends) = (|id: &str| Step::Event(DriverEvent::SubagentStarted { native_id: id.into(), name: "search".into() }),
+        |id: &str| Step::Event(DriverEvent::SubagentEnded { native_id: id.into(), ok: Some(true), tokens: None }));
+    crew.agents.turn(COORDINATOR, [help("first"), done("")]);
+    crew.agents.turn(HELPER, [begins("a"), begins("b"), reports("done", "ok"), done("")]);
+    crew.agents.turn(COORDINATOR, [help("second"), done("")]);
+    let tool = DriverEvent::ToolStart { id: "t".into(), name: "Read".into(), summary: "lib.rs".into(), agent: Some("a".into()) };
+    crew.agents.turn(HELPER, [Step::Event(tool), Step::Event(DriverEvent::ToolEnd { id: "t".into(), ok: true, summary: String::new() }), ends("a"), reports("done", "ok"), done("")]);
+    crew.agents.turn(COORDINATOR, [done("done")]);
+    crew.say("go");
+    let ended = |crew: &Crew| crew.events(Kind::Subagent).into_iter().filter(|event| event.payload["ended"] == true).map(|event| (event.job, event.payload["before"] == true)).collect::<Vec<_>>();
+    assert_eq!(ended(&crew), [(Some(1), false)]);
+    let jobs: Vec<_> = [Kind::Tool, Kind::ToolEnd].map(|kind| crew.events(kind).into_iter().filter(|event| event.payload["agent"] == "a").map(|event| event.job).collect::<Vec<_>>()).into();
+    assert_eq!(jobs, [vec![Some(1)], vec![Some(1)]]);
+    // frag dies, and the other one with it. That is told once.
+    crew.restore();
+    crew.restore();
+    assert_eq!(ended(&crew), [(Some(1), false), (Some(1), true)]);
+    // One whose agent ends has ended.
+    crew.agents.turn(COORDINATOR, [begins("c"), done("more")]);
+    crew.say("more");
+    crew.tell(Command::Finish);
+    assert_eq!(ended(&crew).len(), 3);
+    tells_no_roles(&crew);
+}
+
+#[test]
+fn what_was_said_of_the_other_kind_is_forgotten() {
+    let mut crew = open();
+    let mut def = CrewDef::built_in();
+    def.roles.insert(HELPER.into(), def.roles["executor"].clone());
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    crew.tell(Command::Become { name: "mine".into(), def: Box::new(def) });
+    crew.agents.turn(COORDINATOR, [give(HELPER, "the job of a role"), done("")]);
+    crew.agents.turn(HELPER, [report("done", "The Coordinator has it."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("two")]);
+    crew.say("two");
+    let solo_again = || Command::Become { name: SOLO.into(), def: Box::new(solo()) };
+    crew.tell(solo_again());
+    crew.tell(Command::Become { name: "default".into(), def: Box::new(CrewDef::built_in()) });
+    crew.tell(solo_again());
+    crew.agents.turn(COORDINATOR, [help("look"), done("")]);
+    crew.agents.turn(HELPER, [reports("done", "ok"), done("")]);
+    crew.agents.turn(COORDINATOR, [done("three")]);
+    crew.say("three");
+    let clean = |text: &str| assert_eq!(names_roles(text), None, "{text}");
+    clean(&crew.agents.sent(COORDINATOR)[3]);
+    clean(&crew.agents.sent(HELPER)[1]);
+    assert!(!crew.agents.sent(HELPER)[1].contains("earlier session"));
+}
+
+#[test]
+fn a_server_of_the_other_kind_is_not_frags() {
+    let mut crew = open();
+    let tool = |server: &str, name: &str| OwnedKind::Tool { server: server.into(), name: name.into() };
+    let (own, foreign) = (tool("frag-work", "helper_run"), tool("frag-crew", "crew_run"));
+    crew.tell(Command::Mode(Mode::Edits));
+    crew.agents.turn(COORDINATOR, [Step::Ask(own, vec![]), Step::Ask(foreign, vec![done("one")])]);
+    assert_eq!(crew.say("one"), State::NeedsYou);
+    assert_eq!(crew.cards().len(), 1);
+}
+
 #[test]
 fn it_does_not_hang_on_the_switch_of_the_crews() {
     let crew = Crew::home();

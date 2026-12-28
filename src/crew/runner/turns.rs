@@ -617,7 +617,7 @@ impl Runner {
             } else {
                 db::set_native(conn, session, role, Some(native))?;
             }
-            let earlier: Vec<Event> = db::events(conn, session, 0)?.into_iter().filter(|event| event.id < turn).collect();
+            let earlier: Vec<Event> = db::events(conn, session, 0)?.into_iter().filter(|event| event.id < turn && (role == COORDINATOR || event.id > self.runtime.turned)).collect();
             parts.extend(transcript::seed(&earlier, role, &self.scrubber).map(|seed| noise::crew_note(&seed)));
         }
         Ok(parts.join("\n\n"))
@@ -639,7 +639,7 @@ impl Runner {
             // What ran and how it ended counts also when frag had not come to that yet.
             live.read_ahead();
             let told: Vec<_> = std::mem::take(&mut live.events).into_iter()
-                .filter(|event| matches!(event, DriverEvent::Answered { .. } | DriverEvent::Runs { .. } | DriverEvent::TaskFinished { .. } | DriverEvent::CommandEnd { .. })).collect();
+                .filter(|event| matches!(event, DriverEvent::Answered { .. } | DriverEvent::Runs { .. } | DriverEvent::TaskFinished { .. } | DriverEvent::CommandEnd { .. } | DriverEvent::SubagentEnded { .. })).collect();
             let process = live.process.take();
             let unused = process.as_ref().is_some_and(|process| process.unused && process.alternate_job.is_none());
             let ended = process.map_or(Ok(()), |process| process.driver.shutdown());
@@ -648,6 +648,7 @@ impl Runner {
                 if role == COORDINATOR { this.runtime.coordinator_commands = None; }
                 if let Err(error) = ended { this.event(Entry::new(Kind::Error, &format!("{error:#}")).role(&role))?; }
                 for event in told { this.heard(&role, event)?; }
+                this.subagents_gone(&role, false)?;
                 this.close_tasks(&role, &left)
             })
         })

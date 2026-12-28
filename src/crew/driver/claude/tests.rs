@@ -201,6 +201,7 @@ fn a_subagent_says_what_it_runs_when_it_ends_and_what_it_used() {
     assert_eq!(ended, [("sub", Some(true), Some(Tokens { new: 204, cached: 100, out: 16 }))], "once, though Claude says it twice");
     // It is told to go on, and the user stops it.
     driver.frame(&system("task_started", json!({"task_type":"local_agent","description":"Look around"}))).unwrap();
+    assert!(matches!(driver.events.back(), Some(DriverEvent::SubagentStarted { native_id, name }) if native_id == "sub" && name == "Look around"));
     driver.frame(&system("task_notification", json!({"status":"killed"}))).unwrap();
     assert!(matches!(driver.events.back(), Some(DriverEvent::SubagentEnded { ok: None, tokens: None, .. })));
 }

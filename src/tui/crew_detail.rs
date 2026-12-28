@@ -226,12 +226,14 @@ impl Page<'_> {
 
     /// A head where another role goes on.
     fn speaks(&mut self, event: &Event, role: &str) {
-        if self.speaker.as_deref() == Some(role) { return; }
-        self.speaker = Some(role.to_owned());
         // A job is an event of the Coordinator's too, but not its agent's.
         let agent = event.job.filter(|_| role != COORDINATOR).and_then(|id| self.view.jobs.get(&id)).and_then(|job| job.agent)
-            .or_else(|| self.view.agent_in(self.turn, role));
-        let title = if role == "frag" { role.to_owned() } else { self.view.title_in(self.turn, role) };
+            .or_else(|| self.view.agent_at(self.turn, event));
+        let title = if role == "frag" { role.to_owned() } else if event.role.as_deref() == Some(role) { self.view.title_at(self.turn, event) } else { self.view.title_in(self.turn, role) };
+        // In Solo another agent can go on in the same place.
+        let speaker = format!("{role} {title}");
+        if self.speaker.as_ref() == Some(&speaker) { return; }
+        self.speaker = Some(speaker);
         let agent = agent.filter(|agent| agent.name() != title);
         let mut head = vec![Span::styled(title, bold())];
         head.extend(agent.map(|agent| Span::styled(format!(" · {}", agent.name()), theme::agent(agent))));

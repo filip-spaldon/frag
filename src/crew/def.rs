@@ -208,6 +208,7 @@ impl CrewDef {
     pub fn solo(cfg: &Config) -> Result<Self> {
         let table: SoloTable = cfg.solo.clone().try_into().context("[solo] in config.toml")?;
         let on = cfg.enabled_agents();
+        ensure!(!on.is_empty(), "no agent is turned on; turn one on in Settings, Config");
         let one_of = |wanted: AgentKind, not: Option<AgentKind>| if on.contains(&wanted) { wanted } else {
             on.iter().copied().find(|agent| Some(*agent) != not).or(on.first().copied()).unwrap_or(wanted)
         };
@@ -372,6 +373,7 @@ pub(crate) mod tests {
         let alone = solo("[frag]\nagents = ['codex']\n[solo]\nmodel = 'opus'");
         assert_eq!((agents(&alone), alone.roles[COORDINATOR].model.as_str()), ((AgentKind::Codex, AgentKind::Codex), ""));
         assert!(CrewDef::solo(&config("[solo]\nagents = 'x'")).is_err());
+        assert!(CrewDef::solo(&config("[frag]\nagents = []")).is_err());
         assert!(CrewDef::load(&config("[solo]\nagents = 'x'"), "default").is_ok(), "a bad table breaks only itself");
     }
 

@@ -98,6 +98,8 @@ pub struct Edit {
 /// What one role did for a message, in all its jobs.
 pub struct Work {
     pub role: String,
+    /// Whose work it is, if another agent did a part of it in the same place. Only in Solo.
+    pub agent: Option<crate::model::AgentKind>,
     /// None of the Coordinator.
     pub jobs: Vec<JobId>,
     pub files: Vec<Edit>,
@@ -151,14 +153,22 @@ impl View {
 
     /// What each role did for a message, in the order they began. Until it is `over` the files that edit tools named count too.
     pub fn work(&self, turn: &Turn, over: bool) -> Vec<Work> {
-        let mut roles: Vec<&str> = Vec::new();
-        for role in turn.events.iter().filter_map(|event| event.role.as_deref().filter(|role| event.job.is_some() || *role == COORDINATOR)) {
-            if !roles.contains(&role) { roles.push(role); }
+        // In Solo the agent is the name, and it can change within a message.
+        let begun = turn.events.iter().filter(|event| self.def.solo && event.kind == Kind::Turn && event.role.as_deref() == Some(COORDINATOR));
+        let agents: HashMap<i64, crate::model::AgentKind> = begun.filter_map(|event| Some((event.id, crate::model::AgentKind::parse(event.payload["agent"].as_str()?)?))).collect();
+        let last = agents.iter().max_by_key(|(id, _)| **id).map(|(_, agent)| *agent);
+        let agent_of = |event: &Event| if event.role.as_deref() != Some(COORDINATOR) { None } else {
+            agents.get(&event.id).or_else(|| agents.get(&event.parent?)).copied().or(last)
+        };
+        let mut roles: Vec<(&str, Option<crate::model::AgentKind>)> = Vec::new();
+        for (role, event) in turn.events.iter().filter_map(|event| Some((event.role.as_deref().filter(|role| event.job.is_some() || *role == COORDINATOR)?, event))) {
+            let one = (role, agent_of(event));
+            if !roles.contains(&one) { roles.push(one); }
         }
-        roles.into_iter().map(|role| {
-            let own = || turn.events.iter().filter(|event| event.role.as_deref() == Some(role));
+        roles.into_iter().map(|(role, agent)| {
+            let own = || turn.events.iter().filter(|event| event.role.as_deref() == Some(role) && agent_of(event) == agent);
             let jobs = turn.jobs.iter().copied().filter(|job| self.jobs.get(job).is_some_and(|job| job.job.role == role)).collect();
-            Work { role: role.into(), jobs, files: self.edits(own(), !over), tests: self.tests_of(own()), branches: branches(own()), subagents: self.subagents(own(), crate::model::now_ms()) }
+            Work { role: role.into(), agent, jobs, files: self.edits(own(), !over), tests: self.tests_of(own()), branches: branches(own()), subagents: self.subagents(own(), crate::model::now_ms()) }
         }).collect()
     }
 

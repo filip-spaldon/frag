@@ -130,7 +130,7 @@ impl Rows<'_> {
             let mut rest = Vec::new();
             if !files.is_empty() {
                 let changed: Vec<&Work> = work.iter().filter(|work| !work.files.is_empty()).collect();
-                let who = if let [one] = changed[..] { format!("{} ", view.title_in(Some(turn), &one.role)) } else { String::new() };
+                let who = if let [one] = changed[..] { format!("{} ", self.title_of(Some(turn), one)) } else { String::new() };
                 rest.push(Span::styled(format!(" · {who}"), dim()));
                 rest.extend(amount(&files));
             } else if notes.is_empty() {
@@ -161,8 +161,8 @@ impl Rows<'_> {
         };
         self.rows.push(Row { line: ruled_in(vec![Span::styled(" Work", bold())], &end, wide, theme::line()), item: None, live: !over, files: Vec::new() });
         for work in &work { self.worker(at, work, over); }
-        if self.leads() && at == view.now && !work.iter().any(|work| work.role == COORDINATOR) {
-            self.worker(at, &Work { role: COORDINATOR.into(), jobs: Vec::new(), files: Vec::new(), tests: Vec::new(), branches: Vec::new(), subagents: Vec::new() }, false);
+        if self.leads() && at == view.now && !work.iter().any(|work| work.role == COORDINATOR && (work.agent.is_none() || work.agent == view.agent_in(Some(turn), COORDINATOR))) {
+            self.worker(at, &Work { role: COORDINATOR.into(), agent: None, jobs: Vec::new(), files: Vec::new(), tests: Vec::new(), branches: Vec::new(), subagents: Vec::new() }, false);
         }
         true
     }
@@ -197,11 +197,10 @@ impl Rows<'_> {
     }
 
     fn note(&mut self, turn: &Turn, note: &crate::crew::db::Event) {
-        let role = note.role.as_deref().unwrap_or(COORDINATOR);
-        let agent = note.job.and_then(|job| self.view.jobs.get(&job)).map(|job| self.agent_of(job)).unwrap_or_else(|| self.view.agent_in(Some(turn), role));
+        let agent = note.job.and_then(|job| self.view.jobs.get(&job)).map(|job| self.agent_of(job)).unwrap_or_else(|| self.view.agent_at(Some(turn), note));
         let style = agent.map_or(bold(), |agent| theme::agent(agent).patch(bold()));
         // As with the user's message there is no room for a time in a very narrow window.
-        let (time, name) = (if self.width >= 30 { time_of(note.at) } else { String::new() }, self.view.title_in(Some(turn), role));
+        let (time, name) = (if self.width >= 30 { time_of(note.at) } else { String::new() }, self.view.title_at(Some(turn), note));
         let text = printable(note.text.trim());
         let (lead, body) = if self.width >= WIDE {
             let names = self.widths().0;
@@ -223,6 +222,8 @@ impl Rows<'_> {
         }
     }
 
+    fn title_of(&self, turn: Option<&Turn>, work: &Work) -> String { work.agent.map_or_else(|| self.view.title_in(turn, &work.role), |agent| agent.name().into()) }
+
     /// What a role did, or does now.
     fn worker(&mut self, at: usize, work: &Work, over: bool) {
         let view = self.view;
@@ -230,7 +231,8 @@ impl Rows<'_> {
         let find = |state: JobState| jobs.iter().rev().find(|job| job.job.state == state).copied();
         // The one that says how the role stands.
         let job = find(JobState::Runs).or_else(|| find(JobState::Waits)).or_else(|| find(JobState::Queued)).or(jobs.last().copied());
-        let leads = work.role == COORDINATOR && at == view.now && self.leads();
+        let now = work.agent.is_none() || work.agent == view.agent_in(view.turns.get(at), COORDINATOR);
+        let leads = work.role == COORDINATOR && now && at == view.now && self.leads();
         let runs = leads || job.is_some_and(|job| job.job.state == JobState::Runs);
         let state = job.map(|job| job.job.state);
         let failed = work.tests.last().is_some_and(|(_, exit)| *exit != 0);
@@ -239,7 +241,7 @@ impl Rows<'_> {
         if state == Some(JobState::Done) && failed { (mark, style) = ("!", warn()); }
         let item = job.map(|job| Item::Job(job.job.id)).or(leads.then_some(Item::Turn(at))).filter(|_| !over);
         let turn = view.turns.get(at);
-        let title = view.title_in(turn, &work.role);
+        let title = self.title_of(turn, work);
         let agent = match job {
             Some(job) => self.agent(job),
             None if view.def.solo => "",

@@ -14,6 +14,9 @@ use anyhow::{Context, anyhow};
 use serde_json::json;
 use std::time::Instant;
 
+/// How the word about a change between Solo and a crew begins.
+const TURNED: &str = "From here on";
+
 /// Characters of a new session's title, until its agent gives it one.
 const TITLE: usize = 80;
 
@@ -26,6 +29,11 @@ impl Runner {
             // read within the transaction.
             if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish
                 | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::SetRole { .. } | Command::Wake) {
+                read_ahead(&mut self.roles);
+            }
+            // Its processes end with the change, so all they have said has to be heard first.
+            if matches!(command, Command::Become { .. }) {
+                self.listen()?;
                 read_ahead(&mut self.roles);
             }
             // Taken stays taken when the rest is not written: nobody does a command twice.
@@ -444,6 +452,8 @@ impl Runner {
         ensure!(def.solo || crate::config::crews_on(&self.paths)?, crate::config::CREWS_OFF);
         ensure!(self.halted != Some(State::Paused), "the {} is paused; let it go on first", self.def.whole());
         self.can_run_command()?;
+        // Also a message that came just before and a task that is next in the queue are work.
+        ensure!(!matches!(self.state()?, State::Works | State::Waits), "the {} works; let it finish first", self.def.whole());
         ensure!(self.flow.open().next().is_none(), "a job still waits; let it end or stop it first");
         let tasks = self.running_tasks();
         ensure!(tasks.is_empty(), "running tasks: {}. Stop them first", self.task_names(&tasks));
@@ -459,7 +469,11 @@ impl Runner {
             }
         }
         if old.model != new.model && let Some(context) = self.runtime.contexts.get_mut(COORDINATOR) { context.size = None; }
-        self.roles.retain(|role, _| role == COORDINATOR);
+        // Not before their processes have ended.
+        self.after_commit(|this| {
+            this.roles.retain(|role, _| role == COORDINATOR);
+            Ok(())
+        })?;
         self.live(COORDINATOR).hits.clear();
         self.runtime.grants.clear();
         self.runtime.next_roles.clear();
@@ -469,11 +483,14 @@ impl Runner {
         db::set_name(&self.store.conn, &self.session, name)?;
         let text = if self.def.solo {
             let helper = self.def.roles.get(HELPER).map_or("another agent", |helper| helper.agent.name());
-            format!("From here on this is Solo: {} does the work, with {helper} as its helper.", self.def.lead())
+            format!("{TURNED} this is Solo: {} does the work, with {helper} as its helper.", self.def.lead())
         } else {
-            format!("From here on the crew {name} works in this session: {}.", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "))
+            format!("{TURNED} the crew {name} works in this session: {}.", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "))
         };
+        // What the agent was still to hear of the other kind is of no use to it now.
+        self.flow.drop_notices(|text| [TURNED, "The user turned off the role ", "The role ", "The crew "].iter().any(|start| text.starts_with(start)));
         self.notice(&text)?;
+        self.runtime.turned = db::last_event(&self.store.conn, &self.session)?;
         if self.halted == Some(State::Done) { return Ok(()); }
         self.after_commit(|this| match this.wake() {
             Err(error) if !is_lost(&error) => this.atomic(|this| {

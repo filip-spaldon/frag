@@ -60,7 +60,7 @@ impl Changes {
         let mut events: Vec<_> = view.turns.iter().flat_map(|turn| turn.events.iter().map(move |event| (turn, event))).filter(|(_, event)| event.kind == Kind::Changes).collect();
         events.sort_by_key(|(_, event)| event.id);
         for (turn, event) in events {
-            let role = view.title_in(Some(turn), event.role.as_deref().unwrap_or_default());
+            let role = view.title_at(Some(turn), event);
             // Earlier versions also listed files outside git, whose contents are not used any more.
             for file in listed(&event.payload["files"])?.into_iter().filter(|file| recorder.holds(&file.path)) {
                 let by = (event.parent.unwrap_or_default(), role.clone(), event.at, file);

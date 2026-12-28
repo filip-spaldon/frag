@@ -1037,7 +1037,9 @@ pub fn goes_on(paths: &Paths, solo: bool) -> Result<bool> { Ok(solo || crews_on(
 pub fn save_solo(paths: &Paths, solo: &CrewDef, original: &CrewDef) -> Result<()> {
     solo.validate()?;
     edit_config(paths, |doc| {
-        let cfg: Config = toml::from_str(&doc.to_string())?;
+        let mut cfg: Config = toml::from_str(&doc.to_string())?;
+        // As `Config::load` does.
+        if doc.get("frag").and_then(|frag| frag.get("agents")).is_none() { cfg.find_agents(paths); }
         anyhow::ensure!(CrewDef::solo(&cfg)? == *original, "config.toml changed [solo] meanwhile; esc and open it again");
         let table = doc.entry(SOLO).or_insert_with(toml_edit::table).as_table_like_mut().context("solo is not a table")?;
         let write = |table: &mut dyn toml_edit::TableLike, role: &RoleDef| {

@@ -82,7 +82,7 @@ fn solo_is_started_written_to_and_listed_by_its_own_command() {
     }
     // Solo does not hang on the switch of the crews.
     fs::write(root.path().join("config/frag/config.toml"),
-        "[frag]\ncrew = false\n[agents.claude]\nbinary = \"no-such-claude\"\n[agents.codex]\nbinary = \"no-such-codex\"\n").unwrap();
+        "[frag]\nagents = [\"claude\", \"codex\"]\ncrew = false\n[agents.claude]\nbinary = \"no-such-claude\"\n[agents.codex]\nbinary = \"no-such-codex\"\n").unwrap();
     let frag = |args: &[&str]| frag_cmd(root.path()).args(args).output().unwrap();
     let solo = |args: &[&str]| {
         let out = frag(&[&["solo"], args].concat());

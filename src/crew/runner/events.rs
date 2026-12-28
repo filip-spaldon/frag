@@ -78,6 +78,26 @@ impl Runner {
         Ok(moved)
     }
 
+    /// Writes what a subagent did to the turn and the job it was started in, whatever its agent does by now.
+    fn of_subagent(&self, role: &str, id: &str, kind: Kind, text: &str, payload: serde_json::Value) -> Result<()> {
+        let live = self.roles.get(role);
+        let now = || live.and_then(|live| live.turn.as_ref()).map_or((None, None), |turn| (Some(turn.id), turn.todo.job));
+        let (turn, job) = live.and_then(|live| live.subagents.get(id)).copied().unwrap_or_else(now);
+        let new = Entry::new(kind, text).role(role).job(job).with(payload);
+        self.event(match turn { Some(turn) => new.parent(turn), None => new }).map(drop)
+    }
+
+    /// Their agent has ended, and they with it. `before`: at a time nobody knows, while frag did not run.
+    pub(super) fn subagents_gone(&mut self, role: &str, before: bool) -> Result<()> {
+        for id in self.live(role).subagents.keys().cloned().collect::<Vec<_>>() {
+            self.of_subagent(role, &id, Kind::Subagent, "", json!({"native_id": id, "ended": true, "before": before}))?;
+        }
+        let live = self.live(role);
+        live.subagents.clear();
+        live.their_tools.clear();
+        Ok(())
+    }
+
     pub(super) fn heard(&mut self, role: &str, event: DriverEvent) -> Result<()> {
         if matches!(event, DriverEvent::TurnStarted | DriverEvent::Request { .. }) && self.live(role).turn.is_none() { self.woke(role)?; }
         let log = |this: &Self, kind, text: &str, payload| {
@@ -108,10 +128,14 @@ impl Runner {
             }
             DriverEvent::SubagentStarted { native_id, name } => {
                 db::hide_native(&self.store.conn, &self.session, role, self.agent(role), &native_id)?;
-                log(self, Kind::Subagent, &name, json!({"native_id": native_id}))?;
+                let live = self.live(role);
+                let here = (live.turn.as_ref().map(|turn| turn.id), live.turn.as_ref().and_then(|turn| turn.todo.job));
+                live.subagents.entry(native_id.clone()).or_insert(here);
+                self.of_subagent(role, &native_id, Kind::Subagent, &name, json!({"native_id": native_id}))?;
             }
             DriverEvent::SubagentEnded { native_id, ok, tokens } => {
-                log(self, Kind::Subagent, "", json!({"native_id": native_id, "ended": true, "ok": ok, "tokens": tokens}))?;
+                self.of_subagent(role, &native_id, Kind::Subagent, "", json!({"native_id": native_id, "ended": true, "ok": ok, "tokens": tokens}))?;
+                self.live(role).subagents.remove(&native_id);
             }
             DriverEvent::ProtocolError(error) => {
                 log(self, Kind::Error, &error, json!({}))?;
@@ -120,16 +144,23 @@ impl Runner {
             DriverEvent::Notice(text) => log(self, Kind::Notice, &text, json!({}))?,
             DriverEvent::ToolStart { id, name, summary, agent } => {
                 self.said_so_far(role)?;
-                let mut payload = json!({"id": id, "name": name});
-                if let Some(agent) = agent { payload["agent"] = json!(agent); }
-                log(self, Kind::Tool, &summary, payload)?;
+                match agent {
+                    Some(agent) => {
+                        self.of_subagent(role, &agent, Kind::Tool, &summary, json!({"id": id, "name": name, "agent": agent}))?;
+                        self.live(role).their_tools.insert(id.clone(), agent);
+                    }
+                    None => log(self, Kind::Tool, &summary, json!({"id": id, "name": name}))?,
+                }
                 if let Some(turn) = &mut self.live(role).turn {
                     if crate::crew::calls::is_tool(&name) { turn.crew_calls.insert(id.clone()); }
                     turn.tools.insert(id);
                 }
             }
             DriverEvent::ToolEnd { id, ok, summary } => {
-                log(self, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok}))?;
+                match self.live(role).their_tools.remove(&id) {
+                    Some(agent) => self.of_subagent(role, &agent, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok, "agent": agent}))?,
+                    None => log(self, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok}))?,
+                }
                 if let Some(turn) = &mut self.live(role).turn {
                     turn.crew_calls.remove(&id);
                     turn.tools.remove(&id);
@@ -695,7 +726,10 @@ impl Runner {
         let mut running = BTreeMap::new();
         for event in db::events(&self.store.conn, &self.session, 0)? {
             let Some(role) = event.role else { continue };
-            if let Some(task) = event.payload.get("background_task") {
+            if event.kind == Kind::Subagent && let Some(id) = event.payload["native_id"].as_str() {
+                let works = &mut self.live(&role).subagents;
+                if event.payload["ended"] == true { works.remove(id); } else { works.entry(id.into()).or_insert((event.parent, event.job)); }
+            } else if let Some(task) = event.payload.get("background_task") {
                 let task = RunningTask { event: event.id, ..serde_json::from_value(task.clone())? };
                 running.insert((role, task.id.clone()), task);
             } else if let Some(id) = event.payload["background_ended"].as_str()
@@ -705,6 +739,7 @@ impl Runner {
                 self.record_task(&role, &task)?;
             }
         }
+        for role in self.roles.keys().cloned().collect::<Vec<_>>() { self.subagents_gone(&role, true)?; }
         for ((role, id), task) in running {
             let why = format!("background task '{}' may still run. The {} ended before its agent confirmed the stop.", task.title, self.def.whole());
             let job = task.job;

@@ -891,6 +891,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "the bash of macOS gives this job no group of its own")]
     fn a_program_that_ends_by_itself_leaves_its_jobs_running() {
         let mut host = Running::start(r#"bash -mc 'sleep 60 </dev/null >/dev/null 2>&1 & echo $! > "$1"' bash "$HERE/job""#, None);
         host.end().unwrap();
@@ -1012,6 +1013,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "the bash of macOS gives this job no group of its own")]
     fn stop_kills_stubborn_jobs_after_the_leader_exits() {
         let mut host = Running::start(r#"
             trap 'exit 0' TERM

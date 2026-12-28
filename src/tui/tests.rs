@@ -204,8 +204,8 @@ fn enter_on_mixed_session_asks_for_the_agent() {
     let last = seg(store, AgentKind::Codex, native_id, rollout.to_str().unwrap(), cwd.to_str().unwrap(),
         "Continued docs", vec![item("1", ItemKind::Assistant, "docs are done", false)]);
     store.attach_segment(&last, &f.mixed_sid).unwrap();
-    f.app.ctx.cfg.agents.claude.binary = "/bin/false".into();
-    f.app.ctx.cfg.agents.codex.binary = "/bin/true".into();
+    f.app.ctx.cfg.agents.claude.binary = "/usr/bin/false".into();
+    f.app.ctx.cfg.agents.codex.binary = "/usr/bin/true".into();
     f.app.reload();
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
     f.app.open_detail(&f.mixed_sid, None);

@@ -102,7 +102,7 @@ fn solo_is_started_written_to_and_listed_by_its_own_command() {
     assert!(!none.status.success() && String::from_utf8_lossy(&none.stderr).contains("no agent is here: install Claude Code"), "{none:?}");
     assert!(crews.pids().is_empty() && solo(&["ls"]) == "no Solo sessions\n" && frag(&["crew", "ls"]).stdout == b"no crews\n", "nothing is made for it");
     fs::write(root.path().join("config/frag/config.toml"),
-        "[frag]\nagents = [\"claude\", \"codex\"]\ncrew = false\n[agents.claude]\nbinary = \"/bin/false\"\n[agents.codex]\nbinary = \"/bin/false\"\n").unwrap();
+        "[frag]\nagents = [\"claude\", \"codex\"]\ncrew = false\n[agents.claude]\nbinary = \"/usr/bin/false\"\n[agents.codex]\nbinary = \"/usr/bin/false\"\n").unwrap();
     let out = solo(&["new", "hello"]);
     assert_eq!(crews.pids().len(), 1, "it has a process of its own");
     assert!(out.contains("> hello") && out.contains("Claude"), "{out}");
@@ -123,7 +123,7 @@ fn solo_is_started_written_to_and_listed_by_its_own_command() {
     assert!(stopped.contains("frag solo log"), "{stopped}");
     speaks_of_neither(&stopped);
     // With two agents the other way round. Both count as installed here; without a message neither starts.
-    fs::write(root.path().join("config/frag/config.toml"), "[agents.claude]\nbinary = \"/bin/false\"\n[agents.codex]\nbinary = \"/bin/false\"\n").unwrap();
+    fs::write(root.path().join("config/frag/config.toml"), "[agents.claude]\nbinary = \"/usr/bin/false\"\n[agents.codex]\nbinary = \"/usr/bin/false\"\n").unwrap();
     let out = solo(&["new", "--agent", "codex"]);
     assert!(out.starts_with("session "), "{out}");
     assert!(solo(&["ls"]).contains("codex"));
@@ -197,7 +197,7 @@ fn setup_without_a_terminal_prints_the_plan_and_exits_1() {
     let config = root.path().join("home/.codex/config.toml");
     fs::write(&config, "model = \"gpt-6\"\n").unwrap();
     // Without a list of its own frag offers the agents it finds; this one is never started.
-    fs::copy("/bin/true", root.path().join("bin/codex")).unwrap();
+    fs::copy("/usr/bin/true", root.path().join("bin/codex")).unwrap();
     let before = tree_fingerprint(root.path());
     let out = frag_cmd(root.path()).arg("setup").output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");

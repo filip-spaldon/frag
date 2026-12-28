@@ -469,7 +469,7 @@ for arg; do
 done
 "#).unwrap();
     fs::set_permissions(&dump, fs::Permissions::from_mode(0o700)).unwrap();
-    symlink("/bin/true", dir.path().join("pg_restore")).unwrap();
+    symlink("/usr/bin/true", dir.path().join("pg_restore")).unwrap();
     let path = std::env::join_paths([dir.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
     let result = Command::new("bash")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/frag-server/deploy/backup.sh"))

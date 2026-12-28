@@ -335,7 +335,7 @@ fn a_summary_of_the_reasoning_is_thinking() -> Result<()> {
     // The user's own choice counts.
     let def = role_def(Access::Write);
     let role = RoleStart { solo: false, role: "tester", def: &def, mode: Mode::Auto, cwd: Path::new("/role"), resume: None, prompt: "", driver_id: "driver", session: "session" };
-    let servers = RoleServers { program: "/bin/true".into() };
+    let servers = RoleServers { program: "/usr/bin/true".into() };
     for (own, set) in [(json!({}), json!("auto")), (json!({"model_reasoning_summary": "none"}), Value::Null)] {
         assert_eq!(thread_start(&role, Path::new("/role"), &servers, &own)?.1["config"]["model_reasoning_summary"], set);
     }

@@ -1,5 +1,5 @@
 //! Models come from `agy models`, which lists one `id<TAB>label` row per model and effort. It
-//! needs no login and starts no conversation. Nothing is kept in a file.
+//! starts no conversation, and since 1.6.4 wants a sign-in. Nothing is kept in a file.
 
 use crate::live::ModelInfo;
 use crate::query_child::QueryChild;
@@ -46,12 +46,15 @@ pub fn parse(text: &str) -> Vec<ModelInfo> {
     models
 }
 
-/// The base model id and effort for a label Agy saves in its settings (`Gemini 4 Hydrogen (Low)`).
+/// The base model id and effort for a label Agy saves in its settings (`Gemini 4 Hydrogen (Low)`). Agy goes on with
+/// a label it has renamed since; the id still has the words of the old one.
 pub fn resolve_label(models: &[ModelInfo], label: &str) -> Option<(String, Option<String>)> {
     if let Some(model) = models.iter().find(|model| model.name == label) { return Some((model.id.clone(), None)); }
     let (name, effort) = split_label(label)?;
     let effort = effort.to_ascii_lowercase();
-    let model = models.iter().find(|model| model.name == name && model.efforts.contains(&effort))?;
+    let id = name.to_ascii_lowercase().replace([' ', '.'], "-");
+    let offers = |model: &&ModelInfo| model.efforts.contains(&effort);
+    let model = models.iter().filter(offers).find(|model| model.name == name).or_else(|| models.iter().filter(offers).find(|model| model.id == id))?;
     Some((model.id.clone(), Some(effort)))
 }
 
@@ -95,6 +98,17 @@ mod tests {
         assert_eq!(resolve("Gemini 4 Carbon (XHigh)"), None);
         assert_eq!(resolve("gemini-4-hydrogen"), None);
         assert_eq!(resolve_label(&[], "Gemini 4 Neon (Low)"), None);
+    }
+
+    /// Agy renamed its models and kept their ids; its settings still hold the label of before.
+    #[test]
+    fn resolves_a_label_from_before_a_rename() {
+        let models = parse("gemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-low\tGemini Neon (Low)\nclaude-opus-5-5-high\tOpus (High)\n");
+        let resolve = |label| resolve_label(&models, label);
+        let neon = Some(("gemini-4-neon".to_owned(), Some("high".to_owned())));
+        assert_eq!((resolve("Gemini 4 Neon (High)"), resolve("Gemini Neon (High)")), (neon.clone(), neon));
+        assert_eq!(resolve("Claude Opus 5.5 (High)"), Some(("claude-opus-5-5".into(), Some("high".into()))));
+        assert_eq!((resolve("Gemini 4 Neon (XHigh)"), resolve("Gemini 3 Neon (High)")), (None, None));
     }
 
     #[test]

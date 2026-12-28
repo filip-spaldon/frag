@@ -209,9 +209,10 @@ thread again updates the answer.
   the desktop's keyring. Where the keyring runs (`$XDG_RUNTIME_DIR/keyring/control` and a session bus), frag starts Agy without the three
   (`launch::agy_sign_in`: sessions, roles, usage, `llm_command`), so the computer and a phone over SSH share one sign-in. Agy in a herdr tab has the
   environment of herdr.
-- **Models**: `agy models` lists one `id<TAB>label` row per model and effort and needs no login.
+- **Models**: `agy models` lists one `id<TAB>label` row per model and effort. Agy 1.6.4 answers only when somebody is signed in.
   frag groups the rows by base model ID and lists the efforts it reports. Agy saves `/model` as
-  a label. The live catalog has no file cache.
+  a label and goes on with it when it renames the model, so frag also finds a label by the words of the model ID.
+  The live catalog has no file cache.
 - **`/btw`** (1.5.27): a separate conversation database `<side id>.db` with the same schema.
   `trajectory_meta.trajectory_type` is 22 (normal: 4); `parent_references` holds one protobuf row
   whose field 6 is the parent conversation id (field 2 the last copied parent step). The steps

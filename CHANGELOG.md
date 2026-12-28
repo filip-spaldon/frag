@@ -138,6 +138,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
   `frag mcp --session/--workspace`.
 
 ### Fixed
+- The default model of Agy is shown by its name again after Agy renamed its models, not as `unknown`.
 - Failed commands of Codex are marked as failed in the history and count as errors in memory capture.
 - Moving a session to the trash can no longer lose a native file when frag is killed meanwhile, and a session deleted
   for good is not indexed again.

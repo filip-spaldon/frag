@@ -1064,7 +1064,8 @@ pub fn save_solo(paths: &Paths, solo: &CrewDef, original: &CrewDef) -> Result<()
         // Whom the file wants in the first place. When that one is turned off, another stands in for it, and it keeps what it has.
         let wanted = AgentKind::parse(&text(table, "agent")).unwrap_or(AgentKind::Claude);
         if changed(COORDINATOR) {
-            if lead.agent == was && was != wanted { help(table, was.as_str(), &lead.model, &lead.effort)?; } else {
+            // The only one helps itself too, so its place among the helpers is taken.
+            if lead.agent == was && was != wanted && !solo.roles.contains_key(was.as_str()) { help(table, was.as_str(), &lead.model, &lead.effort)?; } else {
                 if was != wanted { let (model, effort) = (text(table, "model"), text(table, "effort")); help(table, wanted.as_str(), &model, &effort)?; }
                 set_value(table, "agent", Some(lead.agent.as_str().into()));
                 write(table, lead);

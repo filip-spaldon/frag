@@ -532,6 +532,15 @@ fn settings_solo_keeps_what_the_user_did_not_change() {
     crate::config::save_solo(&paths, &was.clone().solo_with(COORDINATOR, lead(AgentKind::Agy, "gemini")), &was).unwrap();
     let now = std::fs::read_to_string(&file).unwrap();
     assert!(now.contains("agent = \"agy\"\nmodel = \"gemini\"") && now.contains("[solo.helpers.claude]\nmodel = \"opus\"\neffort = \"high\""), "{now}");
+    // The only one leads and helps, each with its own model.
+    std::fs::write(&file, "[frag]\nagents = [\"codex\"]\n[solo]\nmodel = \"opus\"\n").unwrap();
+    for (name, model) in [(COORDINATOR, "gpt-6"), ("codex", "gpt-5")] {
+        let was = CrewDef::solo(&Config::load(&paths).unwrap()).unwrap();
+        crate::config::save_solo(&paths, &was.clone().solo_with(name, RoleDef { model: model.into(), ..was.roles[name].clone() }), &was).unwrap();
+    }
+    let both = CrewDef::solo(&Config::load(&paths).unwrap()).unwrap();
+    assert_eq!((both.roles[COORDINATOR].model.as_str(), both.roles["codex"].model.as_str()), ("gpt-6", "gpt-5"));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("[solo.helpers.claude]\nmodel = \"opus\""));
     std::fs::write(&file, text).unwrap();
     // Bypass was asked for a mode that is not the one of the file any more.
     f.app.ctx.cfg = Config::load(&paths).unwrap();
@@ -572,6 +581,19 @@ fn a_form_of_solo_changes_nothing_in_a_crew() {
     s.key(KeyCode::Enter);
     // Another window made a crew of it.
     s.runner.conn.execute("UPDATE crews SET name='default',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&CrewDef::built_in()).unwrap(), &s.sid]).unwrap();
+    s.see(120, 30);
+    s.key(KeyCode::Enter);
+    assert!(s.said().contains("changed meanwhile"), "{}", s.said());
+    s.told_nothing();
+}
+
+#[test]
+fn a_form_does_not_bring_back_the_agent_that_led() {
+    let mut s = solo();
+    s.types("/agent");
+    s.key(KeyCode::Enter);
+    let def = db::definition(&s.runner.conn, &s.sid).unwrap().led_by(AgentKind::Codex);
+    s.runner.conn.execute("UPDATE crews SET def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &s.sid]).unwrap();
     s.see(120, 30);
     s.key(KeyCode::Enter);
     assert!(s.said().contains("changed meanwhile"), "{}", s.said());

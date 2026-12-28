@@ -596,7 +596,8 @@ impl Runner {
     fn hand_back(&mut self, name: &str) -> Result<()> {
         let jobs: Vec<(JobId, String)> = self.flow.open().filter(|(_, job)| job.role == name).map(|(id, job)| (id, job.instruction.clone())).collect();
         // Jobs that a message holds are no longer waited for: the Coordinator has answered since.
-        let owes = !jobs.is_empty() && !self.flow.holds();
+        // Nor did anybody wait for a check, which has no instruction.
+        let owes = jobs.iter().any(|(_, instruction)| !instruction.is_empty()) && !self.flow.holds();
         for (id, instruction) in jobs {
             self.flow.apply(Input::Cancel(id))?;
             if self.runtime.todo.as_ref().is_some_and(|todo| todo.job == Some(id)) {

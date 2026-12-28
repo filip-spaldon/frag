@@ -223,7 +223,7 @@ impl CrewDef {
         // The model of an agent that is turned off means nothing to the one that stands in for it, which keeps its own.
         let lead = if on.contains(&wanted) { wanted } else { on[0] };
         let own = if lead == wanted { SoloHelper { model: table.model, effort: table.effort } }
-            else if on.len() == 1 { helpers.get(&lead).cloned().unwrap_or_default() } else { helpers.remove(&lead).unwrap_or_default() };
+            else if on.len() == 1 { SoloHelper::default() } else { helpers.remove(&lead).unwrap_or_default() };
         let mut roles = BTreeMap::from([(COORDINATOR.to_owned(), role(lead, own))]);
         roles.extend(on.iter().filter(|agent| **agent != lead || on.len() == 1)
             .map(|&agent| (agent.as_str().to_owned(), role(agent, helpers.remove(&agent).unwrap_or_default()))));

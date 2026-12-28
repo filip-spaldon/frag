@@ -1516,7 +1516,10 @@ impl App {
         let solo = window.view.def.solo;
         let Page::Roles(roles) = &mut window.page else { return };
         // Another window turned the session into a crew or into Solo: the form is about something else.
-        if roles.form.as_ref().is_some_and(|form| form.solo.is_some() != solo) {
+        // The same when it gave Solo another agent.
+        let lead = |def: &CrewDef| def.roles.get(COORDINATOR).map(|role| role.agent);
+        let now = lead(&crew_roles::wanted(&window.view, &rows));
+        if roles.form.as_ref().is_some_and(|form| form.solo.is_some() != solo || form.solo.as_ref().is_some_and(|was| lead(was) != now)) {
             roles.form = None;
             return self.error("this session changed meanwhile: look, then choose again".to_owned());
         }

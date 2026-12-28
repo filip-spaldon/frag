@@ -1782,7 +1782,7 @@ has `"solo": true`, with the role `coordinator` for the agent and one role for e
   A helper may read and write under the same mode and starts with its full setup, after the agent's turn, never beside it. Nothing starts by itself after changes.
 - **Definition.** `[solo]` in `config.toml` with `mode`, `agent`, `model`, `effort`, and `[solo.helpers.<agent>]` with `model` and `effort` of one that helps. Without it Claude leads in `auto`.
   The helpers are all other agents that are turned on. An agent that is turned off is replaced by one that is not, without its model and effort; with only one turned on it
-  helps itself, and its name means the one that helps. An agent that stands in for one turned off keeps its own values, and the file keeps those of the other. Each time the process of a
+  helps itself, and its name means the one that helps. An agent that stands in for one turned off has the values it has as a helper (the only one has the default), and the file keeps those of the other. Each time the process of a
   session starts, the helpers become the agents that are turned on then. A bad table breaks only Solo.
 - **The switch of the crews** (`[frag] crew = false`) does not touch Solo: it can be started, goes on and is not stopped by it.
 - **From one to the other** (`Command::Become`). A session at rest, without open jobs and background tasks, turns from Solo into a crew and back. All processes end,

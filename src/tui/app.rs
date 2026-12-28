@@ -271,6 +271,7 @@ pub struct Msg {
 }
 
 pub(super) const STILL_REACHING: &str = "still reaching a crew; try again in a moment";
+pub(super) const STILL_SENDING: &str = "still reaching the session; try again in a moment";
 const STARTING: &str = "starting the agent…";
 
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
@@ -2090,7 +2091,7 @@ impl App {
             Screen::Crew(window) => self.solos.contains(&window.session),
             _ => self.selected().is_some_and(|s| self.solos.contains(&s.id)),
         };
-        if solo { "still reaching the session; try again in a moment" } else { STILL_REACHING }
+        if solo { STILL_SENDING } else { STILL_REACHING }
     }
 
     pub(super) fn crew_word(&self, row: &str) -> Option<&'static str> {
@@ -3842,16 +3843,18 @@ impl App {
             Ok(def) => {
                 let at = Mode::ALL.iter().position(|m| *m == def.mode).unwrap_or(0);
                 match Mode::ALL[(at + 1) % Mode::ALL.len()] {
-                    Mode::Bypass => f.ask = Some(Ask::SoloBypass),
-                    mode => self.set_solo_mode(f, mode),
+                    Mode::Bypass => f.ask = Some(Ask::SoloBypass(def.mode)),
+                    mode => self.set_solo_mode(f, mode, def.mode),
                 }
             }
             Err(error) => self.error(format!("{:#}", error.root_cause())),
         }
     }
 
-    fn set_solo_mode(&mut self, f: &mut SettingsForm, mode: Mode) {
+    /// `from`: the mode the user saw.
+    fn set_solo_mode(&mut self, f: &mut SettingsForm, mode: Mode, from: Mode) {
         let saved = self.reload_config().and_then(|()| CrewDef::solo(&self.ctx.cfg))
+            .and_then(|was| { anyhow::ensure!(was.mode == from, "config.toml has the mode {} meanwhile; choose again", was.mode.as_str()); Ok(was) })
             .and_then(|was| crate::config::save_solo(&self.ctx.paths, &CrewDef { mode, ..was.clone() }, &was))
             .and_then(|()| self.reload_config());
         match saved {
@@ -3955,8 +3958,8 @@ impl App {
             (Ask::CrewsOff(_), KeyCode::Char('y')) => self.turn_crews_off(f, true),
             (Ask::Bypass(crew), KeyCode::Char('y')) => self.set_mode(f, &crew, Mode::Bypass),
             (Ask::Bypass(crew), KeyCode::Char('n')) => self.set_mode(f, &crew, Mode::Ask),
-            (Ask::SoloBypass, KeyCode::Char('y')) => self.set_solo_mode(f, Mode::Bypass),
-            (Ask::SoloBypass, KeyCode::Char('n')) => self.set_solo_mode(f, Mode::Ask),
+            (Ask::SoloBypass(from), KeyCode::Char('y')) => self.set_solo_mode(f, Mode::Bypass, from),
+            (Ask::SoloBypass(from), KeyCode::Char('n')) => self.set_solo_mode(f, Mode::Ask, from),
             (Ask::RemoveRole { crew, role }, KeyCode::Char('y')) => {
                 let removed = self.change_crew(&crew, |def| {
                     def.roles.remove(&role).with_context(|| format!("crew '{crew}' has no role '{role}' now"))?;

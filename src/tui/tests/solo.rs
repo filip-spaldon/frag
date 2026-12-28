@@ -6,6 +6,7 @@ use crate::crew::def::{COORDINATOR, HELPER, SOLO, tests::names_roles};
 use crate::crew::runner::Runner;
 use crate::live::{Live, ModelInfo};
 use crate::tui::open_dialog::Focus;
+use serde_json::json;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -328,15 +329,15 @@ fn agent_opens_the_agent_and_its_helper() {
     s.f.app.on_key(ch('s'));
     s.f.app.on_key(ch('x'));
     s.told_nothing();
-    // The agent becomes the helper's: the helper is told first, so that no state between is refused.
+    // The two change places with one command, so that neither changes alone.
     s.key(KeyCode::Enter);
     let out = s.see(120, 30);
     assert!(out.contains("Agent · this session"), "{out}");
     plain_words(&out);
     s.key(KeyCode::Right);
     s.key(KeyCode::Enter);
-    assert_eq!(s.set(), set(HELPER, Claude, "", ""));
-    assert_eq!(s.set(), set(COORDINATOR, Codex, "", ""));
+    let Command::SetBoth { agent, helper } = s.told() else { panic!("not both at once") };
+    assert_eq!((agent.agent, helper.agent), (Codex, Claude));
 }
 
 #[test]
@@ -416,4 +417,117 @@ fn without_a_list_a_typed_model_is_taken_as_it_is() {
     s.key(KeyCode::Esc);
     s.types("/model opus-9");
     assert_eq!(s.set(), set(COORDINATOR, AgentKind::Claude, "opus-9", ""));
+}
+
+#[test]
+fn a_word_typed_before_the_list_is_there_waits_for_it() {
+    let mut s = solo();
+    // Nothing has asked for the lists yet.
+    s.types("/effort high");
+    s.types("/model sonnet");
+    assert!(s.said().contains("loading the models"), "{}", s.said());
+    s.told_nothing();
+    listed(&mut s.f.app, &[AgentKind::Claude]);
+    assert_eq!(s.set(), set(COORDINATOR, AgentKind::Claude, "", "high"));
+    // Sonnet has only the effort low, so the other one does not go with it.
+    assert_eq!(s.set(), set(COORDINATOR, AgentKind::Claude, "sonnet", ""));
+    s.types("/model bogus");
+    assert!(s.said().contains("no model 'bogus' here"), "{}", s.said());
+    s.told_nothing();
+}
+
+#[test]
+fn a_model_that_is_not_in_the_list_stays_in_use() {
+    let mut s = solo();
+    let mut def = CrewDef::solo(&s.f.app.ctx.cfg).unwrap();
+    def.roles.get_mut(COORDINATOR).unwrap().model = "opus-4".into();
+    s.runner.conn.execute("UPDATE crews SET def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &s.sid]).unwrap();
+    let sid = s.sid.clone();
+    s.f.app.show_crew(&sid, false);
+    listed(&mut s.f.app, &[AgentKind::Claude]);
+    s.types("/model");
+    let out = s.see(120, 30);
+    let row = |text: &str| out.lines().find(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text}: {out}")).to_owned();
+    assert!(row("opus-4").contains("in use · not in the list") && !row("sonnet").contains("in use"), "{out}");
+    s.key(KeyCode::Enter);
+    s.told_nothing();
+}
+
+#[test]
+fn what_two_agents_did_in_one_turn_is_told_of_each() {
+    let s = solo();
+    let write = |s: &Solo, entry: db::Entry| db::event(&s.runner.conn, &s.sid, entry).unwrap();
+    let takes = write(&s, db::Entry::new(Kind::User, "add a list"));
+    for (agent, out) in [("claude", 1_000), ("codex", 3_000)] {
+        let turn = write(&s, db::Entry::new(Kind::Turn, "add a list").role(COORDINATOR).with(json!({"takes": takes, "agent": agent})));
+        write(&s, db::Entry::new(Kind::Command, "cargo build").role(COORDINATOR).parent(turn).with(json!({"exit": 0})));
+        write(&s, db::Entry::new(Kind::TurnEnd, "").role(COORDINATOR).parent(turn).with(json!({"tokens": {"new": 0, "cached": 0, "out": out}})));
+        if agent == "codex" { write(&s, db::Entry::new(Kind::Answer, "It is there.").role(COORDINATOR).parent(turn).with(json!({"open": []}))); }
+    }
+    db::set_state(&s.runner.conn, &s.sid, db::State::Idle).unwrap();
+    let view = crate::crew::view::View::open(&s.runner, &s.sid).unwrap();
+    let turn = view.turns.last().unwrap();
+    assert_eq!(view.used(turn).into_iter().map(|(name, tokens)| (name, tokens.out)).collect::<Vec<_>>(), [("Claude".to_owned(), 1_000), ("Codex".to_owned(), 3_000)]);
+    let story = view.story(view.turns.len() - 1).unwrap();
+    assert_eq!(story.parts.iter().map(|part| (part.agent, part.what.as_str(), part.tokens.out)).collect::<Vec<_>>(),
+        [(Some(AgentKind::Claude), "1 command", 1_000), (Some(AgentKind::Codex), "1 command", 3_000)]);
+}
+
+#[test]
+fn a_dialog_that_is_out_of_date_sends_nothing() {
+    let (mut f, sid, _) = solo_session();
+    f.app.open_dialog(Some(&sid));
+    type_str(&mut f.app, "go on");
+    // Another window makes it a crew.
+    let store = Store::open(&f.app.ctx.paths.db).unwrap();
+    store.conn.execute("UPDATE crews SET name='default',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&CrewDef::built_in()).unwrap(), &sid]).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("changed meanwhile") && out.contains("Crew•") && out.contains("go on"), "{out}");
+    assert!(db::take(&store.conn, &sid).unwrap().is_none());
+}
+
+#[test]
+fn a_message_never_goes_to_the_window_of_another_session() {
+    let mut s = solo();
+    let other = { let paths = s.f.app.ctx.paths.clone(); let folder = s.f.dir.path().to_path_buf();
+        Runner::create(Store::open(&paths.db).unwrap(), &paths, CrewDef::built_in(), "default", None, &folder).unwrap().session().to_string() };
+    crews_off(&mut s.f);
+    s.f.app.tell_crew(other.clone(), Command::Message("for the crew".into()));
+    s.told_nothing();
+    let end = Instant::now() + Duration::from_secs(10);
+    while s.f.app.crew_calls.under_way > 0 { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); s.f.app.tick_crew(); }
+    s.told_nothing();
+    assert!(db::take(&s.runner.conn, &other).unwrap().is_none(), "crews are off");
+    assert!(s.f.app.msg.as_ref().unwrap().text.contains("not sent"), "{}", s.said());
+}
+
+#[test]
+fn settings_solo_keeps_what_the_user_did_not_change() {
+    let mut f = fx();
+    catalogs(&mut f.app);
+    let paths = f.app.ctx.paths.clone();
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    let file = paths.config_dir.join("config.toml");
+    let text = "[frag]\nagents = [\"codex\", \"agy\"]\n[solo]\nagent = \"claude\"\nmodel = \"opus\" # mine\neffort = \"high\"\n";
+    std::fs::write(&file, text).unwrap();
+    let was = CrewDef::solo(&Config::load(&paths).unwrap()).unwrap();
+    assert_eq!(agents(&was)[0], AgentKind::Codex, "Claude is turned off");
+    crate::config::save_solo(&paths, &was.clone().helped_by(AgentKind::Codex), &was).unwrap();
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert!(now.contains("agent = \"claude\"\nmodel = \"opus\" # mine\neffort = \"high\"") && now.contains("[solo.helper]"), "{now}");
+    // Bypass was asked for a mode that is not the one of the file any more.
+    f.app.ctx.cfg = Config::load(&paths).unwrap();
+    solo_settings(&mut f.app);
+    select_row(&mut f.app, "Mode");
+    for _ in 0..5 {
+        if render(&mut f.app, 120, 30).contains("Solo: Bypass never asks") { break; }
+        f.app.on_key(ch('m'));
+    }
+    let text = std::fs::read_to_string(&file).unwrap();
+    let text = if text.contains("mode = ") { text.lines().map(|line| if line.starts_with("mode = ") { "mode = \"edits\"" } else { line }).collect::<Vec<_>>().join("\n") }
+        else { text.replace("[solo]\n", "[solo]\nmode = \"edits\"\n") };
+    std::fs::write(&file, &text).unwrap();
+    f.app.on_key(ch('y'));
+    assert_eq!(CrewDef::solo(&Config::load(&paths).unwrap()).unwrap().mode, Mode::Edits, "{}", render(&mut f.app, 120, 30));
 }

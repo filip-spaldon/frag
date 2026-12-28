@@ -270,7 +270,8 @@ impl Flow {
         (free && self.jobs.get(&id).is_some_and(|job| !job.ended.is_empty())).then_some(id)
     }
 
-    pub fn drop_notices(&mut self, of_no_use: impl Fn(&str) -> bool) { self.notices.retain(|text| !of_no_use(text)); }
+    /// Rewrites the notices that nobody has heard yet. None drops one.
+    pub fn change_notices(&mut self, change: impl Fn(String) -> Option<String>) { self.notices = std::mem::take(&mut self.notices).into_iter().filter_map(change).collect(); }
 
     /// The notices for a `Results` turn; a `Message` turn already holds them.
     pub fn take_notices(&mut self) -> Vec<String> {

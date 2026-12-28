@@ -354,6 +354,14 @@ fn rules_that_run_unasked_are_named_once() {
     crew.say("tag it");
     assert_eq!(crew.texts(Kind::Notice), ["Codex runs this without asking frag, whatever the mode: command(git tag)",
         "Codex runs this without asking frag, whatever the mode: mcp(notes/*)"]);
+    // Also not again after a restart.
+    crew.kill();
+    crew.restore();
+    crew.agents.turn(COORDINATOR, [give("executor", "again")]);
+    crew.agents.turn("executor", [unasked(&["command(git tag)"]), report("done", "Tagged."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("ok")]);
+    crew.say("again");
+    assert_eq!(crew.texts(Kind::Notice).len(), 2, "{:?}", crew.texts(Kind::Notice));
 }
 
 #[test]

@@ -488,6 +488,12 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
     driver.send("go on".into())?;
     let mut goes_on = frames("task23-agy-subagent.jsonl")[0].clone();
     goes_on["params"]["update"]["toolCallId"] = json!(format!("{CHILD}:call_99"));
+    // How its last tool ended is no work.
+    let mut again = goes_on.clone();
+    again["params"]["update"]["status"] = json!("completed");
+    driver.frame(again)?;
+    assert!(!driver.events.iter().skip(known).any(|e| matches!(e, DriverEvent::SubagentStarted { .. })));
+    goes_on["params"]["update"]["status"] = json!("in_progress");
     driver.frame(goes_on)?;
     assert!(driver.events.iter().skip(known).any(|e| matches!(e, DriverEvent::SubagentStarted { native_id, name } if native_id == CHILD && name == "Command Runner")));
     driver.frame(json!({"id":driver.active,"result":{"stopReason":"cancelled"}}))?;

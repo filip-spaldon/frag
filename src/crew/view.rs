@@ -70,8 +70,8 @@ impl View {
 
     /// The agent that did what an event tells. A role can get another one within a turn of the conversation.
     pub fn agent_at(&self, turn: Option<&Turn>, event: &Event) -> Option<crate::model::AgentKind> {
-        let start = turn.zip(event.parent).and_then(|(turn, start)| turn.events.iter().find(|event| event.id == start && event.kind == Kind::Turn));
-        start.and_then(|start| start.payload["agent"].as_str()).and_then(crate::model::AgentKind::parse)
+        let start = || turn.zip(event.parent).and_then(|(turn, start)| turn.events.iter().find(|event| event.id == start && event.kind == Kind::Turn));
+        Some(event).filter(|event| event.kind == Kind::Turn).or_else(start).and_then(|start| start.payload["agent"].as_str()).and_then(crate::model::AgentKind::parse)
             .or_else(|| self.agent_in(turn, event.role.as_deref().unwrap_or(COORDINATOR)))
     }
 

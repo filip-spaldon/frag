@@ -1,6 +1,7 @@
 //! How the work of a crew goes and how it went: the steps its agents plan and what came of its jobs. All of it is from
 //! events frag has anyway. No model is asked.
 
+use crate::model::AgentKind;
 use super::{JobId, Tokens};
 use super::db::{Event, JobState, Kind};
 use super::def::COORDINATOR;
@@ -73,6 +74,8 @@ pub struct Part {
     pub job: Option<JobId>,
     pub at: i64,
     pub role: String,
+    /// The agent of Solo that did it, when more than one worked on the turn.
+    pub agent: Option<AgentKind>,
     /// The first line of what it was told, or the steps it planned. Of the Coordinator, how much it ran or gave.
     pub what: String,
     /// In the folder of the crew.
@@ -229,8 +232,8 @@ impl View {
         if turn.jobs.is_empty() && !unanswered && !turn.events.iter().any(worked) { return None; }
         let start = turn.events.iter().find(|event| event.kind == Kind::Turn);
         let end = turn.answer().or_else(|| turn.events.iter().rfind(|event| event.kind == Kind::TurnEnd));
-        let jobs = turn.jobs.iter().map(|job| Some(*job));
-        let mut parts: Vec<Part> = std::iter::once(None).chain(jobs).filter_map(|job| self.part(turn, job)).collect();
+        let own = self.own_agents(turn).into_iter().filter_map(|agent| self.own_part(turn, agent));
+        let mut parts: Vec<Part> = own.chain(turn.jobs.iter().filter_map(|job| self.part(turn, *job))).collect();
         parts.sort_by_key(|part| part.at);
         let runs = turn.events.iter().filter(|event| self.tests.contains(&event.id));
         let passed = passed(runs.filter_map(|event| Some((event.payload["cwd"].as_str(), event.text.as_str(),
@@ -245,9 +248,24 @@ impl View {
         })
     }
 
+    /// The agents of Solo that shared a turn, in the order they began. Else one without a name: whoever it was.
+    fn own_agents(&self, turn: &Turn) -> Vec<Option<AgentKind>> {
+        let mut agents = Vec::new();
+        for event in turn.events.iter().filter(|event| self.def.solo && event.kind == Kind::Turn && self.is_own(turn, event, None)) {
+            let agent = self.agent_at(Some(turn), event);
+            if agent.is_some() && !agents.contains(&agent) { agents.push(agent); }
+        }
+        if agents.len() < 2 { vec![None] } else { agents }
+    }
+
+    /// Whether the Coordinator did it itself, and if one is named, with this agent.
+    fn is_own(&self, turn: &Turn, event: &Event, agent: Option<AgentKind>) -> bool {
+        event.job.is_none() && event.role.as_deref() == Some(COORDINATOR) && (agent.is_none() || self.agent_at(Some(turn), event) == agent)
+    }
+
     /// The time and the tokens of the Coordinator's own turns that have ended, as its agent counts them then.
-    pub fn own_use(turn: &Turn) -> (i64, Tokens) {
-        let own = |event: &&Event| event.job.is_none() && event.role.as_deref() == Some(COORDINATOR);
+    pub fn own_use(&self, turn: &Turn, agent: Option<AgentKind>) -> (i64, Tokens) {
+        let own = |event: &&Event| self.is_own(turn, event, agent);
         let mut all = (0, Tokens::default());
         for end in turn.events.iter().filter(own).filter(|event| event.kind == Kind::TurnEnd) {
             if let Some(start) = turn.events.iter().find(|event| Some(event.id) == end.parent) { all.0 += end.at - start.at; }
@@ -256,41 +274,53 @@ impl View {
         all
     }
 
-    /// The tokens of each role that worked on a turn, in the order they began.
-    pub fn used<'a>(&'a self, turn: &Turn) -> Vec<(&'a str, Tokens)> {
-        let jobs = turn.jobs.iter().filter_map(|id| self.jobs.get(id)).map(|job| (job.job.role.as_str(), job.job.seen.tokens));
-        let mut all: Vec<(&str, Tokens)> = Vec::new();
-        for (role, tokens) in std::iter::once((COORDINATOR, Self::own_use(turn).1)).chain(jobs) {
-            match all.iter_mut().find(|(known, _)| *known == role) { Some((_, sum)) => *sum += tokens, None => all.push((role, tokens)) }
+    /// The tokens of each that worked on a turn, under its name for the user, in the order they began.
+    pub fn used(&self, turn: &Turn) -> Vec<(String, Tokens)> {
+        let own = self.own_agents(turn).into_iter().map(|agent| (agent.map_or_else(|| self.title_in(Some(turn), COORDINATOR), |agent| agent.name().into()), self.own_use(turn, agent).1));
+        let jobs = turn.jobs.iter().filter_map(|id| self.jobs.get(id)).map(|job| (self.title_in(Some(turn), &job.job.role), job.job.seen.tokens));
+        let mut all: Vec<(String, Tokens)> = Vec::new();
+        for (name, tokens) in own.chain(jobs) {
+            match all.iter_mut().find(|(known, _)| *known == name) { Some((_, sum)) => *sum += tokens, None => all.push((name, tokens)) }
         }
         all.retain(|(_, tokens)| *tokens != Tokens::default());
         all
     }
 
-    fn part(&self, turn: &Turn, job: Option<JobId>) -> Option<Part> {
-        let events = &turn.events;
-        let own = || events.iter().filter(|event| event.job == job && (job.is_some() || event.role.as_deref() == Some(COORDINATOR)));
+    fn own_part(&self, turn: &Turn, agent: Option<AgentKind>) -> Option<Part> {
+        let own = || turn.events.iter().filter(|event| self.is_own(turn, event, agent));
         let files: Vec<String> = self.edits(own(), false).into_iter().map(|file| file.name).collect();
         let tests = self.tests_of(own());
-        let Some(id) = job else {
-            let at = own().find(|event| event.kind == Kind::Turn)?.at;
-            let what = match (own().filter(|event| event.kind == Kind::Command).count(), turn.jobs.len()) {
-                (0, 0) => String::new(),
-                (0, 1) => "gave 1 job".into(),
-                (0, jobs) => format!("gave {jobs} jobs"),
-                (1, _) => "1 command".into(),
-                (commands, _) => format!("{commands} commands"),
-            };
-            let (took, tokens) = Self::own_use(turn);
-            return Some(Part { job, at, role: COORDINATOR.into(), what, files, tests, took, tokens });
+        let at = own().find(|event| event.kind == Kind::Turn)?.at;
+        // A job comes from the turn before it.
+        let gave = |job: &&Event| turn.events.iter().rfind(|event| event.id < job.id && event.kind == Kind::Turn && self.is_own(turn, event, None))
+            .is_some_and(|start| self.is_own(turn, start, agent));
+        let jobs = match agent {
+            None => turn.jobs.len(),
+            Some(_) => turn.events.iter().filter(|event| event.kind == Kind::Job).filter(gave).count(),
         };
+        let what = match (own().filter(|event| event.kind == Kind::Command).count(), jobs) {
+            (0, 0) => String::new(),
+            (0, 1) => "gave 1 job".into(),
+            (0, jobs) => format!("gave {jobs} jobs"),
+            (1, _) => "1 command".into(),
+            (commands, _) => format!("{commands} commands"),
+        };
+        let (took, tokens) = self.own_use(turn, agent);
+        Some(Part { job: None, at, role: COORDINATOR.into(), agent, what, files, tests, took, tokens })
+    }
+
+    fn part(&self, turn: &Turn, id: JobId) -> Option<Part> {
+        let job = Some(id);
+        let own = || turn.events.iter().filter(|event| event.job == job);
+        let files: Vec<String> = self.edits(own(), false).into_iter().map(|file| file.name).collect();
+        let tests = self.tests_of(own());
         let told = own().find(|event| event.kind == Kind::Job)?;
         let at = own().find(|event| event.kind == Kind::Turn).unwrap_or(told).at;
         let mut what = told.text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().trim_end_matches(['.', ':']).to_owned();
         if what.is_empty() { what = self.plan(id, 0).0.into_iter().map(|step| step.text).collect::<Vec<_>>().join(", "); }
         if what.is_empty() && files.is_empty() && tests.is_empty() { what = "check the changes".into(); }
         let (took, tokens) = (0, self.jobs.get(&id).map(|job| job.job.seen.tokens).unwrap_or_default());
-        Some(Part { job, at, role: told.role.clone().unwrap_or_default(), what, files, tests, took, tokens })
+        Some(Part { job, at, role: told.role.clone().unwrap_or_default(), agent: None, what, files, tests, took, tokens })
     }
 }
 

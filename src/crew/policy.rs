@@ -1032,7 +1032,7 @@ const RULES: &[Rule] = &[
         --replace= --regexp= --file@ --null --no-filename --with-filename --passthru --quiet --no-messages \
         --no-config --max-filesize= --pretty"])),
     Rule { whole: true, ..read("find", Operands::Paths, &["-name= -iname= -path= -type= -maxdepth# -mindepth# -size# \
-        -mtime# -newer@ -not -o -print"]) },
+        -mtime# -newer@ -not -a -o -empty -prune -print -print0"]) },
     first(sed_script, &["-e"], read("sed", Operands::Paths, &["-n -E -r -e: -s -u -z --quiet --silent \
         --regexp-extended"])),
     read("sort", Operands::Paths, &["-n -r -u -f -b -g -h -V -M -d -i -s -z -c -C -m -R -k= -t= --numeric-sort \
@@ -2928,6 +2928,7 @@ mod tests {
             "rg -tmd -C2 crew",
             "rg -n -- '--no-pager' src",
             "find . -type f -name '*.rs' -not -path './target/*'",
+            "find . -path ./target -prune -o -name '*.rs' -print",
             "find src -maxdepth 2 -mtime -7",
             "sed -n '1,20p' SPEC.md",
             "sed -n 5,10p SPEC.md",

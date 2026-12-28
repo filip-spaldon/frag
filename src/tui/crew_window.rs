@@ -149,6 +149,8 @@ pub struct CrewWindow {
     /// Inline mode choice opened by `/mode`.
     mode_picker: Option<usize>,
     picker: Option<Picker>,
+    /// What was typed after `/model` and `/effort` before the agent gave its list: the value and the whole line.
+    specs: Vec<(Picker, String, Option<String>)>,
     /// A model makes a name for the session.
     pub(super) naming: bool,
     /// The list of frag's commands above the input.
@@ -391,9 +393,9 @@ impl CrewWindow {
             live::State::Loading => return Err("loading…".into()),
             live::State::Unavailable(why) => return Err(format!("unavailable: {why}")),
         };
-        let (mut choices, at): (Vec<Choice>, usize) = if picker.effort {
+        let (mut choices, at): (Vec<Choice>, Option<usize>) = if picker.effort {
             let choices: Vec<_> = role_form::efforts(models, &role.model).into_iter().map(|effort| (effort, String::new())).collect();
-            let at = choices.iter().position(|(effort, _)| *effort == role.effort).unwrap_or(0);
+            let at = choices.iter().position(|(effort, _)| *effort == role.effort);
             (choices, at)
         } else {
             let choices = models.iter().map(|known| {
@@ -401,13 +403,18 @@ impl CrewWindow {
                 let about: Vec<&str> = [(name != known.id).then_some(name.as_str()), known.default.then_some("default")].into_iter().flatten().collect();
                 (known.id.clone(), about.join(" · "))
             }).collect();
-            let at = models.iter().position(|known| if role.model.is_empty() { known.default } else { known.id == role.model }).unwrap_or(0);
+            let at = models.iter().position(|known| if role.model.is_empty() { known.default } else { known.id == role.model });
             (choices, at)
         };
-        if let Some((_, about)) = choices.get_mut(at) {
-            if !about.is_empty() { about.push_str(" · "); }
-            about.push_str("in use");
-        }
+        let Some(at) = at else {
+            // What is in use is not among them, and enter must not change it by itself.
+            let value = if picker.effort { &role.effort } else { &role.model };
+            choices.insert(0, (value.clone(), "in use · not in the list".into()));
+            return Ok((choices, 0));
+        };
+        let about = &mut choices[at].1;
+        if !about.is_empty() { about.push_str(" · "); }
+        about.push_str("in use");
         Ok((choices, at))
     }
 
@@ -793,7 +800,7 @@ impl App {
             let project = db::load(&store.conn, session)?.recorder.project().to_owned();
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input: Input::whole(), view, closed: crate::fs_safe::closed_places(&self.ctx.paths, &project), project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), bypass: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), notes: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, picker: None, naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), bypass: Default::default(), rows_made: Default::default(), unfolded: BTreeSet::new(), notes: BTreeSet::new(), points: BTreeSet::new(), thoughts: BTreeSet::new(), long: Vec::new(), folded: None, refusing: None, literal: false, mode: None, mode_picker: None, picker: None, specs: Vec::new(), naming: false, slash: None, names: None, images: BTreeMap::new(), texts: BTreeMap::new(), names_gen: 0,
                 post: Post::default(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: Default::default(), _shown: shown,
             };
             window.read(store, self.hosts.as_deref())?;
@@ -838,7 +845,8 @@ impl App {
     fn leave_crew(&mut self) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if window.alone {
-            if self.crew_calls.under_way == 0 { self.quit = true; } else { self.info(super::app::STILL_REACHING); }
+            let still = if window.view.def.solo { super::app::STILL_SENDING } else { super::app::STILL_REACHING };
+            if self.crew_calls.under_way == 0 { self.quit = true; } else { self.info(still); }
             return;
         }
         let solo = window.view.def.solo;
@@ -908,7 +916,9 @@ impl App {
     pub(super) fn tell_crew(&mut self, session: String, command: Command) {
         if self.herdr.is_none() && self.herdr_app.is_none() {
             self.show_crew(&session, false);
-            return self.send_crew(Some(command));
+            // Its window may not have opened: never to the one that is there instead.
+            self.post(&session).queue.push_back(Outgoing { command: Some(command), typed: None, lost: None });
+            return self.pump_crew(session);
         }
         self.info(format!("reaching the {}…", self.called(&session)));
         self.reach_crew(session, true, Outgoing { command: Some(command), typed: None, lost: None });
@@ -1056,6 +1066,7 @@ impl App {
         while let Ok(news) = self.crew_calls.rx.try_recv() { self.crew_news(news); }
         self.look_after_posts();
         self.reopen_unmade();
+        self.set_waiting_specs();
         let Screen::Crew(window) = &mut self.screen else { return };
         if let Page::Changes(changes, _) = &mut window.page { changes.poll(); }
         if let Some((mode, since)) = window.mode && mode != Mode::Bypass && since.elapsed() >= MODE_RESTS {
@@ -1354,13 +1365,18 @@ impl App {
         let mut role: RoleDef = row.wanted().0.clone();
         let value = if value.eq_ignore_ascii_case("default") { String::new() } else { value };
         let catalog = self.live.models(role.agent);
+        if matches!(catalog, live::State::Loading) {
+            window.specs.push((picker, value, typed));
+            let who = crew_roles::wanted(&window.view, &window.roles()).title(&row.name);
+            return self.info(format!("{who}: loading the models…"));
+        }
         let models = if let live::State::Ready(models, _) = catalog { models.as_slice() } else { &[] };
         let named = |ids: Vec<String>| ids.into_iter().map(|id| if id.is_empty() { "default".into() } else { id }).collect::<Vec<_>>().join(", ");
         if picker.effort {
             // A model the list does not know has efforts nobody can tell.
             let known = models.iter().any(|known| if role.model.is_empty() { known.default } else { known.id == role.model });
             let efforts = role_form::efforts(models, &role.model);
-            if known && !efforts.contains(&value) { return self.error(format!("no effort '{value}' here: {}", named(efforts))); }
+            if known && value != role.effort && !efforts.contains(&value) { return self.error(format!("no effort '{value}' here: {}", named(efforts))); }
             role.effort = value;
         } else if value != role.model {
             let found = models.iter().find(|known| known.id == value || short_model(&known.resolved) == value);
@@ -1379,6 +1395,16 @@ impl App {
         let note = if row.works() { format!("{who}: {shown} from the next turn") } else { format!("{who}: {shown}") };
         if role != *row.wanted().0 { self.send_typed(Some(Command::SetRole { name: row.name.clone(), role: Some(role) }), typed); }
         self.info(note);
+    }
+
+    /// Does what waited for the list of an agent, in the order it was typed.
+    fn set_waiting_specs(&mut self) {
+        let Screen::Crew(window) = &mut self.screen else { return };
+        if window.specs.is_empty() { return; }
+        let (wait, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut window.specs).into_iter().partition(|(picker, ..)|
+            window.picked(*picker).is_some_and(|row| matches!(self.live.models(row.wanted().0.agent), live::State::Loading)));
+        window.specs = wait;
+        for (picker, value, typed) in ready { self.set_spec(picker, value, typed); }
     }
 
     fn rename_crew(&mut self, session: &str, title: &str) {
@@ -1491,10 +1517,12 @@ impl App {
                     let Some(was) = form.solo.take() else { return };
                     let def = solo_with((*was).clone(), &name, role);
                     roles.form = None;
-                    // The helper first, so that the agent never finds its own self beside it.
-                    for name in [HELPER, COORDINATOR] {
-                        let role = def.roles.get(name);
-                        if role != was.roles.get(name) && let Some(role) = role.cloned() { self.send_crew(Some(Command::SetRole { name: name.into(), role: Some(role) })); }
+                    let changed: Vec<&str> = [COORDINATOR, HELPER].into_iter().filter(|name| def.roles.get(*name) != was.roles.get(*name)).collect();
+                    let role = |name: &str| def.roles[name].clone();
+                    match changed[..] {
+                        [] => {}
+                        [name] => self.send_crew(Some(Command::SetRole { name: name.into(), role: Some(role(name)) })),
+                        _ => self.send_crew(Some(Command::SetBoth { agent: role(COORDINATOR), helper: role(HELPER) })),
                     }
                 }
                 KeyCode::Enter if k.modifiers.is_empty() => {

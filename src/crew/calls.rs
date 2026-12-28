@@ -64,7 +64,7 @@ pub const SERVER: &str = "frag-crew";
 pub const SOLO_SERVER: &str = "frag-work";
 /// The tools of a crew and how Solo names them. What is stored has the names of the crew.
 const NAMES: [(&str, &str); 8] = [("crew_run", "helper_run"), ("crew_continue", "helper_continue"), ("crew_cancel", "helper_cancel"), ("crew_ask", "ask"),
-    ("crew_later", "do_later"), ("crew_goal", "goal"), ("crew_report", "report"), ("crew_diff", "changes")];
+    ("crew_later", "do_later"), ("crew_goal", "goal"), ("crew_report", "job_report"), ("crew_diff", "changes")];
 
 pub fn server(solo: bool) -> &'static str { if solo { SOLO_SERVER } else { SERVER } }
 
@@ -271,7 +271,8 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<
     let payload = json!({"tool": name, "args": args});
     let text = payload.to_string();
     ensure!(text.len() <= ARGS, "the arguments are longer than 64 KiB");
-    let call: Call = serde_json::from_value(payload)?;
+    // Solo knows no roles, so its agent does not hear of the field either.
+    let call: Call = serde_json::from_value(payload).map_err(|e| anyhow::Error::msg(if caller.solo { e.to_string().replace("`role`, ", "") } else { e.to_string() }))?;
     let filled = |field: &str, text: &str| {
         ensure!(!text.trim().is_empty(), "'{field}' is empty");
         Ok(())
@@ -563,7 +564,7 @@ mod tests {
         use crate::crew::def::tests::names_roles;
         let crew = Crew::new();
         let caller = |role: &str| Caller { solo: true, ..crew.caller(role, "driver") };
-        for (role, names) in [(COORDINATOR, vec!["helper_run", "helper_continue", "helper_cancel", "ask", "do_later", "goal"]), (HELPER, vec!["report", "ask", "changes"])] {
+        for (role, names) in [(COORDINATOR, vec!["helper_run", "helper_continue", "helper_cancel", "ask", "do_later", "goal"]), (HELPER, vec!["job_report", "ask", "changes"])] {
             let tools = tools(&caller(role));
             assert_eq!(tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), names);
             assert!(names_roles(&tools.to_string()).is_none(), "{:?} in {tools}", names_roles(&tools.to_string()));
@@ -574,7 +575,7 @@ mod tests {
         crew.save("def_json", serde_json::to_string(&CrewDef::solo(&crate::config::Config::default()).unwrap()).unwrap());
         crew.call(&lead, "helper_run", json!({"instruction": "look"})).unwrap();
         assert_eq!(crew.calls("t1"), [Call::Run(job(HELPER, "look", &[]))]);
-        for (name, args) in [("crew_run", json!({"instruction": "x"})), ("helper_run", json!({"instruction": "x", "role": "y"})), ("helper_run", json!({})), ("report", json!({})), ("nothing", json!({}))] {
+        for (name, args) in [("crew_run", json!({"instruction": "x"})), ("helper_run", json!({"instruction": "x", "role": "y"})), ("helper_run", json!({})), ("helper_run", json!({"prompt": "x"})), ("job_report", json!({})), ("nothing", json!({}))] {
             let why = crew.call(&lead, name, args).unwrap_err();
             // What was called stands in the answer, but frag itself adds no such word.
             assert!(names_roles(&why.replace(name, "")).is_none(), "{why}");

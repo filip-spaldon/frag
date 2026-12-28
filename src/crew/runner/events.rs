@@ -78,11 +78,19 @@ impl Runner {
         Ok(moved)
     }
 
-    /// Writes what a subagent did to the turn and the job it was started in, whatever its agent does by now.
-    fn of_subagent(&self, role: &str, id: &str, kind: Kind, text: &str, payload: serde_json::Value) -> Result<()> {
+    /// The turn and the job a subagent was started in, whatever its agent does by now.
+    fn origin(&self, role: &str, id: &str) -> Origin {
         let live = self.roles.get(role);
         let now = || live.and_then(|live| live.turn.as_ref()).map_or((None, None), |turn| (Some(turn.id), turn.todo.job));
-        let (turn, job) = live.and_then(|live| live.subagents.get(id)).copied().unwrap_or_else(now);
+        live.and_then(|live| live.subagents.get(id)).copied().unwrap_or_else(now)
+    }
+
+    /// Writes there what the subagent did.
+    fn of_subagent(&self, role: &str, id: &str, kind: Kind, text: &str, payload: serde_json::Value) -> Result<()> {
+        self.at_origin(role, self.origin(role, id), kind, text, payload)
+    }
+
+    fn at_origin(&self, role: &str, (turn, job): Origin, kind: Kind, text: &str, payload: serde_json::Value) -> Result<()> {
         let new = Entry::new(kind, text).role(role).job(job).with(payload);
         self.event(match turn { Some(turn) => new.parent(turn), None => new }).map(drop)
     }
@@ -147,7 +155,9 @@ impl Runner {
                 match agent {
                     Some(agent) => {
                         self.of_subagent(role, &agent, Kind::Tool, &summary, json!({"id": id, "name": name, "agent": agent}))?;
-                        self.live(role).their_tools.insert(id.clone(), agent);
+                        // It can end after the subagent.
+                        let origin = self.origin(role, &agent);
+                        self.live(role).their_tools.insert(id.clone(), (agent, origin));
                     }
                     None => log(self, Kind::Tool, &summary, json!({"id": id, "name": name}))?,
                 }
@@ -158,7 +168,7 @@ impl Runner {
             }
             DriverEvent::ToolEnd { id, ok, summary } => {
                 match self.live(role).their_tools.remove(&id) {
-                    Some(agent) => self.of_subagent(role, &agent, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok, "agent": agent}))?,
+                    Some((agent, origin)) => self.at_origin(role, origin, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok, "agent": agent}))?,
                     None => log(self, Kind::ToolEnd, &summary, json!({"id": id, "ok": ok}))?,
                 }
                 if let Some(turn) = &mut self.live(role).turn {
@@ -265,7 +275,10 @@ impl Runner {
                 let news: Vec<String> = rules.into_iter().filter(|rule| self.unasked.insert((agent, rule.clone()))).collect();
                 if !news.is_empty() {
                     let text = format!("{} runs this without asking frag, whatever the mode: {}", agent.name(), news.join(", "));
-                    self.event(Entry::new(Kind::Notice, &text))?;
+                    // A process before this one can have said it.
+                    let told: bool = self.store.conn.query_row("SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND kind='notice' AND text=?2)",
+                        [&self.session, &text], |row| row.get(0))?;
+                    if !told { self.event(Entry::new(Kind::Notice, &text))?; }
                 }
             }
             DriverEvent::Added(has) => self.added(role, has)?,

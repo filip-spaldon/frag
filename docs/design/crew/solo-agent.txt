@@ -1,0 +1,14 @@
+ todo stranka · solo · auto · agent                                                  ~/app · master
+ Changes here are for this session only. Settings, Solo has what a new one starts with.
+
+ ▌ Claude                 model: opus-5.6 · effort: default (high)
+
+   Helper         Codex   model: gpt-6.2-sol · effort: default (low)
+
+
+
+
+
+
+
+ enter Change   ↑↓ Move   esc Back

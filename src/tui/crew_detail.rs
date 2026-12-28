@@ -97,7 +97,7 @@ pub(super) fn details(view: &View, item: Item, (word, alive): (&'static str, boo
         Item::Own(at) => {
             page.head(COORDINATOR, None);
             if let Some(turn) = view.turns.get(at) {
-                let (took, tokens) = View::own_use(turn);
+                let (took, tokens) = view.own_use(turn, None);
                 let words = (took >= 1000).then(|| span(took)).into_iter().chain(counts(tokens)).collect::<Vec<_>>().join(" · ");
                 if !words.is_empty() { page.text("  ", &words, dim()); }
             }
@@ -195,16 +195,16 @@ impl Page<'_> {
         if job.job.state == JobState::Runs { self.now(Some(id)); }
     }
 
-    /// What each role used for a turn, below all of it.
+    /// What each of them used for a turn, below all of it.
     fn used(&mut self, turn: &Turn) {
         let used = self.view.used(turn);
         if used.is_empty() { return; }
         let all = used.iter().map(|(_, tokens)| tokens.new + tokens.out).sum::<u64>();
         self.gap();
         self.lines.push(ruled(vec![Span::styled("Tokens", bold())], &theme::token_amount(all as i64), self.width));
-        let widest = used.iter().map(|(role, _)| self.view.title_in(Some(turn), role).width()).max().unwrap_or(0);
-        for (role, tokens) in used {
-            let (name, words) = (self.view.title_in(Some(turn), role), counts(tokens).collect::<Vec<_>>().join(" · "));
+        let widest = used.iter().map(|(name, _)| name.width()).max().unwrap_or(0);
+        for (name, tokens) in used {
+            let words = counts(tokens).collect::<Vec<_>>().join(" · ");
             self.text(&format!("  {name}{}  ", " ".repeat(widest - name.width())), &words, dim());
         }
     }

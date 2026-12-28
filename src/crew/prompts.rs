@@ -106,7 +106,8 @@ fn member(crew: &CrewDef, name: &str, role: &RoleDef) -> String {
         true => ("You are the helper of another agent, which works with the user and gives you jobs.".to_owned(), "That agent"),
         false => (format!("You are the role {name} in a crew of agents. The Coordinator gives you jobs."), "The Coordinator"),
     };
-    let report = crew.tool("crew_report");
+    // Without "the tool" a name such as this reads as a word of the sentence.
+    let report = if crew.solo { format!("the tool {}", crew.tool("crew_report")) } else { crew.tool("crew_report").to_owned() };
     let mut text = format!("{who}\n{ONCE}\n\
         End every job with {report}, in the same language. {reader} reads it and answers the user, \
         so your last message is one sentence that does not repeat it.\n{NOTES}\n\

@@ -3320,6 +3320,9 @@ fn screens() {
     super::to_field(&mut c.f.app, crate::tui::open_dialog::Focus::Preset);
     c.key(KeyCode::Right);
     shoot(&mut c, "start-preset", 100, 26);
+    super::to_field(&mut c.f.app, crate::tui::open_dialog::Focus::Agent);
+    super::open_in(&mut c.f.app, "Solo");
+    shoot(&mut c, "solo-start", 100, 26);
     c.f.app.ctx.cfg.crews = crews;
     c.key(KeyCode::Esc);
     c.press(',');
@@ -3327,6 +3330,42 @@ fn screens() {
     click(&mut c.f.app, at);
     models(&mut c);
     shoot(&mut c, "settings", 100, 30);
+    let at = locate(&mut c.f.app, " Solo");
+    click(&mut c.f.app, at);
+    shoot(&mut c, "solo-settings", 100, 18);
+
+    // The settings have loaded the models of every agent.
+    let mut settings = std::mem::replace(&mut c, empty());
+    std::mem::swap(&mut c.f.app.live, &mut settings.f.app.live);
+    let def = CrewDef::solo(&crate::config::Config::default()).unwrap();
+    c.runner.conn.execute("UPDATE crews SET name='solo',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &c.sid]).unwrap();
+    does(&mut c, db::State::Works);
+    let sid = c.sid.clone();
+    c.f.app.show_crew(&sid, false);
+    let takes = c.write(Entry::new(Kind::User, FIRST));
+    let turn = c.turn("coordinator", None, json!({"takes": takes, "agent": "claude"}));
+    c.write(Entry::new(Kind::Said, "The folder is empty. I write the server first, then the page.").role("coordinator").parent(turn));
+    c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": [{"path": c.folder.join("server.js"), "status": "A", "added": 96, "removed": 0}]})));
+    c.write(Entry::new(Kind::Subagent, "Compare ways to store the todos").role("coordinator").parent(turn).with(json!({"native_id": "a"})));
+    c.write(Entry::new(Kind::Tool, "store.js").role("coordinator").parent(turn).with(json!({"id": "1", "name": "Read", "agent": "a"})));
+    shoot(&mut c, "solo-works", 100, 20);
+    c.write(Entry::new(Kind::Subagent, "").role("coordinator").parent(turn).with(json!({"native_id": "a", "ended": true, "ok": true, "tokens": {"new": 11_000, "cached": 0, "out": 900}})));
+    c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn).with(json!({"tokens": {"new": 38_000, "cached": 0, "out": 3_000}})));
+    c.job(1, "helper", JobState::Done, Some(report(Outcome::Done, "Two writes at once could lose a todo.", &[])));
+    let work = c.turn("helper", Some(1), json!({"agent": "codex"}));
+    c.write(Entry::new(Kind::Said, "I look at how the store writes its file.").role("helper").job(Some(1)).parent(work));
+    c.write(Entry::new(Kind::Command, "node --test").role("helper").job(Some(1)).parent(work).with(json!({"exit": 0})));
+    c.write(Entry::new(Kind::TurnEnd, "").role("helper").job(Some(1)).parent(work));
+    c.answers(turn, "Todo appka je hotova: `node --test` preslo 16/16. Helper nasiel subeh dvoch zapisov, opravil som ho.\n\nSpustenie: `node server.js`, potom http://127.0.0.1:3210.");
+    does(&mut c, db::State::Idle);
+    shoot(&mut c, "solo-answer", 100, 26);
+    type_str(&mut c.f.app, "/agent");
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "solo-agent", 100, 14);
+    c.key(KeyCode::Esc);
+    type_str(&mut c.f.app, "/model");
+    c.key(KeyCode::Enter);
+    shoot(&mut c, "solo-model", 100, 26);
 }
 
 /// Takes the place of the file manager: what was to be shown, and what it says.

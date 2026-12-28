@@ -617,7 +617,14 @@ impl Runner {
             } else {
                 db::set_native(conn, session, role, Some(native))?;
             }
-            let earlier: Vec<Event> = db::events(conn, session, 0)?.into_iter().filter(|event| event.id < turn && (role == COORDINATOR || event.id > self.runtime.turned)).collect();
+            let earlier: Vec<Event> = db::events(conn, session, 0)?.into_iter().filter(|event| event.id < turn && (role == COORDINATOR || event.id > self.runtime.turned))
+                .filter_map(|mut event| {
+                    // Before the change the texts of frag spoke of the other kind. What the user wrote counts still.
+                    if event.kind == Kind::Turn && event.id <= self.runtime.turned {
+                        event.text = event.payload["message"].as_str().filter(|_| event.payload["results"].is_null())?.to_owned();
+                    }
+                    Some(event)
+                }).collect();
             parts.extend(transcript::seed(&earlier, role, &self.scrubber).map(|seed| noise::crew_note(&seed)));
         }
         Ok(parts.join("\n\n"))

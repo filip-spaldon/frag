@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn a_row_keeps_the_tests_in_sight() {
-        let part = |what: &str, files: &[&str], tests: &[(&str, i64)]| Part { job: Some(1), at: 0, role: "executor".into(), what: what.into(),
+        let part = |what: &str, files: &[&str], tests: &[(&str, i64)]| Part { job: Some(1), at: 0, role: "executor".into(), agent: None, what: what.into(),
             files: files.iter().map(|file| file.to_string()).collect(), tests: tests.iter().map(|(line, exit)| (line.to_string(), *exit)).collect(), took: 0, tokens: Default::default() };
         let row = |part: &Part, word, room| text(&Line::from(did(part, word, room)));
         let whole = part("server and API", &["a.js", "b.js", "c.js", "d.js"], &[("node --test", 1)]);

@@ -30,7 +30,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
 - An agent that tells its terminal what it does (Claude Code, Codex and Agy can) is shown by that: `needs you` and `idle` come at once.
 - **Solo**: one agent works alone, like in its own window, and another one is its helper. It stands beside Claude, Codex, Agy and Crew in the dialog of a new
   session. The agent calls the helper by itself for large or risky changes, or when you ask for it. The queue, `/btw`, `/goal`, questions, notes and work in the background are
-  those of the crew, without roles. `/agent` changes the agents at any time, `/model` and `/effort` change the agent's own with one line (`/model helper …` the helper's).
+  those of the crew, without roles. The list marks it with `S`. `/agent` changes the agents at any time, `/model` and `/effort` change the agent's own with one line (`/model helper …` the helper's).
   A Solo session at rest can go on as a crew and back. It is there also when crews are turned off. Settings → Solo has its start values, and `frag solo` works without the window.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
   Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in

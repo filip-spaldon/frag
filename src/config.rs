@@ -1047,9 +1047,11 @@ pub fn save_solo(paths: &Paths, solo: &CrewDef, original: &CrewDef) -> Result<()
             set_text(table, "model", &role.model);
             set_text(table, "effort", &role.effort);
         };
-        set_value(table, "mode", Some(solo.mode.as_str().into()));
-        write(table, &solo.roles[COORDINATOR]);
-        write(table.entry(HELPER).or_insert_with(toml_edit::table).as_table_like_mut().context("solo.helper is not a table")?, &solo.roles[HELPER]);
+        // Only what was changed: an agent that stands in for one that is turned off does not take its place in the file.
+        let changed = |name: &str| solo.roles[name] != original.roles[name];
+        if solo.mode != original.mode { set_value(table, "mode", Some(solo.mode.as_str().into())); }
+        if changed(COORDINATOR) { write(table, &solo.roles[COORDINATOR]); }
+        if changed(HELPER) { write(table.entry(HELPER).or_insert_with(toml_edit::table).as_table_like_mut().context("solo.helper is not a table")?, &solo.roles[HELPER]); }
         Ok(())
     })
 }

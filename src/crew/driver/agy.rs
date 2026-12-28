@@ -213,7 +213,7 @@ impl AgyDriver {
         let native_permission = method == "session/request_permission" && same_session;
         let answer_to = if valid_id { raw_id } else { &Value::Null };
         if self.active.is_none() || self.cancelling { return self.withdraw(answer_to, native_permission); }
-        let child = same_session.then(|| self.child_name(strings(&tool["toolCallId"]))).flatten();
+        let child = same_session.then(|| self.child_name(strings(&tool["toolCallId"]), true)).flatten();
         let input = raw_input(tool);
         let mut kind = if native_permission && valid_id { tool_kind(tool, &self.cwd) } else { OwnedKind::Unknown };
         let crew_tool = is_crew_tool(&kind)
@@ -295,12 +295,13 @@ impl AgyDriver {
         }
     }
 
-    fn child_name(&mut self, tool_id: &str) -> Option<String> {
+    /// The subagent whose tool this is. `works`: the tool runs, it is not told again how one ended.
+    fn child_name(&mut self, tool_id: &str, works: bool) -> Option<String> {
         let (id, _) = tool_id.split_once(":call_")?;
         if !crate::adapters::valid_native_id(id) || id == self.session { return None; }
         if let Some(name) = self.children.get(id).cloned() {
             // It goes on in another turn.
-            if self.working.insert(id.into()) { self.events.push_back(DriverEvent::SubagentStarted { native_id: id.into(), name: name.clone() }); }
+            if works && self.working.insert(id.into()) { self.events.push_back(DriverEvent::SubagentStarted { native_id: id.into(), name: name.clone() }); }
             return Some(name);
         }
         let name = match &self.invocation {
@@ -363,7 +364,7 @@ impl AgyDriver {
             self.events.push_back(DriverEvent::ProtocolError("ACP tool update omitted a valid id".into()));
             return;
         };
-        self.child_name(id);
+        self.child_name(id, !matches!(update["status"].as_str(), Some("completed" | "failed")));
         let name = nonempty(&update["name"]).or_else(|| nonempty(&update["title"])).unwrap_or("ACP tool");
         if name == "invoke_subagent" && update["status"] == "in_progress" && self.active.is_some() {
             let other = self.invocation.as_ref().is_some_and(|(active, _)| active != id);

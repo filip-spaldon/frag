@@ -2031,7 +2031,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     if let Some(ask) = &st.ask {
         let question = match ask {
             Ask::Bypass(crew) => format!("{crew}: Bypass never asks. y set · n next · esc stay"),
-            Ask::SoloBypass => "Solo: Bypass never asks. y set · n next · esc stay".into(),
+            Ask::SoloBypass(_) => "Solo: Bypass never asks. y set · n next · esc stay".into(),
             Ask::RemoveRole { crew, role } => format!("Remove role {role} from {crew}? y · esc"),
             Ask::RemoveCrew(crew) if crew == "default" => "default: back to the built-in crew? y · esc".into(),
             Ask::RemoveCrew(crew) => format!("Remove crew {crew}? y · esc"),
@@ -2116,7 +2116,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         } else if sel.is_some_and(|e| e.kind == settings::Kind::Setup) {
             keys.push(("enter", "Show", 0));
         } else if st.tab == settings::Tab::Solo {
-            if matches!(st.ask, Some(Ask::SoloBypass)) {
+            if matches!(st.ask, Some(Ask::SoloBypass(_))) {
                 keys = vec![("y", "Set", 0), ("n", "Next", 0), ("esc", "Stay", 0)];
             } else {
                 match sel.map(|e| &e.kind) {

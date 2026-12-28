@@ -275,7 +275,7 @@ impl Rows<'_> {
             None if view.def.solo => "",
             None => view.agent_in(view.turns.get(at), &part.role).map_or("", crate::model::AgentKind::name),
         };
-        let title = |part: &Part| view.title_in(view.turns.get(at), &part.role);
+        let title = |part: &Part| part.agent.map_or_else(|| view.title_in(view.turns.get(at), &part.role), |agent| agent.name().into());
         let widest = |text: &dyn Fn(&Part) -> usize| story.parts.iter().map(text).max().unwrap_or(0);
         let widths = (widest(&|part| title(part).width()), widest(&|part| who(part).width()));
         let mut rows = Vec::new();

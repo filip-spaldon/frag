@@ -17,6 +17,9 @@ use std::time::Instant;
 /// How the word about a change between Solo and a crew begins.
 const TURNED: &str = "From here on";
 
+/// How often the agents are heard at most before their session turns.
+const LISTENS: usize = 1_000;
+
 /// Characters of a new session's title, until its agent gives it one.
 const TITLE: usize = 80;
 
@@ -28,12 +31,13 @@ impl Runner {
             // The agent may have taken back what the user answers, ended what he stops, or begun a turn by itself. It is not
             // read within the transaction.
             if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish
-                | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::SetRole { .. } | Command::Wake) {
+                | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::SetRole { .. } | Command::SetBoth { .. } | Command::Wake) {
                 read_ahead(&mut self.roles);
             }
             // Its processes end with the change, so all they have said has to be heard first.
             if matches!(command, Command::Become { .. }) {
-                self.listen()?;
+                // An agent at rest comes to its end. One that does not works, and then nothing changes.
+                for _ in 0..LISTENS { if !self.listen()? { break; } }
                 read_ahead(&mut self.roles);
             }
             // Taken stays taken when the rest is not written: nobody does a command twice.
@@ -169,6 +173,7 @@ impl Runner {
             Command::DropLater { made } => self.drop_timer(made),
             Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),
+            Command::SetBoth { agent, helper } => self.set_both(agent, helper),
             Command::Become { name, def } => self.turn_into(&name, *def),
             Command::Finish => {
                 let tasks = self.running_tasks();
@@ -372,10 +377,33 @@ impl Runner {
         }
         if !self.is_busy(name, role.is_none()) { return self.change_role(name, role); }
         self.runtime.next_roles.insert(name.into(), role);
+        self.waits_for_tasks(name)
+    }
+
+    fn waits_for_tasks(&self, name: &str) -> Result<()> {
         let tasks: Vec<_> = self.running_tasks().into_iter().filter(|task| task.0 == name).collect();
         if !tasks.is_empty() {
             let text = format!("{} changes once its background tasks have ended: {}. Stop them or wait.", self.def.called_first(name), self.task_names(&tasks));
             self.event(Entry::new(Kind::Notice, &text).role(name))?;
+        }
+        Ok(())
+    }
+
+    /// Changes the agent of Solo and its helper, also when they change places. While one of them works both wait.
+    fn set_both(&mut self, agent: RoleDef, helper: RoleDef) -> Result<()> {
+        ensure!(self.def.solo, "a crew changes its roles one by one");
+        let both = [(COORDINATOR, agent), (HELPER, helper)];
+        if !both.iter().any(|(name, _)| self.is_busy(name, false)) {
+            for (name, role) in both { self.set_role(name, Some(role))?; }
+            return Ok(());
+        }
+        let mut def = self.def.clone();
+        def.roles.extend(both.clone().map(|(name, role)| (name.to_owned(), role)));
+        def.validate()?;
+        for (name, role) in both {
+            if self.def.roles.get(name) == Some(&role) { self.runtime.next_roles.remove(name); continue; }
+            self.runtime.next_roles.insert(name.into(), Some(role));
+            self.waits_for_tasks(name)?;
         }
         Ok(())
     }
@@ -389,11 +417,17 @@ impl Runner {
 
     /// Changes a role that has ended its work since the user asked for it.
     pub(super) fn change_roles(&mut self) -> Result<bool> {
-        let Some((name, role)) = self.runtime.next_roles.iter().find(|(name, role)| !self.is_busy(name, role.is_none()))
+        // The helper of Solo changes after its agent: when that one cannot, the two do not end as one.
+        let first = |name: &str| self.def.solo && name != COORDINATOR && self.runtime.next_roles.contains_key(COORDINATOR);
+        let Some((name, role)) = self.runtime.next_roles.iter().find(|(name, role)| !first(name) && !self.is_busy(name, role.is_none()))
             .map(|(name, role)| (name.clone(), role.clone())) else { return Ok(false) };
         if let Err(error) = self.change_role(&name, role) {
             if is_lost(&error) { return Err(error); }
             self.runtime.next_roles.remove(&name);
+            if self.def.solo && name == COORDINATOR {
+                let stays = self.def.roles[COORDINATOR].agent;
+                self.runtime.next_roles.retain(|_, role| role.as_ref().is_none_or(|role| role.agent != stays));
+            }
             self.event(Entry::new(Kind::Error, &format!("{} stays as it is: {error:#}", self.def.called_first(&name))).role(&name))?;
         }
         Ok(true)
@@ -449,6 +483,8 @@ impl Runner {
     /// Makes Solo of a crew or a crew of Solo. The one the user talks to goes on with its session, the others begin anew.
     fn turn_into(&mut self, name: &str, def: CrewDef) -> Result<()> {
         def.validate()?;
+        // Another window can have done it already.
+        ensure!(def.solo != self.def.solo, "the session goes on {} already", if def.solo { "in Solo" } else { "as a crew" });
         ensure!(def.solo || crate::config::crews_on(&self.paths)?, crate::config::CREWS_OFF);
         ensure!(self.halted != Some(State::Paused), "the {} is paused; let it go on first", self.def.whole());
         self.can_run_command()?;
@@ -478,7 +514,7 @@ impl Runner {
         self.runtime.grants.clear();
         self.runtime.next_roles.clear();
         self.runtime.off_roles.clear();
-        self.def = def;
+        let was = std::mem::replace(&mut self.def, def);
         self.flow.set_after_changes(after_changes(&self.def));
         db::set_name(&self.store.conn, &self.session, name)?;
         let text = if self.def.solo {
@@ -488,7 +524,18 @@ impl Runner {
             format!("{TURNED} the crew {name} works in this session: {}.", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "))
         };
         // What the agent was still to hear of the other kind is of no use to it now.
-        self.flow.drop_notices(|text| [TURNED, "The user turned off the role ", "The role ", "The crew "].iter().any(|start| text.starts_with(start)));
+        let now = self.def.called(COORDINATOR);
+        self.flow.change_notices(|text| {
+            if [TURNED, "The user turned off the role ", "The role ", "The crew "].iter().any(|start| text.starts_with(start)) { return None; }
+            // A task that ended still counts. Whose it was has another name now.
+            let of = |name: &str| format!("' of {name} ");
+            let owner = roles.iter().find(|role| text.starts_with("The background task '") && text.contains(&of(&was.called(role))));
+            Some(match owner {
+                Some(role) if role == COORDINATOR => text.replace(&of(&was.called(role)), &of(&now)),
+                Some(role) => text.replace(&of(&was.called(role)), "' of another agent "),
+                None => text.replacen(&format!("The user stopped the {}.", was.whole()), "The user stopped the work.", 1),
+            })
+        });
         self.notice(&text)?;
         self.runtime.turned = db::last_event(&self.store.conn, &self.session)?;
         if self.halted == Some(State::Done) { return Ok(()); }

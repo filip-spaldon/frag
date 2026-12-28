@@ -11,8 +11,8 @@ use std::cell::Cell;
 /// A step that waits for a yes.
 pub enum Ask {
     Bypass(String),
-    /// Bypass for Solo.
-    SoloBypass,
+    /// Bypass for Solo, and the mode it has now.
+    SoloBypass(crate::crew::def::Mode),
     RemoveRole { crew: String, role: String },
     RemoveCrew(String),
     /// Turning crews off stops this many that run.

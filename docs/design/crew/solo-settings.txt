@@ -1,0 +1,18 @@
+◆ frag   Active 1   Archived 0   Hidden 0   Trash 0                   Filter: all sessions    ? Keys
+╭─ Settings ───────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+│   Instructions   Memory   Workspaces   Crew   Solo   Keys   Config                               │
+│                                                                                                  │
+│  ▌ Agent                         Claude · opus-5.6 · default (high)                              │
+│    Helper                        Codex · gpt-6.2-sol · default (low)                             │
+│    Mode                          auto                                                            │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│  ←→ Tab   ↑↓ Move   enter Edit   m Mode   esc Close                                              │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+enter Open  n New  x Stop  / Search  v Details  s Sort  f Filter  tab View  u Usage  q Quit

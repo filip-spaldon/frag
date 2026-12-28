@@ -205,6 +205,9 @@ fn scan_folders(paths: &Paths, agent: AgentKind, cwd: &Path, skipped: &mut Vec<S
     found
 }
 
+/// No command of Solo, also not when its agent has one of this name.
+const ROLES: &str = "roles";
+
 /// The commands that begin with `prefix` (with or without leading `/`): frag's, then those of the Coordinator's agent among
 /// `live`. The skills have their list behind `@`.
 pub fn entries(solo: bool, prefix: &str, live: &[AgentCommand]) -> Vec<SlashEntry> {
@@ -214,7 +217,7 @@ pub fn entries(solo: bool, prefix: &str, live: &[AgentCommand]) -> Vec<SlashEntr
     let begins = |name: &str| name.to_ascii_lowercase().starts_with(&query) || name.split_once(':').is_some_and(|(_, own)| own.to_ascii_lowercase().starts_with(&query));
     let frag = commands.iter().filter(|(name, _)| begins(name))
         .map(|&(name, about)| SlashEntry { name: name.into(), description: about.into(), own: false });
-    let own = live.iter().filter(|command| !command.skill && begins(&command.name) && !commands.iter().any(|(name, _)| *name == command.name))
+    let own = live.iter().filter(|command| !command.skill && begins(&command.name) && !(solo && command.name == ROLES) && !commands.iter().any(|(name, _)| *name == command.name))
         .map(|command| SlashEntry { name: command.name.clone(), description: one_line(&command.about), own: true });
     frag.chain(own).collect()
 }
@@ -245,7 +248,7 @@ pub fn resolve_in(solo: bool, line: &str, live: Option<&[AgentCommand]>) -> Resu
 
     if solo {
         match head {
-            "roles" => bail!("unknown command '/roles': / lists the commands that work here, @ the skills"),
+            ROLES => bail!("unknown command '/roles': / lists the commands that work here, @ the skills"),
             "agent" => {
                 ensure!(args.is_empty(), "/agent takes no arguments");
                 return Ok(Resolved::Window(WindowCommand::Roles));
@@ -628,7 +631,7 @@ mod tests {
     #[test]
     fn solo_has_an_agent_and_a_helper_where_a_crew_has_roles() {
         let names: Vec<_> = entries(true, "/", &[command("roles", ""), command("model", "")]).into_iter().map(|entry| entry.name).collect();
-        assert_eq!(names, [&SOLO_COMMANDS.map(|(name, _)| name)[..], &["roles"]].concat(), "frag's /model stays");
+        assert_eq!(names, SOLO_COMMANDS.map(|(name, _)| name), "frag's /model stays, and /roles does not work here");
         for (_, about) in SOLO_COMMANDS { assert_eq!(crate::crew::def::tests::names_roles(about), None, "{about}"); }
         let run = |line: &str| resolve_in(true, line, None);
         assert_eq!(run("/agent").unwrap(), Resolved::Window(WindowCommand::Roles));

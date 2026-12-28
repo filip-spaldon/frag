@@ -5,7 +5,7 @@ use super::crew_chosen::Chosen;
 use super::role_form::{NameForm, RoleForm};
 use super::theme::{self, accent, bold, dim, warn};
 use crate::crew::db::{Command, JobState, State};
-use crate::crew::def::{COORDINATOR, CrewDef, RoleDef, RunRule};
+use crate::crew::def::{COORDINATOR, CrewDef, HELPER, RoleDef, RunRule};
 use crate::crew::view::View;
 use crate::model::AgentKind;
 use anyhow::Result;
@@ -55,7 +55,13 @@ impl Row {
 /// The Coordinator first, then the others with those that are turned off. `sent`: the commands the crew has not done yet.
 pub(super) fn rows<'a>(view: &View, sent: impl Iterator<Item = &'a Command>) -> Vec<Row> {
     let mut next = view.next_roles.clone();
-    next.extend(sent.filter_map(|command| if let Command::SetRole { name, role } = command { Some((name.clone(), role.clone())) } else { None }));
+    for command in sent {
+        match command {
+            Command::SetRole { name, role } => _ = next.insert(name.clone(), role.clone()),
+            Command::SetBoth { agent, helper } => next.extend([(COORDINATOR.to_owned(), Some(agent.clone())), (HELPER.to_owned(), Some(helper.clone()))]),
+            _ => {}
+        }
+    }
     // Turned on again a role that is still to be turned off is what the user wanted last.
     let again = |name: &String| view.off_roles.get(name).cloned();
     let all: BTreeMap<&String, (&RoleDef, bool)> = view.off_roles.iter().map(|(name, def)| (name, (def, false)))

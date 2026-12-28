@@ -545,7 +545,7 @@ impl App {
             None => self.ctx.store.last_agent()?,
         };
         let state = session.and_then(|sid| self.crew_word(sid));
-        let has = session.filter(|_| state.is_some()).map(|sid| self.solos.contains(sid));
+        let has = session.and_then(|sid| self.has_window(sid));
         let preset = session.filter(|_| has == Some(false)).and_then(|sid| self.crew_names.get(sid));
         let mut crew = CrewRow {
             names: preset.map_or_else(|| CrewDef::names(&self.ctx.cfg), |name| vec![name.clone()]), at: 0, mode: Mode::default(),
@@ -686,10 +686,22 @@ impl App {
         if again && matches!(spot, Spot::Choice(Focus::Agent, _)) { self.on_key(KeyCode::Enter.into()); }
     }
 
+    /// Whether the session is Solo or a crew. None: neither.
+    fn has_window(&self, session: &str) -> Option<bool> { self.crew_word(session).map(|_| self.solos.contains(session)) }
+
     fn open_chosen(&mut self, mut f: Box<OpenForm>) {
         // The dialog may have been open for a while.
         self.poll_running();
         self.read_running(f.session.as_deref(), &mut f.rows);
+        if let Some(sid) = f.session.clone() && self.has_window(&sid) != f.has {
+            // Another window made it a crew or Solo. The user looks at what it is now before anything is sent.
+            self.open_dialog(Some(&sid));
+            if let Some(Dialog::Open(new)) = &mut self.dialog {
+                (new.message, new.focus) = (f.message, Focus::Message);
+                new.error = Some("this session changed meanwhile: look, then enter again".into());
+            }
+            return;
+        }
         if f.on_solo() || f.on_crew() { return self.open_crew_row(f); }
         let chosen = &f.rows[f.sel];
         let resting = chosen.running.clone().filter(|_| chosen.starts_again(&f));

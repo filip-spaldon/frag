@@ -315,7 +315,7 @@ impl Rows<'_> {
         let sep = |spans: &mut Vec<Span<'static>>| if !spans.is_empty() { spans.push(Span::styled(" · ", dim())); };
         if !work.files.is_empty() { sep(&mut spans); spans.extend(amount(&work.files)); }
         if !work.tests.is_empty() {
-            let part = Part { job: None, at: 0, role: String::new(), what: String::new(), files: Vec::new(), tests: work.tests.clone(), took: 0, tokens: Tokens::default() };
+            let part = Part { job: None, at: 0, role: String::new(), agent: None, what: String::new(), files: Vec::new(), tests: work.tests.clone(), took: 0, tokens: Tokens::default() };
             let tests = crew_progress::did(&part, None, room.saturating_sub(width_of(&spans) + 3));
             sep(&mut spans);
             spans.extend(tests);

@@ -15,7 +15,7 @@ fn help(instruction: &str) -> Step { Step::Call("helper_run", json!({"instructio
 
 fn reports(status: &str, did: &str) -> Step {
     let why = if status == "done" { "" } else { "it stopped there" };
-    Step::Call("report", json!({"status": status, "did": did, "why": why}))
+    Step::Call("job_report", json!({"status": status, "did": did, "why": why}))
 }
 
 /// Everything the user and the agents have read so far. No word of it may tell of roles.
@@ -256,4 +256,93 @@ fn it_does_not_hang_on_the_switch_of_the_crews() {
     let crews = crate::host::crew::Crews::with_spawn(&crew.store, &crew.paths, &dir, Box::new(|_| anyhow::bail!("it would start")));
     crew.runner = None;
     assert_eq!(crews.wake(&crew.session).unwrap_err().to_string(), "it would start");
+}
+
+#[test]
+fn a_second_window_does_not_turn_it_twice() {
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    crew.tell(crew_again());
+    crew.agents.turn(COORDINATOR, [give("executor", "two"), done("")]);
+    crew.agents.turn("executor", [report("done", "Two."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("two")]);
+    crew.say("two");
+    let native = db::native(&crew.store.conn, &crew.session, "executor").unwrap();
+    assert!(native.is_some());
+    assert!(crew.refused(crew_again()).contains("as a crew already"));
+    assert_eq!(db::native(&crew.store.conn, &crew.session, "executor").unwrap(), native);
+}
+
+#[test]
+fn the_two_change_places_together_or_not_at_all() {
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, [help("x"), done("")]);
+    crew.agents.turn(HELPER, [reports("done", "ok"), done("")]);
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    let native = db::native(&crew.store.conn, &crew.session, HELPER).unwrap();
+    let swapped = solo().led_by(AgentKind::Codex);
+    let swap = || Command::SetBoth { agent: swapped.roles[COORDINATOR].clone(), helper: swapped.roles[HELPER].clone() };
+    let agents = |crew: &Crew| { let def = db::definition(&crew.store.conn, &crew.session).unwrap(); [COORDINATOR, HELPER].map(|name| def.roles[name].agent) };
+    let held = ActiveSessionLock::try_acquire_agent(&crew.paths, &crew.session, AgentKind::Codex).unwrap();
+    assert!(!crew.refused(swap()).is_empty());
+    assert_eq!((agents(&crew), db::native(&crew.store.conn, &crew.session, HELPER).unwrap()), ([AgentKind::Claude, AgentKind::Codex], native));
+    // Asked for while the agent works, it is the same.
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![done("two")])]);
+    assert_eq!(crew.say("two"), State::NeedsYou);
+    crew.tell(swap());
+    assert_eq!(agents(&crew), [AgentKind::Claude, AgentKind::Codex]);
+    crew.allow(Scope::Once);
+    assert_eq!(agents(&crew), [AgentKind::Claude, AgentKind::Codex]);
+    assert!(crew.texts(Kind::Error).iter().any(|text| text.contains("stays as it is")), "{:?}", crew.texts(Kind::Error));
+    drop(held);
+    crew.tell(swap());
+    assert_eq!(agents(&crew), [AgentKind::Codex, AgentKind::Claude]);
+    tells_no_roles(&crew);
+}
+
+#[test]
+fn all_that_was_said_before_it_turns_is_kept() {
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    crew.says(COORDINATOR, (0..250).map(|n| DriverEvent::Notice(format!("notice {n}"))));
+    crew.tell(crew_again());
+    assert_eq!(crew.texts(Kind::Notice).iter().filter(|text| text.starts_with("notice ")).count(), 250);
+}
+
+#[test]
+fn a_tool_that_ends_after_its_subagent_stays_with_the_job() {
+    let mut crew = open();
+    let tool = DriverEvent::ToolStart { id: "t".into(), name: "Read".into(), summary: "lib.rs".into(), agent: Some("a".into()) };
+    crew.agents.turn(COORDINATOR, [help("first"), done("")]);
+    crew.agents.turn(HELPER, [Step::Event(DriverEvent::SubagentStarted { native_id: "a".into(), name: "search".into() }), Step::Event(tool), reports("done", "ok"), done("")]);
+    crew.agents.turn(COORDINATOR, [help("second"), done("")]);
+    crew.agents.turn(HELPER, [Step::Event(DriverEvent::SubagentEnded { native_id: "a".into(), ok: Some(true), tokens: None }),
+        Step::Event(DriverEvent::ToolEnd { id: "t".into(), ok: true, summary: String::new() }), reports("done", "ok"), done("")]);
+    crew.agents.turn(COORDINATOR, [done("done")]);
+    crew.say("go");
+    let ends: Vec<_> = crew.events(Kind::ToolEnd).into_iter().filter(|event| event.payload["agent"] == "a").map(|event| event.job).collect();
+    assert_eq!(ends, [Some(1)]);
+}
+
+#[test]
+fn another_agent_hears_nothing_of_the_crew_before() {
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    crew.tell(crew_again());
+    crew.agents.world().tasks.insert(COORDINATOR.into(), vec![BackgroundTask { id: "b1".into(), title: "cargo check".into(), running: true, ok: None }]);
+    crew.agents.turn(COORDINATOR, [Step::Event(DriverEvent::BackgroundChanged), done("It is 42.")]);
+    crew.say("remember 42");
+    crew.agents.world().tasks.clear();
+    crew.says(COORDINATOR, [DriverEvent::TaskFinished { id: "b1".into(), line: "cargo check".into(), ok: Some(true), exit: None, tail: String::new() }]);
+    crew.run();
+    crew.tell(Command::Become { name: SOLO.into(), def: Box::new(solo().led_by(AgentKind::Codex)) });
+    crew.agents.turn(COORDINATOR, [done("42.")]);
+    crew.say("what was it?");
+    let told = crew.agents.sent(COORDINATOR).last().unwrap().clone();
+    assert!(told.contains("remember 42") && told.contains("It is 42.") && told.contains("The background task 'cargo check' of Codex succeeded"), "{told}");
+    assert_eq!(names_roles(&told), None, "{told}");
 }

@@ -85,6 +85,17 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 | `role-form` | Change a role |
 | `settings` | Settings, Crew |
 
+## Solo
+
+| Screen | Shows |
+|---|---|
+| `solo-start` | New session with one agent and its helper |
+| `solo-works` | The agent works with a subagent |
+| `solo-answer` | Its answer, after the helper had a look |
+| `solo-agent` | /agent |
+| `solo-model` | /model |
+| `solo-settings` | Settings, Solo |
+
 ## Around the window
 
 | Screen | Shows |

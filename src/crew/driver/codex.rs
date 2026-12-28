@@ -429,6 +429,11 @@ impl CodexDriver {
             if current {
                 subtract(total, tokens(&usage["last"]).unwrap_or_default())
             } else { total }
+        } else if self.resume_usage {
+            // A child of before the restart goes on with its old total, and until it does its numbers are only told again.
+            let before = if self.children.contains_key(thread) { subtract(total, tokens(&usage["last"]).unwrap_or_default()) } else { total };
+            self.children_told.insert(thread.into(), before);
+            before
         } else { Tokens::default() };
         // Delayed or duplicate notifications must not move any counter backwards.
         self.totals.insert(thread.into(), Tokens { new: total.new.max(previous.new),

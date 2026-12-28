@@ -438,6 +438,28 @@ fn command_end_has_the_exit_code() -> Result<()> {
     Ok(())
 }
 
+/// Codex goes on with the totals of a subagent when the session is resumed.
+#[test]
+fn a_resumed_session_counts_the_tokens_of_a_subagent_once() -> Result<()> {
+    let mut driver = replay()?;
+    driver.resume_usage = true;
+    let thread = driver.thread.clone();
+    let usage = |total: u64, last: u64| json!({"tokenUsage":{"total":{"inputTokens":0,"cachedInputTokens":0,"outputTokens":total,"reasoningOutputTokens":0,"totalTokens":total},
+        "last":{"inputTokens":0,"cachedInputTokens":0,"outputTokens":last,"reasoningOutputTokens":0,"totalTokens":last}}});
+    let activity = |id: &str, kind: &str| json!({"type":"subAgentActivity","id":id,"kind":kind,"agentThreadId":"child","agentPath":"/root/child"});
+    let out = |driver: &mut CodexDriver| driver.events.drain(..).filter_map(|e| match e { DriverEvent::SubagentUsage { tokens, .. } => Some(("used", tokens.out)),
+        DriverEvent::SubagentEnded { tokens, .. } => Some(("ended", tokens.unwrap().out)), _ => None }).collect::<Vec<_>>();
+    out(&mut driver);
+    // Told again: it was counted before the restart.
+    driver.usage("child", &usage(5, 5));
+    assert_eq!(out(&mut driver), []);
+    driver.item(&thread, &activity("1", "started"), false)?;
+    driver.usage("child", &usage(8, 3));
+    driver.item(&thread, &activity("2", "completed"), true)?;
+    assert_eq!(out(&mut driver), [("used", 3), ("ended", 3)]);
+    Ok(())
+}
+
 #[test]
 fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
     let mut driver = replay()?;

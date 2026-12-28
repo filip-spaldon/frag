@@ -557,6 +557,8 @@ mod tests {
         let mut result = job(Outcome::Done);
         ran(&mut result.facts, "python3 hello.py --help; ls -la /nonexistent/copy.py 2>&1", 2, "ls: cannot access '/nonexistent/copy.py': No such file or directory");
         assert!(result.finished(), "{:?}", result.open_items());
+        ran(&mut result.facts, "ls -la && find . -path ./node_modules -prune -o -name 'math*' -print && cat package.json 2>/dev/null", 1, "Exit code 1");
+        assert!(result.finished(), "{:?}", result.open_items());
         ran(&mut result.facts, "ls /root/x", 2, "ls: cannot access '/root/x': Permission denied");
         assert_eq!(result.open_items().len(), 1, "what a sandbox refused is told");
     }

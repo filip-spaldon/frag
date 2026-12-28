@@ -150,6 +150,9 @@ pub struct Runner {
     locks: [ActiveSessionLock; 2],
 }
 
+/// The turn and the job something was started in.
+type Origin = (Option<i64>, Option<JobId>);
+
 /// What a role has while the crew runs.
 #[derive(Default)]
 struct Live {
@@ -160,9 +163,9 @@ struct Live {
     /// The process has to start again before its next turn. Until then no turn of it has tools of the crew.
     restart: bool,
     /// The subagents that work, with the turn and the job they were started in.
-    subagents: BTreeMap<String, (Option<i64>, Option<JobId>)>,
+    subagents: BTreeMap<String, Origin>,
     /// The tools they run now, by the subagent.
-    their_tools: BTreeMap<String, String>,
+    their_tools: BTreeMap<String, (String, Origin)>,
     /// The background tasks that run.
     tasks: BTreeMap<String, events::RunningTask>,
     /// Those that ended before their command's result came.

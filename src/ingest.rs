@@ -1677,4 +1677,45 @@ mod tests {
         assert_eq!(store.list_sessions(&Default::default()).unwrap().len(), 6);
     }
 
+    #[test]
+    fn a_copilot_session_is_listed_found_and_handed_over() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        let event = |n: u32, ty: &str, data: serde_json::Value| {
+            serde_json::json!({"type": ty, "data": data, "id": format!("e{n}"), "timestamp": format!("2026-12-01T10:00:{n:02}.000Z")}).to_string() + "\n"
+        };
+        let events = [
+            event(1, "session.start", serde_json::json!({"context": {"cwd": "/w"}})),
+            event(2, "user.message", serde_json::json!({"content": "count the pelicans"})),
+            event(3, "tool.execution_start", serde_json::json!({"toolCallId": "c1", "toolName": "bash", "arguments": {"command": "cargo test"}})),
+            event(4, "tool.execution_complete", serde_json::json!({"toolCallId": "c1", "success": true, "shellExecution": {"exitCode": 101},
+                "result": {"content": "two pelicans short\n<shellId: 0 completed with exit code 101>"}})),
+            event(5, "tool.execution_start", serde_json::json!({"toolCallId": "c2", "toolName": "create", "arguments": {"path": "/w/flock.rs"}})),
+            event(6, "tool.execution_complete", serde_json::json!({"toolCallId": "c2", "success": true, "result": {"content": "created"}})),
+            event(7, "assistant.message", serde_json::json!({"content": "There are three pelicans."})),
+        ].concat();
+        // The second one is a role of a crew.
+        let (own, role) = (nid("own"), nid("role"));
+        for id in [&own, &role] {
+            let folder = adapters::copilot::sessions(paths.agent_root(AgentKind::Copilot)).join(id);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("events.jsonl"), &events).unwrap();
+        }
+        let store = Store::open_in_memory().unwrap();
+        store.set_index_since(0).unwrap();
+        store.conn.execute("INSERT INTO crew_native_sessions VALUES ('copilot', ?1, 'crew', 'executor')", [&role]).unwrap();
+        run(&store, &paths, &Config::default(), false).unwrap();
+
+        let listed = store.list_sessions(&Default::default()).unwrap();
+        assert_eq!(listed.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["count the pelicans"]);
+        assert_eq!(store.search("pelicans", None, 10, false).unwrap().len(), 2);
+        assert!(store.segment(&segment_id(AgentKind::Copilot, &role)).unwrap().is_none());
+
+        let sid = store.segment(&segment_id(AgentKind::Copilot, &own)).unwrap().unwrap().session_id.unwrap();
+        store.conn.execute("INSERT INTO agent_links(link, session_id, agent, created_at) VALUES('9c1e44d0', ?1, 'codex', 0)", [&sid]).unwrap();
+        let text = crate::handoff::build(&store, "9c1e44d0", &crate::memory::privacy::Scrubber::new(&[]), crate::handoff::BUDGET).unwrap().text;
+        for part in ["Agents: copilot t1", "count the pelicans", "There are three pelicans.", "`cargo test`, exit 101", "two pelicans short", "- flock.rs (t1)", "[t1#1 bash !] cargo test", "[t1#2 create] /w/flock.rs"] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+    }
 }

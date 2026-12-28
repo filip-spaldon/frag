@@ -328,7 +328,8 @@ fn read(store: &Store, sid: &str, own: Option<&str>, since: i64, since_ts: Optio
                 let failed = item.tool_error == Some(true);
                 let mut changes = !failed;
                 match (name.as_str(), item.tool_error) {
-                    ("Bash", Some(_)) => {
+                    // Copilot's `bash` may come back while its command goes on: only its last line tells that it ended well.
+                    ("Bash" | "bash", Some(_)) if failed || name == "Bash" || output.contains("completed with exit code 0>") => {
                         let args: Value = serde_json::from_str(&input).unwrap_or_default();
                         let (code, printed) = if failed { exit_line(&output) } else { (0, output.as_str()) };
                         let folder = folders.get(&item.segment_id).cloned();
@@ -581,6 +582,11 @@ fn clean_marker(agent: AgentKind, name: &str, input: &str, stored_marker: &str, 
                 }
             }
         },
+        AgentKind::Copilot if !input.trim().is_empty() => {
+            let mut val = serde_json::from_str::<Value>(input).unwrap_or_else(|_| input.into());
+            redact_json(&mut val, scrubber);
+            markers::copilot_marker(name, &val)
+        }
         _ => {
             if input.trim().is_empty() {
                 scrubber.redact(stored_marker).0
@@ -606,6 +612,8 @@ fn changed(name: &str, input: &str) -> Vec<String> {
             let args: Value = serde_json::from_str(input).unwrap_or_default();
             ["file_path", "notebook_path"].iter().find_map(|key| args[key].as_str()).map(str::to_string).into_iter().collect()
         }
+        // Copilot's file tools.
+        "create" | "edit" => serde_json::from_str::<Value>(input).ok().and_then(|args| args["path"].as_str().map(str::to_string)).into_iter().collect(),
         "apply_patch" => markers::patch_files(input),
         // A patch in a string of the script: its line breaks are escapes.
         "exec" if input.contains("tools.apply_patch") => markers::patch_files(&input.replace("\\n", "\n")),

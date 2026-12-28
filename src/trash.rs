@@ -259,6 +259,10 @@ pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[NativeFil
         l.push("This session has an Antigravity database. Only frag-only trash is available.".into());
         return l;
     }
+    if files.iter().any(|f| f.agent == AgentKind::Copilot) {
+        l.push("Copilot keeps a session in a folder and in its own index. Only frag-only trash is available.".into());
+        return l;
+    }
     l.push(format!("They move to {} and can be restored with `frag reopen` until the trash is purged", crate::cli::exact_path(&session_dir(paths, sid))));
     l.push(format!("after {} days. Purging is irreversible.", cfg.trash.purge_after_days));
     if files.iter().any(|f| f.agent == AgentKind::Codex) {
@@ -289,6 +293,9 @@ pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[NativeF
     }
     if approved.iter().any(|f| f.agent == AgentKind::Agy) {
         bail!("Antigravity manages its own SQLite conversations; use frag-only trash or agy conversations clean");
+    }
+    if approved.iter().any(|f| f.agent == AgentKind::Copilot) {
+        bail!("Copilot keeps a session in a folder and in its own index; use frag-only trash or delete it in copilot");
     }
     for f in approved.iter().filter(|f| f.seen.is_some()) {
         inside_agent_roots(paths, f.agent, &f.path)?;

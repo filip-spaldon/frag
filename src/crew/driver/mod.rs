@@ -1,8 +1,10 @@
 //! Headless role processes. The runner owns permission decisions.
 
+mod acp;
 mod agy;
 mod claude;
 mod codex;
+mod copilot;
 mod limits;
 #[cfg(test)]
 pub mod mock;
@@ -302,6 +304,7 @@ pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
         AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, &role, servers, &paths)?)),
         AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, &role, servers, paths.agent_root(AgentKind::Codex))?)),
         AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, &role, servers, &paths)?)),
+        AgentKind::Copilot => Ok(Box::new(copilot::CopilotDriver::launch(command, &role, servers, &paths)?)),
     }
 }
 
@@ -313,6 +316,7 @@ pub(crate) fn start_with(mut command: std::process::Command, role: &RoleStart<'_
         AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, role, servers, paths)?)),
         AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, role, servers, paths.agent_root(AgentKind::Codex))?)),
         AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, role, servers, paths)?)),
+        AgentKind::Copilot => Ok(Box::new(copilot::CopilotDriver::launch(command, role, servers, paths)?)),
     }
 }
 
@@ -328,7 +332,7 @@ pub(crate) struct RoleServers { pub program: PathBuf }
 impl RoleServers {
     pub(crate) fn stdio(&self, role: &RoleStart<'_>) -> Value {
         // Codex starts its servers with few variables: without these frag would open another database than the crew's.
-        let places: Vec<_> = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"].into_iter()
+        let places: Vec<_> = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME"].into_iter()
             .filter_map(|name| Some((name, std::env::var(name).ok().filter(|value| !value.is_empty())?))).collect();
         let env: std::collections::BTreeMap<_, _> = places.iter().map(|(name, value)| (*name, value.as_str())).chain(role.environment()).collect();
         let mut servers = json!({
@@ -382,7 +386,7 @@ fn child_event(item: Item) -> Option<DriverEvent> {
     }
 }
 
-/// Shared transport for Codex app-server and Agy ACP. Calls keep the frames that arrive before their
+/// Shared transport for Codex app-server and the ACP of Agy and Copilot. Calls keep the frames that arrive before their
 /// reply. A call without a reply fails; the role goes on.
 struct Rpc {
     child: JsonChild,

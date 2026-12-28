@@ -9,16 +9,18 @@ pub enum AgentKind {
     Claude,
     Codex,
     Agy,
+    Copilot,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy];
+    pub const ALL: [AgentKind; 4] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy, AgentKind::Copilot];
 
     pub fn as_str(self) -> &'static str {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
             AgentKind::Agy => "agy",
+            AgentKind::Copilot => "copilot",
         }
     }
 
@@ -28,6 +30,7 @@ impl AgentKind {
             AgentKind::Claude => "Claude",
             AgentKind::Codex => "Codex",
             AgentKind::Agy => "Agy",
+            AgentKind::Copilot => "Copilot",
         }
     }
 
@@ -37,6 +40,7 @@ impl AgentKind {
             AgentKind::Claude => "Claude Code",
             AgentKind::Codex => "Codex",
             AgentKind::Agy => "Antigravity (agy)",
+            AgentKind::Copilot => "GitHub Copilot",
         }
     }
 
@@ -46,8 +50,12 @@ impl AgentKind {
             AgentKind::Claude => "claude auth login",
             AgentKind::Codex => "codex login",
             AgentKind::Agy => "agy login",
+            AgentKind::Copilot => "copilot login",
         }
     }
+
+    /// Whether its subagents can be switched off.
+    pub fn can_be_alone(self) -> bool { matches!(self, AgentKind::Claude | AgentKind::Copilot) }
 
     /// One-letter tag used in compact agent chains, e.g. `C→X`, and in the session list.
     pub fn short(self) -> char {
@@ -55,6 +63,7 @@ impl AgentKind {
             AgentKind::Claude => 'C',
             AgentKind::Codex => 'X',
             AgentKind::Agy => 'A',
+            AgentKind::Copilot => 'G',
         }
     }
 
@@ -63,6 +72,7 @@ impl AgentKind {
             "claude" => Some(AgentKind::Claude),
             "codex" => Some(AgentKind::Codex),
             "agy" => Some(AgentKind::Agy),
+            "copilot" => Some(AgentKind::Copilot),
             _ => None,
         }
     }

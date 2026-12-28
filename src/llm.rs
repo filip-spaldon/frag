@@ -58,7 +58,7 @@ const AGY_OFF: [&str; 8] = ["command", "read_file", "write_file", "edit_file", "
 /// Flags that keep the runner from acting on untrusted prompt input.
 /// Claude runs without tools, MCP servers, skills, hooks and plugins, and Codex runs in a
 /// read-only sandbox without the user's config, its shell and connectors, and web search. Agy only plans, in
-/// its sandbox, and every action is denied. The agent is known by its program (`Config::agent_of`), whatever that is called. A flag the configured command already sets is left to it.
+/// its sandbox, and every action is denied. Copilot has no tools and no instructions of the user. The agent is known by its program (`Config::agent_of`), whatever that is called. A flag the configured command already sets is left to it.
 fn lockdown(agent: Option<AgentKind>, rest: &[String]) -> Vec<String> {
     let has = |f: &str| rest.iter().any(|a| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')));
     let mut out: Vec<String> = Vec::new();
@@ -114,6 +114,19 @@ fn lockdown(agent: Option<AgentKind>, rest: &[String]) -> Vec<String> {
             }
             // The prompt comes over stdin: everybody can read a command line.
             add(&["--input-format", "stream-json", "--output-format", "stream-json", "-p="]);
+        }
+        Some(AgentKind::Copilot) => {
+            if !has("--available-tools") {
+                add(&["--available-tools="]);
+            }
+            for f in ["--disable-builtin-mcps", "--no-custom-instructions", "--no-ask-user", "--no-auto-update", "--no-color"] {
+                if !has(f) {
+                    add(&[f]);
+                }
+            }
+            if !has("--sync-session") {
+                add(&["--sync-session=off"]);
+            }
         }
         _ => {}
     }
@@ -210,6 +223,9 @@ fn run_command(
     // Agy keeps every conversation in its home. Where it finds its sign-in without that, it gets another one.
     let home = if agy && crate::launch::agy_sign_in(&mut c) { Some(Home::new(dir)?) } else { None };
     if let Some(home) = &home { c.env("HOME", &home.0); }
+    // Copilot too, and it finds its sign-in in the keyring. A home of its own also has no MCP servers, hooks and skills of the user.
+    let own = if agent == Some(AgentKind::Copilot) { Some(Home::new(dir)?) } else { None };
+    if let Some(home) = &own { c.env("COPILOT_HOME", &home.0).env_remove("COPILOT_ALLOW_ALL"); }
     let mut stream =
         rest.iter().any(|a| a == "--output-format=stream-json") || rest.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json");
     if agent == Some(AgentKind::Claude) && !rest.iter().any(|a| a.starts_with("--output-format")) {
@@ -381,7 +397,7 @@ pub fn run_small(paths: &Paths, cfg: &Config, prompt: &str, timeout: Duration, c
         if left.is_zero() { break; }
         // A test names its own program by its path.
         #[cfg(test)]
-        assert!(!matches!(command[0].as_str(), "claude" | "codex" | "agy"), "a test would start an agent");
+        assert!(!matches!(command[0].as_str(), "claude" | "codex" | "agy" | "copilot"), "a test would start an agent");
         match run_command(cfg.agent_of(&command[0]), &command, prompt, &dir, left, cancel, &mut |_, _| {}) {
             Err(error) if !error.is::<Cancelled>() => failed = failed.or(Some(error)),
             said => return said,
@@ -409,7 +425,7 @@ pub fn run_prompt(
         let label = label_of(cmd);
         // The defaults of the config are real agents. A test names its own program by its path.
         #[cfg(test)]
-        assert!(!matches!(cmd[0].as_str(), "claude" | "codex" | "agy"), "a test would start {label}");
+        assert!(!matches!(cmd[0].as_str(), "claude" | "codex" | "agy" | "copilot"), "a test would start {label}");
         on_live(Live::Start(label.clone()));
         match run_command(cfg.agent_of(&cmd[0]), cmd, prompt_text, &dir, TIMEOUT, cancel, &mut |chars, elapsed| {
             on_live(Live::Progress { chars, elapsed })

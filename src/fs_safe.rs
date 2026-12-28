@@ -27,7 +27,7 @@ pub fn private_places(paths: &Paths) -> Vec<PathBuf> {
 /// private places, `~/.agents`, and what starts programs by itself. A crew opened right in one of the
 /// latter works there as in any project, and so does one in the folder of dotfiles their links lead to.
 pub fn closed_places(paths: &Paths, project: &Path) -> Vec<PathBuf> {
-    let private = [".ssh", ".claude", ".claude.json", ".codex", ".gemini", ".aws", ".gnupg", ".agents"];
+    let private = [".ssh", ".claude", ".claude.json", ".codex", ".gemini", ".copilot", ".aws", ".gnupg", ".agents"];
     let starts = [
         ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".config/fish",
         ".config/autostart", ".config/systemd", ".local/bin",
@@ -49,10 +49,10 @@ pub fn closed_places(paths: &Paths, project: &Path) -> Vec<PathBuf> {
 
 pub fn private_name(path: &Path) -> bool {
     path.components().filter_map(|c| c.as_os_str().to_str()).any(|name|
-        matches!(name, ".git" | ".ssh" | ".claude" | ".codex" | ".gemini" | ".aws" | ".gnupg" | ".env")
+        matches!(name, ".git" | ".ssh" | ".claude" | ".codex" | ".gemini" | ".copilot" | ".aws" | ".gnupg" | ".env")
             || name.starts_with(".claude.json")
             // The homes of further accounts, but not the `.claude-plugin` of a project.
-            || (name.starts_with(".claude-") || name.starts_with(".codex-")) && !name.ends_with("-plugin"))
+            || [".claude-", ".codex-", ".copilot-"].iter().any(|start| name.starts_with(start)) && !name.ends_with("-plugin"))
         || path.ancestors().any(|p| [".config/frag", ".local/share/frag", ".local/state/frag"].iter().any(|suffix| p.ends_with(suffix)))
 }
 

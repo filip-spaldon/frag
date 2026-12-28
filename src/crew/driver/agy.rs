@@ -1,5 +1,6 @@
 //! Antigravity Agent Client Protocol. Agy keeps background commands inside their turn.
 
+use super::acp::*;
 use super::*;
 use crate::adapters::agy::acp_options;
 use crate::crew::def::Access;
@@ -7,10 +8,6 @@ use anyhow::bail;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
-
-/// Bytes of an answer that are kept, from its end: there stands what came out of the work.
-const MAX_TEXT: usize = 64 * 1024;
-const MAX_TOOL_BYTES: usize = 128 * 1024;
 
 struct Permission {
     raw_id: Value,
@@ -52,9 +49,7 @@ pub(super) struct AgyDriver {
     latest_usage: Option<Tokens>,
     refused: bool,
     refusal_reason: Option<String>,
-    text: String,
-    /// The bytes that `text` has lost at its start.
-    lost: usize,
+    words: Words,
     progress: String,
     commands: Vec<AgentCommand>,
     commands_seen: bool,
@@ -95,15 +90,7 @@ impl AgyDriver {
         ensure!(init["protocolVersion"] == 1, "unsupported Antigravity ACP version");
 
         // Agy keeps the user's configured servers. Add the role server in this ACP session.
-        let crew = &servers.stdio(role)[role.server()];
-        let env: Vec<_> = crew["env"].as_object().into_iter().flatten()
-            .map(|(name, value)| json!({"name":name, "value":value})).collect();
-        let mut params = json!({
-            "cwd":role.cwd, "mcpServers":[{
-                "name":role.server(), "command":crew["command"], "args":crew["args"], "env":env,
-            }],
-        });
-        if !role.in_crew() { params["mcpServers"] = json!([]); }
+        let mut params = json!({"cwd":role.cwd, "mcpServers":acp::servers(&servers, role)});
         let (opened, session) = if let Some(id) = role.resume {
             ensure!(init["agentCapabilities"]["loadSession"] == true, "Antigravity cannot load a session");
             params["sessionId"] = json!(id);
@@ -134,7 +121,7 @@ impl AgyDriver {
             rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
             preamble: role.prompt.into(),
             active: None, before: None, broke: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
-            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), makes_room: false, paths: paths.clone(), permissions: BTreeMap::new(),
+            words: Words::default(), progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), makes_room: false, paths: paths.clone(), permissions: BTreeMap::new(),
             seen_requests: BTreeSet::new(), children: BTreeMap::new(), working: BTreeSet::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
             access: role.def.access, wants_auto: wants_auto(role.mode, role.def.access), in_auto: false, no_auto: None,
@@ -286,15 +273,6 @@ impl AgyDriver {
         apply_option(&mut self.rpc, &self.session, &mut Value::Null, "mode", value)
     }
 
-    /// The text since the last tool, or its end with a word about the rest.
-    fn take_text(&mut self) -> String {
-        let text = std::mem::take(&mut self.text);
-        match std::mem::take(&mut self.lost) {
-            0 => text,
-            lost => format!("[frag left out the first {lost} bytes of this answer]\n{text}"),
-        }
-    }
-
     /// The subagent whose tool this is. `works`: the tool runs, it is not told again how one ended.
     fn child_name(&mut self, tool_id: &str, works: bool) -> Option<String> {
         let (id, _) = tool_id.split_once(":call_")?;
@@ -323,10 +301,7 @@ impl AgyDriver {
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") if self.active.is_some() => {
                 if let Some(text) = update["content"]["text"].as_str() {
-                    self.text.push_str(text);
-                    let excess = self.text.ceil_char_boundary(self.text.len().saturating_sub(MAX_TEXT));
-                    self.text.drain(..excess);
-                    self.lost += excess;
+                    self.words.push(text);
                     self.events.push_back(DriverEvent::TextDelta(text.into()));
                 }
             }
@@ -386,7 +361,7 @@ impl AgyDriver {
             }
         }
         if !self.tools.contains_key(id) {
-            if self.active.is_some() && !self.text.trim().is_empty() { self.progress = self.take_text(); }
+            if self.active.is_some() && !self.words.is_blank() { self.progress = self.words.take(); }
             let name = match tool_kind(update, &self.cwd) {
                 OwnedKind::Tool { server, name } => mcp_tool(&server, &name),
                 _ => name.to_owned(),
@@ -488,7 +463,7 @@ impl AgyDriver {
         } else if let Some(error) = error.as_deref() {
             self.events.push_back(DriverEvent::ProtocolError(clipped_tail(error).into()));
         }
-        let text = self.take_text();
+        let text = self.words.take();
         let progress = std::mem::take(&mut self.progress);
         let text = if let Some(error) = error.as_deref() { clipped_tail(error).into() }
             else if text.trim().is_empty() { progress }
@@ -564,12 +539,7 @@ impl AgyDriver {
     }
 
     fn request_prompt(&mut self, text: &str, images: &[PathBuf]) -> Result<u64> {
-        let mut prompt = vec![json!({"type":"text","text":text})];
-        for image in images {
-            let (mime, data) = images::data(image)?;
-            prompt.push(json!({"type":"image","mimeType":mime,"data":data}));
-        }
-        self.rpc.request("session/prompt", json!({"sessionId":self.session, "prompt":prompt}))
+        self.rpc.request("session/prompt", json!({"sessionId":self.session, "prompt":blocks(text, images)?}))
     }
 }
 
@@ -744,66 +714,9 @@ fn wants_auto(mode: Mode, access: Access) -> bool { mode == Mode::Auto && access
 /// The roles whose user has heard that Agy has no `auto`. Their processes start anew often.
 static TOLD_NO_AUTO: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 
-fn apply_option(rpc: &mut Rpc, session: &str, config: &mut Value, key: &str, value: &str) -> Result<()> {
-    if !current_option(config, key, value) {
-        let reply = rpc.call("session/set_config_option", json!({
-            "sessionId":session, "configId":key, "value":value,
-        }), CONTROL_TIMEOUT)?;
-        *config = reply["configOptions"].clone();
-        ensure!(current_option(config, key, value), "Antigravity did not apply {key}={value}");
-    }
-    Ok(())
-}
-
-fn current_option(config: &Value, key: &str, value: &str) -> bool {
-    rows(config).any(|row| row["id"] == key && row["currentValue"] == value)
-}
-
-/// A command without the slash some versions write before its name.
-fn bare(name: &str) -> &str { name.strip_prefix('/').unwrap_or(name) }
-
-fn nonempty(value: &Value) -> Option<&str> { value.as_str().filter(|value| !value.is_empty()) }
-
-fn field_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|key| nonempty(&value[*key]))
-}
-
-fn raw_input(tool: &Value) -> &Value {
-    if tool["rawInput"].is_object() { &tool["rawInput"] } else { &tool["args"] }
-}
-
-fn path_fields(tool: &Value) -> BTreeSet<PathBuf> {
-    let input = raw_input(tool);
-    rows(&tool["locations"]).filter_map(|row| nonempty(&row["path"]))
-        .chain(["Path", "path", "FilePath", "TargetFile", "SearchDirectory"].into_iter()
-            .filter_map(|key| nonempty(&input[key])))
-        .map(PathBuf::from).collect()
-}
-
-fn edit_paths(tool: &Value) -> BTreeSet<PathBuf> {
-    let mut paths: BTreeSet<_> = rows(&tool["content"]).filter(|block| block["type"] == "diff")
-        .filter_map(|block| nonempty(&block["path"])).map(PathBuf::from).collect();
-    if matches!(tool["kind"].as_str(), Some("edit" | "move" | "delete")) {
-        paths.extend(path_fields(tool));
-        if let Some(destination) = field_string(raw_input(tool), &["Destination", "destination", "NewPath", "newPath", "To", "to"]) {
-            paths.insert(destination.into());
-        }
-    }
-    paths
-}
-
 fn command_line(tool: &Value) -> Option<&str> {
     if tool["kind"] != "execute" && tool["name"] != "run_command" { return None; }
     field_string(raw_input(tool), &["CommandLine", "commandLine", "command"])
-}
-
-/// Reads often name a file twice: as it was asked for, and where that really lies, as behind a link.
-fn one_file(paths: BTreeSet<PathBuf>, cwd: &Path) -> Option<PathBuf> {
-    let real = |path: &PathBuf| cwd.join(path).canonicalize().ok();
-    let mut all = paths.iter();
-    let first = all.next()?;
-    let same = paths.len() == 1 || real(first).is_some_and(|own| all.all(|path| real(path).as_ref() == Some(&own)));
-    same.then(|| first.clone())
 }
 
 fn tool_kind(tool: &Value, cwd: &Path) -> OwnedKind {
@@ -830,13 +743,6 @@ fn tool_kind(tool: &Value, cwd: &Path) -> OwnedKind {
     }
     OwnedKind::Unknown
 }
-
-fn option(options: &Value, kind: &str) -> Option<String> {
-    rows(options).find(|row| row["kind"] == kind).and_then(|row| nonempty(&row["optionId"]))
-        .filter(|id| id.len() <= 256).map(str::to_owned)
-}
-
-fn cancelled() -> Value { json!({"outcome":{"outcome":"cancelled"}}) }
 
 /// ACP sends cumulative turn usage while working, then repeats the final counters on completion.
 /// Older prompt responses included cache reads in inputTokens. Agy 1.6 lists them separately.

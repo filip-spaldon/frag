@@ -2078,11 +2078,11 @@ impl App {
     }
 
     /// The agents that have a native session of this one, and its crew, as letters.
-    pub(super) fn lives_in(&self, row: &str) -> Vec<ratatui::text::Span<'static>> {
+    pub(super) fn lives_in(&self, row: &str, tight: bool) -> Vec<ratatui::text::Span<'static>> {
         let now = self.crew_names.contains_key(row).then(theme::bold);
         let was = self.turned.contains(row).then(theme::dim);
         let (crew, solo) = if self.solos.contains(row) { (was, now) } else { (now, was) };
-        theme::agent_letters(self.agents.get(row).map_or(&[][..], Vec::as_slice), crew, solo)
+        theme::agent_letters(self.agents.get(row).map_or(&[][..], Vec::as_slice), crew, solo, tight)
     }
 
     /// What the crew of a session does, whatever else runs there.

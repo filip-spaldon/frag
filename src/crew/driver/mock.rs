@@ -204,8 +204,8 @@ impl Driver for MockDriver {
         let (_, then) = self.pending.take().context("mock request disappeared")?;
         if decision == Decision::Allow && no_yes { return Ok(Decided::Refused); }
         if let Decision::Deny { reason } = decision {
-            // A refusal ends Antigravity's turn.
-            if self.agent == AgentKind::Agy {
+            // A refusal ends the turn of Antigravity and Copilot.
+            if matches!(self.agent, AgentKind::Agy | AgentKind::Copilot) {
                 self.steps = [Step::Event(DriverEvent::TurnDone { text: String::new(), refused: true, cut: false })].into();
             }
             self.steps.push_front(Step::Event(DriverEvent::Refused { what: id.clone(), reason }));
@@ -230,7 +230,7 @@ impl Driver for MockDriver {
             world.modes.push((self.caller.role.clone(), decided));
         }
         if self.agent == AgentKind::Agy && self.active && self.agents.world().keeps_mode { return Ok(Applied::Cut); }
-        Ok(match self.agent { AgentKind::Claude => Applied::Now, AgentKind::Codex => Applied::NextTurn, AgentKind::Agy => Applied::Restart })
+        Ok(match self.agent { AgentKind::Claude => Applied::Now, AgentKind::Codex | AgentKind::Copilot => Applied::NextTurn, AgentKind::Agy => Applied::Restart })
     }
 
     fn background(&mut self) -> Result<Vec<BackgroundTask>> {

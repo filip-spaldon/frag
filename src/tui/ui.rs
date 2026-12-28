@@ -461,6 +461,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
     // Keep room for each header's sort arrow, and drop optional columns on narrow screens.
     let min_title = 21;
     let min_folder = 8;
+    let close = w < 70;
     let mut cols: Vec<Option<SortCol>> = [STATE, Some(SortCol::Hidden), Some(SortCol::Agent), Some(SortCol::Folder), Some(SortCol::Prompts), Some(SortCol::Size), Some(SortCol::LastActive)]
         .into_iter()
         .filter(|c| *c != Some(SortCol::Hidden) || hidden)
@@ -469,7 +470,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         // `stop failed`
         STATE => 11,
         Some(SortCol::Hidden) => 16,
-        Some(SortCol::Agent) => 8,
+        Some(SortCol::Agent) => if close { 8 } else { crate::model::AgentKind::ALL.len() * 2 + 2 },
         Some(SortCol::Prompts) => 7,
         Some(SortCol::Size) => 8,
         Some(SortCol::LastActive) => 13,
@@ -568,7 +569,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
                         let reason = theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_string();
                         Cell::from(Span::styled(reason, theme::warn()))
                     }
-                    SortCol::Agent => Cell::from(Line::from(app.lives_in(&s.id))),
+                    SortCol::Agent => Cell::from(Line::from(app.lives_in(&s.id, close))),
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
                     SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),
                     SortCol::Size => Cell::from(Line::from(theme::token_amount(cli::size_tokens(cfg, s))).right_aligned()),
@@ -739,7 +740,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                                 _ if s.stays_here() => Span::styled("not shared here", theme::dim()),
                                 _ => Span::styled("team", theme::ok()),
                             }),
-                            WsCol::Agent => Cell::from(Line::from(app.lives_in(&s.id))),
+                            WsCol::Agent => Cell::from(Line::from(app.lives_in(&s.id, false))),
                             WsCol::LastActive => Cell::from(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)),
                         })
                         .collect();
@@ -1395,7 +1396,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 (k.get(KeyAction::Search).into(), "Search, live: enter opens, tab shows details"),
                 (k.get(KeyAction::Filter).into(), "Filter: all / agent / this folder"),
                 (sort_pair, "Sort by the next column / reverse the order"),
-                ("C X A W S".into(), "Agents of a session: Claude, Codex, Agy, crew, Solo"),
+                ("C X A G W S".into(), "Agents of a session: Claude, Codex, Agy, Copilot, crew, Solo"),
                 (k.get(KeyAction::Usage).into(), "Usage & live quotas for every agent"),
                 (k.get(KeyAction::Workspace).into(), "Switch active workspace (process-local)"),
                 (k.get(KeyAction::Share).into(), "Make a session private or share it / recover after a secret"),

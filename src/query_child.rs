@@ -109,6 +109,35 @@ impl QueryChild {
         }
     }
 
+    /// `send` for a protocol that says the length of each frame before it.
+    pub fn send_framed(&mut self, frame: &Value) -> io::Result<()> {
+        let body = frame.to_string();
+        self.write(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+    }
+
+    pub fn reply_framed(&mut self, end: Instant, matches: impl Fn(&Value) -> bool) -> io::Result<Value> {
+        let end = end.min(self.end);
+        loop {
+            remaining(end)?;
+            let head = self.output.windows(4).position(|four| four == b"\r\n\r\n").map(|at| at + 4);
+            if let Some(head) = head {
+                let length = std::str::from_utf8(&self.output[..head]).ok().into_iter().flat_map(str::lines).filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length")).and_then(|(_, length)| length.trim().parse::<usize>().ok())
+                    .filter(|length| *length <= MAX_STDOUT).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "a frame without a length"))?;
+                if self.output.len() >= head + length {
+                    let frame = serde_json::from_slice(&self.output[head..head + length]);
+                    self.output.drain(..head + length);
+                    if let Ok(frame) = frame && matches(&frame) { return Ok(frame); }
+                    continue;
+                }
+            } else if self.output.len() > STDERR_TAIL {
+                return Err(io::Error::new(ErrorKind::InvalidData, "no frame in the output"));
+            }
+            if self.stdout.is_none() { return Err(io::Error::new(ErrorKind::UnexpectedEof, "query closed its output")); }
+            self.pump(end, &mut &[][..], None)?;
+        }
+    }
+
     fn pump(&mut self, end: Instant, input: &mut &[u8], cancelled: Option<&AtomicBool>) -> io::Result<()> {
         check_cancelled(cancelled)?;
         let left = remaining(end)?;

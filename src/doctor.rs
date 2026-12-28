@@ -60,6 +60,7 @@ pub fn protected_roots(paths: &Paths) -> Vec<PathBuf> {
     let claude = paths.agent_root(AgentKind::Claude);
     let codex = paths.agent_root(AgentKind::Codex);
     let agy = paths.agent_root(AgentKind::Agy);
+    let copilot = paths.agent_root(AgentKind::Copilot);
     let mut v = vec![
         claude.join("settings.json"),
         claude.join("CLAUDE.md"),
@@ -74,6 +75,10 @@ pub fn protected_roots(paths: &Paths) -> Vec<PathBuf> {
         agy.join("GEMINI.md"),
         agy.join("config"),
         agy.join("antigravity-cli/settings.json"),
+        copilot.join("settings.json"),
+        copilot.join("mcp-config.json"),
+        copilot.join("copilot-instructions.md"),
+        copilot.join("skills"),
     ];
     if let Ok(rd) = fs::read_dir(claude.join("projects")) {
         let mut mem: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("memory")).filter(|p| p.exists()).collect();
@@ -168,7 +173,7 @@ fn obsolete_launch_keys(paths: &Paths) -> Option<String> {
     let text = fs::read_to_string(paths.config_dir.join("config.toml")).ok()?;
     let table = toml::from_str::<toml::Table>(&text).ok()?;
     let mut found = Vec::new();
-    for agent in ["claude", "codex", "agy"] {
+    for agent in ["claude", "codex", "agy", "copilot"] {
         if table.get("agents").and_then(|a| a.get(agent)).and_then(|a| a.get("allow_bypass_permissions")).is_some() {
             found.push(format!("[agents.{agent}] allow_bypass_permissions"));
         }

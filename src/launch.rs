@@ -427,10 +427,11 @@ mod tests {
             ("codex usage", crate::usage::codex_usage_command(&cfg.agents.codex.binary)),
             ("agy catalog", crate::adapters::agy::catalog::models_command(&cfg.agents.agy.binary)),
             ("agy usage", crate::usage::agy_usage_command(&cfg.agents.agy.binary)),
+            ("copilot catalog and usage", crate::adapters::copilot::live::query_command(&cfg.agents.copilot.binary)),
         ];
         for (label, cmd) in commands {
             let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
-            for home_var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"] {
+            for home_var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "HOME"] {
                 assert!(!envs.contains_key(std::ffi::OsStr::new(home_var)), "{label} must not touch {home_var}");
             }
         }
@@ -448,7 +449,7 @@ mod tests {
             assert_eq!(envs.get(std::ffi::OsStr::new(key)), Some(&None), "{key} must be removed");
         }
         assert_eq!(envs.get(std::ffi::OsStr::new("KEEP_VAR")), Some(&Some(std::ffi::OsStr::new("ok"))));
-        for home_var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"] {
+        for home_var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "HOME"] {
             assert!(!envs.contains_key(std::ffi::OsStr::new(home_var)), "{home_var} must not be set");
         }
         let out = cmd.output().unwrap();

@@ -174,8 +174,8 @@ impl RoleForm {
         self.def.agent
     }
 
-    /// The fields that can change: the Coordinator always writes and is never lean, and only
-    /// Claude's subagents can be switched off.
+    /// The fields that can change: the Coordinator always writes and is never lean, and not every
+    /// agent can switch its subagents off.
     pub fn fields(&self) -> Vec<Field> {
         use Field::*;
         let lead = self.role == COORDINATOR;
@@ -183,7 +183,7 @@ impl RoleForm {
         if self.btw || self.solo.is_some() { return vec![Agent, Model, Effort]; }
         [Agent, Model, Effort, Access, Run, Subagents, Lean, Job].into_iter().filter(|field| match field {
             Access | Run | Lean => !lead,
-            Subagents => self.def.agent == AgentKind::Claude,
+            Subagents => self.def.agent.can_be_alone(),
             _ => true,
         }).collect()
     }
@@ -291,7 +291,7 @@ impl RoleForm {
                 let agent = step(agents, &def.agent, by);
                 if agent != def.agent {
                     (def.agent, def.model, def.effort) = (agent, String::new(), String::new());
-                    def.subagents |= agent != AgentKind::Claude;
+                    def.subagents |= !agent.can_be_alone();
                     // In Solo the other one comes over as it is, when the two change places.
                     if let Some(solo) = &self.solo {
                         let was = self.original.as_ref().filter(|was| was.agent == agent).or_else(|| solo.roles.get(agent.as_str()));

@@ -128,6 +128,7 @@ fn default_source(agent: AgentKind) -> &'static str {
         AgentKind::Claude => "OAuth API",
         AgentKind::Codex => "app-server RPC",
         AgentKind::Agy => "agy usage",
+        AgentKind::Copilot => "copilot RPC",
     }
 }
 
@@ -137,6 +138,7 @@ pub fn fetch_live(paths: &Paths, cfg: &Config, agent: AgentKind) -> LiveQuota {
             Duration::from_secs(20)),
         AgentKind::Codex => fetch_codex_live(paths, cfg),
         AgentKind::Agy => fetch_agy_live(paths, cfg),
+        AgentKind::Copilot => return fetch_copilot_live(cfg),
     };
     if live.limits.is_empty() { live.status = live.status.map(|why| sign_in(&cfg.agent(agent).binary, agent, why)); }
     live
@@ -154,6 +156,8 @@ fn sign_in(binary: &str, agent: AgentKind, why: String) -> String {
         AgentKind::Claude => ["auth", "status"],
         AgentKind::Codex => ["login", "status"],
         AgentKind::Agy => ["login", "--status"],
+        // It says so together with its quota.
+        AgentKind::Copilot => return why,
     };
     let mut command = Command::new(binary);
     command.args(words);
@@ -173,6 +177,7 @@ fn says_signed_out(agent: AgentKind, said: &str) -> bool {
         AgentKind::Claude => said.split_whitespace().collect::<String>().contains("\"loggedin\":false"),
         AgentKind::Codex => said.contains("not logged in"),
         AgentKind::Agy => said.contains("not signed in"),
+        AgentKind::Copilot => false,
     }
 }
 
@@ -625,6 +630,34 @@ fn parse_codex_rate_limits(result: &Value) -> (Vec<QuotaWindow>, Option<String>,
 }
 
 // ---------- Agy ----------
+
+fn fetch_copilot_live(cfg: &Config) -> LiveQuota {
+    use crate::adapters::copilot::live;
+    let mut out = LiveQuota { source: default_source(AgentKind::Copilot).into(), ..LiveQuota::default() };
+    let asked = tempfile::tempdir().map_err(anyhow::Error::from).and_then(|cwd| live::ask(
+        live::query_command(&cfg.agent(AgentKind::Copilot).binary).current_dir(cwd.path()), "account.getQuota", Instant::now() + Duration::from_secs(18)));
+    match asked {
+        Ok((who, quota)) => {
+            out.account = who["login"].as_str().map(str::to_owned);
+            out.limits = copilot_limits(&quota["quotaSnapshots"]);
+            out.fetched_at_ms = now_ms();
+            if out.limits.is_empty() { out.status = Some("no limits reported".into()); }
+        }
+        Err(error) => out.status = Some(format!("{error:#}").chars().take(120).collect()),
+    }
+    out
+}
+
+/// What the subscription counts for the CLI: requests or credits, each until its reset. Completions belong to editors.
+fn copilot_limits(snapshots: &Value) -> Vec<QuotaWindow> {
+    [("chat", "Chat"), ("premium_interactions", "Premium")].into_iter().filter_map(|(key, label)| {
+        let quota = &snapshots[key];
+        if quota["isUnlimitedEntitlement"] == true || quota["entitlementRequests"].as_f64()? <= 0.0 { return None; }
+        let reset = quota["resetDate"].as_str().and_then(|date| DateTime::parse_from_rfc3339(date).ok().map(|date| date.timestamp_millis())
+            .or_else(|| Some(date.parse::<chrono::NaiveDate>().ok()?.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis())));
+        Some(QuotaWindow { label: label.into(), percent: (1.0 - quota["remainingPercentage"].as_f64()? / 100.0).clamp(0.0, 1.0), resets_at_ms: reset })
+    }).collect()
+}
 
 fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
     let root = paths.agent_root(AgentKind::Agy);

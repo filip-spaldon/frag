@@ -3,6 +3,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod copilot;
 
 use crate::config::Paths;
 use crate::model::{AgentKind, ParseOutput};
@@ -38,6 +39,7 @@ pub(crate) fn role_command(binary: &str, role: &RoleStart<'_>) -> Result<(Comman
             crate::launch::agy_sign_in(&mut command);
             agy::role_command(&mut command);
         }
+        AgentKind::Copilot => copilot::role_command(&mut command, role),
     }
     Ok((command, servers))
 }
@@ -63,6 +65,7 @@ pub fn adapter(kind: AgentKind, paths: &Paths) -> Box<dyn Adapter> {
         AgentKind::Claude => Box::new(claude::ClaudeAdapter::new(root)),
         AgentKind::Codex => Box::new(codex::CodexAdapter::new(root)),
         AgentKind::Agy => Box::new(agy::AgyAdapter::new(root)),
+        AgentKind::Copilot => Box::new(copilot::CopilotAdapter::new(root)),
     }
 }
 
@@ -75,6 +78,7 @@ pub fn own_allow_rules(agent: AgentKind, paths: &Paths) -> Vec<String> {
         AgentKind::Claude => Vec::new(),
         AgentKind::Codex => codex::own_allow_rules(root),
         AgentKind::Agy => agy::own_allow_rules(root),
+        AgentKind::Copilot => copilot::own_allow_rules(root),
     }
 }
 

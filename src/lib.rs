@@ -1,4 +1,4 @@
-//! frag: session hub for AI coding agents (Claude Code, Codex, Antigravity). See SPEC.md.
+//! frag: session hub for AI coding agents (Claude Code, Codex, Antigravity, GitHub Copilot). See SPEC.md.
 
 mod adapters;
 mod cli;

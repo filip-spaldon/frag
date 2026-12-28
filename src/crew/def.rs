@@ -212,14 +212,14 @@ impl CrewDef {
     /// are two agents as long as there are two.
     pub fn built_in_for(on: &[AgentKind]) -> Self {
         use Access::{Read, Tests, Write};
-        use AgentKind::{Agy, Claude, Codex};
+        use AgentKind::{Agy, Claude, Codex, Copilot};
         use RunRule::{AfterChanges, OnRequest};
         let roles = [
-            (COORDINATOR, [Claude, Codex, Agy], Write, OnRequest, ""),
-            ("planner", [Claude, Codex, Agy], Read, OnRequest, "Plans larger work: what to change, in which order, and what could go wrong."),
-            ("executor", [Codex, Claude, Agy], Write, OnRequest, "Implements a change and verifies it."),
-            ("tester", [Claude, Codex, Agy], Tests, AfterChanges, "Runs the checks for the change and reports what failed."),
-            ("reviewer", [Agy, Claude, Codex], Read, AfterChanges, "Reviews the diff for bugs and security problems."),
+            (COORDINATOR, [Claude, Codex, Agy, Copilot], Write, OnRequest, ""),
+            ("planner", [Claude, Codex, Agy, Copilot], Read, OnRequest, "Plans larger work: what to change, in which order, and what could go wrong."),
+            ("executor", [Codex, Claude, Copilot, Agy], Write, OnRequest, "Implements a change and verifies it."),
+            ("tester", [Claude, Codex, Agy, Copilot], Tests, AfterChanges, "Runs the checks for the change and reports what failed."),
+            ("reviewer", [Agy, Copilot, Claude, Codex], Read, AfterChanges, "Reviews the diff for bugs and security problems."),
         ]
         .map(|(name, agents, access, run, job)| {
             let agent = agents.into_iter().find(|agent| on.contains(agent)).unwrap_or(agents[0]);
@@ -381,8 +381,8 @@ impl CrewDef {
             }
             ensure!(role.run != RunRule::AfterChanges || role.access != Access::Write,
                 "role '{name}': after_changes with access 'write' could loop");
-            ensure!(role.subagents || role.agent == AgentKind::Claude,
-                "role '{name}': {} cannot switch its subagents off, only Claude can", role.agent.name());
+            ensure!(role.subagents || role.agent.can_be_alone(),
+                "role '{name}': {} cannot switch its subagents off, only Claude and Copilot can", role.agent.name());
         }
         Ok(())
     }
@@ -512,7 +512,7 @@ job = "Reviews the diff for bugs and security problems."
         toml::from_str(text).unwrap()
     }
 
-    /// Solo of a user with all agents.
+    /// Solo of a user with these three agents.
     pub(crate) fn solo_of_all() -> CrewDef { CrewDef::solo(&config("[frag]\nagents = ['claude', 'codex', 'agy']")).unwrap() }
 
     fn load(text: &str) -> Result<CrewDef> {

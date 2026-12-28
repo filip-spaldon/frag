@@ -151,7 +151,7 @@ pub fn index(full: bool) -> Result<()> {
 }
 
 pub fn import(agent: Option<&str>, all: bool, id: Option<&str>) -> Result<()> {
-    let agent = agent.map(|a| AgentKind::parse(a).with_context(|| format!("unknown agent '{a}' (claude|codex|agy)"))).transpose()?;
+    let agent = agent.map(|a| AgentKind::parse(a).with_context(|| format!("unknown agent '{a}' (claude|codex|agy|copilot)"))).transpose()?;
     let ctx = Ctx::open()?;
     if let Some(id) = id {
         let agent = match agent {
@@ -196,7 +196,7 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, workspace: Option<String>,
     }
     ctx.refresh()?;
     let agent = match agent {
-        Some(a) => Some(AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}' (claude|codex|agy)"))?),
+        Some(a) => Some(AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}' (claude|codex|agy|copilot)"))?),
         None => None,
     };
     let cwd_prefix = cwd.map(|c| match c.strip_prefix('~') {
@@ -409,7 +409,7 @@ pub fn view(dir: &std::path::Path, id: &str, back: Option<&str>) -> Result<()> {
 
 pub fn open(session: Option<String>, agent: String, message: Option<String>, news: bool, private: bool) -> Result<()> {
     use std::io::IsTerminal;
-    let agent = AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}' (claude|codex|agy)"))?;
+    let agent = AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}' (claude|codex|agy|copilot)"))?;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("frag open needs an interactive terminal");
     }
@@ -615,6 +615,7 @@ pub fn watch() -> Result<()> {
         (AgentKind::Claude, ctx.paths.agent_root(AgentKind::Claude).join("projects")),
         (AgentKind::Codex, ctx.paths.agent_root(AgentKind::Codex).join("sessions")),
         (AgentKind::Agy, adapters::agy::conversations(ctx.paths.agent_root(AgentKind::Agy))),
+        (AgentKind::Copilot, adapters::copilot::sessions(ctx.paths.agent_root(AgentKind::Copilot))),
     ];
     let mem_dir = ctx.paths.memory_dir();
     let ep_dir = ctx.paths.effective_episodes_dir(&ctx.cfg);

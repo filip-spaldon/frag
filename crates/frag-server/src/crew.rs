@@ -15,7 +15,7 @@ const STATUS: [&str; 6] = ["idle", "running", "paused", "waiting", "done", "stop
 const CHANGES: [&str; 3] = ["snapshots", "git", "off"];
 const TASK_STATUS: [&str; 7] =
     ["pending", "running", "testing", "reviewing", "accepted", "blocked", "skipped"];
-const AGENTS: [&str; 3] = ["claude", "codex", "agy"];
+const AGENTS: [&str; 4] = ["claude", "codex", "agy", "copilot"];
 
 /// The error text for a failed check; the API turns it into a 422.
 pub type CrewError = String;

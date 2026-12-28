@@ -120,8 +120,8 @@ impl Runner {
         }
         match event {
             DriverEvent::BackgroundChanged => return Ok(()),
-            // Claude and Codex give whole parts, Antigravity pieces of words.
-            DriverEvent::Thinking(text) => if let whole = self.agent(role) != AgentKind::Agy && let Some(turn) = &mut self.live(role).turn {
+            // Claude and Codex give whole parts, the other two pieces of words.
+            DriverEvent::Thinking(text) => if let whole = matches!(self.agent(role), AgentKind::Claude | AgentKind::Codex) && let Some(turn) = &mut self.live(role).turn {
                 if whole && !turn.thought.is_empty() && !text.trim().is_empty() { turn.thought.push_str("\n\n"); }
                 if turn.thought.len() < THOUGHT { turn.thought.push_str(&text); }
             },
@@ -408,7 +408,7 @@ impl Runner {
             if ok == Some(false) && !runs { self.leave_open(role, job, id, format!("background task '{line}' failed"))?; }
         }
         let Some(task) = self.live(role).tasks.remove(id) else { return Ok(()) };
-        if self.agent(role) == AgentKind::Claude && ok.is_some() {
+        if matches!(self.agent(role), AgentKind::Claude | AgentKind::Copilot) && ok.is_some() {
             let name = task_name(role, id);
             let awaited = self.flow.waits().into_iter().find(|(_, waits)| *waits == name);
             let until = (self.clock)() + OWN_TURN;
@@ -416,7 +416,7 @@ impl Runner {
             if live.turn.is_none() {
                 live.task_wakeup = Some(awaited.map_or(TaskWakeup::Notice, |(job, _)| TaskWakeup::Awaited { job, until }));
             } else if role == COORDINATOR {
-                // Claude can begin another turn for it when this one has ended.
+                // The agent can begin another turn for it when this one has ended.
                 live.task_wakeup = Some(TaskWakeup::Notice);
             }
         }
@@ -434,7 +434,7 @@ impl Runner {
         if says_something(&progress) { self.event(Entry::new(Kind::Said, &progress).role(role).job(job).parent(id))?; }
         let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
         let whole = !turn.cut && turn.limit.is_none() && turn.crew_calls.is_empty();
-        // Antigravity ends at a refusal; the reason goes with its next message.
+        // Antigravity and Copilot end at a refusal; the reason goes with their next message.
         if refused && whole && turn.item != Some(Item::Own) && turn.refusals < REFUSALS && !stopped {
             turn.refusals += 1;
             let text = noise::crew_note("Go on without what was refused. If that is not possible, end and say what you could not do.");

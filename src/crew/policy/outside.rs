@@ -154,7 +154,7 @@ fn named(path: &str) -> bool {
     if !path.contains(['.', '_']) && !(path.contains('/') && path.len() > 16) { return false; }
     let path = path.to_ascii_lowercase();
     let parts = || path.split('/').filter(|part| !matches!(*part, "" | "."));
-    let own = |part: &str| NAMES.contains(&part) || [".claude.json", ".claude-", ".codex-"].iter().any(|start| part.starts_with(start)) && !part.ends_with("-plugin");
+    let own = |part: &str| NAMES.contains(&part) || [".claude.json", ".claude-", ".codex-", ".copilot-"].iter().any(|start| part.starts_with(start)) && !part.ends_with("-plugin");
     let joined = format!("/{}/", parts().collect::<Vec<_>>().join("/"));
     parts().any(own) || guarded(Path::new(&path)) || PAIRS.iter().any(|pair| joined.contains(&format!("/{pair}/")))
 }
@@ -1276,6 +1276,7 @@ impl Shell<'_> {
             "UID" | "EUID" => own(&user()),
             "CLAUDE_CONFIG_DIR" => own("~/.claude"),
             "CODEX_HOME" => own("~/.codex"),
+            "COPILOT_HOME" => own("~/.copilot"),
             "GNUPGHOME" => own("~/.gnupg"),
             "ZDOTDIR" | "BASH_ENV" => own("~/.zshrc"),
             "USER" | "LOGNAME" => own(&self.outside.home.file_name().unwrap_or_default().to_string_lossy()),

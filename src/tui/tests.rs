@@ -2546,7 +2546,7 @@ fn to_field(app: &mut App, field: super::open_dialog::Focus) {
 /// Chooses who opens it, as a user does.
 fn open_in(app: &mut App, who: &str) {
     to_field(app, super::open_dialog::Focus::Agent);
-    for _ in 0..5 {
+    for _ in 0..6 {
         if opener(app) == who { return; }
         app.on_key(code(KeyCode::Right));
     }
@@ -4005,9 +4005,11 @@ fn dialog_shows_continue_new_and_news() {
     f.app.on_key(code(KeyCode::Enter));
     for (w, h) in [(120, 30), (60, 16)] {
         let out = render(&mut f.app, w, h);
-        for text in ["Open \"login flow\"", "master", "▌ Open in", "Claude•", "Codex ", "Agy•", "continue · 2 turns · ", "Message   optional, just type", "enter", "esc"] {
+        for text in ["Open \"login flow\"", "master", "▌ Open in", "Claude•", "continue · 2 turns · ", "Message   optional, just type", "enter", "esc"] {
             assert!(out.contains(text), "{w}x{h} misses {text}:\n{out}");
         }
+        // All of them have no room in the small one, which shows the chosen one alone.
+        if w > 60 { for text in ["Codex ", "Agy•", "Copilot "] { assert!(out.contains(text), "{w}x{h} misses {text}:\n{out}"); } }
         assert!(!out.contains("gets what") && !out.contains("Changes"), "Claude worked last: {out}");
     }
     open_in(&mut f.app, "Codex");
@@ -4799,7 +4801,7 @@ fn list_has_one_row_per_session() {
     assert!(rows[0].contains(" C   A   ") && !rows[0].contains("Claude"), "{out}");
     // A narrow list keeps the title and the letters.
     let out = render(&mut f.app, 50, 14);
-    assert!(out.lines().any(|l| l.contains("login flow") && l.contains(" C   A   ")), "{out}");
+    assert!(out.lines().any(|l| l.contains("login flow") && l.contains(" C A   ")), "{out}");
 }
 
 #[test]
@@ -5417,11 +5419,11 @@ fn sessions_a_crew_made_are_no_agents_own() {
         f.app.reload();
         let list = render(&mut f.app, 120, 30);
         let row = list.lines().find(|line| line.contains("build it")).unwrap();
-        assert!(row.contains("A W") && !row.contains('C'), "{noted}: {list}");
+        assert!(row.contains("A   W") && !row.contains('C'), "{noted}: {list}");
         f.app.on_key(code(KeyCode::Enter));
         for (w, h) in [(120, 30), (60, 16)] {
             let out = render(&mut f.app, w, h);
-            assert!(out.contains("Claude  ") && out.contains("Agy•") && out.contains("Crew•"), "{noted} {w}x{h}: {out}");
+            assert!(if w > 60 { out.contains("Claude  ") && out.contains("Agy•") && out.contains("Crew•") } else { out.contains("Crew•") }, "{noted} {w}x{h}: {out}");
         }
         f.app.on_key(code(KeyCode::Esc));
     }
@@ -5440,7 +5442,7 @@ fn enter_on_a_crew_asks_unless_it_is_busy() {
     let (mut f, sid, folder) = crewed();
     let list = render(&mut f.app, 120, 30);
     let row = list.lines().find(|line| line.contains("build it")).unwrap().to_owned();
-    assert!(row.contains("       W ") && !row.contains("Crew"), "{list}");
+    assert!(row.contains("         W ") && !row.contains("Crew"), "{list}");
     for host in [false, true] {
         // As its process does, which lives on while the crew rests.
         let _held = host.then(|| crate::launch::ActiveSessionLock::try_acquire(&f.app.ctx.paths, &sid).unwrap());

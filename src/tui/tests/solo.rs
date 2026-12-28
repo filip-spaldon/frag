@@ -127,7 +127,7 @@ fn agents(def: &CrewDef) -> Vec<AgentKind> { std::iter::once(def.roles[COORDINAT
 
 #[test]
 fn the_dialog_offers_solo_with_an_agent_that_can_call_the_others() {
-    use AgentKind::{Agy, Claude, Codex};
+    use AgentKind::{Agy, Claude, Codex, Copilot};
     let (mut f, _, folder) = login_flow();
     f.app.cwd = folder.to_string_lossy().into_owned();
     f.app.ctx.cfg.frag.agents = AgentKind::ALL.map(|agent| agent.as_str().to_owned()).to_vec();
@@ -136,12 +136,12 @@ fn the_dialog_offers_solo_with_an_agent_that_can_call_the_others() {
     let out = render(&mut f.app, 120, 30);
     let line = |out: &str, label: &str| out.lines().find(|line| line.contains(label)).unwrap_or_else(|| panic!("no {label}: {out}")).to_string();
     assert!(line(&out, "Open in").find("Agy") < line(&out, "Open in").find("Solo") && line(&out, "Open in").find("Solo") < line(&out, "Open in").find("Crew"), "{out}");
-    assert!(["Agent     Claude", "can call Codex and Agy", "Mode      ask", "new session", "Message"].iter().all(|text| out.contains(text)) && !out.contains("Preset"), "{out}");
-    assert_eq!(agents(solo_def(&f.app)), [Claude, Codex, Agy]);
+    assert!(["Agent     Claude", "can call Codex, Agy and Copilot", "Mode      ask", "new session", "Message"].iter().all(|text| out.contains(text)) && !out.contains("Preset"), "{out}");
+    assert_eq!(agents(solo_def(&f.app)), [Claude, Codex, Agy, Copilot]);
     to_field(&mut f.app, Focus::Lead);
     f.app.on_key(code(KeyCode::Right));
-    assert_eq!(agents(solo_def(&f.app)), [Codex, Claude, Agy]);
-    assert!(render(&mut f.app, 120, 30).contains("can call Claude and Agy"));
+    assert_eq!(agents(solo_def(&f.app)), [Codex, Claude, Agy, Copilot]);
+    assert!(render(&mut f.app, 120, 30).contains("can call Claude, Agy and Copilot"));
     for (w, h) in SIZES {
         let out = render(&mut f.app, w, h);
         assert!(out.contains("Solo") && out.contains("Message"), "{w}x{h}: {out}");
@@ -150,7 +150,7 @@ fn the_dialog_offers_solo_with_an_agent_that_can_call_the_others() {
     type_str(&mut f.app, "go");
     f.app.on_key(code(KeyCode::Enter));
     let Some(Pending::NewCrew(new)) = &f.app.pending else { panic!("nothing starts: {}", render(&mut f.app, 120, 30)) };
-    assert!(new.name == SOLO && new.session.is_none() && new.solo.as_ref().is_some_and(|def| def.solo && agents(def) == [Codex, Claude, Agy]), "{:?}", new.solo);
+    assert!(new.name == SOLO && new.session.is_none() && new.solo.as_ref().is_some_and(|def| def.solo && agents(def) == [Codex, Claude, Agy, Copilot]), "{:?}", new.solo);
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn the_list_marks_solo_and_crews_turned_off_leave_it_running() {
     assert!(out.contains("crews are off") && !out.contains("stop 1"), "{out}");
     assert!(crate::host::crew::find(f.app.hosts.as_ref().unwrap(), &sid).is_some());
     let help = { f.app.on_key(code(KeyCode::Esc)); f.app.on_key(ch('?')); render(&mut f.app, 120, 50) };
-    assert!(help.contains("C X A W S") && help.contains("crew, Solo"), "{help}");
+    assert!(help.contains("C X A G W S") && help.contains("crew, Solo"), "{help}");
 }
 
 fn solo_settings(app: &mut App) {
@@ -492,7 +492,7 @@ fn a_session_shows_that_it_was_a_crew_and_solo() {
     };
     let letters = |s: &mut Solo| {
         s.f.app.poll_running();
-        s.f.app.lives_in(&s.sid).iter().map(|span| span.content.to_string()).collect::<String>().trim().to_owned()
+        s.f.app.lives_in(&s.sid, false).iter().map(|span| span.content.to_string()).collect::<String>().trim().to_owned()
     };
     assert_eq!(letters(&mut s), "S");
     s.runner.conn.execute("UPDATE crews SET name='default',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&CrewDef::built_in()).unwrap(), &s.sid]).unwrap();

@@ -24,7 +24,7 @@ const PRINTS: &[&str] = &[
 ];
 /// Folders and files with logins below the home folder.
 const LOGINS: &[&str] = &[
-    ".ssh", ".aws", ".gnupg", ".kube", ".password-store", ".netrc", ".claude.json", ".claude/.credentials.json", ".codex/auth.json", ".gemini/oauth_creds.json", ".config/gh", ".config/rclone",
+    ".ssh", ".aws", ".gnupg", ".kube", ".password-store", ".netrc", ".claude.json", ".claude/.credentials.json", ".codex/auth.json", ".gemini/oauth_creds.json", ".copilot/config.json", ".config/gh", ".config/rclone",
     ".config/frag/mcp.local.toml", ".config/frag/workspaces.local.toml", ".local/share/keyrings", ".zsh_history", ".bash_history", ".mozilla", ".config/chromium", ".config/google-chrome",
     ".docker/config.json", ".azure", ".config/gcloud", ".terraform.d/credentials.tfrc.json", ".config/github-copilot", ".local/share/fish/fish_history",
 ];

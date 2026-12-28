@@ -150,25 +150,27 @@ fn assemble(paths: &Paths, session: Option<String>, agent: AgentKind, cwd: PathB
         (Some(line), Some(message)) => Some(format!("{line}\n\n{message}")),
         (None, message) => message.map(str::to_string),
         // Without a message only a new Claude or Codex session takes it, as a start option.
-        (Some(_), None) if matches!(kind, OpenKind::New { .. }) && agent != AgentKind::Agy => None,
+        (Some(_), None) if matches!(kind, OpenKind::New { .. }) && matches!(agent, AgentKind::Claude | AgentKind::Codex) => None,
         (Some(_), None) => bail!(NEEDS_MESSAGE),
     };
 
     let mut args: Vec<OsString> = Vec::new();
     match (&kind, agent) {
-        (OpenKind::New { .. }, AgentKind::Claude) => args.extend(["--session-id".into(), uuid::Uuid::new_v4().to_string().into()]),
+        (OpenKind::New { .. }, AgentKind::Claude | AgentKind::Copilot) => args.extend(["--session-id".into(), uuid::Uuid::new_v4().to_string().into()]),
         (OpenKind::New { .. }, _) => {}
         (OpenKind::Continue { native_id, .. }, _) => {
             let resume = match agent {
                 AgentKind::Claude => "--resume",
                 AgentKind::Codex => "resume",
                 AgentKind::Agy => "--conversation",
+                AgentKind::Copilot => "--session-id",
             };
             args.extend([resume.into(), native_id.into()]);
         }
     }
     match (text, line) {
         (Some(text), _) if agent == AgentKind::Agy => args.push(format!("--prompt-interactive={text}").into()),
+        (Some(text), _) if agent == AgentKind::Copilot => args.push(format!("--interactive={text}").into()),
         (Some(text), _) => args.extend(["--".into(), text.into()]),
         (None, Some(line)) if agent == AgentKind::Claude => args.extend(["--append-system-prompt".into(), line.into()]),
         (None, Some(line)) => {
@@ -209,14 +211,14 @@ impl OpenPlan {
     pub(crate) fn native_id(&self) -> Option<&str> {
         match &self.kind {
             OpenKind::Continue { native_id, .. } => Some(native_id),
-            OpenKind::New { .. } if self.agent == AgentKind::Claude => self.args.get(1).and_then(|id| id.to_str()),
+            OpenKind::New { .. } if matches!(self.agent, AgentKind::Claude | AgentKind::Copilot) => self.args.get(1).and_then(|id| id.to_str()),
             OpenKind::New { .. } => None,
         }
     }
 
     /// Whether the agent gets a first message, as `assemble` puts it into the arguments.
     fn has_message(&self) -> bool {
-        self.args.iter().filter_map(|arg| arg.to_str()).any(|arg| arg == "--" || arg.starts_with("--prompt-interactive="))
+        self.args.iter().filter_map(|arg| arg.to_str()).any(|arg| arg == "--" || ["--prompt-interactive=", "--interactive="].iter().any(|option| arg.starts_with(option)))
     }
 }
 
@@ -621,7 +623,7 @@ mod tests {
 
     #[test]
     fn argument_table() {
-        use AgentKind::{Agy, Claude, Codex};
+        use AgentKind::{Agy, Claude, Codex, Copilot};
         let fx = Fx::new();
         // With neither a handoff nor news: a new session without history, and a plain continue.
         for (agent, message, expected) in [
@@ -631,17 +633,19 @@ mod tests {
             (Codex, None, vec![]),
             (Agy, Some("fix it"), vec!["--prompt-interactive=fix it"]),
             (Agy, None, vec![]),
+            (Copilot, Some("fix it"), vec!["--interactive=fix it"]),
+            (Copilot, None, vec![]),
         ] {
             let p = fx.plan(None, agent, message, true).unwrap();
             assert_eq!((p.kind.clone(), p.link.clone(), p.session.clone()), (OpenKind::New { handoff: false }, None, None));
             let mut got = args(&p);
-            if agent == Claude {
+            if matches!(agent, Claude | Copilot) {
                 assert_eq!(got[..2], ["--session-id".to_string(), chosen(&p)]);
                 got.drain(..2);
             }
             assert_eq!(got, strings(&expected), "{agent} {message:?}");
         }
-        for (agent, resume) in [(Claude, vec!["--resume", OLD]), (Codex, vec!["resume", OLD]), (Agy, vec!["--conversation", OLD])] {
+        for (agent, resume) in [(Claude, vec!["--resume", OLD]), (Codex, vec!["resume", OLD]), (Agy, vec!["--conversation", OLD]), (Copilot, vec!["--session-id", OLD])] {
             let fx = Fx::new();
             let sid = fx.native(None, agent, OLD, 10);
             for message in [Some("fix it"), None] {
@@ -652,6 +656,7 @@ mod tests {
                 let mut expected = strings(&resume);
                 match message {
                     Some(m) if agent == Agy => expected.push(format!("--prompt-interactive={m}")),
+                    Some(m) if agent == Copilot => expected.push(format!("--interactive={m}")),
                     Some(m) => expected.extend(strings(&["--", m])),
                     None => {}
                 }
@@ -665,6 +670,8 @@ mod tests {
             let mut expected = strings(&resume);
             if agent == Agy {
                 expected.push(format!("--prompt-interactive={text}"));
+            } else if agent == Copilot {
+                expected.push(format!("--interactive={text}"));
             } else {
                 expected.extend(strings(&["--", &text]));
             }
@@ -675,7 +682,7 @@ mod tests {
             assert_eq!((args(&p), p.link), (strings(&resume), None), "news can be left out");
         }
         // A handoff to a new session, with and without a message.
-        for agent in [Claude, Codex, Agy] {
+        for agent in AgentKind::ALL {
             let fx = Fx::new();
             let sid = fx.native(None, if agent == Claude { Codex } else { Claude }, OLD, 10);
             let p = fx.plan(Some(&sid), agent, Some("fix it"), true).unwrap();
@@ -685,6 +692,7 @@ mod tests {
                 Claude => assert_eq!(args(&p), strings(&["--session-id", &chosen(&p), "--", &text])),
                 Codex => assert_eq!(args(&p), strings(&["--", &text])),
                 Agy => assert_eq!(args(&p), [format!("--prompt-interactive={text}")]),
+                Copilot => assert_eq!(args(&p), ["--session-id".to_string(), chosen(&p), format!("--interactive={text}")]),
             }
             let alone = fx.plan(Some(&sid), agent, None, true);
             match agent {
@@ -696,7 +704,7 @@ mod tests {
                     let p = alone.unwrap();
                     assert_eq!(args(&p), ["-c".to_string(), format!("developer_instructions={}", toml::Value::from(line(&p)))]);
                 }
-                Agy => assert_eq!(alone.unwrap_err().to_string(), NEEDS_MESSAGE),
+                Agy | Copilot => assert_eq!(alone.unwrap_err().to_string(), NEEDS_MESSAGE),
             }
             assert_eq!(fx.links(), 0, "a plan stores nothing");
         }
@@ -715,6 +723,8 @@ mod tests {
                 assert_eq!(holding, [got.len() - 1], "{got:?}");
                 if agent == AgentKind::Agy {
                     assert!(got[got.len() - 1].starts_with("--prompt-interactive="), "{got:?}");
+                } else if agent == AgentKind::Copilot {
+                    assert!(got[got.len() - 1].starts_with("--interactive="), "{got:?}");
                 } else {
                     assert_eq!(got[got.len() - 2], "--", "{got:?}");
                 }

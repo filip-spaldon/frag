@@ -19,8 +19,8 @@ const ASK: Duration = Duration::from_secs(5);
 const APPEARS: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 3000 });
 /// A terminal gets the environment of the login shell. What frag was started with goes along, as far as it says
 /// where frag and the agents keep their things.
-const CARRIED: [&str; 9] = ["HOME", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
-    "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+const CARRIED: [&str; 10] = ["HOME", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME"];
 
 #[derive(Clone, Debug)]
 pub struct HerdrApp {

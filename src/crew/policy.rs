@@ -132,7 +132,7 @@ pub enum Verdict {
 }
 
 /// Programs that run a command as root.
-const ROOT: &[&str] = &["sudo", "pkexec", "doas", "su", "run0"];
+pub(crate) const ROOT: &[&str] = &["sudo", "pkexec", "doas", "su", "run0"];
 pub const NO_ROOT: &str = "frag never runs a command as root. Do not try another way: write the exact command and what it is for into your result, and the user will run it";
 pub const NO_WATCH: &str = "frag cannot see what this tool runs later. Use a plain command, and wait for it";
 const NO_SUBAGENTS: &str = "subagents are disabled here";
@@ -477,8 +477,16 @@ pub fn resolve(base: &Path, path: &Path) -> Option<PathBuf> {
 /// Whether a path in the project is git's own, or configuration that makes an agent run programs. Each
 /// edit of it is a question.
 pub(super) fn guarded(path: &Path) -> bool {
-    let names = [".git", ".claude", ".codex", ".gemini", ".agents", ".mcp.json"];
+    let names = [".git", ".claude", ".codex", ".gemini", ".copilot", ".agents", ".mcp.json"];
+    // Copilot keeps its settings and hooks of a project beside the workflows of GitHub.
+    let copilot = [".github/copilot", ".github/hooks"].map(Path::new);
     path.components().any(|part| names.iter().any(|name| part.as_os_str().eq_ignore_ascii_case(name)))
+        || path.ancestors().any(|above| copilot.iter().any(|place| ends_with(above, place)))
+}
+
+fn ends_with(path: &Path, end: &Path) -> bool {
+    let mut parts = path.components().rev();
+    end.components().rev().all(|part| parts.next().is_some_and(|own| own.as_os_str().eq_ignore_ascii_case(part.as_os_str())))
 }
 
 /// Whether `path` is `place` or lies in it. Some file systems ignore case.
@@ -502,7 +510,7 @@ fn in_skill(request: &Request, path: &Path) -> bool {
             let own = folder.parent() == Some(&skills);
             let theirs = folder.parent().is_some_and(|parent| named(parent, &["skills"]));
             let open = |place: &PathBuf| !below(place, folder) && (!below(folder, place)
-                || own && (place == agents || *place == home) || theirs && named(place, &[".claude", ".codex", ".gemini"]));
+                || own && (place == agents || *place == home) || theirs && named(place, &[".claude", ".codex", ".gemini", ".copilot"]));
             folder.join("SKILL.md").is_file() && !below(&skills, folder) && request.closed.iter().all(open)
         };
         let entries = fs::read_dir(&skills).into_iter().flatten().flatten();
@@ -4150,7 +4158,7 @@ mod tests {
             assert_eq!(kinds(&home.join(path)), [Class::Protected; 2], "{path}");
         }
         // Files of the project that steer an agent or git may be read, but not changed.
-        for path in [".mcp.json", ".claude/settings.json", ".codex/config.toml", ".gemini/settings.json", ".agents/x.md", ".git/hooks/pre-commit", "test/.claude/x"] {
+        for path in [".mcp.json", ".claude/settings.json", ".codex/config.toml", ".gemini/settings.json", ".copilot/config.json", ".github/copilot/settings.json", "sub/.GitHub/hooks/run.json", ".agents/x.md", ".git/hooks/pre-commit", "test/.claude/x"] {
             assert_eq!(kinds(&app.join(path))[1], Class::Protected, "{path}");
             assert_eq!(class(&format!("cp x {path}; ls ~/Work")), Class::Protected, "{path}");
         }

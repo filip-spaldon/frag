@@ -125,6 +125,7 @@ fn server_entry(paths: &Paths, agent: AgentKind) -> (PathBuf, Format, [&'static 
         AgentKind::Claude => (paths.claude_json(), Format::Json, ["mcpServers", "frag"]),
         AgentKind::Codex => (root.join("config.toml"), Format::Toml, ["mcp_servers", "frag"]),
         AgentKind::Agy => (root.join("config/mcp_config.json"), Format::Json, ["mcpServers", "frag"]),
+        AgentKind::Copilot => (root.join("mcp-config.json"), Format::Json, ["mcpServers", "frag"]),
     }
 }
 
@@ -137,6 +138,7 @@ fn targets(paths: &Paths, agent: AgentKind) -> Result<Vec<Target>> {
     let entry = match agent {
         AgentKind::Claude => json!({"type": "stdio", "command": exe, "args": ["mcp"], "env": {}}),
         AgentKind::Codex | AgentKind::Agy => json!({"command": exe, "args": ["mcp"]}),
+        AgentKind::Copilot => json!({"type": "local", "command": exe, "args": ["mcp"], "tools": ["*"]}),
     };
     let server = key(&at, entry, move |v| serves(v) && (v["command"] == "frag" || v["command"] == exe.as_str()));
     let allow = |rule: fn(&str) -> String| {
@@ -168,6 +170,8 @@ fn targets(paths: &Paths, agent: AgentKind) -> Result<Vec<Target>> {
             why: "frag's MCP server; the shared memory instead of Codex's own",
             wants: vec![server, key(&["features", "memories"], json!(false), exact(json!(false)))],
         }],
+        // It reads the shared skills by itself, and keeps what may run without a question for each folder.
+        AgentKind::Copilot => vec![Target { path: file, format, why: "frag's MCP server", wants: vec![server] }],
         AgentKind::Agy => {
             let (skills, same) = folder(SKILLS);
             vec![
@@ -211,7 +215,7 @@ pub fn registered(paths: &Paths, agent: AgentKind) -> bool {
     registered_program(paths, agent).is_some()
 }
 
-/// The shared skills Claude needs links for; Codex and Agy read the folder themselves.
+/// The shared skills Claude needs links for; the other agents read the folder themselves.
 fn skill_links(paths: &Paths) -> Result<Vec<(PathBuf, PathBuf)>> {
     let shared = paths.home.join(SKILLS);
     let mut found = Vec::new();
@@ -720,6 +724,7 @@ pub fn notes(paths: &Paths, agents: &[AgentKind]) -> Vec<String> {
         let files: Vec<PathBuf> = match agent {
             AgentKind::Claude => &["CLAUDE.md"][..],
             AgentKind::Codex => &["AGENTS.md"],
+            AgentKind::Copilot => &["copilot-instructions.md"],
             // Its global folder is `config`; earlier versions read the two names beside it.
             AgentKind::Agy => &["config/AGENTS.md", "config/GEMINI.md", "AGENTS.md", "GEMINI.md"],
         }.iter().map(|file| root.join(file)).collect();

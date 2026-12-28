@@ -25,7 +25,7 @@ pub struct Paths {
     pub generated: PathBuf,
     pub trash: PathBuf,
     /// Asked for once and only when needed: the account helper may take seconds.
-    agent_roots: Arc<[OnceLock<PathBuf>; 3]>,
+    agent_roots: Arc<[OnceLock<PathBuf>; AgentKind::ALL.len()]>,
     /// `CLAUDE_CONFIG_DIR` names the Claude home: Claude then keeps `.claude.json` inside it.
     claude_dir_set: bool,
     /// `PATH`, where the agents' programs are looked for; unset in tests.
@@ -86,7 +86,7 @@ impl Paths {
         config: PathBuf,
         data: PathBuf,
         state: PathBuf,
-        agent_roots: [OnceLock<PathBuf>; 3],
+        agent_roots: [OnceLock<PathBuf>; AgentKind::ALL.len()],
     ) -> Self {
         let config_dir = config.join("frag");
         let data_dir = data.join("frag");
@@ -217,6 +217,7 @@ pub struct AgentsCfg {
     pub claude: AgentCfg,
     pub codex: AgentCfg,
     pub agy: AgentCfg,
+    pub copilot: AgentCfg,
 }
 
 /// `[frag]`: general TUI and enabled-agent configuration.
@@ -226,7 +227,7 @@ pub struct FragCfg {
     pub mouse: bool,
     /// Off: no session can be made as a crew, and none that is a crew goes on as one.
     pub crew: bool,
-    /// Agents frag runs (`claude`, `codex`, `agy`); without the key those that are installed.
+    /// Agents frag runs (`claude`, `codex`, `agy`, `copilot`); without the key those that are installed.
     pub agents: Vec<String>,
 }
 
@@ -760,6 +761,14 @@ impl Default for AgentsCfg {
                 pinned_model: false,
                 pinned_effort: false,
             },
+            copilot: AgentCfg {
+                binary: "copilot".into(),
+                default_model: String::new(),
+                default_effort: String::new(),
+                chars_per_token: 3.5,
+                pinned_model: false,
+                pinned_effort: false,
+            },
         }
     }
 }
@@ -848,6 +857,7 @@ impl Config {
         fill_agent(&mut cfg.agents.codex, &defaults.codex, &table, "codex");
         fill_agent(&mut cfg.agents.claude, &defaults.claude, &table, "claude");
         fill_agent(&mut cfg.agents.agy, &defaults.agy, &table, "agy");
+        fill_agent(&mut cfg.agents.copilot, &defaults.copilot, &table, "copilot");
         if table.get("frag").and_then(|frag| frag.get("agents")).is_none() {
             cfg.find_agents(paths);
         } else {
@@ -858,7 +868,7 @@ impl Config {
     }
 
     /// What to say where a session needs an agent and there is none.
-    pub const NO_AGENT: &str = "no agent is here: install Claude Code, Codex or Antigravity (agy), or name it in [frag] agents of config.toml";
+    pub const NO_AGENT: &str = "no agent is here: install Claude Code, Codex, Antigravity (agy) or GitHub Copilot, or name it in [frag] agents of config.toml";
 
     /// The user's own list can name an agent that is not on this computer.
     fn find_missing(&mut self, paths: &Paths) {
@@ -888,6 +898,7 @@ impl Config {
             AgentKind::Claude => &["-p", "--model", "haiku"],
             AgentKind::Codex => &["exec", "--ephemeral", "--skip-git-repo-check", "-c", "model_reasoning_effort=\"low\""],
             AgentKind::Agy => &["--effort", "low"],
+            AgentKind::Copilot => &["--silent", "--model", "auto"],
         };
         std::iter::once(self.agent(agent).binary.as_str()).chain(words.iter().copied()).map(String::from).collect()
     }
@@ -925,7 +936,7 @@ impl Config {
     /// Model and effort default to the agent's most recent segment (a pick in frag or a
     /// native /model change), unless `config.toml` sets `default_model` / `default_effort`.
     pub fn apply_last_used(&mut self, store: &crate::store::Store, paths: &Paths) {
-        for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+        for kind in AgentKind::ALL {
             let mut choice = store.last_choice(kind).ok().flatten();
             // Codex writes no session file before the first prompt, so a `/model` in a session
             // left without one only survives in its home config.toml (`model`,
@@ -935,7 +946,7 @@ impl Config {
             let native = match kind {
                 AgentKind::Codex => native_codex_choice(paths),
                 AgentKind::Agy => agy_label(paths).map(|(label, ms)| (Some(label), None, ms)),
-                AgentKind::Claude => None,
+                AgentKind::Claude | AgentKind::Copilot => None,
             };
             if let Some(native) = native
                 && choice.as_ref().is_none_or(|c| native.2 > c.2)
@@ -967,6 +978,7 @@ impl Config {
             AgentKind::Claude => &mut self.agents.claude,
             AgentKind::Codex => &mut self.agents.codex,
             AgentKind::Agy => &mut self.agents.agy,
+            AgentKind::Copilot => &mut self.agents.copilot,
         }
     }
 
@@ -989,6 +1001,7 @@ impl Config {
             AgentKind::Claude => &self.agents.claude,
             AgentKind::Codex => &self.agents.codex,
             AgentKind::Agy => &self.agents.agy,
+            AgentKind::Copilot => &self.agents.copilot,
         }
     }
 
@@ -1518,8 +1531,9 @@ mod tests {
         assert_eq!(offered(), []);
         program("claude", 0o755);
         program("agy", 0o755);
+        program("copilot", 0o755);
         program("codex", 0o644);
-        assert_eq!(offered(), [AgentKind::Claude, AgentKind::Agy], "a file that is no program does not count");
+        assert_eq!(offered(), [AgentKind::Claude, AgentKind::Agy, AgentKind::Copilot], "a file that is no program does not count");
         fs::create_dir_all(&paths.config_dir).unwrap();
         let write = |text: String| fs::write(paths.config_dir.join("config.toml"), text).unwrap();
         // A program elsewhere, in a file with the keys of earlier versions.

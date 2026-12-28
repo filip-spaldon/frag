@@ -679,6 +679,7 @@ impl CrewWindow {
                 Some(crate::model::AgentKind::Claude) => "Send to Claude",
                 Some(crate::model::AgentKind::Codex) => "Send to Codex",
                 Some(crate::model::AgentKind::Agy) => "Send to Agy",
+                Some(crate::model::AgentKind::Copilot) => "Send to Copilot",
                 None => "Send",
             }
         };

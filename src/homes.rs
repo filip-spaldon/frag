@@ -17,10 +17,11 @@ pub(crate) fn usable(value: impl AsRef<Path>) -> bool {
 }
 
 /// Pure home resolution: environment wins over Omarchy account, account over default;
-/// an empty or relative value counts as unset; Agy ignores both.
+/// an empty or relative value counts as unset; Agy ignores both and Copilot has no accounts there.
 pub fn resolve(home: &Path, agent: AgentKind, env: Option<&OsStr>, account: Option<&str>) -> PathBuf {
     match agent {
         AgentKind::Agy => home.join(".gemini"),
+        AgentKind::Copilot => env.filter(|v| usable(v)).map_or_else(|| default_root(home, agent), PathBuf::from),
         AgentKind::Claude | AgentKind::Codex => {
             if let Some(value) = env.filter(|v| usable(v)) {
                 return PathBuf::from(value);
@@ -50,7 +51,7 @@ pub(crate) fn ignored_from_env(agent: AgentKind) -> Vec<String> {
     let Some(variable) = env_var(agent) else { return Vec::new() };
     let env = std::env::var_os(variable);
     // As in resolution, the helper is asked only when the variable gives no home.
-    let account = (!env.as_deref().is_some_and(usable))
+    let account = (agent != AgentKind::Copilot && !env.as_deref().is_some_and(usable))
         .then(|| query_account_home(ACCOUNT_HELPER, agent.as_str(), ACCOUNT_TIMEOUT))
         .flatten();
     ignored(agent, env.as_deref(), account.as_deref())
@@ -67,7 +68,7 @@ pub(crate) fn resolve_from_env(home: &Path, agent: AgentKind) -> PathBuf {
         AgentKind::Claude | AgentKind::Codex => {
             query_account_home(ACCOUNT_HELPER, agent.as_str(), ACCOUNT_TIMEOUT)
         }
-        AgentKind::Agy => None,
+        AgentKind::Agy | AgentKind::Copilot => None,
     };
     resolve(home, agent, None, account.as_deref())
 }
@@ -76,6 +77,7 @@ fn env_var(agent: AgentKind) -> Option<&'static str> {
     match agent {
         AgentKind::Claude => Some("CLAUDE_CONFIG_DIR"),
         AgentKind::Codex => Some("CODEX_HOME"),
+        AgentKind::Copilot => Some("COPILOT_HOME"),
         AgentKind::Agy => None,
     }
 }
@@ -84,6 +86,7 @@ fn default_root(home: &Path, agent: AgentKind) -> PathBuf {
     match agent {
         AgentKind::Claude => home.join(".claude"),
         AgentKind::Codex => home.join(".codex"),
+        AgentKind::Copilot => home.join(".copilot"),
         AgentKind::Agy => home.join(".gemini"),
     }
 }
@@ -108,6 +111,7 @@ pub(crate) fn transcripts_in(root: &Path, agent: AgentKind) -> Vec<PathBuf> {
         AgentKind::Claude => vec![root.join("projects")],
         AgentKind::Codex => vec![root.join("sessions"), root.join("archived_sessions")],
         AgentKind::Agy => vec![crate::adapters::agy::conversations(root)],
+        AgentKind::Copilot => vec![crate::adapters::copilot::sessions(root)],
     }
 }
 

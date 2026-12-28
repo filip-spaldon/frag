@@ -75,6 +75,10 @@ pub const CLAUDE_COMMANDS: [&str; 12] = ["claude-api", "code-review", "dataviz",
 /// hears a timer between two turns. frag has its own for all agents.
 pub const AGY_LEFT_OUT: [&str; 2] = ["goal", "schedule"];
 
+/// Of the commands of Copilot, those that work in a crew. The others change its permissions, its session or its settings, or plan
+/// work for later. Its own `plan` would leave the session in a mode that changes nothing; frag has one for all agents.
+pub const COPILOT_COMMANDS: [&str; 5] = ["blame", "chronicle", "research", "rubber-duck", "security-review"];
+
 /// A command in the list for `/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashEntry {
@@ -371,6 +375,13 @@ fn skill_folders(paths: &Paths, agent: AgentKind, cwd: &Path, folder_errors: &mu
             }
             list.push(paths.agent_root(AgentKind::Agy).join("config/skills"));
             list.push(shared);
+            list
+        }
+        AgentKind::Copilot => {
+            let root = paths.agent_root(AgentKind::Copilot);
+            let mut list = vec![cwd.join(".github/skills"), proj_shared, cwd.join(".claude/skills"), root.join("skills")];
+            // With a home elsewhere it leaves the shared ones out.
+            if root == paths.home.join(".copilot") { list.push(shared); }
             list
         }
     };

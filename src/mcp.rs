@@ -99,6 +99,7 @@ fn agent_of_client(name: &str) -> Option<AgentKind> {
         "claude-code" => Some(AgentKind::Claude),
         "codex-mcp-client" => Some(AgentKind::Codex),
         "antigravity-client" => Some(AgentKind::Agy),
+        "copilot-cli" => Some(AgentKind::Copilot),
         _ => None,
     }
 }
@@ -133,7 +134,7 @@ fn tools() -> Value {
         },
         {
             "name": "history_search",
-            "description": "Search earlier sessions of Claude, Codex and Agy: messages, commands, outputs. Use it when the user refers to earlier work, before you search files. Without query it lists sessions, newest first.",
+            "description": "Search earlier sessions of Claude, Codex, Agy and Copilot: messages, commands, outputs. Use it when the user refers to earlier work, before you search files. Without query it lists sessions, newest first.",
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string"},
                 "session": {"type": "string", "description": "Only this session (id or its start). With scope team and no query: prints it"},
@@ -201,7 +202,7 @@ fn tools() -> Value {
                 "workspace": {"type": "string", "description": "personal or a team workspace"},
                 "topics": {"type": "array", "items": {"type": "string"}},
                 "tags": {"type": "array", "items": {"type": "string"}},
-                "agent": {"type": "string", "enum": ["any", "claude", "codex", "agy"], "description": "Only for this agent"},
+                "agent": {"type": "string", "enum": ["any", "claude", "codex", "agy", "copilot"], "description": "Only for this agent"},
                 "pinned": {"type": "boolean", "default": true, "description": "Never fades"},
                 "supersedes": {"type": "array", "items": {"type": "string"}, "description": "Notes this one replaces"},
                 "cwd": {"type": "string", "description": "Project folder, if it is not yours"}
@@ -1196,7 +1197,7 @@ impl Server {
         let agent = match text_arg(args, "agent") {
             Some(raw) => {
                 let lower = raw.to_ascii_lowercase();
-                if !matches!(lower.as_str(), "any" | "claude" | "codex" | "agy") {
+                if !matches!(lower.as_str(), "any" | "claude" | "codex" | "agy" | "copilot") {
                     bail!("invalid agent '{raw}' (expected any, claude, codex, or agy)");
                 }
                 Some(lower)

@@ -91,6 +91,7 @@ pub fn agent(a: AgentKind) -> Style {
         AgentKind::Claude => Color::LightYellow,
         AgentKind::Codex => Color::LightCyan,
         AgentKind::Agy => Color::LightMagenta,
+        AgentKind::Copilot => Color::LightGreen,
     })
 }
 /// The `btw` label of a side question: like a marker, but italic so it stands out without color.
@@ -178,13 +179,13 @@ pub fn agents(chain: &[AgentKind]) -> Vec<Span<'static>> {
     out
 }
 
-/// One letter for each agent a session lives in, each in a place of its own, then `W` for a crew and `S` for Solo: `C X A WS`. Of the
-/// two the one it is now stands out, the one it has been is dim.
-pub fn agent_letters(used: &[AgentKind], crew: Option<Style>, solo: Option<Style>) -> Vec<Span<'static>> {
+/// One letter for each agent a session lives in, each in a place of its own, then `W` for a crew and `S` for Solo: `C X A G WS`. Of the
+/// two the one it is now stands out, the one it has been is dim. `tight` leaves the spaces between the agents out.
+pub fn agent_letters(used: &[AgentKind], crew: Option<Style>, solo: Option<Style>, tight: bool) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     for a in AgentKind::ALL {
         out.push(if used.contains(&a) { Span::styled(a.short().to_string(), agent(a)) } else { Span::raw(" ") });
-        out.push(Span::raw(" "));
+        if !tight || a == *AgentKind::ALL.last().unwrap() { out.push(Span::raw(" ")); }
     }
     for (letter, style) in [("W", crew), ("S", solo)] {
         out.push(style.map_or_else(|| Span::raw(" "), |style| Span::styled(letter, style)));

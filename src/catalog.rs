@@ -43,6 +43,19 @@ pub fn fetch(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelI
             ensure!(!models.is_empty(), "Agy offered no models");
             return Ok(models);
         }
+        AgentKind::Copilot => {
+            use crate::adapters::copilot::live;
+            let (_, answer) = live::ask(live::query_command(binary).current_dir(cwd.path()), "models.list", end)?;
+            let mut models = live::models(&answer);
+            let (model, effort) = live::choice(paths.agent_root(agent));
+            // Without a choice of the user a list with nothing but `auto` says what Copilot takes.
+            let only = models.len() == 1;
+            set_default(&mut models, model.or_else(|| only.then(|| "auto".into())));
+            for model in &mut models {
+                if let Some(effort) = effort.as_ref().filter(|effort| model.efforts.contains(effort)) { model.default_effort = Some(effort.clone()); }
+            }
+            return Ok(models);
+        }
     };
     command.current_dir(cwd.path());
     let mut models = if agent == AgentKind::Claude { claude(&mut command, end) } else { codex(&mut command, end) }?;

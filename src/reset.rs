@@ -798,11 +798,11 @@ impl Guard {
     /// The agents' homes, `~/.agents` and the backup, where they really are, and what links in them lead to: a
     /// skill or the rules of an agent may be a link into frag's old folders.
     fn new(paths: &Paths, backup: Option<&Path>) -> Result<Self> {
-        let mut homes: Vec<PathBuf> = [".agents", ".claude", ".claude.json", ".codex", ".gemini"].map(|name| paths.home.join(name)).into();
+        let mut homes: Vec<PathBuf> = [".agents", ".claude", ".claude.json", ".codex", ".gemini", ".copilot"].map(|name| paths.home.join(name)).into();
         homes.extend(AgentKind::ALL.map(|agent| paths.agent_root(agent).to_path_buf()));
         // The homes of further accounts.
         homes.extend(children(&paths.home)?.into_iter().filter(|path| {
-            path.file_name().and_then(|n| n.to_str()).is_some_and(|n| [".claude-", ".codex-", ".gemini-"].iter().any(|p| n.starts_with(p)))
+            path.file_name().and_then(|n| n.to_str()).is_some_and(|n| [".claude-", ".codex-", ".gemini-", ".copilot-"].iter().any(|p| n.starts_with(p)))
         }));
         // A link to a folder above the home protects all of it as it is; what is in there need not be read.
         let seen: HashSet<Id> = paths.home.canonicalize()?.ancestors().filter_map(|folder| fs::metadata(folder).ok()).map(|m| id(&m)).collect();
@@ -966,7 +966,7 @@ impl Held {
 }
 
 /// The variables that tell an agent where its home is.
-const HOMES: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"];
+const HOMES: [&str; 4] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "HOME"];
 
 /// Refuses when a process has a file of `held` open, works or runs in there or has its home there. Returns those that
 /// the system lets nobody look into.

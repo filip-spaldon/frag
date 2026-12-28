@@ -193,7 +193,7 @@ impl Rows<'_> {
         // In Solo the agent is the name.
         let solo = def.solo && !self.view.has_turned();
         let own = def.roles.get(COORDINATOR).filter(|_| !solo).map_or(0, |role| role.agent.name().width());
-        let widest = if solo { AgentKind::ALL.iter().map(|agent| agent.name().width()).max().unwrap_or(0) } else { COORDINATOR.width() };
+        let widest = if solo { def.roles.values().map(|role| role.agent.name().width()).max().unwrap_or(0) } else { COORDINATOR.width() };
         (names.max(widest), agents.max(own))
     }
 

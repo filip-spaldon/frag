@@ -97,6 +97,7 @@ impl Home {
         home.put(".gemini/antigravity-cli/settings.json", AGY_SETTINGS);
         home.put(".gemini/config/mcp_config.json", "");
         home.put(".gemini/config/skills.json", AGY_SKILLS);
+        home.put(".copilot/settings.json", "{}\n");
         home.put(".agents/AGENTS.md", "# Rules\n");
         home.put(".agents/skills/review/SKILL.md", "---\nname: review\n---\n");
         home.put(".agents/skills/notes.md", "no skill\n");
@@ -310,7 +311,7 @@ fn a_new_frag_path_replaces_the_old_one_and_undo_still_reaches_the_start() {
     let home = Home::new();
     let before = home.kept();
     home.setup();
-    let files = [".claude.json", ".codex/config.toml", ".gemini/config/mcp_config.json", ".local/state/frag/setup.json"];
+    let files = [".claude.json", ".codex/config.toml", ".gemini/config/mcp_config.json", ".copilot/mcp-config.json", ".local/state/frag/setup.json"];
     for rel in files {
         let text = home.text(rel);
         assert!(text.contains(&exe()), "{rel}");
@@ -494,9 +495,10 @@ fn instructions_that_do_not_resolve_to_agents_md_are_reported() {
     std::os::unix::fs::symlink("../.agents/AGENTS.md", home.at(".claude/CLAUDE.md")).unwrap();
     home.put(".codex/AGENTS.md", "# only mine\n");
     let notes = notes(&home.paths, &AgentKind::ALL);
-    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes.len(), 3, "{notes:?}");
     assert!(notes[0].starts_with("Codex") && notes[0].contains("~/.codex/AGENTS.md"), "{notes:?}");
     assert!(notes[1].starts_with("Agy") && notes[1].contains("ln -s ~/.agents/AGENTS.md ~/.gemini/config/AGENTS.md"), "{notes:?}");
+    assert!(notes[2].starts_with("Copilot") && notes[2].contains("ln -s ~/.agents/AGENTS.md ~/.copilot/copilot-instructions.md"), "{notes:?}");
     home.setup();
     assert_eq!(home.text(".codex/AGENTS.md"), "# only mine\n");
     assert!(!home.at(".gemini/config/AGENTS.md").exists());
@@ -709,14 +711,14 @@ fn doctor_says_what_is_set_up() {
     let home = Home::new();
     home.put(".claude/skills/review/SKILL.md", "my own\n");
     let text = report(&home.paths, &AgentKind::ALL).join("\n");
-    assert!(text.starts_with("setup: not in Claude, Codex, Agy\n  run frag setup"), "{text}");
+    assert!(text.starts_with("setup: not in Claude, Codex, Agy, Copilot\n  run frag setup"), "{text}");
     home.setup();
     let text = report(&home.paths, &AgentKind::ALL).join("\n");
-    assert!(text.starts_with("setup: in Claude, Codex, Agy\n"), "{text}");
+    assert!(text.starts_with("setup: in Claude, Codex, Agy, Copilot\n"), "{text}");
     assert!(!text.contains("run frag setup") && text.contains("~/.claude/skills/review is your own"), "{text}");
     home.put(".codex/config.toml", "a = 1\nTOKEN = neighbour-secret\n");
     let text = report(&home.paths, &AgentKind::ALL).join("\n");
-    assert!(text.starts_with("setup: in Claude, Agy · not in Codex\n  frag cannot edit ~/.codex/config.toml: "), "{text}");
+    assert!(text.starts_with("setup: in Claude, Agy, Copilot · not in Codex\n  frag cannot edit ~/.codex/config.toml: "), "{text}");
     assert!(text.contains("at line 2") && !text.contains("neighbour-secret"), "{text}");
 }
 

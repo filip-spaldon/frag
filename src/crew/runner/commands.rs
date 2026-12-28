@@ -115,8 +115,13 @@ impl Runner {
                 // Interrupting the Agy turn stops its commands. The others are known to be stopped when their agents say so.
                 let command = self.command.take();
                 self.after_commit(move |this| {
-                    let left = this.stop_tasks(&others, Instant::now() + STOP_LIMIT);
+                    let mut left = this.stop_tasks(&others, Instant::now() + STOP_LIMIT);
                     this.interrupt()?;
+                    // A task of Copilot ends only with its process, which begins again with the next message.
+                    for role in left.iter().map(|((role, ..), _)| role.clone()).filter(|role| this.agent(role) == AgentKind::Copilot).collect::<BTreeSet<_>>() {
+                        this.close(&role)?;
+                        left.retain(|((of, ..), _)| *of != role);
+                    }
                     this.end_command(command, if left.is_empty() { Ok(()) } else {
                         Err(anyhow!("the {} stopped, but not these background tasks: {}", this.def.whole(), this.still_run(&left)))
                     })

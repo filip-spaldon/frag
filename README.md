@@ -1,7 +1,7 @@
 # frag
 
-A terminal hub for AI coding agents. frag opens **Claude Code**, **Codex** and **Google
-Antigravity (`agy`)** as you installed them, keeps one history across all three, and lets them work
+A terminal hub for AI coding agents. frag opens **Claude Code**, **Codex**, **Google
+Antigravity (`agy`)** and **GitHub Copilot** as you installed them, keeps one history across all of them, and lets them work
 together as a crew. A session begun in one agent goes on in another with a handoff.
 
 ## Features
@@ -22,7 +22,7 @@ together as a crew. A session begun in one agent goes on in another with a hando
 
 - Linux or macOS (Apple Silicon and Intel)
 - A recent stable Rust toolchain (edition 2024) to build from source
-- At least one of: `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI)
+- At least one of: `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI), `copilot` (GitHub Copilot CLI)
 
 ## Install
 
@@ -57,7 +57,7 @@ frag doctor                            # versions, formats, registration, protec
 ```
 
 In the TUI press `?` for help, `,` for settings, `n` for a new session and `enter` to open one:
-choose Claude, Codex, Agy or a crew. `ctrl+]` leaves a running agent and returns to the list.
+choose Claude, Codex, Agy, Copilot or a crew. `ctrl+]` leaves a running agent and returns to the list.
 
 ### Setup
 
@@ -133,7 +133,7 @@ changes, `/` the commands, `@` the Coordinator's skills and files.
 | Bypass | never; must be confirmed |
 
 A question from any role appears in the window: once, until the crew ends (not in Auto), or no with a reason. Allow
-rules you gave Codex or Agy yourself apply before frag is asked; `frag doctor` lists them.
+rules you gave Codex, Agy or Copilot yourself apply before frag is asked; `frag doctor` lists them.
 
 **Changes.** In a git project the crew works on your current branch, also with uncommitted changes,
 and makes no branches or commits of its own. `/changes` shows what it changed there. Files outside git, such as in `~/.config`,

@@ -196,6 +196,15 @@ fn a_slash_command_ends_with_its_reply_and_an_old_end_ends_nothing() -> Result<(
     says(&mut driver, "", "Compacted.");
     driver.frame(json!({"id":frame["id"],"result":{"stopReason":"end_turn"}}))?;
     assert_eq!(told(&mut driver), ["context 17000", "begins", "context 2000", "room Some(17000) Some(2000)", "done 'Compacted.'"]);
+    // As it tells it now, with its own numbers, and once.
+    driver.make_room()?;
+    let frame = got(&mut driver);
+    event(&mut driver, "session.compaction_start", None, json!({"trigger":"manual","currentTokens":2_100}));
+    event(&mut driver, "session.compaction_complete", None, json!({"success":true,"preCompactionTokens":2_100,"postCompactionTokens":1_900}));
+    update(&mut driver, json!({"sessionUpdate":"usage_update","used":1_900,"size":900_000}));
+    says(&mut driver, "", "Compacted.");
+    driver.frame(json!({"id":frame["id"],"result":{"stopReason":"end_turn"}}))?;
+    assert_eq!(told(&mut driver), ["begins", "room Some(2100) Some(1900)", "context 1900", "done 'Compacted.'"]);
     Ok(())
 }
 

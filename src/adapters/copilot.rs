@@ -40,5 +40,23 @@ pub(crate) fn role_command(command: &mut std::process::Command, role: &crate::cr
     if !role.def.effort.is_empty() { command.args(["--reasoning-effort", &role.def.effort]); }
 }
 
-/// The user's own approvals are kept for each folder and are read by Copilot itself.
-pub(super) fn own_allow_rules(_root: &Path) -> Vec<String> { Vec::new() }
+/// Addresses the user allowed for good, as `url(<address>)`. What the user allowed for one folder stands in a file whose form
+/// Copilot does not tell, so frag only knows that there is something.
+pub(super) fn own_allow_rules(root: &Path) -> Vec<String> {
+    let read = |name: &str| {
+        let file = root.join(name);
+        match std::fs::read(&file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
+            text => text.ok().and_then(|text| serde_json::from_slice(&text).ok()).ok_or_else(|| super::unreadable_rule(&file)),
+        }
+    };
+    let mut rules = match read("settings.json") {
+        Ok(settings) => settings["allowedUrls"].as_array().into_iter().flatten().map(|url| format!("url({})", url.as_str().unwrap_or("?"))).collect(),
+        Err(unreadable) => vec![unreadable],
+    };
+    let kept = "permissions-config.json";
+    if !matches!(read(kept), Ok(serde_json::Value::Null)) && !read(kept).is_ok_and(|all| all.as_object().is_some_and(serde_json::Map::is_empty)) {
+        rules.push(super::unreadable_rule(&root.join(kept)));
+    }
+    rules
+}

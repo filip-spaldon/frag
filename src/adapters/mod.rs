@@ -189,6 +189,15 @@ prefix_rule(pattern=TOOLS, decision="allow")
             "command(npm test)", "command(npm publish)", "unreadable rule in mine.rules"]);
         // Setup's own rules for frag's reading tools are no news.
         assert_eq!(own_allow_rules(AgentKind::Agy, &paths), ["command(git push)", "mcp(frag/memory_write)", "mcp(notes/read)"]);
+        let copilot = |file: &str, text: &str| {
+            std::fs::create_dir_all(home.path().join(".copilot")).unwrap();
+            std::fs::write(home.path().join(".copilot").join(file), text).unwrap();
+            own_allow_rules(AgentKind::Copilot, &paths)
+        };
+        assert!(copilot("permissions-config.json", "{}").is_empty());
+        assert_eq!(copilot("settings.json", r#"{"model":"auto","allowedUrls":["https://example.com"]}"#), ["url(https://example.com)"]);
+        assert_eq!(copilot("permissions-config.json", r#"{"locations":{}}"#), ["url(https://example.com)", "unreadable rule in permissions-config.json"]);
+        assert_eq!(copilot("settings.json", "{")[0], "unreadable rule in settings.json");
         std::fs::write(home.path().join(".gemini/antigravity-cli/settings.json"), "{").unwrap();
         assert_eq!(own_allow_rules(AgentKind::Agy, &paths), ["unreadable rule in settings.json"]);
     }

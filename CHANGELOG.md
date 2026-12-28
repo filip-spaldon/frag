@@ -13,17 +13,19 @@ sessions over. Update `frag-server` first, then join each workspace again.
   secrets) and gets what changed when it returns later. `n` starts a new session, with an optional first message.
   The dialog has a field to a row and choices side by side, for keys and the mouse. Its folder is searched as with fzf-tab: a few letters find
   a folder of an earlier session or one below the typed path, and a folder that is not there is offered as a new one.
-  `frag open [session] --agent claude|codex|agy` does the same from the shell.
+  `frag open [session] --agent claude|codex|agy|copilot` does the same from the shell.
 - **Any one agent is enough.** The built-in crew, the small models behind cards, names and memory, and Solo use the agents you have. A preset with an agent that is not
   here starts with another one in its roles, and the dialog says which. An agent nobody is signed in to is marked, and frag does not choose it by itself.
+- **GitHub Copilot is the fourth agent.** It opens sessions, takes over and hands over like the others, leads or helps in a crew and in Solo, and shows its quota in Usage. frag offers the models your subscription allows and
+  `auto`, where Copilot chooses; a crew then says which one it took. Sign in with `copilot login`, then run `frag setup`. Without Copilot nothing changes.
 - **Agents keep working after frag closes.** `ctrl+]` (`[keys] detach`) returns to the list, `enter` switches back, `x`
   stops an agent, `q` closes only the list and says what goes on. The column State of the list says `works`, `needs you`, `idle`,
   `done` or `open` (in another window). The New session dialog shows the cursor only in the field that takes the keys. An agent that only rests starts again when it has to get news or a
   message, after a second `enter`.
-- The list shows with one letter each who has a session: `C` Claude, `X` Codex, `A` Agy, `W` a crew. What a crew's Coordinator wrote counts as the crew's:
+- The list shows with one letter each who has a session: `C` Claude, `X` Codex, `A` Agy, `G` Copilot, `W` a crew. What a crew's Coordinator wrote counts as the crew's:
   its agent has no letter for it and starts anew with a handoff, while the crew goes on.
 - `enter` goes straight to the one agent or crew that still runs, also when it only rests. When nothing
-  runs it asks whether the crew, Claude, Codex or Agy opens it (the details, `v`, always ask), and the crew and the agent make room for each other.
+  runs it asks whether the crew or which agent opens it (the details, `v`, always ask), and the crew and the agent make room for each other.
 - A Claude session that moved to the background, where Claude Code goes on in a new file, stays one session in the list.
 - **herdr**: frag opens agents and crews in tabs of their own, named after the session. `enter` on a running session shows its tab, and the list
   shows herdr's states.
@@ -35,7 +37,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
   those of the crew, without roles. The list marks it with `S`. `/agent` changes the agents at any time, `/model` and `/effort` change the agent's own with one line (`/model claude …` those of Claude).
   A Solo session at rest can go on as a crew and back: a line in the conversation says when and who works since then, and the list keeps both letters, `WS`. The head of the window names the agent, its model and effort. It is there also when crews are turned off. Settings → Solo has its start values, and `frag solo` works without the window.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
-  Claude, Codex or Agy with its own model, effort, access and job. The window shows your messages, one answer to each in
+  Claude, Codex, Agy or Copilot with its own model, effort, access and job. The window shows your messages, one answer to each in
   your language, and the roles as lines with status, time and tokens; `enter` shows the details
   with what the agents think; a long thought folds (`t` or a click). While the crew works they follow what comes as long as you are at the
   end, and a line at the bottom says what is done now.

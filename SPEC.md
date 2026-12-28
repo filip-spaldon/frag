@@ -6,7 +6,7 @@ Status: draft v0.1 · 2026-11-27
 
 frag is a single-binary TUI/CLI that is the source of truth for AI coding-agent sessions.
 It lists, searches, archives and deletes indexed sessions from Claude Code, Codex and
-Antigravity, opens them in any of these agents and runs the agents together as a crew.
+Antigravity and GitHub Copilot, opens them in any of these agents and runs the agents together as a crew.
 
 ## 2. Goals
 
@@ -20,7 +20,7 @@ Antigravity, opens them in any of these agents and runs the agents together as a
 
 ## 3. Non-goals (v1)
 
-- Agents other than Claude Code, Codex and Antigravity (the adapter trait keeps the door open: OpenCode,
+- Agents other than Claude Code, Codex, Antigravity and GitHub Copilot (the adapter trait keeps the door open: OpenCode,
   Gemini CLI, ...).
 - Replacing agent UIs.
 - Syncing full native transcripts between machines. Team workspaces exchange scanned session
@@ -58,7 +58,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 
 | Term | Meaning |
 |---|---|
-| Agent | A coding-agent CLI: `claude`, `codex`, `agy`. |
+| Agent | A coding-agent CLI: `claude`, `codex`, `agy`, `copilot`. |
 | Native session | The agent's own session: a Claude JSONL file, a Codex rollout file. |
 | Segment | One native session as known to frag. |
 | frag session | Logical session: an ordered chain of segments across agents, e.g. `claude:a1 → codex:b2 → claude:c3`. The unit shown in the TUI. |
@@ -106,7 +106,7 @@ skills, subagents, hooks or MCP configurations into agent homes. What earlier ve
 **Native agent homes** (`src/homes.rs`, `Paths::agent_root`, `Paths::claude_json`): frag resolves
 each agent's active home when it is first needed, in order: `CLAUDE_CONFIG_DIR` / `CODEX_HOME` if it is an
 absolute path, else `omarchy-agent-account-home <agent>` (with a 2 s limit; any failure, empty or
-relative output falls back to default; `frag doctor` names an ignored relative value), else `~/.claude` / `~/.codex`. Agy always uses `~/.gemini` and ignores both.
+relative output falls back to default; `frag doctor` names an ignored relative value), else `~/.claude` / `~/.codex`. Agy always uses `~/.gemini` and ignores both. Copilot: `COPILOT_HOME`, else `~/.copilot`; it has no accounts of frag's.
 `Paths::claude_json()` returns `~/.claude.json` for the default Claude home without
 `CLAUDE_CONFIG_DIR` and `<root>/.claude.json` otherwise (also when the variable names `~/.claude`). `Paths::with_home` (tests) never reads the environment and never
 runs a helper. frag starts every agent without setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `HOME`.
@@ -115,7 +115,7 @@ runs a helper. frag starts every agent without setting `CLAUDE_CONFIG_DIR`, `COD
 
 ```rust
 trait Adapter {
-    fn kind(&self) -> AgentKind;                                    // Claude | Codex | Agy
+    fn kind(&self) -> AgentKind;                                    // Claude | Codex | Agy | Copilot
     fn discover(&self) -> Result<Vec<PathBuf>>;                     // native transcript files
     fn native_id_from_path(&self, path: &Path) -> Option<String>;
     fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput>; // incremental, tolerant
@@ -223,6 +223,18 @@ thread again updates the answer.
   question is caught only by an index run while its overlay is open. A side database without a
   parent reference is skipped.
 
+### 8.4 GitHub Copilot CLI (`copilot`, 1.0.129)
+
+- **Sign-in** is Copilot's own (`copilot login`). frag never reads, copies or keeps its token; what it wants to know it asks `copilot`.
+- **Transcripts**: one folder for each session, `session-state/<uuid>/`, with `events.jsonl` (one event a line: `type`, `data`, `id`, `timestamp`) and `workspace.yaml` with
+  the name the user gave it. The text of a request is `user.message` → `content`; `transformedContent` is what Copilot made of it. Events with an `agentId` belong to a subagent.
+- **Questions about itself**: `copilot --headless --stdio`, JSON-RPC in frames with `Content-Length` (`connect`, `auth.getStatus`, then `models.list` or `account.getQuota`). No model
+  runs. An answer frag does not know fails with the words that frag or Copilot needs an update.
+- **Models** are those the subscription allows, and before them `auto`: Copilot chooses. A subscription may allow nothing else. Which one it chose Copilot tells while it works; a crew says it once for each role.
+- **Quota**: the snapshots `chat` and `premium_interactions` with the share that is left and the day they begin anew. One without a limit is left out.
+- **Deleting** its transcript is refused: the folder is not all, Copilot has an index of its own. The trash of frag alone works.
+- **MCP servers** stand in `mcp-config.json`. The shared skills in `~/.agents/skills` it reads by itself.
+
 ## 9. Per-process injection
 
 frag does not own private agent homes and does not render or sync shared rules, skills,
@@ -258,12 +270,13 @@ breaks and tabs; over 100 KiB it is refused before the start.
 | Claude | `--session-id UUID [-- TEXT]` | `--resume ID [-- TEXT]` |
 | Codex | `[-- TEXT]` | `resume ID [-- TEXT]` |
 | Agy | `[--prompt-interactive=TEXT]` | `--conversation ID [--prompt-interactive=TEXT]` |
+| Copilot | `--session-id UUID [--interactive=TEXT]` | `--session-id ID [--interactive=TEXT]` |
 
 - With a handoff (new session) or news (continue, when another agent worked since), TEXT is
   `[frag:<link>] Call the frag tool session_handoff with link "<link>" first.`, an empty line and
   the message. Both need frag set up in the agent (`frag setup`).
 - A handoff without a message spends no turn: the line goes into `--append-system-prompt`
-  (Claude) or `-c developer_instructions=` (Codex). Agy, news for a session that continues, and Codex
+  (Claude) or `-c developer_instructions=` (Codex). Agy, Copilot, news for a session that continues, and Codex
   when its `config.toml` has `developer_instructions` of the user's own (as the active profile has them) or
   cannot be read need a message: `write a first message to hand over`. The option would replace those
   instructions, joined to them it would show them (below), and frag knows no way to give them in a file.
@@ -299,7 +312,7 @@ additional user-role messages as injected context.
 
 ## 11. MCP server (`frag mcp`, stdio)
 
-One server for every session of Claude, Codex and Agy, also those started without frag. It needs no
+One server for every session of Claude, Codex, Agy and Copilot, also those started without frag. It needs no
 session, no workspace and no running frag, takes no arguments, and starts without the database: the
 first call that needs it opens it, and a problem with it is the answer of that call. Names and
 descriptions go with every request of an agent, so `tools/list` stays below 7,200 bytes.
@@ -558,7 +571,7 @@ and Delete removes the next grapheme. Bracketed paste inserts at the cursor. Sin
 fields scroll horizontally. Screen actions take precedence over editing keys.
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
-Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title), State (what runs there, see below; a list too narrow for the column has it behind the title), Agents (who has a native session of its own in it, one letter each in a place of its own: `C` Claude, `X` Codex, `A` Agy,
+Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title), State (what runs there, see below; a list too narrow for the column has it behind the title), Agents (who has a native session of its own in it, one letter each in a place of its own: `C` Claude, `X` Codex, `A` Agy, `G` Copilot, without the spaces in a list narrower than 70 columns,
 `W` a crew, `S` Solo; a session that has been both has both, the one it is now bright and the other dim; the sessions a crew's Coordinator or the agent of Solo made belong to it and give their agent no letter), Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
 markers, shown as `22k` or `<1k`), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
@@ -705,7 +718,7 @@ or a job, behind `enter` or a click; a role's own word on its job stands there b
 - **Context** (`/context`, `src/tui/crew_context.rs`): how much of its context the own session of each role uses, as its agent reports it;
   what is not reported reads "not known yet". It looks like `/usage`: a line with the role, its agent, model and effort, and below it a block bar in the colors of a quota,
   with a rule between two roles when there is room; one line for each role when the window is narrower than 64 columns or they do not all fit. The agents compact by themselves, and the conversation says when. `enter` lets a role that rests make
-  room now, Claude and Agy through their `/compact`, Codex through `thread/compact/start`; `/compact` does it for the Coordinator, `/compact ROLE` for one role and `/compact all` for
+  room now, Claude, Agy and Copilot through their `/compact`, Codex through `thread/compact/start`; `/compact` does it for the Coordinator, `/compact ROLE` for one role and `/compact all` for
   every role that has a session, one after another once the crew rests. Agy ends that turn
   without a word about it, so frag notes it itself, and what is left shows after the next turn.
 - **The line you write in** (`src/tui/crew_input.rs`) breaks between words; a space without room stays at the end of its row, and only a word longer than a row is cut.
@@ -765,7 +778,7 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   A segment does not move (`m`, `frag attach`) while its agent runs, nor when it is the only one of a session with a crew: the crew would go with it.
 - What the user opens or comes back from is selected; when another view or the filter leaves it out, the list goes to
   Active, and to all agents and folders if need be. An open Detail shows what was written meanwhile.
-- A new Claude session is told by its id. A Codex or Agy one is the first native session of that
+- A new Claude or Copilot session is told by its id. A Codex or Agy one is the first native session of that
   agent and folder that was not there before the start; the match is stored and stays. Two new ones
   at once, or two starts for one, give none; a native session of another running agent or of an
   `agent_links` row is never one of them. Until a session is known the agent has a row of its own
@@ -783,8 +796,8 @@ When the agent ends, frag indexes its transcript and says so if it failed.
 **In herdr** (`HERDR_ENV=1` with `HERDR_WORKSPACE_ID`) frag hosts no agent (`src/herdr.rs`):
 
 - A start is `tab create --workspace W --cwd DIR --label TITLE --no-focus`, `agent start
-  frag-<8 characters of the session>-<agent> --kind claude|codex|agy --pane P -- ARGS` (the
-  arguments of §9.1) and `tab focus T`. IDs come only from herdr's answers. A new Claude session is
+  frag-<8 characters of the session>-<agent> --kind claude|codex|agy|copilot --pane P -- ARGS` (the
+  arguments of §9.1) and `tab focus T`. IDs come only from herdr's answers. A new Claude or Copilot session is
   named after its id, a new Codex or Agy one after a random one. `frag open` does the same.
 - A running session is switched to with `tab focus`; before a start frag asks `agent list` for a
   pane it recorded for the session, or its native session. The name is only for show.
@@ -882,11 +895,11 @@ frag's store and marks it named (`sessions.named = 1`) so transcript sync does n
 leaving native transcript files untouched. `ctrl+u` clears the input field in the TUI dialog.
 
 **Usage & quotas** (`u`, or `frag usage`): standalone modal with `Overview` and per-agent tabs
-(`Claude`, `Codex`, `Agy`). Displays live subscription quotas fetched directly from each agent's
+(`Claude`, `Codex`, `Agy`, `Copilot`). Displays live subscription quotas fetched directly from each agent's
 native home (Claude OAuth API — reading `.credentials.json` or, on macOS, the login Keychain entry
 `Claude Code-credentials` for the default home or `Claude Code-credentials-<sha256>` for a custom
 home, and email from `Paths::claude_json()`; Codex `app-server` RPC without setting `CODEX_HOME`;
-Agy tab-separated `agy usage` rows of group, limit, remaining percent and optional reset time),
+Agy tab-separated `agy usage` rows of group, limit, remaining percent and optional reset time; Copilot §8.4),
 alongside instant offline stats from `frag.db` (today/7d/all-time tokens,
 sessions, prompts, 7-day sparkline/bars, top models).
 On a locally expired Claude OAuth token or an HTTP 401, frag gives the configured Claude CLI
@@ -909,8 +922,8 @@ reason. The age of a value is always visible (`now`, `40s`, `4m`).
 
 
 Live model catalogs report failures as unavailable. The probes use Claude's
-`initialize` answer, Codex app-server `model/list` (hidden models skipped), and `agy models`
-(the default comes from Agy's settings). They start each agent without home-variable overrides in an
+`initialize` answer, Codex app-server `model/list` (hidden models skipped), `agy models`
+and Copilot's `models.list` (the default of these two comes from their settings). They start each agent without home-variable overrides in an
 empty temporary folder without a model turn. Short agent and curl queries use a deadline and drain
 both output pipes while running. Total stdout is capped at 8 MiB, and only the last 64 KiB of
 stderr is retained. A stdout overflow stops the query. frag stops the process group it created
@@ -1050,6 +1063,7 @@ Setup registers frag once in the active home of each enabled agent. It adds only
 | Agy | `config/mcp_config.json` | `mcpServers.frag` |
 | Agy | `antigravity-cli/settings.json` | `permissions.allow`: `mcp(frag/<tool>)` per read tool |
 | Agy | `config/skills.json` | the entry `~/.agents/skills` |
+| Copilot | `mcp-config.json` | `mcpServers.frag` |
 
 - The read tools are `setup::READ_TOOLS`; `memory_write` is not one, so the agent asks for it.
 - **Diff and yes**: the terminal and the TUI build what is shown directly from the edits themselves
@@ -1073,7 +1087,7 @@ Setup registers frag once in the active home of each enabled agent. It adds only
 - **Left alone**: a skill folder or link of the user's own, and rules files. Setup names each agent
   whose rules file does not lead to `~/.agents/AGENTS.md` and shows the command that links it (for Agy
   in its global folder, `~/.gemini/config/AGENTS.md`). An agent whose home does not exist is skipped.
-- **Any one agent is enough.** Without any, the empty list names the three and how to sign in to each. An agent that says nobody is signed in to it (`claude auth status`, `codex login status`,
+- **Any one agent is enough.** Without any, the empty list names all four and how to sign in to each. An agent that says nobody is signed in to it (`claude auth status`, `codex login status`,
   `agy login --status`, asked when it gives no quota; it counts only when the agent says so in words, not by its exit code alone) is dim in the open dialog, which says so; frag chooses it neither for a new session nor for Solo or a role by itself, as long as
   there is another one. The user can: its window asks for the sign-in. frag asks again every minute while it runs. Signed in by the key of an API is signed in.
 - **TUI**: the dialog opens on the first start if there is something to set up, once per store
@@ -1125,7 +1139,7 @@ agent hooks (N1):
   frag says so.
 - **YAML frontmatter & links**: optional leading YAML frontmatter supports `id`, `name`,
   `description`, `kind` (`fact|decision|gotcha|procedure|rule|episode`), `scope`
-  (`global|project|project:<slug>`), `projects`, `tags`, `agent` (`any|claude|codex|agy`),
+  (`global|project|project:<slug>`), `projects`, `tags`, `agent` (`any|claude|codex|agy|copilot`),
   `pinned`, `status` (`active|archived|superseded`), `supersedes`, `origin_session`, `created`,
   `modified`, and `expires_at`. Existing Markdown notes without frontmatter or with extra YAML
   keys / nested `metadata:` blocks stay backward-compatible and lossless on updates. Both
@@ -1165,8 +1179,8 @@ agent hooks (N1):
   `frag memory consolidate --llm`. Extraction and consolidation try `memory.llm_command` first and
   `memory.llm_fallback_command` if it fails. An empty command is skipped. The runner uses the agents'
   active homes, bounded output and a timeout. Where a key is not set, the two commands are those of the first two agents that are turned on: `claude -p --model haiku`,
-  `codex exec --ephemeral` and `agy`, the last two with low effort. They run without agent tools and user MCP servers, and Claude and Codex keep no session. Which agent a command starts is known by its program: as `[agents.<name>] binary` has it, or by its usual name.
-  Agy always keeps one: where it finds its sign-in in the keyring of the desktop it runs in an empty home folder that goes with the answer, else the conversation stays in its own home and out of frag's list. A folder that a killed run left behind goes with a later run, after an hour.
+  `codex exec --ephemeral`, `agy` and `copilot`, Codex and Agy with low effort. They run without agent tools and user MCP servers, and Claude and Codex keep no session. Which agent a command starts is known by its program: as `[agents.<name>] binary` has it, or by its usual name.
+  Copilot runs in a home folder of its own that goes with the answer. Agy always keeps one: where it finds its sign-in in the keyring of the desktop it runs in an empty home folder that goes with the answer, else the conversation stays in its own home and out of frag's list. A folder that a killed run left behind goes with a later run, after an hour.
   `frag memory consolidate` deduplicates or LLM-promotes active episodes into curated notes. Episodes go whole into as many prompts as
   they need, and only those of an answered prompt are archived. The model may supersede only a note it was shown, by its id, in its own project or global.
   `frag memory sweep` evaluates decay/expiry in dry-run mode by default
@@ -1412,13 +1426,13 @@ are two agents as long as there are two. A crew of the user's own keeps its agen
 roles, with that one's default model and effort (`CrewDef::standing_in`: for a role that writes the Coordinator's, for the others an agent that changes no files if there is one). The dialog
 and `frag crew new` say which roles go to whom, and why. Settings and copies keep the built-in crew's own agents in the file: who stands in is never written there unless the user chose that agent or its model or effort. A role of a crew that exists already and whose agent is gone fails with that reason; `/roles` gives it another one. The `[crew]` table of earlier versions is ignored; the TUI says so at start.
 
-Role drivers (`src/crew/driver/`) run Claude stream JSON, Codex app-server or Agy ACP in the
+Role drivers (`src/crew/driver/`) run Claude stream JSON, Codex app-server, Agy ACP or Copilot ACP in the
 project directory. They report structured permission requests to the runner, including unknown
 methods, and emit the observed outcome of commands and edits, including actions that ran without a
-request. The runner supplies each decision. Refusals carry a reason. Agy sends the reason with the
-next message because its ACP permission reply has no reason field. Codex has none either, so its driver gives the reason to the turn that asked (`turn/steer`) just before the
+request. The runner supplies each decision. Refusals carry a reason. Agy and Copilot send the reason with the
+next message because an ACP permission reply has no reason field. Codex has none either, so its driver gives the reason to the turn that asked (`turn/steer`) just before the
 refusal; a turn that takes no words, such as a review, goes on without it. The refusal of a subagent's
-request does not end the role's turn; after another one, which ends Agy's turn, the runner tells it to go on, at most 8 times a turn and never when the turn broke off, has no quota or left a call of the crew's tools without its end. A Codex request without a thread id is unknown, and a request
+request does not end the role's turn; after another one, which ends the turn of Agy and of Copilot (there also the refusal of a subagent's request), the runner tells it to go on, at most 8 times a turn and never when the turn broke off, has no quota or left a call of the crew's tools without its end. A Codex request without a thread id is unknown, and a request
 of a foreign thread or session is refused and reported. An interrupt or the end of a turn answers or
 withdraws its open requests. A Codex or Agy request that arrives after that, without an open turn or (Codex) of
 another or already-ended turn (including early completions keyed by turn id before `turn/start` confirms, and tracked separately from completed items), is refused at once. Any `frag-crew` or `frag-work` tool call from a subagent (Claude `agent_id`, Codex child thread, Agy child tool call id) is refused by the driver with `"a subagent may not call this tool, only the agent that started it"`, while reading tools of `frag` stay allowed. The transport bounds frame size, kept output, writes and the output read at
@@ -1443,20 +1457,20 @@ comes while a text of frag waits, it does not end frag's turn, and what Claude s
 fails. The end of a Claude task waits 1 s for the notification with its output. A Codex terminal that left the list
 still runs for frag until its result comes or, at least a second later, another list lacks it too. Subagent requests carry the subagent's identity and belong to
 the parent role. Claude reports deltas of cumulative `modelUsage`. Codex adds the deltas of its
-thread and its child threads. Agy reports its ACP turn usage once. Read and test roles default to lean
+thread and its child threads. Copilot reports each call of a model, also those of its subagents. Agy reports its ACP turn usage once. Read and test roles default to lean
 startup: no plugins, no hooks of the user and no MCP servers but `frag` and `frag-crew` (`frag-work`), for this
 process only. Rules, permissions and environment stay the user's. Agy ACP has no measured way to disable
-foreign servers, so Agy roles keep their native servers.
+foreign servers, so Agy roles keep their native servers, and Copilot roles too.
 
 **Modes in the agents.** In `auto` a role that writes or tests is under the own check of its agent, and frag passes on what that asks. In every other mode, and for access `read`, frag's
 policy (below) decides each request, and the agents are set so that they ask:
 
-| Mode | Claude `--permission-mode` | Codex sandbox / `approvalPolicy` | Agy `mode` |
-|---|---|---|---|
-| `ask`, `edits` | `manual` | `workspace-write` / `untrusted` | `default` |
-| `auto` | `auto` | `workspace-write` / `on-request`, `approvalsReviewer: "auto_review"` | `auto` |
-| `plan`, and access `read` in every mode | `manual`, no edit tools | `read-only` / `untrusted` | `default` |
-| `bypass` | `bypassPermissions` | `danger-full-access` / `never` | `default`, frag allows all |
+| Mode | Claude `--permission-mode` | Codex sandbox / `approvalPolicy` | Agy `mode` | Copilot `allow_all` |
+|---|---|---|---|---|
+| `ask`, `edits` | `manual` | `workspace-write` / `untrusted` | `default` | `off` |
+| `auto` | `auto` | `workspace-write` / `on-request`, `approvalsReviewer: "auto_review"` | `auto` | `auto` (Assisted) |
+| `plan`, and access `read` in every mode | `manual`, no edit tools | `read-only` / `untrusted` | `default` | `off` |
+| `bypass` | `bypassPermissions` | `danger-full-access` / `never` | `default`, frag allows all | `off`, frag allows all |
 
 - Outside `auto` Codex sends its requests to frag (`approvalsReviewer: "user"`), and it has no network outside `bypass`. A `tests`
   role stays `untrusted` in `bypass`, because it may still write only tests. Under `never` Codex would refuse MCP
@@ -1467,6 +1481,9 @@ policy (below) decides each request, and the agents are set so that they ask:
   that runs as root, frag interrupts the turn at once and goes on with a new one that says why. The same holds for Codex's subagents.
 - **Agy in `auto`** runs commands in its sandbox (no writes outside the project or in `.git`, no network) without a request. What has to leave it the model asks for with `BypassSandbox`, and
   Agy's own review lets it through or asks: that is a card. A no ends Agy's turn, so frag sends the reason with a new one. An Agy that does not know `auto` stays in `default` and the user is told once.
+- **Copilot** has its session mode set back to `agent` at every start, so a session left in `plan` or in autopilot works again. In `auto` its Assisted check judges each call and asks about the rest: that is a card.
+  A no from outside ends its turn, a rule it was started with does not: so commands as root (`--deny-tool=shell(sudo:*)` and the like) and, for access `read`, all edits (`--deny-tool=write`) are refused by such rules, and the crew's own tools are
+  allowed by one. Without its subagents it runs with `--excluded-tools=task`. An account without Assisted goes on with questions, and the user is told once.
 - Claude asks through an SDK hook inside the connection before every tool, also of a subagent, and above the user's
   allow rules. The answer is `allow`, `deny` with the reason, or `ask`: then Claude sends a permission request
   that can wait for the user, and both are one request to the runner. A hook frag cannot read, or without a decision
@@ -1484,7 +1501,7 @@ policy (below) decides each request, and the agents are set so that they ask:
   its MCP tools. Agy hears of a stricter mode at once, and if it does not take it, its process ends and the work goes on in a new one (`Applied::Cut`); a looser one comes with its next turn. A yes that
   the agent has got stays valid after a new mode; one still on its way is taken back.
 - **The user's own allow rules** in Codex (`rules/*.rules`, MCP tools with the approval mode `approve`) and Agy
-  (`permissions.allow`) work before anyone asks frag, in Codex also outside the sandbox. frag cannot change that:
+  (`permissions.allow`) and Copilot (`allowedUrls`, what was allowed for one folder in `permissions-config.json`, whose form it does not tell) work before anyone asks frag, in Codex also outside the sandbox. frag cannot change that:
   Settings → Crew and `frag doctor` list them, without those of `frag setup`, and warn about rules that let through a
   sensitive command. A file that is there and cannot be read or is not fully understood (invalid UTF-8, broken nesting, or non-`prefix_rule` Starlark) is listed as unknown, never as none. A crew also names, once, what
   holds for a Codex role in its folder: the rules of a trusted project and the approvals of Codex's effective config.
@@ -1515,6 +1532,7 @@ The flow (`src/crew/flow.rs`) runs one item at a time:
   process group. A task that may still run is an open item. A pause ends the turns but stops no task: the
   processes with tasks stay, a line in the log names the tasks, and a role that was interrupted goes on after
   its tasks have ended.
+- A Copilot command in the background outlives the turn, and its end wakes Copilot. Nothing but the end of the process stops one: `/stop` with the tasks closes that process, and the session goes on in a new one.
 - An Antigravity command stays inside the running turn. Its job remains working and stopping the task
   cancels the turn. `--leave-tasks` is refused while one runs, and a pause ends it. Antigravity roles are told to stop their
   programs before finishing.
@@ -1713,7 +1731,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   meanwhile, the title stays. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
   while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads (Claude:
   `.claude/skills` of the project and the skill folder of its home; Codex and Agy: also `~/.agents/skills` and
-  `.agents/skills` of the project; Agy: also its `config/skills.json`), run once
+  `.agents/skills` of the project; Agy: also its `config/skills.json`; Copilot: `~/.copilot/skills`, `~/.agents/skills`, and `.github/skills`, `.agents/skills` and `.claude/skills` of the project), run once
   when the `@` list opens off the drawing thread, with no cache file or built-in list. One unreadable or broken `SKILL.md`
   is skipped without hiding the rest. Only `@` loads a skill: `/name` of one is refused (`'/x' is a skill: name it with @x`), like an unknown
   one, and the text stays.
@@ -1728,6 +1746,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   - Codex: its protocol has no commands, only calls. `/review` reviews what is not committed, or what its text says (`review/start`). It takes no mode, so after a
     change of the mode a message has to come first. The reviewer has a turn of its own inside that of the review, which a stop has to name. It asks nobody and
     does what the sandbox of the mode allows, so Ask and Edits refuse it.
+  - Copilot: of the commands of its protocol only `COPILOT_COMMANDS`. The others change its session, its permissions or its window.
   - Agy: the commands of its protocol but `goal` (jobs begin when the Coordinator's turn ends, which a goal puts off) and `schedule` (nobody hears a timer between
     two turns). One that has the name and the description of a skill in a folder is that skill. Skills it does not list are added from the folders.
 
@@ -1760,10 +1779,10 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 `open` then print what happens until the crew rests; Ctrl+C ends only the printing. `answer` and `stop` return when the crew
 has done it. When the process ends after it took a command, the outcome is unknown and nothing is repeated.
 `tests/live_crew.rs` checks the limits with the real agents, judged by the disk; it is only run by hand and refuses to start
-without test homes for all three agents and all XDG folders.
+without test homes for Claude, Codex and Agy and all XDG folders.
 
 **Subagents** of a role are told by its agent: Claude names the start (`task_started`, `local_agent`), every message and tool call of one (`agent_id`) and its
-end with a status; its tokens are the sum of its messages. Codex names the start and the end (`subAgentActivity`) and the tokens of its thread. Agy names only the
+end with a status; its tokens are the sum of its messages. Codex names the start and the end (`subAgentActivity`) and the tokens of its thread. Copilot tells the start, the end and the tokens. Agy names only the
 role it gave it and its tool calls (`<conversation>:call_…`), so the end of the turn stands for its end, and one that does something later goes on. The driver tells
 `SubagentStarted` and `SubagentEnded` (a `subagent` event each, the second with `ended`), and `ToolStart` names the subagent that calls.
 
@@ -2012,7 +2031,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
     make it stricter: `Outside` for network programs, package installs, git commands that write and
     paths outside; `Sensitive` for publishing, `rm` and its relatives, `sudo`, `chmod` and
     `git push|reset|clean|checkout|restore|stash` (stash hides the user's unfinished work).
-    `Sensitive` too: starting `claude`, `codex` or `agy`, and `frag` with any command but those of `policy::FRAG_READS`,
+    `Sensitive` too: starting `claude`, `codex`, `agy` or `copilot`, and `frag` with any command but those of `policy::FRAG_READS`,
     also behind a path, a wrapper or a shell. As a second barrier `frag` itself, when `FRAG_CREW` is set, runs only
     those, `mcp` and `index`: a role cannot answer a card or change a mode for the user.
     Limits: a program copied to another name, a name held in a variable, text piped into a shell and the project's own
@@ -2141,7 +2160,7 @@ binary, installed with `cargo install --path .` first and a PKGBUILD later.
 ```toml
 # ~/.config/frag/config.toml
 # [frag]
-# agents = ["claude", "codex", "agy"]   # without this key: every one whose program is installed; one that is not here never runs
+# agents = ["claude", "codex", "agy", "copilot"]   # without this key: every one whose program is installed; one that is not here never runs
 # crew = true                           # false: no crews
 # [btw]                                 # without it: the Coordinator's agent
 # agent = "claude"

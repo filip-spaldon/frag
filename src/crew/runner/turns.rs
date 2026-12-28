@@ -789,10 +789,14 @@ impl Runner {
             let why = if why.is_empty() { why } else { format!(": {why}") };
             return self.event(Entry::new(Kind::Notice, &format!("{} made no room in its context{why}", self.speaker(role))).role(role)).map(drop);
         }
-        let answers = role == COORDINATOR && whole && turn.todo.info["task_wakeup"] != true;
+        let answers = role == COORDINATOR && whole && !self.only_tells(&turn);
         if turn.last_words() == turn.failure { return Ok(()); }
         self.say(role, &turn, if answers { Kind::Answer } else { Kind::Said }).map(drop)
     }
+
+    /// What the Coordinator says about the end of a task is no answer to the user. In Solo it is: the user talks with the
+    /// agent itself, which may have promised to tell.
+    fn only_tells(&self, turn: &Turn) -> bool { turn.todo.info["task_wakeup"] == true && !self.def.solo }
 
     fn end_lead(&mut self, mut turn: Turn, end: End) -> Result<()> {
         let stopped = self.flow.stopped();
@@ -820,10 +824,10 @@ impl Runner {
             && (turn.last_words().trim().is_empty() || turn.last_words() == *failure)
             && !db::worked_since(&self.store.conn, &self.session, turn.id, turn.task_through)?;
         let failure = report::clip(failure, WAITING);
-        // What Claude says about the end of a task is no answer to the user, and neither are the words of a turn that failed.
+        // The words of a turn that failed are no answer.
         let failed = turn.cut && !turn.failure.is_empty();
         let mut gave = false;
-        let mut kind = if stopped || failed || turn.todo.info["task_wakeup"] == true { Kind::Said } else { Kind::Answer };
+        let mut kind = if stopped || failed || self.only_tells(&turn) { Kind::Said } else { Kind::Answer };
         if let End::Broken(reason) = &end {
             kind = Kind::Said;
             self.event(Entry::new(Kind::Error, &format!("{} broke off: {reason}", self.def.lead_first())).role(COORDINATOR).parent(turn.id))?;

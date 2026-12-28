@@ -543,3 +543,17 @@ fn what_was_not_heard_loses_the_words_of_the_crew() {
     let told = crew.agents.sent(COORDINATOR).last().unwrap().clone();
     assert!(told.contains("add the button") && told.contains("Other agents have worked on it") && names_roles(&told).is_none(), "{told}");
 }
+
+/// In a crew the same words are only a note, see `review28_2_a_turn_for_a_task_of_the_turn_before_makes_no_answer`.
+#[test]
+fn what_the_agent_says_after_its_task_ended_is_an_answer() {
+    use super::tasks::{finished, starts, task};
+    let mut crew = open();
+    crew.agents.turn(COORDINATOR, starts(&crew, COORDINATOR, vec![task("b1", "cargo build")]).into_iter()
+        .chain([done("Started."), finished("b1", "cargo build", Some(true), Some(0), "Built"),
+            Step::Event(DriverEvent::TurnStarted), done("The build passed.")]));
+    crew.say("build, and tell me when it is over");
+    assert_eq!((crew.answers(), crew.texts(Kind::Said)), (vec!["Started.".to_owned(), "The build passed.".into()], vec![]));
+    let view = crate::crew::view::View::open(&crew.store, &crew.session).unwrap();
+    assert_eq!(view.turns.iter().filter_map(|turn| turn.answer()).map(|answer| answer.text.as_str()).collect::<Vec<_>>(), ["Started.", "The build passed."]);
+}

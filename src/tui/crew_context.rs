@@ -3,7 +3,7 @@
 use super::crew_chosen::Chosen;
 use super::crew_motion;
 use super::crew_progress::filled;
-use super::crew_talk::{COLUMNS, marked, role_name};
+use super::crew_talk::{COLUMNS, marked};
 use super::mouse::{self, Target};
 use super::theme::{self, accent, bold, dim};
 use super::ui::{self, head_fit};
@@ -102,7 +102,7 @@ fn mark(chosen: bool) -> Span<'static> { if chosen { Span::styled("▌ ", accent
 /// The lines with the role each belongs to. `asked`: the roles the user has told to make room. `shown` names the model and
 /// the effort of a role. Like the usage, two lines for each role, or one when they do not all fit.
 fn lines(view: &View, asked: &[&str], sel: usize, (width, height): (usize, usize), shown: &dyn Fn(&RoleDef) -> (String, String)) -> Vec<(Line<'static>, Option<usize>)> {
-    let intro = "How much each role has in its head. An agent makes room by itself when it gets full.";
+    let intro = if view.def.solo { "How much each agent has in its head. It makes room by itself when it gets full." } else { "How much each role has in its head. An agent makes room by itself when it gets full." };
     let mut lines: Vec<_> = marked("", intro, dim(), width, usize::MAX).into_iter().map(|line| (line, None)).collect();
     lines.push((Line::default(), None));
     let roles = roles(view);
@@ -124,7 +124,7 @@ fn lines(view: &View, asked: &[&str], sel: usize, (width, height): (usize, usize
         let ruled = left >= rows.len() * 3 - 1;
         for (at, ((name, agent), row)) in roles.iter().zip(&rows).enumerate() {
             if at > 0 && ruled { lines.push((Line::styled(format!("  {}", "┄".repeat(width - 2)), theme::line()), None)); }
-            let mut head = vec![mark(at == sel), Span::styled(role_name(name), bold()), Span::styled(format!(" · {}", row.spec[0]), theme::agent(*agent))];
+            let mut head = vec![mark(at == sel), Span::styled(view.def.title(name), bold()), Span::styled(format!(" · {}", row.spec[0]), theme::agent(*agent))];
             let room = width.saturating_sub(head.iter().map(Span::width).sum::<usize>() + row.state_width() + 2);
             let model = row.spec[1..].iter().filter(|part| !part.is_empty()).map(|part| format!(" · {part}")).collect::<String>();
             head.push(Span::styled(head_fit(&model, room), dim()));
@@ -147,7 +147,7 @@ fn lines(view: &View, asked: &[&str], sel: usize, (width, height): (usize, usize
     let (cells, agent, last) = [(20, true, last), (20, false, last), (10, false, last), (10, false, 0)].into_iter()
         .find(|(cells, agent, last)| size(*cells, *agent, *last) <= width).unwrap_or((0, false, 0));
     for (at, ((name, kind), row)) in roles.iter().zip(&rows).enumerate() {
-        let mut spans = vec![mark(at == sel), Span::styled(format!("{:<names$}  ", role_name(name)), bold())];
+        let mut spans = vec![mark(at == sel), Span::styled(format!("{:<names$}  ", view.def.title(name)), bold())];
         if agent { spans.push(Span::styled(format!("{:<agents$}  ", row.spec[0]), theme::agent(*kind))); }
         if cells > 0 {
             match row.share { Some(share) => spans.extend(bar(share, cells)), None => spans.push(Span::raw(" ".repeat(cells))) }

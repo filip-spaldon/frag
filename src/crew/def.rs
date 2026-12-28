@@ -283,6 +283,11 @@ impl CrewDef {
         }
     }
 
+    /// The same with an agent it has only now.
+    pub fn speaker_with(&self, role: &str, agent: AgentKind) -> String {
+        if self.solo && role == COORDINATOR { agent.name().into() } else { format!("{} ({})", self.title(role), agent.name()) }
+    }
+
     /// An open item for the user: it begins with the name of its role.
     pub fn item(&self, item: &str) -> String {
         match item.split_once(": ") {

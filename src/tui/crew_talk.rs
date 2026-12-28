@@ -5,7 +5,7 @@ use super::theme::{self, accent, bold, dim, err, ok, plain, warn};
 use super::ui::{head_fit, wrap_line};
 use crate::cli::plain as printable;
 use crate::crew::db::{Event, JobState, Kind, State, Task, TaskState};
-use crate::crew::def::CrewDef;
+use crate::crew::def::HELPER;
 use crate::crew::images::mark;
 use crate::crew::progress::{Part, Story};
 use crate::crew::view::{Job, Turn, View};
@@ -52,13 +52,6 @@ pub(super) struct Row {
     pub live: bool,
     /// The names of files in the line, by their columns: a click shows the file.
     pub files: Vec<(Range<usize>, PathBuf)>,
-}
-
-pub(super) use crate::crew::def::role_name;
-
-/// `Executor (Codex)`.
-pub(super) fn speaker(def: &CrewDef, role: &str) -> String {
-    def.roles.get(role).map_or_else(|| role_name(role), |spec| format!("{} ({})", role_name(role), spec.agent.name()))
 }
 
 /// `40 s`, `6 min`, `1 h 5 min`.
@@ -203,7 +196,7 @@ impl Rows<'_> {
     /// The widths of the names and the agents of all jobs.
     pub(super) fn columns(&self) -> (usize, usize) {
         let widest = |text: &dyn Fn(&Job) -> usize| self.view.jobs.values().map(text).max().unwrap_or(0);
-        (widest(&|job| job.job.role.width()), widest(&|job| self.agent(job).width()))
+        (widest(&|job| self.view.def.title(&job.job.role).width()), widest(&|job| self.agent(job).width()))
     }
 
     pub(super) fn agent(&self, job: &Job) -> &'static str { self.agent_of(job).map_or("", crate::model::AgentKind::name) }
@@ -226,15 +219,15 @@ impl Rows<'_> {
             self.images(None, &message.images);
             if let Some(comes) = &message.comes { self.add(None, [Line::styled(format!("  came at its time: {comes}"), dim())]); }
             if let Some(role) = &message.added {
-                let who = if role == crate::crew::def::COORDINATOR { String::new() } else { format!(": {}", role_name(role)) };
+                let who = if role == crate::crew::def::COORDINATOR { String::new() } else { format!(": {}", self.view.title_in(Some(turn), role)) };
                 self.add(None, [Line::styled(format!("  └ added to the current work{who}"), dim())]);
             }
             if message.split { self.add(None, [Line::styled("  └ a part of an earlier message", dim())]); }
             if let Some(at) = message.written { self.add(None, [Line::styled(format!("  └ waited since {}", time_of(at)), dim())]); }
-            if message.dropped { self.add(None, [Line::styled("  not sent: the crew was stopped", dim())]); }
+            if message.dropped { self.add(None, [Line::styled(format!("  not sent: the {} was stopped", self.view.def.whole()), dim())]); }
         }
         let skills = turn.skills().into_iter().map(|(name, role)| {
-            if role == crate::crew::def::COORDINATOR { name.to_owned() } else { format!("{name} ({})", role_name(role)) }
+            if role == crate::crew::def::COORDINATOR { name.to_owned() } else { format!("{name} ({})", self.view.title_in(Some(turn), role)) }
         }).collect::<Vec<_>>().join(", ");
         if !skills.is_empty() { self.text(None, "  └ ", &format!("Skills: {skills}"), dim(), 2); }
         let course = turn.taken && self.course(at, turn);
@@ -254,7 +247,8 @@ impl Rows<'_> {
             let (item, rest) = if story.is_some() { (None, "") } else { (Some(Item::Turn(at)), " · enter shows what was done") };
             self.add(item, [Line::styled(format!("  {what}{rest}"), dim())]);
         } else if !turn.taken && self.view.state == State::Works {
-            self.add(None, [Line::styled("  the crew reads this next", dim())]);
+            let who = if self.view.def.solo { self.view.def.lead() } else { "the crew".into() };
+            self.add(None, [Line::styled(format!("  {who} reads this next"), dim())]);
         }
         if turn.events.iter().any(|event| news(&event)) { self.gap(); }
         for event in turn.events.iter().filter(news) {
@@ -278,10 +272,12 @@ impl Rows<'_> {
         let view = self.view;
         let who = |part: &Part| match part.job.and_then(|id| view.jobs.get(&id)) {
             Some(job) => self.agent(job),
-            None => view.def.roles.get(&part.role).map_or("", |role| role.agent.name()),
+            None if view.def.solo => "",
+            None => view.agent_in(view.turns.get(at), &part.role).map_or("", crate::model::AgentKind::name),
         };
+        let title = |part: &Part| view.title_in(view.turns.get(at), &part.role);
         let widest = |text: &dyn Fn(&Part) -> usize| story.parts.iter().map(text).max().unwrap_or(0);
-        let widths = (widest(&|part| part.role.width()), widest(&|part| who(part).width()));
+        let widths = (widest(&|part| title(part).width()), widest(&|part| who(part).width()));
         let mut rows = Vec::new();
         for part in &story.parts {
             let job = part.job.and_then(|id| view.jobs.get(&id));
@@ -295,31 +291,31 @@ impl Rows<'_> {
             let clock = chrono::DateTime::from_timestamp_millis(part.at).map(|at| at.with_timezone(&chrono::Local).format("%H:%M  ").to_string());
             let clock = clock.filter(|_| self.width >= CLOCK).unwrap_or_default();
             let lead = vec![Span::styled(format!("    {clock}"), dim()), Span::styled(format!("{mark} "), style)];
-            let line = self.line(lead, (&part.role, who(part)), widths, &job.map_or_else(|| columns(Some(part.took).filter(|ms| *ms >= 1000).map(span), part.tokens), cost), 12, |room| crew_progress::did(part, word.as_deref(), room));
+            let line = self.line(lead, (&title(part), who(part)), widths, &job.map_or_else(|| columns(Some(part.took).filter(|ms| *ms >= 1000).map(span), part.tokens), cost), 12, |room| crew_progress::did(part, word.as_deref(), room));
             rows.push((Some(part.job.map_or(Item::Own(at), Item::Job)), line));
         }
         for (_, job, points) in left() {
             let role = view.jobs.get(job).map_or(crate::crew::def::COORDINATOR, |job| job.job.role.as_str());
             let head = format!("{} not finished", super::ui::plural(points.len(), "point", "points"));
-            let about = head_fit(&format!(" · {}", role_name(role)), self.width.saturating_sub(8 + head.width()));
+            let about = head_fit(&format!(" · {}", view.title_in(view.turns.get(at), role)), self.width.saturating_sub(8 + head.width()));
             let open = self.points.contains(job);
             let item = Some(Item::Open(*job));
             rows.push((item, Line::from(vec![Span::raw(if open { "    ▾ " } else { "    ▸ " }), Span::styled("! ", warn().patch(bold())), Span::styled(head, warn()), Span::styled(about, dim())])));
             if !open { continue; }
             for text in points { rows.extend(marked("        - ", &text.replace(['\n', '\t'], " "), plain(), self.width, usize::MAX).into_iter().map(|line| (item, line))); }
         }
-        rows.push((Some(Item::Turn(at)), Line::raw(head_fit("    Whole conversation of the crew", self.width))));
+        rows.push((Some(Item::Turn(at)), Line::raw(head_fit(&format!("    Whole conversation of the {}", view.def.whole()), self.width))));
         for (item, line) in rows { self.add(item, [line]); }
     }
 
     /// The row of a role: a mark, its name and agent, its words in what is left of the row, and at the right its time and tokens.
     /// The words give way first, down to `least`, then the columns, then the agent.
-    pub(super) fn line(&self, lead: Vec<Span<'static>>, (role, agent): (&str, &str), (names, agents): (usize, usize), columns: &str, least: usize, words: impl Fn(usize) -> Vec<Span<'static>>) -> Line<'static> {
+    pub(super) fn line(&self, lead: Vec<Span<'static>>, (name, agent): (&str, &str), (names, agents): (usize, usize), columns: &str, least: usize, words: impl Fn(usize) -> Vec<Span<'static>>) -> Line<'static> {
         let wide = self.width.min(COLUMNS);
         let used = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
         let mut spans = lead;
         let before = used(&spans);
-        let text = format!("{:<names$}  {:<agents$}  ", role_name(role), agent);
+        let text = format!("{name:<names$}  {agent:<agents$}  ");
         let room = wide.saturating_sub(before + text.width());
         let beside = room.saturating_sub(columns.width() + 1);
         // Nothing of the columns shows before a part of them does.
@@ -344,7 +340,7 @@ impl Rows<'_> {
         if self.view.tasks.iter().any(|task| runs(&task)) { self.gap(); }
         for (at, task) in self.view.tasks.iter().enumerate().filter(|(_, task)| runs(task)) {
             let word = if task.may_run { "may still run".into() } else { span(now_ms() - task.started) };
-            let about = format!("  {} · in the background · {word}", role_name(&task.role));
+            let about = format!("  {} · in the background · {word}", self.view.def.title(&task.role));
             let line = printable(task.line.trim()).replace(['\n', '\t'], " ");
             let line = head_fit(&line, self.width.saturating_sub(4 + about.width()).max(8));
             let about = head_fit(&about, self.width.saturating_sub(4 + line.width()));
@@ -365,7 +361,7 @@ impl Rows<'_> {
             "works" if !job => {
                 self.gap();
                 let room = self.view.only_room();
-                let head = format!("  {} {}  ", crew_motion::mark(self.step), speaker(&self.view.def, room.unwrap_or(crate::crew::def::COORDINATOR)));
+                let head = format!("  {} {}  ", crew_motion::mark(self.step), self.view.def.speaker(room.unwrap_or(crate::crew::def::COORDINATOR)));
                 let doing = self.view.doing(None, now_ms());
                 let words = if room.is_some() { "makes room in its context".into() } else { now(&doing) };
                 let words = head_fit(printable(&words).as_ref(), self.width.min(COLUMNS).saturating_sub(head.width()));
@@ -379,7 +375,7 @@ impl Rows<'_> {
             "needs you" if item.is_some() && !job => "◌ waits for your answer".into(),
             "waits" => "◌ waits for a quota".into(),
             "paused" => "■ paused · enter goes on".into(),
-            "stopped" => "■ stopped: the crew's process has ended · enter goes on".into(),
+            "stopped" => format!("■ stopped: the {}'s process has ended · enter goes on", self.view.def.whole()),
             _ => return,
         };
         self.gap();
@@ -490,9 +486,15 @@ pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl I
         rows.images(None, &images);
     }
     if rows.rows.is_empty() && matches!(word, "idle" | "") {
-        rows.text(None, "  ", "Write what you want done. Small things the Coordinator does itself, larger work goes to the roles.", dim(), usize::MAX);
+        let (what, more) = if view.def.solo {
+            let helper = view.def.roles.get(HELPER).map_or("", |role| role.agent.name());
+            (format!("Write what you want done. {} works on it and calls the helper, {helper}, when that is worth it or you ask for it.", view.def.lead()), "/agent, /model and /effort change them at any time.")
+        } else {
+            ("Write what you want done. Small things the Coordinator does itself, larger work goes to the roles.".into(), "/roles shows who is in this crew.")
+        };
+        rows.text(None, "  ", &what, dim(), usize::MAX);
         rows.gap();
-        rows.text(None, "  ", "/roles shows who is in this crew.", dim(), usize::MAX);
+        rows.text(None, "  ", more, dim(), usize::MAX);
     }
     rows.tasks(alive);
     rows.state(word);

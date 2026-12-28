@@ -6,12 +6,12 @@ use super::theme::{self, bold, dim, plain, warn};
 use super::ui::{head_fit, plural};
 use crate::cli::plain as printable;
 use crate::crew::db::{JobState, Kind};
-use crate::crew::def::{Access, COORDINATOR, role_name};
+use crate::crew::def::{Access, COORDINATOR};
 use crate::crew::progress::{Edit, Part, Work, lines};
 use crate::crew::subagents::Subagent;
 use crate::crew::view::{Job, Turn};
 use crate::crew::Tokens;
-use crate::model::now_ms;
+use crate::model::{AgentKind, now_ms};
 use ratatui::text::{Line, Span};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -130,7 +130,7 @@ impl Rows<'_> {
             let mut rest = Vec::new();
             if !files.is_empty() {
                 let changed: Vec<&Work> = work.iter().filter(|work| !work.files.is_empty()).collect();
-                let who = if let [one] = changed[..] { format!("{} ", role_name(&one.role)) } else { String::new() };
+                let who = if let [one] = changed[..] { format!("{} ", view.title_in(Some(turn), &one.role)) } else { String::new() };
                 rest.push(Span::styled(format!(" · {who}"), dim()));
                 rest.extend(amount(&files));
             } else if notes.is_empty() {
@@ -148,7 +148,7 @@ impl Rows<'_> {
         } else if !notes.is_empty() {
             self.gap();
         }
-        for note in &notes[from..] { self.note(note); }
+        for note in &notes[from..] { self.note(turn, note); }
         if work.is_empty() { return !notes.is_empty(); }
         self.gap();
         let wide = self.width;
@@ -189,16 +189,19 @@ impl Rows<'_> {
     /// The widths of the names and the agents, the Coordinator's among them.
     fn widths(&self) -> (usize, usize) {
         let (names, agents) = self.columns();
-        let own = self.view.def.roles.get(COORDINATOR).map_or(0, |role| role.agent.name().width());
-        (names.max(COORDINATOR.width()), agents.max(own))
+        let def = &self.view.def;
+        // In Solo the agent is the name.
+        let own = def.roles.get(COORDINATOR).filter(|_| !def.solo).map_or(0, |role| role.agent.name().width());
+        let widest = if def.solo { AgentKind::ALL.iter().map(|agent| agent.name().width()).max().unwrap_or(0) } else { COORDINATOR.width() };
+        (names.max(widest), agents.max(own))
     }
 
-    fn note(&mut self, note: &crate::crew::db::Event) {
+    fn note(&mut self, turn: &Turn, note: &crate::crew::db::Event) {
         let role = note.role.as_deref().unwrap_or(COORDINATOR);
-        let agent = note.job.and_then(|job| self.view.jobs.get(&job)).map(|job| self.agent_of(job)).or_else(|| self.view.def.roles.get(role).map(|role| Some(role.agent))).flatten();
+        let agent = note.job.and_then(|job| self.view.jobs.get(&job)).map(|job| self.agent_of(job)).unwrap_or_else(|| self.view.agent_in(Some(turn), role));
         let style = agent.map_or(bold(), |agent| theme::agent(agent).patch(bold()));
         // As with the user's message there is no room for a time in a very narrow window.
-        let (time, name) = (if self.width >= 30 { time_of(note.at) } else { String::new() }, role_name(role));
+        let (time, name) = (if self.width >= 30 { time_of(note.at) } else { String::new() }, self.view.title_in(Some(turn), role));
         let text = printable(note.text.trim());
         let (lead, body) = if self.width >= WIDE {
             let names = self.widths().0;
@@ -235,7 +238,13 @@ impl Rows<'_> {
         if runs { mark = crew_motion::mark(self.step); }
         if state == Some(JobState::Done) && failed { (mark, style) = ("!", warn()); }
         let item = job.map(|job| Item::Job(job.job.id)).or(leads.then_some(Item::Turn(at))).filter(|_| !over);
-        let agent = job.map_or_else(|| view.def.roles.get(&work.role).map_or("", |role| role.agent.name()), |job| self.agent(job));
+        let turn = view.turns.get(at);
+        let title = view.title_in(turn, &work.role);
+        let agent = match job {
+            Some(job) => self.agent(job),
+            None if view.def.solo => "",
+            None => view.agent_in(turn, &work.role).map_or("", AgentKind::name),
+        };
         let used = jobs.iter().fold(Tokens::default(), |mut all, job| { all += job.job.seen.tokens; all });
         let took: Vec<i64> = jobs.iter().filter_map(|job| Some(job.ended.or((job.job.state == JobState::Runs).then(now_ms))? - job.started?)).collect();
         // How it went has the time and the tokens of what is over.
@@ -245,14 +254,14 @@ impl Rows<'_> {
             Some(JobState::Runs) if asked => Some("waits for your answer".to_owned()),
             Some(JobState::Runs) => job.map(|job| at_work(&view.doing(Some(job.job.id), now_ms()), work)),
             Some(JobState::Queued) => Some(match view.jobs.values().find(|job| job.job.state == JobState::Runs).filter(|other| other.job.role != work.role) {
-                Some(other) => format!("waits for {}", role_name(&other.job.role)),
+                Some(other) => format!("waits for {}", view.def.title(&other.job.role)),
                 None => word.clone(),
             }),
             Some(JobState::Waits) => Some(word.clone()),
             _ if leads => Some(at_work(&view.doing(None, now_ms()), work)),
             _ => None,
         }.map(|words| printable(&words).into_owned());
-        let line = self.line(vec![Span::styled(format!("  {mark} "), style)], (&work.role, agent), self.widths(), &cost, busy.as_ref().map_or(12, |words| words.width().min(12)), |room| match &busy {
+        let line = self.line(vec![Span::styled(format!("  {mark} "), style)], (&title, agent), self.widths(), &cost, busy.as_ref().map_or(12, |words| words.width().min(12)), |room| match &busy {
             Some(words) if runs && !asked => crew_motion::lit(&head_fit(words, room), self.step),
             Some(words) => vec![Span::styled(head_fit(words, room), if asked { warn() } else { dim() })],
             None => self.did(work, state.filter(|state| *state != JobState::Done).map(|_| word.as_str()), room),

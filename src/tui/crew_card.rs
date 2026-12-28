@@ -1,6 +1,5 @@
 //! What frag asks the user in the crew window: who wants what, and why it is asked.
 
-use super::crew_talk::speaker;
 use super::code::{self, Lang};
 use super::theme::{self, bold, dim, plain, warn};
 use super::ui::wrap_line;
@@ -72,13 +71,13 @@ pub(super) fn refusal(id: i64, reason: String) -> Command {
 }
 
 /// The keys of a card with what they do.
-pub(super) fn keys(card: &Card) -> Vec<(&'static str, String)> {
+pub(super) fn keys(def: &CrewDef, card: &Card) -> Vec<(&'static str, String)> {
     let keys: &[(&str, &str)] = match card {
         Card::QuotaWarning { alternative, reset, .. } => {
             let other = alternative.map(|agent| ("1", format!("use {} once", agent.name())));
             return other.into_iter().chain([("2", "go on".into())]).chain(reset.map(|_| ("3", "wait".into()))).collect();
         }
-        Card::Permission { lasting: true, .. } => &[("1", "once"), ("2", "until the crew ends"), ("3", "no, say why")],
+        Card::Permission { lasting: true, .. } => &[("1", "once"), ("2", if def.solo { "until the session ends" } else { "until the crew ends" }), ("3", "no, say why")],
         Card::Permission { .. } => &[("1", "once"), ("3", "no, say why")],
         Card::Rounds | Card::Goal { .. } => &[("1", "go on"), ("3", "stop")],
         Card::Quota { .. } => &[("1", "try now"), ("3", "give up")],
@@ -88,20 +87,21 @@ pub(super) fn keys(card: &Card) -> Vec<(&'static str, String)> {
 
 /// Who asks, what exactly, and why: the head and the text below it.
 fn text(def: &CrewDef, class: Class, role: &str, card: &Card) -> (String, Vec<String>, Option<String>) {
-    let who = speaker(def, role);
+    let who = def.speaker(role);
     let (what, request, lasting) = match card {
+        Card::Rounds if def.solo => return ("The helper has worked three rounds for this message. Go on?".into(), Vec::new(), None),
         Card::Rounds => return ("The crew has done three rounds of jobs for this message. Go on?".into(), Vec::new(), None),
         Card::Goal { rounds, tokens } => {
             return (format!("The goal is not met after {rounds} rounds and {} tokens. Go on?", crate::crew::amount(*tokens)), Vec::new(), None);
         }
         Card::QuotaWarning { agent, label, percent, reset, .. } => {
             let reset = reset.map_or_else(|| "Reset time unknown.".into(), |at| format!("Resets at {}.", crate::model::local_time(at)));
-            return (format!("{} ({}) · {label} is {:.1}% used. {reset}",
-                super::crew_talk::role_name(role), agent.name(), percent * 100.0), Vec::new(), None);
+            return (format!("{} · {label} is {:.1}% used. {reset}",
+                def.speaker_with(role, *agent), percent * 100.0), Vec::new(), None);
         }
         Card::Quota { until, agent, .. } => {
             // One job can have another agent than its role.
-            let who = agent.map_or(who, |agent| format!("{} ({})", super::crew_talk::role_name(role), agent.name()));
+            let who = agent.map_or(who, |agent| def.speaker_with(role, agent));
             let until = until.map_or_else(|| "frag does not know until when.".into(), |until| format!("frag goes on at {}.", crate::model::local_time(until)));
             return (format!("The quota of {who} is used up. {until}"), Vec::new(), None);
         }
@@ -171,7 +171,7 @@ pub(super) fn lines(def: &CrewDef, class: Class, role: &str, card: &Card, width:
             part.truncate(SHORT);
         }
     }
-    let buttons: Vec<[Span; 2]> = keys(card).into_iter()
+    let buttons: Vec<[Span; 2]> = keys(def, card).into_iter()
         .map(|(name, what)| [Span::styled(format!(" {name} "), theme::pill()), Span::styled(format!(" {what}"), bold())]).collect();
     let row = |buttons: &[[Span<'static>; 2]]| {
         let mut spans = Vec::new();
@@ -187,7 +187,7 @@ pub(super) fn lines(def: &CrewDef, class: Class, role: &str, card: &Card, width:
     // Every key shows, with fewer words when there is no room for a row each.
     if choice.len() > 1 && choice.len() + 2 > height {
         let short: Vec<[Span; 2]> = buttons.iter().map(|[key, what]| {
-            let word = match what.content.trim() { "until the crew ends" => "crew", "no, say why" => "no", what => what };
+            let word = match what.content.trim() { "until the crew ends" | "until the session ends" => def.whole(), "no, say why" => "no", what => what };
             [key.clone(), Span::styled(format!(" {word}"), bold())]
         }).collect();
         choice = vec![row(&short)];

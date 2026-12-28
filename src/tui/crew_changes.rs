@@ -57,10 +57,10 @@ impl Changes {
     pub fn open(store: &Store, session: &str, view: &View) -> Result<Self> {
         let recorder = db::load(&store.conn, session)?.recorder;
         let (mut files, mut refs) = (Vec::<File>::new(), Vec::<RefMove>::new());
-        let mut events: Vec<_> = view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.kind == Kind::Changes).collect();
-        events.sort_by_key(|event| event.id);
-        for event in events {
-            let role = event.role.clone().unwrap_or_default();
+        let mut events: Vec<_> = view.turns.iter().flat_map(|turn| turn.events.iter().map(move |event| (turn, event))).filter(|(_, event)| event.kind == Kind::Changes).collect();
+        events.sort_by_key(|(_, event)| event.id);
+        for (turn, event) in events {
+            let role = view.title_in(Some(turn), event.role.as_deref().unwrap_or_default());
             // Earlier versions also listed files outside git, whose contents are not used any more.
             for file in listed(&event.payload["files"])?.into_iter().filter(|file| recorder.holds(&file.path)) {
                 let by = (event.parent.unwrap_or_default(), role.clone(), event.at, file);
@@ -204,7 +204,7 @@ impl Changes {
     pub fn lines(&self, shown: impl Fn(&Path) -> String, width: usize) -> (Vec<(Line<'static>, Option<usize>)>, usize) {
         let rows = self.rows();
         if rows.is_empty() {
-            let none = if self.recorder.in_git() { "The crew has changed no files." } else { "This folder is not in a git repository, so frag follows no changes here." };
+            let none = if self.recorder.in_git() { "No files have been changed here." } else { "This folder is not in a git repository, so frag follows no changes here." };
             return (vec![(Line::styled(none, dim()), None)], 0);
         }
         let choices = self.choices();

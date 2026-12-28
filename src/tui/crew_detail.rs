@@ -3,7 +3,7 @@
 
 use super::code::{self, Lang};
 use super::{crew_motion, crew_progress, crew_talk, crew_work};
-use super::crew_talk::{Item, images, marked, points, role_name, ruled, span, status, strings, time, time_of, yours};
+use super::crew_talk::{Item, images, marked, points, ruled, span, status, strings, time, time_of, yours};
 use super::markdown;
 use super::theme::{self, accent, bold, dim, err, plain, warn};
 use super::ui::{head_fit, plural};
@@ -40,6 +40,8 @@ struct Page<'a> {
     folds: BTreeMap<usize, i64>,
     now: Vec<Line<'static>>,
     subagents: Vec<Subagent>,
+    /// The turn of the conversation it is about.
+    turn: Option<&'a Turn>,
 }
 
 #[derive(Default)]
@@ -63,7 +65,12 @@ pub(super) fn grows(view: &View, item: Item) -> bool {
 
 /// `word`, `alive`: what the crew does, and whether its process runs.
 pub(super) fn details(view: &View, item: Item, (word, alive): (&'static str, bool), width: usize, unfolded: &BTreeSet<i64>, shown: Shown) -> Details {
-    let mut page = Page { view, word, alive, shown, width, lines: Vec::new(), speaker: None, last: None, unfolded, folds: BTreeMap::new(), now: Vec::new(), subagents: Vec::new() };
+    let mut page = Page { view, word, alive, shown, width, lines: Vec::new(), speaker: None, last: None, unfolded, folds: BTreeMap::new(), now: Vec::new(), subagents: Vec::new(), turn: None };
+    page.turn = match item {
+        Item::Turn(at) | Item::Own(at) => view.turns.get(at),
+        Item::Job(id) => view.turns.iter().find(|turn| turn.jobs.contains(&id)),
+        _ => None,
+    };
     match item {
         Item::Turn(at) => {
             let Some(turn) = view.turns.get(at) else { return Default::default() };
@@ -127,7 +134,7 @@ impl Page<'_> {
         if !(self.word == "works" || self.word == "needs you" && job.is_some()) { return; }
         let words = crew_talk::now(&self.view.doing(job, crate::model::now_ms()));
         let name = job.and_then(|id| self.view.jobs.get(&id)).map_or(COORDINATOR, |job| job.job.role.as_str());
-        let words = head_fit(&printable(&format!("{}  {words}", role_name(name))), self.width.saturating_sub(4));
+        let words = head_fit(&printable(&format!("{}  {words}", self.view.def.title(name))), self.width.saturating_sub(4));
         self.now.push(crew_motion::now(&words));
     }
 
@@ -137,7 +144,7 @@ impl Page<'_> {
             "needs you" if !self.view.cards.is_empty() => "◌ waits for your answer",
             "waits" => "◌ waits for a quota",
             "paused" => "■ paused",
-            "stopped" => "■ stopped: the crew's process has ended",
+            "stopped" => &format!("■ stopped: the {}'s process has ended", self.view.def.whole()),
             _ => return,
         };
         self.now.push(Line::styled(format!("  {}", head_fit(text, self.width.saturating_sub(2))), accent()));
@@ -147,11 +154,12 @@ impl Page<'_> {
 
     /// A role with its agent as the crew has it now.
     fn head(&mut self, name: &str, actual: Option<crate::model::AgentKind>) {
-        let mut head = vec![Span::styled(role_name(name), bold())];
+        let actual = actual.or_else(|| self.view.agent_in(self.turn, name));
+        let title = self.view.title_in(self.turn, name);
         let role = self.view.def.roles.get(name);
-        if let Some(agent) = actual.or_else(|| role.map(|role| role.agent)) {
-            head.push(Span::styled(format!(" · {}", agent.name()), theme::agent(agent)));
-        }
+        let agent = actual.filter(|agent| agent.name() != title).map(|agent| Span::styled(format!(" · {}", agent.name()), theme::agent(agent)));
+        let mut head = vec![Span::styled(title, bold())];
+        head.extend(agent);
         if let Some(role) = role.filter(|role| actual.is_none_or(|agent| agent == role.agent)) {
             let (model, effort) = (self.shown)(role);
             let set = [model, effort].into_iter().filter(|text| !["default", "…", "unknown", "unavailable"].contains(&text.as_str()));
@@ -194,9 +202,9 @@ impl Page<'_> {
         let all = used.iter().map(|(_, tokens)| tokens.new + tokens.out).sum::<u64>();
         self.gap();
         self.lines.push(ruled(vec![Span::styled("Tokens", bold())], &theme::token_amount(all as i64), self.width));
-        let widest = used.iter().map(|(role, _)| role_name(role).width()).max().unwrap_or(0);
+        let widest = used.iter().map(|(role, _)| self.view.title_in(Some(turn), role).width()).max().unwrap_or(0);
         for (role, tokens) in used {
-            let (name, words) = (role_name(role), counts(tokens).collect::<Vec<_>>().join(" · "));
+            let (name, words) = (self.view.title_in(Some(turn), role), counts(tokens).collect::<Vec<_>>().join(" · "));
             self.text(&format!("  {name}{}  ", " ".repeat(widest - name.width())), &words, dim());
         }
     }
@@ -222,8 +230,10 @@ impl Page<'_> {
         self.speaker = Some(role.to_owned());
         // A job is an event of the Coordinator's too, but not its agent's.
         let agent = event.job.filter(|_| role != COORDINATOR).and_then(|id| self.view.jobs.get(&id)).and_then(|job| job.agent)
-            .or_else(|| self.view.def.roles.get(role).map(|role| role.agent));
-        let mut head = vec![Span::styled(if role == "frag" { role.to_owned() } else { role_name(role) }, bold())];
+            .or_else(|| self.view.agent_in(self.turn, role));
+        let title = if role == "frag" { role.to_owned() } else { self.view.title_in(self.turn, role) };
+        let agent = agent.filter(|agent| agent.name() != title);
+        let mut head = vec![Span::styled(title, bold())];
         head.extend(agent.map(|agent| Span::styled(format!(" · {}", agent.name()), theme::agent(agent))));
         let at = theme::head_time(event.at, &mut Some(chrono::Local::now().date_naive()), crate::model::now_ms());
         self.gap();
@@ -280,7 +290,7 @@ impl Page<'_> {
             }
             Kind::Job => {
                 let what = if event.text.is_empty() { "check the changes" } else { &event.text };
-                self.text("  → ", &format!("{}: {what}", role_name(role)), accent());
+                self.text("  → ", &format!("{}: {what}", self.view.def.title(role)), accent());
             }
             Kind::Result => self.report(event),
             Kind::Command => {
@@ -353,4 +363,4 @@ fn counts(used: Tokens) -> impl Iterator<Item = String> {
 fn own(event: &Event) -> bool { event.job.is_none() && event.role.as_deref() == Some(COORDINATOR) }
 
 /// How long ago and by whom, for the head of a diff.
-pub(super) fn made(role: &str, at: i64) -> String { format!("{} · {} ago", role_name(role), span(crate::model::now_ms() - at)) }
+pub(super) fn made(who: &str, at: i64) -> String { format!("{who} · {} ago", span(crate::model::now_ms() - at)) }

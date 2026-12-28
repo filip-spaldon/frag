@@ -85,14 +85,14 @@ impl Aside {
     pub fn head(&self, window: &CrewWindow, width: usize) -> Line<'static> {
         let label = if self.listing { "conversations".into() } else { format!("{} · only reads", self.agent.name()) };
         let left = vec![Span::styled(" btw", bold()), Span::raw(format!(" · {label}"))];
-        let mut right = vec![Span::styled("crew: ", dim())];
+        let mut right = vec![Span::styled(if window.view.def.solo { "work: " } else { "crew: " }, dim())];
         if window.runs && window.view.state == State::Works {
             let role = window.view.jobs.values().find(|job| job.job.state == db::JobState::Runs)
                 .map_or(COORDINATOR, |job| job.job.role.as_str());
             let step = crew_motion::step();
             right.push(Span::styled(format!("{} ", crew_motion::mark(step)), accent()));
             let room = width.saturating_sub(left.iter().map(Span::width).sum::<usize>() + 11);
-            right.extend(crew_motion::lit(&ui::head_fit(&crew_talk::role_name(role), room), step));
+            right.extend(crew_motion::lit(&ui::head_fit(&window.view.def.title(role), room), step));
         } else {
             right.push(Span::raw(window.word()));
         }
@@ -209,8 +209,9 @@ impl App {
                 window.clear_aside();
                 window.page = Page::Talk;
                 window.top = None;
+                let sent = if window.view.def.solo { "sent" } else { "sent to the crew" };
                 self.send_crew(Some(Command::Message(text)));
-                self.info("sent to the crew");
+                self.info(sent);
             }
             KeyCode::BackTab => {}
             KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)

@@ -61,6 +61,22 @@ impl Turn {
     }
 }
 
+impl View {
+    /// The agent a role had in a turn: it can have another one by now.
+    pub fn agent_in(&self, turn: Option<&Turn>, role: &str) -> Option<crate::model::AgentKind> {
+        let ran = turn.and_then(|turn| turn.events.iter().rev().find(|event| event.kind == Kind::Turn && event.role.as_deref() == Some(role) && event.payload["agent"].is_string()));
+        ran.and_then(|event| event.payload["agent"].as_str().and_then(crate::model::AgentKind::parse)).or_else(|| self.def.roles.get(role).map(|role| role.agent))
+    }
+
+    /// A role as the user reads it beside what it did in a turn. In Solo the agent stands for itself.
+    pub fn title_in(&self, turn: Option<&Turn>, role: &str) -> String {
+        match self.agent_in(turn, role) {
+            Some(agent) if self.def.solo && role == COORDINATOR => agent.name().into(),
+            _ => self.def.title(role),
+        }
+    }
+}
+
 /// Claude Code has a tool for skills; the other agents read the file.
 fn skill(event: &Event) -> Option<&str> {
     if event.kind != Kind::Tool { return None; }

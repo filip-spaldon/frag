@@ -90,7 +90,7 @@ pub(super) fn lines(rows: &[Row], sel: usize, width: usize, shown: &dyn Fn(&Role
     for (at, row) in rows.iter().enumerate() {
         let (name, def) = (&row.name, &row.def);
         let mark = if at == sel { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
-        let mut title = vec![mark, Span::styled(crew_talk::role_name(name), if row.on { bold() } else { dim() }),
+        let mut title = vec![mark, Span::styled(crate::crew::def::role_name(name), if row.on { bold() } else { dim() }),
             Span::styled(format!("{:<1$}", if row.works { format!(" {}", crew_motion::mark(crew_motion::step())) } else { String::new() }, names - name.chars().count()), accent()),
             Span::styled(format!("{:<agents$}", def.agent.name()), if row.on { theme::agent(def.agent) } else { dim() })];
         title.push(if row.on {

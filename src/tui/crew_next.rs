@@ -1,6 +1,6 @@
 //! The end of the conversation: messages that came while the crew works, and the tasks that wait behind the work.
 
-use super::crew_talk::{Item, Rows, role_name, ruled, time_of, yours};
+use super::crew_talk::{Item, Rows, ruled, time_of, yours};
 use super::theme::{self, dim, plain, warn};
 use super::ui::head_fit;
 use crate::cli::plain as printable;
@@ -50,7 +50,7 @@ impl Rows<'_> {
             self.add(None, yours(&arrived.task.text, theme::chat_text(), self.width, MESSAGE, &time_of(arrived.task.at)));
             let says = match &arrived.place {
                 Place::Unknown => "looks whether it belongs to this work".into(),
-                Place::Given(role) if role != COORDINATOR => format!("goes to this work: {}", role_name(role)),
+                Place::Given(role) if role != COORDINATOR => format!("goes to this work: {}", self.view.def.title(role)),
                 Place::Work | Place::Given(_) => "goes to this work".into(),
             };
             self.add(None, [Line::styled(head_fit(&format!("  └ {says}"), self.width), dim())]);

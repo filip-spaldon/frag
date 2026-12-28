@@ -42,9 +42,9 @@ fn progress(goal: &Goal) -> String {
     format!("round {} of {GOAL_ROUNDS}{used}", goal.rounds)
 }
 
-/// `18:00`, on another day with the date. What is due already comes as soon as the crew rests.
+/// `18:00`, on another day with the date. What is due already comes as soon as the work rests.
 fn time(at: i64, now: i64) -> String {
-    if at <= now { return "as soon as the crew rests".into(); }
+    if at <= now { return "as soon as the work rests".into(); }
     let (at, now) = (crate::model::local_time(at), crate::model::local_time(now));
     match (at.split_once(' '), now.split_once(' ')) {
         (Some((day, time)), Some((today, _))) if day == today => time.to_owned(),
@@ -78,8 +78,8 @@ impl Later {
         let names = names(view);
         let sel = self.sel.shown(&names);
         let intro = if entries.is_empty() { "Nothing comes by itself. /goal TEXT works until it is done, /loop 30m TEXT repeats something, /schedule 18:00 TEXT does it later." }
-            else { "What the crew goes on with by itself, in its present mode. What comes later needs this computer to run." };
-        let intro = if !entries.is_empty() && view.state == crate::crew::db::State::Paused { "The crew is paused. Nothing of this comes until it goes on." } else { intro };
+            else { "What goes on or comes by itself, in the present mode. What comes later needs this computer to run." };
+        let intro = if !entries.is_empty() && view.state == crate::crew::db::State::Paused { "The work is paused. Nothing of this comes until it goes on." } else { intro };
         let mut lines: Vec<(Line<'static>, Option<usize>)> = marked("", intro, dim(), width, usize::MAX).into_iter().map(|line| (line, None)).collect();
         lines.push((Line::default(), None));
         let columns = |of: fn(&Entry) -> &str| entries.iter().map(|entry| of(entry).width()).max().unwrap_or(0);

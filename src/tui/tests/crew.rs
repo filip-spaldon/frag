@@ -243,6 +243,89 @@ fn a_commit_alone_folds_to_a_line_too() {
     assert!(out.contains("▸ Work · 1 commit on main"), "{out}");
 }
 
+/// The same window with one agent and its helper.
+fn solo() -> Crew {
+    let mut c = crew();
+    let def = CrewDef::solo(&crate::config::Config::default()).unwrap();
+    c.runner.conn.execute("UPDATE crews SET name='solo',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &c.sid]).unwrap();
+    look(&mut c.f.app);
+    c
+}
+
+/// What the window shows between its head and its input line.
+fn tells_no_roles(out: &str) -> String {
+    let lines: Vec<&str> = out.lines().collect();
+    let body = lines[1..lines.len() - 4].join("\n");
+    assert!(crate::crew::def::tests::names_roles(&body).is_none(), "{:?}: {out}", crate::crew::def::tests::names_roles(&body));
+    body
+}
+
+#[test]
+fn solo_shows_its_agents_and_no_roles() {
+    let mut c = solo();
+    // Before the first message.
+    c.runner.conn.execute("DELETE FROM crew_events WHERE session_id=?1", [&c.sid]).unwrap();
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    let sid = c.sid.clone();
+    c.f.app.show_crew(&sid, false);
+    let out = tells_no_roles(&c.see(130, 30));
+    assert!(out.contains("Claude works on it and calls the helper, Codex,"), "{out}");
+    // All that a turn can leave: notes, work of both, skills, a refusal, points left open.
+    let takes = c.write(Entry::new(Kind::User, "add a priority"));
+    let turn = c.turn("coordinator", None, json!({"takes": takes, "agent": "claude"}));
+    c.write(Entry::new(Kind::Said, "I look first.").role("coordinator").parent(turn));
+    c.write(Entry::new(Kind::Tool, "omarchy").role("coordinator").parent(turn).with(json!({"id": "s", "name": "Skill"})));
+    c.write(Entry::new(Kind::Subagent, "Find the callers").role("coordinator").parent(turn).with(json!({"native_id": "a"})));
+    c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": [{"path": c.folder.join("a.js"), "status": "M", "added": 3, "removed": 1}], "refs": []})));
+    c.job(1, "helper", JobState::Partial, Some(report(Outcome::Partial, "Half of it.", &["the docs"])));
+    let work = c.turn("helper", Some(1), json!({"agent": "codex"}));
+    c.write(Entry::new(Kind::Tool, "omarchy").role("helper").job(Some(1)).parent(work).with(json!({"id": "s2", "name": "Skill"})));
+    c.write(Entry::new(Kind::Refused, "touch /etc/x").role("helper").job(Some(1)).parent(work).with(json!({"by": {"user": "no"}})));
+    c.write(Entry::new(Kind::Result, "Half of it.").role("helper").job(Some(1)).parent(work));
+    c.write(Entry::new(Kind::TurnEnd, "").role("helper").job(Some(1)).parent(work));
+    let out = tells_no_roles(&c.see(100, 40));
+    let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
+    assert!([at("Claude  I look first."), at("Claude         1 file +3 -1"), at("Find the callers"), at("Helper")].is_sorted(), "{out}");
+    c.answers(turn, "It is there.");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
+    let out = tells_no_roles(&c.see(100, 40));
+    assert!(out.contains("It is there.") && out.contains("▸ How it went"), "{out}");
+    for _ in 0..4 {
+        c.key(KeyCode::Up);
+        c.key(KeyCode::Enter);
+        for (w, h) in [(100, 60), (60, 16), (50, 30)] { tells_no_roles(&c.see(w, h)); }
+        c.key(KeyCode::Esc);
+        c.see(100, 40);
+    }
+    // Another agent goes on: what is done stays with the one that did it.
+    let def = CrewDef::solo(&crate::config::Config::default()).unwrap().led_by(AgentKind::Codex);
+    c.runner.conn.execute("UPDATE crews SET def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &c.sid]).unwrap();
+    let sid = c.sid.clone();
+    c.f.app.show_crew(&sid, false);
+    let out = tells_no_roles(&c.see(100, 60));
+    assert!(out.contains("Claude  I look first.") && out.contains("· Claude  "), "{out}");
+}
+
+#[test]
+fn the_cards_of_solo_name_the_agents() {
+    let mut c = solo();
+    let turn = c.asks("go");
+    db::set_state(&c.runner.conn, &c.sid, db::State::Asks).unwrap();
+    let card = |c: &Crew, role: &str, card: &Card| db::add_card(&c.runner.conn, &c.sid, role, turn, card).unwrap();
+    let quota = |agent| Card::Quota { until: None, agent: Some(agent), hits: 1 };
+    let request = OwnedRequest { kind: OwnedKind::Command("cargo install x".into()), cwd: c.folder.clone(), agent_note: None };
+    let asks = Card::Permission { what: "cargo install x".into(), request, lasting: true, summary: None };
+    for (role, one, words) in [("coordinator", asks.clone(), "Claude wants to"), ("helper", asks, "Helper (Codex) wants to"), ("coordinator", Card::Rounds, "three rounds"),
+        ("coordinator", quota(AgentKind::Claude), "The quota of Claude is used up"), ("helper", quota(AgentKind::Agy), "The quota of Helper (Agy) is used up")] {
+        let id = card(&c, role, &one);
+        for (w, h) in [(100, 30), (60, 16)] {
+            let out = c.see(w, h);
+            assert!(crate::crew::def::tests::names_roles(&out.lines().skip(1).collect::<Vec<_>>().join("\n").replace("Commands", "")).is_none() && out.contains(words), "{out}");
+        }
+        c.runner.conn.execute("UPDATE crew_inbox SET status='done' WHERE id=?1", [id]).unwrap();
+    }
+}
+
 #[test]
 fn a_subagent_has_its_own_row() {
     let mut c = crew();
@@ -1534,7 +1617,7 @@ fn the_details_say_why_something_was_refused() {
     c.key(KeyCode::Up);
     c.key(KeyCode::Enter);
     let out = c.see(120, 30);
-    assert!(out.contains("refused: vendor-tool x") && out.contains("because: nobody knows it: the purpose is unclear") && out.contains("because: this role only reads or tests"), "{out}");
+    assert!(out.contains("refused: vendor-tool x") && out.contains("because: nobody knows it: the purpose is unclear") && out.contains("because: it may only read or test"), "{out}");
 }
 
 /// The details tell the steps as they came, and below them what is done now. A long thought folds.

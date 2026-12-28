@@ -892,7 +892,8 @@ mod tests {
 
     /// What the host sent until it closed the connection or `want` messages arrived.
     fn hear(stream: &mut UnixStream, want: usize) -> Vec<HostMsg> {
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // macOS refuses this once the host has closed the connection; then no read waits.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let mut reader = FrameReader::default();
         let mut msgs = Vec::new();
         let mut buf = [0; 4096];
@@ -999,7 +1000,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Linux cuts a name after 15 bytes, also within a character.
         let program = dir.path().join(std::ffi::OsStr::from_bytes(b"a) \xc5"));
-        std::os::unix::fs::symlink("/usr/bin/sleep", &program).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", &program).unwrap();
         let mut child = Command::new(&program).arg0("sleep").arg("60").spawn().unwrap();
         let found = start_ticks(child.id() as i32);
         let _ = child.kill();

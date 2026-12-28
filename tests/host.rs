@@ -30,7 +30,7 @@ fn frag_host_agent_runs_a_command_line_in_a_terminal() {
     let mut host = KillOnDrop(frag(&home)
         .args(["host", "--id", "h1", "--dir"]).arg(&dir)
         .args(["agent", "--link", "9c1e44d0", "--rows", "30", "--cols", "100", "--"])
-        .args(["/bin/sh", "-c", "/usr/bin/stty size; pwd; read -r line; exit 5"])
+        .args(["/bin/sh", "-c", "/bin/stty size; pwd; read -r line; exit 5"])
         .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
     let end = Instant::now() + Duration::from_secs(10);
     let info = loop {
@@ -166,7 +166,7 @@ fn frag_open_starts_the_agent_in_a_host_and_attaches_again() {
         std::fs::create_dir_all(home.join(folder)).unwrap();
     }
     let stub = home.join("bin/claude");
-    std::fs::write(&stub, "#!/bin/sh\necho stub-runs pane=${HERDR_PANE_ID:-none}\n/usr/bin/mkdir -p \"$CLAUDE_CONFIG_DIR/projects/w\"\nprintf '{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"%s\",\"cwd\":\"%s\",\"timestamp\":\"2030-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\\n' \"$2\" \"$PWD\" > \"$CLAUDE_CONFIG_DIR/projects/w/$2.jsonl\"\nwhile read -r line; do [ \"$line\" = end ] && exit 3; echo \"got $line\"; done\n").unwrap();
+    std::fs::write(&stub, "#!/bin/sh\necho stub-runs pane=${HERDR_PANE_ID:-none}\n/bin/mkdir -p \"$CLAUDE_CONFIG_DIR/projects/w\"\nprintf '{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"%s\",\"cwd\":\"%s\",\"timestamp\":\"2030-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\\n' \"$2\" \"$PWD\" > \"$CLAUDE_CONFIG_DIR/projects/w/$2.jsonl\"\nwhile read -r line; do [ \"$line\" = end ] && exit 3; echo \"got $line\"; done\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _stop = StopHosts(dir.clone());
 
@@ -232,7 +232,7 @@ fn a_late_reply_of_the_terminal_stays_off_the_agents_keys() {
         std::fs::create_dir_all(home.join(folder)).unwrap();
     }
     let stub = home.join("bin/claude");
-    std::fs::write(&stub, "#!/bin/sh\necho stub-runs\nread -r line\nprintf '%s' \"$line\" >\"$HOME/part\"\n/usr/bin/mv \"$HOME/part\" \"$HOME/typed\"\nexec /usr/bin/sleep 60\n").unwrap();
+    std::fs::write(&stub, "#!/bin/sh\necho stub-runs\nread -r line\nprintf '%s' \"$line\" >\"$HOME/part\"\n/bin/mv \"$HOME/part\" \"$HOME/typed\"\nexec /bin/sleep 60\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _stop = StopHosts(home.join("data/frag/run"));
     let mut open = frag(&home);
@@ -262,7 +262,7 @@ fn the_agent_learns_the_colors_of_the_users_terminal_at_once() {
     }
     // Asks in its first moment, as agents do.
     let stub = home.join("bin/claude");
-    std::fs::write(&stub, "#!/bin/sh\n/usr/bin/stty raw -echo\nprintf '\\033]11;?\\007'\n/usr/bin/dd bs=1 count=25 of=\"$HOME/part\" 2>/dev/null\n/usr/bin/mv \"$HOME/part\" \"$HOME/answer\"\nprintf answered\nexec /usr/bin/sleep 60\n").unwrap();
+    std::fs::write(&stub, "#!/bin/sh\n/bin/stty raw -echo\nprintf '\\033]11;?\\007'\n/bin/dd bs=1 count=25 of=\"$HOME/part\" 2>/dev/null\n/bin/mv \"$HOME/part\" \"$HOME/answer\"\nprintf answered\nexec /bin/sleep 60\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _stop = StopHosts(home.join("data/frag/run"));
     let mut open = frag(&home);

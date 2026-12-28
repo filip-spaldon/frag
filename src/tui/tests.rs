@@ -6322,7 +6322,7 @@ fn turning_crews_off_asks_and_stops_the_running_ones() {
 fn a_crew_that_does_not_stop_leaves_crews_on() {
     let (mut f, sid, folder) = crewed();
     let mut stubborn = std::process::Command::new("/bin/sh")
-        .args(["-c", "trap '' TERM; echo ready; while :; do /usr/bin/sleep 1; done"])
+        .args(["-c", "trap '' TERM; echo ready; while :; do /bin/sleep 1; done"])
         .stdout(std::process::Stdio::piped()).spawn().unwrap();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(stubborn.stdout.take().unwrap()), &mut String::new()).unwrap();
     crew_child(&mut f, &sid, &folder, &stubborn);

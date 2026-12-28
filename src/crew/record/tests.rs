@@ -478,7 +478,8 @@ fn commits_that_equal_the_first_branch_and_odd_names() {
     let (files, _) = whole_job(&mut recorder, 1, || {
         git(&repo, &["switch", "-q", "other"]);
         put(&repo.join("other.txt"), "one\n");
-        fs::write(repo.join(std::ffi::OsStr::from_bytes(b"\xff.txt")), "odd\n").unwrap();
+        // The file system of macOS takes only names that are text.
+        if cfg!(target_os = "linux") { fs::write(repo.join(std::ffi::OsStr::from_bytes(b"\xff.txt")), "odd\n").unwrap(); }
         commit(&repo, "as on main");
     });
     assert_eq!(names(&repo, &files), ["M other.txt"]);

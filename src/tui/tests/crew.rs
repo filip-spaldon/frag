@@ -244,6 +244,40 @@ fn a_commit_alone_folds_to_a_line_too() {
 }
 
 #[test]
+fn a_subagent_has_its_own_row() {
+    let mut c = crew();
+    let turn = c.asks("add a store");
+    c.job(1, "executor", JobState::Runs, None);
+    let work = c.turn("executor", Some(1), json!({}));
+    let of = |c: &Crew, kind: Kind, text: &str, payload: Value| { c.write(Entry::new(kind, text).role("executor").job(Some(1)).parent(work).with(payload)); };
+    for (id, name) in [("a", "Find the callers"), ("b", "Read the docs"), ("c", "c")] { of(&c, Kind::Subagent, name, json!({"native_id": id})); }
+    of(&c, Kind::Tool, "cargo test", json!({"id": "1", "name": "Bash", "agent": "a"}));
+    of(&c, Kind::Subagent, "", json!({"native_id": "b", "ended": true, "ok": true, "tokens": {"new": 12_000, "cached": 5, "out": 400}}));
+    of(&c, Kind::Subagent, "", json!({"native_id": "c", "ended": true, "ok": false, "tokens": null}));
+    let out = c.see(120, 40);
+    let row = |out: &str, text: &str| out.lines().find(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text}: {out}")).to_owned();
+    assert!(row(&out, "└").contains("Find the callers  runs cargo test"), "{out}");
+    // The one that runs it is the subagent, not its role.
+    assert!(row(&out, "Executor").contains("works with a subagent"), "{out}");
+    assert!(row(&out, "✓ Read the docs").contains("12k") && row(&out, "✓ Read the docs").contains("done") && row(&out, "✗ subagent").contains("failed"), "{out}");
+    for (w, h) in [(160, 8), (60, 16), (50, 30), (30, 30)] {
+        let out = c.see(w, h);
+        assert!(out.lines().all(|line| unicode_width::UnicodeWidthStr::width(line) <= usize::from(w)), "{w}: {out}");
+        if h == 30 { assert!(out.contains("└") && out.contains("Find"), "{w}: {out}"); }
+    }
+    // Many of them do not push the rest away.
+    for n in 0..9 { of(&c, Kind::Subagent, &format!("part {n}"), json!({"native_id": n.to_string()})); }
+    let out = c.see(120, 40);
+    assert!(out.matches("└").count() == 5 && out.contains("8 more subagents"), "{out}");
+    // The details name all of them, each where it began.
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    let out = c.see(120, 60);
+    assert!(out.contains("✓ subagent Read the docs: done · ") && out.contains("12k tokens") && out.contains("subagent part 8: "), "{out}");
+    c.answers(turn, "ok");
+}
+
+#[test]
 fn the_coordinator_has_one_row_while_it_works() {
     let mut c = crew();
     let turn = c.asks("fix the typo");

@@ -292,7 +292,8 @@ pub(super) fn unsay(conn: &Connection, session: &str, said: i64) -> Result<()> {
 /// The job and turn that started a native subagent.
 pub(super) fn subagent_origin(conn: &Connection, session: &str, role: &str, native_id: &str) -> Result<(Option<JobId>, Option<i64>)> {
     let mut query = conn.prepare_cached("SELECT task_id,parent_id FROM crew_events WHERE session_id=?1 AND role=?2
-        AND kind='subagent' AND json_extract(payload_json,'$.native_id')=?3 ORDER BY id DESC LIMIT 1")?;
+        AND kind='subagent' AND json_extract(payload_json,'$.native_id')=?3
+        AND json_extract(payload_json,'$.ended') IS NULL ORDER BY id DESC LIMIT 1")?;
     Ok(query.query_row(params![session, role, native_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?.unwrap_or_default())
 }

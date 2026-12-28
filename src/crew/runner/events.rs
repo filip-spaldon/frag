@@ -86,7 +86,7 @@ impl Runner {
             this.event(match turn { Some(turn) => new.parent(turn.id), None => new }).map(drop)
         };
         match &event {
-            DriverEvent::Thinking(_) | DriverEvent::BackgroundChanged | DriverEvent::TaskFinished { .. } | DriverEvent::Usage { .. } | DriverEvent::Context { .. } => {}
+            DriverEvent::Thinking(_) | DriverEvent::BackgroundChanged | DriverEvent::SubagentEnded { .. } | DriverEvent::TaskFinished { .. } | DriverEvent::Usage { .. } | DriverEvent::Context { .. } => {}
             // The last message is the answer, whatever it thought after that.
             other => self.thought(role, !matches!(other, DriverEvent::TurnDone { .. } | DriverEvent::Exited { .. }))?,
         }
@@ -110,14 +110,19 @@ impl Runner {
                 db::hide_native(&self.store.conn, &self.session, role, self.agent(role), &native_id)?;
                 log(self, Kind::Subagent, &name, json!({"native_id": native_id}))?;
             }
+            DriverEvent::SubagentEnded { native_id, ok, tokens } => {
+                log(self, Kind::Subagent, "", json!({"native_id": native_id, "ended": true, "ok": ok, "tokens": tokens}))?;
+            }
             DriverEvent::ProtocolError(error) => {
                 log(self, Kind::Error, &error, json!({}))?;
                 if let Some(turn) = &mut self.live(role).turn { turn.failure = error; }
             }
             DriverEvent::Notice(text) => log(self, Kind::Notice, &text, json!({}))?,
-            DriverEvent::ToolStart { id, name, summary } => {
+            DriverEvent::ToolStart { id, name, summary, agent } => {
                 self.said_so_far(role)?;
-                log(self, Kind::Tool, &summary, json!({"id": id, "name": name}))?;
+                let mut payload = json!({"id": id, "name": name});
+                if let Some(agent) = agent { payload["agent"] = json!(agent); }
+                log(self, Kind::Tool, &summary, payload)?;
                 if let Some(turn) = &mut self.live(role).turn {
                     if crate::crew::calls::is_tool(&name) { turn.crew_calls.insert(id.clone()); }
                     turn.tools.insert(id);
@@ -413,7 +418,7 @@ impl Runner {
     pub(super) fn refused_request(&mut self, role: &str, what: &str, by: RefusedBy, request: &OwnedRequest) -> Result<()> {
         let origin = match request.agent_note.as_deref().and_then(|note| note.strip_prefix("Subagent ")) {
             Some(claim) => db::events(&self.store.conn, &self.session, 0)?.into_iter().rev()
-                .find(|event| event.kind == Kind::Subagent && event.role.as_deref() == Some(role)
+                .find(|event| event.kind == Kind::Subagent && event.payload["ended"].is_null() && event.role.as_deref() == Some(role)
                     && (claim == event.text || claim.strip_prefix(&event.text).is_some_and(|rest| rest.starts_with(": "))))
                 .map_or_else(|| json!({}), |child| json!({"origin": "subagent", "subagent": child.payload["native_id"]})),
             None if matches!(request.kind, OwnedKind::Unknown) => json!({}),

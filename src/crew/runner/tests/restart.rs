@@ -110,7 +110,7 @@ fn a_process_that_frag_ended_is_reported_with_its_cause() {
 /// A crew call that was still on its way when a turn broke off must not count for the next one.
 #[test]
 fn a_turn_that_broke_off_takes_its_process_with_it() {
-    let tool = |name: &str| Step::Event(DriverEvent::ToolStart { id: "1".into(), name: name.into(), summary: String::new() });
+    let tool = |name: &str| Step::Event(DriverEvent::ToolStart { id: "1".into(), name: name.into(), summary: String::new(), agent: None });
     let end = || Step::Event(DriverEvent::ToolEnd { id: "1".into(), ok: true, summary: String::new() });
     let call = "mcp__frag-crew__crew_run";
     for (what, steps, again) in [
@@ -185,7 +185,7 @@ fn what_the_coordinator_could_not_take_up_is_not_lost() {
         let mut crew = Crew::new();
         crew.agents.turn(COORDINATOR, [give("executor", "build it")]);
         crew.agents.turn("executor", [report("done", "It is built."), done("")]);
-        let work = works.then(|| Step::Event(DriverEvent::ToolStart { id: "1".into(), name: "Read".into(), summary: String::new() }));
+        let work = works.then(|| Step::Event(DriverEvent::ToolStart { id: "1".into(), name: "Read".into(), summary: String::new(), agent: None }));
         crew.agents.turn(COORDINATOR, work.into_iter().chain(fails()));
         crew.say("build");
         if stops { crew.tell(Command::Stop); }

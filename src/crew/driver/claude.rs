@@ -125,6 +125,8 @@ pub(super) struct ClaudeDriver {
     usage: Option<Tokens>,
     /// What each message of a subagent used until then, by its id.
     helpers: BTreeMap<String, Tokens>,
+    /// The same for each subagent that runs, by its id.
+    spent: BTreeMap<String, BTreeMap<String, Tokens>>,
     /// The quota Claude refused last, with its reset.
     limit: Option<Option<i64>>,
     events: VecDeque<DriverEvent>,
@@ -186,7 +188,7 @@ impl ClaudeDriver {
             child, _files: Vec::new(), cwd: role.cwd.to_owned(), native_id,
             access: role.def.access, native_mode: role_mode(role.mode, role.def.access), planned: role.mode == Mode::Plan,
             resume_prompt: role.resume.filter(|_| !role.prompt.is_empty()).map(|_| role.prompt.to_owned()),
-            active: false, asked: false, added: VecDeque::new(), first: String::new(), begins: None, interrupting: false, usage: role.resume.is_none().then(Tokens::default), helpers: BTreeMap::new(), limit: None, events: VecDeque::new(),
+            active: false, asked: false, added: VecDeque::new(), first: String::new(), begins: None, interrupting: false, usage: role.resume.is_none().then(Tokens::default), helpers: BTreeMap::new(), spent: BTreeMap::new(), limit: None, events: VecDeque::new(),
             pending: BTreeMap::new(), seen_requests: VecDeque::new(), seen_responses: VecDeque::new(),
             unanswered: VecDeque::new(),
             hooks: BTreeMap::new(), tools: BTreeMap::new(), passed: BTreeMap::new(), refused: VecDeque::new(),
@@ -356,7 +358,9 @@ impl ClaudeDriver {
                 }
             }
             Some("task_started") if frame["task_type"] == "local_agent" => {
-                self.register_agent(strings(&frame["task_id"]), Some(strings(&frame["description"])));
+                let id = strings(&frame["task_id"]);
+                self.register_agent(id, Some(strings(&frame["description"])));
+                if self.agents.contains_key(id) { self.spent.entry(id.into()).or_default(); }
             }
             Some("task_started") if frame["task_type"] == "local_bash" => {
                 let command = self.tools.get(strings(&frame["tool_use_id"])).and_then(|kind| match kind {
@@ -380,7 +384,10 @@ impl ClaudeDriver {
                 }
                 self.events.push_back(DriverEvent::BackgroundChanged);
             }
-            Some("task_updated" | "task_notification") => self.task_done(frame),
+            Some("task_updated" | "task_notification") => {
+                self.agent_done(frame);
+                self.task_done(frame);
+            }
             Some("compact_boundary") if is_own(frame) => {
                 let size = |name| frame["compact_metadata"][name].as_u64();
                 let mut made = self.room.made();
@@ -410,6 +417,20 @@ impl ClaudeDriver {
         let name = name.filter(|name| !name.is_empty()).unwrap_or(id).to_owned();
         self.events.push_back(DriverEvent::SubagentStarted { native_id: id.into(), name: name.clone() });
         self.agents.insert(id.into(), name);
+    }
+
+    /// Claude says it twice: the first counts.
+    fn agent_done(&mut self, frame: &Value) {
+        let id = strings(&frame["task_id"]);
+        let ok = match frame["status"].as_str().unwrap_or_else(|| strings(&frame["patch"]["status"])) {
+            "completed" => Some(true),
+            "failed" => Some(false),
+            "killed" | "stopped" => None,
+            _ => return,
+        };
+        let Some(spent) = self.spent.remove(id) else { return };
+        let tokens = spent.into_values().fold(Tokens::default(), |mut all, message| { all += message; all });
+        self.events.push_back(DriverEvent::SubagentEnded { native_id: id.into(), ok, tokens: (tokens != Tokens::default()).then_some(tokens) });
     }
 
     fn task_started(&mut self, frame: &Value, command: Option<String>) {
@@ -604,6 +625,10 @@ impl ClaudeDriver {
         if !own && self.usage.is_none() && self.helpers.len() < MAX_PENDING && let Some(id) = frame["message"]["id"].as_str() {
             self.helpers.insert(id.into(), used(&frame["message"]["usage"]));
         }
+        let agent = frame["agent_id"].as_str().filter(|id| self.agents.contains_key(*id));
+        if let Some(spent) = agent.and_then(|id| self.spent.get_mut(id)).filter(|spent| spent.len() < MAX_PENDING) && let Some(id) = frame["message"]["id"].as_str() {
+            spent.insert(id.into(), used(&frame["message"]["usage"]));
+        }
         for block in rows(blocks) {
             match block["type"].as_str() {
                 Some("text") if frame["type"] == "assistant" => {
@@ -624,7 +649,7 @@ impl ClaudeDriver {
                         OwnedKind::Edit(paths) => paths.first().and_then(|path| path.to_str()).unwrap_or(name),
                         _ => block["input"]["description"].as_str().unwrap_or(name),
                     };
-                    self.events.push_back(DriverEvent::ToolStart { id: id.into(), name: name.into(), summary: summary.into() });
+                    self.events.push_back(DriverEvent::ToolStart { id: id.into(), name: name.into(), summary: summary.into(), agent: agent.map(str::to_owned) });
                     self.track_tool(id, kind);
                     if own { self.plans(id, name, &block["input"]); }
                 }

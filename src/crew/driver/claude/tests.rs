@@ -179,6 +179,32 @@ fn subagent_requests_and_tokens_belong_to_the_role() {
     assert_eq!(usage, vec![(new, total["cacheReadInputTokens"].as_u64().unwrap(), total["outputTokens"].as_u64().unwrap())]);
 }
 
+#[test]
+fn a_subagent_says_what_it_runs_when_it_ends_and_what_it_used() {
+    let mut driver = parser();
+    let system = |subtype: &str, more: Value| {
+        let mut frame = json!({"type":"system","subtype":subtype,"session_id":NATIVE,"task_id":"sub"});
+        frame.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        frame
+    };
+    let step = |message: &str, call: &str, own: bool| json!({"type":"assistant","parent_tool_use_id":(!own).then_some("call"),"agent_id":(!own).then_some("sub"),
+        "message":{"id":message,"content":[{"type":"tool_use","id":call,"name":"Bash","input":{"command":"ls"}}],
+            "usage":{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":50,"output_tokens":8}}});
+    for frame in [system("task_started", json!({"task_type":"local_agent","description":"Look around"})), step("own", "t0", true),
+        // One message comes as a frame for each of its parts.
+        step("m1", "t1", false), step("m1", "t2", false), step("m2", "t3", false),
+        system("task_progress", json!({"description":"Running ls"})), system("task_updated", json!({"patch":{"status":"completed"}})),
+        system("task_notification", json!({"status":"completed","summary":"done"}))] { driver.frame(&frame).unwrap(); }
+    let by: Vec<_> = driver.events.iter().filter_map(|e| match e { DriverEvent::ToolStart { id, agent, .. } => Some((id.as_str(), agent.as_deref())), _ => None }).collect();
+    assert_eq!(by, [("t0", None), ("t1", Some("sub")), ("t2", Some("sub")), ("t3", Some("sub"))]);
+    let ended: Vec<_> = driver.events.iter().filter_map(|e| match e { DriverEvent::SubagentEnded { native_id, ok, tokens } => Some((native_id.as_str(), *ok, *tokens)), _ => None }).collect();
+    assert_eq!(ended, [("sub", Some(true), Some(Tokens { new: 204, cached: 100, out: 16 }))], "once, though Claude says it twice");
+    // It is told to go on, and the user stops it.
+    driver.frame(&system("task_started", json!({"task_type":"local_agent","description":"Look around"}))).unwrap();
+    driver.frame(&system("task_notification", json!({"status":"killed"}))).unwrap();
+    assert!(matches!(driver.events.back(), Some(DriverEvent::SubagentEnded { ok: None, tokens: None, .. })));
+}
+
 /// Claude goes on with its totals when a session is resumed. What came before is not used again.
 #[test]
 fn a_resumed_session_counts_only_what_is_new() {

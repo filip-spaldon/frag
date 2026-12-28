@@ -75,6 +75,8 @@ pub(super) struct AgyDriver {
     permissions: BTreeMap<RequestId, Permission>,
     seen_requests: BTreeSet<RequestId>,
     children: BTreeMap<String, String>,
+    /// Those that did something in this turn.
+    working: BTreeSet<String>,
     invocation: Option<(String, String)>,
     overlapping_children: bool,
     named_child: bool,
@@ -133,7 +135,7 @@ impl AgyDriver {
             preamble: role.prompt.into(),
             active: None, before: None, broke: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
             text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), commands_seen: false, room: Room::default(), makes_room: false, paths: paths.clone(), permissions: BTreeMap::new(),
-            seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
+            seen_requests: BTreeSet::new(), children: BTreeMap::new(), working: BTreeSet::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
             access: role.def.access, wants_auto: wants_auto(role.mode, role.def.access), in_auto: false, no_auto: None,
             who: (role.session.into(), role.role.into()),
@@ -385,7 +387,9 @@ impl AgyDriver {
             };
             self.events.push_back(DriverEvent::ToolStart {
                 id: id.into(), name: clipped_tail(&name).into(), summary: clipped_tail(strings(&update["title"])).into(),
+                agent: id.split_once(":call_").map(|(child, _)| child).filter(|child| self.children.contains_key(*child)).map(str::to_owned),
             });
+            if let Some((child, _)) = id.split_once(":call_") && self.children.contains_key(child) { self.working.insert(child.into()); }
         }
         let tool = self.tools.entry(id.into()).or_default();
         if let Some(line) = command_line(update) {
@@ -500,6 +504,8 @@ impl AgyDriver {
         }
         // For a room it was asked for Agy sends no news of its own.
         if std::mem::take(&mut self.makes_room) && !cut && !refused { self.events.push_back(self.room.made()); }
+        // Agy does not say when one of them ends. A later step of it shows that it goes on.
+        self.events.extend(std::mem::take(&mut self.working).into_iter().map(|native_id| DriverEvent::SubagentEnded { native_id, ok: None, tokens: None }));
         self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
         if let Some(why) = &self.no_auto && TOLD_NO_AUTO.lock().unwrap_or_else(PoisonError::into_inner).insert(self.who.clone()) {
             let text = format!("Antigravity did not take its mode auto and goes on in default, where it asks about everything: {why}");

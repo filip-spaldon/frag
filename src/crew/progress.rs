@@ -105,6 +105,7 @@ pub struct Work {
     pub tests: Vec<(String, i64)>,
     /// What became of the branches, in words.
     pub branches: Vec<String>,
+    pub subagents: Vec<super::subagents::Subagent>,
 }
 
 /// All lines added and removed. None before any is counted.
@@ -157,7 +158,7 @@ impl View {
         roles.into_iter().map(|role| {
             let own = || turn.events.iter().filter(|event| event.role.as_deref() == Some(role));
             let jobs = turn.jobs.iter().copied().filter(|job| self.jobs.get(job).is_some_and(|job| job.job.role == role)).collect();
-            Work { role: role.into(), jobs, files: self.edits(own(), !over), tests: self.tests_of(own()), branches: branches(own()) }
+            Work { role: role.into(), jobs, files: self.edits(own(), !over), tests: self.tests_of(own()), branches: branches(own()), subagents: self.subagents(own(), crate::model::now_ms()) }
         }).collect()
     }
 

@@ -174,7 +174,7 @@ impl View {
         let begun = |event: &&Event| event.kind == Kind::Turn && event.job == job && event.role.as_deref().is_some_and(|role| job.is_some() || role == COORDINATOR);
         // Of its present turn only: an earlier one ended with a text and tools of its own.
         let events = turn.map_or(&[][..], |turn| turn.events.iter().rposition(|event| begun(&event)).map_or(&[][..], |at| &turn.events[at..]));
-        super::doing::doing(events.iter().filter(|event| event.job == job && (job.is_some() || event.role.as_deref() == Some(COORDINATOR))), &self.cwd, now)
+        super::doing::doing(events.iter().filter(|event| event.payload["agent"].is_null() || event.kind != Kind::Tool).filter(|event| event.job == job && (job.is_some() || event.role.as_deref() == Some(COORDINATOR))), &self.cwd, now)
     }
 
     /// The role that makes room in its session while no other turn runs.
@@ -281,11 +281,11 @@ impl View {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn view(events: &[(i64, Kind, &str, Value)]) -> View {
+    pub(in crate::crew) fn view(events: &[(i64, Kind, &str, Value)]) -> View {
         let mut view = View { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
             turns: Vec::new(), jobs: BTreeMap::new(), job_agents: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), tasks: Vec::new(), coordinator_commands: None, next_roles: BTreeMap::new(), off_roles: BTreeMap::new(), contexts: BTreeMap::new(), goal: None, timers: Vec::new(), queue: Default::default(), rooms: BTreeMap::new(), tests: BTreeSet::new(), now: 0, last: 0 };
         for (id, kind, text, payload) in events {

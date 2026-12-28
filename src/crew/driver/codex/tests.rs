@@ -456,6 +456,10 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
         (OwnedKind::Edit(vec!["/project/p.txt".into()]), Path::new("/role")),
         (OwnedKind::Command("/usr/bin/bash -lc 'cat a.txt'".into()), Path::new("/project")),
     ]);
+    let by: Vec<_> = driver.events.iter().filter_map(|e| match e { DriverEvent::ToolStart { agent, .. } => Some(agent.as_deref()), _ => None }).collect();
+    assert!(!by.is_empty() && by.iter().all(|agent| *agent == Some("child-thread")), "{by:?}");
+    let ended: Vec<_> = driver.events.iter().filter_map(|e| match e { DriverEvent::SubagentEnded { native_id, ok, tokens } => Some((native_id.as_str(), *ok, tokens.is_some())), _ => None }).collect();
+    assert_eq!(ended, [("child-thread", Some(true), true)]);
     let mut saw_child = false;
     let mut notes = Vec::new();
     let mut total = Tokens::default();

@@ -549,7 +549,7 @@ fn unknown_request_is_a_one_time_card_in_every_mode_but_auto() {
 /// A worktree that the crew made for its work is its own.
 #[test]
 fn codex_may_write_to_the_worktrees_of_the_crew() {
-    let start = |id: &str, text: &str| Step::Event(DriverEvent::ToolStart { id: id.into(), name: "Bash".into(), summary: text.into() });
+    let start = |id: &str, text: &str| Step::Event(DriverEvent::ToolStart { id: id.into(), name: "Bash".into(), summary: text.into(), agent: None });
     let end = |id: &str| Step::Event(DriverEvent::ToolEnd { id: id.into(), ok: true, summary: String::new() });
     for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
         let mut def = crew_without_checks(Mode::Auto);
@@ -803,7 +803,7 @@ fn antigravity_goes_on_after_a_refusal() {
 #[test]
 fn only_a_whole_turn_goes_on_after_a_refusal() {
     let ends = |cut| Step::Event(DriverEvent::TurnDone { text: "Refused.".into(), refused: true, cut });
-    let call = || Step::Event(DriverEvent::ToolStart { id: "1".into(), name: "mcp__frag-crew__crew_report".into(), summary: String::new() });
+    let call = || Step::Event(DriverEvent::ToolStart { id: "1".into(), name: "mcp__frag-crew__crew_report".into(), summary: String::new(), agent: None });
     for (what, steps, sent, state) in [
         ("a refusal alone", vec![ends(false)], 2, State::Idle),
         ("an error", vec![ends(true)], 1, State::Idle),

@@ -8,6 +8,7 @@ use crate::cli::plain as printable;
 use crate::crew::db::{JobState, Kind};
 use crate::crew::def::{Access, COORDINATOR, role_name};
 use crate::crew::progress::{Edit, Part, Work, lines};
+use crate::crew::subagents::Subagent;
 use crate::crew::view::{Job, Turn};
 use crate::crew::Tokens;
 use crate::model::now_ms;
@@ -20,6 +21,8 @@ use unicode_width::UnicodeWidthStr;
 const NOTES: usize = 6;
 /// Rows for the names of a role's files.
 const FILE_ROWS: usize = 2;
+/// Rows for the subagents of a role.
+const SUBAGENTS: usize = 4;
 /// From this width on the notes stand in columns.
 const WIDE: usize = 60;
 
@@ -32,6 +35,32 @@ fn amount(files: &[Edit]) -> Vec<Span<'static>> {
 
 fn counted(lines: Option<(u64, u64)>) -> Vec<Span<'static>> {
     lines.map_or_else(Vec::new, |(added, removed)| vec![Span::styled(format!(" +{added}"), theme::added()), Span::styled(format!(" -{removed}"), theme::removed())])
+}
+
+pub(super) fn subagent_name(one: &Subagent) -> String { if one.name.trim().is_empty() { "subagent".into() } else { one.name.split_whitespace().collect::<Vec<_>>().join(" ") } }
+
+/// Not every agent has a tool that runs as long as its subagents do.
+fn at_work(doing: &crate::crew::doing::Doing, work: &Work) -> String {
+    if doing.words == "thinks" && work.subagents.iter().any(|one| one.ended.is_none()) { "works with a subagent".into() } else { now(doing) }
+}
+
+pub(super) fn subagent_words(one: &Subagent) -> String {
+    match (one.ended, one.ok) {
+        (None, _) => now(&one.doing),
+        (_, Some(true)) => "done".into(),
+        (_, Some(false)) => "failed".into(),
+        // Its agent did not say how.
+        _ => "ended".into(),
+    }
+}
+
+pub(super) fn subagent_mark(one: &Subagent, step: usize) -> (&'static str, ratatui::style::Style) {
+    match (one.ended, one.ok) {
+        (None, _) => (crew_motion::mark(step), theme::accent()),
+        (_, Some(true)) => ("✓", theme::ok()),
+        (_, Some(false)) => ("✗", theme::err()),
+        _ => ("·", dim()),
+    }
 }
 
 fn width_of(spans: &[Span]) -> usize { spans.iter().map(Span::width).sum() }
@@ -133,7 +162,7 @@ impl Rows<'_> {
         self.rows.push(Row { line: ruled_in(vec![Span::styled(" Work", bold())], &end, wide, theme::line()), item: None, live: !over, files: Vec::new() });
         for work in &work { self.worker(at, work, over); }
         if self.leads() && at == view.now && !work.iter().any(|work| work.role == COORDINATOR) {
-            self.worker(at, &Work { role: COORDINATOR.into(), jobs: Vec::new(), files: Vec::new(), tests: Vec::new(), branches: Vec::new() }, false);
+            self.worker(at, &Work { role: COORDINATOR.into(), jobs: Vec::new(), files: Vec::new(), tests: Vec::new(), branches: Vec::new(), subagents: Vec::new() }, false);
         }
         true
     }
@@ -141,7 +170,7 @@ impl Rows<'_> {
     /// The roles that have a row for a turn: the Coordinator only once it changed or tested something.
     pub(super) fn works(&self, at: usize, turn: &Turn) -> Vec<Work> {
         let mut work = self.view.work(turn, self.view.is_over(at, turn));
-        work.retain(|work| !work.jobs.is_empty() || !work.files.is_empty() || !work.tests.is_empty() || !work.branches.is_empty());
+        work.retain(|work| !work.jobs.is_empty() || !work.files.is_empty() || !work.tests.is_empty() || !work.branches.is_empty() || !work.subagents.is_empty());
         work
     }
 
@@ -214,13 +243,13 @@ impl Rows<'_> {
         let asked = view.cards.iter().any(|(_, role, _)| *role == work.role);
         let busy = match state {
             Some(JobState::Runs) if asked => Some("waits for your answer".to_owned()),
-            Some(JobState::Runs) => job.map(|job| now(&view.doing(Some(job.job.id), now_ms()))),
+            Some(JobState::Runs) => job.map(|job| at_work(&view.doing(Some(job.job.id), now_ms()), work)),
             Some(JobState::Queued) => Some(match view.jobs.values().find(|job| job.job.state == JobState::Runs).filter(|other| other.job.role != work.role) {
                 Some(other) => format!("waits for {}", role_name(&other.job.role)),
                 None => word.clone(),
             }),
             Some(JobState::Waits) => Some(word.clone()),
-            _ if leads => Some(now(&view.doing(None, now_ms()))),
+            _ if leads => Some(at_work(&view.doing(None, now_ms()), work)),
             _ => None,
         }.map(|words| printable(&words).into_owned());
         let line = self.line(vec![Span::styled(format!("  {mark} "), style)], (&work.role, agent), self.widths(), &cost, busy.as_ref().map_or(12, |words| words.width().min(12)), |room| match &busy {
@@ -236,6 +265,37 @@ impl Rows<'_> {
             if !plan.0.is_empty() { self.rows.push(Row { line: crew_progress::step(&plan, indent, wide), item, live: true, files: Vec::new() }); }
         }
         if !work.files.is_empty() { for (line, files) in names(&work.files, indent, wide) { self.rows.push(Row { line, item, live: runs, files }); } }
+        self.subagents(&work.subagents, item);
+    }
+
+    /// Those that work, then the last ones, in the order they began.
+    fn subagents(&mut self, all: &[Subagent], item: Option<Item>) {
+        let mut shown: Vec<&Subagent> = all.iter().filter(|one| one.ended.is_none()).take(SUBAGENTS).collect();
+        shown.extend(all.iter().rev().filter(|one| one.ended.is_some()).take(SUBAGENTS - shown.len()));
+        shown.sort_by_key(|one| one.event);
+        let wide = self.width.min(COLUMNS);
+        for one in &shown {
+            let (mark, style) = subagent_mark(one, self.step);
+            let lead = [Span::styled("    └ ", dim()), Span::styled(format!("{mark} "), style)];
+            let took = one.ended.unwrap_or_else(now_ms) - one.began;
+            let cost = columns(Some(super::crew_talk::span(took)), one.tokens);
+            let room = wide.saturating_sub(width_of(&lead));
+            // Where both do not fit, what it does is worth more than what it cost.
+            let cost = if room >= cost.width() + 24 { cost } else { String::new() };
+            let room = room.saturating_sub(if cost.is_empty() { 0 } else { cost.width() + 2 });
+            let words = printable(&subagent_words(one)).into_owned();
+            let name = head_fit(&printable(&subagent_name(one)), room.saturating_sub(words.width() + 2).max(room / 2));
+            let words = head_fit(&words, room.saturating_sub(name.width() + 2));
+            let mut spans = Vec::from(lead);
+            spans.push(Span::raw(format!("{name}  ")));
+            if one.ended.is_none() { spans.extend(crew_motion::lit(&words, self.step)); } else { spans.push(Span::styled(words, dim())); }
+            if !cost.is_empty() { spans.push(Span::styled(format!("{}{cost}", " ".repeat(wide.saturating_sub(width_of(&spans) + cost.width()))), dim())); }
+            self.rows.push(Row { line: Line::from(spans), item, live: one.ended.is_none(), files: Vec::new() });
+        }
+        if all.len() > shown.len() {
+            let more = plural(all.len() - shown.len(), "more subagent", "more subagents");
+            self.rows.push(Row { line: Line::styled(format!("    └ {more}"), dim()), item, live: false, files: Vec::new() });
+        }
     }
 
     /// Its files, how the tests ended and what became of the branches, in the room there is. `word`: how it stands if it is not done.

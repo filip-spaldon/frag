@@ -33,7 +33,7 @@ fn words(name: &str, about: &str, cwd: &str) -> String {
         "Read" | "read" => with("reads", short(about), "reads files"),
         "Glob" | "Grep" | "search" => "searches the files".into(),
         "WebFetch" | "WebSearch" | "webSearch" | "fetch" => "looks on the web".into(),
-        "Task" | "Agent" | "collabAgentToolCall" => "works with a subagent".into(),
+        "Task" | "Agent" | "collabAgentToolCall" | "invoke_subagent" => "works with a subagent".into(),
         "Skill" => with("loads the skill", about.split(' ').next().unwrap_or_default().into(), "loads a skill"),
         "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" => "plans its work".into(),
         "TaskStop" => "stops a background task".into(),

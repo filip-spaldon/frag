@@ -498,6 +498,7 @@ fn subagent_tokens_count_to_the_role() {
     crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
     crew.agents.turn("executor", [
         Step::Event(DriverEvent::SubagentStarted { native_id: "child".into(), name: "search".into() }),
+        Step::Event(DriverEvent::SubagentEnded { native_id: "child".into(), ok: Some(true), tokens: None }),
         Step::Event(parent.into()),
         report("done", "First."), done(""),
     ]);

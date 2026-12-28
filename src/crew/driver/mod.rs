@@ -223,11 +223,14 @@ pub enum DriverEvent {
     Message(String),
     /// A part of what the agent thinks, as far as it tells.
     Thinking(String),
-    ToolStart { id: String, name: String, summary: String },
+    /// `agent`: the native id of the subagent that calls it.
+    ToolStart { id: String, name: String, summary: String, agent: Option<String> },
     ToolEnd { id: String, ok: bool, summary: String },
     /// An edit tool wrote this file.
     FileChange { path: String },
     SubagentStarted { native_id: String, name: String },
+    /// It is done with what it was started for, but can be told to go on. `ok`, `tokens`: if the agent says so.
+    SubagentEnded { native_id: String, ok: Option<bool>, tokens: Option<Tokens> },
     /// `escalated`: it would run outside the sandbox of its agent, whatever it is.
     Request { id: RequestId, request: OwnedRequest, escalated: bool },
     /// Nobody waits for an answer, or the yes the request got let nothing run.

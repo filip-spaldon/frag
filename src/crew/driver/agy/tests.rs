@@ -474,6 +474,11 @@ fn subagent_requests_and_tokens_belong_to_the_role() -> Result<()> {
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Request { request, .. }
         if request.kind == OwnedKind::Command("git tag sub2".into())
         && request.agent_note.as_deref().is_some_and(|note| note.contains("Command Runner")))));
+    // Agy never says that it ended, so the end of the turn stands for it.
+    let events: Vec<_> = driver.events.iter().collect();
+    assert!(matches!(&events[events.len() - 2..], [DriverEvent::SubagentEnded { native_id, ok: None, tokens: None }, DriverEvent::TurnDone { .. }] if native_id == CHILD));
+    assert!(events.iter().any(|e| matches!(e, DriverEvent::ToolStart { agent: Some(agent), .. } if agent == CHILD)));
+    assert!(events.iter().any(|e| matches!(e, DriverEvent::ToolStart { agent: None, .. })));
     let usage: Vec<_> = driver.events.iter().filter(|e| matches!(e, DriverEvent::Usage { .. })).collect();
     assert!(matches!(&usage[..], [DriverEvent::Usage { new: 29390, cached: 58480, out: 990 }]));
 

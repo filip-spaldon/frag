@@ -2,7 +2,7 @@
 //! order they came. What is done now is apart from them: the window keeps it in sight.
 
 use super::code::{self, Lang};
-use super::{crew_motion, crew_progress, crew_talk};
+use super::{crew_motion, crew_progress, crew_talk, crew_work};
 use super::crew_talk::{Item, images, marked, points, role_name, ruled, span, status, strings, time, time_of, yours};
 use super::markdown;
 use super::theme::{self, accent, bold, dim, err, plain, warn};
@@ -11,6 +11,7 @@ use crate::cli::plain as printable;
 use crate::crew::{JobId, Tokens};
 use crate::crew::db::{Event, JobState, Kind, TaskState};
 use crate::crew::def::{COORDINATOR, RoleDef};
+use crate::crew::subagents::Subagent;
 use crate::crew::view::{Turn, View};
 use ratatui::text::{Line, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +39,7 @@ struct Page<'a> {
     unfolded: &'a BTreeSet<i64>,
     folds: BTreeMap<usize, i64>,
     now: Vec<Line<'static>>,
+    subagents: Vec<Subagent>,
 }
 
 #[derive(Default)]
@@ -61,7 +63,7 @@ pub(super) fn grows(view: &View, item: Item) -> bool {
 
 /// `word`, `alive`: what the crew does, and whether its process runs.
 pub(super) fn details(view: &View, item: Item, (word, alive): (&'static str, bool), width: usize, unfolded: &BTreeSet<i64>, shown: Shown) -> Details {
-    let mut page = Page { view, word, alive, shown, width, lines: Vec::new(), speaker: None, last: None, unfolded, folds: BTreeMap::new(), now: Vec::new() };
+    let mut page = Page { view, word, alive, shown, width, lines: Vec::new(), speaker: None, last: None, unfolded, folds: BTreeMap::new(), now: Vec::new(), subagents: Vec::new() };
     match item {
         Item::Turn(at) => {
             let Some(turn) = view.turns.get(at) else { return Default::default() };
@@ -232,8 +234,13 @@ impl Page<'_> {
     /// The events as they came. The answer to a question of frag stays below it.
     fn events<'e>(&mut self, events: impl Iterator<Item = &'e Event>) {
         let mut steps: Vec<Vec<&Event>> = Vec::new();
+        let events: Vec<&Event> = events.collect();
+        // Each role names its own.
+        let roles: BTreeSet<&str> = events.iter().filter(|event| event.kind == Kind::Subagent).filter_map(|event| event.role.as_deref()).collect();
+        self.subagents = roles.into_iter().flat_map(|role| self.view.subagents(events.iter().copied().filter(move |event| event.role.as_deref() == Some(role)), crate::model::now_ms())).collect();
         for event in events {
-            if matches!(event.kind, Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent) { continue; }
+            if matches!(event.kind, Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File)
+                || event.kind == Kind::Subagent && !self.subagents.iter().any(|one| one.event == event.id) { continue; }
             let asked = |step: &&mut Vec<&Event>| step[0].kind == Kind::Card && step[0].payload["card"] == event.payload["card"];
             match steps.iter_mut().rev().find(asked).filter(|_| event.kind == Kind::Settled) {
                 Some(step) => step.push(event),
@@ -261,7 +268,7 @@ impl Page<'_> {
         let role = event.role.as_deref().unwrap_or("frag");
         self.speaks(event, if event.kind == Kind::Job { COORDINATOR } else { role });
         // Short commands stand together; all else, and code of several lines, stands apart.
-        let short = |kind| kind == Kind::Command && !event.text.trim_end().contains('\n');
+        let short = |kind| kind == Kind::Subagent || kind == Kind::Command && !event.text.trim_end().contains('\n');
         if self.last.is_some_and(|last| last != event.kind || !short(last)) && !(event.kind == Kind::Settled && self.last == Some(Kind::Card)) { self.gap(); }
         self.last = Some(if event.kind == Kind::Command && !short(event.kind) { Kind::Said } else { event.kind });
         match event.kind {
@@ -305,8 +312,21 @@ impl Page<'_> {
             }
             Kind::Error => self.text("  ✗ ", &event.text, err()),
             Kind::Notice | Kind::Undo => self.text("  ", &event.text, dim()),
-            Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent => {}
+            Kind::Subagent => self.subagent(event.id),
+            Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Plan | Kind::Tool | Kind::ToolEnd | Kind::File => {}
         }
+    }
+
+    /// Where it began stands how it is with it now.
+    fn subagent(&mut self, event: i64) {
+        let Some(one) = self.subagents.iter().find(|one| one.event == event) else { return };
+        let (mark, style) = crew_work::subagent_mark(one, crew_motion::step());
+        let took = span(one.ended.unwrap_or_else(crate::model::now_ms) - one.began);
+        let tokens = (one.tokens.new + one.tokens.out > 0).then(|| format!("{} tokens", theme::token_amount((one.tokens.new + one.tokens.out) as i64)));
+        let words = [crew_work::subagent_words(one), took].into_iter().chain(tokens).collect::<Vec<_>>().join(" · ");
+        let text = format!("subagent {}: {words}", crew_work::subagent_name(one));
+        let style = if one.ok == Some(true) { dim() } else { style };
+        self.lines.extend(marked(&format!("  {mark} "), &printable(&text), style, self.width, usize::MAX));
     }
 
     /// The role's own word on its job, which can differ from what frag shows.

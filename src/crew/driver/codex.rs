@@ -456,6 +456,12 @@ impl CodexDriver {
                     return self.protocol_error("Codex spawned a subagent with agents.enabled=false");
                 }
             }
+            "subAgentActivity" if item["kind"] == "completed" && ended => {
+                let child = strings(&item["agentThreadId"]);
+                if self.children.contains_key(child) {
+                    self.events.push_back(DriverEvent::SubagentEnded { native_id: child.into(), ok: Some(true), tokens: self.totals.get(child).copied() });
+                }
+            }
             "agentMessage" | "plan" if ended && thread == self.thread && self.reviews.done.is_none() => {
                 if let Some(text) = nonempty(&item["text"]) {
                     if kind == "agentMessage" && let Some(turn) = &mut self.turn {
@@ -490,7 +496,8 @@ impl CodexDriver {
                         if let Some(paths) = file_paths(&item["changes"]) { self.edits.insert(key, paths); }
                     }
                     let name = if kind == "mcpToolCall" { mcp_tool(strings(&item["server"]), strings(&item["tool"])) } else { kind.into() };
-                    self.events.push_back(DriverEvent::ToolStart { id: format!("{thread}/{id}"), name, summary });
+                    let agent = self.children.contains_key(thread).then(|| thread.to_owned());
+                    self.events.push_back(DriverEvent::ToolStart { id: format!("{thread}/{id}"), name, summary, agent });
                 }
             }
             _ => {}

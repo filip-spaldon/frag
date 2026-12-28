@@ -8,7 +8,7 @@ fn goal(text: &str) -> Command { Command::Goal(Some(text.into())) }
 
 fn judge(status: &str) -> Step { Step::Call("crew_goal", json!({"status": status, "why": "cargo test passes"})) }
 
-fn works(id: &str) -> Step { Step::Event(DriverEvent::ToolStart { id: id.into(), name: "Read".into(), summary: "a.rs".into() }) }
+fn works(id: &str) -> Step { Step::Event(DriverEvent::ToolStart { id: id.into(), name: "Read".into(), summary: "a.rs".into(), agent: None }) }
 
 fn view(crew: &Crew) -> View { View::open(&crew.store, &crew.session).unwrap() }
 

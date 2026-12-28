@@ -193,7 +193,7 @@ fn own_words(text: &str) -> String { noise::user_text(text) }
 #[test]
 fn a_message_before_a_tool_is_in_the_log_at_once_and_only_once() {
     let mut crew = Crew::new();
-    let tool = |id: &str| Step::Event(DriverEvent::ToolStart { id: id.into(), name: "Read".into(), summary: "a.rs".into() });
+    let tool = |id: &str| Step::Event(DriverEvent::ToolStart { id: id.into(), name: "Read".into(), summary: "a.rs".into(), agent: None });
     crew.agents.turn(COORDINATOR, [say("I look."), tool("1"), tool("2"), say("One more."), tool("3"), say("Two files."), done("Two files.")]);
     assert_eq!(crew.say("how many files?"), State::Idle);
     assert_eq!((crew.answers(), crew.texts(Kind::Said)), (vec!["Two files.".to_owned()], vec!["I look.".to_owned(), "One more.".into()]));
@@ -495,7 +495,7 @@ fn the_agents_are_told_what_an_at_means() {
 #[test]
 fn only_a_silent_turn_is_a_stall() {
     let tool = |end: bool| Step::Event(if end { DriverEvent::ToolEnd { id: "1".into(), ok: true, summary: String::new() } }
-        else { DriverEvent::ToolStart { id: "1".into(), name: "Bash".into(), summary: "cargo test".into() } });
+        else { DriverEvent::ToolStart { id: "1".into(), name: "Bash".into(), summary: "cargo test".into(), agent: None } });
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [tool(false), Step::Wait]);
     assert_eq!(crew.say("test it"), State::Works);
@@ -522,7 +522,7 @@ fn only_a_silent_turn_is_a_stall() {
 /// A question that waits for the user is no silence of the agent. A yes that the agent does not fetch is one.
 #[test]
 fn an_agent_that_does_not_take_its_yes_is_silent() {
-    let tool = |id: &str, name: &str| Step::Event(DriverEvent::ToolStart { id: id.into(), name: name.into(), summary: "cargo install x".into() });
+    let tool = |id: &str, name: &str| Step::Event(DriverEvent::ToolStart { id: id.into(), name: name.into(), summary: "cargo install x".into(), agent: None });
     // Also beside another tool, such as the subagent that asked.
     for subagent in [false, true] {
         let mut crew = Crew::with(crew_without_checks(Mode::Edits));
@@ -706,7 +706,7 @@ fn review26b_a_failed_refusal_followup_closes_the_driver_and_keeps_the_report() 
     assert!(crew.runner.as_mut().unwrap().live("executor").process.is_none());
 }
 
-fn tool() -> Step { Step::Event(DriverEvent::ToolStart { id: "t".into(), name: "Read".into(), summary: "lib.rs".into() }) }
+fn tool() -> Step { Step::Event(DriverEvent::ToolStart { id: "t".into(), name: "Read".into(), summary: "lib.rs".into(), agent: None }) }
 
 /// What a role thinks stands in the log between its steps, and is no answer.
 #[test]

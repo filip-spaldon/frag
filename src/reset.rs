@@ -707,7 +707,7 @@ struct Unknown {
 }
 
 impl Unknown {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     fn add(&mut self, program: &str, name: String, own: bool) {
         if own || is_agent(program) {
             self.named.push(if own { name } else { format!("{name} of another user") });

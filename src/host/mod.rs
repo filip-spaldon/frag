@@ -322,6 +322,10 @@ pub(crate) fn groups_below(root: i32) -> Vec<i32> {
     groups.into_iter().collect()
 }
 
+/// When a process of a test began, as its host would write it.
+#[cfg(test)]
+pub(crate) fn started(pid: i32) -> Option<u64> { about(pid).map(|process| process.start) }
+
 #[cfg(target_os = "linux")]
 fn about(pid: i32) -> Option<About> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;

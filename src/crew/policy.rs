@@ -1424,7 +1424,7 @@ const FINAL: &[&str] = &["semantic-release", "release-it", "gh-pages", "surge", 
 const DATABASES: &[&str] = &["psql", "mysql", "mariadb", "sqlite3", "duckdb", "mongosh", "redis-cli", "clickhouse-client"];
 /// The commands of frag that only show something. Every other one acts for the user.
 pub const FRAG_READS: &[&str] = &[
-    "--help", "-h", "help", "--version", "-V", "ls", "search", "show", "usage", "doctor", "crew ls", "crew log",
+    "--help", "-h", "help", "--version", "-V", "ls", "search", "show", "usage", "doctor", "crew ls", "crew log", "solo ls", "solo log",
     "memory search", "memory ls", "memory show", "memory topics", "memory topic", "memory stats", "session ls",
     "workspace ls", "workspace instructions get", "workspace skill ls",
 ];

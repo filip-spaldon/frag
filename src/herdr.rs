@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// What frag's crew windows are called in herdr.
 const CREW: &str = "crew";
+/// And those of Solo.
+const SOLO: &str = "solo";
 /// The token of a pane that names the crew it shows. herdr lists it with the pane; the session of an agent it does not
 /// know it leaves out.
 const TOKEN: &str = "frag";
@@ -164,27 +166,29 @@ impl Herdr {
     }
 
     /// Tells what the crew shown in this pane does. The newest report counts, in whatever order they arrive.
-    pub fn report_crew(&self, session: &str, title: &str, state: RunState, message: &str, seq: i64) -> Result<()> {
+    pub fn report_crew(&self, session: &str, solo: bool, title: &str, state: RunState, message: &str, seq: i64) -> Result<()> {
         let Some(pane) = &self.pane else { return Ok(()) };
+        let kind = if solo { SOLO } else { CREW };
         let state = match state {
             RunState::Works | RunState::Starting => "working",
             RunState::NeedsYou => "blocked",
             RunState::Idle | RunState::Done => "idle",
         };
         let seq = seq.to_string();
-        self.ask(&["pane", "report-agent", pane, "--source", "frag", "--agent", CREW, "--state", state, "--message", message,
+        self.ask(&["pane", "report-agent", pane, "--source", "frag", "--agent", kind, "--state", state, "--message", message,
             "--agent-session-id", session, "--seq", &seq])?;
-        self.ask(&["pane", "report-metadata", pane, "--source", "frag", "--agent", CREW, "--title", title,
+        self.ask(&["pane", "report-metadata", pane, "--source", "frag", "--agent", kind, "--title", title,
             "--token", &format!("{TOKEN}={session}"), "--seq", &seq]).map(drop)
     }
 
     /// This pane shows no crew any more.
-    pub fn release_crew(&self, seq: i64) -> Result<()> {
+    pub fn release_crew(&self, solo: bool, seq: i64) -> Result<()> {
         let Some(pane) = &self.pane else { return Ok(()) };
+        let kind = if solo { SOLO } else { CREW };
         let seq = seq.to_string();
-        let cleared = self.ask(&["pane", "report-metadata", pane, "--source", "frag", "--agent", CREW, "--clear-title",
+        let cleared = self.ask(&["pane", "report-metadata", pane, "--source", "frag", "--agent", kind, "--clear-title",
             "--clear-token", TOKEN, "--seq", &seq]);
-        self.ask(&["pane", "release-agent", pane, "--source", "frag", "--agent", CREW, "--seq", &seq]).and(cleared).map(drop)
+        self.ask(&["pane", "release-agent", pane, "--source", "frag", "--agent", kind, "--seq", &seq]).and(cleared).map(drop)
     }
 
     /// Opens a tab for the plan and starts the agent there under `name`. It never starts twice: a tab
@@ -388,8 +392,8 @@ pub(crate) mod tests {
         assert_eq!(stub.calls(), ["agent list", "tab create --workspace w1 --cwd /w --label login flow --no-focus",
             r"pane run w1:p2 '/opt/it'\''s/frag' crew open 0123abcd && exit", "tab focus w1:t2"]);
 
-        herdr.report_crew("0123abcd", "login flow", RunState::NeedsYou, "needs you", 7).unwrap();
-        herdr.release_crew(8).unwrap();
+        herdr.report_crew("0123abcd", false, "login flow", RunState::NeedsYou, "needs you", 7).unwrap();
+        herdr.release_crew(false, 8).unwrap();
         assert_eq!(stub.calls()[4..], ["pane report-agent w1:p9 --source frag --agent crew --state blocked --message needs you \
             --agent-session-id 0123abcd --seq 7", "pane report-metadata w1:p9 --source frag --agent crew --title login flow --token frag=0123abcd --seq 7",
             "pane report-metadata w1:p9 --source frag --agent crew --clear-title --clear-token frag --seq 8", "pane release-agent w1:p9 --source frag --agent crew --seq 8"]);

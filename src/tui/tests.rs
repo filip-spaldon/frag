@@ -2527,7 +2527,7 @@ fn open_form(app: &App) -> &super::open_dialog::OpenForm {
 /// Who opens the session in the dialog now.
 fn opener(app: &App) -> &str {
     let form = open_form(app);
-    form.rows.get(form.sel).map_or("Crew", |row| row.agent.name())
+    form.rows.get(form.sel).map_or(if form.on_solo() { "Solo" } else { "Crew" }, |row| row.agent.name())
 }
 
 /// Goes to a field of the dialog with the arrows.
@@ -2546,7 +2546,7 @@ fn to_field(app: &mut App, field: super::open_dialog::Focus) {
 /// Chooses who opens it, as a user does.
 fn open_in(app: &mut App, who: &str) {
     to_field(app, super::open_dialog::Focus::Agent);
-    for _ in 0..4 {
+    for _ in 0..5 {
         if opener(app) == who { return; }
         app.on_key(code(KeyCode::Right));
     }
@@ -5346,6 +5346,7 @@ fn a_session_of_another_account_says_so_in_its_row() {
 // ---------- crews ----------
 
 mod crew;
+mod solo;
 
 /// A crew in the session of `login_flow` that no process runs. Its store is the file every process opens.
 fn crewed() -> (Fx, String, std::path::PathBuf) {
@@ -5771,7 +5772,7 @@ fn a_started_crew_is_in_the_list_and_keeps_its_message_when_no_process_starts() 
     let (mut f, _, folder) = login_flow();
     f.app.ctx.store = Store::open(&f.app.ctx.paths.db).unwrap();
     let command = Some(db::Command::Message("go".into()));
-    f.app.execute(Pending::NewCrew(NewCrew { session: None, name: "default".into(), mode: Mode::Ask, cwd: folder, command, private: false, form: None }));
+    f.app.execute(Pending::NewCrew(NewCrew { session: None, name: "default".into(), mode: Mode::Ask, cwd: folder, solo: None, command, private: false, form: None }));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while f.app.msg.as_ref().is_none_or(|msg| !msg.err) {
         assert!(std::time::Instant::now() < end, "no answer");

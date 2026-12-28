@@ -58,6 +58,11 @@ enum Cmd {
         #[command(subcommand)]
         command: crew::cli::CrewCmd,
     },
+    /// Work in Solo: one agent with a helper
+    Solo {
+        #[command(subcommand)]
+        command: crew::cli::SoloCmd,
+    },
     /// List sessions
     Ls {
         #[arg(long)]
@@ -510,6 +515,7 @@ pub fn run() -> Result<()> {
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.cmd {
         Some(Cmd::Crew { command }) => crew::cli::run(command),
+        Some(Cmd::Solo { command }) => crew::cli::run_solo(command),
         Some(Cmd::Index { full }) => cli::index(full),
         Some(Cmd::Import { agent, list, all, id }) => {
             if !list && id.is_none() {

@@ -212,12 +212,14 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, workspace: Option<String>,
     let rows = ctx.store.list_sessions(&SessionFilter { agent, cwd_prefix, statuses, visibility, workspace, ..Default::default() })?;
     let now = now_ms();
     let crews = crate::crew::db::names(&ctx.store.conn)?;
+    let solos = crate::crew::db::solos(&ctx.store.conn)?;
     if json {
         let v: Vec<_> = rows
             .iter()
             .map(|s| {
                 json!({
-                    "crew": crews.get(&s.id),
+                    "crew": crews.get(&s.id).filter(|_| !solos.contains(&s.id)),
+                    "solo": solos.contains(&s.id),
                     "id": s.id, "title": s.title, "cwd": s.cwd, "status": s.status, "origin": s.origin,
                     "workspace": s.workspace, "share_mode": s.share_mode,
                     "chain": s.chain.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
@@ -232,7 +234,9 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, workspace: Option<String>,
     if rows.is_empty() { eprintln!("frag: no sessions"); }
     for s in &rows {
         let mut marks = String::new();
-        if let Some(name) = crews.get(&s.id) {
+        if solos.contains(&s.id) {
+            marks.push_str("  [solo]");
+        } else if let Some(name) = crews.get(&s.id) {
             marks.push_str(&format!("  [crew: {}]", plain(name)));
         }
         if s.status != "active" {

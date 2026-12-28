@@ -74,6 +74,56 @@ impl Drop for Crews {
 }
 
 #[test]
+fn solo_is_started_written_to_and_listed_by_its_own_command() {
+    let root = tempfile::tempdir().unwrap();
+    let crews = Crews(root.path().join("data/frag/run"));
+    for dir in ["bin", "home", "config/frag", "data", "state", "cache", "work"] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    // Solo does not hang on the switch of the crews.
+    fs::write(root.path().join("config/frag/config.toml"),
+        "[frag]\ncrew = false\n[agents.claude]\nbinary = \"no-such-claude\"\n[agents.codex]\nbinary = \"no-such-codex\"\n").unwrap();
+    let frag = |args: &[&str]| frag_cmd(root.path()).args(args).output().unwrap();
+    let solo = |args: &[&str]| {
+        let out = frag(&[&["solo"], args].concat());
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let speaks_of_neither = |text: &str| {
+        let found = text.split(|c: char| !c.is_alphanumeric()).find(|word| ["coordinator", "crew", "crews", "role", "roles"].contains(&word.to_lowercase().as_str()));
+        assert_eq!(found, None, "{text}");
+    };
+    assert_eq!(solo(&["ls"]), "no Solo sessions\n");
+    let out = solo(&["new", "hello"]);
+    assert_eq!(crews.pids().len(), 1, "it has a process of its own");
+    assert!(out.contains("> hello") && out.contains("no-such-claude"), "{out}");
+    speaks_of_neither(&out);
+    let id = out.lines().next().unwrap().strip_prefix("session ").unwrap();
+    let listed = solo(&["ls"]);
+    assert!(listed.contains(id) && listed.contains("claude+codex"), "{listed}");
+    let said = solo(&["say", id, "again"]);
+    assert!(said.contains("> again"), "{said}");
+    let log = solo(&["log", id]);
+    assert!(log.contains("> hello") && log.contains("> again"), "{log}");
+    for text in [&listed, &said, &log] { speaks_of_neither(text); }
+    let shown = frag(&["ls"]);
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("[solo]"), "{shown:?}");
+    // The other command lists crews only.
+    assert_eq!(frag(&["crew", "ls"]).stdout, b"no crews\n");
+    let stopped = solo(&["stop", id]);
+    assert!(stopped.contains("frag solo log"), "{stopped}");
+    speaks_of_neither(&stopped);
+    // With two agents the other way round. Both count as installed here; without a message neither starts.
+    fs::write(root.path().join("config/frag/config.toml"), "[agents.claude]\nbinary = \"/bin/false\"\n[agents.codex]\nbinary = \"/bin/false\"\n").unwrap();
+    let out = solo(&["new", "--agent", "codex", "--helper", "claude"]);
+    assert!(out.starts_with("session "), "{out}");
+    assert!(solo(&["ls"]).contains("codex+claude"));
+    for args in [&["new", "--agent", "nobody"][..], &["log", "no-such-session"]] {
+        assert!(!frag(&[&["solo"], args].concat()).status.success(), "{args:?}");
+    }
+}
+
+#[test]
 fn a_crew_without_its_agent_says_so_and_stays() {
     let root = tempfile::tempdir().unwrap();
     let crews = Crews(root.path().join("data/frag/run"));

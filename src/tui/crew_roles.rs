@@ -46,6 +46,9 @@ impl Row {
 }
 
 impl Row {
+    /// It works at this moment: a change takes effect from its next turn.
+    pub fn works(&self) -> bool { self.works }
+
     pub fn agents(&self) -> Vec<AgentKind> { [self.def.agent, self.wanted().0.agent].into() }
 }
 
@@ -81,8 +84,10 @@ pub(super) fn check(view: &View, rows: &[Row], name: &str, role: Option<&RoleDef
 }
 
 /// The lines with the row each belongs to. `shown` names the model and the effort of a role.
-pub(super) fn lines(rows: &[Row], sel: usize, width: usize, shown: &dyn Fn(&RoleDef) -> (String, String)) -> Vec<(Line<'static>, Option<usize>)> {
-    let head = "Changes here are for this crew only. s saves them as a preset, which a new crew can start with.";
+/// `solo`: Solo as the user wants it, then the rows are its agent and its helper.
+pub(super) fn lines(rows: &[Row], solo: Option<&CrewDef>, sel: usize, width: usize, shown: &dyn Fn(&RoleDef) -> (String, String)) -> Vec<(Line<'static>, Option<usize>)> {
+    let head = if solo.is_some() { "Changes here are for this session only. Settings, Solo has what a new one starts with." }
+        else { "Changes here are for this crew only. s saves them as a preset, which a new crew can start with." };
     let mut lines: Vec<_> = crew_talk::marked("", head, dim(), width, usize::MAX).into_iter().map(|line| (line, None)).collect();
     lines.push((Line::default(), None));
     let widest = |text: fn(&Row) -> usize| rows.iter().map(text).max().unwrap_or(0) + 2;
@@ -90,9 +95,12 @@ pub(super) fn lines(rows: &[Row], sel: usize, width: usize, shown: &dyn Fn(&Role
     for (at, row) in rows.iter().enumerate() {
         let (name, def) = (&row.name, &row.def);
         let mark = if at == sel { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
-        let mut title = vec![mark, Span::styled(crate::crew::def::role_name(name), if row.on { bold() } else { dim() }),
-            Span::styled(format!("{:<1$}", if row.works { format!(" {}", crew_motion::mark(crew_motion::step())) } else { String::new() }, names - name.chars().count()), accent()),
-            Span::styled(format!("{:<agents$}", def.agent.name()), if row.on { theme::agent(def.agent) } else { dim() })];
+        // Solo's agent goes by its own name.
+        let lead = solo.is_some() && name == COORDINATOR;
+        let head = if lead { def.agent.name().to_owned() } else { crate::crew::def::role_name(name) };
+        let mut title = vec![mark, Span::styled(head.clone(), if !row.on { dim() } else if lead { theme::agent(def.agent).patch(bold()) } else { bold() }),
+            Span::styled(format!("{:<1$}", if row.works { format!(" {}", crew_motion::mark(crew_motion::step())) } else { String::new() }, names.saturating_sub(head.chars().count())), accent()),
+            Span::styled(format!("{:<agents$}", if lead { "" } else { def.agent.name() }), if row.on { theme::agent(def.agent) } else { dim() })];
         title.push(if row.on {
             let (model, effort) = shown(def);
             let spec = format!("model: {model} · effort: {effort}");
@@ -108,10 +116,12 @@ pub(super) fn lines(rows: &[Row], sel: usize, width: usize, shown: &dyn Fn(&Role
             Some(None) => text.extend(crew_talk::marked("    → ", "off, once its work has ended", accent(), width, usize::MAX)),
             None => {}
         }
-        let subagents = if def.subagents { "yes" } else { "no" };
-        let run = match def.run { RunRule::OnRequest => "on request", RunRule::AfterChanges => "after changes" };
-        let work = if name == COORDINATOR { String::new() } else { format!("access: {} · run: {run} · ", def.access.as_str()) };
-        text.extend(crew_talk::marked("    ", &format!("{work}own subagents: {subagents}"), dim(), width, usize::MAX));
+        if solo.is_none() {
+            let subagents = if def.subagents { "yes" } else { "no" };
+            let run = match def.run { RunRule::OnRequest => "on request", RunRule::AfterChanges => "after changes" };
+            let work = if name == COORDINATOR { String::new() } else { format!("access: {} · run: {run} · ", def.access.as_str()) };
+            text.extend(crew_talk::marked("    ", &format!("{work}own subagents: {subagents}"), dim(), width, usize::MAX));
+        }
         if !def.job.is_empty() { text.extend(crew_talk::marked("    ", &def.job, dim(), width, usize::MAX)); }
         if at > 0 { lines.push((Line::default(), None)); }
         lines.extend(text.into_iter().map(|line| (line, Some(at))));

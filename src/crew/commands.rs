@@ -41,6 +41,28 @@ pub const FRAG_COMMANDS: [(&str, &str); 16] = [
     ("stop", "Stop the running turn, the goal and waiting messages"),
 ];
 
+/// The same in Solo: the agent and its helper stand where the roles are, and no description speaks of them.
+pub const SOLO_COMMANDS: [(&str, &str); 18] = [
+    ("mode", "Change the permission mode"),
+    ("agent", "Choose the agent and its helper"),
+    ("model", "Choose the model: /model [helper] [MODEL]"),
+    ("effort", "Choose the effort: /effort [helper] [EFFORT]"),
+    ("changes", "Show the files that changed"),
+    ("usage", "Show the limits and the usage of every agent"),
+    ("context", "Show how full the context is, and make room"),
+    ("compact", "Free the context by summing up what is in it: /compact [helper|all]"),
+    ("next", "Put TEXT behind the work as a task of its own"),
+    ("btw", "Ask about the work without disturbing it"),
+    ("goal", "Work until TEXT is done; without a text show the goal"),
+    ("loop", "Repeat a message or a command: /loop 30m TEXT"),
+    ("schedule", "Send a message or a command later: /schedule 18:00 TEXT"),
+    ("plan", "Plan TEXT before anything changes"),
+    ("review", "Review the changes that are not committed, or what TEXT says"),
+    ("init", "Write the project's instructions for agents"),
+    ("rename", "Rename the session; without a text a model names it by its content"),
+    ("stop", "Stop the running turn, the goal and waiting messages"),
+];
+
 /// Commands every agent gets: its own of that name, else frag tells it what to do (`prompts::instead`).
 pub const FOR_EVERY_AGENT: [&str; 3] = ["plan", "review", "init"];
 
@@ -123,7 +145,7 @@ impl Skills {
 pub enum WindowCommand {
     /// `/mode` without an argument: open the mode selector.
     Mode,
-    /// `/roles`: open the roles view.
+    /// `/roles`: open the roles view. In Solo `/agent`: the same page with the agent and its helper.
     Roles,
     /// `/changes`: open the changes view.
     Changes,
@@ -145,6 +167,8 @@ pub enum Resolved {
     /// `/rename`: the new title of the session. None: made of what it is about.
     Rename(Option<String>),
     Btw(String),
+    /// Solo's `/model` and `/effort`, of the agent or of its helper. None: a list to choose from.
+    Spec { effort: bool, helper: bool, value: Option<String> },
 }
 
 /// Reads the live skill folders of `agent` for `cwd` (read-only, no cache).
@@ -183,13 +207,14 @@ fn scan_folders(paths: &Paths, agent: AgentKind, cwd: &Path, skipped: &mut Vec<S
 
 /// The commands that begin with `prefix` (with or without leading `/`): frag's, then those of the Coordinator's agent among
 /// `live`. The skills have their list behind `@`.
-pub fn entries(prefix: &str, live: &[AgentCommand]) -> Vec<SlashEntry> {
+pub fn entries(solo: bool, prefix: &str, live: &[AgentCommand]) -> Vec<SlashEntry> {
+    let commands: &[(&str, &str)] = if solo { &SOLO_COMMANDS } else { &FRAG_COMMANDS };
     let query = prefix.strip_prefix('/').unwrap_or(prefix).to_ascii_lowercase();
     // Of a plugin's command, `plugin:command`, both names count.
     let begins = |name: &str| name.to_ascii_lowercase().starts_with(&query) || name.split_once(':').is_some_and(|(_, own)| own.to_ascii_lowercase().starts_with(&query));
-    let frag = FRAG_COMMANDS.iter().filter(|(name, _)| begins(name))
+    let frag = commands.iter().filter(|(name, _)| begins(name))
         .map(|&(name, about)| SlashEntry { name: name.into(), description: about.into(), own: false });
-    let own = live.iter().filter(|command| !command.skill && begins(&command.name) && !FRAG_COMMANDS.iter().any(|(name, _)| *name == command.name))
+    let own = live.iter().filter(|command| !command.skill && begins(&command.name) && !commands.iter().any(|(name, _)| *name == command.name))
         .map(|command| SlashEntry { name: command.name.clone(), description: one_line(&command.about), own: true });
     frag.chain(own).collect()
 }
@@ -203,7 +228,10 @@ pub fn check(name: &str, known: &[AgentCommand]) -> Result<()> {
 
 /// Turns a typed or chosen line into a runner `Command` or a `WindowCommand`. frag's own commands win a name clash. `live`:
 /// what the Coordinator's agent knows while it runs; until then only its start can tell. A skill is named with `@`.
-pub fn resolve(line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> {
+pub fn resolve(line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> { resolve_in(false, line, live) }
+
+/// The same in a session that is Solo or not.
+pub fn resolve_in(solo: bool, line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> {
     if !line.starts_with('/') {
         ensure!(!line.trim().is_empty(), "the message is empty");
         return Ok(Resolved::Runner(Command::Message(line.to_owned())));
@@ -214,6 +242,30 @@ pub fn resolve(line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> {
         None => (rest, ""),
     };
     ensure!(!head.is_empty(), "empty slash command");
+
+    if solo {
+        match head {
+            "roles" => bail!("unknown command '/roles': / lists the commands that work here, @ the skills"),
+            "agent" => {
+                ensure!(args.is_empty(), "/agent takes no arguments");
+                return Ok(Resolved::Window(WindowCommand::Roles));
+            }
+            "model" | "effort" => {
+                let mut words = args.split_whitespace().peekable();
+                let helper = words.next_if(|word| word.eq_ignore_ascii_case("helper")).is_some();
+                let value = words.next().map(str::to_owned);
+                ensure!(words.next().is_none(), "/{head} takes one word, or 'helper' and one word");
+                return Ok(Resolved::Spec { effort: head == "effort", helper, value });
+            }
+            "compact" => return Ok(Resolved::Runner(match args.to_lowercase().as_str() {
+                "" => Command::MakeRoom { role: super::def::COORDINATOR.into() },
+                "helper" => Command::MakeRoom { role: super::def::HELPER.into() },
+                "all" => Command::MakeRoomAll,
+                _ => bail!("/compact takes nothing, helper or all"),
+            })),
+            _ => {}
+        }
+    }
 
     match head {
         "btw" => Ok(Resolved::Btw(args.to_owned())),
@@ -257,7 +309,7 @@ pub fn resolve(line: &str, live: Option<&[AgentCommand]>) -> Result<Resolved> {
             } else {
                 later::parse_schedule(args, now)?
             };
-            let command = match resolve(text, live)? {
+            let command = match resolve_in(solo, text, live)? {
                 Resolved::Runner(command @ (Command::Message(_) | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::MakeRoomAll | Command::Goal(Some(_)))) => command,
                 _ => bail!("'{text}' cannot come later: only a message, a goal, /compact and the commands of the agent can"),
             };
@@ -526,13 +578,13 @@ mod tests {
     #[test]
     fn slash_lists_frags_commands_and_those_of_the_agent() {
         let live = [command("grill-me", "Interview\n me"), skill("omarchy", "The desktop"), command("usage", "Agy's own"), command("team:lint", ""), command("review", "Agy's own")];
-        let names = |prefix: &str, live: &[AgentCommand]| entries(prefix, live).into_iter().map(|entry| entry.name).collect::<Vec<_>>();
+        let names = |prefix: &str, live: &[AgentCommand]| entries(false, prefix, live).into_iter().map(|entry| entry.name).collect::<Vec<_>>();
         let frag = ["mode", "roles", "changes", "usage", "context", "compact", "next", "btw", "goal", "loop", "schedule", "plan", "review", "init", "rename", "stop"];
         assert_eq!(names("/", &[]), frag);
         // A skill is not in it, and of two with one name frag's stays.
         assert_eq!(names("/", &live), [&frag[..], &["grill-me", "team:lint"]].concat());
-        let own = &entries("/gr", &live)[0];
-        assert_eq!((own.description.as_str(), own.own, entries("/m", &live)[0].own), ("Interview me", true, false));
+        let own = &entries(false, "/gr", &live)[0];
+        assert_eq!((own.description.as_str(), own.own, entries(false, "/m", &live)[0].own), ("Interview me", true, false));
         // Filtered while typing, also without the slash and in capitals; arguments close the list.
         assert_eq!(names("/r", &live), ["roles", "review", "rename"]);
         assert_eq!(names("/li", &live), ["team:lint"]);
@@ -571,6 +623,25 @@ mod tests {
         assert_eq!(resolve("/changes").unwrap(), Resolved::Window(WindowCommand::Changes));
         assert_eq!(resolve("/context").unwrap(), Resolved::Window(WindowCommand::Context));
         assert!(resolve("/context now").is_err());
+    }
+
+    #[test]
+    fn solo_has_an_agent_and_a_helper_where_a_crew_has_roles() {
+        let names: Vec<_> = entries(true, "/", &[command("roles", ""), command("model", "")]).into_iter().map(|entry| entry.name).collect();
+        assert_eq!(names, [&SOLO_COMMANDS.map(|(name, _)| name)[..], &["roles"]].concat(), "frag's /model stays");
+        for (_, about) in SOLO_COMMANDS { assert_eq!(crate::crew::def::tests::names_roles(about), None, "{about}"); }
+        let run = |line: &str| resolve_in(true, line, None);
+        assert_eq!(run("/agent").unwrap(), Resolved::Window(WindowCommand::Roles));
+        let spec = |effort, helper, value: Option<&str>| Resolved::Spec { effort, helper, value: value.map(str::to_owned) };
+        assert_eq!(["/model", "/model opus", "/model helper", "/effort helper high"].map(|line| run(line).unwrap()),
+            [spec(false, false, None), spec(false, false, Some("opus")), spec(false, true, None), spec(true, true, Some("high"))]);
+        assert_eq!(run("/compact helper").unwrap(), Resolved::Runner(Command::MakeRoom { role: "helper".into() }));
+        for wrong in ["/roles", "/compact executor", "/agent x", "/model a b", "/loop 5m /model opus"] {
+            let error = run(wrong).unwrap_err().to_string();
+            assert!(!error.to_lowercase().contains("role "), "{wrong}: {error}");
+        }
+        assert!(run("/roles").unwrap_err().to_string().contains("unknown command"));
+        assert!(matches!(resolve("/model opus", None).unwrap(), Resolved::Runner(Command::RunCommand { .. })), "a crew has no such command");
     }
 
     #[test]

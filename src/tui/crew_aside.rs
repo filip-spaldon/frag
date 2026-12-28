@@ -157,9 +157,9 @@ impl CrewWindow {
     }
 }
 
-fn config(paths: &Paths) -> Result<Config> {
+fn config(paths: &Paths, solo: bool) -> Result<Config> {
     let cfg = Config::load(paths)?;
-    anyhow::ensure!(cfg.frag.crew, CREWS_OFF);
+    anyhow::ensure!(cfg.frag.crew || solo, CREWS_OFF);
     Ok(cfg)
 }
 
@@ -167,7 +167,7 @@ impl App {
     pub(super) fn open_aside(&mut self, args: &str) {
         let Screen::Crew(window) = &mut self.screen else { return };
         let paths = &self.ctx.paths;
-        match config(paths).and_then(|cfg| Aside::open(window, &self.ctx.store, paths, &cfg, args)) {
+        match config(paths, window.solo()).and_then(|cfg| Aside::open(window, &self.ctx.store, paths, &cfg, args)) {
             Ok(aside) => {
                 window.clear_aside();
                 window.page = Page::Aside(aside);
@@ -196,7 +196,7 @@ impl App {
             KeyCode::Up | KeyCode::Down if !names => window.scroll(k.code == KeyCode::Down, 1),
             _ if page.listing => {}
             KeyCode::Char('n') if ctrl => {
-                let cfg = match config(paths) { Ok(cfg) => cfg, Err(e) => return self.error(format!("{e:#}")) };
+                let cfg = match config(paths, window.solo()) { Ok(cfg) => cfg, Err(e) => return self.error(format!("{e:#}")) };
                 window.clear_aside();
                 window.page = Page::Aside(Aside::new(default_agent(window, &cfg), paths));
             }
@@ -205,7 +205,7 @@ impl App {
                     let Some(last) = page.history.iter().rev().find(|m| !m.question) else { return self.error("nothing to send"); };
                     last.text.clone()
                 } else { window.whole(window.input.text()) };
-                if let Err(e) = config(paths) { return self.error(format!("{e:#}")); }
+                if let Err(e) = config(paths, window.solo()) { return self.error(format!("{e:#}")); }
                 window.clear_aside();
                 window.page = Page::Talk;
                 window.top = None;
@@ -221,7 +221,7 @@ impl App {
                     text.to_owned()
                 } else { window.whole(window.input.text()) };
                 let Page::Aside(page) = &mut window.page else { return };
-                match config(paths).and_then(|cfg| page.ask(store, paths, &window.session, &cfg, &text)) {
+                match config(paths, window.view.def.solo).and_then(|cfg| page.ask(store, paths, &window.session, &cfg, &text)) {
                     Ok(()) => window.clear_aside(),
                     Err(error) => self.error(format!("{error:#}")),
                 }

@@ -179,13 +179,13 @@ pub fn agents(chain: &[AgentKind]) -> Vec<Span<'static>> {
 }
 
 /// One letter for each agent a session lives in, each in a place of its own, then `W` for a crew: `C X A W`.
-pub fn agent_letters(used: &[AgentKind], crew: bool) -> Vec<Span<'static>> {
+pub fn agent_letters(used: &[AgentKind], window: Option<&'static str>) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     for a in AgentKind::ALL {
         out.push(if used.contains(&a) { Span::styled(a.short().to_string(), agent(a)) } else { Span::raw(" ") });
         out.push(Span::raw(" "));
     }
-    out.push(if crew { Span::styled("W", bold()) } else { Span::raw(" ") });
+    out.push(window.map_or_else(|| Span::raw(" "), |letter| Span::styled(letter, bold())));
     out
 }
 

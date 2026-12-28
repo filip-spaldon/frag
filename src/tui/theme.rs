@@ -179,16 +179,23 @@ pub fn agents(chain: &[AgentKind]) -> Vec<Span<'static>> {
     out
 }
 
-/// One letter for each agent a session lives in, each in a place of its own, then `W` for a crew and `S` for Solo: `C X A G WS`. Of the
-/// two the one it is now stands out, the one it has been is dim. `tight` leaves the spaces between the agents out.
-pub fn agent_letters(used: &[AgentKind], crew: Option<Style>, solo: Option<Style>, tight: bool) -> Vec<Span<'static>> {
+/// The width of the column with `agent_letters`.
+pub const LETTERS: usize = 10;
+
+/// One letter for each agent a session lives in, side by side, then `W` for a crew or `S` for Solo, and `W→S` for a crew that became
+/// Solo: `C X W→S`. `own`: what it is, and whether it has been the other one. `tight` leaves the spaces between the agents out, as does
+/// a session with all of it, which would not fit in `LETTERS`.
+pub fn agent_letters(used: &[AgentKind], own: Option<(&'static str, bool)>, tight: bool) -> Vec<Span<'static>> {
+    let tight = tight || used.len() * 2 + own.map_or(0, |(_, turned)| if turned { 3 } else { 1 }) > LETTERS;
     let mut out = Vec::new();
-    for a in AgentKind::ALL {
-        out.push(if used.contains(&a) { Span::styled(a.short().to_string(), agent(a)) } else { Span::raw(" ") });
-        if !tight || a == *AgentKind::ALL.last().unwrap() { out.push(Span::raw(" ")); }
+    for a in AgentKind::ALL.into_iter().filter(|a| used.contains(a)) {
+        if !tight && !out.is_empty() { out.push(Span::raw(" ")); }
+        out.push(Span::styled(a.short().to_string(), agent(a)));
     }
-    for (letter, style) in [("W", crew), ("S", solo)] {
-        out.push(style.map_or_else(|| Span::raw(" "), |style| Span::styled(letter, style)));
+    if let Some((now, turned)) = own {
+        if !out.is_empty() { out.push(Span::raw(" ")); }
+        if turned { out.push(Span::raw(if now == "S" { "W→" } else { "S→" })); }
+        out.push(Span::styled(now, bold()));
     }
     out
 }
@@ -265,6 +272,16 @@ pub fn date_time(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_letters_of_a_session_stand_side_by_side() {
+        let shown = |used: &[AgentKind], own, tight| agent_letters(used, own, tight).iter().map(|span| span.content.as_ref()).collect::<String>();
+        let all = AgentKind::ALL;
+        assert_eq!(shown(&[], Some(("W", false)), false), "W");
+        assert_eq!(shown(&[AgentKind::Agy, AgentKind::Claude], None, false), "C A");
+        assert_eq!((shown(&all[..2], Some(("S", true)), false), shown(&all, Some(("W", false)), false)), ("C X W→S".into(), "C X A G W".into()));
+        assert_eq!((shown(&all, Some(("S", true)), false), shown(&all, Some(("W", true)), true)), ("CXAG W→S".into(), "CXAG S→W".into()));
+    }
     use chrono::{Duration, TimeZone};
 
     #[test]

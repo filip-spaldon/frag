@@ -299,7 +299,7 @@ fn ask(driver: &mut dyn Driver, input: String, paths: &Paths, project: &std::pat
     let closed = crate::fs_safe::closed_places(paths, project);
     driver.send(input.into())?;
     let mut tokens = 0;
-    let mut refusal = String::new();
+    let (mut refusals, mut words) = (0, String::new());
     let (mut heard, mut looked) = (Instant::now(), Instant::now());
     loop {
         if looked.elapsed() >= Duration::from_secs(1) {
@@ -316,19 +316,25 @@ fn ask(driver: &mut dyn Driver, input: String, paths: &Paths, project: &std::pat
             DriverEvent::Request { id, request, escalated } => {
                 let req = request.as_request(project, &closed);
                 let deny = || Decision::Deny { reason: "btw only reads, no approvals".into() };
-                let decision = match policy::decide_request(Mode::Ask, Access::Read, false, &req) {
+                // As for a role that only reads in `auto`: nobody could be asked here.
+                let verdict = if policy::only_shows(&req) { policy::Verdict::Allow } else { policy::decide_request(Mode::Ask, Access::Read, false, &req) };
+                let decision = match verdict {
                     policy::Verdict::Allow if !escalated && !matches!(req.kind, policy::Kind::Tool { server, .. } if super::calls::is_server(server)) => Decision::Allow,
                     _ => deny(),
                 };
                 if driver.decide(&id, decision)? == driver::Decided::Card { driver.decide(&id, deny())?; }
             }
             DriverEvent::Usage { new, cached, out } => tokens += new + cached + out,
-            DriverEvent::Refused { reason, .. } => refusal = reason,
-            DriverEvent::TurnDone { text, cut, .. } => {
+            DriverEvent::TurnDone { text, cut, refused } => {
                 ensure!(!cut, "answer interrupted");
-                if text.trim().is_empty() && !refusal.is_empty() { return Ok((refusal, tokens)); }
-                ensure!(!text.trim().is_empty(), "agent gave no answer");
-                return Ok((text, tokens));
+                if !text.trim().is_empty() { words = text; }
+                if refused && refusals < super::prompts::REFUSALS {
+                    refusals += 1;
+                    driver.send(crate::noise::crew_note(super::prompts::AFTER_REFUSAL).into())?;
+                    continue;
+                }
+                ensure!(!words.trim().is_empty(), if refusals > 0 { "the agent gave no answer: btw only reads, and it wanted more" } else { "agent gave no answer" });
+                return Ok((words, tokens));
             }
             DriverEvent::Exited { error, .. } => bail!("{}", error.unwrap_or_else(|| "agent exited".into())),
             DriverEvent::ProtocolError(why) => bail!("{why}"),

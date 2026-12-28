@@ -470,7 +470,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         // `stop failed`
         STATE => 11,
         Some(SortCol::Hidden) => 16,
-        Some(SortCol::Agent) => if close { 8 } else { crate::model::AgentKind::ALL.len() * 2 + 2 },
+        Some(SortCol::Agent) => if close { 8 } else { theme::LETTERS },
         Some(SortCol::Prompts) => 7,
         Some(SortCol::Size) => 8,
         Some(SortCol::LastActive) => 13,
@@ -1397,6 +1397,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 (k.get(KeyAction::Filter).into(), "Filter: all / agent / this folder"),
                 (sort_pair, "Sort by the next column / reverse the order"),
                 ("C X A G W S".into(), "Agents of a session: Claude, Codex, Agy, Copilot, crew, Solo"),
+                ("W→S".into(), "A crew that goes on as Solo"),
                 (k.get(KeyAction::Usage).into(), "Usage & live quotas for every agent"),
                 (k.get(KeyAction::Workspace).into(), "Switch active workspace (process-local)"),
                 (k.get(KeyAction::Share).into(), "Make a session private or share it / recover after a secret"),

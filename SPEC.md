@@ -573,8 +573,8 @@ and Delete removes the next grapheme. Bracketed paste inserts at the cursor. Sin
 fields scroll horizontally. Screen actions take precedence over editing keys.
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
-Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title), State (what runs there, see below; a list too narrow for the column has it behind the title), Agents (who has a native session of its own in it, one letter each in a place of its own: `C` Claude, `X` Codex, `A` Agy, `G` Copilot, without the spaces in a list narrower than 70 columns,
-`W` a crew, `S` Solo; a session that has been both has both, the one it is now bright and the other dim; the sessions a crew's Coordinator or the agent of Solo made belong to it and give their agent no letter), Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
+Hidden / Trash (`A`/`tab` cycles). Columns: Session (the title), State (what runs there, see below; a list too narrow for the column has it behind the title), Agents (who has a native session of its own in it, one letter each, side by side from the left: `C` Claude, `X` Codex, `A` Agy, `G` Copilot, without the spaces in a list narrower than 70 columns or where they do not fit,
+`W` a crew, `S` Solo; `W→S` a crew that became Solo, and `S→W` the other way; the sessions a crew's Coordinator or the agent of Solo made belong to it and give their agent no letter), Folder (up to 48 columns, shortened from the left, giving way to titles), Turns (user prompts), Tokens (estimated size of dialog and tool
 markers, shown as `22k` or `<1k`), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
@@ -1660,6 +1660,8 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
     that no agent had got, is in the queue again. It is kept in `crews.runtime_json`, so it outlives the end of the process and of frag.
 - **`/btw`** (`src/crew/aside.rs`, tables `asides` and `aside_messages`, made at the first question; the schema stays version 10). A conversation belongs to a crew's session and to one agent, model and effort, chosen at its first question:
   those of `[btw]` in `config.toml` (Settings → Crew → btw), else the Coordinator's.
+  - It asks nobody for a yes. What only shows something and nothing private (`policy::only_shows`) runs, as for a role that only reads in `auto`; the rest is refused, and an agent that ends its turn at a refusal is told to go on without it,
+    at most eight times. One that says nothing even then gave no answer, and the question can be asked again.
   - Each question is answered by `frag aside ID`, a process of its own that also ends an answer after frag has closed. It waits two minutes for another question; the next one resumes the native session. A lock per conversation keeps it to one process.
     A question whose process ended is `not answered` and is never sent again by itself. An agent silent for ten minutes counts as gone, and a conversation that is deleted, or crews turned off, end it.
   - The first question comes with the crew's course (messages, notes, answers, jobs with results and files, what runs now), at most 12,000 characters; later ones with what is new, at most 6,000. Both without secrets.
@@ -1820,7 +1822,7 @@ has `"solo": true`, with the role `coordinator` for the agent and one role for e
   gone. Into a crew only while crews are on. Everything the agents have said until then is written first. What they still were to hear of the other kind is dropped or
   loses its names, and an agent that begins anew gets of the time before only what the user wrote and what it answered.
   A line `Now Solo` or `Now crew default` stands in the conversation where it turned, with who works since then (`view::Turned`, read from the notice `From here on …`). What was done before
-  keeps the names it had then (`View::solo_in`). The list shows `WS` (`db::turned`), `frag ls` says `[solo, was a crew]` or `[crew: default, was solo]`, its `--json` has `was_crew` and `was_solo`.
+  keeps the names it had then (`View::solo_in`). The list shows `W→S` (`db::turned`), `frag ls` says `[solo, was a crew]` or `[crew: default, was solo]`, its `--json` has `was_crew` and `was_solo`.
 - **The head** of the window says who works: `title · solo · Claude opus-5.6 high · auto`, with the model and the effort from the live list of the agent, and without them where there is no room or the list is not known.
 - **Changing the agents.** `/agent` shows all, with the form of `/roles` cut down to agent, model and effort, for a helper to model and effort. Another agent in the first place changes places with the
   one that was there, with one `Command::SetRole`, and both change or none: they wait until neither works, and if the session is held elsewhere both stay. A job that still

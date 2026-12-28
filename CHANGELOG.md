@@ -36,7 +36,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
   session. The agent calls another one by itself for large or risky changes, or when your message asks for it or names something only that one has ("use Claude Design for the page"). The queue, `/btw`, `/goal`, questions, notes and work in the background are
   those of the crew, without roles. The list marks it with `S`. `/agent` changes the agents at any time, `/model` and `/effort` change the agent's own with one line (`/model claude …` those of Claude).
   What the agent says when work in the background ends stands in the chat, too.
-  A Solo session at rest can go on as a crew and back: a line in the conversation says when and who works since then, and the list keeps both letters, `WS`. The head of the window names the agent, its model and effort. It is there also when crews are turned off. Settings → Solo has its start values, and `frag solo` works without the window.
+  A Solo session at rest can go on as a crew and back: a line in the conversation says when and who works since then, and the list keeps both letters, `W→S`. The head of the window names the agent, its model and effort. It is there also when crews are turned off. Settings → Solo has its start values, and `frag solo` works without the window.
 - **New crews**: you talk to a Coordinator, which does small things itself and gives larger ones to roles. A role can be
   Claude, Codex, Agy or Copilot with its own model, effort, access and job. The window shows your messages, one answer to each in
   your language, and the roles as lines with status, time and tokens; `enter` shows the details
@@ -138,6 +138,7 @@ sessions over. Update `frag-server` first, then join each workspace again.
   `frag mcp --session/--workspace`.
 
 ### Fixed
+- `/btw` may look around with commands that only show something, and answers after a refusal instead of showing `btw only reads, no approvals` as the answer.
 - The default model of Agy is shown by its name again after Agy renamed its models, not as `unknown`.
 - Failed commands of Codex are marked as failed in the history and count as errors in memory capture.
 - Moving a session to the trash can no longer lose a native file when frag is killed meanwhile, and a session deleted

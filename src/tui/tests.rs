@@ -4808,10 +4808,10 @@ fn list_has_one_row_per_session() {
     let out = render(&mut f.app, 140, 14);
     let rows: Vec<&str> = out.lines().filter(|l| l.contains("login flow")).collect();
     assert_eq!(rows.len(), 1, "{out}");
-    assert!(rows[0].contains(" C   A   ") && !rows[0].contains("Claude"), "{out}");
+    assert!(rows[0].contains(" C A   ") && !rows[0].contains("Claude"), "{out}");
     // A narrow list keeps the title and the letters.
     let out = render(&mut f.app, 50, 14);
-    assert!(out.lines().any(|l| l.contains("login flow") && l.contains(" C A   ")), "{out}");
+    assert!(out.lines().any(|l| l.contains("login flow") && l.contains(" CA   ")), "{out}");
 }
 
 #[test]
@@ -5429,7 +5429,7 @@ fn sessions_a_crew_made_are_no_agents_own() {
         f.app.reload();
         let list = render(&mut f.app, 120, 30);
         let row = list.lines().find(|line| line.contains("build it")).unwrap();
-        assert!(row.contains("A   W") && !row.contains('C'), "{noted}: {list}");
+        assert!(row.contains(" A W ") && !row.contains('C'), "{noted}: {list}");
         f.app.on_key(code(KeyCode::Enter));
         for (w, h) in [(120, 30), (60, 16)] {
             let out = render(&mut f.app, w, h);

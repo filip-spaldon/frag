@@ -6,6 +6,7 @@ use crate::crew::def::Access;
 use crate::crew::{amount, driver::{BackgroundTask, PlanStep}};
 use crate::crew::flow::Input;
 use crate::crew::policy::{self, OwnedKind, OwnedRequest};
+use crate::crew::prompts;
 use crate::crew::record::ChangedFile;
 use crate::crew::report::{self, Refusal, RefusedBy};
 use crate::noise;
@@ -20,8 +21,6 @@ const PARTS: usize = 100_000;
 const THOUGHT: usize = 16 << 10;
 /// Characters of a step of a plan.
 const STEP: usize = 200;
-/// How often an agent whose turn ended because of a refusal is told to go on.
-const REFUSALS: u32 = 8;
 
 /// How long the job of an ended task leaves Claude the time to go on by itself, in milliseconds.
 const OWN_TURN: i64 = 10_000;
@@ -442,9 +441,9 @@ impl Runner {
         let Some(turn) = &mut self.live(role).turn else { return Ok(()) };
         let whole = !turn.cut && turn.limit.is_none() && turn.crew_calls.is_empty();
         // Antigravity and Copilot end at a refusal; the reason goes with their next message.
-        if refused && whole && turn.item != Some(Item::Own) && turn.refusals < REFUSALS && !stopped {
+        if refused && whole && turn.item != Some(Item::Own) && turn.refusals < prompts::REFUSALS && !stopped {
             turn.refusals += 1;
-            let text = noise::crew_note("Go on without what was refused. If that is not possible, end and say what you could not do.");
+            let text = noise::crew_note(prompts::AFTER_REFUSAL);
             let (id, role) = (turn.id, role.to_owned());
             return self.after_commit(move |this| {
                 let Err(error) = this.send_more(&role, id, text) else { return Ok(()) };

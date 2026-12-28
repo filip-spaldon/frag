@@ -505,7 +505,7 @@ fn a_session_shows_that_it_was_a_crew_and_solo() {
     s.runner.conn.execute("UPDATE crews SET name='solo',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &s.sid]).unwrap();
     turn(&s, "two", "The second is done.");
     db::set_state(&s.runner.conn, &s.sid, db::State::Idle).unwrap();
-    assert_eq!(letters(&mut s), "WS", "it keeps both");
+    assert_eq!(letters(&mut s), "W→S", "it keeps both");
     let sid = s.sid.clone();
     s.f.app.show_crew(&sid, false);
     for (w, h) in [(120, 40), (50, 40)] {

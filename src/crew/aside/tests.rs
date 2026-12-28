@@ -77,6 +77,36 @@ fn old_database_queue_read_policy_and_resume() -> Result<()> {
     Ok(())
 }
 
+/// Nobody can be asked here: what only shows something runs, and an agent that ends at a refusal is told to go on.
+#[test]
+fn it_looks_around_and_goes_on_after_a_refusal() -> Result<()> {
+    use driver::mock::command;
+    let (_dir, paths, store, session, agents) = fixture()?;
+    let conn = &store.conn;
+    std::fs::create_dir_all(paths.home.join("other"))?;
+    std::fs::write(paths.home.join("other/Cargo.toml"), "")?;
+    let mut cfg = Config::default();
+    cfg.btw = Some(Settings { agent: AgentKind::Agy, model: "model".into(), effort: "high".into() });
+    let id = enqueue(&store, &session, None, "could it be rewritten?", &cfg)?;
+    let other = paths.home.join("other");
+    let look = format!("ls -la {0} && for d in {0}*; do [ -d \"$d\" ] && echo \"=== $d ===\" && ls \"$d\" && [ -f \"$d/Cargo.toml\" ] && cat \"$d/Cargo.toml\"; done", other.display());
+    agents.turn("btw", [Step::Ask(command(&look), vec![Step::Ask(command("touch x"), vec![done("oops")])])]);
+    agents.turn("btw", [done("It could.")]);
+    work(&store, &paths, id, Duration::ZERO, |role| agents.start(role))?;
+    assert!(matches!(agents.world().decisions.as_slice(), [Decision::Allow, Decision::Deny { .. }]), "{:?}", agents.world().decisions);
+    assert_eq!(messages(conn, id)?.last().unwrap().text, "It could.");
+    assert!(agents.sent("btw")[1].contains(super::super::prompts::AFTER_REFUSAL));
+
+    // One that wants nothing else gave no answer, and frag's own words are none.
+    enqueue(&store, &session, Some(id), "and now?", &cfg)?;
+    for _ in 0..=super::super::prompts::REFUSALS { agents.turn("btw", [Step::Ask(command("sudo ls"), vec![done("oops")])]); }
+    work(&store, &paths, id, Duration::ZERO, |role| agents.start(role))?;
+    let last = messages(conn, id)?.pop().unwrap();
+    assert_eq!((last.text.as_str(), last.state.as_str()), ("and now?", "failed"));
+    assert!(last.error.contains("btw only reads"), "{}", last.error);
+    Ok(())
+}
+
 #[test]
 fn competing_workers_and_interrupted_answer() -> Result<()> {
     let (_dir, paths, store, session, agents) = fixture()?;

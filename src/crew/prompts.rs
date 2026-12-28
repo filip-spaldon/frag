@@ -2,7 +2,7 @@
 //! The agents know how to work; only what is special in a crew stands here.
 
 use super::db;
-use super::def::{Access, COORDINATOR, CrewDef, HELPER, RoleDef, RunRule};
+use super::def::{Access, COORDINATOR, CrewDef, RoleDef, RunRule};
 use super::flow::NewJob;
 use super::report::{clip, flat};
 use crate::config::Paths;
@@ -43,19 +43,34 @@ pub fn prompt(crew: &CrewDef, name: &str, role: &RoleDef) -> String {
     text
 }
 
-/// The first agent of Solo. It hears nothing of a crew: it does the work, and has a helper.
+/// The first agent of Solo. It hears nothing of a crew: it does the work, and has the other agents as helpers.
 fn alone(solo: &CrewDef) -> String {
-    let helper = solo.roles.get(HELPER).map_or("another agent", |helper| helper.agent.name());
+    let helpers: Vec<&str> = solo.helpers().map(|(name, _)| name.as_str()).collect();
     format!("The user writes to you, and you do the work.\n{ONCE}\n{NOTES}\n{ACTS}\n\n\
         Do it yourself from the first look to the end, and check the result with the tests and tools of the project before you answer.\n{SUBAGENTS}\n\n\
-        You also have a helper, {helper}, which can read and change the project as you can. Give it a job with helper_run and end your turn when \
-        a change is large or risky and needs a second look, when a separate part is better done by another agent, or when the user asks for the helper. \
+        Other agents can help you: {}. Each can read and change the project as you can. Give one a job with helper_run and end your turn when:\n\
+        - the user asks for it, or names something you do not have and one of them does: a skill, a tool, a connection, a product of its maker. \
+        Do not do without it and do not imitate it: pass the wish on in the user's words.\n\
+        - a change is large or risky and needs a second look, or a separate part is better done by another agent.\n\
         Not for small things, and finish your own part first.\n\
-        The helper sees the user's message and your instruction, not this conversation. It works after your turn, so give no answer yet: \
+        A helper sees the user's message and your instruction, not this conversation. It works after your turn, so give no answer yet: \
         its result comes to you in a message. Do not retell it: check it, and say what came out of it.\n\
-        When the user writes while a job of the helper waits, it goes on only after helper_run or helper_continue.\n\
+        When the user writes while a job of a helper waits, it goes on only after helper_run or helper_continue.\n\
         Put a part of a message that has nothing to do with the rest behind it with do_later.\n\
-        Never run sudo or the like: give the user the exact command and what it is for, also one that the helper reports.\nSay plainly what was not done and why.")
+        Never run sudo or the like: give the user the exact command and what it is for, also one that a helper reports.\nSay plainly what was not done and why.", helpers.join(", "))
+}
+
+/// Characters of the skills of one helper, and of one name among them.
+const THEIRS: usize = 600;
+
+/// What the helpers of Solo have and its first agent has not. `theirs`: the skills of each by its name.
+pub fn theirs(theirs: &[(String, Vec<String>)]) -> String {
+    let mut text = String::new();
+    for (name, skills) in theirs.iter().filter(|(_, skills)| !skills.is_empty()) {
+        if text.is_empty() { text.push_str("\n\nSkills you do not have, by who has them. Their plugins and connections can give them more:"); }
+        let _ = write!(text, "\n- {name}: {}", clip(&flat(&skills.join(", ")), THEIRS));
+    }
+    text
 }
 
 fn coordinator(crew: &CrewDef, role: &RoleDef) -> String {
@@ -304,7 +319,7 @@ mod tests {
                 assert_eq!(text.matches("Never run sudo").count(), 1, "{text}");
             }
         }
-        let job = NewJob { role: HELPER.into(), instruction: "Look at it.".into(), files: vec!["a.rs".into()] };
+        let job = NewJob { role: "codex".into(), instruction: "Look at it.".into(), files: vec!["a.rs".into()] };
         for text in [job_input(&solo, "do it", &job, &[]), goal(&solo, "all of it", None), goal(&solo, "all of it", Some(2)), BTW.to_owned()] {
             assert!(names_roles(&text).is_none(), "{text}");
         }

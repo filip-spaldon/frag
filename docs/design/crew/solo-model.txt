@@ -2,14 +2,14 @@
 
 
   Work ────────────────────────────────────────────────────────────────────────────── 1 file +96 -0
-   · Claude         1 file +96 -0
-                    server.js +96 -0
+   · Claude          1 file +96 -0
+                     server.js +96 -0
      └ ✓ Compare ways to store the todos  done                                           0 s    12k
-   ✓ Helper  Codex  node --test: passed
+   ✓ Codex   helper  node --test: passed
 
-  Answer ──────────────────────────────────────────────────────────────────────────────────── 11:04
+  Answer ──────────────────────────────────────────────────────────────────────────────────── 11:16
 
-   Todo appka je hotova: node --test preslo 16/16. Helper nasiel subeh dvoch zapisov, opravil som
+   Todo appka je hotova: node --test preslo 16/16. Codex nasiel subeh dvoch zapisov, opravil som
    ho.
 
    Spustenie: node server.js, potom http://127.0.0.1:3210.

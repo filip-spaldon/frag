@@ -243,10 +243,10 @@ fn a_commit_alone_folds_to_a_line_too() {
     assert!(out.contains("▸ Work · 1 commit on main"), "{out}");
 }
 
-/// The same window with one agent and its helper.
+/// The same window with one agent and those that help it.
 fn solo() -> Crew {
     let mut c = crew();
-    let def = CrewDef::solo(&crate::config::Config::default()).unwrap();
+    let def = crate::crew::def::tests::solo_of_all();
     c.runner.conn.execute("UPDATE crews SET name='solo',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &c.sid]).unwrap();
     look(&mut c.f.app);
     c
@@ -267,7 +267,7 @@ fn solo_shows_its_agents_and_no_roles() {
     let sid = c.sid.clone();
     c.f.app.show_crew(&sid, false);
     let out = tells_no_roles(&c.see(130, 30));
-    assert!(out.contains("Claude works on it and calls the helper, Codex,"), "{out}");
+    assert!(out.contains("Claude works on it and calls Codex and Agy when"), "{out}");
     // All that a turn can leave: notes, work of both, skills, a refusal, points left open.
     let takes = c.write(Entry::new(Kind::User, "add a priority"));
     let turn = c.turn("coordinator", None, json!({"takes": takes, "agent": "claude"}));
@@ -275,15 +275,15 @@ fn solo_shows_its_agents_and_no_roles() {
     c.write(Entry::new(Kind::Tool, "omarchy").role("coordinator").parent(turn).with(json!({"id": "s", "name": "Skill"})));
     c.write(Entry::new(Kind::Subagent, "Find the callers").role("coordinator").parent(turn).with(json!({"native_id": "a"})));
     c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": [{"path": c.folder.join("a.js"), "status": "M", "added": 3, "removed": 1}], "refs": []})));
-    c.job(1, "helper", JobState::Partial, Some(report(Outcome::Partial, "Half of it.", &["the docs"])));
-    let work = c.turn("helper", Some(1), json!({"agent": "codex"}));
-    c.write(Entry::new(Kind::Tool, "omarchy").role("helper").job(Some(1)).parent(work).with(json!({"id": "s2", "name": "Skill"})));
-    c.write(Entry::new(Kind::Refused, "touch /etc/x").role("helper").job(Some(1)).parent(work).with(json!({"by": {"user": "no"}})));
-    c.write(Entry::new(Kind::Result, "Half of it.").role("helper").job(Some(1)).parent(work));
-    c.write(Entry::new(Kind::TurnEnd, "").role("helper").job(Some(1)).parent(work));
+    c.job(1, "codex", JobState::Partial, Some(report(Outcome::Partial, "Half of it.", &["the docs"])));
+    let work = c.turn("codex", Some(1), json!({"agent": "codex"}));
+    c.write(Entry::new(Kind::Tool, "omarchy").role("codex").job(Some(1)).parent(work).with(json!({"id": "s2", "name": "Skill"})));
+    c.write(Entry::new(Kind::Refused, "touch /etc/x").role("codex").job(Some(1)).parent(work).with(json!({"by": {"user": "no"}})));
+    c.write(Entry::new(Kind::Result, "Half of it.").role("codex").job(Some(1)).parent(work));
+    c.write(Entry::new(Kind::TurnEnd, "").role("codex").job(Some(1)).parent(work));
     let out = tells_no_roles(&c.see(100, 40));
     let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
-    assert!([at("Claude  I look first."), at("Claude         1 file +3 -1"), at("Find the callers"), at("Helper")].is_sorted(), "{out}");
+    assert!([at("Claude  I look first."), at("· Claude  "), at("Find the callers"), at("Codex  ")].is_sorted(), "{out}");
     c.answers(turn, "It is there.");
     db::set_state(&c.runner.conn, &c.sid, db::State::Idle).unwrap();
     let out = tells_no_roles(&c.see(100, 40));
@@ -327,8 +327,8 @@ fn the_cards_of_solo_name_the_agents() {
     let quota = |agent| Card::Quota { until: None, agent: Some(agent), hits: 1 };
     let request = OwnedRequest { kind: OwnedKind::Command("cargo install x".into()), cwd: c.folder.clone(), agent_note: None };
     let asks = Card::Permission { what: "cargo install x".into(), request, lasting: true, summary: None };
-    for (role, one, words) in [("coordinator", asks.clone(), "Claude wants to"), ("helper", asks, "Helper (Codex) wants to"), ("coordinator", Card::Rounds, "three rounds"),
-        ("coordinator", quota(AgentKind::Claude), "The quota of Claude is used up"), ("helper", quota(AgentKind::Agy), "The quota of Helper (Agy) is used up")] {
+    for (role, one, words) in [("coordinator", asks.clone(), "Claude wants to"), ("codex", asks, "Codex wants to"), ("coordinator", Card::Rounds, "three rounds"),
+        ("coordinator", quota(AgentKind::Claude), "The quota of Claude is used up"), ("codex", quota(AgentKind::Agy), "The quota of Codex (Agy) is used up")] {
         let id = card(&c, role, &one);
         for (w, h) in [(100, 30), (60, 16)] {
             let out = c.see(w, h);
@@ -3310,6 +3310,7 @@ fn screens() {
     let home = c.f.app.ctx.paths.home.clone();
     for name in ["work/todos", "work/todos-old", "work/shop"] { std::fs::create_dir_all(home.join(name)).unwrap(); }
     c.f.app.cwd = home.join("work/shop").to_string_lossy().into_owned();
+    c.f.app.ctx.cfg.frag.agents = AgentKind::ALL.map(|agent| agent.as_str().to_owned()).to_vec();
     c.press('n');
     c.key(KeyCode::Up);
     type_str(&mut c.f.app, "~/work/tod");
@@ -3337,7 +3338,7 @@ fn screens() {
     // The settings have loaded the models of every agent.
     let mut settings = std::mem::replace(&mut c, empty());
     std::mem::swap(&mut c.f.app.live, &mut settings.f.app.live);
-    let def = CrewDef::solo(&crate::config::Config::default()).unwrap();
+    let def = crate::crew::def::tests::solo_of_all();
     c.runner.conn.execute("UPDATE crews SET name='solo',def_json=?1 WHERE session_id=?2", [&serde_json::to_string(&def).unwrap(), &c.sid]).unwrap();
     does(&mut c, db::State::Works);
     let sid = c.sid.clone();
@@ -3351,12 +3352,12 @@ fn screens() {
     shoot(&mut c, "solo-works", 100, 20);
     c.write(Entry::new(Kind::Subagent, "").role("coordinator").parent(turn).with(json!({"native_id": "a", "ended": true, "ok": true, "tokens": {"new": 11_000, "cached": 0, "out": 900}})));
     c.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn).with(json!({"tokens": {"new": 38_000, "cached": 0, "out": 3_000}})));
-    c.job(1, "helper", JobState::Done, Some(report(Outcome::Done, "Two writes at once could lose a todo.", &[])));
-    let work = c.turn("helper", Some(1), json!({"agent": "codex"}));
-    c.write(Entry::new(Kind::Said, "I look at how the store writes its file.").role("helper").job(Some(1)).parent(work));
-    c.write(Entry::new(Kind::Command, "node --test").role("helper").job(Some(1)).parent(work).with(json!({"exit": 0})));
-    c.write(Entry::new(Kind::TurnEnd, "").role("helper").job(Some(1)).parent(work));
-    c.answers(turn, "Todo appka je hotova: `node --test` preslo 16/16. Helper nasiel subeh dvoch zapisov, opravil som ho.\n\nSpustenie: `node server.js`, potom http://127.0.0.1:3210.");
+    c.job(1, "codex", JobState::Done, Some(report(Outcome::Done, "Two writes at once could lose a todo.", &[])));
+    let work = c.turn("codex", Some(1), json!({"agent": "codex"}));
+    c.write(Entry::new(Kind::Said, "I look at how the store writes its file.").role("codex").job(Some(1)).parent(work));
+    c.write(Entry::new(Kind::Command, "node --test").role("codex").job(Some(1)).parent(work).with(json!({"exit": 0})));
+    c.write(Entry::new(Kind::TurnEnd, "").role("codex").job(Some(1)).parent(work));
+    c.answers(turn, "Todo appka je hotova: `node --test` preslo 16/16. Codex nasiel subeh dvoch zapisov, opravil som ho.\n\nSpustenie: `node server.js`, potom http://127.0.0.1:3210.");
     does(&mut c, db::State::Idle);
     shoot(&mut c, "solo-answer", 100, 26);
     type_str(&mut c.f.app, "/agent");

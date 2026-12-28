@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::crew::db::{Command, SavedState};
-use crate::crew::def::{COORDINATOR, HELPER, SOLO, tests::names_roles};
+use crate::crew::def::{COORDINATOR, RoleDef, SOLO, tests::names_roles};
 use crate::crew::runner::Runner;
 use crate::live::{Live, ModelInfo};
 use crate::tui::open_dialog::Focus;
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 /// A Solo session in the session of `login_flow` that no process runs.
 fn solo_session() -> (Fx, String, PathBuf) {
     let (mut f, _, folder) = login_flow();
+    f.app.ctx.cfg.frag.agents = AgentKind::ALL.map(|agent| agent.as_str().to_owned()).to_vec();
     let paths = f.app.ctx.paths.clone();
     let open = || Store::open(&paths.db).unwrap();
     let def = CrewDef::solo(&f.app.ctx.cfg).unwrap();
@@ -121,37 +122,35 @@ fn set(name: &str, agent: AgentKind, model: &str, effort: &str) -> (String, Agen
 
 fn solo_def(app: &App) -> &CrewDef { open_form(app).solo.as_ref().unwrap() }
 
-fn agents(def: &CrewDef) -> [AgentKind; 2] { [def.roles[COORDINATOR].agent, def.roles[HELPER].agent] }
+/// Who leads, then who helps.
+fn agents(def: &CrewDef) -> Vec<AgentKind> { std::iter::once(def.roles[COORDINATOR].agent).chain(def.helpers().map(|(_, helper)| helper.agent)).collect() }
 
 #[test]
-fn the_dialog_offers_solo_with_an_agent_and_a_helper() {
-    use AgentKind::{Claude, Codex};
+fn the_dialog_offers_solo_with_an_agent_that_can_call_the_others() {
+    use AgentKind::{Agy, Claude, Codex};
     let (mut f, _, folder) = login_flow();
     f.app.cwd = folder.to_string_lossy().into_owned();
+    f.app.ctx.cfg.frag.agents = AgentKind::ALL.map(|agent| agent.as_str().to_owned()).to_vec();
     f.app.open_dialog(None);
     open_in(&mut f.app, "Solo");
     let out = render(&mut f.app, 120, 30);
     let line = |out: &str, label: &str| out.lines().find(|line| line.contains(label)).unwrap_or_else(|| panic!("no {label}: {out}")).to_string();
     assert!(line(&out, "Open in").find("Agy") < line(&out, "Open in").find("Solo") && line(&out, "Open in").find("Solo") < line(&out, "Open in").find("Crew"), "{out}");
-    assert!(["Agent     Claude", "Helper    Claude", "Mode      ask", "new session", "Message"].iter().all(|text| out.contains(text)) && !out.contains("Preset"), "{out}");
-    assert_eq!(agents(solo_def(&f.app)), [Claude, Codex]);
-    // The helper's agent for the agent: the two change places.
+    assert!(["Agent     Claude", "can call Codex and Agy", "Mode      ask", "new session", "Message"].iter().all(|text| out.contains(text)) && !out.contains("Preset"), "{out}");
+    assert_eq!(agents(solo_def(&f.app)), [Claude, Codex, Agy]);
     to_field(&mut f.app, Focus::Lead);
     f.app.on_key(code(KeyCode::Right));
-    assert_eq!(agents(solo_def(&f.app)), [Codex, Claude]);
-    // The helper may be the same as the agent when chosen so.
-    to_field(&mut f.app, Focus::Helper);
-    f.app.on_key(code(KeyCode::Right));
-    assert_eq!(agents(solo_def(&f.app)), [Codex, Codex]);
+    assert_eq!(agents(solo_def(&f.app)), [Codex, Claude, Agy]);
+    assert!(render(&mut f.app, 120, 30).contains("can call Claude and Agy"));
     for (w, h) in SIZES {
         let out = render(&mut f.app, w, h);
-        assert!(out.contains("Solo") && out.contains("Helper") && out.contains("Message"), "{w}x{h}: {out}");
+        assert!(out.contains("Solo") && out.contains("Message"), "{w}x{h}: {out}");
         plain_words(&out);
     }
     type_str(&mut f.app, "go");
     f.app.on_key(code(KeyCode::Enter));
     let Some(Pending::NewCrew(new)) = &f.app.pending else { panic!("nothing starts: {}", render(&mut f.app, 120, 30)) };
-    assert!(new.name == SOLO && new.session.is_none() && new.solo.as_ref().is_some_and(|def| def.solo && agents(def) == [Codex, Codex]), "{:?}", new.solo);
+    assert!(new.name == SOLO && new.session.is_none() && new.solo.as_ref().is_some_and(|def| def.solo && agents(def) == [Codex, Claude, Agy]), "{:?}", new.solo);
 }
 
 #[test]
@@ -204,7 +203,7 @@ fn a_session_goes_from_solo_to_a_crew_and_back() {
     };
     f.app.open_dialog(Some(&sid));
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("Solo•") && out.contains("continue · Claude with Codex") && !out.contains("Helper"), "{out}");
+    assert!(out.contains("Solo•") && out.contains("continue · Claude") && !out.contains("can call"), "{out}");
     plain_words(&out);
     open_in(&mut f.app, "Crew");
     let out = render(&mut f.app, 120, 30);
@@ -219,7 +218,7 @@ fn a_session_goes_from_solo_to_a_crew_and_back() {
     assert!(render(&mut f.app, 120, 30).contains("Crew•"));
     open_in(&mut f.app, "Solo");
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("goes on in this session") && out.contains("Helper"), "{out}");
+    assert!(out.contains("goes on in this session") && out.contains("can call Codex"), "{out}");
     f.app.on_key(code(KeyCode::Enter));
     turned(&mut f);
     assert!(matches!(f.app.screen, Screen::Crew(_)) && db::is_solo(&f.app.ctx.store.conn, &sid).unwrap(), "{}", render(&mut f.app, 120, 30));
@@ -260,7 +259,7 @@ fn solo_settings(app: &mut App) {
 
 #[test]
 fn settings_solo_saves_the_agent_the_helper_and_the_mode() {
-    use AgentKind::{Claude, Codex};
+    use AgentKind::Codex;
     let mut f = fx();
     crews_off(&mut f);
     catalogs(&mut f.app);
@@ -271,8 +270,7 @@ fn settings_solo_saves_the_agent_the_helper_and_the_mode() {
         assert!(out.contains("Agent") && out.contains("Solo"), "{w}x{h}: {out}");
     }
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("Helper") && out.contains("Mode") && out.contains("enter Edit"), "{out}");
-    // Another agent for the helper's row than the agent has: the form of an agent, a model and an effort.
+    assert!(out.contains("Helper Codex") && !out.contains("Agy") && out.contains("Mode") && out.contains("enter Edit"), "{out}");
     select_row(&mut f.app, "Agent");
     f.app.on_key(code(KeyCode::Enter));
     let out = render(&mut f.app, 120, 30);
@@ -280,7 +278,7 @@ fn settings_solo_saves_the_agent_the_helper_and_the_mode() {
     plain_words(&out);
     f.app.on_key(code(KeyCode::Right));
     f.app.on_key(code(KeyCode::Enter));
-    assert_eq!(agents(&saved(&f.app)), [Codex, Claude], "the two change places: {}", render(&mut f.app, 120, 30));
+    assert_eq!(agents(&saved(&f.app))[0], Codex, "the two change places: {}", render(&mut f.app, 120, 30));
     assert!(render(&mut f.app, 120, 30).contains("saved Solo"));
     select_row(&mut f.app, "Mode");
     let before = saved(&f.app).mode;
@@ -310,7 +308,7 @@ fn a_broken_solo_table_says_so_in_its_tab_only() {
 
 #[test]
 fn agent_opens_the_agent_and_its_helper() {
-    use AgentKind::{Claude, Codex};
+    use AgentKind::Codex;
     let mut s = solo();
     // The head and the footer of the conversation.
     for (w, h) in SIZES {
@@ -324,7 +322,7 @@ fn agent_opens_the_agent_and_its_helper() {
         plain_words(&out);
     }
     let out = s.see(120, 30);
-    assert!(out.contains(" · agent") && out.contains("Helper") && !out.contains("access:") && !out.contains("preset"), "{out}");
+    assert!(out.contains(" · agent") && out.lines().any(|line| line.contains("Codex ") && line.contains(" helper ")) && !out.contains("access:") && !out.contains("preset"), "{out}");
     // Neither of the two is saved as a preset or turned off.
     s.f.app.on_key(ch('s'));
     s.f.app.on_key(ch('x'));
@@ -336,8 +334,15 @@ fn agent_opens_the_agent_and_its_helper() {
     plain_words(&out);
     s.key(KeyCode::Right);
     s.key(KeyCode::Enter);
-    let Command::SetBoth { agent, helper } = s.told() else { panic!("not both at once") };
-    assert_eq!((agent.agent, helper.agent), (Codex, Claude));
+    // Until it is done the page shows what comes.
+    let out = s.see(120, 30);
+    assert!(out.contains("once its work has ended") && out.lines().any(|line| line.contains("Claude") && line.contains("helper")), "{out}");
+    assert_eq!(s.set(), set(COORDINATOR, Codex, "", ""));
+    // One that helps has only a model and an effort.
+    for _ in 0..2 { s.key(KeyCode::Down); }
+    s.key(KeyCode::Enter);
+    let out = s.see(120, 30);
+    assert!(out.contains("Helper Agy · this session") && !out.contains("Agent"), "{out}");
 }
 
 #[test]
@@ -362,16 +367,16 @@ fn model_and_effort_apply_a_typed_word() {
     s.types("/model sonnet");
     assert_eq!(s.set(), set(COORDINATOR, Claude, "sonnet", ""));
     assert_eq!(s.said(), "Claude: sonnet");
-    s.types("/model helper gpt-6");
-    assert_eq!(s.set(), set(HELPER, Codex, "gpt-6", ""));
-    assert_eq!(s.said(), "Helper: gpt-6");
+    s.types("/model codex gpt-6");
+    assert_eq!(s.set(), set("codex", Codex, "gpt-6", ""));
+    assert_eq!(s.said(), "Codex: gpt-6");
     s.types("/effort high");
     assert_eq!(s.set(), set(COORDINATOR, Claude, "", "high"));
-    s.types("/effort helper xhigh");
-    assert_eq!(s.set(), set(HELPER, Codex, "", "xhigh"));
+    s.types("/effort codex xhigh");
+    assert_eq!(s.set(), set("codex", Codex, "", "xhigh"));
     s.types("/model nothing");
     assert!(s.said().contains("no model 'nothing' here: opus, sonnet"), "{}", s.said());
-    s.types("/effort helper low");
+    s.types("/effort codex low");
     assert!(s.said().contains("no effort 'low' here: default, high, xhigh"), "{}", s.said());
     s.told_nothing();
 }
@@ -392,14 +397,14 @@ fn model_and_effort_without_a_word_give_a_list() {
     s.key(KeyCode::Down);
     s.key(KeyCode::Enter);
     assert_eq!(s.set(), set(COORDINATOR, Claude, "sonnet", ""));
-    s.types("/effort helper");
+    s.types("/effort codex");
     listed(&mut s.f.app, &[Codex]);
     let out = s.see(120, 30);
-    assert!(out.contains("xhigh") && out.contains("Helper · effort"), "{out}");
+    assert!(out.contains("xhigh") && out.contains("Codex · effort"), "{out}");
     s.key(KeyCode::Down);
     s.key(KeyCode::Enter);
-    assert_eq!(s.set(), set(HELPER, Codex, "", "high"));
-    s.types("/model helper");
+    assert_eq!(s.set(), set("codex", Codex, "", "high"));
+    s.types("/model codex");
     s.key(KeyCode::Esc);
     s.told_nothing();
 }
@@ -513,9 +518,9 @@ fn settings_solo_keeps_what_the_user_did_not_change() {
     std::fs::write(&file, text).unwrap();
     let was = CrewDef::solo(&Config::load(&paths).unwrap()).unwrap();
     assert_eq!(agents(&was)[0], AgentKind::Codex, "Claude is turned off");
-    crate::config::save_solo(&paths, &was.clone().helped_by(AgentKind::Codex), &was).unwrap();
+    crate::config::save_solo(&paths, &was.clone().solo_with("agy", RoleDef { model: "gemini".into(), ..was.roles["agy"].clone() }), &was).unwrap();
     let now = std::fs::read_to_string(&file).unwrap();
-    assert!(now.contains("agent = \"claude\"\nmodel = \"opus\" # mine\neffort = \"high\"") && now.contains("[solo.helper]"), "{now}");
+    assert!(now.contains("agent = \"claude\"\nmodel = \"opus\" # mine\neffort = \"high\"") && now.contains("[solo.helpers.agy]\nmodel = \"gemini\""), "{now}");
     // Bypass was asked for a mode that is not the one of the file any more.
     f.app.ctx.cfg = Config::load(&paths).unwrap();
     solo_settings(&mut f.app);

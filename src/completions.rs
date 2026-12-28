@@ -78,7 +78,6 @@ fn want(path: &[&str], arg: &Arg) -> Option<Want> {
         (["crew", "new"], "crew") => Want::CrewNames,
         (["crew", "new"], "session") => Want::Sessions,
         (["crew", ..], "session") => Want::Crews,
-        (["solo", "new"], "helper") => Want::Agents,
         (["solo", "new"], "session") => Want::Sessions,
         (["solo", ..], "session") => Want::Solos,
         (_, "session" | "sid") => Want::Sessions,
@@ -404,7 +403,7 @@ mod tests {
         for (words, wanted) in [
             (&["open", ""][..], "<Sessions>"), (&["show", ""], "<Sessions>"), (&["rename", ""], "<Sessions>"), (&["attach", "x", ""], "<Sessions>"),
             (&["session", "share", ""], "<Sessions>"), (&["reopen", ""], "<PutAway>"), (&["search", "--session", ""], "<Sessions>"),
-            (&["crew", "open", ""], "<Crews>"), (&["solo", "open", ""], "<Solos>"), (&["solo", "new", "--helper", ""], "<Agents>"), (&["crew", "say", ""], "<Crews>"), (&["crew", "new", "--session", ""], "<Sessions>"),
+            (&["crew", "open", ""], "<Crews>"), (&["solo", "open", ""], "<Solos>"), (&["solo", "new", "--agent", ""], "<Agents>"), (&["crew", "say", ""], "<Crews>"), (&["crew", "new", "--session", ""], "<Sessions>"),
             (&["crew", "new", "--crew", ""], "<CrewNames>"), (&["open", "--agent", ""], "<Agents>"), (&["open", "--agent=c"], "<Agents>"),
             (&["usage", ""], "<Agents>"), (&["ls", "--workspace", ""], "<Scopes>"), (&["workspace", "rm", ""], "<Workspaces>"),
             (&["session", "pull", "x", "--workspace", ""], "<Workspaces>"), (&["workspace", "skill", "push", ""], "<Folders>"),

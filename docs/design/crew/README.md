@@ -89,9 +89,9 @@ Each file there holds the rows of one screen as runs of `[text, foreground, back
 
 | Screen | Shows |
 |---|---|
-| `solo-start` | New session with one agent and its helper |
+| `solo-start` | New session with one agent and those it can call |
 | `solo-works` | The agent works with a subagent |
-| `solo-answer` | Its answer, after the helper had a look |
+| `solo-answer` | Its answer, after another agent had a look |
 | `solo-agent` | /agent |
 | `solo-model` | /model |
 | `solo-settings` | Settings, Solo |

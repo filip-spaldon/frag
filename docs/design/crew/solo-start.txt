@@ -9,14 +9,14 @@
 │         │              new session                                                     │         │
 │         │                                                                              │         │
 │         │    Agent     Claude   Codex   Agy                                            │         │
-│         │    Helper    Claude   Codex   Agy                                            │         │
+│         │              can call Codex and Agy                                          │         │
+│         │                                                                              │         │
 │         │    Mode      ask   edits   auto   plan   bypass                              │         │
 │         │                                                                              │         │
 │         │    Message   optional, just type                                             │         │
 │         │                                                                              │         │
 │         │  enter Open   esc Close   ←→ Choose   ↑↓ Field                               │         │
 │         ╰──────────────────────────────────────────────────────────────────────────────╯         │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

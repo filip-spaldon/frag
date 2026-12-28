@@ -2,7 +2,7 @@
 
 use super::input::Input;
 use super::ui::grapheme_cells;
-use crate::crew::def::{Access, COORDINATOR, CrewDef, HELPER, NAME_RULE, RoleDef, RunRule, valid_name};
+use crate::crew::def::{Access, COORDINATOR, CrewDef, NAME_RULE, RoleDef, RunRule, valid_name};
 use crate::live::{ModelInfo, State, shown_spec};
 use crate::model::AgentKind;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -107,16 +107,9 @@ pub enum Field {
     Job,
 }
 
-/// Solo with this agent, model and effort in one of its two places. An agent that the other one has changes places with it.
-pub fn solo_with(def: CrewDef, role: &str, new: RoleDef) -> CrewDef {
-    let mut def = if role == COORDINATOR { def.led_by(new.agent) } else { def.helped_by(new.agent) };
-    if let Some(spec) = def.roles.get_mut(role) { (spec.model, spec.effort) = (new.model, new.effort); }
-    def
-}
-
 pub struct RoleForm {
     pub btw: bool,
-    /// Of Solo's agent or helper: the definition as it was when the form opened.
+    /// Of an agent of Solo: the definition as it was when the form opened.
     pub solo: Option<Box<CrewDef>>,
     pub crew: String,
     pub role: String,
@@ -148,17 +141,19 @@ impl RoleForm {
         Self { btw: false, solo: None, crew, role, def, original, job, job_width: Cell::new(60), field: Field::Agent, error: None }
     }
 
-    /// The form of Solo's agent or helper. `whose` stands behind the name: what a change is for.
+    /// The form of an agent of Solo. `whose` stands behind the name: what a change is for.
     pub fn solo(whose: &str, role: &str, def: CrewDef) -> Option<Self> {
         let spec = def.roles.get(role)?.clone();
         let mut form = Self::new(whose.into(), role.into(), spec);
+        // One that helps stays what it is: all agents are there already.
+        if role != COORDINATOR { form.field = Field::Model; }
         form.solo = Some(Box::new(def));
         Some(form)
     }
 
     pub fn title(&self) -> String {
         if self.btw { return "btw · only reads".into(); }
-        if self.solo.is_some() { return format!("{} · {}", if self.role == HELPER { "Helper" } else { "Agent" }, self.crew); }
+        if self.solo.is_some() { return if self.role == COORDINATOR { format!("Agent · {}", self.crew) } else { format!("Helper {} · {}", self.def.agent.name(), self.crew) }; }
         let new = if self.original.is_none() { "new · " } else { "" };
         format!("{} · {new}crew {}", self.role, self.crew)
     }
@@ -178,8 +173,9 @@ impl RoleForm {
     /// Claude's subagents can be switched off.
     pub fn fields(&self) -> Vec<Field> {
         use Field::*;
-        if self.btw || self.solo.is_some() { return vec![Agent, Model, Effort]; }
         let lead = self.role == COORDINATOR;
+        if self.solo.is_some() && !lead { return vec![Model, Effort]; }
+        if self.btw || self.solo.is_some() { return vec![Agent, Model, Effort]; }
         [Agent, Model, Effort, Access, Run, Subagents, Lean, Job].into_iter().filter(|field| match field {
             Access | Run | Lean => !lead,
             Subagents => self.def.agent == AgentKind::Claude,

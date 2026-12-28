@@ -150,8 +150,8 @@ impl CodexDriver {
             // Without the name the thread works, too. Nobody would hide it if this ended the start.
             let _ = rpc.call("thread/name/set", json!({"threadId":thread,"name":match (role.solo, role.role) {
                 (false, name) => format!("crew {} · {name}", role.session),
-                (true, crate::crew::def::HELPER) => format!("frag {} · helper", role.session),
-                (true, _) => format!("frag {}", role.session),
+                (true, crate::crew::def::COORDINATOR) => format!("frag {}", role.session),
+                (true, _) => format!("frag {} · helper", role.session),
             }}),
                 CONTROL_TIMEOUT);
         }

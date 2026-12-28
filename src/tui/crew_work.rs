@@ -243,6 +243,8 @@ impl Rows<'_> {
         let turn = view.turns.get(at);
         let title = self.title_of(turn, work);
         let agent = match job {
+            // In Solo the name is the agent already.
+            Some(job) if view.def.solo && self.agent(job) == title => "helper",
             Some(job) => self.agent(job),
             None if view.def.solo => "",
             None => view.agent_in(turn, &work.role).map_or("", AgentKind::name),

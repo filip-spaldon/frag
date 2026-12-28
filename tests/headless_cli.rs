@@ -100,7 +100,7 @@ fn solo_is_started_written_to_and_listed_by_its_own_command() {
     speaks_of_neither(&out);
     let id = out.lines().next().unwrap().strip_prefix("session ").unwrap();
     let listed = solo(&["ls"]);
-    assert!(listed.contains(id) && listed.contains("claude+codex"), "{listed}");
+    assert!(listed.contains(id) && listed.contains("claude"), "{listed}");
     let said = solo(&["say", id, "again"]);
     assert!(said.contains("> again"), "{said}");
     let log = solo(&["log", id]);
@@ -115,9 +115,9 @@ fn solo_is_started_written_to_and_listed_by_its_own_command() {
     speaks_of_neither(&stopped);
     // With two agents the other way round. Both count as installed here; without a message neither starts.
     fs::write(root.path().join("config/frag/config.toml"), "[agents.claude]\nbinary = \"/bin/false\"\n[agents.codex]\nbinary = \"/bin/false\"\n").unwrap();
-    let out = solo(&["new", "--agent", "codex", "--helper", "claude"]);
+    let out = solo(&["new", "--agent", "codex"]);
     assert!(out.starts_with("session "), "{out}");
-    assert!(solo(&["ls"]).contains("codex+claude"));
+    assert!(solo(&["ls"]).contains("codex"));
     for args in [&["new", "--agent", "nobody"][..], &["log", "no-such-session"]] {
         assert!(!frag(&[&["solo"], args].concat()).status.success(), "{args:?}");
     }

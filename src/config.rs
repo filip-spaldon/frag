@@ -1,6 +1,6 @@
 //! XDG paths and `~/.config/frag/config.toml`.
 
-use crate::crew::def::{Access, COORDINATOR, CrewDef, HELPER, RoleDef, RunRule, SOLO};
+use crate::crew::def::{Access, COORDINATOR, CrewDef, RoleDef, RunRule, SOLO};
 use crate::model::AgentKind;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -1043,15 +1043,24 @@ pub fn save_solo(paths: &Paths, solo: &CrewDef, original: &CrewDef) -> Result<()
         anyhow::ensure!(CrewDef::solo(&cfg)? == *original, "config.toml changed [solo] meanwhile; esc and open it again");
         let table = doc.entry(SOLO).or_insert_with(toml_edit::table).as_table_like_mut().context("solo is not a table")?;
         let write = |table: &mut dyn toml_edit::TableLike, role: &RoleDef| {
-            set_value(table, "agent", Some(role.agent.as_str().into()));
             set_text(table, "model", &role.model);
             set_text(table, "effort", &role.effort);
         };
         // Only what was changed: an agent that stands in for one that is turned off does not take its place in the file.
-        let changed = |name: &str| solo.roles[name] != original.roles[name];
+        let changed = |name: &str| original.roles.get(name) != solo.roles.get(name);
         if solo.mode != original.mode { set_value(table, "mode", Some(solo.mode.as_str().into())); }
-        if changed(COORDINATOR) { write(table, &solo.roles[COORDINATOR]); }
-        if changed(HELPER) { write(table.entry(HELPER).or_insert_with(toml_edit::table).as_table_like_mut().context("solo.helper is not a table")?, &solo.roles[HELPER]); }
+        if changed(COORDINATOR) {
+            set_value(table, "agent", Some(solo.roles[COORDINATOR].agent.as_str().into()));
+            write(table, &solo.roles[COORDINATOR]);
+        }
+        // The one that led helps now, with what it had.
+        for (name, role) in solo.helpers().filter(|(name, _)| changed(name)) {
+            let mut helpers = toml_edit::Table::new();
+            helpers.set_implicit(true);
+            let helpers = table.entry("helpers").or_insert(helpers.into()).as_table_like_mut().context("solo.helpers is not a table")?;
+            if helpers.get(name).is_none() && role.model.is_empty() && role.effort.is_empty() { continue; }
+            write(helpers.entry(name).or_insert_with(toml_edit::table).as_table_like_mut().with_context(|| format!("solo.helpers.{name} is not a table"))?, role);
+        }
         Ok(())
     })
 }

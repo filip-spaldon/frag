@@ -41,16 +41,16 @@ pub const FRAG_COMMANDS: [(&str, &str); 16] = [
     ("stop", "Stop the running turn, the goal and waiting messages"),
 ];
 
-/// The same in Solo: the agent and its helper stand where the roles are, and no description speaks of them.
+/// The same in Solo: the agents stand where the roles are, and no description speaks of them.
 pub const SOLO_COMMANDS: [(&str, &str); 18] = [
     ("mode", "Change the permission mode"),
-    ("agent", "Choose the agent and its helper"),
-    ("model", "Choose the model: /model [helper] [MODEL]"),
-    ("effort", "Choose the effort: /effort [helper] [EFFORT]"),
+    ("agent", "Choose the agent, and the models of those that help it"),
+    ("model", "Choose the model: /model [AGENT] [MODEL]"),
+    ("effort", "Choose the effort: /effort [AGENT] [EFFORT]"),
     ("changes", "Show the files that changed"),
     ("usage", "Show the limits and the usage of every agent"),
     ("context", "Show how full the context is, and make room"),
-    ("compact", "Free the context by summing up what is in it: /compact [helper|all]"),
+    ("compact", "Free the context by summing up what is in it: /compact [AGENT|all]"),
     ("next", "Put TEXT behind the work as a task of its own"),
     ("btw", "Ask about the work without disturbing it"),
     ("goal", "Work until TEXT is done; without a text show the goal"),
@@ -145,7 +145,7 @@ impl Skills {
 pub enum WindowCommand {
     /// `/mode` without an argument: open the mode selector.
     Mode,
-    /// `/roles`: open the roles view. In Solo `/agent`: the same page with the agent and its helper.
+    /// `/roles`: open the roles view. In Solo `/agent`: the same page with the agents.
     Roles,
     /// `/changes`: open the changes view.
     Changes,
@@ -167,8 +167,8 @@ pub enum Resolved {
     /// `/rename`: the new title of the session. None: made of what it is about.
     Rename(Option<String>),
     Btw(String),
-    /// Solo's `/model` and `/effort`, of the agent or of its helper. None: a list to choose from.
-    Spec { effort: bool, helper: bool, value: Option<String> },
+    /// Solo's `/model` and `/effort`, of the agent the user talks to or of a named one. No value: a list to choose from.
+    Spec { effort: bool, of: Option<AgentKind>, value: Option<String> },
 }
 
 /// Reads the live skill folders of `agent` for `cwd` (read-only, no cache).
@@ -255,16 +255,17 @@ pub fn resolve_in(solo: bool, line: &str, live: Option<&[AgentCommand]>) -> Resu
             }
             "model" | "effort" => {
                 let mut words = args.split_whitespace().peekable();
-                let helper = words.next_if(|word| word.eq_ignore_ascii_case("helper")).is_some();
+                let of = words.peek().and_then(|word| AgentKind::parse(&word.to_lowercase()));
+                if of.is_some() { words.next(); }
                 let value = words.next().map(str::to_owned);
-                ensure!(words.next().is_none(), "/{head} takes one word, or 'helper' and one word");
-                return Ok(Resolved::Spec { effort: head == "effort", helper, value });
+                ensure!(words.next().is_none(), "/{head} takes one word, or an agent and one word");
+                return Ok(Resolved::Spec { effort: head == "effort", of, value });
             }
             "compact" => return Ok(Resolved::Runner(match args.to_lowercase().as_str() {
                 "" => Command::MakeRoom { role: super::def::COORDINATOR.into() },
-                "helper" => Command::MakeRoom { role: super::def::HELPER.into() },
                 "all" => Command::MakeRoomAll,
-                _ => bail!("/compact takes nothing, helper or all"),
+                agent if AgentKind::parse(agent).is_some() => Command::MakeRoom { role: agent.into() },
+                _ => bail!("/compact takes nothing, an agent or all"),
             })),
             _ => {}
         }
@@ -635,10 +636,10 @@ mod tests {
         for (_, about) in SOLO_COMMANDS { assert_eq!(crate::crew::def::tests::names_roles(about), None, "{about}"); }
         let run = |line: &str| resolve_in(true, line, None);
         assert_eq!(run("/agent").unwrap(), Resolved::Window(WindowCommand::Roles));
-        let spec = |effort, helper, value: Option<&str>| Resolved::Spec { effort, helper, value: value.map(str::to_owned) };
-        assert_eq!(["/model", "/model opus", "/model helper", "/effort helper high"].map(|line| run(line).unwrap()),
-            [spec(false, false, None), spec(false, false, Some("opus")), spec(false, true, None), spec(true, true, Some("high"))]);
-        assert_eq!(run("/compact helper").unwrap(), Resolved::Runner(Command::MakeRoom { role: "helper".into() }));
+        let spec = |effort, of, value: Option<&str>| Resolved::Spec { effort, of, value: value.map(str::to_owned) };
+        assert_eq!(["/model", "/model opus", "/model Codex", "/effort agy high"].map(|line| run(line).unwrap()),
+            [spec(false, None, None), spec(false, None, Some("opus")), spec(false, Some(AgentKind::Codex), None), spec(true, Some(AgentKind::Agy), Some("high"))]);
+        assert_eq!(run("/compact codex").unwrap(), Resolved::Runner(Command::MakeRoom { role: "codex".into() }));
         for wrong in ["/roles", "/compact executor", "/agent x", "/model a b", "/loop 5m /model opus"] {
             let error = run(wrong).unwrap_err().to_string();
             assert!(!error.to_lowercase().contains("role "), "{wrong}: {error}");

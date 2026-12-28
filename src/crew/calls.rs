@@ -2,11 +2,11 @@
 //! answered at once; only `crew_diff` returns something.
 
 use super::JobId;
-use super::def::{COORDINATOR, CrewDef, HELPER};
+use super::def::{COORDINATOR, CrewDef};
 use super::flow::{Flow, NewJob};
 use super::record::Recorder;
 use super::report::{Outcome, Report};
-use crate::model::now_ms;
+use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -120,9 +120,10 @@ fn solo_tools(role: &str) -> Value {
         tool["name"] = json!(tool_name(true, &crew));
         match crew.as_str() {
             "crew_run" => {
-                tool["description"] = json!("Give your helper a job. It starts after your turn.");
-                tool["inputSchema"]["required"] = json!(["instruction"]);
+                tool["description"] = json!("Give one of your helpers a job. It starts after your turn.");
+                tool["inputSchema"]["required"] = json!(["agent", "instruction"]);
                 if let Some(fields) = tool["inputSchema"]["properties"].as_object_mut() { fields.remove("role"); }
+                tool["inputSchema"]["properties"]["agent"] = json!({"type": "string", "enum": AgentKind::ALL.map(AgentKind::as_str), "description": "Which helper: one of those you have"});
                 tool["inputSchema"]["properties"]["instruction"]["description"] = json!("The goal, the limits and what the helper cannot know");
             }
             "crew_ask" if role != COORDINATOR => tool["description"] = json!("Ask the agent you help what you cannot decide, once, then end your turn. The job counts as partial."),
@@ -265,14 +266,17 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<
     let mut args = args.clone();
     let name = if caller.solo { NAMES.iter().find(|(_, solo)| *solo == name).map_or(name, |(crew, _)| crew) } else { name };
     if caller.solo && name == "crew_run" && let Some(args) = args.as_object_mut() {
-        ensure!(!args.contains_key("role"), "it takes only 'instruction' and 'files'");
-        args.insert("role".into(), json!(HELPER));
+        ensure!(!args.contains_key("role"), "it takes only 'agent', 'instruction' and 'files'");
+        let mut agent = args.remove("agent").context("name the helper in 'agent'")?;
+        // Its name as the user writes it does as well.
+        if let Some(kind) = agent.as_str().and_then(|name| AgentKind::parse(&name.to_lowercase())) { agent = json!(kind.as_str()); }
+        args.insert("role".into(), agent);
     }
     let payload = json!({"tool": name, "args": args});
     let text = payload.to_string();
     ensure!(text.len() <= ARGS, "the arguments are longer than 64 KiB");
     // Solo knows no roles, so its agent does not hear of the field either.
-    let call: Call = serde_json::from_value(payload).map_err(|e| anyhow::Error::msg(if caller.solo { e.to_string().replace("`role`, ", "") } else { e.to_string() }))?;
+    let call: Call = serde_json::from_value(payload).map_err(|e| anyhow::Error::msg(if caller.solo { e.to_string().replace("`role`", "`agent`") } else { e.to_string() }))?;
     let filled = |field: &str, text: &str| {
         ensure!(!text.trim().is_empty(), "'{field}' is empty");
         Ok(())
@@ -281,7 +285,8 @@ pub fn call(store: &Store, caller: &Caller, name: &str, args: &Value) -> Result<
         Call::Run(job) => {
             let crew: CrewDef = saved(&tx, caller, "def_json")?;
             let roles: Vec<&str> = crew.roles.keys().map(String::as_str).filter(|role| *role != COORDINATOR).collect();
-            ensure!(roles.contains(&job.role.as_str()), "no role '{}'; the crew has {}", job.role, roles.join(", "));
+            ensure!(roles.contains(&job.role.as_str()), "{} '{}'; {} {}", if caller.solo { "no helper" } else { "no role" }, job.role,
+                if caller.solo { "you have" } else { "the crew has" }, roles.join(", "));
             filled("instruction", &job.instruction)?;
             "Queued. Once all jobs are given, end your turn without a message: the results come to you together."
         }
@@ -564,7 +569,7 @@ mod tests {
         use crate::crew::def::tests::names_roles;
         let crew = Crew::new();
         let caller = |role: &str| Caller { solo: true, ..crew.caller(role, "driver") };
-        for (role, names) in [(COORDINATOR, vec!["helper_run", "helper_continue", "helper_cancel", "ask", "do_later", "goal"]), (HELPER, vec!["job_report", "ask", "changes"])] {
+        for (role, names) in [(COORDINATOR, vec!["helper_run", "helper_continue", "helper_cancel", "ask", "do_later", "goal"]), ("codex", vec!["job_report", "ask", "changes"])] {
             let tools = tools(&caller(role));
             assert_eq!(tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), names);
             assert!(names_roles(&tools.to_string()).is_none(), "{:?} in {tools}", names_roles(&tools.to_string()));
@@ -572,10 +577,14 @@ mod tests {
         }
         let lead = caller(COORDINATOR);
         begin_turn(&crew.store, &lead, "t1").unwrap();
-        crew.save("def_json", serde_json::to_string(&CrewDef::solo(&crate::config::Config::default()).unwrap()).unwrap());
-        crew.call(&lead, "helper_run", json!({"instruction": "look"})).unwrap();
-        assert_eq!(crew.calls("t1"), [Call::Run(job(HELPER, "look", &[]))]);
-        for (name, args) in [("crew_run", json!({"instruction": "x"})), ("helper_run", json!({"instruction": "x", "role": "y"})), ("helper_run", json!({})), ("helper_run", json!({"prompt": "x"})), ("job_report", json!({})), ("nothing", json!({}))] {
+        crew.save("def_json", serde_json::to_string(&crate::crew::def::tests::solo_of_all()).unwrap());
+        for agent in ["codex", "Agy"] { crew.call(&lead, "helper_run", json!({"agent": agent, "instruction": "look"})).unwrap(); }
+        assert_eq!(crew.calls("t1"), [Call::Run(job("codex", "look", &[])), Call::Run(job("agy", "look", &[]))]);
+        for agent in ["claude", "nobody"] {
+            let why = crew.call(&lead, "helper_run", json!({"agent": agent, "instruction": "look"})).unwrap_err();
+            assert!(why.contains(agent) && why.contains("codex") && names_roles(&why).is_none(), "{why}");
+        }
+        for (name, args) in [("crew_run", json!({"instruction": "x"})), ("helper_run", json!({"agent": "codex", "instruction": "x", "role": "y"})), ("helper_run", json!({"instruction": "x"})), ("helper_run", json!({})), ("helper_run", json!({"prompt": "x"})), ("job_report", json!({})), ("nothing", json!({}))] {
             let why = crew.call(&lead, name, args).unwrap_err();
             // What was called stands in the answer, but frag itself adds no such word.
             assert!(names_roles(&why.replace(name, "")).is_none(), "{why}");

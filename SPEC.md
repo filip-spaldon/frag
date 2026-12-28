@@ -589,7 +589,7 @@ shows a hidden session for good.
 
 **Open dialog** (`src/tui/open_dialog.rs`; `enter` on a session, in the list, the search or Detail). The title and, on the
 right, the folder and branch; below them one field to a row, each with its name: **Folder** (new session only, with its branch), **Open in** (the enabled agents
-Solo and Crew side by side), what belongs to the choice (**Agent**, **Helper** and **Mode** of a new Solo session, **Preset** and **Mode** of a new crew, **Changes** `send · leave out` when the agent missed something, **Team** `shared · private`),
+Solo and Crew side by side), what belongs to the choice (**Agent** and **Mode** of a new Solo session, with the agents it can call below, **Preset** and **Mode** of a new crew, **Changes** `send · leave out` when the agent missed something, **Team** `shared · private`),
 and an optional **Message**. The chosen one of a field has the color of a button, a bar at the left marks the field that has the keys, and a cursor stands only in one that takes text.
 A dot marks an agent that has a session of its own in this one, and the mark of work one that is busy; the line below says what the chosen one would do
 (`continue · 42 turns · yesterday` or `new · gets a handoff`, `· gets what changed since`, and the state of an agent that runs it). A session that the crew's Coordinator made is no session of that
@@ -617,8 +617,8 @@ one that rests ends first. For an agent, and for a crew whose background tasks w
 loses nothing by it. When something does not end, the agent does not start, or the user opened something else meanwhile, the
 dialog comes back with the message and the reason.
 
-**Solo** starts a session with one agent and its helper (§16.5) in the folder, or on top of the session, from the values of Settings, Solo; what is chosen here counts for this session only. Choosing
-the helper's agent as the agent makes the two change places. On a session that is a crew, Solo turns it into one of Solo, and Crew does the reverse; the line below says so. When another window has changed
+**Solo** starts a session with one agent that can call the others for help (§16.5) in the folder, or on top of the session, from the values of Settings, Solo; what is chosen here counts for this session only. Another
+agent changes places with the one that was there. On a session that is a crew, Solo turns it into one of Solo, and Crew does the reverse; the line below says so. When another window has changed
 it since the dialog was opened, `enter` sends nothing, and the dialog shows what it is now. Where the text below speaks of a crew that starts, asks or comes back, it holds for Solo too.
 
 **Crew** starts a crew in the folder, or on top of the session, with the chosen preset (a crew of `config.toml`; the line below says which agent plays which role in it) and in the chosen mode, which is
@@ -933,7 +933,7 @@ frag crew open <crew>                  # its log in the TUI; without a terminal 
 frag crew log|stop <crew> | frag crew ls
 frag crew say <crew> <text> [--image FILE]...
 frag crew answer <crew> <question> once|crew|no [why]
-frag solo new [message] [--agent A] [--helper A] [--session S] [--private]  # Solo here, or of an ordinary session
+frag solo new [message] [--agent A] [--session S] [--private]  # Solo here, or of an ordinary session
 frag solo open|log|stop <session> | say <session> <text> | answer <session> <question> … | ls  # as for a crew
 frag setup [--undo]                    # register frag in the agents' own configs: diff, one yes, write
 frag reset --plan | --backup DIR       # start from zero: what would go, or do it after the word `reset` (§18)
@@ -1013,7 +1013,7 @@ when one does not stop, crews stay on. While they are off no session is made as 
 The process of a crew refuses to start (`host/crew.rs`, `run` and `Crews::wake`, which read the file each time, so that it holds for every open window), and one that still runs takes only what stops it. Nothing is
 deleted: such a session stays in the list, can be read and searched, and goes on in an ordinary agent. `frag crew ls|log|stop` work, and so does dropping a goal. Its timers (`/later`) wait until crews are on again.
 
-The **Solo** tab has a row for the agent, the helper and the mode (`[solo]`, §16.5). `enter` on an agent opens its form with agent, model and effort, `m` changes the mode, and Bypass asks first. Only what was
+The **Solo** tab has a row for the agent, for each one that helps it and for the mode (`[solo]`, §16.5). `enter` on the agent opens its form with agent, model and effort, on one that helps with model and effort, `m` changes the mode, and Bypass asks first. Only what was
 changed is written: an agent that stands in for one that is turned off does not take its place in the file. A table that changed meanwhile is not overwritten. A bad table says so in this tab only.
 
 On the **Crew** tab, below its first row, each crew has a row with its mode, followed by its roles, the Coordinator first, with agent, model, effort
@@ -1761,33 +1761,36 @@ role it gave it and its tool calls (`<conversation>:call_…`), so the end of th
 
 #### Solo
 
-Solo is a session in which one agent works alone, like in its own window, and a second one is its **helper**. It is for whoever wants no
-division of work, but the queue, `/btw`, `/goal`, cards, notes and work in the background, and another agent at hand.
+Solo is a session in which one agent works alone, like in its own window, and every other agent that is turned on is a **helper** at hand. It is for whoever wants
+no division of work, but the queue, `/btw`, `/goal`, cards, notes and work in the background. Nobody chooses a helper before: the user says in a message what they want
+("use Claude Design for the page"), and the agent knows which of the others has it.
 
 It runs on the engine of the crew: the same process, runner, tables, modes and window. In the database it is a crew with the name `solo` whose definition
-has `"solo": true`, with the role `coordinator` for the agent and `helper` for the helper. `db::is_solo` and `db::solos` tell them apart, never the name.
-`CrewDef::validate` lets Solo have exactly these two, both with `write` and `on_request`.
+has `"solo": true`, with the role `coordinator` for the agent and one role for each helper, named after its agent (`codex`), so that each has a native session, a model and an effort of its own. `db::is_solo` and `db::solos` tell them apart, never the name.
+`CrewDef::validate` lets Solo have only these and at least one helper, all with `write` and `on_request`.
 
 - **Words.** Coordinator, crew and role never appear in Solo: not for the user and not for its agents. Texts take their words from `CrewDef` (`whole`, `lead`,
-  `title`, `called`, `speaker`, `item`): the agent goes by its name (`Claude`), the other is `Helper`. What was done keeps the name of the agent that did it, also once another
+  `title`, `called`, `speaker`, `item`): each agent goes by its name (`Claude`); only one that helps itself is `Helper`. What was done keeps the name of the agent that did it, also once another
   one took its place (`View::title_in`). Tests render the window and collect every text of a run, and fail on such a word.
 - **Tools.** The same calls under other names, from the server `frag-work`: `helper_run`, `helper_continue`, `helper_cancel`, `ask`, `do_later`, `goal` for the agent,
-  `job_report`, `ask`, `changes` for the helper (`calls::NAMES`). `helper_run` takes no role.
-- **The helper** has no fixed job. The agent calls it by itself for a second look at large or risky changes, for what it is better at, or when the user asks for it.
-  It may read and write under the same mode, and it starts after the agent's turn, never beside it. Nothing starts by itself after changes.
-- **Definition.** `[solo]` in `config.toml` with `mode`, `agent`, `model`, `effort`, and `[solo.helper]` with `agent`, `model`, `effort`. Without it Claude with the helper Codex in
-  `auto`; when the agent is Codex and no helper is named, that is Claude. An agent that is turned off is replaced by one that is not, without its model and effort; with only one
-  turned on it is the helper too. A bad table breaks only Solo.
+  `job_report`, `ask`, `changes` for a helper (`calls::NAMES`). `helper_run` takes the helper in `agent`.
+- **The helpers** have no fixed job. The agent calls one by itself for a second look at large or risky changes, for what it is better at, or when the user asks for it or names something
+  the agent does not have and a helper does: a skill, a tool, a connection, a product of its maker. It then passes the wish on in the user's words. For that its instructions list the
+  helpers and the skills only they have, read from the skill folders when its process starts (`prompts::theirs`); plugins and connections of another agent frag cannot list, and says so.
+  A helper may read and write under the same mode and starts with its full setup, after the agent's turn, never beside it. Nothing starts by itself after changes.
+- **Definition.** `[solo]` in `config.toml` with `mode`, `agent`, `model`, `effort`, and `[solo.helpers.<agent>]` with `model` and `effort` of one that helps. Without it Claude leads in `auto`.
+  The helpers are all other agents that are turned on. An agent that is turned off is replaced by one that is not, without its model and effort; with only one turned on it
+  helps itself. A bad table breaks only Solo.
 - **The switch of the crews** (`[frag] crew = false`) does not touch Solo: it can be started, goes on and is not stopped by it.
 - **From one to the other** (`Command::Become`). A session at rest, without open jobs and background tasks, turns from Solo into a crew and back. All processes end,
   the conversation of the agent the user talks to goes on in its native session unless the agent changes, the others begin anew, and what was allowed until the end is
   gone. Into a crew only while crews are on. Everything the agents have said until then is written first. What they still were to hear of the other kind is dropped or
   loses its names, and an agent that begins anew gets of the time before only what the user wrote and what it answered.
-- **Changing the agents.** `/agent` shows both, with the form of `/roles` cut down to agent, model and effort. When they change places, `Command::SetBoth` changes both or none: also
-  when one of them works, both wait, the agent goes first, and if its session is held elsewhere the helper stays too. `/model` and `/effort` change the agent, with `helper` the
-  helper; without a word they open the live list of the agent, with one they apply it. A word typed before the list is there waits for it; with no list to be had it is
+- **Changing the agents.** `/agent` shows all, with the form of `/roles` cut down to agent, model and effort, for a helper to model and effort. Another agent in the first place changes places with the
+  one that was there, with one `Command::SetRole`, and both change or none: also when one of them works, both wait, the agent goes first, and if its session is held elsewhere the
+  other stays too. `/model` and `/effort` change the agent, with the name of an agent that one (`/model claude opus`); without a word they open the live list of the agent, with one they apply it. A word typed before the list is there waits for it; with no list to be had it is
   taken as typed. A model in use that the list does not have stands first in it. An effort the new model does not have falls back to the default. All of it counts from the next turn.
-- **Commands.** Those of the crew without `/roles`, which is unknown here also when the agent has one of that name; `/compact` takes `helper` or `all`.
+- **Commands.** Those of the crew without `/roles`, which is unknown here also when the agent has one of that name; `/compact` takes an agent or `all`.
 - **Two agents in one turn.** When another agent takes over within a message, the work, the notes, How it went and the tokens name each for its own part.
 
 ### 16.6 Background processes

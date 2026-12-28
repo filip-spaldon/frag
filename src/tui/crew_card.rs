@@ -89,7 +89,7 @@ pub(super) fn keys(def: &CrewDef, card: &Card) -> Vec<(&'static str, String)> {
 fn text(def: &CrewDef, class: Class, role: &str, card: &Card) -> (String, Vec<String>, Option<String>) {
     let who = def.speaker(role);
     let (what, request, lasting) = match card {
-        Card::Rounds if def.solo => return ("The helper has worked three rounds for this message. Go on?".into(), Vec::new(), None),
+        Card::Rounds if def.solo => return ("Another agent has helped three rounds for this message. Go on?".into(), Vec::new(), None),
         Card::Rounds => return ("The crew has done three rounds of jobs for this message. Go on?".into(), Vec::new(), None),
         Card::Goal { rounds, tokens } => {
             return (format!("The goal is not met after {rounds} rounds and {} tokens. Go on?", crate::crew::amount(*tokens)), Vec::new(), None);

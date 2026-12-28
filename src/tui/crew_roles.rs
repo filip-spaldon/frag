@@ -5,7 +5,7 @@ use super::crew_chosen::Chosen;
 use super::role_form::{NameForm, RoleForm};
 use super::theme::{self, accent, bold, dim, warn};
 use crate::crew::db::{Command, JobState, State};
-use crate::crew::def::{COORDINATOR, CrewDef, HELPER, RoleDef, RunRule};
+use crate::crew::def::{COORDINATOR, CrewDef, RoleDef, RunRule};
 use crate::crew::view::View;
 use crate::model::AgentKind;
 use anyhow::Result;
@@ -54,14 +54,18 @@ impl Row {
 
 /// The Coordinator first, then the others with those that are turned off. `sent`: the commands the crew has not done yet.
 pub(super) fn rows<'a>(view: &View, sent: impl Iterator<Item = &'a Command>) -> Vec<Row> {
+    let sent = sent.filter_map(|command| if let Command::SetRole { name, role } = command { Some((name.clone(), role.clone())) } else { None });
     let mut next = view.next_roles.clone();
-    for command in sent {
-        match command {
-            Command::SetRole { name, role } => _ = next.insert(name.clone(), role.clone()),
-            Command::SetBoth { agent, helper } => next.extend([(COORDINATOR.to_owned(), Some(agent.clone())), (HELPER.to_owned(), Some(helper.clone()))]),
-            _ => {}
-        }
-    }
+    // Those that come only with the change of another one.
+    let mut come = BTreeMap::new();
+    if view.def.solo {
+        let mut def = view.def.clone();
+        for (name, role) in next { match role { Some(role) => _ = def.roles.insert(name, role), None => _ = def.roles.remove(&name) } }
+        for (name, role) in sent { if let Some(role) = role { def = def.solo_with(&name, role); } }
+        next = view.def.roles.iter().map(|(name, role)| (name, role, def.roles.get(name)))
+            .filter(|(_, role, wanted)| Some(*role) != *wanted).map(|(name, _, wanted)| (name.clone(), wanted.cloned())).collect();
+        come = def.roles.into_iter().filter(|(name, _)| !view.def.roles.contains_key(name)).collect();
+    } else { next.extend(sent); }
     // Turned on again a role that is still to be turned off is what the user wanted last.
     let again = |name: &String| view.off_roles.get(name).cloned();
     let all: BTreeMap<&String, (&RoleDef, bool)> = view.off_roles.iter().map(|(name, def)| (name, (def, false)))
@@ -70,7 +74,8 @@ pub(super) fn rows<'a>(view: &View, sent: impl Iterator<Item = &'a Command>) -> 
     let any = view.jobs.values().any(|job| job.job.state == JobState::Runs);
     let works = |name: &str| view.state == State::Works && if name == COORDINATOR { !any } else { runs(name) };
     let mut rows: Vec<Row> = all.into_iter().map(|(name, (def, on))| Row { name: name.clone(), def: def.clone(), on, next: next.remove(name), again: again(name), works: works(name) }).collect();
-    rows.sort_by_key(|row| row.name != COORDINATOR);
+    rows.extend(come.into_iter().map(|(name, def)| Row { name, def, on: true, next: None, again: None, works: false }));
+    rows.sort_by_key(|row| (row.name != COORDINATOR, view.def.solo.then(|| AgentKind::ALL.iter().position(|agent| *agent == row.def.agent))));
     rows
 }
 
@@ -90,7 +95,7 @@ pub(super) fn check(view: &View, rows: &[Row], name: &str, role: Option<&RoleDef
 }
 
 /// The lines with the row each belongs to. `shown` names the model and the effort of a role.
-/// `solo`: Solo as the user wants it, then the rows are its agent and its helper.
+/// `solo`: Solo as the user wants it, then the rows are its agents.
 pub(super) fn lines(rows: &[Row], solo: Option<&CrewDef>, sel: usize, width: usize, shown: &dyn Fn(&RoleDef) -> (String, String)) -> Vec<(Line<'static>, Option<usize>)> {
     let head = if solo.is_some() { "Changes here are for this session only. Settings, Solo has what a new one starts with." }
         else { "Changes here are for this crew only. s saves them as a preset, which a new crew can start with." };
@@ -103,10 +108,11 @@ pub(super) fn lines(rows: &[Row], solo: Option<&CrewDef>, sel: usize, width: usi
         let mark = if at == sel { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
         // Solo's agent goes by its own name.
         let lead = solo.is_some() && name == COORDINATOR;
-        let head = if lead { def.agent.name().to_owned() } else { crate::crew::def::role_name(name) };
+        let head = if lead { def.agent.name().to_owned() } else { solo.map_or_else(|| crate::crew::def::role_name(name), |solo| solo.title(name)) };
+        let agent = match solo { Some(_) if lead => "", Some(_) => "helper", None => def.agent.name() };
         let mut title = vec![mark, Span::styled(head.clone(), if !row.on { dim() } else if lead { theme::agent(def.agent).patch(bold()) } else { bold() }),
             Span::styled(format!("{:<1$}", if row.works { format!(" {}", crew_motion::mark(crew_motion::step())) } else { String::new() }, names.saturating_sub(head.chars().count())), accent()),
-            Span::styled(format!("{:<agents$}", if lead { "" } else { def.agent.name() }), if row.on { theme::agent(def.agent) } else { dim() })];
+            Span::styled(format!("{agent:<agents$}"), if row.on && solo.is_none() { theme::agent(def.agent) } else { dim() })];
         title.push(if row.on {
             let (model, effort) = shown(def);
             let spec = format!("model: {model} · effort: {effort}");

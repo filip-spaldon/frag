@@ -809,8 +809,6 @@ pub enum Command {
     DropLater { made: i64 },
     /// Changes a role, or turns it off.
     SetRole { name: String, role: Option<RoleDef> },
-    /// Changes both agents of Solo: both or none.
-    SetBoth { agent: RoleDef, helper: RoleDef },
     /// Goes on as Solo or as this crew, while nothing runs.
     Become { name: String, def: Box<CrewDef> },
     Finish,

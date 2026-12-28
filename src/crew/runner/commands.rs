@@ -5,7 +5,7 @@ use super::turns::End;
 use super::*;
 use crate::crew::commands::FOR_EVERY_AGENT;
 use crate::crew::db::{Card, Command};
-use crate::crew::def::{CrewDef, HELPER, Mode, RoleDef, valid_name};
+use crate::crew::def::{CrewDef, Mode, RoleDef, valid_name};
 use crate::crew::driver::Applied;
 use crate::crew::flow::Input;
 use crate::crew::images;
@@ -31,7 +31,7 @@ impl Runner {
             // The agent may have taken back what the user answers, ended what he stops, or begun a turn by itself. It is not
             // read within the transaction.
             if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish
-                | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::SetRole { .. } | Command::SetBoth { .. } | Command::Wake) {
+                | Command::RunCommand { .. } | Command::MakeRoom { .. } | Command::SetRole { .. } | Command::Wake) {
                 read_ahead(&mut self.roles);
             }
             // Its processes end with the change, so all they have said has to be heard first.
@@ -173,7 +173,6 @@ impl Runner {
             Command::DropLater { made } => self.drop_timer(made),
             Command::StopTask { role, task } => self.stop_task(&role, &task),
             Command::SetRole { name, role } => self.set_role(&name, role),
-            Command::SetBoth { agent, helper } => self.set_both(agent, helper),
             Command::Become { name, def } => self.turn_into(&name, *def),
             Command::Finish => {
                 let tasks = self.running_tasks();
@@ -231,8 +230,9 @@ impl Runner {
 
     /// Lets the agent of a role sum up the session it has. The others may work meanwhile.
     pub(super) fn make_room(&mut self, role: &str) -> Result<()> {
+        let role = &self.def.place(role).to_owned();
         if !self.def.roles.contains_key(role) {
-            if self.def.solo { bail!("'{role}' is not here: there is {} and the helper", self.def.lead()); }
+            if self.def.solo { bail!("{} is not here: there is {}", self.def.title(role), self.def.roles.keys().map(|role| self.def.title(role)).collect::<Vec<_>>().join(", ")); }
             bail!("no role '{role}': this crew has {}", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
         }
         let (agent, name, whole) = (self.def.roles[role].agent, self.def.title(role), self.def.whole());
@@ -355,6 +355,7 @@ impl Runner {
 
     /// Changes a role, or turns it off without a definition. One that works changes once it has ended its work.
     fn set_role(&mut self, name: &str, role: Option<RoleDef>) -> Result<()> {
+        if self.def.solo { return self.set_solo(name, role.context("the agents of Solo are turned off in Settings, Config")?); }
         ensure!(valid_name(name), "'{name}' is no name for a role");
         ensure!(role.is_some() || self.def.roles.contains_key(name), "no role '{name}'");
         // The crew has to be whole also after what still waits.
@@ -389,23 +390,35 @@ impl Runner {
         Ok(())
     }
 
-    /// Changes the agent of Solo and its helper, also when they change places. While one of them works both wait.
-    fn set_both(&mut self, agent: RoleDef, helper: RoleDef) -> Result<()> {
-        ensure!(self.def.solo, "a crew changes its roles one by one");
-        let both = [(COORDINATOR, agent), (HELPER, helper)];
-        if !both.iter().any(|(name, _)| self.is_busy(name, false)) {
-            for (name, role) in both { self.set_role(name, Some(role))?; }
-            return Ok(());
-        }
+    /// Changes an agent of Solo. Another one in the first place changes places with the one that was there, so more than one can
+    /// change: while one of them works, all wait.
+    fn set_solo(&mut self, name: &str, role: RoleDef) -> Result<()> {
         let mut def = self.def.clone();
-        def.roles.extend(both.clone().map(|(name, role)| (name.to_owned(), role)));
-        def.validate()?;
-        for (name, role) in both {
-            if self.def.roles.get(name) == Some(&role) { self.runtime.next_roles.remove(name); continue; }
-            self.runtime.next_roles.insert(name.into(), Some(role));
-            self.waits_for_tasks(name)?;
+        // What still waits was wanted before.
+        for (name, role) in self.runtime.next_roles.clone() {
+            match role { Some(role) => def.roles.insert(name, role), None => def.roles.remove(&name) };
         }
+        ensure!(def.roles.contains_key(name), "{} is not here", self.def.title(name));
+        let def = def.solo_with(name, role);
+        def.validate()?;
+        let names: BTreeSet<&String> = self.def.roles.keys().chain(def.roles.keys()).collect();
+        self.runtime.next_roles = names.into_iter().map(|name| (name.clone(), def.roles.get(name).cloned()))
+            .filter(|(name, role)| self.def.roles.get(name) != role.as_ref()).collect();
+        let changes = self.runtime.next_roles.clone();
+        if changes.iter().any(|(name, role)| self.is_busy(name, role.is_none())) {
+            return changes.keys().try_for_each(|name| self.waits_for_tasks(name));
+        }
+        while let Some((name, role)) = self.next_role() { self.change_role(&name, role)?; }
         Ok(())
+    }
+
+    /// The next role to change that has nothing to do. In Solo the first agent comes before those that help: when it cannot
+    /// change, no two end as one. One that is there no more goes last, so that there is always one that helps.
+    fn next_role(&self) -> Option<(String, Option<RoleDef>)> {
+        let next = &self.runtime.next_roles;
+        let first = |name: &str, role: &Option<RoleDef>| !self.def.solo || name == COORDINATOR
+            || !next.contains_key(COORDINATOR) && (role.is_some() || next.values().all(Option::is_none));
+        next.iter().find(|(name, role)| first(name, role) && !self.is_busy(name, role.is_none())).map(|(name, role)| (name.clone(), role.clone()))
     }
 
     /// Whether a change would end what the role does. One to be turned off also gets its turn for the task its job waited for.
@@ -417,16 +430,14 @@ impl Runner {
 
     /// Changes a role that has ended its work since the user asked for it.
     pub(super) fn change_roles(&mut self) -> Result<bool> {
-        // The helper of Solo changes after its agent: when that one cannot, the two do not end as one.
-        let first = |name: &str| self.def.solo && name != COORDINATOR && self.runtime.next_roles.contains_key(COORDINATOR);
-        let Some((name, role)) = self.runtime.next_roles.iter().find(|(name, role)| !first(name) && !self.is_busy(name, role.is_none()))
-            .map(|(name, role)| (name.clone(), role.clone())) else { return Ok(false) };
+        let Some((name, role)) = self.next_role() else { return Ok(false) };
         if let Err(error) = self.change_role(&name, role) {
             if is_lost(&error) { return Err(error); }
             self.runtime.next_roles.remove(&name);
             if self.def.solo && name == COORDINATOR {
-                let stays = self.def.roles[COORDINATOR].agent;
-                self.runtime.next_roles.retain(|_, role| role.as_ref().is_none_or(|role| role.agent != stays));
+                // Nobody changes places. Another model for one that helps still counts.
+                let here = &self.def.roles;
+                self.runtime.next_roles.retain(|name, role| role.is_some() && here.contains_key(name));
             }
             self.event(Entry::new(Kind::Error, &format!("{} stays as it is: {error:#}", self.def.called_first(&name))).role(&name))?;
         }
@@ -448,7 +459,7 @@ impl Runner {
         if role.is_none() { self.hand_back(name)?; }
         self.runtime.next_roles.remove(name);
         match (&role, &old) {
-            (None, Some(old)) => _ = self.runtime.off_roles.entry(name.into()).or_insert_with(|| old.clone()),
+            (None, Some(old)) if !self.def.solo => _ = self.runtime.off_roles.entry(name.into()).or_insert_with(|| old.clone()),
             _ => _ = self.runtime.off_roles.remove(name),
         }
         self.def = def;
@@ -518,8 +529,8 @@ impl Runner {
         self.flow.set_after_changes(after_changes(&self.def));
         db::set_name(&self.store.conn, &self.session, name)?;
         let text = if self.def.solo {
-            let helper = self.def.roles.get(HELPER).map_or("another agent", |helper| helper.agent.name());
-            format!("{TURNED} this is Solo: {} does the work, with {helper} as its helper.", self.def.lead())
+            let helpers: Vec<String> = self.def.helpers().map(|(name, _)| self.def.called(name)).collect();
+            format!("{TURNED} this is Solo: {} does the work, and {} can help.", self.def.lead(), crate::crew::def::listed(&helpers))
         } else {
             format!("{TURNED} the crew {name} works in this session: {}.", self.def.roles.keys().map(String::as_str).collect::<Vec<_>>().join(", "))
         };
@@ -558,7 +569,8 @@ impl Runner {
             }
             self.runtime.given_up.remove(&id);
             self.drop_job(id)?;
-            self.notice(&format!("The user turned off the role {name}. Its job was not done: {}", clip(&flat(&instruction), 1_000)))?;
+            let gone = if self.def.solo { format!("{} is no helper any more.", self.def.title(name)) } else { format!("The user turned off the role {name}.") };
+            self.notice(&format!("{gone} Its job was not done: {}", clip(&flat(&instruction), 1_000)))?;
         }
         self.lift_all(name)
     }

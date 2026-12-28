@@ -2,7 +2,7 @@
 //! is started when there is none; a message is then followed until the session rests.
 
 use super::db::{self, Command, Decision, Event, Fate, Kind, Scope, State};
-use super::def::{COORDINATOR, CrewDef, HELPER, SOLO};
+use super::def::{COORDINATOR, CrewDef, SOLO};
 use super::runner::Runner;
 use crate::cli::{Ctx, home_rel, plain, relative_time, short, truncate};
 use crate::config::{CREWS_OFF, Paths};
@@ -79,16 +79,13 @@ pub enum CrewCmd {
 
 #[derive(Subcommand)]
 pub enum SoloCmd {
-    /// Start a Solo session in this folder: one agent with a helper
+    /// Start a Solo session in this folder: one agent, which can call the others for help
     New {
         /// What it should do first
         message: Option<String>,
         /// The agent: claude, codex or agy
         #[arg(long, value_parser = agent)]
         agent: Option<AgentKind>,
-        /// Its helper: claude, codex or agy
-        #[arg(long, value_parser = agent)]
-        helper: Option<AgentKind>,
         /// Go on with an ordinary session in Solo
         #[arg(long)]
         session: Option<String>,
@@ -173,12 +170,13 @@ pub fn run(command: CrewCmd) -> Result<()> {
 pub fn run_solo(command: SoloCmd) -> Result<()> {
     let mut ctx = Ctx::open()?;
     let command = match command {
-        SoloCmd::New { message, agent, helper, session, private } => {
+        SoloCmd::New { message, agent, session, private } => {
             let mut def = CrewDef::solo(&ctx.cfg)?;
             let on = ctx.cfg.enabled_agents();
-            for agent in [agent, helper].into_iter().flatten() { ensure!(on.contains(&agent), "{} is not installed, or turned off in config.toml", agent.name()); }
-            if let Some(agent) = agent { def = def.led_by(agent); }
-            if let Some(helper) = helper { def = def.helped_by(helper); }
+            if let Some(agent) = agent {
+                ensure!(on.contains(&agent), "{} is not installed, or turned off in config.toml", agent.name());
+                def = def.led_by(agent);
+            }
             let Some((session, message)) = make(&mut ctx, def, SOLO, session, private, message)? else { return Ok(()) };
             return send(&ctx, &session, Some(Command::Message(message)), true);
         }
@@ -378,13 +376,13 @@ fn list_of(store: &Store, paths: &Paths, solo: bool) -> Result<String> {
     let mut text = String::new();
     for crew in crews {
         let word = word(crew.state, launch::is_session_active(paths, &crew.session));
-        // Every Solo session has the same name: its agents tell them apart.
+        // Every Solo session has the same name: its agent tells them apart.
         let name = if solo {
             let def = db::definition(&store.conn, &crew.session)?;
-            [COORDINATOR, HELPER].iter().filter_map(|role| def.roles.get(*role)).map(|role| role.agent.as_str()).collect::<Vec<_>>().join("+")
+            def.lead().to_lowercase()
         } else { truncate(&crew.name, 10) };
         let _ = writeln!(text, "{}  {:<9}  {name:<width$}  {:<8}  {:<40}  {}", short(&crew.session), word,
-            relative_time(Some(crew.updated_at), now), truncate(&crew.title, 40), home_rel(paths, &crew.cwd), width = if solo { 13 } else { 10 });
+            relative_time(Some(crew.updated_at), now), truncate(&crew.title, 40), home_rel(paths, &crew.cwd), width = if solo { 6 } else { 10 });
     }
     Ok(text)
 }
@@ -427,8 +425,8 @@ pub fn open_items(store: &Store, session: &str) -> Result<String> {
 pub fn line(session: &str, def: Option<&CrewDef>, event: &Event) -> Option<String> {
     let solo = def.is_some_and(|def| def.solo);
     let word = cmd_word(solo);
-    // In Solo the agent and its helper go by their names.
-    let known = event.role.as_deref().zip(def).filter(|(role, _)| [COORDINATOR, HELPER].contains(role));
+    // In Solo the agents go by their names.
+    let known = event.role.as_deref().zip(def).filter(|(role, _)| solo || *role == COORDINATOR);
     let called = known.map_or_else(|| event.role.clone().unwrap_or_else(|| "frag".into()), |(role, def)| def.called(role));
     let role = known.map_or_else(|| called.clone(), |(role, def)| def.called_first(role));
     let text = plain(event.text.trim_end());

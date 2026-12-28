@@ -7,7 +7,7 @@ use crate::crew::db::{Card, Event, JobState, Seen};
 use crate::crew::def::{Access, Mode};
 use crate::crew::driver::{PlanStep, TurnInput};
 use crate::crew::flow::{self, Action, Input};
-use crate::crew::{images, mentions};
+use crate::crew::{commands as skills, images, mentions};
 use crate::crew::prompts;
 use crate::crew::queue::Held;
 use crate::crew::record::{ChangedFile, RefMove};
@@ -537,6 +537,15 @@ impl Runner {
         calls::begin_turn(&self.store, &Caller { solo: self.def.solo, session: self.session.clone(), role: role.into(), driver }, &id.to_string())
     }
 
+    /// The skills each helper has and this agent has not, as their folders say now.
+    fn skills_of_helpers(&self, agent: AgentKind) -> Vec<(String, Vec<String>)> {
+        let cwd = self.recorder.cwd();
+        let own = skills::skill_files(&self.paths, agent, cwd);
+        self.def.helpers().filter(|(_, helper)| helper.agent != agent).map(|(name, helper)| {
+            (name.clone(), skills::skill_files(&self.paths, helper.agent, cwd).into_keys().filter(|skill| !own.contains_key(skill)).collect())
+        }).collect()
+    }
+
     /// Starts the agent of a role, if it does not run, with the native session it had.
     pub(super) fn start_process(&mut self, role: &str, turn: i64) -> Result<()> {
         let job = self.live(role).turn.as_ref().and_then(|turn| turn.todo.job);
@@ -554,7 +563,8 @@ impl Runner {
             def.model.clear();
             def.effort.clear();
         }
-        let prompt = prompts::prompt(&self.def, role, &def);
+        let mut prompt = prompts::prompt(&self.def, role, &def);
+        if self.def.solo && role == COORDINATOR { prompt.push_str(&prompts::theirs(&self.skills_of_helpers(def.agent))); }
         let start = |resume: Option<&str>| (self.start)(RoleStart { role, def: &def, mode: self.def.mode, cwd: self.recorder.cwd(), resume,
             prompt: &prompt, driver_id: &id, session: &self.session, solo: self.def.solo });
         let old = match alternate_job {

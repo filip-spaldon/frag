@@ -8,7 +8,7 @@ use super::input::Input;
 use super::theme::{self, accent, bold, dim, plain};
 use super::ui;
 use crate::crew::db::Command as CrewCommand;
-use crate::crew::def::{COORDINATOR, CrewDef, HELPER, Mode, SOLO};
+use crate::crew::def::{COORDINATOR, CrewDef, Mode, SOLO};
 use crate::model::{AgentKind, now_ms};
 use crate::running::{self, Place, Running};
 use crate::cli::Ctx;
@@ -34,7 +34,6 @@ pub enum Focus {
     Agent,
     /// Solo's agent.
     Lead,
-    Helper,
     Preset,
     Mode,
     /// Whether the agent gets what changed since.
@@ -170,9 +169,9 @@ impl OpenForm {
 
     fn on_crew(&self) -> bool { self.crews && self.sel == self.rows.len() + usize::from(self.offers_solo()) }
 
-    /// Solo's agent or helper, as a place among the agents.
-    fn solo_at(&self, role: &str) -> usize {
-        let agent = self.solo.as_ref().ok().and_then(|def| def.roles.get(role)).map(|role| role.agent);
+    /// Solo's agent, as a place among the agents.
+    fn solo_at(&self) -> usize {
+        let agent = self.solo.as_ref().ok().and_then(|def| def.roles.get(COORDINATOR)).map(|role| role.agent);
         self.rows.iter().position(|row| Some(row.agent) == agent).unwrap_or(0)
     }
 
@@ -188,7 +187,7 @@ impl OpenForm {
     fn fields(&self) -> Vec<Focus> {
         let new_crew = self.on_crew() && self.has != Some(false);
         let new_solo = self.on_solo() && self.has != Some(true) && self.solo.is_ok();
-        [(Focus::Folder, self.session.is_none()), (Focus::Agent, true), (Focus::Lead, new_solo), (Focus::Helper, new_solo), (Focus::Preset, new_crew), (Focus::Mode, new_crew || new_solo),
+        [(Focus::Folder, self.session.is_none()), (Focus::Agent, true), (Focus::Lead, new_solo), (Focus::Preset, new_crew), (Focus::Mode, new_crew || new_solo),
             (Focus::Changes, self.gets_news()), (Focus::Team, self.reader().is_some()), (Focus::Message, true)]
             .into_iter().filter(|(_, shown)| *shown).map(|(field, _)| field).collect()
     }
@@ -204,8 +203,7 @@ impl OpenForm {
         let next = |at: usize, len: usize| (at + if right { 1 } else { len - 1 }) % len;
         let at = match self.focus {
             Focus::Agent => next(self.sel, self.choices()),
-            Focus::Lead => next(self.solo_at(COORDINATOR), self.rows.len()),
-            Focus::Helper => next(self.solo_at(HELPER), self.rows.len()),
+            Focus::Lead => next(self.solo_at(), self.rows.len()),
             Focus::Preset => next(self.crew.at, self.crew.names.len()),
             Focus::Mode => next(Mode::ALL.iter().position(|mode| *mode == self.mode()).unwrap_or(0), Mode::ALL.len()),
             Focus::Changes => usize::from(self.news),
@@ -220,8 +218,7 @@ impl OpenForm {
         // The same choice once more, as in a double click, changes nothing: a warning that stands there still counts.
         let same = match field {
             Focus::Agent => self.sel == at,
-            Focus::Lead => self.solo_at(COORDINATOR) == at,
-            Focus::Helper => self.solo_at(HELPER) == at,
+            Focus::Lead => self.solo_at() == at,
             Focus::Preset => self.crew.at == at,
             Focus::Mode => self.mode() == Mode::ALL[at],
             Focus::Changes => self.news == (at == 0),
@@ -235,9 +232,7 @@ impl OpenForm {
         self.error = None;
         match field {
             Focus::Agent => self.sel = at,
-            // The agent that the other one has changes places with it.
             Focus::Lead => if let Ok(def) = &mut self.solo { *def = def.clone().led_by(self.rows[at].agent) },
-            Focus::Helper => if let Ok(def) = &mut self.solo { *def = def.clone().helped_by(self.rows[at].agent) },
             Focus::Preset => {
                 self.crew.at = at;
                 self.crew.take(cfg);
@@ -977,7 +972,6 @@ fn label(field: Focus, on: bool) -> Vec<Span<'static>> {
         Focus::Folder => "Folder",
         Focus::Agent => "Open in",
         Focus::Lead => "Agent",
-        Focus::Helper => "Helper",
         Focus::Preset => "Preset",
         Focus::Mode => "Mode",
         Focus::Changes => "Changes",
@@ -1095,10 +1089,7 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         Some(row) => told(f, row),
         None if f.on_solo() => match &f.solo {
             Err(error) => error.clone(),
-            Ok(def) if f.has == Some(true) => {
-                let [agent, helper] = [COORDINATOR, HELPER].map(|role| def.roles.get(role).map_or("", |role| role.agent.name()));
-                format!("continue · {agent} with {helper}{state}")
-            }
+            Ok(def) if f.has == Some(true) => format!("continue · {}{state}", def.lead()),
             Ok(_) => if f.session.is_some() { "goes on in this session" } else { "new session" }.into(),
         },
         None if f.has == Some(false) => format!("continue · {}{state}", f.crew.names[0]),
@@ -1114,9 +1105,10 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
     if fields.contains(&Focus::Lead) {
         rows.gap();
         let names: Vec<_> = f.rows.iter().map(|row| (row.agent.name().to_owned(), theme::agent(row.agent))).collect();
-        for (field, role, goes) in [(Focus::Lead, COORDINATOR, 3), (Focus::Helper, HELPER, 3)] {
-            rows.choices(field, on(field), &names, f.solo_at(role), iw, if on(field) { 0 } else { goes });
-        }
+        rows.choices(Focus::Lead, on(Focus::Lead), &names, f.solo_at(), iw, if on(Focus::Lead) { 0 } else { 3 });
+        let helpers: Vec<String> = f.solo.iter().flat_map(|def| def.helpers().filter(|(_, helper)| helper.agent.name() != def.lead())).map(|(_, helper)| helper.agent.name().to_owned()).collect();
+        if !helpers.is_empty() { rows.below(&format!("can call {}", crate::crew::def::listed(&helpers)), dim(), iw, Focus::Lead, 6); }
+        rows.gap();
         modes(&mut rows);
     }
     if fields.contains(&Focus::Preset) {

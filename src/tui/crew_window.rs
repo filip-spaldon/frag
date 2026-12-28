@@ -18,7 +18,7 @@ use super::input::Input;
 use super::mouse::{self, Target};
 use super::open_dialog::OpenForm;
 use super::paste::{self, Clip};
-use super::role_form::{self, Field, NameForm, NewName, RoleForm, solo_with};
+use super::role_form::{self, Field, NameForm, NewName, RoleForm};
 use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, dim, key, warn};
 use super::{code, crew_detail, crew_motion, crew_next, pictures, ui};
@@ -28,7 +28,7 @@ use crate::crew::cli;
 use crate::crew::driver::AgentCommand;
 use crate::crew::commands::{self, Resolved, Skills, SlashEntry, WindowCommand};
 use crate::crew::db::{self, Card, Command, Fate, Queued, State, TaskState};
-use crate::crew::def::{COORDINATOR, CrewDef, HELPER, Mode, RoleDef};
+use crate::crew::def::{COORDINATOR, CrewDef, Mode, RoleDef};
 use crate::crew::images;
 use crate::crew::mentions::{self, Listing};
 use crate::crew::policy::Class;
@@ -40,7 +40,7 @@ use crate::host::crew::{self as hosts, Crews, Start};
 use crate::ingest;
 use crate::live::{self, Live, short_model, shown_spec};
 use crate::reveal::{self, Shown};
-use crate::model::now_ms;
+use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -56,9 +56,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-/// Solo's list for `/model` or `/effort`, of the agent or of its helper. No row: the one in use now.
+/// Solo's list for `/model` or `/effort`, of the agent the user talks to or of a named one. No row: the one in use now.
 #[derive(Clone, Copy)]
-struct Picker { effort: bool, helper: bool, at: Option<usize> }
+struct Picker { effort: bool, of: Option<AgentKind>, at: Option<usize> }
 
 /// A row of that list: the value, empty for the agent's default, and what is said beside it.
 type Choice = (String, String);
@@ -379,8 +379,10 @@ impl CrewWindow {
 
     /// The role of the picker as the user wants it: with what was sent and not done yet.
     fn picked(&self, picker: Picker) -> Option<crew_roles::Row> {
-        let name = if picker.helper { HELPER } else { COORDINATOR };
-        self.roles().into_iter().find(|row| row.name == name)
+        let rows = self.roles();
+        let def = crew_roles::wanted(&self.view, &rows);
+        let name = picker.of.map_or(COORDINATOR, |agent| def.place(agent.as_str()));
+        rows.into_iter().find(|row| row.name == name)
     }
 
     /// The list of the picker, live from the agent, and the row in use. An error: why there is none.
@@ -1296,12 +1298,12 @@ impl App {
         if !attached.is_empty() && !text.starts_with("/next ") { return self.error("a command takes no image: send it with a message".to_owned()); }
         let whole = window.whole(&text);
         match commands::resolve_in(window.view.def.solo, &whole, window.live()) {
-            Ok(Resolved::Spec { effort, helper, value }) => {
+            Ok(Resolved::Spec { effort, of, value }) => {
                 window.clear_line();
                 match value {
-                    Some(value) => self.set_spec(Picker { effort, helper, at: None }, value, Some(whole)),
+                    Some(value) => self.set_spec(Picker { effort, of, at: None }, value, Some(whole)),
                     None => {
-                        window.picker = Some(Picker { effort, helper, at: None });
+                        window.picker = Some(Picker { effort, of, at: None });
                         self.live.retry_models();
                     }
                 }
@@ -1358,10 +1360,13 @@ impl App {
         }
     }
 
-    /// Changes the model or the effort of Solo's agent or helper. Without a live list the word is taken as typed.
+    /// Changes the model or the effort of an agent of Solo. Without a live list the word is taken as typed.
     fn set_spec(&mut self, picker: Picker, value: String, typed: Option<String>) {
         let Screen::Crew(window) = &mut self.screen else { return };
-        let Some(row) = window.picked(picker) else { return };
+        let Some(row) = window.picked(picker) else {
+            let who = picker.of.map_or("the agent", AgentKind::name);
+            return self.error(format!("{who} does not help in this session"));
+        };
         let mut role: RoleDef = row.wanted().0.clone();
         let value = if value.eq_ignore_ascii_case("default") { String::new() } else { value };
         let catalog = self.live.models(role.agent);
@@ -1515,15 +1520,10 @@ impl App {
                 KeyCode::Enter if k.modifiers.is_empty() && form.solo.is_some() => {
                     let (name, role) = (form.role.clone(), form.result());
                     let Some(was) = form.solo.take() else { return };
-                    let def = solo_with((*was).clone(), &name, role);
                     roles.form = None;
-                    let changed: Vec<&str> = [COORDINATOR, HELPER].into_iter().filter(|name| def.roles.get(*name) != was.roles.get(*name)).collect();
-                    let role = |name: &str| def.roles[name].clone();
-                    match changed[..] {
-                        [] => {}
-                        [name] => self.send_crew(Some(Command::SetRole { name: name.into(), role: Some(role(name)) })),
-                        _ => self.send_crew(Some(Command::SetBoth { agent: role(COORDINATOR), helper: role(HELPER) })),
-                    }
+                    // Another agent changes places with the one that was there: the session does that itself.
+                    let def = (*was).clone().solo_with(&name, role);
+                    if def != *was { self.send_crew(Some(Command::SetRole { role: def.roles.get(&name).cloned(), name })); }
                 }
                 KeyCode::Enter if k.modifiers.is_empty() => {
                     let (name, role) = (form.role.clone(), form.result());

@@ -15,7 +15,7 @@ use crate::crew;
 use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
 use crate::setup;
-use super::role_form::{Ask, Field, NameForm, NewName, RoleForm, solo_with};
+use super::role_form::{Ask, Field, NameForm, NewName, RoleForm};
 use crate::herdr::Herdr;
 use crate::herdr_app::{self, HerdrApp};
 use crate::host::{self, AttachEnd, DetachKey, HostInfo, HostKind, RunState};
@@ -4023,7 +4023,7 @@ impl App {
             match CrewDef::solo(&self.ctx.cfg) {
                 Ok(def) => {
                     self.live.retry_models();
-                    f.role = RoleForm::solo("Solo", role, def);
+                    f.role = RoleForm::solo("Solo", &role, def);
                 }
                 Err(error) => self.error(format!("{:#}", error.root_cause())),
             }
@@ -4055,7 +4055,7 @@ impl App {
             KeyCode::Enter if k.modifiers.is_empty() => {
                 let (name, role, original) = (form.role.clone(), form.result(), form.original.clone());
                 let saved = if let Some(was) = &form.solo {
-                    crate::config::save_solo(&self.ctx.paths, &solo_with((**was).clone(), &name, role), was).and_then(|()| self.reload_config())
+                    crate::config::save_solo(&self.ctx.paths, &(**was).clone().solo_with(&name, role), was).and_then(|()| self.reload_config())
                 } else if form.btw {
                     crate::config::save_btw(&self.ctx.paths, &role, original.as_ref()).and_then(|_| self.reload_config())
                 } else { self.change_crew(&form.crew, |def| {

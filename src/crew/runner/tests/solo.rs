@@ -1,8 +1,9 @@
 use super::*;
-use crate::crew::def::{HELPER, SOLO, tests::names_roles};
+use crate::crew::def::{SOLO, tests::{names_roles, solo_of_all as solo}};
 use crate::crew::prompts;
 
-fn solo() -> CrewDef { CrewDef::solo(&crate::config::Config::default()).unwrap() }
+/// One of those that help Claude.
+const HELPER: &str = "codex";
 
 fn open() -> Crew {
     let mut crew = Crew::home();
@@ -11,7 +12,7 @@ fn open() -> Crew {
     crew
 }
 
-fn help(instruction: &str) -> Step { Step::Call("helper_run", json!({"instruction": instruction})) }
+fn help(instruction: &str) -> Step { Step::Call("helper_run", json!({"agent": HELPER, "instruction": instruction})) }
 
 fn reports(status: &str, did: &str) -> Step {
     let why = if status == "done" { "" } else { "it stopped there" };
@@ -61,10 +62,10 @@ fn what_goes_wrong_names_no_role_either() {
     refuses(&mut crew, Command::Pause(false), "not paused");
     refuses(&mut crew, Command::MakeRoom { role: "executor".into() }, "not here");
     refuses(&mut crew, Command::MakeRoom { role: HELPER.into() }, "not worked yet");
-    refuses(&mut crew, Command::SetRole { name: HELPER.into(), role: None }, "Solo is one agent and its helper");
-    refuses(&mut crew, Command::SetRole { name: "tester".into(), role: solo().roles.remove(HELPER) }, "Solo is one agent and its helper");
+    refuses(&mut crew, Command::SetRole { name: HELPER.into(), role: None }, "turned off in Settings");
+    refuses(&mut crew, Command::SetRole { name: "tester".into(), role: solo().roles.remove(HELPER) }, "Tester is not here");
     refuses(&mut crew, Command::StopTask { role: COORDINATOR.into(), task: "7".into() }, "Claude:7");
-    crew.agents.turn(COORDINATOR, [help("x"), Step::Call("helper_run", json!({"instruction": "y", "role": "z"})),
+    crew.agents.turn(COORDINATOR, [help("x"), Step::Call("helper_run", json!({"instruction": "y", "role": "z"})), Step::Call("helper_run", json!({"agent": "claude", "instruction": "y"})),
         Step::Ask(command("sudo reboot"), vec![]), Step::Ask(command("cargo install x"), vec![done("")])]);
     assert_eq!(crew.say("go"), State::NeedsYou);
     refuses(&mut crew, Command::RunCommand { name: "x".into(), args: String::new(), typed: None }, "Claude works; a command needs a session that rests");
@@ -89,13 +90,12 @@ fn it_changes_its_agents_and_goes_on() {
     let mut crew = open();
     crew.agents.turn(COORDINATOR, [done("It is 42.")]);
     crew.say("remember 42");
-    let codex = solo().led_by(AgentKind::Codex);
-    for (name, role) in &codex.roles { crew.tell(Command::SetRole { name: name.clone(), role: Some(role.clone()) }); }
+    crew.tell(swap(AgentKind::Codex));
     crew.agents.turn(COORDINATOR, [done("42.")]);
     crew.say("what was it?");
     let last = crew.agents.world().started.last().cloned().unwrap();
     assert_eq!((last.def.agent, last.resume), (AgentKind::Codex, None));
-    assert!(last.prompt.contains("a helper, Claude"), "{}", last.prompt);
+    assert!(last.prompt.contains("can help you: claude, agy."), "{}", last.prompt);
     assert!(crew.agents.sent(COORDINATOR)[1].contains("It is 42."));
     tells_no_roles(&crew);
 }
@@ -274,32 +274,78 @@ fn a_second_window_does_not_turn_it_twice() {
     assert_eq!(db::native(&crew.store.conn, &crew.session, "executor").unwrap(), native);
 }
 
+fn swap(agent: AgentKind) -> Command { Command::SetRole { name: COORDINATOR.into(), role: solo().led_by(agent).roles.remove(COORDINATOR) } }
+
+/// Who leads, then who helps.
+fn agents_of(crew: &Crew) -> Vec<AgentKind> {
+    let def = db::definition(&crew.store.conn, &crew.session).unwrap();
+    std::iter::once(def.roles[COORDINATOR].agent).chain(def.helpers().map(|(_, helper)| helper.agent)).collect()
+}
+
 #[test]
 fn the_two_change_places_together_or_not_at_all() {
+    use AgentKind::{Agy, Claude, Codex};
     let mut crew = open();
     crew.agents.turn(COORDINATOR, [help("x"), done("")]);
     crew.agents.turn(HELPER, [reports("done", "ok"), done("")]);
     crew.agents.turn(COORDINATOR, [done("one")]);
     crew.say("one");
     let native = db::native(&crew.store.conn, &crew.session, HELPER).unwrap();
-    let swapped = solo().led_by(AgentKind::Codex);
-    let swap = || Command::SetBoth { agent: swapped.roles[COORDINATOR].clone(), helper: swapped.roles[HELPER].clone() };
-    let agents = |crew: &Crew| { let def = db::definition(&crew.store.conn, &crew.session).unwrap(); [COORDINATOR, HELPER].map(|name| def.roles[name].agent) };
-    let held = ActiveSessionLock::try_acquire_agent(&crew.paths, &crew.session, AgentKind::Codex).unwrap();
-    assert!(!crew.refused(swap()).is_empty());
-    assert_eq!((agents(&crew), db::native(&crew.store.conn, &crew.session, HELPER).unwrap()), ([AgentKind::Claude, AgentKind::Codex], native));
-    // Asked for while the agent works, it is the same.
+    let held = ActiveSessionLock::try_acquire_agent(&crew.paths, &crew.session, Codex).unwrap();
+    assert!(!crew.refused(swap(Codex)).is_empty());
+    assert_eq!((agents_of(&crew), db::native(&crew.store.conn, &crew.session, HELPER).unwrap()), (vec![Claude, Codex, Agy], native));
+    // Asked for while the agent works, it is the same. What was wanted of another one meanwhile still counts.
     crew.agents.turn(COORDINATOR, [Step::Ask(command("cargo install x"), vec![done("two")])]);
     assert_eq!(crew.say("two"), State::NeedsYou);
-    crew.tell(swap());
-    assert_eq!(agents(&crew), [AgentKind::Claude, AgentKind::Codex]);
+    crew.tell(swap(Codex));
+    crew.tell(Command::SetRole { name: "agy".into(), role: Some(RoleDef { model: "gemini".into(), ..solo().roles["agy"].clone() }) });
+    assert_eq!(agents_of(&crew), [Claude, Codex, Agy]);
     crew.allow(Scope::Once);
-    assert_eq!(agents(&crew), [AgentKind::Claude, AgentKind::Codex]);
+    assert_eq!(agents_of(&crew), [Claude, Codex, Agy]);
+    assert_eq!(db::definition(&crew.store.conn, &crew.session).unwrap().roles["agy"].model, "gemini");
     assert!(crew.texts(Kind::Error).iter().any(|text| text.contains("stays as it is")), "{:?}", crew.texts(Kind::Error));
     drop(held);
-    crew.tell(swap());
-    assert_eq!(agents(&crew), [AgentKind::Codex, AgentKind::Claude]);
+    crew.tell(swap(Codex));
+    assert_eq!(agents_of(&crew), [Codex, Claude, Agy]);
+    crew.tell(swap(Agy));
+    assert_eq!(agents_of(&crew), [Agy, Claude, Codex]);
     tells_no_roles(&crew);
+}
+
+#[test]
+fn it_calls_the_one_the_user_wants_and_each_keeps_its_session() {
+    let mut crew = open();
+    let ask = |agent: &str, what: &str| Step::Call("helper_run", json!({"agent": agent, "instruction": what}));
+    crew.agents.turn(COORDINATOR, [ask("agy", "draw it"), ask("codex", "test it"), done("")]);
+    for name in ["agy", "codex"] { crew.agents.turn(name, [reports("done", "ok"), done("")]); }
+    crew.agents.turn(COORDINATOR, [done("Both are done.")]);
+    crew.say("let agy draw it and codex test it");
+    assert_eq!((crew.job(1).role, crew.job(2).role), ("agy".to_owned(), "codex".to_owned()));
+    let started = |crew: &Crew| crew.agents.world().started.iter().map(|started| started.def.agent).collect::<Vec<_>>();
+    assert_eq!(started(&crew), [AgentKind::Claude, AgentKind::Agy, AgentKind::Codex]);
+    crew.agents.turn(COORDINATOR, [ask("agy", "in green"), done("")]);
+    crew.agents.turn("agy", [reports("done", "ok"), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Green.")]);
+    crew.say("in green");
+    assert_eq!((started(&crew).len(), crew.agents.sent("agy").len()), (3, 2), "it goes on where it was");
+    tells_no_roles(&crew);
+}
+
+#[test]
+fn it_knows_what_only_the_others_have() {
+    let mut crew = Crew::home();
+    let home = crew.paths.home.clone();
+    for (folder, name) in [(".claude/skills", "design"), (".claude/skills", "both"), (".codex/skills", "both"), (".codex/skills", "charts")] {
+        let folder = home.join(folder).join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), format!("---\nname: {name}\ndescription: x\n---\n")).unwrap();
+    }
+    let runner = Runner::create(Store::open(&crew.paths.db).unwrap(), &crew.paths, solo().led_by(AgentKind::Codex), SOLO, None, &crew.project).unwrap();
+    crew.hold(runner);
+    crew.agents.turn(COORDINATOR, [done("one")]);
+    crew.say("one");
+    let prompt = crew.agents.world().started[0].prompt.clone();
+    assert!(prompt.contains("Skills you do not have") && prompt.contains("- claude: design") && !prompt.contains("both") && !prompt.contains("charts"), "{prompt}");
 }
 
 #[test]

@@ -5,7 +5,6 @@ use super::theme::{self, accent, bold, dim, err, ok, plain, warn};
 use super::ui::{head_fit, wrap_line};
 use crate::cli::plain as printable;
 use crate::crew::db::{Event, JobState, Kind, State, Task, TaskState};
-use crate::crew::def::HELPER;
 use crate::crew::images::mark;
 use crate::crew::progress::{Part, Story};
 use crate::crew::view::{Job, Turn, View};
@@ -196,7 +195,7 @@ impl Rows<'_> {
     /// The widths of the names and the agents of all jobs.
     pub(super) fn columns(&self) -> (usize, usize) {
         let widest = |text: &dyn Fn(&Job) -> usize| self.view.jobs.values().map(text).max().unwrap_or(0);
-        (widest(&|job| self.view.def.title(&job.job.role).width()), widest(&|job| self.agent(job).width()))
+        (widest(&|job| self.view.def.title(&job.job.role).width()), widest(&|job| self.agent(job).width()).max(if self.view.def.solo && !self.view.jobs.is_empty() { "helper".len() } else { 0 }))
     }
 
     pub(super) fn agent(&self, job: &Job) -> &'static str { self.agent_of(job).map_or("", crate::model::AgentKind::name) }
@@ -487,8 +486,8 @@ pub(super) fn rows<'a>(view: &View, (word, alive): (&str, bool), waiting: impl I
     }
     if rows.rows.is_empty() && matches!(word, "idle" | "") {
         let (what, more) = if view.def.solo {
-            let helper = view.def.roles.get(HELPER).map_or("", |role| role.agent.name());
-            (format!("Write what you want done. {} works on it and calls the helper, {helper}, when that is worth it or you ask for it.", view.def.lead()), "/agent, /model and /effort change them at any time.")
+            let helpers: Vec<String> = view.def.helpers().map(|(name, _)| view.def.called(name)).collect();
+            (format!("Write what you want done. {} works on it and calls {} when that is worth it or you ask for it.", view.def.lead(), crate::crew::def::listed(&helpers)), "/agent, /model and /effort change them at any time.")
         } else {
             ("Write what you want done. Small things the Coordinator does itself, larger work goes to the roles.".into(), "/roles shows who is in this crew.")
         };
